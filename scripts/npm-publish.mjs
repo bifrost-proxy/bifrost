@@ -1,8 +1,8 @@
-import { readFileSync, writeFileSync, mkdirSync, copyFileSync, chmodSync, existsSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, copyFileSync, chmodSync, existsSync, realpathSync } from "node:fs";
 import { alreadyPublished } from "./ci/npm-registry.mjs";
 import { join, dirname } from "node:path";
-import { execSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { execSync, spawn } from "node:child_process";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { platform, arch } from "node:process";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -20,8 +20,16 @@ for (let i = 0; i < rawArgs.length; i++) {
     positionalArgs.push(arg);
   }
 }
-const VERSION = process.env.BIFROST_VERSION || positionalArgs[0];
-if (!VERSION) {
+const IS_MAIN = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1]);
+  } catch {
+    return import.meta.url === pathToFileURL(process.argv[1]).href;
+  }
+})();
+const VERSION = process.env.BIFROST_VERSION || positionalArgs[0] || "";
+if (IS_MAIN && !VERSION) {
   console.error("Missing version. Set BIFROST_VERSION env or pass as argument.");
   console.error("Usage: node npm-publish.mjs <version> [--dry-run] [--local] [--print-tag] [--token <NPM_TOKEN>]");
   process.exit(1);
@@ -33,7 +41,7 @@ const LOCAL_MODE = process.argv.includes("--local");
 const NPM_TAG = VERSION.includes("-") ? "next" : "latest";
 const PRINT_TAG = process.argv.includes("--print-tag");
 
-if (PRINT_TAG) {
+if (IS_MAIN && PRINT_TAG) {
   console.log(NPM_TAG);
   process.exit(0);
 }
@@ -171,6 +179,30 @@ function extractBinary(archive, destDir, binaryName) {
 const PUBLISH_RETRY_COUNT = 3;
 const PUBLISH_RETRY_DELAY_MS = 15_000;
 const PUBLISH_INTERVAL_MS = 5_000;
+const DEFAULT_PUBLISH_CONCURRENCY = 3;
+
+export function parsePublishConcurrency(raw, maxItems) {
+  const parsed = Number.parseInt(String(raw ?? ""), 10);
+  const base = Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_PUBLISH_CONCURRENCY;
+  return Math.max(1, Math.min(base, Math.max(1, maxItems)));
+}
+
+export async function runWithConcurrency(items, concurrency, worker) {
+  const limit = parsePublishConcurrency(concurrency, items.length);
+  const results = new Array(items.length);
+  let nextIndex = 0;
+
+  async function runWorker(workerIdx) {
+    while (true) {
+      const idx = nextIndex++;
+      if (idx >= items.length) return;
+      results[idx] = await worker(items[idx], idx, workerIdx);
+    }
+  }
+
+  await Promise.all(Array.from({ length: limit }, (_, idx) => runWorker(idx)));
+  return results;
+}
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -191,19 +223,42 @@ function npmPublishOnce(pkgDir) {
 
   const logArgs = OTP_ARG ? args.filter((a) => a !== OTP_ARG) : args;
   console.log(`  npm ${logArgs.join(" ")} (in ${pkgDir})`);
-  execSync(`npm ${args.join(" ")}`, { cwd: pkgDir, stdio: "inherit", env });
+  return new Promise((resolve, reject) => {
+    const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
+    const child = spawn(npmCmd, args, { cwd: pkgDir, env, stdio: ["ignore", "pipe", "pipe"] });
+    let combined = "";
+    child.stdout.on("data", (chunk) => {
+      combined += chunk.toString();
+    });
+    child.stderr.on("data", (chunk) => {
+      combined += chunk.toString();
+    });
+    child.on("error", reject);
+    child.on("close", (code) => {
+      if (combined.trim()) {
+        process.stdout.write(combined.endsWith("\n") ? combined : `${combined}\n`);
+      }
+      if (code === 0) {
+        resolve();
+      } else {
+        reject(new Error(`npm publish exited with code ${code}: ${combined.slice(-600)}`));
+      }
+    });
+  });
 }
 
 async function npmPublish(pkgDir) {
   for (let attempt = 1; attempt <= PUBLISH_RETRY_COUNT; attempt++) {
     try {
       if (!LOCAL_MODE && !DRY_RUN && (await alreadyPublished(pkgDir))) return;
-      npmPublishOnce(pkgDir);
+      await npmPublishOnce(pkgDir);
       return;
     } catch (err) {
-      const isConflict = err.message && err.message.includes("E409");
-      if (isConflict && attempt < PUBLISH_RETRY_COUNT) {
-        console.log(`  ⏳ E409 Conflict, retrying in ${PUBLISH_RETRY_DELAY_MS / 1000}s... (attempt ${attempt}/${PUBLISH_RETRY_COUNT})`);
+      const msg = err.message || "";
+      const isRetryable = msg.includes("E409") || msg.includes("E429");
+      if (isRetryable && attempt < PUBLISH_RETRY_COUNT) {
+        const reason = msg.includes("E429") ? "E429 Rate limit" : "E409 Conflict";
+        console.log(`  ⏳ ${reason}, retrying in ${PUBLISH_RETRY_DELAY_MS / 1000}s... (attempt ${attempt}/${PUBLISH_RETRY_COUNT})`);
         await sleep(PUBLISH_RETRY_DELAY_MS);
       } else {
         throw err;
@@ -378,23 +433,29 @@ async function publishCI() {
   }
   console.log("  ✅ Copied root README.md and LICENSE into all platform packages");
 
-  console.log("\n3️⃣  Publishing platform packages...\n");
+  const publishConcurrency = parsePublishConcurrency(
+    process.env.NPM_PUBLISH_CONCURRENCY,
+    PLATFORMS.length,
+  );
+  console.log(`\n3️⃣  Publishing platform packages (concurrency=${publishConcurrency})...\n`);
   const failedPlatforms = [];
-  for (let i = 0; i < PLATFORMS.length; i++) {
-    const p = PLATFORMS[i];
+  const startedWorkers = new Set();
+  await runWithConcurrency(PLATFORMS, publishConcurrency, async (p, _idx, workerIdx) => {
+    if (!DRY_RUN && !startedWorkers.has(workerIdx)) {
+      startedWorkers.add(workerIdx);
+      if (workerIdx > 0) {
+        await sleep(workerIdx * 500);
+      }
+    }
     const pkgDir = join(NPM_DIR, p.npmPkg);
     console.log(`\n  📦 Publishing @bifrost-proxy/${p.npmPkg}...`);
     try {
       await npmPublish(pkgDir);
-      if (i < PLATFORMS.length - 1 && !DRY_RUN) {
-        console.log(`  ⏳ Waiting ${PUBLISH_INTERVAL_MS / 1000}s before next publish...`);
-        await sleep(PUBLISH_INTERVAL_MS);
-      }
     } catch (err) {
       console.error(`  ❌ Failed to publish @bifrost-proxy/${p.npmPkg}: ${err.message}`);
       failedPlatforms.push(p.npmPkg);
     }
-  }
+  });
 
   if (failedPlatforms.length > 0) {
     console.error(`\n❌ Failed to publish platform packages: ${failedPlatforms.join(", ")}`);
@@ -417,7 +478,9 @@ async function publishCI() {
   console.log(`\n✅ All packages published successfully! (v${VERSION})\n`);
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+if (IS_MAIN) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}

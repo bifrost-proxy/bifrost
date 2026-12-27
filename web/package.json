@@ -10,7 +10,9 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && node --max-old-space-size=4096 ./node_modules/vite/bin/vite.js build",
+    "build:vite": "node --max-old-space-size=4096 ./node_modules/vite/bin/vite.js build",
     "build:desktop": "tsc -b && node --max-old-space-size=4096 ./node_modules/vite/bin/vite.js build --mode desktop",
+    "build:desktop:vite": "node --max-old-space-size=4096 ./node_modules/vite/bin/vite.js build --mode desktop",
     "lint": "eslint .",
     "preview": "vite preview",
     "format": "prettier --write \"src/**/*.{ts,tsx,css}\"",
