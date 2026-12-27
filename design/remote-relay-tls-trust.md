@@ -12,7 +12,7 @@
 
 ### 必须实现
 
-- Remote relay HTTP / SSE client 默认同时信任 webpki 公网根 **和** 系统 native root store。
+- Remote relay HTTP / SSE client 支持 webpki 公网根和系统根证书，Caller 按需加载系统根。
 - 支持显式追加私有 CA bundle（文件、path list、目录）。
 - 兼容常见工具、沙箱、CI 与语言运行时 CA 环境变量。
 - 支持 `BIFROST_REMOTE_UNSAFE_SSL` 作为 remote relay 专用最终兜底开关；默认不启用；不复用代理服务的 `--unsafe-ssl`。
@@ -35,7 +35,7 @@
 Remote relay TLS 信任源按下列顺序**叠加**：
 
 1. webpki built-in roots（`tls_built_in_webpki_certs(true)`）；
-2. 平台 native root store（`tls_built_in_native_certs(true)`，来自 `rustls-tls-native-roots` feature）；
+2. 平台 native root store（通过 `rustls_native_certs` 加载，由进程内缓存提供）；
 3. `openssl-probe` 扫描到的 Linux / Unix 常见系统 CA bundle 与 hashed cert dir（Debian / Ubuntu、RHEL / Fedora、Alpine、OpenSUSE、OpenHarmony 等）；
 4. 显式 CA 环境变量（`BIFROST_REMOTE_RELAY_CA_BUNDLE` 优先，其它工具变量作为补充）追加的 PEM bundle；
 5. 若 `BIFROST_REMOTE_UNSAFE_SSL` 显式启用，最后叠加 `danger_accept_invalid_certs(true)`，作为不可控环境兜底。
@@ -52,8 +52,10 @@ Remote relay TLS 信任源按下列顺序**叠加**：
 
 `crates/bifrost-core/src/http_client.rs` 暴露：
 
-- `remote_relay_reqwest_client_builder()`（`:137`）：从 `direct_reqwest_client_builder().no_proxy()` 出发，显式启用 `tls_built_in_webpki_certs(true)` + `tls_built_in_native_certs(true)`，追加环境变量指向的 CA bundle，按 `BIFROST_REMOTE_UNSAFE_SSL` 决定是否 `danger_accept_invalid_certs(true)`。
-- `remote_relay_sse_reqwest_client_builder()`（`:141`）：在前者基础上适配 SSE（`http1_only`、无 idle timeout 等）。
+- `remote_relay_reqwest_client_builder()` 保留 WebPKI 和显式 CA 配置。冷启动时优先使用现有系统根缓存，无缓存且未指定 CA 时跳过系统证书扫描。配置 CA 环境变量会启用预加载，`BIFROST_USE_NATIVE_CERTS` 可显式控制预加载。
+- `remote_relay_sse_reqwest_client_builder()` 在此基础上禁用响应解压。
+- Target 的 HTTP 和 SSE 客户端使用 `_with_native_certs` 版本，在建立连接前加载系统根。
+- 通用 direct 客户端保留 reqwest 的系统根信任，供 HTTPS Admin 登录等场景使用。只访问明文 HTTP 的本地执行器可单独关闭系统根加载。
 
 配套辅助（同文件）：
 
@@ -91,9 +93,9 @@ Remote relay TLS 信任源按下列顺序**叠加**：
 
 ### 5. 接入范围
 
-- caller 侧：`crates/bifrost-cli/src/commands/remote.rs` 中的 `CallerRelayClient` 普通 HTTP + SSE watch 全部通过 `remote_relay_reqwest_client_builder` / `remote_relay_sse_reqwest_client_builder`。
-- target 侧：`crates/bifrost-admin/src/remote_invoke/relay_client.rs::new`（`:46 / :52`）的 `RelayClient` 用同一对 builder 构造 register / heartbeat / client stream / call frame / exit 等请求。
-- 其它 direct HTTP client 保持原样。
+- Caller 的 `CallerRelayClient` 为 HTTP 和 SSE 共享同一客户端。若首次 TLS 验证遇到未知 CA 且尚未加载系统根，则加载系统根并重试一次。其他错误直接返回。
+- MCP 复用客户端时检查构建客户端所用证书快照的版本。系统根缓存过期（10 分钟）、失效或版本变化时，下次获取客户端会重建连接池。只使用 WebPKI 和显式 CA 的客户端无需读取平台证书。
+- Target 的 `RelayClient` 为注册、心跳、事件流、数据帧和退出请求启用系统根。
 
 ## CLI + Web + Admin API
 
@@ -110,7 +112,7 @@ TLS 信任配置纯本机；不同设备间不通过 sync 广播 CA bundle 或 u
 ### Phase 1：reqwest feature + 双源 builder
 
 - workspace 追加 `rustls-tls-native-roots`。
-- `remote_relay_reqwest_client_builder` 默认 webpki + native。
+- Caller 按需加载系统根，Target 预加载系统根。
 
 ### Phase 2：显式 CA bundle
 

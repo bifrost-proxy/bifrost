@@ -107,6 +107,7 @@ pub fn configure_runtime_targets(
             global_worker_supervisor()
                 .stop_kind(WorkerKind::RemoteInvoke, Duration::from_secs(3))
                 .await;
+            super::remote_execution::stop_all_registered_executions(Duration::from_secs(3)).await;
         });
         return;
     }
@@ -446,6 +447,7 @@ async fn reconcile_runtime_targets() -> Result<(), String> {
         .filter(|relay_url| !desired_urls.contains(*relay_url))
         .cloned()
         .collect::<Vec<_>>();
+    let retiring_last_relay = desired_urls.is_empty() && !stale_urls.is_empty();
     for relay_url in stale_urls {
         let client = {
             let mut clients = ACTIVE_CLIENTS.write();
@@ -456,6 +458,17 @@ async fn reconcile_runtime_targets() -> Result<(), String> {
                 .unregister(client.worker.key(), Duration::from_secs(10))
                 .await;
         }
+    }
+
+    // The main broker owns the pool. Retiring one of several relays must
+    // leave executions for the other relays alone.
+    if retiring_last_relay
+        && Arc::ptr_eq(
+            &desired.reconciliation,
+            &desired_state().read().reconciliation,
+        )
+    {
+        super::remote_execution::stop_all_registered_executions(Duration::from_secs(3)).await;
     }
 
     let state = desired
@@ -746,11 +759,7 @@ async fn handle_worker_frame(
                 )
                 .await;
         }
-        ParentFrame::Shutdown { .. } => {
-            worker.stop();
-            let _ = super::remote_execution::stop_all_registered_executions(Duration::from_secs(2))
-                .await;
-        }
+        ParentFrame::Shutdown { .. } => worker.stop(),
         ParentFrame::Ping { .. } => {}
     }
     Ok(())

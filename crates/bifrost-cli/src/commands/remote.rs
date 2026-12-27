@@ -20,9 +20,9 @@ use bifrost_command::{
     TrafficListArgs, TrafficListDirection,
 };
 use bifrost_core::{
-    apply_remote_relay_headers, is_unknown_ca_tls_error, remote_relay_headers_from_env,
-    remote_relay_reqwest_client_builder, remote_relay_reqwest_client_builder_with_native_certs,
-    remote_relay_uses_native_certs_eagerly, BifrostError, REMOTE_RELAY_HEADERS_ENV,
+    apply_remote_relay_headers, cached_native_certificate_generation, is_unknown_ca_tls_error,
+    remote_relay_client_builder_with_generation, remote_relay_headers_from_env, BifrostError,
+    REMOTE_RELAY_HEADERS_ENV,
 };
 use colored::Colorize;
 use dialoguer::{theme::ColorfulTheme, Select};
@@ -5785,7 +5785,7 @@ const CALLER_HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct CallerHttpState {
     client: reqwest::Client,
-    native_certs_loaded: bool,
+    native_generation: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -5808,28 +5808,32 @@ fn cached_caller_relay_client(
     let validated_url = validate_relay_url(base_url, allow_insecure_http)?;
     let headers_env = std::env::var(REMOTE_RELAY_HEADERS_ENV).ok();
     let key = (validated_url.clone(), allow_insecure_http, headers_env);
-    {
-        let cache = CACHED_CALLER_RELAY_CLIENTS.lock();
-        if let Some(existing) = cache.get(&key) {
-            return Ok(existing.clone());
+    let cached = CACHED_CALLER_RELAY_CLIENTS.lock().get(&key).cloned();
+    if let Some(existing) = cached {
+        let generation = existing.http.read().native_generation;
+        if generation.is_none() || generation == cached_native_certificate_generation() {
+            return Ok(existing);
         }
     }
     let created = CallerRelayClient::try_new(&validated_url, allow_insecure_http)?;
-    let mut cache = CACHED_CALLER_RELAY_CLIENTS.lock();
-    Ok(cache.entry(key).or_insert(created).clone())
+    CACHED_CALLER_RELAY_CLIENTS
+        .lock()
+        .insert(key, created.clone());
+    Ok(created)
 }
 
-fn build_caller_http_client(force_native_certs: bool) -> bifrost_core::Result<reqwest::Client> {
-    let builder = if force_native_certs {
-        remote_relay_reqwest_client_builder_with_native_certs()
-    } else {
-        remote_relay_reqwest_client_builder()
-    };
-    builder
+fn build_caller_http_client(force_native_certs: bool) -> bifrost_core::Result<CallerHttpState> {
+    let (builder, native_generation) =
+        remote_relay_client_builder_with_generation(force_native_certs);
+    let client = builder
         .connect_timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::limited(5))
         .build()
-        .map_err(|e| BifrostError::Network(format!("failed to build caller http client: {e}")))
+        .map_err(|e| BifrostError::Network(format!("failed to build caller http client: {e}")))?;
+    Ok(CallerHttpState {
+        client,
+        native_generation,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6142,7 +6146,6 @@ struct RelayApiResponse<T> {
 impl CallerRelayClient {
     fn try_new(base_url: &str, allow_insecure_http: bool) -> bifrost_core::Result<Self> {
         let validated_url = validate_relay_url(base_url, allow_insecure_http)?;
-        let native_certs_loaded = remote_relay_uses_native_certs_eagerly();
         let client = build_caller_http_client(false)?;
         let relay_headers = remote_relay_headers_from_env().unwrap_or_else(|error| {
             warn!(
@@ -6154,10 +6157,7 @@ impl CallerRelayClient {
         });
 
         Ok(Self {
-            http: Arc::new(parking_lot::RwLock::new(CallerHttpState {
-                client,
-                native_certs_loaded,
-            })),
+            http: Arc::new(parking_lot::RwLock::new(client)),
             base_url: validated_url,
             relay_headers,
         })
@@ -6174,14 +6174,13 @@ impl CallerRelayClient {
 
     fn upgrade_to_native_certs(&self) -> bool {
         let mut state = self.http.write();
-        if state.native_certs_loaded {
+        if state.native_generation.is_some() {
             return false;
         }
         let Ok(upgraded) = build_caller_http_client(true) else {
             return false;
         };
-        state.client = upgraded;
-        state.native_certs_loaded = true;
+        *state = upgraded;
         true
     }
 
@@ -7833,7 +7832,8 @@ async fn run_streaming_dispatch(
     };
     let stderr_sink: Box<dyn std::io::Write + Send> = Box::new(std::io::stderr());
     let verify_digest = !prefs.no_verify_digest;
-    let mut state = CallerStreamState::new(stdout_sink, stderr_sink, verify_digest);
+    let mut state = CallerStreamState::new(stdout_sink, stderr_sink, verify_digest)
+        .with_live_stdout(prefs.output_file.is_none());
 
     let max_reconnects: u32 = 16;
     let mut attempt: u32 = 0;
@@ -11789,11 +11789,19 @@ mod coverage_boost {
         assert!(Arc::ptr_eq(&client_a.http, &client_a_again.http));
         assert!(!Arc::ptr_eq(&client_a.http, &client_b.http));
 
-        // Force native_certs_loaded = false to exercise upgrade_to_native_certs idempotency.
-        client_a.http.write().native_certs_loaded = false;
+        // Force native_generation = None to exercise upgrade_to_native_certs idempotency.
+        client_a.http.write().native_generation = None;
         assert!(client_a.upgrade_to_native_certs());
-        assert!(client_a_again.http.read().native_certs_loaded);
+        assert!(client_a_again.http.read().native_generation.is_some());
         assert!(!client_a.upgrade_to_native_certs());
+        // Simulate a different native trust snapshot, then an expired one.
+        client_a.http.write().native_generation = Some(u64::MAX);
+        let refreshed = cached_caller_relay_client(&client_a.base_url, false).unwrap();
+        assert!(!Arc::ptr_eq(&client_a.http, &refreshed.http));
+        refreshed.upgrade_to_native_certs();
+        bifrost_core::invalidate_native_certificate_cache();
+        let renewed = cached_caller_relay_client(&client_a.base_url, false).unwrap();
+        assert!(!Arc::ptr_eq(&refreshed.http, &renewed.http));
     }
 
     #[tokio::test]
@@ -11934,7 +11942,7 @@ mod coverage_boost {
         let caller = CallerRelayClient::try_new(&format!("https://127.0.0.1:{port}"), false)
             .expect("caller");
         // Ensure lazy initial state so fallback path executes deterministically.
-        caller.http.write().native_certs_loaded = false;
+        caller.http.write().native_generation = None;
 
         // First call fails with UnknownIssuer, upgrades to native certs, and retries once (2 accepts).
         let first_err = caller
@@ -11942,10 +11950,10 @@ mod coverage_boost {
             .await
             .expect_err("untrusted self-signed cert should still fail after native fallback");
         assert!(is_unknown_ca_tls_error(&first_err));
-        assert!(caller.http.read().native_certs_loaded);
+        assert!(caller.http.read().native_generation.is_some());
         assert_eq!(accept_count.load(Ordering::SeqCst), 2);
 
-        // Second call sees native_certs_loaded == true and does NOT retry (3rd accept total).
+        // Second call sees a native generation and does NOT retry (3rd accept total).
         let _second_err = caller
             .send_with_tls_fallback(|http| caller.post_with_client(http, &url))
             .await
@@ -13382,6 +13390,50 @@ mod coverage_boost_v3 {
         )
         .expect("exit subkey");
         let exit_aad = build_call_frame_aad_v3(call_id, 0, FrameDirection::ClientToCaller, "exit");
+        // StreamOnly has no legacy frames. Either terminal event can win the race.
+        let exit = encrypt_call_payload_v3(
+            &serde_json::json!({
+                "exit_code": 0, "total_frames": 0, "stdout_sha256": sha256_hex(b"secret-stream")
+            }),
+            &exit_key,
+            &exit_aad,
+        )
+        .unwrap();
+        for include_late_done in [false, true] {
+            let server = wiremock::MockServer::start().await;
+            let mut body = format!(
+                "event: stream_frame\ndata: {}\n\nevent: exit\ndata: {}\n\n",
+                serde_json::json!({"frame_json": serde_json::to_string(&stdout_env).unwrap()}),
+                serde_json::json!({"exit_encrypted": exit}),
+            );
+            if include_late_done {
+                body.push_str(&format!(
+                    "event: stream_frame\ndata: {}\n\n",
+                    serde_json::json!({"frame_json": serde_json::to_string(&done_env).unwrap()})
+                ));
+            }
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"),
+                )
+                .mount(&server)
+                .await;
+            let mut stdout = Vec::new();
+            let mut state = CallerStreamState::new(&mut stdout, Vec::new(), true);
+            let outcome = CallerRelayClient::new(&server.uri())
+                .subscribe_call_events_streaming(call_id, "tok", &transport, &mut state, None, 5)
+                .await
+                .unwrap();
+            assert!(matches!(
+                outcome,
+                StreamingSubscriptionOutcome::Completed {
+                    exit_code: 0,
+                    digest_ok: true,
+                    ..
+                }
+            ));
+            assert_eq!(stdout, b"secret-stream");
+        }
         let exit_enc = encrypt_call_payload_v3(
             &EncryptedExitPayload {
                 exit_code: -2,

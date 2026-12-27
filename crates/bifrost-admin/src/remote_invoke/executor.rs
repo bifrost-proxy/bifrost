@@ -324,7 +324,9 @@ enum SearchServiceEvent {
 
 impl RemoteInvokeExecutor {
     pub fn new(admin_host: &str, admin_port: u16) -> Self {
+        // This executor only constructs plain HTTP Admin URLs.
         let http = direct_reqwest_client_builder()
+            .tls_built_in_native_certs(false)
             .connect_timeout(std::time::Duration::from_secs(5))
             .timeout(std::time::Duration::from_secs(REQUEST_TIMEOUT_SECS))
             .build()

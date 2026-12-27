@@ -117,7 +117,7 @@ async fn handle_workers_with_supervisor<B>(
                 affected = affected.saturating_add(
                     crate::im_gateway::external_cli::stop_all_worker_sessions().await,
                 );
-            } else if kind == WorkerKind::RemoteExecution {
+            } else if matches!(kind, WorkerKind::RemoteExecution | WorkerKind::RemoteInvoke) {
                 affected = affected.saturating_add(
                     crate::worker_runtime::remote_execution::stop_all_registered_executions(
                         Duration::from_secs(5),

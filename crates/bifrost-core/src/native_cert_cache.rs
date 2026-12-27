@@ -59,6 +59,7 @@ impl NativeCertCache {
         self.get_with_generation().0
     }
 
+    #[cfg(test)]
     fn get_cached(&self) -> Option<Arc<[Vec<u8>]>> {
         self.fresh_snapshot(Instant::now()).map(|(certs, _)| certs)
     }
@@ -156,6 +157,16 @@ pub fn native_certificates_der() -> Arc<[Vec<u8>]> {
     NATIVE_CERT_CACHE.get()
 }
 
+pub(crate) fn cached_native_snapshot() -> Option<(Arc<[Vec<u8>]>, u64)> {
+    NATIVE_CERT_CACHE.fresh_snapshot(Instant::now())
+}
+
+/// Check a client built from native roots without loading the platform trust store.
+pub fn cached_native_certificate_generation() -> Option<u64> {
+    cached_native_snapshot().map(|(_, generation)| generation)
+}
+
+#[cfg(test)]
 pub(crate) fn cached_native_certificates_der() -> Option<Arc<[Vec<u8>]>> {
     NATIVE_CERT_CACHE.get_cached()
 }

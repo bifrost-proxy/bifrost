@@ -44,6 +44,7 @@ pub struct CallerStreamState<W: Write, E: Write> {
     stdout_hash: Context,
     stderr_hash: Context,
     verify_digest: bool,
+    flush_stdout_chunks: bool,
     done_seen: bool,
     exit_code: Option<i32>,
 }
@@ -129,9 +130,16 @@ impl<W: Write, E: Write> CallerStreamState<W, E> {
             stdout_hash: Context::new(&SHA256),
             stderr_hash: Context::new(&SHA256),
             verify_digest,
+            flush_stdout_chunks: false,
             done_seen: false,
             exit_code: None,
         }
+    }
+
+    /// Deliver partial lines to stdout immediately. File sinks stay buffered.
+    pub fn with_live_stdout(mut self, live: bool) -> Self {
+        self.flush_stdout_chunks = live;
+        self
     }
 
     /// Resume from a known prefix: the caller already has bytes
@@ -295,6 +303,9 @@ impl<W: Write, E: Write> CallerStreamState<W, E> {
                 let to_write = &bytes[start..start + keep as usize];
                 self.stdout_hash.update(to_write);
                 self.stdout_sink.write_all(to_write)?;
+                if self.flush_stdout_chunks {
+                    self.stdout_sink.flush()?;
+                }
                 self.stdout_head = accept_from + keep;
                 Ok(())
             }
@@ -535,6 +546,21 @@ mod tests {
                 assert_eq!(expected, 3);
             }
             other => panic!("expected OffsetAhead, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn live_stdout_flushes_partial_lines_before_done_but_files_stay_buffered() {
+        for live in [true, false] {
+            let sink = std::io::BufWriter::new(Vec::new());
+            let mut state = CallerStreamState::new(sink, Vec::new(), true).with_live_stdout(live);
+            state.feed(&stdout_frame(0, b"partial")).unwrap();
+            assert_eq!(
+                state.stdout_sink.get_ref().as_slice(),
+                if live { &b"partial"[..] } else { &[] }
+            );
+            state.finish().unwrap();
+            assert_eq!(state.stdout_sink.get_ref(), b"partial");
         }
     }
 

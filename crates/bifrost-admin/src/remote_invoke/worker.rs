@@ -11444,7 +11444,6 @@ mod coverage_boost {
         );
 
         // 2) P0-1 + P0-4: StreamOnly sends ONLY /stream-frame (data + done) + /exit (zero /frame) without 100ms sleep.
-        let started_stream_only = std::time::Instant::now();
         let cmd_stream_only = RemoteCommand {
             kind: CommandKind::QueryReadonly,
             command: "status".to_string(),
@@ -11473,20 +11472,37 @@ mod coverage_boost {
                 "command_encrypted": enc_stream_only,
             }))
             .await;
-        for _ in 0..100 {
-            if records
-                .lock()
-                .iter()
-                .any(|(p, _)| p.contains("call-stream-only/exit"))
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+        // Keep the mock relay and worker runnable without advancing Tokio timers.
+        // The first upload must not depend on the legacy 100 ms delivery delay.
+        tokio::time::pause();
+        let start = std::time::Instant::now();
+        while !records
+            .lock()
+            .iter()
+            .any(|(p, _)| p.contains("call-stream-only/stream-frame"))
+        {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "stream upload waited for a timer"
+            );
+            tokio::task::yield_now().await;
         }
-        let stream_only_elapsed = started_stream_only.elapsed();
-        assert!(
-            stream_only_elapsed < Duration::from_secs(2),
-            "StreamOnly call should finish promptly without 100ms sleep (elapsed={stream_only_elapsed:?})"
+        tokio::time::resume();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while worker.active_calls.read().contains_key("call-stream-only") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("stream-only call did not complete");
+        let expected = sha256_hex(br#"{"status":"ok"}"#);
+        assert_eq!(
+            worker
+                .get_call("call-stream-only")
+                .unwrap()
+                .stdout_digest
+                .as_ref(),
+            Some(&expected)
         );
         let stream_only_legacy = records
             .lock()
@@ -11547,11 +11563,8 @@ mod coverage_boost {
             let exit_stdout_sha = exit_decoded["stdout_sha256"]
                 .as_str()
                 .expect("stream-only exit stdout_sha256");
-            assert_ne!(
-                exit_stdout_sha,
-                sha256_hex(b""),
-                "StreamOnly exit_encrypted must carry real streamed stdout SHA-256"
-            );
+            assert_eq!(exit_stdout_sha, expected);
+            assert_eq!(exit_decoded["total_frames"], 0);
         }
 
         // 3) Frame upload failure in FrameOnly mode propagates as exit_code -1.
