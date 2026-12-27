@@ -12,7 +12,7 @@ import time
 import urllib.request
 import uuid
 
-from test_sing_box_encrypted import ROOT, HOST, bifrost, free_port, running, probe
+from test_sing_box_encrypted import ROOT, HOST, bifrost, free_port, running, running_profile, probe
 from test_udp_tunnels import pair
 
 PROTOCOLS = ["tuic", "hysteria2", "wireguard", "trojan", "ss"]
@@ -87,7 +87,7 @@ def test_protocol(folder, sb, admin, protocol):
                 probe(socks, udp, True, "IPv4", False, ipv4_target="192.0.2.33")
         cfg["route"]["final"] = "gateway"
     cfg_path.write_text(json.dumps(cfg))
-    with running(folder, [sb, "run", "-c", cfg_path], socks):
+    with running_profile(folder, [sb, "run", "-c", cfg_path], socks, protocol):
         for udp in (False, True):
             # Trojan and SS return the actual source address after a host rewrite.
             target = HOST if udp and protocol in ("ss", "trojan") else "192.0.2.33"
@@ -158,7 +158,7 @@ def test_existing(folder, sb, admin):
             cfg["route"].update(rules=[], auto_detect_interface=False, final="gateway")
             del cfg["experimental"]
             path.write_text(json.dumps(cfg))
-            with running(folder, [sb, "run", "-c", path], socks):
+            with running_profile(folder, [sb, "run", "-c", path], socks, protocol):
                 probe(socks, False, False, "IPv4", False, ipv4_target="192.0.2.33")
             print("PASS", protocol, "startup export, authenticated rule retrieval and echo", flush=True)
         assert api(admin)["revision"] == state["revision"]

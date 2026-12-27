@@ -69,3 +69,14 @@ OS, phone, public-WAN or SG testing. Record actual results, hardware, configs
 5. In HA mode, reject private proxy-only export/binding. Mixed profiles
    route private CIDR over WireGuard. Record observed limitations, including
    that already queued data in reliable transports cannot be recalled.
+
+The pinned stock sing-box 1.14.11 SS2022 profile initializer has exhibited
+an intermittent `bad request salt` startup error. The exact dependency
+sing-shadowsocks2 5a07ac6276e6 assigns the request salt after writing the
+initial request, while the concurrent read checks the response salt; this
+is a plausible client-side race, not yet proven for every occurrence.
+The test logs that first-attempt failure and allows exactly one new-client
+startup for this specific error. TCP/UDP, ACL, credential and data probes
+are not retried. Record first-attempt reliability separately; an eventual
+test pass does not establish that this client never encounters the race.
+Bifrost's server-side salt-echo regression remains mandatory.

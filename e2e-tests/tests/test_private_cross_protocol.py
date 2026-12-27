@@ -20,7 +20,7 @@ import uuid
 
 from test_policy_devices import api, listeners, verify_file
 from test_sing_box_encrypted import (
-    ROOT, HOST, bifrost, free_port, probe, read_exact, running,
+    ROOT, HOST, bifrost, free_port, probe, read_exact, running, running_profile,
 )
 from test_udp_tunnels import pair
 
@@ -233,7 +233,7 @@ def test_proxy(folder, sb, admin, protocol, identity, canonical, destination, al
     write_config(cfg_path, cfg)
     check_config(sb, cfg_path)
     command = [sb, "run", "-c", cfg_path]
-    with diagnosed(f"{protocol} client", running(folder, command, socks)):
+    with diagnosed(f"{protocol} client", running_profile(folder, command, socks, protocol)):
         for udp in (False, True):
             private_probe(socks, B_IP, allowed, udp)
             private_probe(socks, destination, allowed, udp)
@@ -245,14 +245,14 @@ def test_proxy(folder, sb, admin, protocol, identity, canonical, destination, al
     # Run the already-exported private-routing profile again. This credential
     # still authenticates for ordinary internet traffic, but must not reach
     # either private destination after its canonical-device binding is removed.
-    with diagnosed(f"{protocol} client", running(folder, command, socks)):
+    with diagnosed(f"{protocol} client", running_profile(folder, command, socks, protocol)):
         for udp in (False, True):
             private_probe(socks, B_IP, allowed, udp, reject=True)
             public_target = HOST if udp and protocol in ("ss", "trojan") else "192.0.2.33"
             probe(socks, udp, False, "IPv4", False, ipv4_target=public_target)
 
     change("bind_private", id=identity, private_id=canonical)
-    with diagnosed(f"{protocol} client", running(folder, command, socks)):
+    with diagnosed(f"{protocol} client", running_profile(folder, command, socks, protocol)):
         private_probe(socks, B_IP, allowed)
         change("rotate", id=identity)
         for udp in (False, True):
@@ -264,7 +264,7 @@ def test_proxy(folder, sb, admin, protocol, identity, canonical, destination, al
     cfg["outbounds"] = fresh["outbounds"]
     write_config(cfg_path, cfg)
     check_config(sb, cfg_path)
-    with diagnosed(f"{protocol} client", running(folder, command, socks)):
+    with diagnosed(f"{protocol} client", running_profile(folder, command, socks, protocol)):
         for udp in (False, True):
             private_probe(socks, B_IP, allowed, udp)
     print("PASS", protocol, "official client, private IP/DNS TCP/UDP, ACL, unbind, rotate, public relay", flush=True)
