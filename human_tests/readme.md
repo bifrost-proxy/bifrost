@@ -126,7 +126,7 @@
 | [desktop-install-docs.md](./desktop-install-docs.md) | Desktop Install Docs / Homepage Apps | 7 | README、安装手册和官网首页桌面端安装路径；首页 Apps tab 与安装手册直接解析 latest release 下载 macOS/Windows 安装包；部署边界与发布产物同步；CI shell 缺少 ripgrep 时站点同步 E2E 仍可执行 |
 | [desktop-open-requests.md](./desktop-open-requests.md) | 桌面端 Open Request | 10 | Tray Open Traffic/Rules/Settings 优先打开桌面端 App 并跳转对应路由，未安装 App 时回退 Web UI，`bifrost://` 协议严格单实例转发，`.bifrost` 文件关联打开后支持抓包查看与 rules 导入，导入/导出/预览统一带 Admin CSRF，导入前预览确认，桌面壳 OpenURL 外部链接打开且同源 hash 不外跳，以及配置/依赖/单测契约与 macOS CI 冷缓存超时回归 |
 | [desktop-launcher-startup.md](./desktop-launcher-startup.md) | macOS 桌面端启动页 | 14 | 单窗口全尺寸启动页、虚拟水平进度条节奏、暗色/亮色背景风格匹配、fade-only handoff、正常启动不闪退、sidecar 失败快速进入恢复界面、启动 deadline、stale backend stop 失败保护、watchdog/手动重试/端口切换 fail-closed、诊断 session/phase 关联、并发日志原子性、正式 App 并存隔离测试、marker 缺失时复用首选端口健康 Bifrost、陌生 Core 恢复隔离，以及 macOS 发布包目标架构门禁 |
-| [macos-desktop-titlebar.md](./macos-desktop-titlebar.md) | macOS 桌面端标题栏融合 | 4 | Tauri 桌面端标题栏与 UI 融合、左侧菜单区域拖拽移动窗口、暗色/亮色主题截图，以及 CLI Web UI 隔离 |
+| [macos-desktop-titlebar.md](./macos-desktop-titlebar.md) | macOS 桌面端标题栏融合 | 7 | 顶栏、侧栏空白与 Toolbox 标题拖拽，亮暗背景连续、控件交互与 CLI Web UI 隔离 |
 | [webui-ai-module-hub.md](./webui-ai-module-hub.md) | WebUI AI 能力中心 | 8 | AI 四卡首页、ASR/IM/Agent/运行记录独立详情路由与返回导航、运行记录摘要白名单、隔离 IM Worker 运行态和禁止下钻、桌面/窄屏响应式、亮色/暗色主题、旧聊天与详情链接收口、旧 ASR 深链状态保留 |
 | [webui-ai-skill-assistant.md](./webui-ai-skill-assistant.md) | WebUI AI Skill Assistant | 6 | 底部状态栏版本号旁边的 Skill 引导入口、点击后在入口上方弹出安装浮层、移除旧右下角悬浮气泡、安装命令复制、仓库 SKILL.md 链接、亮色/暗色主题验证 |
 | [webui-static-assets.md](./webui-static-assets.md) | WebUI Static Assets | 3 | WebUI 静态资源 gzip 嵌入发布、gzip 客户端直接接收压缩响应、非 gzip 客户端升级提示、SPA 深链 fallback |

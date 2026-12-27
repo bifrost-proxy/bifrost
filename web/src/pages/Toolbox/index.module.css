@@ -1,6 +1,5 @@
 /* Palette & architectural backdrop aligned directly with https://bifrost-proxy.github.io */
 .page {
-  --tb-bg: #f7f8f4;
   --tb-bg-elev: #ffffff;
   --tb-surface: rgba(255, 255, 255, 0.84);
   --tb-surface-hover: rgba(255, 255, 255, 0.96);
@@ -9,7 +8,6 @@
   --tb-muted-soft: #798782;
   --tb-line: #dce4df;
   --tb-line-dashed: rgba(17, 24, 22, 0.1);
-  --tb-grid-line: rgba(17, 24, 22, 0.045);
   --tb-teal: #13a58f;
   --tb-teal-soft: rgba(19, 165, 143, 0.12);
   --tb-blue: #3578e5;
@@ -25,9 +23,6 @@
   --tb-card-shadow-hover:
     0 18px 42px rgba(18, 34, 30, 0.12),
     0 2px 10px rgba(17, 24, 22, 0.06);
-  --tb-vignette:
-    radial-gradient(circle at 74% 42%, transparent 22%, rgba(247, 248, 244, 0.86) 92%),
-    linear-gradient(180deg, transparent 74%, #f7f8f4 100%);
 
   position: relative;
   height: 100%;
@@ -36,13 +31,11 @@
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  background: var(--tb-bg);
   color: var(--tb-ink);
   isolation: isolate;
 }
 
 .page[data-theme="dark"] {
-  --tb-bg: #070c0a;
   --tb-bg-elev: #0e1512;
   --tb-surface: rgba(16, 25, 21, 0.78);
   --tb-surface-hover: rgba(20, 32, 27, 0.92);
@@ -51,7 +44,6 @@
   --tb-muted-soft: #6f867d;
   --tb-line: rgba(197, 210, 203, 0.14);
   --tb-line-dashed: rgba(197, 210, 203, 0.13);
-  --tb-grid-line: rgba(46, 230, 200, 0.055);
   --tb-teal: #2ee6c8;
   --tb-teal-soft: rgba(46, 230, 200, 0.14);
   --tb-blue: #5ea2ff;
@@ -67,55 +59,6 @@
   --tb-card-shadow-hover:
     0 22px 54px rgba(0, 0, 0, 0.5),
     inset 0 1px 0 rgba(255, 255, 255, 0.08);
-  --tb-vignette:
-    radial-gradient(circle at 74% 42%, transparent 18%, rgba(7, 12, 10, 0.88) 92%),
-    linear-gradient(180deg, transparent 74%, #070c0a 100%);
-}
-
-/* Layer 0-2: Homepage-parity 48px architectural grid + 3D Bifrost Prism canvas + vignette */
-.backdrop {
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  overflow: hidden;
-  z-index: 0;
-}
-
-.ambientGrid {
-  position: absolute;
-  inset: 0;
-  background-image:
-    linear-gradient(to right, var(--tb-grid-line) 1px, transparent 1px),
-    linear-gradient(to bottom, var(--tb-grid-line) 1px, transparent 1px);
-  background-size: 48px 48px;
-  mask-image: radial-gradient(
-    ellipse 82% 68% at 50% 18%,
-    #000 30%,
-    transparent 100%
-  );
-  -webkit-mask-image: radial-gradient(
-    ellipse 82% 68% at 50% 18%,
-    #000 30%,
-    transparent 100%
-  );
-}
-
-.prismCanvas {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  display: block;
-  pointer-events: none;
-  z-index: 1;
-}
-
-.vignette {
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  background: var(--tb-vignette);
-  z-index: 2;
 }
 
 .scrollArea {

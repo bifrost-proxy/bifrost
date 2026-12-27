@@ -419,6 +419,9 @@ test("6-tab sidebar, Toolbox hub with ion hover, Observe views, and slim 5-tab S
   await page.goto("/_bifrost/toolbox");
   await expect(page.getByTestId("toolbox-page")).toBeVisible();
 
+  await expect(page.locator("[data-tauri-drag-region]")).toHaveCount(0);
+  await expect(page.getByTestId("desktop-window-control-spacer")).toHaveCount(0);
+
   // Verify exact 6 primary sidebar tabs
   const navLabels = await page
     .getByTestId("app-sidebar-nav-item")
@@ -468,6 +471,7 @@ test("6-tab sidebar, Toolbox hub with ion hover, Observe views, and slim 5-tab S
   await page.getByTestId("toolbox-card-values").click();
   await expect(page).toHaveURL(/\/_bifrost\/values$/);
   await expect(page.getByTestId("toolbox-breadcrumb")).toBeVisible();
+  await expect(page.getByTestId("toolbox-prism-canvas")).toHaveCount(0);
   await expect(
     page.locator('[data-testid="app-sidebar-nav-item"][data-nav-label="Toolbox"]'),
   ).toHaveAttribute("aria-current", "page");

@@ -1,16 +1,13 @@
-import {
-  forwardRef,
-  useEffect,
-  useImperativeHandle,
-  useRef,
-} from "react";
-import type { ToolboxAccent } from "./toolboxData";
+import { forwardRef, useEffect, useImperativeHandle, useRef } from "react";
+import { isMacDesktopShell } from "../../runtime";
 import styles from "./index.module.css";
+
+export type PrismAccent = "teal" | "blue" | "amber";
 
 export interface PrismBackdropHandle {
   setPointerRatio: (nx: number, ny: number) => void;
   resetPointer: () => void;
-  setAccent: (accent: ToolboxAccent) => void;
+  setAccent: (accent: PrismAccent) => void;
 }
 
 interface PrismBackdropCanvasProps {
@@ -127,7 +124,7 @@ const PrismBackdropCanvas = forwardRef<
   const reducedMotionRef = useRef(prefersReducedMotion());
   const targetYawRef = useRef(0);
   const targetPitchRef = useRef(0);
-  const accentRef = useRef<ToolboxAccent>("teal");
+  const accentRef = useRef<PrismAccent>("teal");
   const pulseRef = useRef(0);
   const redrawStaticRef = useRef<(() => void) | null>(null);
 
@@ -150,7 +147,7 @@ const PrismBackdropCanvas = forwardRef<
         targetYawRef.current = 0;
         targetPitchRef.current = 0;
       },
-      setAccent(accent: ToolboxAccent) {
+      setAccent(accent: PrismAccent) {
         if (accentRef.current !== accent) {
           accentRef.current = accent;
           pulseRef.current = 0.85;
@@ -253,7 +250,10 @@ const PrismBackdropCanvas = forwardRef<
         0,
         `${accentColor}${(pal.glowAlpha + pulseRef.current * 0.12).toFixed(3)})`,
       );
-      halo.addColorStop(0.52, `${pal.blue}${(pal.glowAlpha * 0.36).toFixed(3)})`);
+      halo.addColorStop(
+        0.52,
+        `${pal.blue}${(pal.glowAlpha * 0.36).toFixed(3)})`,
+      );
       halo.addColorStop(1, "rgba(0,0,0,0)");
       ctx.fillStyle = halo;
       ctx.fillRect(0, 0, width, height);
@@ -338,7 +338,14 @@ const PrismBackdropCanvas = forwardRef<
         ctx.restore();
       };
 
-      drawRing(1.78, 1.14, 0.34, t * 0.18, `${pal.teal}${pal.ringAlpha})`, false);
+      drawRing(
+        1.78,
+        1.14,
+        0.34,
+        t * 0.18,
+        `${pal.teal}${pal.ringAlpha})`,
+        false,
+      );
       drawRing(
         2.16,
         -1.04,
@@ -448,12 +455,18 @@ const PrismBackdropCanvas = forwardRef<
       }
     };
 
+    // Keep the full-window Retina canvas from redrawing at ProMotion rates.
+    const minInterval = isMacDesktopShell() ? 1000 / 30 - 1 : 0;
+    let lastFrame = -Infinity;
     const tick = (now: number) => {
       if (document.hidden || reducedMotionRef.current) {
         stopLoop();
         return;
       }
-      renderFrame(now, true);
+      if (now - lastFrame >= minInterval) {
+        lastFrame = now;
+        renderFrame(now, true);
+      }
       rafId = window.requestAnimationFrame(tick);
     };
 
