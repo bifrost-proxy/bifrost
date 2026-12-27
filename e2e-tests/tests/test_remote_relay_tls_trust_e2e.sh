@@ -103,6 +103,7 @@ EOF
         -in "$cert_dir/server.csr" \
         -CA "$cert_dir/ca.pem" \
         -CAkey "$cert_dir/ca.key" \
+        -CAserial "$cert_dir/ca.srl" \
         -CAcreateserial \
         -out "$cert_dir/server.pem" \
         -days 1 \
@@ -142,6 +143,9 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        if self.path == "/_bifrost/api/auth/status":
+            self._write_json(200, {"remote_access_enabled": True})
+            return
         if self.path == "/healthz":
             self._write_json(200, {"ok": True})
             return
@@ -175,6 +179,9 @@ class Handler(BaseHTTPRequestHandler):
         self._write_json(404, {"code": 404, "message": "not_found", "data": None})
 
     def do_POST(self):
+        if self.path == "/_bifrost/api/auth/login":
+            self._write_json(200, {"username": "admin", "token": "fixture", "expires_at": "2099-01-01T00:00:00Z"})
+            return
         if self.path == "/v5/remote-invoke/grants/claim":
             self._write_json(
                 200,
@@ -357,6 +364,17 @@ fi
 assert_body_contains "Connected! Authorization granted" "$UNSAFE_OUTPUT" "unsafe remote relay should connect successfully" || exit 1
 assert_connections_file_has "$UNSAFE_DIR" "$RELAY_URL"
 assert_connections_file_has "$UNSAFE_DIR" "client-tls-123456"
+
+log "Case 4: direct HTTPS Admin login keeps native trust independent of Relay fallback"
+ADMIN_DIR="$TEST_ROOT/admin"
+mkdir -p "$ADMIN_DIR"
+BIFROST_DATA_DIR="$ADMIN_DIR" "$BIFROST_BIN" client target add tls-admin --url "$RELAY_URL" || exit 1
+ADMIN_OUTPUT="$(printf '%s\n' fixture | SSL_CERT_FILE="$CERT_DIR/ca.pem" BIFROST_DATA_DIR="$ADMIN_DIR" \
+    "$BIFROST_BIN" client target login tls-admin --username admin --password-stdin 2>&1)" || {
+    echo "$ADMIN_OUTPUT" >&2
+    exit 1
+}
+assert_body_contains "Logged in to 'tls-admin'" "$ADMIN_OUTPUT" "Admin login trusts a native CA file" || exit 1
 
 if [[ "$FAILED_ASSERTIONS" -gt 0 ]]; then
     exit 1

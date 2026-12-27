@@ -148,7 +148,8 @@ start_local_relay() {
     RELAY_PORT="$(pick_free_port)"
     RELAY_LOG="$(mktemp)"
     local relay_data_dir
-    relay_data_dir="$(mktemp -d)"
+    relay_data_dir="$WORK_DIR/relay"
+    mkdir -p "$relay_data_dir"
     local relay_exec
     relay_exec="$(sync_server_exec "$SYNC_SERVER_DIR")"
 
@@ -378,7 +379,6 @@ wait_for_stream_marker_while_running() {
     local log_file="$1"
     local marker="$2"
     local pid="$3"
-    local message="$4"
 
     for _ in $(seq 1 25); do
         if grep -q "$marker" "$log_file" 2>/dev/null; then
@@ -445,15 +445,12 @@ run_shell_text_streaming_case() {
         BIFROST_DATA_DIR="$CALLER_DATA_DIR" exec "$BIFROST_BIN" remote exec \
             --relay-url "$RELAY_URL" \
             --client-id "$CLIENT_INSTANCE_SHORT" \
-            --shell-text "printf shell-one; /bin/sleep 1; printf shell-two"
+            --stream --shell-text "printf shell-one; /bin/sleep 1; printf shell-two"
     ) >"$shell_log" 2>&1 &
     shell_pid=$!
 
     stream_status=0
-    if ! wait_for_stream_marker_while_running "$shell_log" "shell-one" "$shell_pid" \
-        "shell_text first chunk should stream before command exit"; then
-        stream_status=$?
-    fi
+    wait_for_stream_marker_while_running "$shell_log" "shell-one" "$shell_pid" || stream_status=$?
 
     if wait "$shell_pid"; then
         shell_exit=0
@@ -499,10 +496,7 @@ run_argv_streaming_case() {
     argv_pid=$!
 
     stream_status=0
-    if ! wait_for_stream_marker_while_running "$argv_log" "argv-one" "$argv_pid" \
-        "argv_exec first chunk should stream before command exit"; then
-        stream_status=$?
-    fi
+    wait_for_stream_marker_while_running "$argv_log" "argv-one" "$argv_pid" || stream_status=$?
 
     if wait "$argv_pid"; then
         argv_exit=0
@@ -675,6 +669,25 @@ run_live_policy_case() {
     assert_equals "$GRANT_ID" "$(wait_for_target_grant_id 5)" "grant ID remains unchanged" || return 1
 }
 
+run_worker_shutdown_case() {
+    # Match only children of this test daemon, even on machines running other instances.
+    local pid
+    pid="$(ps -axo ppid=,pid=,command= | awk -v parent="$ADMIN_CLIENT_BIFROST_PID" \
+        '$1 == parent && /auxiliary-worker --kind remote_execution/ {print $2}')"
+    if [[ ! "$pid" =~ ^[0-9]+$ ]]; then
+        _log_fail "successful shell commands leave a warm execution worker" "one PID" "$pid"
+        return 1
+    fi
+    _log_pass "successful shell commands leave a warm execution worker"
+    http_post_json "${CLIENT_ADMIN_URL}/api/workers/remote_invoke/stop" '{}'
+    assert_status "200" "$HTTP_STATUS" "stop Remote Invoke through the main daemon" || return 1
+    if kill -0 "$pid" 2>/dev/null; then
+        _log_fail "execution worker should stop before the idle TTL" "stopped" "$pid still running"
+        return 1
+    fi
+    _log_pass "Remote Invoke shutdown reaped the warm execution worker"
+}
+
 cleanup() {
     if [[ -n "${CALLER_CONNECT_PID:-}" ]] && kill -0 "$CALLER_CONNECT_PID" 2>/dev/null; then
         kill "$CALLER_CONNECT_PID" 2>/dev/null || true
@@ -731,6 +744,9 @@ EOF
     run_stdin_first_frame_case
     run_shell_text_context_case
     run_live_policy_case
+    if [[ "$(uname -s)" =~ ^(Linux|Darwin)$ && "${BIFROST_REMOTE_INVOKE_EXECUTION_MODE:-worker}" == worker ]]; then
+        run_worker_shutdown_case
+    fi
 
     print_test_summary
 }

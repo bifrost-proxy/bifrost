@@ -63,6 +63,7 @@ pub async fn shutdown_all_workers() {
     global_worker_supervisor()
         .stop_all(std::time::Duration::from_secs(5))
         .await;
+    remote_execution::stop_all_registered_executions(std::time::Duration::from_secs(5)).await;
 }
 pub async fn worker_snapshots() -> Vec<ManagedWorkerSnapshot> {
     global_worker_supervisor().snapshots().await

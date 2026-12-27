@@ -51,10 +51,11 @@ use super::types::{
     CallStatus, CallSubkeyPurpose, CallerInfo, ClientCallExitRequest, ClientCallFrameRequest,
     ClientCallStreamFrameRequest, ClientHeartbeatRequest, ClientRegistrationChallengeRequest,
     ClientRegistrationRequest, CommandKind, CommandSummary, DiscoverySession, EncryptedEnvelope,
-    EncryptedPayload, FileAccessScope, FrameDirection, GrantDecision, GrantDecisionRequest,
-    GrantInfo, GrantMode, GrantScope, GrantStatus, PairingRequest, PublishPairCodeRequest,
-    RemoteCommand, RemoteInvokeConfig, SshConnectEvent, SshConnectResultRequest,
-    SshConnectResultStatus, StreamFrame, UpdateGrantRequest, WorkerState, EPHEMERAL_SIG_MAX_AGE_MS,
+    EncryptedPayload, FileAccessScope, FrameDeliveryMode, FrameDirection, GrantDecision,
+    GrantDecisionRequest, GrantInfo, GrantMode, GrantScope, GrantStatus, PairingRequest,
+    PublishPairCodeRequest, RemoteCommand, RemoteInvokeConfig, SshConnectEvent,
+    SshConnectResultRequest, SshConnectResultStatus, StreamFrame, UpdateGrantRequest, WorkerState,
+    EPHEMERAL_SIG_MAX_AGE_MS,
 };
 use crate::state::SharedAdminState;
 
@@ -63,6 +64,66 @@ use super::audit_log::{worker_failed, worker_opened, worker_policy_denied, worke
 const HEARTBEAT_INTERVAL_SECS: u64 = 25;
 const SSE_IDLE_TIMEOUT_MULTIPLIER: u64 = 3;
 const INITIAL_RECONNECT_DELAY_MS: u64 = 1000;
+const MAX_CONCURRENT_FRAME_UPLOADS: usize = 4;
+
+struct FrameEmitContext<'a> {
+    relay_client: &'a RelayClient,
+    grant_crypto: &'a GrantCryptoMaterial,
+    call_id: &'a str,
+    call_nonce: &'a str,
+    instance_id: &'a str,
+}
+
+fn frame_upload_concurrency(mode: FrameDeliveryMode) -> usize {
+    match mode {
+        FrameDeliveryMode::FrameOnly => MAX_CONCURRENT_FRAME_UPLOADS,
+        FrameDeliveryMode::StreamOnly | FrameDeliveryMode::Dual => 1,
+    }
+}
+
+fn map_frame_upload_join(
+    joined: std::result::Result<Result<()>, tokio::task::JoinError>,
+) -> Result<()> {
+    match joined {
+        Ok(res) => res,
+        Err(join_err) if join_err.is_cancelled() => Ok(()),
+        Err(join_err) => Err(BifrostError::Network(format!(
+            "frame upload task failed: {join_err}"
+        ))),
+    }
+}
+
+async fn drain_completed_frame_uploads(
+    upload_tasks: &tokio::sync::Mutex<tokio::task::JoinSet<Result<()>>>,
+) -> Result<()> {
+    let mut tasks = upload_tasks.lock().await;
+    while let Some(joined) = tasks.try_join_next() {
+        if let Err(err) = map_frame_upload_join(joined) {
+            tasks.abort_all();
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+async fn finish_frame_uploads(
+    upload_tasks: &tokio::sync::Mutex<tokio::task::JoinSet<Result<()>>>,
+) -> Result<()> {
+    let mut tasks = upload_tasks.lock().await;
+    let mut first_err: Option<BifrostError> = None;
+    while let Some(joined) = tasks.join_next().await {
+        if let Err(err) = map_frame_upload_join(joined) {
+            if first_err.is_none() {
+                first_err = Some(err);
+                tasks.abort_all();
+            }
+        }
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
 const MAX_RECONNECT_DELAY_MS: u64 = 60000;
 const PAIR_CODE_DIGITS: u32 = 6;
 const PAIR_CODE_REFRESH_CHECK_SECS: u64 = 5;
@@ -3533,6 +3594,7 @@ impl RemoteInvokeWorker {
                 login: command.login,
                 pty: command.pty.clone(),
                 output_mode: command.output_mode,
+                stream_mode: None,
                 grant_id: None,
                 caller_fingerprint: None,
                 ssh_fingerprint: None,
@@ -3585,8 +3647,6 @@ impl RemoteInvokeWorker {
         let call_nonce_for_task = caller_call_nonce.clone();
 
         let task = tokio::spawn(async move {
-            // Give caller-initiated cancel a short window to arrive before we begin execution.
-            tokio::time::sleep(Duration::from_millis(100)).await;
             if active_call_for_task.is_cancelled() {
                 info!(call_id = %cid, "skip execution because call was cancelled before start");
                 active_calls.write().remove(&cid);
@@ -3594,6 +3654,21 @@ impl RemoteInvokeWorker {
             }
 
             let start = std::time::Instant::now();
+            let delivery_mode = command.stream_mode.unwrap_or(FrameDeliveryMode::Dual);
+            let emit_legacy_frame = matches!(
+                delivery_mode,
+                FrameDeliveryMode::Dual | FrameDeliveryMode::FrameOnly
+            );
+            let emit_stream_frame = matches!(
+                delivery_mode,
+                FrameDeliveryMode::Dual | FrameDeliveryMode::StreamOnly
+            );
+            let upload_concurrency = frame_upload_concurrency(delivery_mode);
+            let upload_semaphore = Arc::new(tokio::sync::Semaphore::new(upload_concurrency));
+            let upload_tasks = Arc::new(tokio::sync::Mutex::new(
+                tokio::task::JoinSet::<Result<()>>::new(),
+            ));
+
             let mut next_seq = 1u64;
             // PR B: track absolute stdout byte offset so encrypted stream_frame
             // emission carries the real head.
@@ -3606,115 +3681,135 @@ impl RemoteInvokeWorker {
             // PR #4c-2: register a session in the global ring so tee/resume can work.
             let _session_registered = session_ring::register_session_str(&cid);
 
-            let result = Box::pin(
-                executor.execute_with_stdout_sink(&command, stdin_rx, |chunk| {
-                    let relay_client = Arc::clone(&relay_client);
-                    let cid = cid.clone();
-                    let call_nonce = call_nonce_for_task.clone();
-                    let instance_id = instance_id.clone();
-                    let grant_crypto = grant_crypto.clone();
-                    let seq = next_seq;
-                    next_seq += 1;
-                    let offset_for_stream = next_stdout_offset;
-                    next_stdout_offset = next_stdout_offset.saturating_add(chunk.len() as u64);
-                    let chunk_utf8 = String::from_utf8_lossy(&chunk).into_owned();
-                    emitted_stdout_hasher.update(chunk_utf8.as_bytes());
-                    emitted_stream_hasher.update(&chunk);
-
-                    async move {
-                        // PR #4c-2: mirror stdout bytes into the session ring
-                        // for resume. Silent no-op if cid is not a UUID.
+            let exec_result =
+                Box::pin(
+                    executor.execute_with_stdout_sink(&command, stdin_rx, |chunk| {
+                        let relay_client = Arc::clone(&relay_client);
+                        let cid = cid.clone();
+                        let call_nonce = call_nonce_for_task.clone();
+                        let instance_id = instance_id.clone();
+                        let grant_crypto = grant_crypto.clone();
+                        let upload_semaphore = Arc::clone(&upload_semaphore);
+                        let upload_tasks = Arc::clone(&upload_tasks);
+                        let seq = next_seq;
+                        next_seq += 1;
+                        let offset_for_stream = next_stdout_offset;
+                        next_stdout_offset = next_stdout_offset.saturating_add(chunk.len() as u64);
+                        // PR #4c-2: mirror stdout bytes into the session ring in arrival order.
                         session_ring::tee_stdout_str(&cid, &chunk);
-                        let chunk_bytes_for_stream = chunk.clone();
-                        let instance_id_for_stream = instance_id.clone();
-                        let envelope = Self::encrypt_call_frame(
-                            &grant_crypto,
-                            &cid,
-                            &call_nonce,
-                            seq,
-                            chunk_utf8,
-                        )?;
-
-                        let envelope_json = serde_json::to_string(&envelope).unwrap_or_default();
-                        let frame_req = ClientCallFrameRequest {
-                            call_id: cid.clone(),
-                            client_instance_id: instance_id,
-                            envelope_json,
+                        let chunk_utf8 = if emit_legacy_frame {
+                            let utf8 = String::from_utf8_lossy(&chunk).into_owned();
+                            emitted_stdout_hasher.update(utf8.as_bytes());
+                            Some(utf8)
+                        } else {
+                            None
                         };
+                        if emit_stream_frame {
+                            emitted_stream_hasher.update(&chunk);
+                        }
 
-                        // F-02: /stream-frame MUST be AEAD-encrypted under the
-                        // dedicated ClientToCallerStreamFrame v3 subkey — never
-                        // transmit plaintext Base64 stdout to the relay.
-                        let legacy_fut = relay_client.post_call_frame(&cid, &frame_req);
-                        let stream_frame = stream_emit::build_stdout_frame(
-                            seq,
-                            offset_for_stream,
-                            &chunk_bytes_for_stream,
-                        );
-                        let encrypted_stream_json = Self::encrypt_call_stream_frame(
-                            &grant_crypto,
-                            &cid,
-                            &call_nonce,
-                            seq,
-                            &stream_frame,
-                        )
-                        .and_then(|env| {
-                            serde_json::to_string(&env).map_err(|e| {
-                                BifrostError::Config(format!(
-                                    "serialize encrypted stream frame envelope: {e}"
-                                ))
-                            })
-                        });
-                        let cid_for_stream = cid.clone();
-                        let relay_for_stream = Arc::clone(&relay_client);
-                        let stream_fut = async move {
-                            match encrypted_stream_json {
-                                Ok(frame_json) => {
-                                    let stream_req = ClientCallStreamFrameRequest {
-                                        call_id: cid_for_stream.clone(),
-                                        client_instance_id: instance_id_for_stream,
-                                        frame_json,
-                                    };
-                                    if let Err(err) = relay_for_stream
-                                        .post_call_stream_frame(&cid_for_stream, &stream_req)
+                        async move {
+                            let upload_fut = async move {
+                                let emit_ctx = FrameEmitContext {
+                                    relay_client: &relay_client,
+                                    grant_crypto: &grant_crypto,
+                                    call_id: &cid,
+                                    call_nonce: &call_nonce,
+                                    instance_id: &instance_id,
+                                };
+                                match delivery_mode {
+                                    FrameDeliveryMode::FrameOnly => {
+                                        Self::post_encrypted_legacy_frame(
+                                            &emit_ctx,
+                                            seq,
+                                            chunk_utf8.unwrap_or_default(),
+                                        )
                                         .await
-                                    {
-                                        tracing::debug!(
-                                            call_id = %cid_for_stream,
-                                            ?err,
-                                            "parallel encrypted stream_frame post failed"
+                                    }
+                                    FrameDeliveryMode::StreamOnly => {
+                                        Self::post_encrypted_stream_frame(
+                                            &emit_ctx,
+                                            seq,
+                                            offset_for_stream,
+                                            &chunk,
+                                        )
+                                        .await
+                                    }
+                                    FrameDeliveryMode::Dual => {
+                                        let legacy_fut = Self::post_encrypted_legacy_frame(
+                                            &emit_ctx,
+                                            seq,
+                                            chunk_utf8.unwrap_or_default(),
                                         );
+                                        let stream_fut = Self::post_encrypted_stream_frame(
+                                            &emit_ctx,
+                                            seq,
+                                            offset_for_stream,
+                                            &chunk,
+                                        );
+                                        let (legacy_result, stream_result) =
+                                            tokio::join!(legacy_fut, stream_fut);
+                                        if let Err(err) = stream_result {
+                                            tracing::debug!(
+                                                call_id = %cid,
+                                                ?err,
+                                                "parallel encrypted stream_frame emit failed"
+                                            );
+                                        }
+                                        legacy_result
                                     }
                                 }
-                                Err(err) => {
-                                    tracing::error!(
-                                        call_id = %cid_for_stream,
-                                        error = %err,
-                                        "failed to encrypt stream_frame; skipping plaintext fallback"
-                                    );
-                                }
+                            };
+
+                            if upload_concurrency <= 1 {
+                                return upload_fut.await;
                             }
-                        };
-                        let (legacy_result, ()) = tokio::join!(legacy_fut, stream_fut);
-                        legacy_result
-                    }
-                }),
-            )
-            .await;
+                            drain_completed_frame_uploads(&upload_tasks).await?;
+                            let permit = upload_semaphore.acquire_owned().await.map_err(|_| {
+                                BifrostError::Network("frame upload semaphore closed".to_string())
+                            })?;
+                            upload_tasks.lock().await.spawn(async move {
+                                let _permit = permit;
+                                upload_fut.await
+                            });
+                            Ok(())
+                        }
+                    }),
+                )
+                .await;
+
+            let result = match exec_result {
+                Ok(response) => match finish_frame_uploads(&upload_tasks).await {
+                    Ok(()) => Ok(response),
+                    Err(err) => Err(err),
+                },
+                Err(err) => {
+                    upload_tasks.lock().await.abort_all();
+                    Err(err)
+                }
+            };
             let duration_ms = start.elapsed().as_millis() as u64;
-            let total_frames = next_seq.saturating_sub(1);
-            let emitted_stdout_sha256: String = emitted_stdout_hasher
-                .finish()
-                .as_ref()
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect();
+            let total_frames = if emit_legacy_frame {
+                next_seq.saturating_sub(1)
+            } else {
+                0
+            };
             let emitted_stream_sha256: String = emitted_stream_hasher
                 .finish()
                 .as_ref()
                 .iter()
                 .map(|b| format!("{b:02x}"))
                 .collect();
+            let emitted_stdout_sha256: String = if emit_legacy_frame {
+                emitted_stdout_hasher
+                    .finish()
+                    .as_ref()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect()
+            } else {
+                emitted_stream_sha256.clone()
+            };
 
             match result {
                 Ok(response) => {
@@ -3778,45 +3873,56 @@ impl RemoteInvokeWorker {
                         exit_encrypted,
                     };
 
-                    let done_frame = stream_emit::build_done_frame(
-                        response.exit_code,
-                        next_stdout_offset,
-                        response.stderr_total_bytes.unwrap_or(0),
-                        emitted_stream_sha256,
-                        response
-                            .stderr_sha256_full
-                            .clone()
-                            .unwrap_or_else(|| sha256_hex(b"")),
-                        duration_ms,
-                        None,
-                        None,
-                    );
-                    if let Ok(done_env) = Self::encrypt_call_stream_done(
-                        &grant_crypto,
-                        &cid,
-                        &call_nonce_for_task,
-                        &done_frame,
-                    ) {
-                        if let Ok(frame_json) = serde_json::to_string(&done_env) {
-                            let stream_req = ClientCallStreamFrameRequest {
-                                call_id: cid.clone(),
-                                client_instance_id: instance_id.clone(),
-                                frame_json,
-                            };
-                            if let Err(error) =
-                                relay_client.post_call_stream_frame(&cid, &stream_req).await
-                            {
-                                debug!(
-                                    call_id = %cid,
-                                    ?error,
-                                    "failed to post encrypted terminal stream_frame"
-                                );
-                            }
+                    let exit_fut = async {
+                        if let Err(e) = relay_client.post_call_exit(&cid, &exit_req).await {
+                            error!(error = %e, call_id = %cid, "failed to post call exit");
                         }
-                    }
-
-                    if let Err(e) = relay_client.post_call_exit(&cid, &exit_req).await {
-                        error!(error = %e, call_id = %cid, "failed to post call exit");
+                    };
+                    if emit_stream_frame {
+                        let done_frame = stream_emit::build_done_frame(
+                            response.exit_code,
+                            next_stdout_offset,
+                            response.stderr_total_bytes.unwrap_or(0),
+                            emitted_stream_sha256,
+                            response
+                                .stderr_sha256_full
+                                .clone()
+                                .unwrap_or_else(|| sha256_hex(b"")),
+                            duration_ms,
+                            None,
+                            None,
+                        );
+                        let done_req = Self::encrypt_call_stream_done(
+                            &grant_crypto,
+                            &cid,
+                            &call_nonce_for_task,
+                            &done_frame,
+                        )
+                        .ok()
+                        .and_then(|done_env| serde_json::to_string(&done_env).ok())
+                        .map(|frame_json| ClientCallStreamFrameRequest {
+                            call_id: cid.clone(),
+                            client_instance_id: instance_id.clone(),
+                            frame_json,
+                        });
+                        let done_fut = async {
+                            if let Some(stream_req) = done_req {
+                                let _ = relay_client
+                                    .post_call_stream_frame(&cid, &stream_req)
+                                    .await
+                                    .inspect_err(|error| {
+                                        debug!(
+                                            call_id = %cid,
+                                            ?error,
+                                            "failed to post encrypted terminal stream_frame"
+                                        );
+                                    });
+                            }
+                        };
+                        done_fut.await;
+                        exit_fut.await;
+                    } else {
+                        exit_fut.await;
                     }
 
                     info!(
@@ -4265,6 +4371,57 @@ impl RemoteInvokeWorker {
             tag: payload.tag,
             aad: payload.aad,
         })
+    }
+
+    async fn post_encrypted_legacy_frame(
+        ctx: &FrameEmitContext<'_>,
+        seq: u64,
+        chunk_utf8: String,
+    ) -> Result<()> {
+        let envelope = Self::encrypt_call_frame(
+            ctx.grant_crypto,
+            ctx.call_id,
+            ctx.call_nonce,
+            seq,
+            chunk_utf8,
+        )?;
+        let envelope_json = serde_json::to_string(&envelope).unwrap_or_default();
+        let frame_req = ClientCallFrameRequest {
+            call_id: ctx.call_id.to_string(),
+            client_instance_id: ctx.instance_id.to_string(),
+            envelope_json,
+        };
+        ctx.relay_client
+            .post_call_frame(ctx.call_id, &frame_req)
+            .await
+    }
+
+    async fn post_encrypted_stream_frame(
+        ctx: &FrameEmitContext<'_>,
+        seq: u64,
+        offset: u64,
+        chunk: &[u8],
+    ) -> Result<()> {
+        // F-02: /stream-frame MUST be AEAD-encrypted under the dedicated
+        // ClientToCallerStreamFrame v3 subkey — never transmit plaintext stdout.
+        let stream_frame = stream_emit::build_stdout_frame(seq, offset, chunk);
+        let env = Self::encrypt_call_stream_frame(
+            ctx.grant_crypto,
+            ctx.call_id,
+            ctx.call_nonce,
+            seq,
+            &stream_frame,
+        )?;
+        let frame_json = serde_json::to_string(&env)
+            .map_err(|e| BifrostError::Config(format!("serialize encrypted stream frame: {e}")))?;
+        let stream_req = ClientCallStreamFrameRequest {
+            call_id: ctx.call_id.to_string(),
+            client_instance_id: ctx.instance_id.to_string(),
+            frame_json,
+        };
+        ctx.relay_client
+            .post_call_stream_frame(ctx.call_id, &stream_req)
+            .await
     }
 
     fn encrypt_call_stream_frame(
@@ -5418,6 +5575,7 @@ mod tests {
             login: false,
             pty: None,
             output_mode: None,
+            stream_mode: None,
             grant_id: None,
             caller_fingerprint: None,
             ssh_fingerprint: None,
@@ -6296,6 +6454,7 @@ mod tests {
             login: false,
             pty: None,
             output_mode: None,
+            stream_mode: None,
             grant_id: None,
             caller_fingerprint: None,
             ssh_fingerprint: None,
@@ -6336,6 +6495,7 @@ mod tests {
             login: false,
             pty: None,
             output_mode: None,
+            stream_mode: None,
             grant_id: None,
             caller_fingerprint: None,
             ssh_fingerprint: None,
@@ -6375,6 +6535,7 @@ mod tests {
             login: false,
             pty: None,
             output_mode: None,
+            stream_mode: None,
             grant_id: None,
             caller_fingerprint: None,
             ssh_fingerprint: None,
@@ -6416,6 +6577,7 @@ mod tests {
             login: false,
             pty: None,
             output_mode: None,
+            stream_mode: None,
             grant_id: None,
             caller_fingerprint: None,
             ssh_fingerprint: None,
@@ -6464,6 +6626,7 @@ mod tests {
             login: false,
             pty: None,
             output_mode: None,
+            stream_mode: None,
             grant_id: None,
             caller_fingerprint: None,
             ssh_fingerprint: None,
@@ -6515,6 +6678,7 @@ mod tests {
                 login: false,
                 pty: None,
                 output_mode: None,
+                stream_mode: None,
                 grant_id: None,
                 caller_fingerprint: None,
                 ssh_fingerprint: None,
@@ -7375,6 +7539,7 @@ mod coverage_boost {
                 login: false,
                 pty: None,
                 output_mode: None,
+                stream_mode: None,
                 grant_id: None,
                 caller_fingerprint: None,
                 ssh_fingerprint: None,
@@ -10990,5 +11155,461 @@ mod coverage_boost {
             .any(|(p, b)| p.contains("call-exec-file-err/exit") && b.contains("exit_encrypted")));
 
         relay_task.abort();
+    }
+
+    #[tokio::test]
+    async fn phase1_stream_mode_and_pipelined_frame_uploads_behavior() {
+        assert_eq!(
+            frame_upload_concurrency(FrameDeliveryMode::FrameOnly),
+            MAX_CONCURRENT_FRAME_UPLOADS
+        );
+        assert_eq!(frame_upload_concurrency(FrameDeliveryMode::StreamOnly), 1);
+        assert_eq!(frame_upload_concurrency(FrameDeliveryMode::Dual), 1);
+
+        // Verify drain_completed_frame_uploads and finish_frame_uploads error propagation.
+        let tasks = tokio::sync::Mutex::new(tokio::task::JoinSet::<Result<()>>::new());
+        tasks.lock().await.spawn(async { Ok(()) });
+        tasks.lock().await.spawn(async {
+            Err(BifrostError::Network(
+                "simulated upload failure".to_string(),
+            ))
+        });
+        let finish_err = finish_frame_uploads(&tasks).await.unwrap_err();
+        assert!(finish_err.to_string().contains("simulated upload failure"));
+
+        let tasks2 = tokio::sync::Mutex::new(tokio::task::JoinSet::<Result<()>>::new());
+        tasks2.lock().await.spawn(async { Ok(()) });
+        tasks2
+            .lock()
+            .await
+            .spawn(async { Err(BifrostError::Network("early upload error".to_string())) });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let drain_err = drain_completed_frame_uploads(&tasks2).await.unwrap_err();
+        assert!(drain_err.to_string().contains("early upload error"));
+
+        let tasks3 = tokio::sync::Mutex::new(tokio::task::JoinSet::<Result<()>>::new());
+        tasks3.lock().await.spawn(async {
+            panic!("simulated upload panic");
+        });
+        let panic_err = finish_frame_uploads(&tasks3).await.unwrap_err();
+        assert!(panic_err.to_string().contains("frame upload task failed"));
+
+        // Local mock admin serving a 2.5 MiB body so emit_stdout splits into 3x 1 MiB chunks.
+        let big_payload = "x".repeat(2 * 1024 * 1024 + 512 * 1024);
+        let big_payload_for_server = big_payload.clone();
+        let admin_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let admin_addr = admin_listener.local_addr().unwrap();
+        let admin_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = admin_listener.accept().await else {
+                    break;
+                };
+                let body = big_payload_for_server.clone();
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let req = String::from_utf8_lossy(&buf);
+                    let resp_body = if req.contains("/_bifrost/api/traffic") {
+                        format!(r#"{{"records":[{{"id":"1","body":"{body}"}}]}}"#)
+                    } else {
+                        r#"{"status":"ok"}"#.to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        // Mock relay tracking concurrent /frame POSTs and recording all call endpoints.
+        let records: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let inflight_frames = Arc::new(AtomicU64::new(0));
+        let max_inflight_frames = Arc::new(AtomicU64::new(0));
+        let fail_frame_calls = Arc::new(AtomicBool::new(false));
+        let relay_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = relay_listener.local_addr().unwrap();
+        let rec_srv = Arc::clone(&records);
+        let inflight_srv = Arc::clone(&inflight_frames);
+        let max_inflight_srv = Arc::clone(&max_inflight_frames);
+        let fail_frame_srv = Arc::clone(&fail_frame_calls);
+        let relay_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = relay_listener.accept().await else {
+                    break;
+                };
+                let rec = Arc::clone(&rec_srv);
+                let inflight = Arc::clone(&inflight_srv);
+                let max_inflight = Arc::clone(&max_inflight_srv);
+                let fail_frames = Arc::clone(&fail_frame_srv);
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 8192];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    loop {
+                        let Ok(n) = stream.read(&mut buf).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        if header_end.is_none() {
+                            if let Some(idx) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = Some(idx + 4);
+                                let hdrs = String::from_utf8_lossy(&raw[..idx]);
+                                for line in hdrs.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.eq_ignore_ascii_case("content-length") {
+                                            content_len = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(he) = header_end {
+                            if raw.len() >= he + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    let req_line = String::from_utf8_lossy(&raw)
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .to_string();
+                    let path = req_line.split_whitespace().nth(1).unwrap_or("").to_string();
+                    let body = header_end
+                        .map(|he| String::from_utf8_lossy(&raw[he..]).to_string())
+                        .unwrap_or_default();
+
+                    if path.ends_with("/frame") {
+                        let cur = inflight.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_inflight.fetch_max(cur, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                        inflight.fetch_sub(1, Ordering::SeqCst);
+                    }
+                    rec.lock().push((path.clone(), body));
+
+                    let (status_line, resp_body) =
+                        if fail_frames.load(Ordering::SeqCst) && path.ends_with("/frame") {
+                            (
+                                "HTTP/1.1 500 Internal Server Error",
+                                r#"{"code":500,"message":"boom"}"#,
+                            )
+                        } else {
+                            ("HTTP/1.1 200 OK", r#"{"code":0,"data":null}"#)
+                        };
+                    let resp = format!(
+                        "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let harness = TestAdminState::builder().build();
+        let data_dir = harness.data_dir().to_path_buf();
+        let identity = Identity::load_or_create(&data_dir).expect("identity");
+        let cfg = RemoteInvokeConfig {
+            enabled: true,
+            relay_url: format!("http://{relay_addr}"),
+            ..RemoteInvokeConfig::default()
+        };
+        let mut worker = RemoteInvokeWorker::new(
+            cfg,
+            identity,
+            None,
+            harness.state(),
+            "127.0.0.1",
+            admin_addr.port(),
+        );
+        Arc::get_mut(&mut worker).unwrap().executor =
+            Arc::new(RemoteInvokeExecutor::new("127.0.0.1", admin_addr.port()));
+        worker.relay_client.set_auth_token("test-token".to_string());
+        let grant_id = "grant-phase1";
+        let (material, _, _, _) =
+            build_test_grant_crypto(grant_id, "call-frame-only", CommandKind::QueryReadonly);
+        worker
+            .grant_crypto
+            .write()
+            .insert(grant_id.to_string(), material.clone());
+        worker.local_grants.write().insert(
+            grant_id.to_string(),
+            GrantInfo {
+                grant_id: grant_id.to_string(),
+                client_instance_id: worker.identity.instance_id.clone(),
+                caller_fingerprint: material.caller_long_term_fp.clone(),
+                caller_display_name: Some("Phase1 Caller".to_string()),
+                label: None,
+                grant_mode: GrantMode::Permanent,
+                grant_scope: GrantScope::RemoteQuery,
+                file_access: FileAccessScope::None,
+                computer_use: AutomationScope::None,
+                browser_use: AutomationScope::None,
+                auth_method: AuthMethod::PairCode,
+                status: GrantStatus::Active,
+                first_authorized_at: now_millis(),
+                last_command_at: None,
+                expires_at: None,
+                last_used_at: None,
+                max_calls: None,
+                remaining_calls: None,
+                use_count: 0,
+                ssh_key_id: None,
+                ssh_key_fingerprint: None,
+                caller_ephemeral_pub: Some(material.caller_ephemeral_pub.clone()),
+                client_ephemeral_pub: Some(material.client_ephemeral_pub.clone()),
+                policy_binding: None,
+                shell_policy_set_version_snapshot: None,
+                interactive_allowed: None,
+                stdin_allowed: None,
+                os_version: None,
+                arch: None,
+            },
+        );
+
+        // 1) P0-4 + P0-5: FrameOnly sends ONLY /frame + /exit (zero /stream-frame) and uploads >= 2 frames concurrently.
+        let cmd_frame_only = RemoteCommand {
+            kind: CommandKind::QueryReadonly,
+            command: "traffic.list".to_string(),
+            query: Some(bifrost_command::CanonicalQueryCommand::TrafficList(
+                bifrost_command::TrafficListArgs {
+                    limit: Some(1),
+                    ..Default::default()
+                },
+            )),
+            stream_mode: Some(FrameDeliveryMode::FrameOnly),
+            ..Default::default()
+        };
+        let enc_frame_only = crate::remote_invoke::types::encrypt_open_call_command_v3(
+            &cmd_frame_only,
+            &material.shared_secret,
+            &material.caller_ephemeral_pub,
+            &material.client_ephemeral_pub,
+            &worker.identity.instance_id,
+            CommandKind::QueryReadonly,
+            "nonce-frame-only-0001",
+            &material.caller_long_term_fp,
+            &material.peer_binding_fp,
+            now_millis(),
+        )
+        .expect("encrypt frame_only");
+        worker
+            .handle_call_open(json!({
+                "call_id": "call-frame-only",
+                "grant_id": grant_id,
+                "command_kind": "query.readonly",
+                "command_encrypted": enc_frame_only,
+            }))
+            .await;
+        for _ in 0..100 {
+            if records
+                .lock()
+                .iter()
+                .any(|(p, _)| p.contains("call-frame-only/exit"))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let frame_only_frames = records
+            .lock()
+            .iter()
+            .filter(|(p, _)| p.contains("call-frame-only/frame"))
+            .count();
+        let frame_only_stream_frames = records
+            .lock()
+            .iter()
+            .filter(|(p, _)| p.contains("call-frame-only/stream-frame"))
+            .count();
+        assert_eq!(
+            frame_only_frames, 3,
+            "2.5 MiB payload should emit 3x 1 MiB chunks"
+        );
+        assert_eq!(
+            frame_only_stream_frames, 0,
+            "FrameOnly must not post /stream-frame or done_frame"
+        );
+        assert!(
+            max_inflight_frames.load(Ordering::SeqCst) >= 2,
+            "FrameOnly should pipeline chunk uploads concurrently (max_inflight={})",
+            max_inflight_frames.load(Ordering::SeqCst)
+        );
+
+        // 2) P0-1 + P0-4: StreamOnly sends ONLY /stream-frame (data + done) + /exit (zero /frame) without 100ms sleep.
+        let cmd_stream_only = RemoteCommand {
+            kind: CommandKind::QueryReadonly,
+            command: "status".to_string(),
+            query: None,
+            stream_mode: Some(FrameDeliveryMode::StreamOnly),
+            ..Default::default()
+        };
+        let enc_stream_only = crate::remote_invoke::types::encrypt_open_call_command_v3(
+            &cmd_stream_only,
+            &material.shared_secret,
+            &material.caller_ephemeral_pub,
+            &material.client_ephemeral_pub,
+            &worker.identity.instance_id,
+            CommandKind::QueryReadonly,
+            "nonce-stream-only-0002",
+            &material.caller_long_term_fp,
+            &material.peer_binding_fp,
+            now_millis(),
+        )
+        .expect("encrypt stream_only");
+        worker
+            .handle_call_open(json!({
+                "call_id": "call-stream-only",
+                "grant_id": grant_id,
+                "command_kind": "query.readonly",
+                "command_encrypted": enc_stream_only,
+            }))
+            .await;
+        // Keep the mock relay and worker runnable without advancing Tokio timers.
+        // The first upload must not depend on the legacy 100 ms delivery delay.
+        tokio::time::pause();
+        let start = std::time::Instant::now();
+        while !records
+            .lock()
+            .iter()
+            .any(|(p, _)| p.contains("call-stream-only/stream-frame"))
+        {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "stream upload waited for a timer"
+            );
+            tokio::task::yield_now().await;
+        }
+        tokio::time::resume();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while worker.active_calls.read().contains_key("call-stream-only") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("stream-only call did not complete");
+        let expected = sha256_hex(br#"{"status":"ok"}"#);
+        assert_eq!(
+            worker
+                .get_call("call-stream-only")
+                .unwrap()
+                .stdout_digest
+                .as_ref(),
+            Some(&expected)
+        );
+        let stream_only_legacy = records
+            .lock()
+            .iter()
+            .filter(|(p, _)| p.contains("call-stream-only/frame"))
+            .count();
+        let stream_only_sf = records
+            .lock()
+            .iter()
+            .filter(|(p, _)| p.contains("call-stream-only/stream-frame"))
+            .count();
+        assert_eq!(
+            stream_only_legacy, 0,
+            "StreamOnly must not post legacy /frame"
+        );
+        assert!(
+            stream_only_sf >= 2,
+            "StreamOnly must post encrypted stdout and terminal done /stream-frame"
+        );
+        {
+            let recorded = records.lock();
+            let last_sf_idx = recorded
+                .iter()
+                .rposition(|(p, _)| p.contains("call-stream-only/stream-frame"))
+                .expect("stream-frame index");
+            let exit_idx = recorded
+                .iter()
+                .position(|(p, _)| p.contains("call-stream-only/exit"))
+                .expect("exit index");
+            assert!(
+                last_sf_idx < exit_idx,
+                "terminal done /stream-frame must be posted before /exit (last_sf_idx={last_sf_idx}, exit_idx={exit_idx})"
+            );
+            let exit_body: Value =
+                serde_json::from_str(&recorded[exit_idx].1).expect("parse stream-only exit body");
+            let exit_enc: EncryptedPayload =
+                serde_json::from_value(exit_body["exit_encrypted"].clone())
+                    .expect("parse stream-only exit_encrypted");
+            let exit_key = derive_call_subkey_v3(
+                &material.shared_secret,
+                "call-stream-only",
+                "nonce-stream-only-0002",
+                &material.caller_ephemeral_pub,
+                &material.client_ephemeral_pub,
+                &material.caller_long_term_fp,
+                &material.peer_binding_fp,
+                CallSubkeyPurpose::ClientToCallerExit,
+            )
+            .expect("derive stream-only exit subkey");
+            let exit_aad = build_call_frame_aad_v3(
+                "call-stream-only",
+                0,
+                FrameDirection::ClientToCaller,
+                "exit",
+            );
+            let exit_decoded: Value = decrypt_call_payload_v3(&exit_enc, &exit_key, &exit_aad)
+                .expect("decrypt stream-only exit_encrypted");
+            let exit_stdout_sha = exit_decoded["stdout_sha256"]
+                .as_str()
+                .expect("stream-only exit stdout_sha256");
+            assert_eq!(exit_stdout_sha, expected);
+            assert_eq!(exit_decoded["total_frames"], 0);
+        }
+
+        // 3) Frame upload failure in FrameOnly mode propagates as exit_code -1.
+        fail_frame_calls.store(true, Ordering::SeqCst);
+        let enc_frame_fail = crate::remote_invoke::types::encrypt_open_call_command_v3(
+            &cmd_frame_only,
+            &material.shared_secret,
+            &material.caller_ephemeral_pub,
+            &material.client_ephemeral_pub,
+            &worker.identity.instance_id,
+            CommandKind::QueryReadonly,
+            "nonce-frame-fail-0003",
+            &material.caller_long_term_fp,
+            &material.peer_binding_fp,
+            now_millis(),
+        )
+        .expect("encrypt frame_fail");
+        worker
+            .handle_call_open(json!({
+                "call_id": "call-frame-fail",
+                "grant_id": grant_id,
+                "command_kind": "query.readonly",
+                "command_encrypted": enc_frame_fail,
+            }))
+            .await;
+        for _ in 0..100 {
+            if records
+                .lock()
+                .iter()
+                .any(|(p, _)| p.contains("call-frame-fail/exit"))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let fail_exit_body = records
+            .lock()
+            .iter()
+            .find(|(p, _)| p.contains("call-frame-fail/exit"))
+            .map(|(_, b)| b.clone())
+            .expect("exit posted for call-frame-fail");
+        let fail_exit_json: Value = serde_json::from_str(&fail_exit_body).expect("exit json");
+        assert_eq!(fail_exit_json["exit_code"], -1);
+
+        relay_task.abort();
+        admin_task.abort();
     }
 }

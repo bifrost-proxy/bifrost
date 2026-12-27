@@ -59,6 +59,11 @@ impl NativeCertCache {
         self.get_with_generation().0
     }
 
+    #[cfg(test)]
+    fn get_cached(&self) -> Option<Arc<[Vec<u8>]>> {
+        self.fresh_snapshot(Instant::now()).map(|(certs, _)| certs)
+    }
+
     fn get_with_generation(&self) -> (Arc<[Vec<u8>]>, u64) {
         let now = Instant::now();
         if let Some(cached) = self.fresh_snapshot(now) {
@@ -152,12 +157,32 @@ pub fn native_certificates_der() -> Arc<[Vec<u8>]> {
     NATIVE_CERT_CACHE.get()
 }
 
+pub(crate) fn cached_native_snapshot() -> Option<(Arc<[Vec<u8>]>, u64)> {
+    NATIVE_CERT_CACHE.fresh_snapshot(Instant::now())
+}
+
+/// Check a client built from native roots without loading the platform trust store.
+pub fn cached_native_certificate_generation() -> Option<u64> {
+    cached_native_snapshot().map(|(_, generation)| generation)
+}
+
+#[cfg(test)]
+pub(crate) fn cached_native_certificates_der() -> Option<Arc<[Vec<u8>]>> {
+    NATIVE_CERT_CACHE.get_cached()
+}
+
 pub(crate) fn native_certificates_der_with_generation() -> (Arc<[Vec<u8>]>, u64) {
     NATIVE_CERT_CACHE.get_with_generation()
 }
 
 pub fn invalidate_native_certificate_cache() {
     NATIVE_CERT_CACHE.invalidate();
+}
+
+#[cfg(test)]
+pub(crate) fn native_cert_cache_test_lock() -> &'static Mutex<()> {
+    static LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+    &LOCK
 }
 
 #[cfg(test)]
@@ -266,9 +291,39 @@ mod tests {
     }
 
     #[test]
+    fn get_cached_does_not_trigger_loader_when_cold_or_invalidated() {
+        let loads = Arc::new(AtomicUsize::new(0));
+        let loads_for_loader = Arc::clone(&loads);
+        let cache = NativeCertCache::with_loader(Duration::from_secs(60), move || {
+            loads_for_loader.fetch_add(1, Ordering::SeqCst);
+            load(&[b"lazy-cert"], 0)
+        });
+
+        assert!(cache.get_cached().is_none());
+        assert_eq!(loads.load(Ordering::SeqCst), 0);
+
+        let loaded = cache.get();
+        assert_eq!(&*loaded, &[b"lazy-cert".to_vec()]);
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+
+        let cached = cache.get_cached().expect("cache should be warm after get");
+        assert_eq!(&*cached, &[b"lazy-cert".to_vec()]);
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+
+        cache.invalidate();
+        assert!(cache.get_cached().is_none());
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn public_cache_can_be_loaded_and_invalidated() {
+        let _guard = native_cert_cache_test_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let before = native_certificates_der();
+        assert!(cached_native_certificates_der().is_some());
         invalidate_native_certificate_cache();
+        assert!(cached_native_certificates_der().is_none());
         let after = native_certificates_der();
 
         assert!(!before.is_empty());

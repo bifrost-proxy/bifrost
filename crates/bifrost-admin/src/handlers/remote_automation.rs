@@ -953,18 +953,24 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
 
-        let (st, _) = send_test_req(
+        let (st, body) = send_test_req(
             mgr.clone(),
             Method::POST,
             "/automation/computer",
             Some(json!({ "command": "no_such_op", "args": { "app": "Notes" } })),
         )
         .await;
-        // Returns 400 (InvalidArgument) when unlocked, or 403 (PermissionDenied) when the host macOS screen is locked.
-        assert!(matches!(
-            st,
-            StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN
-        ));
+        assert_eq!(body["success"], false);
+        // macOS dispatches to the helper before validating the operation.
+        // The isolated test directory has no helper endpoint.
+        #[cfg(target_os = "macos")]
+        match body["error_code"].as_str() {
+            Some("SCREEN_LOCKED") => assert_eq!(st, StatusCode::FORBIDDEN),
+            Some("HELPER_NOT_RUNNING") => assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE),
+            _ => panic!("unexpected computer error {st}: {body}"),
+        }
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
 
         let (st, brow_ok) = send_test_req(
             mgr.clone(),

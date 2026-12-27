@@ -129,6 +129,7 @@ local-ip-address = "0.6.13"
 nix = { version = "0.28", features = ["net", "process", "signal"] }
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 tempfile.workspace = true
 
 [build-dependencies]

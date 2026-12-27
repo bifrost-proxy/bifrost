@@ -24,13 +24,53 @@ const REMOTE_EXECUTION_CHUNK_BYTES: usize = 48 * 1024;
 const REMOTE_EXECUTION_INPUT_CHUNK_BYTES: usize = 64 * 1024;
 const REMOTE_EXECUTION_INPUT_QUEUE: usize = 32;
 const REMOTE_EXECUTION_EVENT: &str = "remote_execution.stdout";
+const WARM_WORKER_IDLE_TTL: Duration = Duration::from_secs(60);
+
+struct WarmExecutionWorker {
+    worker: Arc<ManagedWorker>,
+    stderr_path: PathBuf,
+    idle_reaper: tokio::task::JoinHandle<()>,
+}
 
 static ACTIVE_EXECUTION_WORKERS: Lazy<DashMap<String, Arc<ManagedWorker>>> =
     Lazy::new(DashMap::new);
-static EXECUTION_LIFECYCLE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static WARM_EXECUTION_WORKER: Lazy<parking_lot::Mutex<Option<WarmExecutionWorker>>> =
+    Lazy::new(|| parking_lot::Mutex::new(None));
+// Serialize registry transitions only. A stop invalidates cold starts that
+// are still waiting for a child to finish its hello/ready handshake.
+static EXECUTION_GENERATION: Mutex<u64> = Mutex::const_new(0);
+
+fn execution_suspended() -> bool {
+    let supervisor = global_worker_supervisor();
+    supervisor.is_kind_suspended(WorkerKind::RemoteExecution)
+        || supervisor.is_kind_suspended(WorkerKind::RemoteInvoke)
+}
+
 #[cfg(test)]
 static TEST_REMOTE_EXECUTION_SPAWN_SPEC: Lazy<parking_lot::Mutex<Option<WorkerSpawnSpec>>> =
     Lazy::new(|| parking_lot::Mutex::new(None));
+#[cfg(test)]
+static TEST_WARM_WORKER_IDLE_TTL: Lazy<parking_lot::Mutex<Option<Duration>>> =
+    Lazy::new(|| parking_lot::Mutex::new(None));
+
+fn warm_worker_idle_ttl() -> Duration {
+    #[cfg(test)]
+    if let Some(ttl) = *TEST_WARM_WORKER_IDLE_TTL.lock() {
+        return ttl;
+    }
+    WARM_WORKER_IDLE_TTL
+}
+
+async fn shutdown_worker_and_cleanup(
+    worker: Arc<ManagedWorker>,
+    stderr_path: Option<PathBuf>,
+    grace: Duration,
+) {
+    let _ = worker.shutdown(grace).await;
+    if let Some(path) = stderr_path {
+        let _ = tokio::fs::remove_file(path).await;
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -187,19 +227,131 @@ pub(crate) fn register_execution_worker_for_test(worker: Arc<ManagedWorker>) {
 
 pub(crate) async fn stop_all_registered_executions(grace: Duration) -> usize {
     let workers = {
-        let _lifecycle = EXECUTION_LIFECYCLE_LOCK.lock().await;
-        let workers = ACTIVE_EXECUTION_WORKERS
+        let mut generation = EXECUTION_GENERATION.lock().await;
+        *generation = generation.wrapping_add(1);
+        let mut workers = ACTIVE_EXECUTION_WORKERS
             .iter()
-            .map(|entry| entry.value().clone())
+            .map(|entry| (entry.value().clone(), None))
             .collect::<Vec<_>>();
         ACTIVE_EXECUTION_WORKERS.clear();
+        if let Some(warm) = WARM_EXECUTION_WORKER.lock().take() {
+            warm.idle_reaper.abort();
+            workers.push((warm.worker, Some(warm.stderr_path)));
+        }
         workers
     };
     let count = workers.len();
-    for worker in workers {
-        let _ = worker.shutdown(grace).await;
+    for (worker, stderr_path) in workers {
+        shutdown_worker_and_cleanup(worker, stderr_path, grace).await;
     }
     count
+}
+
+async fn acquire_execution_worker(
+    execution_id: &str,
+    admin_host: &str,
+    admin_port: u16,
+    timeout_ms: Option<u64>,
+) -> Result<(Arc<ManagedWorker>, PathBuf, WorkerShutdownGuard), String> {
+    let lifecycle = EXECUTION_GENERATION.lock().await;
+    if execution_suspended() {
+        if let Some(warm) = WARM_EXECUTION_WORKER.lock().take() {
+            warm.idle_reaper.abort();
+            tokio::spawn(shutdown_worker_and_cleanup(
+                warm.worker,
+                Some(warm.stderr_path),
+                Duration::from_secs(1),
+            ));
+        }
+        return Err("Remote Execution workers are suspended".to_string());
+    }
+
+    #[cfg(test)]
+    let bypass_warm_pool = TEST_REMOTE_EXECUTION_SPAWN_SPEC.lock().is_some();
+    #[cfg(not(test))]
+    let bypass_warm_pool = false;
+
+    let warm = WARM_EXECUTION_WORKER.lock().take();
+    if let Some(warm) = warm {
+        warm.idle_reaper.abort();
+        if !bypass_warm_pool && warm.worker.is_healthy().await {
+            let guard = WorkerShutdownGuard::new(warm.worker.clone(), warm.stderr_path.clone());
+            return Ok((warm.worker, warm.stderr_path, guard));
+        }
+        tokio::spawn(shutdown_worker_and_cleanup(
+            warm.worker,
+            Some(warm.stderr_path),
+            Duration::from_secs(1),
+        ));
+    }
+
+    let generation = *lifecycle;
+    drop(lifecycle);
+    let spec = spawn_spec(execution_id, admin_host, admin_port, timeout_ms)?;
+    let stderr_path = spec.stderr_path.clone().unwrap_or_else(|| {
+        remote_execution_runtime_root().join(format!("{execution_id}.stderr.log"))
+    });
+    let worker = ManagedWorker::spawn(spec).await?;
+    let lifecycle = EXECUTION_GENERATION.lock().await;
+    if *lifecycle != generation || execution_suspended() {
+        drop(lifecycle);
+        shutdown_worker_and_cleanup(worker, Some(stderr_path), Duration::from_secs(1)).await;
+        return Err("Remote Execution stopped during worker startup".to_string());
+    }
+    let guard = WorkerShutdownGuard::new(worker.clone(), stderr_path.clone());
+    Ok((worker, stderr_path, guard))
+}
+
+async fn release_execution_worker(
+    worker: Arc<ManagedWorker>,
+    stderr_path: PathBuf,
+    mut shutdown_guard: WorkerShutdownGuard,
+) {
+    let lifecycle = EXECUTION_GENERATION.lock().await;
+    let slot_empty = WARM_EXECUTION_WORKER.lock().is_none();
+    // A racing drain owns the worker once it has left the active registry.
+    let can_park = ACTIVE_EXECUTION_WORKERS.contains_key(worker.key())
+        && !execution_suspended()
+        && slot_empty
+        && worker.is_healthy().await;
+    if can_park {
+        shutdown_guard.disarm();
+        let worker_key = worker.key().to_string();
+        let ttl = warm_worker_idle_ttl();
+        let idle_reaper = tokio::spawn(async move {
+            tokio::time::sleep(ttl).await;
+            let evicted = {
+                let _reap_lifecycle = EXECUTION_GENERATION.lock().await;
+                let mut slot = WARM_EXECUTION_WORKER.lock();
+                if slot
+                    .as_ref()
+                    .is_some_and(|warm| warm.worker.key() == worker_key)
+                {
+                    slot.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(warm) = evicted {
+                shutdown_worker_and_cleanup(
+                    warm.worker,
+                    Some(warm.stderr_path),
+                    Duration::from_secs(3),
+                )
+                .await;
+            }
+        });
+        *WARM_EXECUTION_WORKER.lock() = Some(WarmExecutionWorker {
+            worker,
+            stderr_path,
+            idle_reaper,
+        });
+        drop(lifecycle);
+        return;
+    }
+    drop(lifecycle);
+    shutdown_worker_and_cleanup(worker, Some(stderr_path), Duration::from_secs(3)).await;
+    shutdown_guard.disarm();
 }
 
 pub(crate) fn should_isolate_remote_execution() -> bool {
@@ -218,18 +370,9 @@ where
     F: FnMut(Vec<u8>) -> Fut,
     Fut: Future<Output = BifrostResult<()>>,
 {
-    let _lifecycle = EXECUTION_LIFECYCLE_LOCK.lock().await;
-    if global_worker_supervisor().is_kind_suspended(WorkerKind::RemoteExecution) {
-        return Err("Remote Execution workers are suspended".to_string());
-    }
     let execution_id = uuid::Uuid::new_v4().to_string();
-    let spec = spawn_spec(&execution_id, admin_host, admin_port, command.timeout_ms)?;
-    let stderr_path = spec.stderr_path.clone().unwrap_or_else(|| {
-        remote_execution_runtime_root().join(format!("{execution_id}.stderr.log"))
-    });
-    let worker = ManagedWorker::spawn(spec).await?;
-    let mut shutdown_guard = WorkerShutdownGuard::new(worker.clone(), stderr_path.clone());
-    drop(_lifecycle);
+    let (worker, stderr_path, shutdown_guard) =
+        acquire_execution_worker(&execution_id, admin_host, admin_port, command.timeout_ms).await?;
 
     worker
         .request(
@@ -258,34 +401,36 @@ where
         .map_err(|error| format!("serialize remote execution request: {error}"))?;
     let run_request_id = format!("remote-execution-{execution_id}");
     let mut events = worker.subscribe_request_events(run_request_id.clone(), 32);
-    let run_future = worker.request_with_id(
-        run_request_id.clone(),
-        Some(execution_id.clone()),
-        "remote_execution.run",
-        envelope,
-        Some(timeout),
-    );
-    tokio::pin!(run_future);
+    let run_value = {
+        let run_future = worker.request_with_id(
+            run_request_id.clone(),
+            Some(execution_id.clone()),
+            "remote_execution.run",
+            envelope,
+            Some(timeout),
+        );
+        tokio::pin!(run_future);
 
-    let run_value = loop {
-        tokio::select! {
-            result = &mut run_future => break result?,
-            input_result = &mut input_task, if !input_done => {
-                input_done = true;
-                match input_result {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => {
-                        let _ = worker.cancel_request(&run_request_id, &execution_id).await;
-                        return Err(error);
-                    }
-                    Err(error) => {
-                        let _ = worker.cancel_request(&run_request_id, &execution_id).await;
-                        return Err(format!("remote execution stdin task failed: {error}"));
+        loop {
+            tokio::select! {
+                result = &mut run_future => break result?,
+                input_result = &mut input_task, if !input_done => {
+                    input_done = true;
+                    match input_result {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => {
+                            let _ = worker.cancel_request(&run_request_id, &execution_id).await;
+                            return Err(error);
+                        }
+                        Err(error) => {
+                            let _ = worker.cancel_request(&run_request_id, &execution_id).await;
+                            return Err(format!("remote execution stdin task failed: {error}"));
+                        }
                     }
                 }
-            }
-            event = events.recv() => {
-                handle_stdout_event(event, &execution_id, on_stdout).await?;
+                event = events.recv() => {
+                    handle_stdout_event(event, &execution_id, on_stdout).await?;
+                }
             }
         }
     };
@@ -301,9 +446,7 @@ where
 
     let response: RemoteInvokeResponse = serde_json::from_value(run_value)
         .map_err(|error| format!("parse remote execution response: {error}"))?;
-    worker.shutdown(Duration::from_secs(3)).await?;
-    let _ = tokio::fs::remove_file(stderr_path).await;
-    shutdown_guard.disarm();
+    release_execution_worker(worker, stderr_path, shutdown_guard).await;
     Ok(response)
 }
 
@@ -617,655 +760,4 @@ fn validate_execution_id(value: &str) -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::worker_runtime::{WorkerFrame, WorkerLifecycleState, WorkerRequest};
-
-    async fn dispatch_worker_frame(
-        frame: ParentFrame,
-        context: Arc<WorkerStdioContext>,
-        state: Arc<RemoteExecutionRuntime>,
-        admin_host: &str,
-        admin_port: u16,
-    ) -> Result<(), String> {
-        let admin_host = admin_host.to_string();
-        tokio::spawn(async move {
-            handle_worker_frame(frame, context, state, &admin_host, admin_port).await
-        })
-        .await
-        .expect("Remote Execution worker dispatch task")
-    }
-
-    #[test]
-    fn execution_envelope_preserves_runtime_security_context() {
-        let command = RemoteCommand {
-            grant_id: Some("grant-1".to_string()),
-            caller_fingerprint: Some("caller-1".to_string()),
-            ssh_fingerprint: Some("ssh-1".to_string()),
-            file_access: FileAccessScope::ReadWrite,
-            ..Default::default()
-        };
-        let restored = RemoteExecutionEnvelope::from_command(&command).into_command();
-        assert_eq!(restored.grant_id.as_deref(), Some("grant-1"));
-        assert_eq!(restored.caller_fingerprint.as_deref(), Some("caller-1"));
-        assert_eq!(restored.ssh_fingerprint.as_deref(), Some("ssh-1"));
-        assert_eq!(restored.file_access, FileAccessScope::ReadWrite);
-    }
-
-    #[test]
-    fn execution_id_rejects_path_like_values() {
-        assert!(validate_execution_id("../../escape").is_err());
-        assert!(validate_execution_id("valid-id-1").is_ok());
-    }
-
-    #[test]
-    fn execution_id_spawn_and_isolation_contract_are_bounded() {
-        for invalid in ["", "bad_value", "x/y"] {
-            assert!(validate_execution_id(invalid).is_err());
-        }
-        assert!(validate_execution_id(&"x".repeat(129)).is_err());
-
-        let spec = spawn_spec("execution-1", "127.0.0.1", 9876, Some(1)).unwrap();
-        assert_eq!(spec.key, "remote_execution:execution-1");
-        assert_eq!(spec.kind, WorkerKind::RemoteExecution);
-        assert_eq!(spec.max_concurrency, 8);
-        assert_eq!(spec.max_queue_depth, 64);
-        assert_eq!(spec.request_timeout, Duration::from_secs(31));
-        assert_eq!(
-            spec.env
-                .get(REMOTE_EXECUTION_PARENT_ENV)
-                .map(String::as_str),
-            Some("0")
-        );
-        assert!(spec
-            .env_remove
-            .iter()
-            .any(|value| value == "BIFROST_REMOTE_SESSION_TOKEN"));
-        assert!(spec
-            .stderr_path
-            .unwrap()
-            .ends_with("execution-1.stderr.log"));
-        assert!(remote_execution_runtime_root().ends_with("workers/remote-execution"));
-        let _ = should_isolate_remote_execution();
-    }
-
-    #[tokio::test]
-    async fn stdout_events_validate_identity_payload_and_consumer_errors() {
-        let event = |job_id: Option<&str>, event: &str, payload: serde_json::Value| WorkerEvent {
-            request_id: Some("request".to_string()),
-            job_id: job_id.map(ToString::to_string),
-            event: event.to_string(),
-            payload,
-        };
-        let mut output = Vec::new();
-        handle_stdout_event(
-            Some(event(
-                Some("execution"),
-                REMOTE_EXECUTION_EVENT,
-                serde_json::json!({
-                    "dataBase64": base64::engine::general_purpose::STANDARD.encode(b"stdout")
-                }),
-            )),
-            "execution",
-            &mut |chunk| {
-                output.extend(chunk);
-                std::future::ready(Ok(()))
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(output, b"stdout");
-
-        for ignored in [
-            event(Some("other"), REMOTE_EXECUTION_EVENT, serde_json::json!({})),
-            event(Some("execution"), "other", serde_json::json!({})),
-        ] {
-            handle_stdout_event(Some(ignored), "execution", &mut |_| {
-                std::future::ready(Ok(()))
-            })
-            .await
-            .unwrap();
-        }
-        assert!(
-            handle_stdout_event(None, "execution", &mut |_| { std::future::ready(Ok(())) })
-                .await
-                .unwrap_err()
-                .contains("channel closed")
-        );
-        assert!(handle_stdout_event(
-            Some(event(
-                Some("execution"),
-                REMOTE_EXECUTION_EVENT,
-                serde_json::json!({})
-            )),
-            "execution",
-            &mut |_| std::future::ready(Ok(())),
-        )
-        .await
-        .unwrap_err()
-        .contains("missing dataBase64"));
-        assert!(handle_stdout_event(
-            Some(event(
-                Some("execution"),
-                REMOTE_EXECUTION_EVENT,
-                serde_json::json!({"dataBase64": "%%%"})
-            )),
-            "execution",
-            &mut |_| std::future::ready(Ok(())),
-        )
-        .await
-        .unwrap_err()
-        .contains("decode remote execution stdout"));
-        assert!(handle_stdout_event(
-            Some(event(
-                Some("execution"),
-                REMOTE_EXECUTION_EVENT,
-                serde_json::json!({
-                    "dataBase64": base64::engine::general_purpose::STANDARD.encode(b"stdout")
-                })
-            )),
-            "execution",
-            &mut |_| std::future::ready(Err(bifrost_core::BifrostError::Config(
-                "consumer failed".to_string(),
-            ))),
-        )
-        .await
-        .unwrap_err()
-        .contains("consumer failed"));
-    }
-
-    #[tokio::test]
-    async fn worker_dispatch_covers_prepared_input_run_errors_and_controls() {
-        // The shutdown assertion drains the same registry as the parent tests.
-        let _jobs_guard = crate::worker_runtime::worker_jobs_test_guard_async().await;
-        let state = Arc::new(RemoteExecutionRuntime::default());
-        let (context, mut output) = WorkerStdioContext::test_context(WorkerKind::RemoteExecution);
-        let request =
-            |id: &str, operation: &str, payload: serde_json::Value, job_id: Option<&str>| {
-                ParentFrame::Request {
-                    request: WorkerRequest {
-                        request_id: id.to_string(),
-                        job_id: job_id.map(ToString::to_string),
-                        deadline_unix_ms: None,
-                        operation: operation.to_string(),
-                        payload,
-                    },
-                }
-            };
-
-        dispatch_worker_frame(
-            request(
-                "prepare",
-                "remote_execution.prepare",
-                serde_json::json!({"executionId": "exec-1"}),
-                None,
-            ),
-            context.clone(),
-            state.clone(),
-            "127.0.0.1",
-            0,
-        )
-        .await
-        .unwrap();
-        let WorkerFrame::Response { response } = output.recv().await.unwrap() else {
-            panic!("expected prepare response")
-        };
-        assert_eq!(response.payload["prepared"], true);
-
-        dispatch_worker_frame(
-            request(
-                "stdin",
-                "remote_execution.stdin",
-                serde_json::json!({
-                    "executionId": "exec-1",
-                    "dataBase64": base64::engine::general_purpose::STANDARD.encode(b"input")
-                }),
-                None,
-            ),
-            context.clone(),
-            state.clone(),
-            "127.0.0.1",
-            0,
-        )
-        .await
-        .unwrap();
-        let WorkerFrame::Response { response } = output.recv().await.unwrap() else {
-            panic!("expected stdin response")
-        };
-        assert_eq!(response.payload["accepted"], true);
-
-        dispatch_worker_frame(
-            request(
-                "close",
-                "remote_execution.stdin_close",
-                serde_json::json!({"executionId": "exec-1"}),
-                None,
-            ),
-            context.clone(),
-            state.clone(),
-            "127.0.0.1",
-            0,
-        )
-        .await
-        .unwrap();
-        let WorkerFrame::Response { response } = output.recv().await.unwrap() else {
-            panic!("expected close response")
-        };
-        assert_eq!(response.payload["closed"], true);
-
-        dispatch_worker_frame(
-            request(
-                "run",
-                "remote_execution.run",
-                serde_json::to_value(RemoteExecutionEnvelope::from_command(&RemoteCommand {
-                    command: "unsupported.query".to_string(),
-                    ..Default::default()
-                }))
-                .unwrap(),
-                Some("exec-1"),
-            ),
-            context.clone(),
-            state.clone(),
-            "127.0.0.1",
-            0,
-        )
-        .await
-        .unwrap();
-        let WorkerFrame::Response { response } = output.recv().await.unwrap() else {
-            panic!("expected run response")
-        };
-        assert!(response.ok);
-        assert!(response.payload.is_object());
-        assert!(!state.inputs.lock().await.contains_key("exec-1"));
-
-        for (frame, expected) in [
-            (
-                request(
-                    "bad-base64",
-                    "remote_execution.stdin",
-                    serde_json::json!({"executionId": "exec-1", "dataBase64": "%%%"}),
-                    None,
-                ),
-                "decode execution stdin",
-            ),
-            (
-                request(
-                    "oversized-stdin",
-                    "remote_execution.stdin",
-                    serde_json::json!({
-                        "executionId": "exec-1",
-                        "dataBase64": base64::engine::general_purpose::STANDARD.encode(
-                            vec![b'x'; REMOTE_EXECUTION_INPUT_CHUNK_BYTES + 1]
-                        )
-                    }),
-                    None,
-                ),
-                "exceeds hard limit",
-            ),
-            (
-                request(
-                    "unprepared",
-                    "remote_execution.stdin",
-                    serde_json::json!({"executionId": "missing", "dataBase64": ""}),
-                    None,
-                ),
-                "not prepared",
-            ),
-            (
-                request(
-                    "run-no-job",
-                    "remote_execution.run",
-                    serde_json::json!({}),
-                    None,
-                ),
-                "requires job id",
-            ),
-            (
-                request(
-                    "unknown",
-                    "remote_execution.unknown",
-                    serde_json::json!({}),
-                    None,
-                ),
-                "unsupported",
-            ),
-        ] {
-            let error =
-                dispatch_worker_frame(frame, context.clone(), state.clone(), "127.0.0.1", 0)
-                    .await
-                    .unwrap_err();
-            assert!(error.contains(expected), "{error}");
-        }
-
-        state.inputs.lock().await.insert(
-            "cancel-me".to_string(),
-            PreparedInput {
-                sender: None,
-                receiver: None,
-            },
-        );
-        dispatch_worker_frame(
-            ParentFrame::Cancel {
-                request_id: "cancel".to_string(),
-                job_id: Some("cancel-me".to_string()),
-            },
-            context.clone(),
-            state.clone(),
-            "127.0.0.1",
-            0,
-        )
-        .await
-        .unwrap();
-        assert!(!state.inputs.lock().await.contains_key("cancel-me"));
-
-        dispatch_worker_frame(
-            ParentFrame::ConfigApply {
-                request_id: "config".to_string(),
-                generation: 1,
-                payload: serde_json::Value::Null,
-            },
-            context.clone(),
-            state.clone(),
-            "127.0.0.1",
-            0,
-        )
-        .await
-        .unwrap();
-        let WorkerFrame::Response { response } = output.recv().await.unwrap() else {
-            panic!("expected config response")
-        };
-        assert!(response.error.unwrap().contains("no mutable configuration"));
-
-        for frame in [
-            ParentFrame::Ping {
-                request_id: "ping".to_string(),
-            },
-            ParentFrame::Shutdown {
-                request_id: "shutdown".to_string(),
-            },
-        ] {
-            dispatch_worker_frame(frame, context.clone(), state.clone(), "127.0.0.1", 0)
-                .await
-                .unwrap();
-        }
-        assert!(state.inputs.lock().await.is_empty());
-        assert!(!cancel_registered_execution("missing", "request", "job")
-            .await
-            .unwrap());
-        assert_eq!(
-            stop_all_registered_executions(Duration::from_millis(1)).await,
-            0
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn parent_forwards_chunked_stdin_cancels_registered_runs_and_cleans_up() {
-        let _jobs_guard = crate::worker_runtime::worker_jobs_test_guard_async().await;
-        crate::worker_runtime::clear_worker_jobs_for_tests();
-        let tail = r#"
-run_id=''
-while IFS= read -r line; do
-  case "$line" in
-    *'"type":"request"'*)
-      request_id=$(printf '%s' "$line" | sed -n -e 's/.*"requestId":"\([^"]*\)".*/\1/p' -e 's/.*"request_id":"\([^"]*\)".*/\1/p')
-      case "$line" in
-        *'remote_execution.run'*) run_id="$request_id" ;;
-        *) printf '{"type":"response","response":{"requestId":"%s","ok":true,"cancelled":false,"payload":{"accepted":true},"error":null}}\n' "$request_id" ;;
-      esac
-      ;;
-    *'"type":"cancel"'*)
-      printf '{"type":"response","response":{"requestId":"%s","ok":false,"cancelled":true,"payload":null,"error":"cancel acknowledged"}}\n' "$run_id"
-      run_id=''
-      ;;
-    *'"type":"shutdown"'*)
-      printf '{"type":"goodbye","worker_instance_id":"fake-instance","reason":"shutdown acknowledged"}\n'
-      exit 0
-      ;;
-  esac
-done
-"#;
-        let key = format!("remote_execution:test-{}", uuid::Uuid::new_v4());
-        let mut spec =
-            crate::worker_runtime::test_shell_worker_spec(&key, WorkerKind::RemoteExecution, tail);
-        spec.request_timeout = Duration::from_secs(2);
-        spec.heartbeat_timeout = Duration::from_secs(3);
-        let worker = ManagedWorker::spawn(spec).await.unwrap();
-
-        let (stdin_tx, stdin_rx) = mpsc::channel(1);
-        stdin_tx
-            .send(vec![b'x'; REMOTE_EXECUTION_INPUT_CHUNK_BYTES * 2 + 7])
-            .await
-            .unwrap();
-        drop(stdin_tx);
-        forward_stdin(
-            worker.clone(),
-            "execution-chunks".to_string(),
-            Some(stdin_rx),
-        )
-        .await
-        .unwrap();
-        forward_stdin(worker.clone(), "execution-empty".to_string(), None)
-            .await
-            .unwrap();
-
-        let temp = tempfile::tempdir().unwrap();
-        let stderr_path = temp.path().join("worker.stderr.log");
-        std::fs::write(&stderr_path, b"temporary worker log").unwrap();
-        let shutdown_guard = WorkerShutdownGuard::new(worker.clone(), stderr_path.clone());
-        let request_id = "registered-cancel-request".to_string();
-        let request_worker = worker.clone();
-        let pending = tokio::spawn(async move {
-            request_worker
-                .request_with_id(
-                    request_id,
-                    Some("registered-cancel-job".to_string()),
-                    "remote_execution.run",
-                    serde_json::Value::Null,
-                    None,
-                )
-                .await
-        });
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while crate::worker_runtime::worker_job("registered-cancel-request")
-                .is_none_or(|job| job.status != crate::worker_runtime::WorkerJobStatus::Running)
-            {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        assert!(cancel_registered_execution(
-            &key,
-            "registered-cancel-request",
-            "registered-cancel-job"
-        )
-        .await
-        .unwrap());
-        assert_eq!(pending.await.unwrap().unwrap_err(), "cancel acknowledged");
-
-        assert_eq!(
-            stop_all_registered_executions(Duration::from_secs(1)).await,
-            1
-        );
-        drop(shutdown_guard);
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while stderr_path.exists() || worker.state() != WorkerLifecycleState::Stopped {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        assert!(!ACTIVE_EXECUTION_WORKERS.contains_key(&key));
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn parent_execute_remote_command_streams_output_and_reaps_the_worker() {
-        let _jobs_guard = crate::worker_runtime::worker_jobs_test_guard_async().await;
-        crate::worker_runtime::clear_worker_jobs_for_tests();
-        let key = format!("remote_execution:execute-{}", uuid::Uuid::new_v4());
-        let tail = r#"
-while IFS= read -r line; do
-  case "$line" in
-    *'"type":"request"'*)
-      request_id=$(printf '%s' "$line" | sed -n -e 's/.*"requestId":"\([^"]*\)".*/\1/p' -e 's/.*"request_id":"\([^"]*\)".*/\1/p')
-      case "$line" in
-        *'remote_execution.run'*)
-          job_id=$(printf '%s' "$line" | sed -n -e 's/.*"jobId":"\([^"]*\)".*/\1/p' -e 's/.*"job_id":"\([^"]*\)".*/\1/p')
-          printf '{"type":"event","event":{"requestId":"%s","jobId":"%s","event":"remote_execution.stdout","payload":{"dataBase64":"c3RyZWFtZWQ="}}}\n' "$request_id" "$job_id"
-          ;;
-      esac
-      printf '{"type":"response","response":{"requestId":"%s","ok":true,"cancelled":false,"payload":{},"error":null}}\n' "$request_id"
-      ;;
-    *'"type":"shutdown"'*)
-      printf '{"type":"goodbye","worker_instance_id":"fake-instance","reason":"shutdown acknowledged"}\n'
-      exit 0
-      ;;
-  esac
-done
-"#;
-        let mut spec =
-            crate::worker_runtime::test_shell_worker_spec(&key, WorkerKind::RemoteExecution, tail);
-        spec.request_timeout = Duration::from_secs(2);
-        spec.heartbeat_timeout = Duration::from_secs(3);
-        *TEST_REMOTE_EXECUTION_SPAWN_SPEC.lock() = Some(spec);
-
-        let mut streamed = Vec::new();
-        let response = execute_remote_command(
-            &RemoteCommand {
-                command: "query.status".to_string(),
-                timeout_ms: Some(1_000),
-                ..Default::default()
-            },
-            "127.0.0.1",
-            0,
-            None,
-            &mut |chunk| {
-                streamed.extend(chunk);
-                std::future::ready(Ok(()))
-            },
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(response.exit_code, 0);
-        assert_eq!(streamed, b"streamed");
-        assert!(!ACTIVE_EXECUTION_WORKERS.contains_key(&key));
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn parent_execute_remote_command_rejects_suspension_bad_results_and_stdin_failures() {
-        let _jobs_guard = crate::worker_runtime::worker_jobs_test_guard_async().await;
-        crate::worker_runtime::clear_worker_jobs_for_tests();
-        let supervisor = global_worker_supervisor();
-
-        supervisor
-            .suspend_kind(WorkerKind::RemoteExecution, Duration::ZERO)
-            .await;
-        let error =
-            execute_remote_command(&RemoteCommand::default(), "127.0.0.1", 0, None, &mut |_| {
-                std::future::ready(Ok(()))
-            })
-            .await
-            .unwrap_err();
-        assert!(error.contains("suspended"), "{error}");
-        supervisor.resume_kind(WorkerKind::RemoteExecution);
-
-        let malformed_key = format!("remote_execution:malformed-{}", uuid::Uuid::new_v4());
-        let malformed_tail = r#"
-while IFS= read -r line; do
-  case "$line" in
-    *'"type":"request"'*)
-      request_id=$(printf '%s' "$line" | sed -n -e 's/.*"requestId":"\([^"]*\)".*/\1/p' -e 's/.*"request_id":"\([^"]*\)".*/\1/p')
-      case "$line" in
-        *'remote_execution.run'*) payload='null' ;;
-        *) payload='{"accepted":true}' ;;
-      esac
-      printf '{"type":"response","response":{"requestId":"%s","ok":true,"cancelled":false,"payload":%s,"error":null}}\n' "$request_id" "$payload"
-      ;;
-    *'"type":"shutdown"'*)
-      printf '{"type":"goodbye","worker_instance_id":"fake-instance","reason":"shutdown acknowledged"}\n'
-      exit 0
-      ;;
-  esac
-done
-"#;
-        let mut malformed_spec = crate::worker_runtime::test_shell_worker_spec(
-            &malformed_key,
-            WorkerKind::RemoteExecution,
-            malformed_tail,
-        );
-        malformed_spec.request_timeout = Duration::from_secs(2);
-        malformed_spec.heartbeat_timeout = Duration::from_secs(3);
-        *TEST_REMOTE_EXECUTION_SPAWN_SPEC.lock() = Some(malformed_spec);
-        let error =
-            execute_remote_command(&RemoteCommand::default(), "127.0.0.1", 0, None, &mut |_| {
-                std::future::ready(Ok(()))
-            })
-            .await
-            .unwrap_err();
-        assert!(error.contains("parse remote execution response"), "{error}");
-
-        let stdin_key = format!("remote_execution:stdin-error-{}", uuid::Uuid::new_v4());
-        let stdin_tail = r#"
-run_id=''
-while IFS= read -r line; do
-  case "$line" in
-    *'"type":"request"'*)
-      request_id=$(printf '%s' "$line" | sed -n -e 's/.*"requestId":"\([^"]*\)".*/\1/p' -e 's/.*"request_id":"\([^"]*\)".*/\1/p')
-      case "$line" in
-        *'remote_execution.run'*) run_id="$request_id" ;;
-        *'remote_execution.stdin'*)
-          printf '{"type":"response","response":{"requestId":"%s","ok":false,"cancelled":false,"payload":null,"error":"stdin rejected"}}\n' "$request_id"
-          ;;
-        *)
-          printf '{"type":"response","response":{"requestId":"%s","ok":true,"cancelled":false,"payload":{"accepted":true},"error":null}}\n' "$request_id"
-          ;;
-      esac
-      ;;
-    *'"type":"cancel"'*)
-      printf '{"type":"response","response":{"requestId":"%s","ok":false,"cancelled":true,"payload":null,"error":"cancel acknowledged"}}\n' "$run_id"
-      ;;
-    *'"type":"shutdown"'*)
-      printf '{"type":"goodbye","worker_instance_id":"fake-instance","reason":"shutdown acknowledged"}\n'
-      exit 0
-      ;;
-  esac
-done
-"#;
-        let mut stdin_spec = crate::worker_runtime::test_shell_worker_spec(
-            &stdin_key,
-            WorkerKind::RemoteExecution,
-            stdin_tail,
-        );
-        stdin_spec.request_timeout = Duration::from_secs(2);
-        stdin_spec.heartbeat_timeout = Duration::from_secs(3);
-        stdin_spec.max_concurrency = 8;
-        *TEST_REMOTE_EXECUTION_SPAWN_SPEC.lock() = Some(stdin_spec);
-        let (stdin_tx, stdin_rx) = mpsc::channel(1);
-        stdin_tx.send(b"stdin".to_vec()).await.unwrap();
-        drop(stdin_tx);
-        let error = execute_remote_command(
-            &RemoteCommand::default(),
-            "127.0.0.1",
-            0,
-            Some(stdin_rx),
-            &mut |_| std::future::ready(Ok(())),
-        )
-        .await
-        .unwrap_err();
-        assert!(error.contains("stdin rejected"), "{error}");
-
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while ACTIVE_EXECUTION_WORKERS.contains_key(&malformed_key)
-                || ACTIVE_EXECUTION_WORKERS.contains_key(&stdin_key)
-            {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-    }
-}
+mod tests;

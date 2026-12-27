@@ -383,6 +383,14 @@ pub enum OutputMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum FrameDeliveryMode {
+    Dual,
+    FrameOnly,
+    StreamOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CallStatus {
     Pending,
     Authorized,
@@ -652,6 +660,8 @@ pub struct RemoteCommand {
     pub pty: Option<RemotePtyRequest>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_mode: Option<OutputMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_mode: Option<FrameDeliveryMode>,
     #[serde(skip)]
     pub grant_id: Option<String>,
     /// Caller fingerprint snapshotted from the grant; used for file-policy matching.

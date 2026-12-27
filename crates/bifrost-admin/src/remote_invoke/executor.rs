@@ -324,7 +324,9 @@ enum SearchServiceEvent {
 
 impl RemoteInvokeExecutor {
     pub fn new(admin_host: &str, admin_port: u16) -> Self {
+        // This executor only constructs plain HTTP Admin URLs.
         let http = direct_reqwest_client_builder()
+            .tls_built_in_native_certs(false)
             .connect_timeout(std::time::Duration::from_secs(5))
             .timeout(std::time::Duration::from_secs(REQUEST_TIMEOUT_SECS))
             .build()
@@ -3320,14 +3322,11 @@ impl RemoteInvokeExecutor {
         F: FnMut(Vec<u8>) -> Fut,
         Fut: Future<Output = Result<()>>,
     {
-        // Keep each encrypted stdout frame well below Relay's 2 MiB body cap
-        // (even after base64 + JSON envelope overhead) so large screenshots and
-        // AX snapshots stream reliably end-to-end.
-        const MAX_STDOUT_CHUNK_BYTES: usize = 256 * 1024;
-        if !body.is_empty() {
-            for chunk in body.as_bytes().chunks(MAX_STDOUT_CHUNK_BYTES) {
-                on_stdout(chunk.to_vec()).await?;
-            }
+        // Keep each encrypted stdout frame well below Relay's 10 MiB frame cap
+        // (and under 2 MiB even after AEAD + Base64 + JSON envelope overhead)
+        // while splitting strictly on UTF-8 character boundaries.
+        for chunk in split_utf8_chunks(&body, MAX_STDOUT_CHUNK_BYTES) {
+            on_stdout(chunk.as_bytes().to_vec()).await?;
         }
         Ok(body)
     }
@@ -3989,6 +3988,32 @@ fn truncate_str(input: &str, max_len: usize) -> String {
 fn highlight_keyword(text: &str, keyword: &str) -> String {
     let _ = keyword;
     text.to_string()
+}
+
+pub(crate) const MAX_STDOUT_CHUNK_BYTES: usize = 1024 * 1024;
+
+fn split_utf8_chunks(body: &str, max_bytes: usize) -> Vec<&str> {
+    if body.is_empty() || max_bytes == 0 {
+        return Vec::new();
+    }
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    while start < body.len() {
+        let mut end = (start + max_bytes).min(body.len());
+        while end > start && !body.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == start {
+            end = body[start..]
+                .chars()
+                .next()
+                .map(|ch| start + ch.len_utf8())
+                .unwrap_or(body.len());
+        }
+        chunks.push(&body[start..end]);
+        start = end;
+    }
+    chunks
 }
 
 #[cfg(test)]
@@ -6908,5 +6933,37 @@ mod coverage_boost {
             repl_failed(&resp),
             "expected browser.navigate to be denied under browser_use=Observe even when computer_use=Control"
         );
+    }
+
+    #[tokio::test]
+    async fn emit_stdout_uses_one_mib_chunks_and_preserves_utf8_boundaries() {
+        assert_eq!(MAX_STDOUT_CHUNK_BYTES, 1024 * 1024);
+        assert!(split_utf8_chunks("", 16).is_empty());
+        assert!(split_utf8_chunks("abc", 0).is_empty());
+
+        // Multi-byte UTF-8 characters (3 bytes each) must never split mid-character.
+        let utf8_chunks = split_utf8_chunks("你好世界", 5);
+        assert_eq!(utf8_chunks, vec!["你", "好", "世", "界"]);
+        // Single multi-byte char wider than max_bytes still makes forward progress.
+        assert_eq!(split_utf8_chunks("你a", 2), vec!["你", "a"]);
+
+        let executor = RemoteInvokeExecutor::new("127.0.0.1", 0);
+        // 1.5 MiB ASCII payload should split into exactly 2 chunks (1 MiB + 0.5 MiB).
+        let payload = "a".repeat(MAX_STDOUT_CHUNK_BYTES + 512 * 1024);
+        let mut emitted: Vec<Vec<u8>> = Vec::new();
+        let returned = executor
+            .emit_stdout(
+                &mut |chunk| {
+                    emitted.push(chunk);
+                    async { Ok(()) }
+                },
+                payload.clone(),
+            )
+            .await
+            .expect("emit_stdout should succeed");
+        assert_eq!(returned.len(), payload.len());
+        assert_eq!(emitted.len(), 2);
+        assert_eq!(emitted[0].len(), MAX_STDOUT_CHUNK_BYTES);
+        assert_eq!(emitted[1].len(), 512 * 1024);
     }
 }
