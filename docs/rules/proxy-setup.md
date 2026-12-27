@@ -311,4 +311,4 @@ export BIFROST_WIREGUARD_PRIVATE_NETWORK_ACL='{"rules":[{"from":"00000000-0000-0
 Mac 上接受本地应用连接需要系统 WireGuard 隧道；手机应在同一个 SFM 配置内
 按私网 CIDR 分流，不要求更改 Sill 或将其端口暴露到公网。此初版仅支持 IPv4
 管理账号之间的 TCP/UDP，不保证 ICMP、跨网关组网或公网 NAT 穿透。
-见 [私有网络设计](../../design/wireguard-private-network.md)。
+见 [私有网络设计](https://github.com/bifrost-proxy/bifrost/blob/main/design/wireguard-private-network.md)。

@@ -311,4 +311,4 @@ Mac hosts serving native applications need an OS-level WireGuard interface.
 Keep Sill's pairing and TLS enabled; never expose its service directly.
 This is IPv4 TCP/UDP on the same listener only, not a general-purpose mesh
 with ICMP, subnet routing or direct NAT traversal.
-See [design](../../design/wireguard-private-network.md).
+See [design](https://github.com/bifrost-proxy/bifrost/blob/main/design/wireguard-private-network.md).
