@@ -19,9 +19,12 @@ use bifrost_command::{
     CanonicalQueryCommand, FilterCondition, SearchArgs, SearchFilters, SearchScope, TrafficGetArgs,
     TrafficListArgs, TrafficListDirection,
 };
+use bifrost_core::http_client::{
+    is_unknown_ca_tls_error, remote_relay_client_builder_with_generation,
+};
+use bifrost_core::native_cert_cache::cached_native_certificate_generation;
 use bifrost_core::{
-    apply_remote_relay_headers, cached_native_certificate_generation, is_unknown_ca_tls_error,
-    remote_relay_client_builder_with_generation, remote_relay_headers_from_env, BifrostError,
+    apply_remote_relay_headers, remote_relay_headers_from_env, BifrostError,
     REMOTE_RELAY_HEADERS_ENV,
 };
 use colored::Colorize;

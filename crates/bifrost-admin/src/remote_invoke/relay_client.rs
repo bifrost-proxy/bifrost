@@ -1,9 +1,11 @@
 use std::time::Duration;
 
-use bifrost_core::{
-    apply_remote_relay_headers, remote_relay_headers_from_env,
+use bifrost_core::http_client::{
     remote_relay_reqwest_client_builder_with_native_certs,
-    remote_relay_sse_reqwest_client_builder_with_native_certs, BifrostError, Result,
+    remote_relay_sse_reqwest_client_builder_with_native_certs,
+};
+use bifrost_core::{
+    apply_remote_relay_headers, remote_relay_headers_from_env, BifrostError, Result,
     REMOTE_RELAY_HEADERS_ENV,
 };
 use parking_lot::RwLock;

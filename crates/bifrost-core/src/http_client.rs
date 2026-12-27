@@ -182,7 +182,7 @@ pub fn direct_blocking_reqwest_client_builder() -> reqwest::blocking::ClientBuil
 
 pub fn remote_relay_uses_native_certs_eagerly() -> bool {
     should_eagerly_load_native_certs(REMOTE_RELAY_TRUST_PROFILE)
-        || crate::cached_native_certificate_generation().is_some()
+        || crate::native_cert_cache::cached_native_certificate_generation().is_some()
 }
 
 pub fn remote_relay_reqwest_client_builder() -> reqwest::ClientBuilder {
