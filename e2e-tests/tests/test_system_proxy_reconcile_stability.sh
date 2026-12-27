@@ -9,7 +9,7 @@ export BIFROST_SYSTEM_PROXY_RECONCILE_SECS
 export BIFROST_SYSTEM_PROXY_DISABLE_LIFECYCLE_HELPER=1
 # Count completed read-only inspections as well as transitions, so a stalled
 # coordinator cannot satisfy the one-transition convergence assertion.
-export RUST_LOG="bifrost::commands::start::system_proxy_reconcile=debug,info"
+export RUST_LOG="bifrost_cli::commands::start::system_proxy_reconcile=debug,info"
 unset BIFROST_DESKTOP_CORE BIFROST_DESKTOP_APP
 
 set -euo pipefail
