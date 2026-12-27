@@ -604,6 +604,7 @@ impl State {
                        enabled: bool,
                        managed: bool,
                        available: bool,
+                       private_endpoint_available: bool,
                        export_blocked: Option<&str>| {
             let t = &a.traffic;
             let wg = (protocol == "wireguard").then(|| a.wireguard_status());
@@ -614,11 +615,11 @@ impl State {
                     (ip, last, t.active.load(Relaxed) > 0)
                 }
             };
-            rows.push(json!({"id":a.id,"protocol":protocol,"name":name,"managed":managed,"target":target,"enabled":enabled,"available":available,"export_blocked":export_blocked,"ip":ip,"last":last,"online":online,"up":t.up.load(Relaxed),"down":t.down.load(Relaxed),"private_ip":a.address,"wireguard_status":wg,"private_device_id":if managed { self.store.private_bindings.get(&a.id) } else { None }}));
+            rows.push(json!({"id":a.id,"protocol":protocol,"name":name,"managed":managed,"target":target,"enabled":enabled,"available":available,"private_endpoint_available":private_endpoint_available,"export_blocked":export_blocked,"ip":ip,"last":last,"online":online,"up":t.up.load(Relaxed),"down":t.down.load(Relaxed),"private_ip":a.address,"wireguard_status":wg,"private_device_id":if managed { self.store.private_bindings.get(&a.id) } else { None }}));
         };
         for (p, l) in &self.listeners {
             listeners.push(
-                json!({"protocol":p,"host":l.default_host(local_ips),"port":l.port,"supported":self.listener(p).is_ok(),"private_network":matches!(&l.endpoint, Endpoint::Wireguard { private_network: true, .. })}),
+                json!({"protocol":p,"host":l.default_host(local_ips),"port":l.port,"supported":self.account_listener(p).is_ok(),"private_network":matches!(&l.endpoint, Endpoint::Wireguard { private_network: true, .. })}),
             );
             for a in &l.bootstrap {
                 let b = doc
@@ -634,6 +635,7 @@ impl State {
                     target != "deny",
                     false,
                     true,
+                    false,
                     self.startup_export(doc, p, l, a).err(),
                 );
             }
@@ -641,7 +643,9 @@ impl State {
         for (id, r) in &self.store.rows {
             let listener = self.listener(&r.protocol).ok();
             let available = listener.is_some_and(|l| l.accepts(r));
-            let conflict = listener.is_some_and(|l| l.has_startup(id));
+            let account_listener = self.account_listener(&r.protocol).ok();
+            let conflict = account_listener.is_some_and(|l| l.has_startup(id));
+            let private_endpoint_available = self.private_endpoint(id, r).is_some();
             add(
                 &r.protocol,
                 &self.accounts[id],
@@ -650,11 +654,46 @@ impl State {
                 r.enabled,
                 true,
                 available,
+                private_endpoint_available,
                 conflict.then_some("conflict"),
             );
         }
         json!({"revision":self.store.revision,"local_ips":local_ips,"listeners":listeners,"rows":rows})
     }
+    // Mixed profiles use their authenticated proxy to fetch rules; the
+    // WireGuard device endpoint does not require a separate TUIC listener.
+    fn private_endpoint(&self, id: &str, row: &Record) -> Option<&Listener> {
+        if row.protocol != "wireguard" || !row.enabled || row.target == "deny" {
+            return None;
+        }
+        self.listeners.get("wireguard").filter(|listener| {
+            matches!(
+                &listener.endpoint,
+                Endpoint::Wireguard {
+                    private_network: true,
+                    ..
+                }
+            ) && !listener.has_startup(id)
+                && listener.accepts(row)
+        })
+    }
+
+    fn account_listener(&self, p: &str) -> Result<&Listener, String> {
+        if let Some(listener) = self.listeners.get(p).filter(|listener| {
+            p == "wireguard"
+                && matches!(
+                    &listener.endpoint,
+                    Endpoint::Wireguard {
+                        private_network: true,
+                        ..
+                    }
+                )
+        }) {
+            return Ok(listener);
+        }
+        self.listener(p)
+    }
+
     fn listener(&self, p: &str) -> Result<&Listener, String> {
         if p == "wireguard" && !self.listeners.contains_key("tuic") {
             return Err("WireGuard profiles need TUIC for rule downloads".into());
@@ -737,7 +776,7 @@ impl Center {
                 target,
             } => {
                 let (name, target) = checked(name, target, doc)?;
-                let l = state.listener(&protocol)?;
+                let l = state.account_listener(&protocol)?;
                 let address = if let Endpoint::Wireguard { reserved, .. } = &l.endpoint {
                     Some(
                         (2..=254)
@@ -779,7 +818,7 @@ impl Center {
             }
             Command::Rotate { id } => {
                 let row = next.rows.get_mut(&id).ok_or("Unknown device")?;
-                let l = state.listener(&row.protocol)?;
+                let l = state.account_listener(&row.protocol)?;
                 row.secret = l.generate();
                 row.feed_secret = row.address.map(|_| l.generate());
                 id
@@ -846,18 +885,9 @@ impl Center {
                 // The private endpoint does not need a separate TUIC rules-only
                 // listener: the existing authenticated proxy handles rule fetch.
                 let private_listener = state
-                    .listeners
-                    .get("wireguard")
-                    .ok_or("WireGuard unavailable")?;
-                if !r.enabled
-                    || !device.enabled
-                    || l.has_startup(&id)
-                    || private_listener.has_startup(&private_id)
-                    || !l.accepts(r)
-                    || !private_listener.accepts(device)
-                    || r.target == "deny"
-                    || device.target == "deny"
-                {
+                    .private_endpoint(&private_id, device)
+                    .ok_or("Private device unavailable")?;
+                if !r.enabled || l.has_startup(&id) || !l.accepts(r) || r.target == "deny" {
                     return Err("Device unavailable".into());
                 }
                 return export::profile_with_private(

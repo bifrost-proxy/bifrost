@@ -254,13 +254,13 @@ test("mobile More exposes every workspace and keeps both editor panes usable", a
   await page.getByTestId("mobile-nav").locator('[data-nav-key="/rules"]').tap();
   await expect(panes).toBeVisible();
   await panes.getByText("List", { exact: true }).tap();
-  await expect(panes.locator(".ant-segmented-item-selected")).toContainText(
-    "List",
-  );
+  await expect(panes.getByRole("radio", { name: "List" })).toBeChecked();
+  await expect(page.getByTestId("rules-list")).toBeVisible();
+  await expect(page.getByTestId("rules-page").locator(".mobile-editor")).toBeHidden();
   await panes.getByText("Editor", { exact: true }).tap();
-  await expect(panes.locator(".ant-segmented-item-selected")).toContainText(
-    "Editor",
-  );
+  await expect(panes.getByRole("radio", { name: "Editor" })).toBeChecked();
+  await expect(page.getByTestId("rules-list")).toBeHidden();
+  await expect(page.getByTestId("rules-page").locator(".mobile-editor")).toBeVisible();
   await checkBottom(page);
 });
 

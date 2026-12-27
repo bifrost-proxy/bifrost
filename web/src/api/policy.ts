@@ -123,6 +123,7 @@ export interface Device {
   export_blocked: "requires_auto" | "missing_credentials" | "conflict" | null;
   enabled: boolean;
   available: boolean;
+  private_endpoint_available?: boolean;
   online: boolean;
   last: number | null;
   ip: string | null;

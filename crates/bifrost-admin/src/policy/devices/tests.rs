@@ -143,6 +143,80 @@ fn mixed_profile_keeps_internet_gateway_and_private_route_separate() {
 }
 
 #[test]
+fn private_endpoint_management_and_mixed_export_without_tuic() {
+    let dir = tempfile::tempdir().unwrap();
+    let center = setup(dir.path());
+    center.publish(0, super::super::tests::fixture()).unwrap();
+    center.devices.detach("tuic");
+    center.devices.attach(
+        "wireguard",
+        8001,
+        Endpoint::Wireguard {
+            public_key: "public".into(),
+            reserved: vec![[10, 77, 0, 2].into()],
+            private_network: true,
+        },
+        vec![],
+    );
+    for protocol in ["hysteria2", "wireguard"] {
+        apply(
+            &center,
+            json!({"action":"create","name":protocol,"target":"auto","protocol":protocol}),
+        )
+        .unwrap();
+    }
+    let proxy = center.devices.accounts("hysteria2").pop().unwrap();
+    let private = center.devices.accounts("wireguard").pop().unwrap();
+    let listed = center.devices_api(None).unwrap();
+    let row = listed["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == private.id)
+        .unwrap();
+    assert_eq!(row["available"], false);
+    assert_eq!(row["private_endpoint_available"], true);
+    assert!(listed["listeners"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|l| { l["protocol"] == "wireguard" && l["supported"].as_bool() == Some(true) }));
+    assert!(apply(
+        &center,
+        json!({"action":"export","id":private.id,"host":"vpn.test"})
+    )
+    .is_err());
+    let mixed =
+        json!({"action":"export_mixed","id":proxy.id,"private_id":private.id,"host":"vpn.test"});
+    let profile = apply(&center, mixed.clone()).unwrap();
+    assert_eq!(profile["config"]["http_clients"][0]["detour"], "gateway");
+    assert_eq!(
+        profile["config"]["endpoints"][0]["private_key"],
+        private.secret
+    );
+    apply(&center, json!({"action":"rotate","id":private.id})).unwrap();
+    let rotated = apply(&center, mixed.clone()).unwrap();
+    assert_ne!(
+        rotated["config"]["endpoints"][0]["private_key"],
+        private.secret
+    );
+    apply(
+        &center,
+        json!({"action":"enable","id":private.id,"enabled":false}),
+    )
+    .unwrap();
+    let listed = center.devices_api(None).unwrap();
+    let row = listed["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == private.id)
+        .unwrap();
+    assert_eq!(row["private_endpoint_available"], false);
+    assert!(apply(&center, mixed).is_err());
+}
+
+#[test]
 fn private_dns_labels_are_stable_and_ambiguous_names_fail_closed() {
     let dir = tempfile::tempdir().unwrap();
     let center = setup(dir.path());

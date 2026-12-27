@@ -368,7 +368,10 @@ export default function Devices({ nodes }: { nodes: string[] }) {
   const listeners = data?.listeners ?? [];
   const privateEnabled = listeners.some((listener) => listener.protocol === "wireguard" && listener.private_network);
   const privateMembers = privateEnabled
-    ? (data?.rows ?? []).filter((row) => row.managed && row.protocol === "wireguard" && row.enabled && row.available && !row.export_blocked)
+    ? (data?.rows ?? []).filter((row) =>
+        row.managed && row.protocol === "wireguard" && row.enabled &&
+        (row.private_endpoint_available ?? row.available) && !row.export_blocked,
+      )
     : [];
   const options = listeners
     .filter((x) => x.supported)
@@ -566,12 +569,12 @@ export default function Devices({ nodes }: { nodes: string[] }) {
               <Flex vertical>
                 <Badge
                   status={
-                    r.enabled && r.available && r.online ? "success" : "default"
+                    r.enabled && (r.available || r.private_endpoint_available) && r.online ? "success" : "default"
                   }
                   text={
                     !r.enabled
                       ? l("Disabled", "已停用")
-                      : !r.available
+                      : !r.available && !r.private_endpoint_available
                         ? l("Unavailable", "未监听")
                         : r.online
                           ? l("Online", "在线")
@@ -621,7 +624,9 @@ export default function Devices({ nodes }: { nodes: string[] }) {
                   title={
                     r.export_blocked === "conflict"
                       ? l("Duplicate account ID", "账号 ID 冲突")
-                      : undefined
+                      : r.private_endpoint_available && !r.available
+                        ? l("Use a mixed profile from a proxy account", "请从代理账号导出混合配置")
+                        : undefined
                   }
                   icon={<QrcodeOutlined />}
                   onClick={() => setShare({ row: r, revision: data!.revision })}
@@ -696,7 +701,7 @@ export default function Devices({ nodes }: { nodes: string[] }) {
                             type="link"
                             danger={action === "delete"}
                             disabled={
-                              busy || (action === "rotate" && !r.available)
+                              busy || (action === "rotate" && !r.available && !r.private_endpoint_available)
                             }
                           >
                             {label}
