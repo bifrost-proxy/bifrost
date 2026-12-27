@@ -790,6 +790,7 @@ mod tests {
                 login: false,
                 pty: None,
                 output_mode: None,
+                stream_mode: None,
                 caller_fingerprint: None,
                 ssh_fingerprint: None,
                 file_access: FileAccessScope::default(),

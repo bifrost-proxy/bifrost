@@ -746,7 +746,11 @@ async fn handle_worker_frame(
                 )
                 .await;
         }
-        ParentFrame::Shutdown { .. } => worker.stop(),
+        ParentFrame::Shutdown { .. } => {
+            worker.stop();
+            let _ = super::remote_execution::stop_all_registered_executions(Duration::from_secs(2))
+                .await;
+        }
         ParentFrame::Ping { .. } => {}
     }
     Ok(())

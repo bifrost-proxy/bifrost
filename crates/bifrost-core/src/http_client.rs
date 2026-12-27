@@ -6,6 +6,7 @@ use std::sync::{Arc, LazyLock, Mutex, RwLock};
 pub const BIFROST_CA_BUNDLE_ENV: &str = "BIFROST_CA_BUNDLE";
 pub const BIFROST_CA_DIR_ENV: &str = "BIFROST_CA_DIR";
 pub const BIFROST_UNSAFE_SSL_ENV: &str = "BIFROST_UNSAFE_SSL";
+pub const BIFROST_USE_NATIVE_CERTS_ENV: &str = "BIFROST_USE_NATIVE_CERTS";
 pub const GITHUB_CA_BUNDLE_ENV: &str = "BIFROST_GITHUB_CA_BUNDLE";
 pub const GITHUB_CA_DIR_ENV: &str = "BIFROST_GITHUB_CA_DIR";
 pub const GITHUB_UNSAFE_SSL_ENV: &str = "BIFROST_GITHUB_UNSAFE_SSL";
@@ -164,7 +165,10 @@ static OUTBOUND_HTTP_CLIENT: LazyLock<SharedHttpClientCache> =
     LazyLock::new(SharedHttpClientCache::default);
 
 pub fn direct_reqwest_client_builder() -> reqwest::ClientBuilder {
-    reqwest::Client::builder().no_proxy()
+    reqwest::Client::builder()
+        .no_proxy()
+        .tls_built_in_webpki_certs(true)
+        .tls_built_in_native_certs(false)
 }
 
 pub fn direct_sse_reqwest_client_builder() -> reqwest::ClientBuilder {
@@ -176,15 +180,35 @@ pub fn direct_sse_reqwest_client_builder() -> reqwest::ClientBuilder {
 }
 
 pub fn direct_blocking_reqwest_client_builder() -> reqwest::blocking::ClientBuilder {
-    reqwest::blocking::Client::builder().no_proxy()
+    reqwest::blocking::Client::builder()
+        .no_proxy()
+        .tls_built_in_webpki_certs(true)
+        .tls_built_in_native_certs(false)
+}
+
+pub fn remote_relay_uses_native_certs_eagerly() -> bool {
+    should_eagerly_load_native_certs(REMOTE_RELAY_TRUST_PROFILE)
+        || crate::native_cert_cache::cached_native_certificates_der().is_some()
 }
 
 pub fn remote_relay_reqwest_client_builder() -> reqwest::ClientBuilder {
+    trusted_reqwest_client_builder_lazy(REMOTE_RELAY_TRUST_PROFILE)
+}
+
+pub fn remote_relay_reqwest_client_builder_with_native_certs() -> reqwest::ClientBuilder {
     trusted_reqwest_client_builder(REMOTE_RELAY_TRUST_PROFILE)
 }
 
 pub fn remote_relay_sse_reqwest_client_builder() -> reqwest::ClientBuilder {
     remote_relay_reqwest_client_builder()
+        .no_gzip()
+        .no_brotli()
+        .no_zstd()
+        .no_deflate()
+}
+
+pub fn remote_relay_sse_reqwest_client_builder_with_native_certs() -> reqwest::ClientBuilder {
+    remote_relay_reqwest_client_builder_with_native_certs()
         .no_gzip()
         .no_brotli()
         .no_zstd()
@@ -243,6 +267,23 @@ pub fn format_reqwest_error(error: &reqwest::Error) -> String {
     message
 }
 
+pub fn is_unknown_ca_tls_error(error: &reqwest::Error) -> bool {
+    is_unknown_ca_error_message(&format_reqwest_error(error))
+}
+
+fn is_unknown_ca_error_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("unknownissuer")
+        || lower.contains("unknown issuer")
+        || lower.contains("unknown ca")
+        || lower.contains("unknown_ca")
+        || lower.contains("invalid peer certificate")
+        || lower.contains("certificate verify failed")
+        || lower.contains("self signed certificate")
+        || lower.contains("self-signed certificate")
+        || lower.contains("untrusted")
+}
+
 pub fn proxied_reqwest_client_builder(
     proxy_url: &str,
     ca_cert_path: Option<&Path>,
@@ -278,25 +319,88 @@ pub fn direct_ureq_agent() -> ureq::Agent {
 
 fn trusted_reqwest_client_builder(profile: TlsTrustProfile) -> reqwest::ClientBuilder {
     let certificates = crate::native_certificates_der();
-    trusted_reqwest_client_builder_with_native(profile, &certificates)
+    trusted_reqwest_client_builder_with_native_options(profile, &certificates, true)
+}
+
+fn trusted_reqwest_client_builder_lazy(profile: TlsTrustProfile) -> reqwest::ClientBuilder {
+    if should_eagerly_load_native_certs(profile) {
+        let certificates = crate::native_certificates_der();
+        return trusted_reqwest_client_builder_with_native_options(profile, &certificates, true);
+    }
+    if let Some(certificates) = crate::native_cert_cache::cached_native_certificates_der() {
+        return trusted_reqwest_client_builder_with_native_options(profile, &certificates, true);
+    }
+    tracing::trace!(
+        trust_profile = profile.name,
+        "using built-in webpki roots without eager native keychain scan"
+    );
+    trusted_reqwest_client_builder_with_native_options(profile, &[], false)
 }
 
 fn trusted_reqwest_client_builder_with_native(
     profile: TlsTrustProfile,
     certificates: &[Vec<u8>],
 ) -> reqwest::ClientBuilder {
-    let builder = add_native_root_certificates(
-        direct_reqwest_client_builder()
-            .tls_built_in_webpki_certs(true)
-            .tls_built_in_native_certs(false),
-        certificates,
-        profile,
-    );
-    let builder = add_extra_root_certificates(builder, profile);
+    trusted_reqwest_client_builder_with_native_options(profile, certificates, true)
+}
+
+fn trusted_reqwest_client_builder_with_native_options(
+    profile: TlsTrustProfile,
+    certificates: &[Vec<u8>],
+    include_system_ca_probe: bool,
+) -> reqwest::ClientBuilder {
+    let mut builder = direct_reqwest_client_builder()
+        .tls_built_in_webpki_certs(true)
+        .tls_built_in_native_certs(false);
+    if !certificates.is_empty() {
+        builder = add_native_root_certificates(builder, certificates, profile);
+    }
+    let builder = add_extra_root_certificates(builder, profile, include_system_ca_probe);
     if unsafe_ssl_from_env(profile) {
         builder.danger_accept_invalid_certs(true)
     } else {
         builder
+    }
+}
+
+fn should_eagerly_load_native_certs(profile: TlsTrustProfile) -> bool {
+    if let Some(explicit) = parse_env_bool(BIFROST_USE_NATIVE_CERTS_ENV, profile) {
+        return explicit;
+    }
+    has_custom_ca_env(profile)
+}
+
+fn has_custom_ca_env(profile: TlsTrustProfile) -> bool {
+    profile
+        .ca_file_envs
+        .iter()
+        .chain(profile.ca_dir_envs.iter())
+        .any(|env_name| {
+            std::env::var_os(env_name)
+                .map(|value| !value.to_string_lossy().trim().is_empty())
+                .unwrap_or(false)
+        })
+}
+
+fn parse_env_bool(env_name: &str, profile: TlsTrustProfile) -> Option<bool> {
+    let raw = std::env::var_os(env_name)?;
+    let value = raw.to_string_lossy();
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => {
+            tracing::warn!(
+                env = env_name,
+                value = trimmed,
+                trust_profile = profile.name,
+                "ignoring unrecognized boolean TLS environment value"
+            );
+            None
+        }
     }
 }
 
@@ -363,8 +467,14 @@ fn parse_native_root_certificates(certificates_der: &[Vec<u8>]) -> Vec<reqwest::
 fn add_extra_root_certificates(
     mut builder: reqwest::ClientBuilder,
     profile: TlsTrustProfile,
+    include_system_ca_probe: bool,
 ) -> reqwest::ClientBuilder {
-    for (source, path) in ca_file_paths_from_env(profile) {
+    let ca_files = if include_system_ca_probe {
+        ca_file_paths_from_env(profile)
+    } else {
+        explicit_ca_file_paths_from_env(profile)
+    };
+    for (source, path) in ca_files {
         match load_reqwest_certificate_bundle(&path) {
             Ok(certs) => {
                 let count = certs.len();
@@ -391,7 +501,12 @@ fn add_extra_root_certificates(
         }
     }
 
-    for (source, dir) in ca_dir_paths_from_env(profile) {
+    let ca_dirs = if include_system_ca_probe {
+        ca_dir_paths_from_env(profile)
+    } else {
+        explicit_ca_dir_paths_from_env(profile)
+    };
+    for (source, dir) in ca_dirs {
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(error) => {
@@ -543,11 +658,16 @@ fn remote_relay_ca_dir_paths_from_env() -> Vec<(String, PathBuf)> {
     ca_dir_paths_from_env(REMOTE_RELAY_TRUST_PROFILE)
 }
 
-fn ca_file_paths_from_env(profile: TlsTrustProfile) -> Vec<(String, PathBuf)> {
+fn explicit_ca_file_paths_from_env(profile: TlsTrustProfile) -> Vec<(String, PathBuf)> {
     let mut paths = Vec::new();
     for env_name in profile.ca_file_envs {
         paths.extend(paths_from_env_var(env_name));
     }
+    dedup_existing_paths(paths)
+}
+
+fn ca_file_paths_from_env(profile: TlsTrustProfile) -> Vec<(String, PathBuf)> {
+    let mut paths = explicit_ca_file_paths_from_env(profile);
     paths.extend(system_ca_file_paths());
     dedup_existing_paths(paths)
 }
@@ -562,11 +682,16 @@ fn paths_from_env_var(env_name: &str) -> Vec<(String, PathBuf)> {
         .collect()
 }
 
-fn ca_dir_paths_from_env(profile: TlsTrustProfile) -> Vec<(String, PathBuf)> {
+fn explicit_ca_dir_paths_from_env(profile: TlsTrustProfile) -> Vec<(String, PathBuf)> {
     let mut paths = Vec::new();
     for env_name in profile.ca_dir_envs {
         paths.extend(paths_from_env_var(env_name));
     }
+    dedup_existing_paths(paths)
+}
+
+fn ca_dir_paths_from_env(profile: TlsTrustProfile) -> Vec<(String, PathBuf)> {
+    let mut paths = explicit_ca_dir_paths_from_env(profile);
     paths.extend(system_ca_dir_paths());
     dedup_existing_paths(paths)
 }
@@ -728,16 +853,21 @@ mod tests {
         apply_remote_relay_headers, direct_blocking_reqwest_client_builder,
         direct_reqwest_client_builder, direct_ureq_agent, direct_ureq_agent_builder,
         github_blocking_reqwest_client_builder, github_ca_file_paths_from_env,
-        github_reqwest_client_builder, github_unsafe_ssl_from_env, load_reqwest_certificate,
-        load_reqwest_certificate_bundle, outbound_blocking_reqwest_client_builder,
-        outbound_ca_file_paths_from_env, outbound_reqwest_client_builder,
-        outbound_unsafe_ssl_from_env, parse_native_root_certificates, parse_remote_relay_headers,
-        proxied_reqwest_client_builder, remote_relay_ca_file_paths_from_env,
-        remote_relay_reqwest_client_builder, remote_relay_unsafe_ssl_from_env,
-        SharedHttpClientCache, BIFROST_CA_BUNDLE_ENV, BIFROST_CA_DIR_ENV, BIFROST_UNSAFE_SSL_ENV,
+        github_reqwest_client_builder, github_unsafe_ssl_from_env, is_unknown_ca_error_message,
+        is_unknown_ca_tls_error, load_reqwest_certificate, load_reqwest_certificate_bundle,
+        outbound_blocking_reqwest_client_builder, outbound_ca_file_paths_from_env,
+        outbound_reqwest_client_builder, outbound_unsafe_ssl_from_env,
+        parse_native_root_certificates, parse_remote_relay_headers, proxied_reqwest_client_builder,
+        remote_relay_ca_file_paths_from_env, remote_relay_reqwest_client_builder,
+        remote_relay_reqwest_client_builder_with_native_certs,
+        remote_relay_sse_reqwest_client_builder_with_native_certs,
+        remote_relay_unsafe_ssl_from_env, remote_relay_uses_native_certs_eagerly,
+        should_eagerly_load_native_certs, SharedHttpClientCache, BIFROST_CA_BUNDLE_ENV,
+        BIFROST_CA_DIR_ENV, BIFROST_UNSAFE_SSL_ENV, BIFROST_USE_NATIVE_CERTS_ENV,
         COMMON_CA_DIR_ENVS, COMMON_CA_FILE_ENVS, GITHUB_CA_BUNDLE_ENV, GITHUB_CA_DIR_ENV,
         GITHUB_UNSAFE_SSL_ENV, REMOTE_RELAY_CA_BUNDLE_ENV, REMOTE_RELAY_HEADERS_ENV,
-        REMOTE_UNSAFE_SSL_ENV, UPGRADE_CA_BUNDLE_ENV, UPGRADE_CA_DIR_ENV, UPGRADE_UNSAFE_SSL_ENV,
+        REMOTE_RELAY_TRUST_PROFILE, REMOTE_UNSAFE_SSL_ENV, UPGRADE_CA_BUNDLE_ENV,
+        UPGRADE_CA_DIR_ENV, UPGRADE_UNSAFE_SSL_ENV,
     };
     use std::io::{Read, Write};
     use std::net::TcpListener;
@@ -809,6 +939,7 @@ mod tests {
             BIFROST_CA_BUNDLE_ENV,
             BIFROST_CA_DIR_ENV,
             BIFROST_UNSAFE_SSL_ENV,
+            BIFROST_USE_NATIVE_CERTS_ENV,
             GITHUB_CA_BUNDLE_ENV,
             GITHUB_CA_DIR_ENV,
             GITHUB_UNSAFE_SSL_ENV,
@@ -1291,5 +1422,99 @@ mod tests {
             .unwrap();
 
         assert_eq!(request.headers().get("x-use-ppe").unwrap(), "1");
+    }
+
+    #[test]
+    fn remote_relay_lazy_native_certs_skips_keychain_by_default_and_respects_env() {
+        let _guard = proxy_env_lock()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _cache_guard = crate::native_cert_cache::native_cert_cache_test_lock()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        with_ca_envs_cleared(|| {
+            crate::invalidate_native_certificate_cache();
+            assert!(!should_eagerly_load_native_certs(
+                REMOTE_RELAY_TRUST_PROFILE
+            ));
+            assert!(!remote_relay_uses_native_certs_eagerly());
+
+            // Building the default remote relay client must NOT warm the native cert cache.
+            let _ = remote_relay_reqwest_client_builder().build().unwrap();
+            assert!(crate::native_cert_cache::cached_native_certificates_der().is_none());
+
+            // Custom CA env triggers eager native cert loading.
+            std::env::set_var("SSL_CERT_FILE", "/nonexistent/custom-ca.pem");
+            assert!(should_eagerly_load_native_certs(REMOTE_RELAY_TRUST_PROFILE));
+            assert!(remote_relay_uses_native_certs_eagerly());
+
+            // Explicit BIFROST_USE_NATIVE_CERTS=0 overrides custom CA env for eager keychain scan.
+            std::env::set_var(BIFROST_USE_NATIVE_CERTS_ENV, "0");
+            assert!(!should_eagerly_load_native_certs(
+                REMOTE_RELAY_TRUST_PROFILE
+            ));
+
+            // Invalid value falls back to custom CA env detection.
+            std::env::set_var(BIFROST_USE_NATIVE_CERTS_ENV, "invalid");
+            assert!(should_eagerly_load_native_certs(REMOTE_RELAY_TRUST_PROFILE));
+
+            std::env::remove_var("SSL_CERT_FILE");
+            std::env::set_var(BIFROST_USE_NATIVE_CERTS_ENV, "true");
+            assert!(should_eagerly_load_native_certs(REMOTE_RELAY_TRUST_PROFILE));
+            // Lazy builder respects BIFROST_USE_NATIVE_CERTS=true and warms the cache eagerly.
+            let _ = remote_relay_reqwest_client_builder().build().unwrap();
+            assert!(crate::native_cert_cache::cached_native_certificates_der().is_some());
+
+            // Fallback builder explicitly loads native certs and warms the cache.
+            let _ = remote_relay_reqwest_client_builder_with_native_certs()
+                .build()
+                .unwrap();
+            let _ = remote_relay_sse_reqwest_client_builder_with_native_certs()
+                .build()
+                .unwrap();
+            assert!(crate::native_cert_cache::cached_native_certificates_der().is_some());
+
+            // Once warm, lazy builder reuses cached native certs without re-scanning.
+            std::env::remove_var(BIFROST_USE_NATIVE_CERTS_ENV);
+            assert!(remote_relay_uses_native_certs_eagerly());
+            let _ = remote_relay_reqwest_client_builder().build().unwrap();
+        });
+    }
+
+    #[test]
+    fn unknown_ca_tls_error_classifier_matches_cert_errors_only() {
+        for msg in [
+            "error sending request: invalid peer certificate: UnknownIssuer",
+            "tls handshake failed: unknown issuer",
+            "certificate verify failed: self-signed certificate",
+            "ssl error: unknown ca",
+            "x509: certificate signed by unknown_ca",
+            "peer certificate is untrusted",
+        ] {
+            assert!(
+                is_unknown_ca_error_message(msg),
+                "expected unknown CA classification for: {msg}"
+            );
+        }
+
+        for msg in [
+            "connection refused",
+            "operation timed out",
+            "dns error: failed to lookup address information",
+            "http2 error: stream reset",
+        ] {
+            assert!(
+                !is_unknown_ca_error_message(msg),
+                "did not expect unknown CA classification for: {msg}"
+            );
+        }
+
+        let builder_err = direct_blocking_reqwest_client_builder()
+            .build()
+            .unwrap()
+            .get("http://")
+            .send()
+            .unwrap_err();
+        assert!(!is_unknown_ca_tls_error(&builder_err));
     }
 }

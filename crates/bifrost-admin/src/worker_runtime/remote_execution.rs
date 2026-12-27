@@ -24,13 +24,44 @@ const REMOTE_EXECUTION_CHUNK_BYTES: usize = 48 * 1024;
 const REMOTE_EXECUTION_INPUT_CHUNK_BYTES: usize = 64 * 1024;
 const REMOTE_EXECUTION_INPUT_QUEUE: usize = 32;
 const REMOTE_EXECUTION_EVENT: &str = "remote_execution.stdout";
+const WARM_WORKER_IDLE_TTL: Duration = Duration::from_secs(60);
+
+struct WarmExecutionWorker {
+    worker: Arc<ManagedWorker>,
+    stderr_path: PathBuf,
+    idle_reaper: tokio::task::JoinHandle<()>,
+}
 
 static ACTIVE_EXECUTION_WORKERS: Lazy<DashMap<String, Arc<ManagedWorker>>> =
     Lazy::new(DashMap::new);
+static WARM_EXECUTION_WORKER: Lazy<parking_lot::Mutex<Option<WarmExecutionWorker>>> =
+    Lazy::new(|| parking_lot::Mutex::new(None));
 static EXECUTION_LIFECYCLE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 #[cfg(test)]
 static TEST_REMOTE_EXECUTION_SPAWN_SPEC: Lazy<parking_lot::Mutex<Option<WorkerSpawnSpec>>> =
     Lazy::new(|| parking_lot::Mutex::new(None));
+#[cfg(test)]
+static TEST_WARM_WORKER_IDLE_TTL: Lazy<parking_lot::Mutex<Option<Duration>>> =
+    Lazy::new(|| parking_lot::Mutex::new(None));
+
+fn warm_worker_idle_ttl() -> Duration {
+    #[cfg(test)]
+    if let Some(ttl) = *TEST_WARM_WORKER_IDLE_TTL.lock() {
+        return ttl;
+    }
+    WARM_WORKER_IDLE_TTL
+}
+
+async fn shutdown_worker_and_cleanup(
+    worker: Arc<ManagedWorker>,
+    stderr_path: Option<PathBuf>,
+    grace: Duration,
+) {
+    let _ = worker.shutdown(grace).await;
+    if let Some(path) = stderr_path {
+        let _ = tokio::fs::remove_file(path).await;
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -188,18 +219,119 @@ pub(crate) fn register_execution_worker_for_test(worker: Arc<ManagedWorker>) {
 pub(crate) async fn stop_all_registered_executions(grace: Duration) -> usize {
     let workers = {
         let _lifecycle = EXECUTION_LIFECYCLE_LOCK.lock().await;
-        let workers = ACTIVE_EXECUTION_WORKERS
+        let mut workers = ACTIVE_EXECUTION_WORKERS
             .iter()
-            .map(|entry| entry.value().clone())
+            .map(|entry| (entry.value().clone(), None))
             .collect::<Vec<_>>();
         ACTIVE_EXECUTION_WORKERS.clear();
+        if let Some(warm) = WARM_EXECUTION_WORKER.lock().take() {
+            warm.idle_reaper.abort();
+            workers.push((warm.worker, Some(warm.stderr_path)));
+        }
         workers
     };
     let count = workers.len();
-    for worker in workers {
-        let _ = worker.shutdown(grace).await;
+    for (worker, stderr_path) in workers {
+        shutdown_worker_and_cleanup(worker, stderr_path, grace).await;
     }
     count
+}
+
+async fn acquire_execution_worker(
+    execution_id: &str,
+    admin_host: &str,
+    admin_port: u16,
+    timeout_ms: Option<u64>,
+) -> Result<(Arc<ManagedWorker>, PathBuf, WorkerShutdownGuard), String> {
+    let _lifecycle = EXECUTION_LIFECYCLE_LOCK.lock().await;
+    if global_worker_supervisor().is_kind_suspended(WorkerKind::RemoteExecution) {
+        if let Some(warm) = WARM_EXECUTION_WORKER.lock().take() {
+            warm.idle_reaper.abort();
+            tokio::spawn(shutdown_worker_and_cleanup(
+                warm.worker,
+                Some(warm.stderr_path),
+                Duration::from_secs(1),
+            ));
+        }
+        return Err("Remote Execution workers are suspended".to_string());
+    }
+
+    #[cfg(test)]
+    let bypass_warm_pool = TEST_REMOTE_EXECUTION_SPAWN_SPEC.lock().is_some();
+    #[cfg(not(test))]
+    let bypass_warm_pool = false;
+
+    let warm = WARM_EXECUTION_WORKER.lock().take();
+    if let Some(warm) = warm {
+        warm.idle_reaper.abort();
+        if !bypass_warm_pool && warm.worker.is_healthy().await {
+            let guard = WorkerShutdownGuard::new(warm.worker.clone(), warm.stderr_path.clone());
+            return Ok((warm.worker, warm.stderr_path, guard));
+        }
+        tokio::spawn(shutdown_worker_and_cleanup(
+            warm.worker,
+            Some(warm.stderr_path),
+            Duration::from_secs(1),
+        ));
+    }
+
+    let spec = spawn_spec(execution_id, admin_host, admin_port, timeout_ms)?;
+    let stderr_path = spec.stderr_path.clone().unwrap_or_else(|| {
+        remote_execution_runtime_root().join(format!("{execution_id}.stderr.log"))
+    });
+    let worker = ManagedWorker::spawn(spec).await?;
+    let guard = WorkerShutdownGuard::new(worker.clone(), stderr_path.clone());
+    Ok((worker, stderr_path, guard))
+}
+
+async fn release_execution_worker(
+    worker: Arc<ManagedWorker>,
+    stderr_path: PathBuf,
+    mut shutdown_guard: WorkerShutdownGuard,
+) {
+    let lifecycle = EXECUTION_LIFECYCLE_LOCK.lock().await;
+    let slot_empty = WARM_EXECUTION_WORKER.lock().is_none();
+    let can_park = !global_worker_supervisor().is_kind_suspended(WorkerKind::RemoteExecution)
+        && slot_empty
+        && worker.is_healthy().await;
+    if can_park {
+        shutdown_guard.disarm();
+        let worker_key = worker.key().to_string();
+        let ttl = warm_worker_idle_ttl();
+        let idle_reaper = tokio::spawn(async move {
+            tokio::time::sleep(ttl).await;
+            let evicted = {
+                let _reap_lifecycle = EXECUTION_LIFECYCLE_LOCK.lock().await;
+                let mut slot = WARM_EXECUTION_WORKER.lock();
+                if slot
+                    .as_ref()
+                    .is_some_and(|warm| warm.worker.key() == worker_key)
+                {
+                    slot.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(warm) = evicted {
+                shutdown_worker_and_cleanup(
+                    warm.worker,
+                    Some(warm.stderr_path),
+                    Duration::from_secs(3),
+                )
+                .await;
+            }
+        });
+        *WARM_EXECUTION_WORKER.lock() = Some(WarmExecutionWorker {
+            worker,
+            stderr_path,
+            idle_reaper,
+        });
+        drop(lifecycle);
+        return;
+    }
+    drop(lifecycle);
+    shutdown_worker_and_cleanup(worker, Some(stderr_path), Duration::from_secs(3)).await;
+    shutdown_guard.disarm();
 }
 
 pub(crate) fn should_isolate_remote_execution() -> bool {
@@ -218,18 +350,9 @@ where
     F: FnMut(Vec<u8>) -> Fut,
     Fut: Future<Output = BifrostResult<()>>,
 {
-    let _lifecycle = EXECUTION_LIFECYCLE_LOCK.lock().await;
-    if global_worker_supervisor().is_kind_suspended(WorkerKind::RemoteExecution) {
-        return Err("Remote Execution workers are suspended".to_string());
-    }
     let execution_id = uuid::Uuid::new_v4().to_string();
-    let spec = spawn_spec(&execution_id, admin_host, admin_port, command.timeout_ms)?;
-    let stderr_path = spec.stderr_path.clone().unwrap_or_else(|| {
-        remote_execution_runtime_root().join(format!("{execution_id}.stderr.log"))
-    });
-    let worker = ManagedWorker::spawn(spec).await?;
-    let mut shutdown_guard = WorkerShutdownGuard::new(worker.clone(), stderr_path.clone());
-    drop(_lifecycle);
+    let (worker, stderr_path, shutdown_guard) =
+        acquire_execution_worker(&execution_id, admin_host, admin_port, command.timeout_ms).await?;
 
     worker
         .request(
@@ -258,34 +381,36 @@ where
         .map_err(|error| format!("serialize remote execution request: {error}"))?;
     let run_request_id = format!("remote-execution-{execution_id}");
     let mut events = worker.subscribe_request_events(run_request_id.clone(), 32);
-    let run_future = worker.request_with_id(
-        run_request_id.clone(),
-        Some(execution_id.clone()),
-        "remote_execution.run",
-        envelope,
-        Some(timeout),
-    );
-    tokio::pin!(run_future);
+    let run_value = {
+        let run_future = worker.request_with_id(
+            run_request_id.clone(),
+            Some(execution_id.clone()),
+            "remote_execution.run",
+            envelope,
+            Some(timeout),
+        );
+        tokio::pin!(run_future);
 
-    let run_value = loop {
-        tokio::select! {
-            result = &mut run_future => break result?,
-            input_result = &mut input_task, if !input_done => {
-                input_done = true;
-                match input_result {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => {
-                        let _ = worker.cancel_request(&run_request_id, &execution_id).await;
-                        return Err(error);
-                    }
-                    Err(error) => {
-                        let _ = worker.cancel_request(&run_request_id, &execution_id).await;
-                        return Err(format!("remote execution stdin task failed: {error}"));
+        loop {
+            tokio::select! {
+                result = &mut run_future => break result?,
+                input_result = &mut input_task, if !input_done => {
+                    input_done = true;
+                    match input_result {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => {
+                            let _ = worker.cancel_request(&run_request_id, &execution_id).await;
+                            return Err(error);
+                        }
+                        Err(error) => {
+                            let _ = worker.cancel_request(&run_request_id, &execution_id).await;
+                            return Err(format!("remote execution stdin task failed: {error}"));
+                        }
                     }
                 }
-            }
-            event = events.recv() => {
-                handle_stdout_event(event, &execution_id, on_stdout).await?;
+                event = events.recv() => {
+                    handle_stdout_event(event, &execution_id, on_stdout).await?;
+                }
             }
         }
     };
@@ -301,9 +426,7 @@ where
 
     let response: RemoteInvokeResponse = serde_json::from_value(run_value)
         .map_err(|error| format!("parse remote execution response: {error}"))?;
-    worker.shutdown(Duration::from_secs(3)).await?;
-    let _ = tokio::fs::remove_file(stderr_path).await;
-    shutdown_guard.disarm();
+    release_execution_worker(worker, stderr_path, shutdown_guard).await;
     Ok(response)
 }
 
@@ -778,6 +901,7 @@ mod tests {
     async fn worker_dispatch_covers_prepared_input_run_errors_and_controls() {
         // The shutdown assertion drains the same registry as the parent tests.
         let _jobs_guard = crate::worker_runtime::worker_jobs_test_guard_async().await;
+        let _ = stop_all_registered_executions(Duration::from_secs(1)).await;
         let state = Arc::new(RemoteExecutionRuntime::default());
         let (context, mut output) = WorkerStdioContext::test_context(WorkerKind::RemoteExecution);
         let request =
@@ -1003,6 +1127,7 @@ mod tests {
     async fn parent_forwards_chunked_stdin_cancels_registered_runs_and_cleans_up() {
         let _jobs_guard = crate::worker_runtime::worker_jobs_test_guard_async().await;
         crate::worker_runtime::clear_worker_jobs_for_tests();
+        let _ = stop_all_registered_executions(Duration::from_secs(1)).await;
         let tail = r#"
 run_id=''
 while IFS= read -r line; do
@@ -1152,6 +1277,10 @@ done
         assert_eq!(response.exit_code, 0);
         assert_eq!(streamed, b"streamed");
         assert!(!ACTIVE_EXECUTION_WORKERS.contains_key(&key));
+        assert_eq!(
+            stop_all_registered_executions(Duration::from_secs(1)).await,
+            1
+        );
     }
 
     #[cfg(unix)]
@@ -1267,5 +1396,236 @@ done
         })
         .await
         .unwrap();
+        let _ = stop_all_registered_executions(Duration::from_secs(1)).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn warm_worker_pool_reuses_worker_and_reaps_after_idle_ttl() {
+        let _jobs_guard = crate::worker_runtime::worker_jobs_test_guard_async().await;
+        crate::worker_runtime::clear_worker_jobs_for_tests();
+        let _ = stop_all_registered_executions(Duration::from_secs(1)).await;
+
+        let temp = tempfile::tempdir().unwrap();
+        let spawn_count_file = temp.path().join("spawn-count.txt");
+        let stderr_path = temp.path().join("warm-worker.stderr.log");
+        let key = format!("remote_execution:warm-{}", uuid::Uuid::new_v4());
+        let tail = format!(
+            r#"
+printf '1\n' >> '{}'
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"request"'*)
+      request_id=$(printf '%s' "$line" | sed -n -e 's/.*"requestId":"\([^"]*\)".*/\1/p' -e 's/.*"request_id":"\([^"]*\)".*/\1/p')
+      case "$line" in
+        *'remote_execution.run'*)
+          job_id=$(printf '%s' "$line" | sed -n -e 's/.*"jobId":"\([^"]*\)".*/\1/p' -e 's/.*"job_id":"\([^"]*\)".*/\1/p')
+          printf '{{"type":"event","event":{{"requestId":"%s","jobId":"%s","event":"remote_execution.stdout","payload":{{"dataBase64":"b2s="}}}}}}\n' "$request_id" "$job_id"
+          ;;
+      esac
+      printf '{{"type":"response","response":{{"requestId":"%s","ok":true,"cancelled":false,"payload":{{}},"error":null}}}}\n' "$request_id"
+      ;;
+    *'"type":"shutdown"'*)
+      printf '{{"type":"goodbye","worker_instance_id":"fake-instance","reason":"shutdown acknowledged"}}\n'
+      exit 0
+      ;;
+  esac
+done
+"#,
+            spawn_count_file.display()
+        );
+        let mut spec =
+            crate::worker_runtime::test_shell_worker_spec(&key, WorkerKind::RemoteExecution, &tail);
+        spec.request_timeout = Duration::from_secs(2);
+        spec.heartbeat_timeout = Duration::from_secs(5);
+        spec.stderr_path = Some(stderr_path.clone());
+        *TEST_WARM_WORKER_IDLE_TTL.lock() = Some(Duration::from_millis(120));
+        *TEST_REMOTE_EXECUTION_SPAWN_SPEC.lock() = Some(spec);
+
+        // First call cold-spawns and parks the worker.
+        let mut out1 = Vec::new();
+        let resp1 = execute_remote_command(
+            &RemoteCommand {
+                command: "query.status".to_string(),
+                timeout_ms: Some(1_000),
+                ..Default::default()
+            },
+            "127.0.0.1",
+            0,
+            None,
+            &mut |chunk| {
+                out1.extend(chunk);
+                std::future::ready(Ok(()))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp1.exit_code, 0);
+        assert_eq!(out1, b"ok");
+        assert!(WARM_EXECUTION_WORKER.lock().is_some());
+
+        // Second call immediately reuses the parked worker without spawning a new process.
+        let mut out2 = Vec::new();
+        let resp2 = execute_remote_command(
+            &RemoteCommand {
+                command: "query.status".to_string(),
+                timeout_ms: Some(1_000),
+                ..Default::default()
+            },
+            "127.0.0.1",
+            0,
+            None,
+            &mut |chunk| {
+                out2.extend(chunk);
+                std::future::ready(Ok(()))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp2.exit_code, 0);
+        assert_eq!(out2, b"ok");
+        let spawns = std::fs::read_to_string(&spawn_count_file)
+            .unwrap()
+            .lines()
+            .count();
+        assert_eq!(spawns, 1, "warm worker should be reused without respawning");
+
+        // After idle TTL elapses, reaper stops the worker and cleans up stderr_path.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while WARM_EXECUTION_WORKER.lock().is_some() || stderr_path.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Also verify stop_all_registered_executions drains a parked warm worker immediately.
+        *TEST_WARM_WORKER_IDLE_TTL.lock() = Some(Duration::from_secs(60));
+        let key2 = format!("remote_execution:warm-drain-{}", uuid::Uuid::new_v4());
+        let mut spec2 = crate::worker_runtime::test_shell_worker_spec(
+            &key2,
+            WorkerKind::RemoteExecution,
+            &tail,
+        );
+        spec2.request_timeout = Duration::from_secs(2);
+        spec2.heartbeat_timeout = Duration::from_secs(5);
+        *TEST_REMOTE_EXECUTION_SPAWN_SPEC.lock() = Some(spec2);
+        let _ = execute_remote_command(
+            &RemoteCommand {
+                command: "query.status".to_string(),
+                timeout_ms: Some(1_000),
+                ..Default::default()
+            },
+            "127.0.0.1",
+            0,
+            None,
+            &mut |_| std::future::ready(Ok(())),
+        )
+        .await
+        .unwrap();
+        assert!(WARM_EXECUTION_WORKER.lock().is_some());
+        let stopped = stop_all_registered_executions(Duration::from_secs(1)).await;
+        assert_eq!(stopped, 1);
+        assert!(WARM_EXECUTION_WORKER.lock().is_none());
+
+        // Edge case 1: warm worker parked when kind becomes suspended -> acquire drains warm worker and returns error.
+        let key_susp = format!("remote_execution:warm-susp-{}", uuid::Uuid::new_v4());
+        let mut spec_susp = crate::worker_runtime::test_shell_worker_spec(
+            &key_susp,
+            WorkerKind::RemoteExecution,
+            &tail,
+        );
+        spec_susp.request_timeout = Duration::from_secs(2);
+        spec_susp.heartbeat_timeout = Duration::from_secs(5);
+        *TEST_REMOTE_EXECUTION_SPAWN_SPEC.lock() = Some(spec_susp);
+        let _ = execute_remote_command(
+            &RemoteCommand {
+                command: "query.status".to_string(),
+                timeout_ms: Some(1_000),
+                ..Default::default()
+            },
+            "127.0.0.1",
+            0,
+            None,
+            &mut |_| std::future::ready(Ok(())),
+        )
+        .await
+        .unwrap();
+        assert!(WARM_EXECUTION_WORKER.lock().is_some());
+        let supervisor = global_worker_supervisor();
+        supervisor
+            .suspend_kind(WorkerKind::RemoteExecution, Duration::ZERO)
+            .await;
+        let susp_err =
+            execute_remote_command(&RemoteCommand::default(), "127.0.0.1", 0, None, &mut |_| {
+                std::future::ready(Ok(()))
+            })
+            .await
+            .unwrap_err();
+        assert!(susp_err.contains("suspended"));
+        assert!(WARM_EXECUTION_WORKER.lock().is_none());
+        supervisor.resume_kind(WorkerKind::RemoteExecution);
+
+        // Edge case 2: unhealthy warm worker is discarded and replaced; occupied warm slot shuts down extra worker.
+        let key_unhealthy = format!("remote_execution:warm-unhealthy-{}", uuid::Uuid::new_v4());
+        let mut spec_unhealthy = crate::worker_runtime::test_shell_worker_spec(
+            &key_unhealthy,
+            WorkerKind::RemoteExecution,
+            &tail,
+        );
+        spec_unhealthy.request_timeout = Duration::from_secs(2);
+        spec_unhealthy.heartbeat_timeout = Duration::from_secs(5);
+        let dead_worker = ManagedWorker::spawn(spec_unhealthy).await.unwrap();
+        dead_worker.shutdown(Duration::from_secs(1)).await.unwrap();
+        let dummy_stderr = temp.path().join("dead-warm.stderr.log");
+        std::fs::write(&dummy_stderr, b"dead").unwrap();
+        *WARM_EXECUTION_WORKER.lock() = Some(WarmExecutionWorker {
+            worker: dead_worker,
+            stderr_path: dummy_stderr.clone(),
+            idle_reaper: tokio::spawn(async {}),
+        });
+        let key_fresh = format!("remote_execution:warm-fresh-{}", uuid::Uuid::new_v4());
+        let mut spec_fresh = crate::worker_runtime::test_shell_worker_spec(
+            &key_fresh,
+            WorkerKind::RemoteExecution,
+            &tail,
+        );
+        spec_fresh.request_timeout = Duration::from_secs(2);
+        spec_fresh.heartbeat_timeout = Duration::from_secs(5);
+        *TEST_REMOTE_EXECUTION_SPAWN_SPEC.lock() = Some(spec_fresh);
+        let _ = execute_remote_command(
+            &RemoteCommand {
+                command: "query.status".to_string(),
+                timeout_ms: Some(1_000),
+                ..Default::default()
+            },
+            "127.0.0.1",
+            0,
+            None,
+            &mut |_| std::future::ready(Ok(())),
+        )
+        .await
+        .unwrap();
+        assert!(WARM_EXECUTION_WORKER.lock().is_some());
+
+        // Release an extra healthy worker while slot is already occupied -> extra worker shuts down cleanly.
+        let key_extra = format!("remote_execution:warm-extra-{}", uuid::Uuid::new_v4());
+        let mut spec_extra = crate::worker_runtime::test_shell_worker_spec(
+            &key_extra,
+            WorkerKind::RemoteExecution,
+            &tail,
+        );
+        spec_extra.request_timeout = Duration::from_secs(2);
+        spec_extra.heartbeat_timeout = Duration::from_secs(5);
+        let extra_stderr = temp.path().join("extra.stderr.log");
+        std::fs::write(&extra_stderr, b"extra").unwrap();
+        let extra_worker = ManagedWorker::spawn(spec_extra).await.unwrap();
+        let extra_guard = WorkerShutdownGuard::new(extra_worker.clone(), extra_stderr.clone());
+        release_execution_worker(extra_worker.clone(), extra_stderr.clone(), extra_guard).await;
+        assert_eq!(extra_worker.state(), WorkerLifecycleState::Stopped);
+        assert!(!extra_stderr.exists());
+
+        let _ = stop_all_registered_executions(Duration::from_secs(1)).await;
+        *TEST_WARM_WORKER_IDLE_TTL.lock() = None;
     }
 }

@@ -1,7 +1,7 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use crate::commands::caller_stream_frame::{CallerStreamState, StreamDecision};
@@ -13,15 +13,16 @@ use bifrost_admin::remote_invoke::types::{
     persist_or_load_private_key_32, ssh_device_binding_context, validate_relay_url,
     verify_target_ephemeral_sig, write_private_file_atomic, CallSubkeyPurpose,
     EncryptedEnvelope as AdminEncryptedEnvelope, EncryptedPayload as AdminEncryptedPayload,
-    FrameDirection, SshAuthProof, StreamFrame, E2EE_PROTOCOL_VERSION,
+    FrameDeliveryMode, FrameDirection, SshAuthProof, StreamFrame, E2EE_PROTOCOL_VERSION,
 };
 use bifrost_command::{
     CanonicalQueryCommand, FilterCondition, SearchArgs, SearchFilters, SearchScope, TrafficGetArgs,
     TrafficListArgs, TrafficListDirection,
 };
 use bifrost_core::{
-    apply_remote_relay_headers, remote_relay_headers_from_env, remote_relay_reqwest_client_builder,
-    remote_relay_sse_reqwest_client_builder, BifrostError, REMOTE_RELAY_HEADERS_ENV,
+    apply_remote_relay_headers, is_unknown_ca_tls_error, remote_relay_headers_from_env,
+    remote_relay_reqwest_client_builder, remote_relay_reqwest_client_builder_with_native_certs,
+    remote_relay_uses_native_certs_eagerly, BifrostError, REMOTE_RELAY_HEADERS_ENV,
 };
 use colored::Colorize;
 use dialoguer::{theme::ColorfulTheme, Select};
@@ -330,7 +331,7 @@ struct RemoteSearchRenderer {
     json_results: Vec<serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct LocalConnection {
     client_instance_id: String,
     device_name: String,
@@ -565,6 +566,24 @@ fn save_connections(connections: &[LocalConnection]) -> bifrost_core::Result<()>
     let content = serde_json::to_string_pretty(&file)
         .map_err(|e| BifrostError::Config(format!("serialize connections: {e}")))?;
     write_private_file_atomic(&path, content.as_bytes())
+}
+
+fn persist_connection_if_changed(
+    connections: &mut [LocalConnection],
+    conn: &LocalConnection,
+) -> bifrost_core::Result<bool> {
+    let Some(existing) = connections.iter_mut().find(|existing| {
+        existing.client_instance_id == conn.client_instance_id
+            && existing.relay_url == conn.relay_url
+    }) else {
+        return Ok(false);
+    };
+    if *existing == *conn {
+        return Ok(false);
+    }
+    *existing = conn.clone();
+    save_connections(connections)?;
+    Ok(true)
 }
 
 fn load_remote_jobs() -> bifrost_core::Result<Vec<RemoteJobRecord>> {
@@ -965,6 +984,8 @@ struct CommandEnvelope {
     pty: Option<PtyRequestPayload>,
     #[serde(skip_serializing_if = "Option::is_none")]
     output_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stream_mode: Option<FrameDeliveryMode>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1396,11 +1417,40 @@ fn shell_scope_upgrade_error(conn: &LocalConnection) -> BifrostError {
     )
 }
 
+fn resolve_command_stream_mode(command: &BuiltRemoteCommand, detached: bool) -> FrameDeliveryMode {
+    let streaming_enabled = command
+        .streaming_prefs
+        .as_ref()
+        .map(|prefs| prefs.is_streaming())
+        .unwrap_or(false);
+    if streaming_enabled || detached {
+        FrameDeliveryMode::StreamOnly
+    } else {
+        FrameDeliveryMode::FrameOnly
+    }
+}
+
 fn encrypt_remote_command(
+    call_id: &str,
+    command: &BuiltRemoteCommand,
+    grant_id: &str,
+    transport: &OpenCallTransportContext,
+) -> bifrost_core::Result<EncryptedPayload> {
+    encrypt_remote_command_with_stream_mode(
+        call_id,
+        command,
+        grant_id,
+        transport,
+        resolve_command_stream_mode(command, false),
+    )
+}
+
+fn encrypt_remote_command_with_stream_mode(
     call_id: &str,
     command: &BuiltRemoteCommand,
     _grant_id: &str,
     transport: &OpenCallTransportContext,
+    stream_mode: FrameDeliveryMode,
 ) -> bifrost_core::Result<EncryptedPayload> {
     let command_kind = command.kind;
     let shell_exec = command.shell_exec.as_ref();
@@ -1419,6 +1469,7 @@ fn encrypt_remote_command(
         stdin_mode: shell_exec.and_then(|payload| payload.stdin_mode.clone()),
         pty: shell_exec.and_then(|payload| payload.pty.clone()),
         output_mode: shell_exec.and_then(|payload| payload.output_mode.clone()),
+        stream_mode: Some(stream_mode),
     };
     encrypt_open_call_command_v3(
         &envelope,
@@ -1651,36 +1702,7 @@ async fn async_handle_remote_command(opts: RemoteOptions) -> bifrost_core::Resul
     }
 
     let caller = CallerRelayClient::try_new(&opts.relay_url, opts.allow_insecure_http)?;
-    let hostname = get_hostname();
-    let username = get_username();
     let caller_identity = load_or_create_caller_identity()?;
-    let caller_pubkey_b64 = pop::caller_pubkey_b64(&caller_identity.key_pair);
-    let caller_fingerprint = caller_pubkey_fingerprint(&caller_pubkey_b64)
-        .unwrap_or_else(|_| caller_identity.caller_fingerprint.clone());
-
-    // Extract --label from conn up if present
-    let label = if let RemoteCommands::Conn {
-        action: RemoteConnCommands::Up { label, .. },
-    } = &opts.action
-    {
-        label.clone()
-    } else {
-        None
-    };
-    let caller_info = CallerInfo {
-        fingerprint: caller_fingerprint.clone(),
-        caller_pubkey: Some(caller_pubkey_b64.clone()),
-        display_name: Some(label.clone().unwrap_or_else(|| hostname.clone())),
-        user_agent: Some(CALLER_USER_AGENT.to_string()),
-        platform: Some(std::env::consts::OS.to_string()),
-        hostname: Some(hostname),
-        username: Some(username),
-        label,
-        os_version: get_os_version(),
-        arch: Some(std::env::consts::ARCH.to_string()),
-        caller_ephemeral_sig: None,
-        ssh_auth_proof: None,
-    };
 
     if let RemoteCommands::Conn {
         action:
@@ -1688,10 +1710,11 @@ async fn async_handle_remote_command(opts: RemoteOptions) -> bifrost_core::Resul
                 pair_code,
                 ssh_key,
                 device_code,
-                ..
+                label,
             },
     } = &opts.action
     {
+        let caller_info = build_caller_info(&caller_identity, label.clone());
         if let Some(ssh_key) = ssh_key {
             return handle_connect_with_ssh(
                 &caller,
@@ -1820,13 +1843,7 @@ async fn async_handle_remote_command(opts: RemoteOptions) -> bifrost_core::Resul
     };
 
     let grant = reconcile_reusable_grant_for_transport(&mut conn, grant)?;
-    if let Some(existing) = connections.iter_mut().find(|existing| {
-        existing.client_instance_id == conn.client_instance_id
-            && existing.relay_url == conn.relay_url
-    }) {
-        *existing = conn.clone();
-        save_connections(&connections)?;
-    }
+    persist_connection_if_changed(&mut connections, &conn)?;
 
     debug!("found reusable v5 grant session");
     if should_print_remote_progress_banner(std::io::stdout().is_terminal()) {
@@ -1938,12 +1955,23 @@ async fn async_handle_remote_command(opts: RemoteOptions) -> bifrost_core::Resul
         ));
     }
     let command = command.expect("remote command should be built before open_call");
+    let should_detach = match &opts.action {
+        RemoteCommands::Exec(exec_args) => exec_args.detach,
+        RemoteCommands::Run(run_args) => run_args.detach,
+        _ => false,
+    };
     let active_grant_id = grant.grant_id.clone();
     let call_id = uuid::Uuid::new_v4().to_string();
     let call_transport = transport.with_call_nonce(&call_id);
     let command_summary = build_open_call_command_summary(&command);
-    let command_encrypted =
-        encrypt_remote_command(&call_id, &command, &active_grant_id, &call_transport)?;
+    let stream_mode = resolve_command_stream_mode(&command, should_detach);
+    let command_encrypted = encrypt_remote_command_with_stream_mode(
+        &call_id,
+        &command,
+        &active_grant_id,
+        &call_transport,
+        stream_mode,
+    )?;
     let open_request = OpenCallRequest {
         call_id: call_id.clone(),
         client_instance_id: conn.client_instance_id.clone(),
@@ -1971,13 +1999,7 @@ async fn async_handle_remote_command(opts: RemoteOptions) -> bifrost_core::Resul
                 .await?;
             if let Some(refreshed) = refreshed {
                 let refreshed_grant = reconcile_reusable_grant_for_transport(&mut conn, refreshed)?;
-                if let Some(existing) = connections.iter_mut().find(|existing| {
-                    existing.client_instance_id == conn.client_instance_id
-                        && existing.relay_url == conn.relay_url
-                }) {
-                    *existing = conn.clone();
-                    save_connections(&connections)?;
-                }
+                persist_connection_if_changed(&mut connections, &conn)?;
                 grant_session_token = decrypt_grant_session_token(&conn)?;
                 call_result = caller
                     .open_call(&open_request, &grant_session_token, &caller_identity)
@@ -2014,11 +2036,6 @@ async fn async_handle_remote_command(opts: RemoteOptions) -> bifrost_core::Resul
     };
 
     debug!(call_id = %call_result.call_id, grant_id = %active_grant_id, "call opened, subscribing to events");
-    let should_detach = match &opts.action {
-        RemoteCommands::Exec(exec_args) => exec_args.detach,
-        RemoteCommands::Run(run_args) => run_args.detach,
-        _ => false,
-    };
     if should_detach {
         let now = now_millis();
         remember_remote_job(RemoteJobRecord {
@@ -3242,7 +3259,7 @@ pub(crate) async fn execute_remote_automation_json(
     op: &str,
     payload: &Value,
 ) -> bifrost_core::Result<Value> {
-    let caller = CallerRelayClient::try_new(&opts.relay_url, opts.allow_insecure_http)?;
+    let caller = cached_caller_relay_client(&opts.relay_url, opts.allow_insecure_http)?;
     let caller_identity = load_or_create_caller_identity()?;
     let mut connections = load_connections()?;
     let mut conn = resolve_local_connection(&connections, opts.client_id.as_deref())?;
@@ -3279,13 +3296,7 @@ pub(crate) async fn execute_remote_automation_json(
     };
 
     let grant = reconcile_reusable_grant_for_transport(&mut conn, grant)?;
-    if let Some(existing) = connections.iter_mut().find(|existing| {
-        existing.client_instance_id == conn.client_instance_id
-            && existing.relay_url == conn.relay_url
-    }) {
-        *existing = conn.clone();
-        save_connections(&connections)?;
-    }
+    persist_connection_if_changed(&mut connections, &conn)?;
 
     let transport = merge_transport_context(&conn, &grant)?;
     let prefix = match kind {
@@ -5770,11 +5781,55 @@ fn render_file_patch_human(value: &Value) {
     }
 }
 
+const CALLER_HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct CallerHttpState {
+    client: reqwest::Client,
+    native_certs_loaded: bool,
+}
+
 #[derive(Clone)]
 struct CallerRelayClient {
-    http: reqwest::Client,
+    http: Arc<parking_lot::RwLock<CallerHttpState>>,
     base_url: String,
     relay_headers: HeaderMap,
+}
+
+type CallerRelayClientCacheKey = (String, bool, Option<String>);
+
+static CACHED_CALLER_RELAY_CLIENTS: LazyLock<
+    parking_lot::Mutex<HashMap<CallerRelayClientCacheKey, CallerRelayClient>>,
+> = LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
+
+fn cached_caller_relay_client(
+    base_url: &str,
+    allow_insecure_http: bool,
+) -> bifrost_core::Result<CallerRelayClient> {
+    let validated_url = validate_relay_url(base_url, allow_insecure_http)?;
+    let headers_env = std::env::var(REMOTE_RELAY_HEADERS_ENV).ok();
+    let key = (validated_url.clone(), allow_insecure_http, headers_env);
+    {
+        let cache = CACHED_CALLER_RELAY_CLIENTS.lock();
+        if let Some(existing) = cache.get(&key) {
+            return Ok(existing.clone());
+        }
+    }
+    let created = CallerRelayClient::try_new(&validated_url, allow_insecure_http)?;
+    let mut cache = CACHED_CALLER_RELAY_CLIENTS.lock();
+    Ok(cache.entry(key).or_insert(created).clone())
+}
+
+fn build_caller_http_client(force_native_certs: bool) -> bifrost_core::Result<reqwest::Client> {
+    let builder = if force_native_certs {
+        remote_relay_reqwest_client_builder_with_native_certs()
+    } else {
+        remote_relay_reqwest_client_builder()
+    };
+    builder
+        .connect_timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .build()
+        .map_err(|e| BifrostError::Network(format!("failed to build caller http client: {e}")))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5808,6 +5863,28 @@ struct CallerInfo {
     caller_ephemeral_sig: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ssh_auth_proof: Option<SshAuthProof>,
+}
+
+fn build_caller_info(caller_identity: &CallerPopIdentity, label: Option<String>) -> CallerInfo {
+    let hostname = get_hostname();
+    let username = get_username();
+    let caller_pubkey_b64 = pop::caller_pubkey_b64(&caller_identity.key_pair);
+    let caller_fingerprint = caller_pubkey_fingerprint(&caller_pubkey_b64)
+        .unwrap_or_else(|_| caller_identity.caller_fingerprint.clone());
+    CallerInfo {
+        fingerprint: caller_fingerprint,
+        caller_pubkey: Some(caller_pubkey_b64),
+        display_name: Some(label.clone().unwrap_or_else(|| hostname.clone())),
+        user_agent: Some(CALLER_USER_AGENT.to_string()),
+        platform: Some(std::env::consts::OS.to_string()),
+        hostname: Some(hostname),
+        username: Some(username),
+        label,
+        os_version: get_os_version(),
+        arch: Some(std::env::consts::ARCH.to_string()),
+        caller_ephemeral_sig: None,
+        ssh_auth_proof: None,
+    }
 }
 
 fn get_os_version() -> Option<String> {
@@ -6065,14 +6142,8 @@ struct RelayApiResponse<T> {
 impl CallerRelayClient {
     fn try_new(base_url: &str, allow_insecure_http: bool) -> bifrost_core::Result<Self> {
         let validated_url = validate_relay_url(base_url, allow_insecure_http)?;
-        let http = remote_relay_reqwest_client_builder()
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::limited(5))
-            .build()
-            .map_err(|e| {
-                BifrostError::Network(format!("failed to build caller http client: {e}"))
-            })?;
+        let native_certs_loaded = remote_relay_uses_native_certs_eagerly();
+        let client = build_caller_http_client(false)?;
         let relay_headers = remote_relay_headers_from_env().unwrap_or_else(|error| {
             warn!(
                 env = REMOTE_RELAY_HEADERS_ENV,
@@ -6083,7 +6154,10 @@ impl CallerRelayClient {
         });
 
         Ok(Self {
-            http,
+            http: Arc::new(parking_lot::RwLock::new(CallerHttpState {
+                client,
+                native_certs_loaded,
+            })),
             base_url: validated_url,
             relay_headers,
         })
@@ -6094,11 +6168,50 @@ impl CallerRelayClient {
         Self::try_new(base_url, false).expect("test relay url must be valid https or loopback http")
     }
 
-    fn post(&self, url: &str) -> reqwest::RequestBuilder {
-        apply_remote_relay_headers(self.http.post(url), &self.relay_headers)
+    fn current_client(&self) -> reqwest::Client {
+        self.http.read().client.clone()
     }
 
-    fn sse_get(&self, client: &reqwest::Client, url: &str) -> reqwest::RequestBuilder {
+    fn upgrade_to_native_certs(&self) -> bool {
+        let mut state = self.http.write();
+        if state.native_certs_loaded {
+            return false;
+        }
+        let Ok(upgraded) = build_caller_http_client(true) else {
+            return false;
+        };
+        state.client = upgraded;
+        state.native_certs_loaded = true;
+        true
+    }
+
+    async fn send_with_tls_fallback<F>(
+        &self,
+        build: F,
+    ) -> std::result::Result<reqwest::Response, reqwest::Error>
+    where
+        F: Fn(&reqwest::Client) -> reqwest::RequestBuilder,
+    {
+        let client = self.current_client();
+        match build(&client).send().await {
+            Ok(response) => Ok(response),
+            Err(error) if is_unknown_ca_tls_error(&error) && self.upgrade_to_native_certs() => {
+                debug!(
+                    "retrying remote relay request after lazy-loading native system root certificates"
+                );
+                let upgraded = self.current_client();
+                build(&upgraded).send().await
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn post_with_client(&self, client: &reqwest::Client, url: &str) -> reqwest::RequestBuilder {
+        apply_remote_relay_headers(client.post(url), &self.relay_headers)
+            .timeout(CALLER_HTTP_REQUEST_TIMEOUT)
+    }
+
+    fn sse_get_with_client(&self, client: &reqwest::Client, url: &str) -> reqwest::RequestBuilder {
         apply_remote_relay_headers(client.get(url), &self.relay_headers)
             .header(ACCEPT_ENCODING, "identity")
             .header(reqwest::header::CACHE_CONTROL, "no-transform")
@@ -6118,10 +6231,11 @@ impl CallerRelayClient {
             &caller_identity.key_pair,
         )?;
         let response = self
-            .post(&url)
-            .header("Authorization", format!("Bearer {token}"))
-            .json(&body)
-            .send()
+            .send_with_tls_fallback(|http| {
+                self.post_with_client(http, &url)
+                    .header("Authorization", format!("Bearer {token}"))
+                    .json(&body)
+            })
             .await
             .map_err(|e| BifrostError::Network(format!("delete grant failed: {e}")))?;
 
@@ -6172,9 +6286,7 @@ impl CallerRelayClient {
         )?;
 
         let response = self
-            .post(&url)
-            .json(&body)
-            .send()
+            .send_with_tls_fallback(|http| self.post_with_client(http, &url).json(&body))
             .await
             .map_err(|e| BifrostError::Network(format!("find reusable grant failed: {e}")))?;
 
@@ -6261,9 +6373,7 @@ impl CallerRelayClient {
     ) -> bifrost_core::Result<StartPairingResponse> {
         let url = format!("{}/v5/remote-invoke/pairings/start", self.base_url);
         let response = self
-            .post(&url)
-            .json(req)
-            .send()
+            .send_with_tls_fallback(|http| self.post_with_client(http, &url).json(req))
             .await
             .map_err(|e| BifrostError::Network(format!("start pairing failed: {e}")))?;
 
@@ -6282,15 +6392,11 @@ impl CallerRelayClient {
             self.base_url, pairing_id,
         );
 
-        let sse_http = remote_relay_sse_reqwest_client_builder()
-            .connect_timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|e| BifrostError::Network(format!("build sse client: {e}")))?;
-
         let response = self
-            .sse_get(&sse_http, &url)
-            .header("Authorization", format!("Bearer {watch_token}"))
-            .send()
+            .send_with_tls_fallback(|http| {
+                self.sse_get_with_client(http, &url)
+                    .header("Authorization", format!("Bearer {watch_token}"))
+            })
             .await
             .map_err(|e| BifrostError::Network(format!("watch pairing failed: {e}")))?;
 
@@ -6403,9 +6509,7 @@ impl CallerRelayClient {
             &caller_identity.key_pair,
         )?;
         let response = self
-            .post(&url)
-            .json(&body)
-            .send()
+            .send_with_tls_fallback(|http| self.post_with_client(http, &url).json(&body))
             .await
             .map_err(|e| BifrostError::Network(format!("claim grant failed: {e}")))?;
         let data: Value = self.parse_response_data(response, "claim_grant").await?;
@@ -6450,9 +6554,7 @@ impl CallerRelayClient {
             &caller_identity.key_pair,
         )?;
         let response = self
-            .post(&url)
-            .json(&body)
-            .send()
+            .send_with_tls_fallback(|http| self.post_with_client(http, &url).json(&body))
             .await
             .map_err(|e| BifrostError::Network(format!("redeem ssh claim failed: {e}")))?;
         let data: Value = self
@@ -6496,10 +6598,11 @@ impl CallerRelayClient {
             &caller_identity.key_pair,
         )?;
         let response = self
-            .post(&url)
-            .header("Authorization", format!("Bearer {grant_session_token}"))
-            .json(&body)
-            .send()
+            .send_with_tls_fallback(|http| {
+                self.post_with_client(http, &url)
+                    .header("Authorization", format!("Bearer {grant_session_token}"))
+                    .json(&body)
+            })
             .await
             .map_err(|e| BifrostError::Network(format!("open call failed: {e}")))?;
 
@@ -6512,9 +6615,10 @@ impl CallerRelayClient {
             self.base_url, call_id
         );
         let response = self
-            .post(&url)
-            .header("Authorization", format!("Bearer {relay_token}"))
-            .send()
+            .send_with_tls_fallback(|http| {
+                self.post_with_client(http, &url)
+                    .header("Authorization", format!("Bearer {relay_token}"))
+            })
             .await
             .map_err(|e| BifrostError::Network(format!("cancel call failed: {e}")))?;
 
@@ -6530,10 +6634,11 @@ impl CallerRelayClient {
     ) -> bifrost_core::Result<()> {
         let url = format!("{}/v4/remote-invoke/calls/{}/input", self.base_url, call_id);
         let response = self
-            .post(&url)
-            .header("Authorization", format!("Bearer {relay_token}"))
-            .json(&serde_json::json!({ "envelope_json": envelope_json }))
-            .send()
+            .send_with_tls_fallback(|http| {
+                self.post_with_client(http, &url)
+                    .header("Authorization", format!("Bearer {relay_token}"))
+                    .json(&serde_json::json!({ "envelope_json": envelope_json }))
+            })
             .await
             .map_err(|e| BifrostError::Network(format!("post call input failed: {e}")))?;
 
@@ -6549,11 +6654,12 @@ impl CallerRelayClient {
     ) -> bifrost_core::Result<SshChallengeResponse> {
         let url = format!("{}/v4/remote-invoke/ssh/challenge", self.base_url);
         let response = self
-            .post(&url)
-            .json(&SshChallengeRequest {
-                device_code: device_code.to_string(),
+            .send_with_tls_fallback(|http| {
+                self.post_with_client(http, &url)
+                    .json(&SshChallengeRequest {
+                        device_code: device_code.to_string(),
+                    })
             })
-            .send()
             .await
             .map_err(|e| BifrostError::Network(format!("ssh challenge failed: {e}")))?;
 
@@ -6566,9 +6672,7 @@ impl CallerRelayClient {
     ) -> bifrost_core::Result<SshConnectResponse> {
         let url = format!("{}/v4/remote-invoke/ssh/connect", self.base_url);
         let response = self
-            .post(&url)
-            .json(req)
-            .send()
+            .send_with_tls_fallback(|http| self.post_with_client(http, &url).json(req))
             .await
             .map_err(|e| BifrostError::Network(format!("ssh connect failed: {e}")))?;
 
@@ -6585,15 +6689,11 @@ impl CallerRelayClient {
             self.base_url, connect_id
         );
 
-        let sse_http = remote_relay_sse_reqwest_client_builder()
-            .connect_timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|e| BifrostError::Network(format!("build ssh connect sse client: {e}")))?;
-
         let response = self
-            .sse_get(&sse_http, &url)
-            .header("Authorization", format!("Bearer {relay_token}"))
-            .send()
+            .send_with_tls_fallback(|http| {
+                self.sse_get_with_client(http, &url)
+                    .header("Authorization", format!("Bearer {relay_token}"))
+            })
             .await
             .map_err(|e| BifrostError::Network(format!("watch ssh connect failed: {e}")))?;
 
@@ -6675,15 +6775,11 @@ impl CallerRelayClient {
             self.base_url, call_id
         );
 
-        let sse_http = remote_relay_sse_reqwest_client_builder()
-            .connect_timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|e| BifrostError::Network(format!("build call events sse client: {e}")))?;
-
         let response = self
-            .sse_get(&sse_http, &url)
-            .header("Authorization", format!("Bearer {relay_token}"))
-            .send()
+            .send_with_tls_fallback(|http| {
+                self.sse_get_with_client(http, &url)
+                    .header("Authorization", format!("Bearer {relay_token}"))
+            })
             .await
             .map_err(|e| BifrostError::Network(format!("subscribe call events failed: {e}")))?;
 
@@ -7004,14 +7100,11 @@ impl CallerRelayClient {
             "{}/v4/remote-invoke/calls/{}/events",
             self.base_url, call_id
         );
-        let sse_http = remote_relay_sse_reqwest_client_builder()
-            .connect_timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|e| BifrostError::Network(format!("build streaming sse client: {e}")))?;
         let response = self
-            .sse_get(&sse_http, &url)
-            .header("Authorization", format!("Bearer {relay_token}"))
-            .send()
+            .send_with_tls_fallback(|http| {
+                self.sse_get_with_client(http, &url)
+                    .header("Authorization", format!("Bearer {relay_token}"))
+            })
             .await
             .map_err(|e| {
                 BifrostError::Network(format!("subscribe streaming events failed: {e}"))
@@ -7182,17 +7275,15 @@ impl CallerRelayClient {
             "{}/v4/remote-invoke/calls/{}/status",
             self.base_url, call_id
         );
-        let http = remote_relay_sse_reqwest_client_builder()
-            .connect_timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|e| BifrostError::Network(format!("build job status client: {e}")))?;
         let deadline = tokio::time::Instant::now() + wait;
 
         loop {
             let response = self
-                .sse_get(&http, &url)
-                .header("Authorization", format!("Bearer {relay_token}"))
-                .send()
+                .send_with_tls_fallback(|http| {
+                    self.sse_get_with_client(http, &url)
+                        .timeout(CALLER_HTTP_REQUEST_TIMEOUT)
+                        .header("Authorization", format!("Bearer {relay_token}"))
+                })
                 .await
                 .map_err(|e| BifrostError::Network(format!("poll job status failed: {e}")))?;
             if !response.status().is_success() {
@@ -11561,6 +11652,307 @@ mod coverage_boost {
             result.stderr.as_deref(),
             Some("remote call cancelled by caller")
         );
+    }
+    #[test]
+    fn phase1_stream_mode_resolution_and_encrypted_envelope_negotiation() {
+        let non_streaming = BuiltRemoteCommand {
+            kind: CommandKind::ComputerUse,
+            label: "computer.status".to_string(),
+            command: Some("status".to_string()),
+            args_json: Some("{}".to_string()),
+            query: None,
+            shell_exec: None,
+            render: RemoteRenderMode::Capture,
+            streaming_prefs: None,
+        };
+        assert_eq!(
+            resolve_command_stream_mode(&non_streaming, false),
+            FrameDeliveryMode::FrameOnly
+        );
+        assert_eq!(
+            resolve_command_stream_mode(&non_streaming, true),
+            FrameDeliveryMode::StreamOnly
+        );
+
+        let streaming = BuiltRemoteCommand {
+            streaming_prefs: Some(StreamingPrefs {
+                stream: true,
+                ..Default::default()
+            }),
+            ..non_streaming.clone()
+        };
+        assert_eq!(
+            resolve_command_stream_mode(&streaming, false),
+            FrameDeliveryMode::StreamOnly
+        );
+
+        let transport = test_transport_v3("nonce-phase1-frame-only");
+        let enc_frame_only =
+            encrypt_remote_command("nonce-phase1-frame-only", &non_streaming, "g1", &transport)
+                .expect("encrypt frame_only");
+        let dec_frame_only = admin_types::decrypt_open_call_command_v3(
+            &enc_frame_only,
+            &transport.shared_secret,
+            &transport.caller_ephemeral_pub,
+            &transport.client_ephemeral_pub,
+            &transport.client_instance_id,
+            admin_types::CommandKind::ComputerUse,
+            &transport.caller_long_term_fp,
+            &transport.peer_binding_fp,
+            now_millis(),
+        )
+        .expect("decrypt frame_only");
+        assert_eq!(
+            dec_frame_only.command.stream_mode,
+            Some(FrameDeliveryMode::FrameOnly)
+        );
+
+        let enc_stream_only = encrypt_remote_command_with_stream_mode(
+            "nonce-phase1-stream-only",
+            &non_streaming,
+            "g1",
+            &transport,
+            FrameDeliveryMode::StreamOnly,
+        )
+        .expect("encrypt stream_only");
+        let dec_stream_only = admin_types::decrypt_open_call_command_v3(
+            &enc_stream_only,
+            &transport.shared_secret,
+            &transport.caller_ephemeral_pub,
+            &transport.client_ephemeral_pub,
+            &transport.client_instance_id,
+            admin_types::CommandKind::ComputerUse,
+            &transport.caller_long_term_fp,
+            &transport.peer_binding_fp,
+            now_millis(),
+        )
+        .expect("decrypt stream_only");
+        assert_eq!(
+            dec_stream_only.command.stream_mode,
+            Some(FrameDeliveryMode::StreamOnly)
+        );
+    }
+
+    #[test]
+    fn phase1_persist_connection_if_changed_skips_redundant_writes() {
+        with_connections_lock(|| {
+            init_test_data_dir();
+            let path = connections_path();
+            let _ = std::fs::remove_file(&path);
+
+            let conn = sample_local_connection("client-persist-1", "https://relay.example.com");
+            let mut connections = vec![conn.clone()];
+            // Missing connection returns Ok(false) and does not create file.
+            let mut other = conn.clone();
+            other.client_instance_id = "other".to_string();
+            assert!(!persist_connection_if_changed(&mut connections, &other).unwrap());
+            assert!(!path.exists());
+
+            // Identical connection skips write completely.
+            assert!(!persist_connection_if_changed(&mut connections, &conn).unwrap());
+            assert!(!path.exists());
+
+            // Mutated connection writes once, and repeating with same state skips write.
+            let mut updated = conn.clone();
+            updated.grant_session_token = Some("tok-updated".to_string());
+            assert!(persist_connection_if_changed(&mut connections, &updated).unwrap());
+            assert!(path.exists());
+            assert!(!persist_connection_if_changed(&mut connections, &updated).unwrap());
+        });
+    }
+
+    #[test]
+    fn phase1_build_caller_info_populates_label_and_os_metadata() {
+        with_connections_lock(|| {
+            init_test_data_dir();
+            let identity = load_or_create_caller_identity().expect("caller identity");
+            let info_default = build_caller_info(&identity, None);
+            assert_eq!(info_default.platform.as_deref(), Some(std::env::consts::OS));
+            assert_eq!(info_default.arch.as_deref(), Some(std::env::consts::ARCH));
+            assert!(info_default.caller_pubkey.is_some());
+            assert_eq!(info_default.display_name, info_default.hostname);
+
+            let info_labeled = build_caller_info(&identity, Some("dev-laptop".to_string()));
+            assert_eq!(info_labeled.display_name.as_deref(), Some("dev-laptop"));
+            assert_eq!(info_labeled.label.as_deref(), Some("dev-laptop"));
+        });
+    }
+
+    #[test]
+    fn phase1_cached_caller_relay_client_reuses_http_state_and_upgrades_once() {
+        let client_a = cached_caller_relay_client("https://relay-cache-a.example.com/", false)
+            .expect("client a");
+        let client_a_again = cached_caller_relay_client("https://relay-cache-a.example.com", false)
+            .expect("client a again");
+        let client_b = cached_caller_relay_client("https://relay-cache-b.example.com", false)
+            .expect("client b");
+        assert!(Arc::ptr_eq(&client_a.http, &client_a_again.http));
+        assert!(!Arc::ptr_eq(&client_a.http, &client_b.http));
+
+        // Force native_certs_loaded = false to exercise upgrade_to_native_certs idempotency.
+        client_a.http.write().native_certs_loaded = false;
+        assert!(client_a.upgrade_to_native_certs());
+        assert!(client_a_again.http.read().native_certs_loaded);
+        assert!(!client_a.upgrade_to_native_certs());
+    }
+
+    #[tokio::test]
+    async fn phase1_subscribe_call_events_reorders_out_of_order_one_mib_chunks_and_verifies_sha256()
+    {
+        let call_id = "call-ooo-1mib";
+        let transport = test_transport_v3("nonce-ooo-1mib-0001");
+        let chunk1 = "A".repeat(1024 * 1024);
+        let chunk2 = "B".repeat(1024 * 1024);
+        let chunk3 = "C".repeat(256 * 1024);
+        let mut full = String::with_capacity(chunk1.len() + chunk2.len() + chunk3.len());
+        full.push_str(&chunk1);
+        full.push_str(&chunk2);
+        full.push_str(&chunk3);
+        let expected_sha = sha256_hex(full.as_bytes());
+
+        let make_frame_sse = |seq: u64, text: &str| {
+            let env = encrypt_test_stdout_envelope(&transport, call_id, seq, text);
+            let env_json = serde_json::to_string(&env).unwrap();
+            format!(
+                "event: frame\ndata: {}\n\n",
+                serde_json::json!({ "envelope_json": env_json })
+            )
+        };
+
+        let exit_key = derive_call_subkey_v3(
+            &transport.shared_secret,
+            call_id,
+            &transport.caller_call_nonce,
+            &transport.caller_ephemeral_pub,
+            &transport.client_ephemeral_pub,
+            &transport.caller_long_term_fp,
+            &transport.peer_binding_fp,
+            CallSubkeyPurpose::ClientToCallerExit,
+        )
+        .expect("exit key");
+        let exit_aad = build_call_frame_aad_v3(call_id, 0, FrameDirection::ClientToCaller, "exit");
+        let enc_exit = encrypt_call_payload_v3(
+            &EncryptedExitPayload {
+                exit_code: 0,
+                duration_ms: Some(12),
+                stderr: None,
+                total_frames: Some(3),
+                stdout_sha256: Some(expected_sha),
+                stderr_sha256: None,
+                stdout_digest: None,
+                stderr_digest: None,
+            },
+            &exit_key,
+            &exit_aad,
+        )
+        .expect("enc exit");
+
+        // Deliver chunks intentionally out of order: seq=3, seq=1, exit, seq=2.
+        let sse_body = format!(
+            "{}{}event: exit\ndata: {}\n\n{}",
+            make_frame_sse(3, &chunk3),
+            make_frame_sse(1, &chunk1),
+            serde_json::json!({ "exit_encrypted": enc_exit }),
+            make_frame_sse(2, &chunk2),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 4096];
+            let _ = socket.read(&mut req_buf).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse_body.len(),
+                sse_body
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        });
+
+        let caller = CallerRelayClient::new(&format!("http://{addr}"));
+        let result = caller
+            .subscribe_call_events(call_id, "tok", &transport, &RemoteRenderMode::Capture, 5)
+            .await
+            .expect("out-of-order 1 MiB frames must reassemble cleanly");
+        assert_eq!(result.exit_code, 0);
+        assert_eq!(result.stdout.as_deref(), Some(full.as_str()));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn phase1_caller_relay_client_unknown_ca_tls_triggers_native_cert_fallback_once() {
+        use std::io::Write as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        bifrost_tls::init_crypto_provider();
+        #[derive(Debug)]
+        struct StaticCertResolver(Arc<bifrost_tls::CertifiedKey>);
+        impl bifrost_tls::rustls::server::ResolvesServerCert for StaticCertResolver {
+            fn resolve(
+                &self,
+                _client_hello: bifrost_tls::rustls::server::ClientHello<'_>,
+            ) -> Option<Arc<bifrost_tls::CertifiedKey>> {
+                Some(Arc::clone(&self.0))
+            }
+        }
+        let ca = Arc::new(bifrost_tls::generate_root_ca().expect("generate test CA"));
+        let generator = bifrost_tls::DynamicCertGenerator::new(ca);
+        let certified = Arc::new(
+            generator
+                .generate_for_domain("127.0.0.1")
+                .expect("generate server cert"),
+        );
+        let server_cfg = Arc::new(
+            bifrost_tls::rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_cert_resolver(Arc::new(StaticCertResolver(certified))),
+        );
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind tls listener");
+        let port = listener.local_addr().unwrap().port();
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let accept_count_srv = Arc::clone(&accept_count);
+        let srv_cfg = Arc::clone(&server_cfg);
+        let server_thread = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut tcp, _)) = listener.accept() else {
+                    break;
+                };
+                accept_count_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = tcp.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = tcp.set_write_timeout(Some(Duration::from_secs(2)));
+                let mut conn =
+                    bifrost_tls::rustls::ServerConnection::new(Arc::clone(&srv_cfg)).unwrap();
+                let mut tls = bifrost_tls::rustls::Stream::new(&mut conn, &mut tcp);
+                let _ = tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            }
+        });
+
+        let url = format!("https://127.0.0.1:{port}/health");
+        let caller = CallerRelayClient::try_new(&format!("https://127.0.0.1:{port}"), false)
+            .expect("caller");
+        // Ensure lazy initial state so fallback path executes deterministically.
+        caller.http.write().native_certs_loaded = false;
+
+        // First call fails with UnknownIssuer, upgrades to native certs, and retries once (2 accepts).
+        let first_err = caller
+            .send_with_tls_fallback(|http| caller.post_with_client(http, &url))
+            .await
+            .expect_err("untrusted self-signed cert should still fail after native fallback");
+        assert!(is_unknown_ca_tls_error(&first_err));
+        assert!(caller.http.read().native_certs_loaded);
+        assert_eq!(accept_count.load(Ordering::SeqCst), 2);
+
+        // Second call sees native_certs_loaded == true and does NOT retry (3rd accept total).
+        let _second_err = caller
+            .send_with_tls_fallback(|http| caller.post_with_client(http, &url))
+            .await
+            .expect_err("untrusted self-signed cert fails without second retry");
+        assert_eq!(accept_count.load(Ordering::SeqCst), 3);
+
+        let _ = server_thread.join();
     }
 }
 
