@@ -285,6 +285,7 @@ fn setup_provider(service: &ImGatewayService, base_url: &str, allow_non_self: bo
             allow_non_self_recall: Some(allow_non_self),
             ..Default::default()
         }),
+        group_thread_auto_follow: None,
         created_at: 0,
         updated_at: 0,
     };
@@ -1001,6 +1002,7 @@ async fn admin_http_validation_provider_resolution_and_method_errors() {
             event_connection_enabled: false,
             event_types: Vec::new(),
             agent_config: None,
+            group_thread_auto_follow: None,
             created_at: 0,
             updated_at: 0,
         })
@@ -1020,6 +1022,7 @@ async fn admin_http_validation_provider_resolution_and_method_errors() {
             event_connection_enabled: false,
             event_types: Vec::new(),
             agent_config: None,
+            group_thread_auto_follow: None,
             created_at: 0,
             updated_at: 0,
         })
@@ -1291,6 +1294,7 @@ async fn admin_http_validation_provider_resolution_and_method_errors() {
             event_connection_enabled: false,
             event_types: Vec::new(),
             agent_config: None,
+            group_thread_auto_follow: None,
             created_at: 0,
             updated_at: 0,
         })

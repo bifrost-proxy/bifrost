@@ -74,6 +74,7 @@ fn config(base_url: String) -> ImProviderConfig {
         event_connection_enabled: true,
         event_types: Vec::new(),
         agent_config: None,
+        group_thread_auto_follow: None,
         created_at: 0,
         updated_at: 0,
     }

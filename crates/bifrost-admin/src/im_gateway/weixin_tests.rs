@@ -14,6 +14,7 @@ fn test_provider() -> ImProviderConfig {
         event_connection_enabled: true,
         event_types: vec!["message.receive".to_string()],
         agent_config: None,
+        group_thread_auto_follow: None,
         created_at: 0,
         updated_at: 0,
     }

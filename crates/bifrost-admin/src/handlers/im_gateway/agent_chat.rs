@@ -603,7 +603,9 @@ pub(super) fn build_im_channel_help_sections(
     if provider_type == ImProviderType::Feishu {
         channel_commands.push_str(
             "\n/new <群名>      创建同名飞书私有群，将命令发送者设为群主，并自动加入当前机器人（仅 Provider owner）\n\
-             /new --thread <群名>  创建话题形式飞书私有群（group_message_type=thread，仅 Provider owner）",
+             /new --thread <群名>  创建话题形式飞书私有群（group_message_type=thread，仅 Provider owner）\n\
+             /follow         开启或恢复当前飞书群话题的主动按需参与\n\
+             /mute           暂停当前飞书群话题的主动按需参与（退回静默需 @ 模式）",
         );
     }
     channel_commands.push_str(

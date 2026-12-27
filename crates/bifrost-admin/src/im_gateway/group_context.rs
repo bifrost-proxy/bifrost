@@ -212,6 +212,12 @@ pub struct FeishuThreadBinding {
     pub fallback_message: Option<String>,
     pub initial_event_json: Option<String>,
     pub state: String,
+    /// Per-thread override: `None` = inherit provider policy, `Some(true)` = `/follow`, `Some(false)` = `/mute`.
+    pub auto_follow: Option<bool>,
+    /// Epoch milliseconds when the bot last participated (replied or explicitly @mentioned) in this thread.
+    pub last_bot_active_at: Option<u64>,
+    /// Highest `im_group_messages.seq` already observed/consumed by the bot in this thread.
+    pub last_observed_seq: u64,
 }
 
 impl FeishuMessageAnchor {
@@ -352,14 +358,17 @@ impl ImGroupContextStore {
         now: u64,
     ) -> Result<FeishuThreadBinding, String> {
         let connection = self.connection.lock();
+        let auto_follow_int: Option<i64> = binding.auto_follow.map(|v| if v { 1 } else { 0 });
+        let last_bot_active_at: Option<i64> = binding.last_bot_active_at.map(|v| v as i64);
         connection
             .execute(
                 "INSERT INTO im_feishu_thread_bindings (
                 provider_id, chat_id, feishu_thread_id, root_message_id,
                 derived_session_key, source_kind, source_message_id, source_adapter,
                 source_thread_id, source_turn_id, trigger_message_id, initial_message,
-                fallback_message, initial_event_json, state, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?16)
+                fallback_message, initial_event_json, state,
+                auto_follow, last_bot_active_at, last_observed_seq, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?19)
              ON CONFLICT(provider_id, chat_id, feishu_thread_id) DO NOTHING",
                 params![
                     binding.provider_id,
@@ -377,6 +386,9 @@ impl ImGroupContextStore {
                     binding.fallback_message,
                     binding.initial_event_json,
                     binding.state,
+                    auto_follow_int,
+                    last_bot_active_at,
+                    binding.last_observed_seq as i64,
                     now,
                 ],
             )
@@ -402,7 +414,8 @@ impl ImGroupContextStore {
                 "SELECT provider_id, chat_id, feishu_thread_id, root_message_id,
                     derived_session_key, source_kind, source_message_id, source_adapter,
                     source_thread_id, source_turn_id, trigger_message_id, initial_message,
-                    fallback_message, initial_event_json, state
+                    fallback_message, initial_event_json, state,
+                    auto_follow, last_bot_active_at, last_observed_seq
              FROM im_feishu_thread_bindings
              WHERE provider_id = ?1 AND chat_id = ?2 AND feishu_thread_id = ?3",
                 params![provider_id, chat_id, thread_id],
@@ -423,6 +436,10 @@ impl ImGroupContextStore {
                         fallback_message: row.get(12)?,
                         initial_event_json: row.get(13)?,
                         state: row.get(14)?,
+                        auto_follow: row.get::<_, Option<i64>>(15)?.map(|v| v != 0),
+                        last_bot_active_at: row.get::<_, Option<i64>>(16)?.map(|v| v.max(0) as u64),
+                        last_observed_seq: row.get::<_, Option<i64>>(17)?.unwrap_or(0).max(0)
+                            as u64,
                     })
                 },
             )
@@ -442,7 +459,8 @@ impl ImGroupContextStore {
                 "SELECT provider_id, chat_id, feishu_thread_id, root_message_id,
                     derived_session_key, source_kind, source_message_id, source_adapter,
                     source_thread_id, source_turn_id, trigger_message_id, initial_message,
-                    fallback_message, initial_event_json, state
+                    fallback_message, initial_event_json, state,
+                    auto_follow, last_bot_active_at, last_observed_seq
              FROM im_feishu_thread_bindings
              WHERE provider_id = ?1 AND chat_id = ?2 AND root_message_id = ?3
              ORDER BY updated_at DESC
@@ -465,11 +483,152 @@ impl ImGroupContextStore {
                         fallback_message: row.get(12)?,
                         initial_event_json: row.get(13)?,
                         state: row.get(14)?,
+                        auto_follow: row.get::<_, Option<i64>>(15)?.map(|v| v != 0),
+                        last_bot_active_at: row.get::<_, Option<i64>>(16)?.map(|v| v.max(0) as u64),
+                        last_observed_seq: row.get::<_, Option<i64>>(17)?.unwrap_or(0).max(0)
+                            as u64,
                     })
                 },
             )
             .optional()
             .map_err(|error| format!("load Feishu thread binding by root message: {error}"))
+    }
+
+    pub fn set_feishu_thread_auto_follow(
+        &self,
+        provider_id: &str,
+        chat_id: &str,
+        thread_id: &str,
+        auto_follow: Option<bool>,
+        now: u64,
+    ) -> Result<bool, String> {
+        let connection = self.connection.lock();
+        let auto_follow_int: Option<i64> = auto_follow.map(|v| if v { 1 } else { 0 });
+        let changed = connection
+            .execute(
+                "UPDATE im_feishu_thread_bindings
+                 SET auto_follow = ?4,
+                     last_bot_active_at = CASE WHEN ?4 = 1 THEN ?5 ELSE last_bot_active_at END,
+                     updated_at = ?5
+                 WHERE provider_id = ?1 AND chat_id = ?2 AND feishu_thread_id = ?3",
+                params![provider_id, chat_id, thread_id, auto_follow_int, now as i64],
+            )
+            .map_err(|error| format!("update Feishu thread auto_follow: {error}"))?;
+        Ok(changed > 0)
+    }
+
+    pub fn touch_feishu_thread_bot_active(
+        &self,
+        provider_id: &str,
+        chat_id: &str,
+        thread_id: &str,
+        now: u64,
+        observed_seq: Option<u64>,
+    ) -> Result<(), String> {
+        let connection = self.connection.lock();
+        connection
+            .execute(
+                "UPDATE im_feishu_thread_bindings
+                 SET last_bot_active_at = ?4,
+                     last_observed_seq = CASE
+                         WHEN ?5 IS NOT NULL AND ?5 > COALESCE(last_observed_seq, 0) THEN ?5
+                         ELSE COALESCE(last_observed_seq, 0)
+                     END,
+                     updated_at = ?4
+                 WHERE provider_id = ?1 AND chat_id = ?2 AND feishu_thread_id = ?3",
+                params![
+                    provider_id,
+                    chat_id,
+                    thread_id,
+                    now as i64,
+                    observed_seq.map(|v| v as i64)
+                ],
+            )
+            .map_err(|error| format!("touch Feishu thread bot active: {error}"))?;
+        Ok(())
+    }
+
+    pub fn advance_feishu_thread_observed_seq(
+        &self,
+        provider_id: &str,
+        chat_id: &str,
+        thread_id: &str,
+        observed_seq: u64,
+        now: u64,
+    ) -> Result<(), String> {
+        let connection = self.connection.lock();
+        connection
+            .execute(
+                "UPDATE im_feishu_thread_bindings
+                 SET last_observed_seq = MAX(COALESCE(last_observed_seq, 0), ?4),
+                     updated_at = ?5
+                 WHERE provider_id = ?1 AND chat_id = ?2 AND feishu_thread_id = ?3",
+                params![
+                    provider_id,
+                    chat_id,
+                    thread_id,
+                    observed_seq as i64,
+                    now as i64
+                ],
+            )
+            .map_err(|error| format!("advance Feishu thread observed seq: {error}"))?;
+        Ok(())
+    }
+
+    pub fn thread_messages_after_seq(
+        &self,
+        provider_id: &str,
+        chat_id: &str,
+        thread_id: &str,
+        after_exclusive_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<GroupMessageRecord>, String> {
+        let limit = limit.max(1) as i64;
+        let connection = self.connection.lock();
+        let mut statement = connection
+            .prepare(
+                "SELECT seq, provider_id, chat_id, message_id, create_time,
+                        sender_open_id, sender_name, sender_type, message_type, text,
+                        mentions_json, root_id, parent_id, thread_id, attachment_count
+                 FROM im_group_messages
+                 WHERE provider_id = ?1 AND chat_id = ?2 AND thread_id = ?3 AND seq > ?4
+                 ORDER BY seq ASC
+                 LIMIT ?5",
+            )
+            .map_err(|error| format!("prepare incremental thread messages query: {error}"))?;
+        let rows = statement
+            .query_map(
+                params![
+                    provider_id,
+                    chat_id,
+                    thread_id,
+                    after_exclusive_seq as i64,
+                    limit
+                ],
+                decode_group_message_record,
+            )
+            .map_err(|error| format!("query incremental thread messages: {error}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("decode incremental thread messages: {error}"))
+    }
+
+    pub fn latest_thread_message_seq(
+        &self,
+        provider_id: &str,
+        chat_id: &str,
+        thread_id: &str,
+    ) -> Result<u64, String> {
+        let connection = self.connection.lock();
+        let seq = connection
+            .query_row(
+                "SELECT COALESCE(MAX(seq), 0)
+                 FROM im_group_messages
+                 WHERE provider_id = ?1 AND chat_id = ?2 AND thread_id = ?3",
+                params![provider_id, chat_id, thread_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(|error| format!("query latest thread message seq: {error}"))?;
+        Ok(seq.max(0) as u64)
     }
 
     pub fn update_feishu_thread_binding_state(
@@ -525,7 +684,8 @@ impl ImGroupContextStore {
                 "SELECT provider_id, chat_id, feishu_thread_id, root_message_id,
                     derived_session_key, source_kind, source_message_id, source_adapter,
                     source_thread_id, source_turn_id, trigger_message_id, initial_message,
-                    fallback_message, initial_event_json, state
+                    fallback_message, initial_event_json, state,
+                    auto_follow, last_bot_active_at, last_observed_seq
                  FROM im_feishu_thread_bindings
                  WHERE provider_id = ?1 AND recovery_token = ?2
                  ORDER BY created_at ASC",
@@ -549,6 +709,9 @@ impl ImGroupContextStore {
                     fallback_message: row.get(12)?,
                     initial_event_json: row.get(13)?,
                     state: row.get(14)?,
+                    auto_follow: row.get::<_, Option<i64>>(15)?.map(|v| v != 0),
+                    last_bot_active_at: row.get::<_, Option<i64>>(16)?.map(|v| v.max(0) as u64),
+                    last_observed_seq: row.get::<_, Option<i64>>(17)?.unwrap_or(0).max(0) as u64,
                 })
             })
             .map_err(|error| format!("query pending Feishu thread bindings: {error}"))?;
@@ -2059,7 +2222,8 @@ fn classify_slash(message: &str, session_busy: bool) -> GroupMessageDisposition 
             command: message.to_string(),
             reset_context: true,
         },
-        "/help" | "/status" | "/stop" | "/q" | "/pwd" | "/tasks" | "/schedules"
+        "/help" | "/status" | "/stop" | "/q" | "/pwd" | "/tasks" | "/schedules" | "/mute"
+        | "/follow"
             if rest.is_empty() =>
         {
             GroupMessageDisposition::SystemCommand {
@@ -2264,6 +2428,9 @@ fn init_schema(connection: &Connection) -> Result<(), String> {
                 work_dir TEXT,
                 runner_id TEXT,
                 state TEXT NOT NULL,
+                auto_follow INTEGER,
+                last_bot_active_at INTEGER,
+                last_observed_seq INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL,
                 PRIMARY KEY(provider_id, chat_id, feishu_thread_id)
@@ -2350,6 +2517,21 @@ fn init_schema(connection: &Connection) -> Result<(), String> {
             "im_feishu_thread_bindings",
             "runner_id",
             "ALTER TABLE im_feishu_thread_bindings ADD COLUMN runner_id TEXT",
+        ),
+        (
+            "im_feishu_thread_bindings",
+            "auto_follow",
+            "ALTER TABLE im_feishu_thread_bindings ADD COLUMN auto_follow INTEGER",
+        ),
+        (
+            "im_feishu_thread_bindings",
+            "last_bot_active_at",
+            "ALTER TABLE im_feishu_thread_bindings ADD COLUMN last_bot_active_at INTEGER",
+        ),
+        (
+            "im_feishu_thread_bindings",
+            "last_observed_seq",
+            "ALTER TABLE im_feishu_thread_bindings ADD COLUMN last_observed_seq INTEGER NOT NULL DEFAULT 0",
         ),
     ] {
         if let Err(error) = connection.execute(sql, []) {

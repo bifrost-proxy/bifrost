@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   effectiveGroupReplyInThread,
+  effectiveGroupThreadAutoFollow,
   effectiveOwnerAuthEnabled,
   effectiveProviderMode,
   selectableRunnerIds,
@@ -54,5 +55,37 @@ describe("effectiveGroupReplyInThread", () => {
     expect(effectiveGroupReplyInThread({ agent_config: { group_reply_in_thread: false } })).toBe(
       false,
     );
+  });
+});
+
+describe("effectiveGroupThreadAutoFollow", () => {
+  it("defaults safely to mention_only lightweight and normalizes overrides", () => {
+    expect(effectiveGroupThreadAutoFollow(undefined)).toEqual({
+      policy: "mention_only",
+      triage_mode: "lightweight",
+      debounce_ms: 2000,
+      confidence_threshold: 0.7,
+      idle_ttl_hours: 24,
+      allow_non_owner_worker_relay: false,
+    });
+    expect(
+      effectiveGroupThreadAutoFollow({
+        group_thread_auto_follow: {
+          policy: "auto_selective",
+          triage_mode: "direct_no_action",
+          debounce_ms: 99999,
+          confidence_threshold: 1.5,
+          idle_ttl_hours: 0,
+          allow_non_owner_worker_relay: true,
+        },
+      }),
+    ).toEqual({
+      policy: "auto_selective",
+      triage_mode: "direct_no_action",
+      debounce_ms: 30000,
+      confidence_threshold: 1,
+      idle_ttl_hours: 1,
+      allow_non_owner_worker_relay: true,
+    });
   });
 });

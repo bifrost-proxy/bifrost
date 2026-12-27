@@ -610,6 +610,7 @@ pub(super) fn sanitize_provider(provider: &ImProviderConfig) -> serde_json::Valu
         "event_connection_enabled": provider.event_connection_enabled,
         "event_types": provider.event_types,
         "agent_config": provider.agent_config,
+        "group_thread_auto_follow": provider.effective_group_thread_auto_follow(),
         "created_at": provider.created_at,
         "updated_at": provider.updated_at,
     })
@@ -761,6 +762,12 @@ pub(super) fn apply_provider_patch(provider: &mut ImProviderConfig, patch: &serd
             );
         }
     }
+    if let Some(auto_follow_value) = patch.get("group_thread_auto_follow") {
+        apply_group_thread_auto_follow_patch(
+            &mut provider.group_thread_auto_follow,
+            auto_follow_value,
+        );
+    }
     normalize_provider_base_url(provider);
     normalize_provider_agent_config(provider);
     provider.updated_at = now_ms();
@@ -854,7 +861,75 @@ pub(super) fn persist_provider_agent_runner(
     }
 }
 
+pub(super) fn apply_group_thread_auto_follow_patch(
+    target: &mut Option<crate::im_gateway::types::GroupThreadAutoFollowConfig>,
+    value: &serde_json::Value,
+) {
+    use crate::im_gateway::types::{
+        GroupThreadAutoFollowConfig, GroupThreadAutoFollowPolicy, GroupThreadTriageMode,
+    };
+
+    if value.is_null() {
+        *target = None;
+        return;
+    }
+    let Some(obj) = value.as_object() else {
+        return;
+    };
+    let cfg = target.get_or_insert_with(GroupThreadAutoFollowConfig::default);
+    if let Some(policy_val) = obj.get("policy").or_else(|| obj.get("mode")) {
+        if policy_val.is_null() {
+            cfg.policy = GroupThreadAutoFollowPolicy::default();
+        } else if let Some(parsed) = policy_val
+            .as_str()
+            .and_then(GroupThreadAutoFollowPolicy::parse)
+        {
+            cfg.policy = parsed;
+        }
+    }
+    if let Some(triage_val) = obj.get("triage_mode") {
+        if triage_val.is_null() {
+            cfg.triage_mode = GroupThreadTriageMode::default();
+        } else if let Some(parsed) = triage_val.as_str().and_then(GroupThreadTriageMode::parse) {
+            cfg.triage_mode = parsed;
+        }
+    }
+    if let Some(debounce_val) = obj.get("debounce_ms") {
+        if debounce_val.is_null() {
+            cfg.debounce_ms = crate::im_gateway::types::DEFAULT_GROUP_THREAD_DEBOUNCE_MS;
+        } else if let Some(ms) = debounce_val.as_u64() {
+            cfg.debounce_ms = ms;
+        }
+    }
+    if let Some(threshold_val) = obj.get("confidence_threshold") {
+        if threshold_val.is_null() {
+            cfg.confidence_threshold =
+                crate::im_gateway::types::DEFAULT_GROUP_THREAD_CONFIDENCE_THRESHOLD;
+        } else if let Some(val) = threshold_val.as_f64() {
+            cfg.confidence_threshold = val;
+        }
+    }
+    if let Some(ttl_val) = obj.get("idle_ttl_hours") {
+        if ttl_val.is_null() {
+            cfg.idle_ttl_hours = crate::im_gateway::types::DEFAULT_GROUP_THREAD_IDLE_TTL_HOURS;
+        } else if let Some(hours) = ttl_val.as_u64() {
+            cfg.idle_ttl_hours = hours;
+        }
+    }
+    if let Some(relay_val) = obj.get("allow_non_owner_worker_relay") {
+        if relay_val.is_null() {
+            cfg.allow_non_owner_worker_relay = false;
+        } else if let Some(allow) = relay_val.as_bool() {
+            cfg.allow_non_owner_worker_relay = allow;
+        }
+    }
+    cfg.normalize();
+}
+
 pub(super) fn normalize_provider_agent_config(provider: &mut ImProviderConfig) {
+    if let Some(cfg) = provider.group_thread_auto_follow.as_mut() {
+        cfg.normalize();
+    }
     let Some(agent_config) = provider.agent_config.as_mut() else {
         return;
     };

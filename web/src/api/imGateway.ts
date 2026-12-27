@@ -11,6 +11,17 @@ export type ConnectionState =
   | "failed";
 
 export type ImProviderAgentMode = "manager" | "direct";
+export type GroupThreadAutoFollowPolicy = "mention_only" | "auto_selective";
+export type GroupThreadTriageMode = "lightweight" | "direct_no_action";
+
+export interface GroupThreadAutoFollowConfig {
+  policy?: GroupThreadAutoFollowPolicy;
+  triage_mode?: GroupThreadTriageMode;
+  debounce_ms?: number;
+  confidence_threshold?: number;
+  idle_ttl_hours?: number;
+  allow_non_owner_worker_relay?: boolean;
+}
 
 export interface ImProviderConfig {
   id: string;
@@ -36,6 +47,7 @@ export interface ImProviderConfig {
     developer_instructions?: string;
     user_instructions?: string;
   };
+  group_thread_auto_follow?: GroupThreadAutoFollowConfig;
   created_at: number;
   updated_at: number;
 }
@@ -726,6 +738,37 @@ export function effectiveGroupReplyInThread(
   provider: Pick<ImProviderConfig, "agent_config"> | null | undefined,
 ): boolean {
   return provider?.agent_config?.group_reply_in_thread ?? true;
+}
+
+export function effectiveGroupThreadAutoFollow(
+  provider: Pick<ImProviderConfig, "group_thread_auto_follow"> | null | undefined,
+): Required<GroupThreadAutoFollowConfig> {
+  const raw = provider?.group_thread_auto_follow;
+  const policy: GroupThreadAutoFollowPolicy =
+    raw?.policy === "auto_selective" ? "auto_selective" : "mention_only";
+  const triage_mode: GroupThreadTriageMode =
+    raw?.triage_mode === "direct_no_action" ? "direct_no_action" : "lightweight";
+  const debounce_ms =
+    typeof raw?.debounce_ms === "number" && Number.isFinite(raw.debounce_ms)
+      ? Math.min(30000, Math.max(0, Math.round(raw.debounce_ms)))
+      : 2000;
+  const confidence_threshold =
+    typeof raw?.confidence_threshold === "number" && Number.isFinite(raw.confidence_threshold)
+      ? Math.min(1, Math.max(0, raw.confidence_threshold))
+      : 0.7;
+  const idle_ttl_hours =
+    typeof raw?.idle_ttl_hours === "number" && Number.isFinite(raw.idle_ttl_hours)
+      ? Math.min(720, Math.max(1, Math.round(raw.idle_ttl_hours)))
+      : 24;
+  const allow_non_owner_worker_relay = Boolean(raw?.allow_non_owner_worker_relay);
+  return {
+    policy,
+    triage_mode,
+    debounce_ms,
+    confidence_threshold,
+    idle_ttl_hours,
+    allow_non_owner_worker_relay,
+  };
 }
 
 // ─── Agent Manager API ───────────────────────────────────────────────────────

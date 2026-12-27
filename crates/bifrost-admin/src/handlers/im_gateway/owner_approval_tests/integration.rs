@@ -789,6 +789,7 @@ async fn owner_approval_settlement_callbacks_event_loop_p2p_toggle_and_feishu_me
             send_online_notification: false,
             manager_context: None,
             owner_approval: Some(Arc::clone(&service.owner_approval_coordinator)),
+            thread_triage_evaluator: None,
         },
     ));
 

@@ -982,6 +982,7 @@ async fn event_loop_auto_creates_thread_binding_and_resumes_same_external_sessio
             send_online_notification: false,
             manager_context: None,
             owner_approval: None,
+            thread_triage_evaluator: None,
         },
     ));
 
@@ -1155,6 +1156,7 @@ async fn manager_failure_reply_creates_auto_thread_and_worker_spawn_hydrates_thr
                 service: Some(Arc::clone(&service)),
             }),
             owner_approval: None,
+            thread_triage_evaluator: None,
         },
     ));
 

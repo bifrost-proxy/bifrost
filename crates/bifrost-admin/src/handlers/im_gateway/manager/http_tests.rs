@@ -247,6 +247,7 @@ fn add_feishu_provider(
             manager_max_concurrency: max_concurrency,
             ..Default::default()
         }),
+        group_thread_auto_follow: None,
         created_at: 1,
         updated_at: 1,
     };
@@ -1740,6 +1741,7 @@ async fn manager_edge_paths_cover_exec_errors_freeform_answer_direct_mode_and_st
                 service: None,
             }),
             owner_approval: None,
+            thread_triage_evaluator: None,
         },
     ));
     for (eid, text) in [
@@ -2166,6 +2168,7 @@ async fn feishu_typing_reaction_post_bundle_no_auto_file_and_manager_silent_busy
             mode: Some(ImProviderAgentMode::Manager),
             ..Default::default()
         }),
+        group_thread_auto_follow: None,
         created_at: now_ms(),
         updated_at: now_ms(),
     };
@@ -2545,6 +2548,7 @@ async fn manager_callbacks_store_worktree_and_direct_fallback_cover_edge_branche
             mode: Some(ImProviderAgentMode::Direct),
             ..Default::default()
         }),
+        group_thread_auto_follow: None,
         created_at: now,
         updated_at: now,
     };
@@ -3104,6 +3108,7 @@ async fn feishu_choice_card_patches_in_place_and_uir_answer_resumes_without_new_
                 service: None,
             }),
             owner_approval: None,
+            thread_triage_evaluator: None,
         },
     ));
     ev_tx
@@ -3194,6 +3199,7 @@ async fn worker_callback_survives_turn_end_clear_session_and_cross_process_activ
             mode: Some(ImProviderAgentMode::Manager),
             ..Default::default()
         }),
+        group_thread_auto_follow: None,
         created_at: now_ms(),
         updated_at: now_ms(),
     };
@@ -3322,6 +3328,7 @@ async fn worker_send_defaults_to_steer_supports_queue_mode_and_full_lifecycle() 
             mode: Some(ImProviderAgentMode::Manager),
             ..Default::default()
         }),
+        group_thread_auto_follow: None,
         created_at: now_ms(),
         updated_at: now_ms(),
     };
@@ -3728,6 +3735,7 @@ async fn feishu_doc_and_base_comment_mention_end_to_end_receive_hydrate_and_repl
             mode: Some(ImProviderAgentMode::Manager),
             ..Default::default()
         }),
+        group_thread_auto_follow: None,
         created_at: now_ms(),
         updated_at: now_ms(),
     };
@@ -3870,6 +3878,7 @@ async fn feishu_doc_and_base_comment_mention_end_to_end_receive_hydrate_and_repl
                 service: Some(Arc::clone(&service)),
             }),
             owner_approval: None,
+            thread_triage_evaluator: None,
         },
     ));
     let mut fresh_docx = normalize_feishu_event(&raw_docx, "feishu-doc").expect("normalize");
@@ -4008,6 +4017,7 @@ async fn manager_lifecycle_edge_errors_and_doc_comment_error_paths_are_handled_c
             mode: Some(ImProviderAgentMode::Manager),
             ..Default::default()
         }),
+        group_thread_auto_follow: None,
         created_at: now_ms(),
         updated_at: now_ms(),
     };
@@ -4185,6 +4195,7 @@ async fn manager_lifecycle_edge_errors_and_doc_comment_error_paths_are_handled_c
             send_online_notification: false,
             manager_context: None,
             owner_approval: None,
+            thread_triage_evaluator: None,
         },
     ));
     ev_tx
@@ -4530,6 +4541,7 @@ async fn feishu_doc_comment_reactions_send_routing_and_merge_forward_hydration()
             mode: Some(ImProviderAgentMode::Manager),
             ..Default::default()
         }),
+        group_thread_auto_follow: None,
         created_at: now_ms(),
         updated_at: now_ms(),
     };
@@ -4864,6 +4876,7 @@ async fn feishu_doc_comment_reactions_send_routing_and_merge_forward_hydration()
                 service: Some(Arc::clone(&service)),
             }),
             owner_approval: None,
+            thread_triage_evaluator: None,
         },
     ));
     let doc_evt = normalize_feishu_event(

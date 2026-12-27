@@ -195,6 +195,132 @@ pub fn default_owner_auth_enabled() -> bool {
     true
 }
 
+pub const DEFAULT_GROUP_THREAD_DEBOUNCE_MS: u64 = 2_000;
+pub const MIN_GROUP_THREAD_DEBOUNCE_MS: u64 = 0;
+pub const MAX_GROUP_THREAD_DEBOUNCE_MS: u64 = 30_000;
+pub const DEFAULT_GROUP_THREAD_CONFIDENCE_THRESHOLD: f64 = 0.70;
+pub const DEFAULT_GROUP_THREAD_IDLE_TTL_HOURS: u64 = 24;
+pub const MIN_GROUP_THREAD_IDLE_TTL_HOURS: u64 = 1;
+pub const MAX_GROUP_THREAD_IDLE_TTL_HOURS: u64 = 720;
+
+pub fn default_group_thread_debounce_ms() -> u64 {
+    DEFAULT_GROUP_THREAD_DEBOUNCE_MS
+}
+
+pub fn default_group_thread_confidence_threshold() -> f64 {
+    DEFAULT_GROUP_THREAD_CONFIDENCE_THRESHOLD
+}
+
+pub fn default_group_thread_idle_ttl_hours() -> u64 {
+    DEFAULT_GROUP_THREAD_IDLE_TTL_HOURS
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupThreadAutoFollowPolicy {
+    /// Silent by default: only respond in group threads when explicitly @mentioned.
+    #[default]
+    MentionOnly,
+    /// Proactively observe participating group threads and selectively reply or relay to Workers.
+    AutoSelective,
+}
+
+impl GroupThreadAutoFollowPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::MentionOnly => "mention_only",
+            Self::AutoSelective => "auto_selective",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "mention_only" | "mention-only" | "silent" => Some(Self::MentionOnly),
+            "auto_selective" | "auto-selective" | "auto" | "selective" => Some(Self::AutoSelective),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupThreadTriageMode {
+    /// Two-stage: lightweight tool-free triage -> wake main Manager only when warranted.
+    #[default]
+    Lightweight,
+    /// Single-stage passive observation in Manager with NO_ACTION silent interception.
+    DirectNoAction,
+}
+
+impl GroupThreadTriageMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Lightweight => "lightweight",
+            Self::DirectNoAction => "direct_no_action",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "lightweight" | "two_stage" | "two-stage" => Some(Self::Lightweight),
+            "direct_no_action" | "direct-no-action" | "direct" => Some(Self::DirectNoAction),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GroupThreadAutoFollowConfig {
+    /// Policy mode: `mention_only` (default) or `auto_selective`.
+    #[serde(default, alias = "mode")]
+    pub policy: GroupThreadAutoFollowPolicy,
+    /// Triage mode: `lightweight` (default) or `direct_no_action`.
+    #[serde(default)]
+    pub triage_mode: GroupThreadTriageMode,
+    /// Short debounce window in milliseconds to coalesce consecutive unmentioned replies.
+    #[serde(default = "default_group_thread_debounce_ms")]
+    pub debounce_ms: u64,
+    /// Minimum triage confidence `[0.0, 1.0]` required to intervene.
+    #[serde(default = "default_group_thread_confidence_threshold")]
+    pub confidence_threshold: f64,
+    /// Idle TTL in hours after last bot activity before auto-follow enters dormancy.
+    #[serde(default = "default_group_thread_idle_ttl_hours")]
+    pub idle_ttl_hours: u64,
+    /// Whether non-owner passive thread replies may relay to Workers without Owner Auth gate.
+    #[serde(default)]
+    pub allow_non_owner_worker_relay: bool,
+}
+
+impl Default for GroupThreadAutoFollowConfig {
+    fn default() -> Self {
+        Self {
+            policy: GroupThreadAutoFollowPolicy::MentionOnly,
+            triage_mode: GroupThreadTriageMode::Lightweight,
+            debounce_ms: DEFAULT_GROUP_THREAD_DEBOUNCE_MS,
+            confidence_threshold: DEFAULT_GROUP_THREAD_CONFIDENCE_THRESHOLD,
+            idle_ttl_hours: DEFAULT_GROUP_THREAD_IDLE_TTL_HOURS,
+            allow_non_owner_worker_relay: false,
+        }
+    }
+}
+
+impl GroupThreadAutoFollowConfig {
+    pub fn normalize(&mut self) {
+        self.debounce_ms = self
+            .debounce_ms
+            .clamp(MIN_GROUP_THREAD_DEBOUNCE_MS, MAX_GROUP_THREAD_DEBOUNCE_MS);
+        if !self.confidence_threshold.is_finite() {
+            self.confidence_threshold = DEFAULT_GROUP_THREAD_CONFIDENCE_THRESHOLD;
+        } else {
+            self.confidence_threshold = self.confidence_threshold.clamp(0.0, 1.0);
+        }
+        self.idle_ttl_hours = self.idle_ttl_hours.clamp(
+            MIN_GROUP_THREAD_IDLE_TTL_HOURS,
+            MAX_GROUP_THREAD_IDLE_TTL_HOURS,
+        );
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImProviderConfig {
     pub id: String,
@@ -225,6 +351,9 @@ pub struct ImProviderConfig {
     pub event_types: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_config: Option<ImProviderAgentConfig>,
+    /// Feishu group thread selective auto-follow policy and tuning parameters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_thread_auto_follow: Option<GroupThreadAutoFollowConfig>,
     #[serde(default)]
     pub created_at: u64,
     #[serde(default)]
@@ -273,6 +402,14 @@ impl ImProviderConfig {
             .as_ref()
             .and_then(|cfg| cfg.group_reply_in_thread)
             .unwrap_or(true)
+    }
+
+    /// Effective Feishu group thread selective auto-follow configuration.
+    /// Legacy configs without this field default safely to `mention_only`.
+    pub fn effective_group_thread_auto_follow(&self) -> GroupThreadAutoFollowConfig {
+        let mut cfg = self.group_thread_auto_follow.clone().unwrap_or_default();
+        cfg.normalize();
+        cfg
     }
 }
 
@@ -1371,6 +1508,7 @@ mod tests {
             event_connection_enabled: false,
             event_types: Vec::new(),
             agent_config: None,
+            group_thread_auto_follow: None,
             created_at: 0,
             updated_at: 0,
         };

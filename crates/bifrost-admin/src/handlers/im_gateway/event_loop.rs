@@ -29,6 +29,8 @@ pub(super) struct EventLoopOptions {
     pub(super) send_online_notification: bool,
     pub(super) manager_context: Option<EventLoopManagerContext>,
     pub(super) owner_approval: Option<Arc<crate::im_gateway::OwnerApprovalCoordinator>>,
+    pub(super) thread_triage_evaluator:
+        Option<Arc<dyn super::thread_auto_follow::ThreadTriageEvaluator>>,
 }
 
 impl Default for EventLoopOptions {
@@ -37,6 +39,7 @@ impl Default for EventLoopOptions {
             send_online_notification: true,
             manager_context: None,
             owner_approval: None,
+            thread_triage_evaluator: None,
         }
     }
 }
@@ -843,6 +846,11 @@ pub(super) async fn run_event_loop_with_options(
 
     let mut dedup = EventDedup::new();
     let mut session_mailboxes = SessionMailboxRegistry::new();
+    let mut thread_debouncer = super::thread_auto_follow::ThreadAutoFollowDebouncer::new();
+    let triage_evaluator: Arc<dyn super::thread_auto_follow::ThreadTriageEvaluator> = options
+        .thread_triage_evaluator
+        .clone()
+        .unwrap_or_else(|| Arc::new(super::thread_auto_follow::ExternalCliThreadTriageEvaluator));
     let recovery_owner = uuid::Uuid::new_v4().to_string();
     let mut recovered_session_events = match recover_pending_feishu_thread_events(
         &provider.id,
@@ -858,9 +866,109 @@ pub(super) async fn run_event_loop_with_options(
     let mut inbound_open = true;
 
     loop {
-        if !inbound_open && session_mailboxes.is_empty() && recovered_session_events.is_empty() {
+        // Process any due L1 debounced Feishu group thread batches before waiting.
+        let due_batches = thread_debouncer.pop_due(Instant::now(), |sk| {
+            session_mailboxes.is_active(sk) || agent_session_manager.is_session_active(sk)
+        });
+        for batch in due_batches {
+            let latest_provider = provider_store
+                .get(&batch.key.provider_id)
+                .unwrap_or_else(|| provider.clone());
+            let agent_config = agent_config_store.load();
+            if !latest_provider.enabled || !agent_config.enabled {
+                continue;
+            }
+            let external_cli_config = external_cli_config_store.load();
+            let manager_store_ref = options
+                .manager_context
+                .as_ref()
+                .map(|mctx| mctx.manager_store.as_ref());
+            if let Some(plan) = super::thread_auto_follow::evaluate_due_thread_batch(
+                &latest_provider,
+                batch,
+                &group_context_store,
+                manager_store_ref,
+                &message_log_store,
+                &agent_config,
+                &external_cli_config,
+                triage_evaluator.as_ref(),
+            )
+            .await
+            {
+                info!(
+                    provider_id = %latest_provider.id,
+                    session_key = %plan.session_key,
+                    trigger = %plan.trigger_label,
+                    reason = %plan.reason,
+                    "dispatching passive group thread auto-follow turn"
+                );
+                let effective_agent_config =
+                    effective_agent_config_for_provider(&agent_config, &latest_provider);
+                let runner_id = group_context_store
+                    .runner_id_by_session(&plan.session_key)
+                    .ok()
+                    .flatten()
+                    .or_else(|| {
+                        effective_agent_config
+                            .runner
+                            .as_ref()
+                            .and_then(|runner| runner.custom_runner_id())
+                            .map(ToString::to_string)
+                    });
+                let (images, files) = resolve_initial_external_cli_attachments(
+                    &client,
+                    &latest_provider,
+                    &plan.latest_event,
+                )
+                .await;
+                spawn_external_cli_agent_chat(
+                    &mut session_mailboxes,
+                    ExternalCliChatTaskContext {
+                        client: client.clone(),
+                        provider: latest_provider,
+                        provider_store: Arc::clone(&provider_store),
+                        event: plan.latest_event,
+                        message_log_store: Arc::clone(&message_log_store),
+                        agent_config_store: Arc::clone(&agent_config_store),
+                        external_cli_config_store: Arc::clone(&external_cli_config_store),
+                        agent_session_manager: Arc::clone(&agent_session_manager),
+                        queue_manager: Arc::clone(&queue_manager),
+                        progress_registry: Arc::clone(&progress_registry),
+                        event_store: Arc::clone(&event_store),
+                        group_context_store: Arc::clone(&group_context_store),
+                        manager_context: options.manager_context.clone(),
+                        owner_approval: options.owner_approval.clone(),
+                    },
+                    ExternalCliChatInput {
+                        message_text: plan.message_text,
+                        images,
+                        files,
+                        session_key: plan.session_key,
+                        adapter_override: None,
+                        instructions_override: None,
+                        delivery_override: None,
+                        runner_id_override: runner_id.clone(),
+                        runner_selected: runner_id.is_some(),
+                        group_turn_id: None,
+                        reset_group_context: false,
+                        thread_anchor_message_id: None,
+                        thread_fallback_message: None,
+                        priority_worker_task_id: plan.priority_worker_task_id,
+                        suppress_reactions: plan.suppress_reactions,
+                        passive_auto_follow: true,
+                    },
+                );
+            }
+        }
+
+        if !inbound_open
+            && session_mailboxes.is_empty()
+            && recovered_session_events.is_empty()
+            && thread_debouncer.is_empty()
+        {
             break;
         }
+        let next_debounce_deadline = thread_debouncer.next_deadline();
         let mut event = match recovered_session_events.pop_front() {
             Some(event) => event,
             None if inbound_open => {
@@ -874,27 +982,55 @@ pub(super) async fn run_event_loop_with_options(
                     },
                     completion = session_mailboxes.recv_completion() => {
                         if let Some(completion) = completion {
+                            let completed_session = completion.session_key.clone();
                             recover_session_completion(
                                 &mut session_mailboxes,
                                 &mut dedup,
                                 &mut recovered_session_events,
                                 completion,
                             );
+                            thread_debouncer.on_session_completed(&completed_session, Instant::now());
                         }
+                        continue;
+                    },
+                    _ = async {
+                        match next_debounce_deadline {
+                            Some(deadline) => {
+                                tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                            }
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {
                         continue;
                     }
                 }
             }
             None => {
-                if let Some(completion) = session_mailboxes.recv_completion().await {
-                    recover_session_completion(
-                        &mut session_mailboxes,
-                        &mut dedup,
-                        &mut recovered_session_events,
-                        completion,
-                    );
+                tokio::select! {
+                    completion = session_mailboxes.recv_completion(), if !session_mailboxes.is_empty() => {
+                        if let Some(completion) = completion {
+                            let completed_session = completion.session_key.clone();
+                            recover_session_completion(
+                                &mut session_mailboxes,
+                                &mut dedup,
+                                &mut recovered_session_events,
+                                completion,
+                            );
+                            thread_debouncer.on_session_completed(&completed_session, Instant::now());
+                        }
+                        continue;
+                    },
+                    _ = async {
+                        match next_debounce_deadline {
+                            Some(deadline) => {
+                                tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                            }
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {
+                        continue;
+                    }
                 }
-                continue;
             }
         };
         let mut pending_completion = event_store.pending_completion(&event);
@@ -1373,6 +1509,103 @@ pub(super) async fn run_event_loop_with_options(
                 }
             })
             .unwrap_or_else(|| session_key_for_provider_event(&provider, &event));
+        // Bot/App anti-loop guard for Feishu group messages: never loop on bot/app messages.
+        if crate::im_gateway::group_context::is_feishu_group_event(&event)
+            && super::thread_auto_follow::is_bot_or_app_sender(&event, None)
+        {
+            if !dedup_key.is_empty() {
+                dedup.record(&dedup_key);
+            }
+            super::thread_auto_follow::record_thread_auto_follow_log(
+                &message_log_store,
+                &provider.id,
+                &event,
+                super::thread_auto_follow::TRIGGER_THREAD_AUTO_IGNORED,
+                "bot_or_app_sender",
+            );
+            pending_completion.complete();
+            continue;
+        }
+
+        // If this is an unmentioned reply inside an active/busy Feishu group thread,
+        // persist context and buffer into L1 debouncer instead of dropping via concurrent handler
+        // so it will be merged & evaluated once the active Manager turn completes.
+        if crate::im_gateway::group_context::is_feishu_group_event(&event)
+            && session_mailboxes.is_active(&mailbox_session_key)
+            && crate::im_gateway::group_context::feishu_thread_parts(&event).is_some()
+            && event
+                .message
+                .as_ref()
+                .is_some_and(|m| m.mentions.is_empty())
+        {
+            let _ = group_context_store.record_event(&event, "event");
+            let l0 = super::thread_auto_follow::evaluate_l0_auto_follow(
+                &provider,
+                &event,
+                None,
+                &group_context_store,
+                options
+                    .manager_context
+                    .as_ref()
+                    .map(|mctx| mctx.manager_store.as_ref()),
+                matched_worker_anchor.as_ref(),
+                now_ms(),
+            );
+            match l0 {
+                super::thread_auto_follow::L0FilterResult::Enqueue(candidate) => {
+                    let debounce_ms = provider.effective_group_thread_auto_follow().debounce_ms;
+                    thread_debouncer.enqueue(*candidate, debounce_ms, Instant::now());
+                    if let Err(error) = event_store.add(event.clone()) {
+                        error!(error = %error, "failed to store busy-buffered thread event");
+                    }
+                }
+                super::thread_auto_follow::L0FilterResult::AddressedElsewhere { reason }
+                | super::thread_auto_follow::L0FilterResult::DisabledByPolicy {
+                    reason: reason @ "thread_muted",
+                }
+                | super::thread_auto_follow::L0FilterResult::DormantTtlExpired { reason }
+                | super::thread_auto_follow::L0FilterResult::DropBotLoop { reason } => {
+                    super::thread_auto_follow::record_thread_auto_follow_log(
+                        &message_log_store,
+                        &provider.id,
+                        &event,
+                        super::thread_auto_follow::TRIGGER_THREAD_AUTO_IGNORED,
+                        reason,
+                    );
+                }
+                _ => {}
+            }
+            if !dedup_key.is_empty() {
+                dedup.record(&dedup_key);
+            }
+            pending_completion.complete();
+            continue;
+        }
+
+        // If an explicit @mention arrives in a Feishu group thread while the session is busy,
+        // cancel any stale pending passive debounce batch for this thread so it won't double-fire.
+        if crate::im_gateway::group_context::is_feishu_group_event(&event)
+            && session_mailboxes.is_active(&mailbox_session_key)
+        {
+            if let (Some(chat_id), Some((thread_id, _))) = (
+                event.source.chat_id.as_deref(),
+                crate::im_gateway::group_context::feishu_thread_parts(&event),
+            ) {
+                if event
+                    .message
+                    .as_ref()
+                    .is_some_and(|m| !m.mentions.is_empty())
+                {
+                    let key = super::thread_auto_follow::ThreadAutoFollowKey::new(
+                        provider.id.clone(),
+                        chat_id,
+                        thread_id,
+                    );
+                    let _ = thread_debouncer.flush_for_explicit_mention(&key);
+                }
+            }
+        }
+
         let dispatch_result = session_mailboxes.dispatch_for_session(&mailbox_session_key, event);
         let Some(mut event) = dispatch_result.unrouted_event else {
             pending_completion.defer();
@@ -1497,6 +1730,44 @@ pub(super) async fn run_event_loop_with_options(
                         if let Err(error) = event_store.add(event.clone()) {
                             error!(error = %error, "failed to store ambient worker-thread group event");
                         }
+                        let l0 = super::thread_auto_follow::evaluate_l0_auto_follow(
+                            &provider,
+                            &event,
+                            None,
+                            &group_context_store,
+                            options
+                                .manager_context
+                                .as_ref()
+                                .map(|mctx| mctx.manager_store.as_ref()),
+                            matched_worker_anchor.as_ref(),
+                            now_ms(),
+                        );
+                        match l0 {
+                            super::thread_auto_follow::L0FilterResult::Enqueue(candidate) => {
+                                let debounce_ms =
+                                    provider.effective_group_thread_auto_follow().debounce_ms;
+                                thread_debouncer.enqueue(*candidate, debounce_ms, Instant::now());
+                            }
+                            super::thread_auto_follow::L0FilterResult::AddressedElsewhere {
+                                reason,
+                            }
+                            | super::thread_auto_follow::L0FilterResult::DisabledByPolicy {
+                                reason: reason @ "thread_muted",
+                            }
+                            | super::thread_auto_follow::L0FilterResult::DormantTtlExpired {
+                                reason,
+                            }
+                            | super::thread_auto_follow::L0FilterResult::DropBotLoop { reason } => {
+                                super::thread_auto_follow::record_thread_auto_follow_log(
+                                    &message_log_store,
+                                    &provider.id,
+                                    &event,
+                                    super::thread_auto_follow::TRIGGER_THREAD_AUTO_IGNORED,
+                                    reason,
+                                );
+                            }
+                            _ => {}
+                        }
                         pending_completion.complete();
                         continue;
                     }
@@ -1525,25 +1796,83 @@ pub(super) async fn run_event_loop_with_options(
                         if let Err(error) = event_store.add(event.clone()) {
                             error!(error = %error, "failed to store ambient group event");
                         }
-                        let log = ImMessageLog {
-                            id: uuid_short(),
-                            provider_id: event.provider_id.clone(),
-                            direction: MessageDirection::Inbound,
-                            status: MessageStatus::Success,
-                            timestamp: now_ms(),
-                            target_id: event.source.chat_id.clone(),
-                            target_name: None,
-                            message_id: event.source.message_id.clone(),
-                            msg_type: event.message.as_ref().and_then(|m| m.raw_type.clone()),
-                            content_preview: event.message.as_ref().map(inbound_message_preview),
-                            content: event.message.as_ref().map(|message| message.text.clone()),
-                            trigger: Some("group_context".to_string()),
-                            error: None,
-                            sender_open_id: event.source.user_id.clone(),
-                            event_id: Some(event.event_id.clone()),
-                            reaction_added: None,
-                        };
-                        let _ = message_log_store.add(log);
+                        let l0 = super::thread_auto_follow::evaluate_l0_auto_follow(
+                            &provider,
+                            &event,
+                            None,
+                            &group_context_store,
+                            options
+                                .manager_context
+                                .as_ref()
+                                .map(|mctx| mctx.manager_store.as_ref()),
+                            None,
+                            now_ms(),
+                        );
+                        match l0 {
+                            super::thread_auto_follow::L0FilterResult::Enqueue(candidate) => {
+                                let debounce_ms =
+                                    provider.effective_group_thread_auto_follow().debounce_ms;
+                                thread_debouncer.enqueue(*candidate, debounce_ms, Instant::now());
+                            }
+                            super::thread_auto_follow::L0FilterResult::AddressedElsewhere {
+                                reason,
+                            }
+                            | super::thread_auto_follow::L0FilterResult::DisabledByPolicy {
+                                reason: reason @ "thread_muted",
+                            }
+                            | super::thread_auto_follow::L0FilterResult::DormantTtlExpired {
+                                reason,
+                            }
+                            | super::thread_auto_follow::L0FilterResult::DropBotLoop { reason } => {
+                                super::thread_auto_follow::record_thread_auto_follow_log(
+                                    &message_log_store,
+                                    &provider.id,
+                                    &event,
+                                    super::thread_auto_follow::TRIGGER_THREAD_AUTO_IGNORED,
+                                    reason,
+                                );
+                            }
+                            super::thread_auto_follow::L0FilterResult::NotParticipating {
+                                reason,
+                            }
+                            | super::thread_auto_follow::L0FilterResult::DisabledByPolicy {
+                                reason,
+                            } => {
+                                debug!(
+                                    provider_id = %provider.id,
+                                    reason,
+                                    "group ambient message skipped by thread auto-follow L0"
+                                );
+                                let log = ImMessageLog {
+                                    id: uuid_short(),
+                                    provider_id: event.provider_id.clone(),
+                                    direction: MessageDirection::Inbound,
+                                    status: MessageStatus::Success,
+                                    timestamp: now_ms(),
+                                    target_id: event.source.chat_id.clone(),
+                                    target_name: None,
+                                    message_id: event.source.message_id.clone(),
+                                    msg_type: event
+                                        .message
+                                        .as_ref()
+                                        .and_then(|m| m.raw_type.clone()),
+                                    content_preview: event
+                                        .message
+                                        .as_ref()
+                                        .map(inbound_message_preview),
+                                    content: event
+                                        .message
+                                        .as_ref()
+                                        .map(|message| message.text.clone()),
+                                    trigger: Some("group_context".to_string()),
+                                    error: None,
+                                    sender_open_id: event.source.user_id.clone(),
+                                    event_id: Some(event.event_id.clone()),
+                                    reaction_added: None,
+                                };
+                                let _ = message_log_store.add(log);
+                            }
+                        }
                         pending_completion.complete();
                         continue;
                     }
@@ -1641,6 +1970,40 @@ pub(super) async fn run_event_loop_with_options(
             if let Err(error) = event_store.add(event.clone()) {
                 error!(error = %error, "failed to store accepted group event");
             }
+            if let (Some(chat_id), Some((thread_id, _))) = (
+                event.source.chat_id.as_deref(),
+                crate::im_gateway::group_context::feishu_thread_parts(&event),
+            ) {
+                let key = super::thread_auto_follow::ThreadAutoFollowKey::new(
+                    provider.id.clone(),
+                    chat_id,
+                    thread_id,
+                );
+                if let Some(flushed) = thread_debouncer.flush_for_explicit_mention(&key) {
+                    if inbound_dispatch.direct_reply.is_none()
+                        && !inbound_dispatch.message_text.trim_start().starts_with('/')
+                    {
+                        if let Some(prefix) =
+                            super::thread_auto_follow::format_flushed_debounce_context_prefix(
+                                &provider, &flushed,
+                            )
+                        {
+                            inbound_dispatch.message_text =
+                                format!("{prefix}\n{}", inbound_dispatch.message_text);
+                        }
+                    }
+                }
+                let latest_seq = group_context_store
+                    .latest_thread_message_seq(&provider.id, chat_id, thread_id)
+                    .ok();
+                let _ = group_context_store.touch_feishu_thread_bot_active(
+                    &provider.id,
+                    chat_id,
+                    thread_id,
+                    now_ms(),
+                    latest_seq,
+                );
+            }
         }
 
         prepend_referenced_attachments(&mut event, &inbound_dispatch);
@@ -1718,6 +2081,22 @@ pub(super) async fn run_event_loop_with_options(
                             options.manager_context.as_ref(),
                             &schedule_store,
                             &message_log_store,
+                        )
+                        .await
+                        {
+                            pending_completion.complete();
+                            continue;
+                        }
+
+                        if super::thread_auto_follow::handle_thread_auto_follow_command(
+                            agent_message.trim(),
+                            &client,
+                            &provider,
+                            &event,
+                            &session_key,
+                            &group_context_store,
+                            &message_log_store,
+                            &mut thread_debouncer,
                         )
                         .await
                         {
@@ -1875,6 +2254,8 @@ pub(super) async fn run_event_loop_with_options(
                                 priority_worker_task_id: inbound_dispatch
                                     .priority_worker_task_id
                                     .clone(),
+                                suppress_reactions: false,
+                                passive_auto_follow: false,
                             },
                         );
                         continue;
@@ -2076,6 +2457,8 @@ pub(super) async fn run_event_loop_with_options(
                         thread_anchor_message_id: inbound_dispatch.thread_anchor_message_id.clone(),
                         thread_fallback_message: inbound_dispatch.thread_fallback_message.clone(),
                         priority_worker_task_id: inbound_dispatch.priority_worker_task_id.clone(),
+                        suppress_reactions: false,
+                        passive_auto_follow: false,
                     },
                 );
                 continue;
@@ -2169,6 +2552,8 @@ pub(super) async fn run_event_loop_with_options(
                         thread_anchor_message_id: inbound_dispatch.thread_anchor_message_id.clone(),
                         thread_fallback_message: inbound_dispatch.thread_fallback_message.clone(),
                         priority_worker_task_id: inbound_dispatch.priority_worker_task_id.clone(),
+                        suppress_reactions: false,
+                        passive_auto_follow: false,
                     },
                 );
             }
@@ -2418,6 +2803,8 @@ struct ExternalCliChatInput {
     thread_anchor_message_id: Option<String>,
     thread_fallback_message: Option<String>,
     priority_worker_task_id: Option<String>,
+    suppress_reactions: bool,
+    passive_auto_follow: bool,
 }
 
 async fn resolve_initial_external_cli_attachments(
@@ -2858,6 +3245,9 @@ pub(super) async fn prepare_group_inbound_dispatch(
                     } else {
                         "initializing".to_string()
                     },
+                    auto_follow: None,
+                    last_bot_active_at: Some(event.received_at),
+                    last_observed_seq: 0,
                 },
                 event.received_at,
             )?;

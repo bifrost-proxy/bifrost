@@ -14,6 +14,14 @@ pub(super) struct AgentReplyLocalImage {
     pub(super) path: PathBuf,
 }
 
+/// Unified interactive `NO_ACTION` silence check aligned with `schedule_exec.rs`.
+/// Returns true when the model output is a `NO_ACTION` sentinel (or empty) that must
+/// suppress sending any outbound IM bubble.
+pub(super) fn should_suppress_no_action_reply(reply_text: &str) -> bool {
+    let trimmed = reply_text.trim();
+    !trimmed.is_empty() && crate::im_gateway::is_no_action_response(trimmed)
+}
+
 pub(super) fn maybe_redact_outbound_reply_for_event<'a>(
     provider: &ImProviderConfig,
     event: &ImEvent,
@@ -646,6 +654,14 @@ pub(super) async fn send_manager_natural_reply_with_receipt(
     message_log_store: &Arc<ImMessageLogStore>,
     work_dir: Option<&Path>,
 ) -> AgentReplyReceipt {
+    if should_suppress_no_action_reply(reply_text) {
+        debug!(
+            provider_id = %provider.id,
+            event_id = %event.event_id,
+            "suppressing manager natural reply due to NO_ACTION sentinel"
+        );
+        return AgentReplyReceipt::default();
+    }
     if let Some(comment_reply_id) = send_feishu_doc_comment_reply_if_applicable(
         client,
         provider,
@@ -848,6 +864,14 @@ async fn send_agent_reply_with_title_and_base_dir_receipt(
     work_dir: Option<&Path>,
     card_kind: AgentReplyCardKind<'_>,
 ) -> AgentReplyReceipt {
+    if should_suppress_no_action_reply(reply_text) {
+        debug!(
+            provider_id = %provider.id,
+            event_id = %event.event_id,
+            "suppressing agent reply due to NO_ACTION sentinel"
+        );
+        return AgentReplyReceipt::default();
+    }
     if let Some(comment_reply_id) = send_feishu_doc_comment_reply_if_applicable(
         client,
         provider,

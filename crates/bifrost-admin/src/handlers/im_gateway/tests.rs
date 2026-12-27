@@ -24,6 +24,7 @@ async fn runtime_config_reload_keeps_matching_transport_and_contains_invalid_rep
         event_connection_enabled: true,
         event_types: vec!["message".to_string()],
         agent_config: None,
+        group_thread_auto_follow: None,
         created_at: 0,
         updated_at: 0,
     };
@@ -112,6 +113,7 @@ async fn runtime_config_reload_starts_and_reconnects_only_changed_transport() {
         event_connection_enabled: true,
         event_types: vec!["message".to_string()],
         agent_config: None,
+        group_thread_auto_follow: None,
         created_at: 0,
         updated_at: 0,
     };
@@ -1612,6 +1614,7 @@ pub(super) fn test_provider() -> ImProviderConfig {
         event_connection_enabled: true,
         event_types: Vec::new(),
         agent_config: None,
+        group_thread_auto_follow: None,
         created_at: 0,
         updated_at: 0,
     }

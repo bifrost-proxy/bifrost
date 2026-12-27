@@ -345,6 +345,9 @@ async fn bound_topic_does_not_capture_messages_addressed_to_another_bot() {
                 fallback_message: None,
                 initial_event_json: None,
                 state: "ready".to_string(),
+                auto_follow: None,
+                last_bot_active_at: None,
+                last_observed_seq: 0,
             },
             1,
         )
@@ -657,6 +660,9 @@ fn startup_recovery_replays_persisted_pending_topic_trigger_without_feishu_redel
                 fallback_message: None,
                 initial_event_json: Some(serde_json::to_string(&persisted_event).unwrap()),
                 state: "initializing".to_string(),
+                auto_follow: None,
+                last_bot_active_at: None,
+                last_observed_seq: 0,
             },
             2,
         )
@@ -713,6 +719,9 @@ async fn startup_recovery_reconstructs_topic_event_when_persisted_json_is_invali
                 fallback_message: None,
                 initial_event_json: Some("{not-json".to_string()),
                 state: "initializing".to_string(),
+                auto_follow: None,
+                last_bot_active_at: None,
+                last_observed_seq: 0,
             },
             2,
         )
@@ -891,6 +900,9 @@ async fn failed_topic_binding_uses_new_message_instead_of_replaying_old_instruct
                 fallback_message: Some("old root + old instruction".to_string()),
                 initial_event_json: None,
                 state: "failed".to_string(),
+                auto_follow: None,
+                last_bot_active_at: None,
+                last_observed_seq: 0,
             },
             1,
         )
@@ -1378,6 +1390,7 @@ async fn group_event_loop_records_ambient_and_releases_turn_when_agent_is_disabl
             send_online_notification: false,
             manager_context: None,
             owner_approval: None,
+            thread_triage_evaluator: None,
         },
     ));
     let mut malformed = group_test_event(&provider.id, "malformed", "ignored", false, 0);
@@ -1464,6 +1477,7 @@ async fn event_loop_exit_tolerates_topic_recovery_store_failure() {
             send_online_notification: false,
             manager_context: None,
             owner_approval: None,
+            thread_triage_evaluator: None,
         },
     ));
     drop(tx);
@@ -1511,6 +1525,7 @@ async fn new_group_command_event_loop_runs_before_dedup_and_runner_dispatch() {
             send_online_notification: false,
             manager_context: None,
             owner_approval: None,
+            thread_triage_evaluator: None,
         },
     ));
     let event = group_test_event(&provider.id, "new-loop", "/new 事件循环群", false, 1);
@@ -1589,6 +1604,7 @@ async fn group_clear_reports_baseline_persistence_failure_after_runtime_reset() 
             send_online_notification: false,
             manager_context: None,
             owner_approval: None,
+            thread_triage_evaluator: None,
         },
     ));
     tx.send(group_test_event(
@@ -1726,6 +1742,7 @@ async fn group_event_loop_uses_group_workdir_for_busy_default_and_route_paths() 
             send_online_notification: false,
             manager_context: None,
             owner_approval: None,
+            thread_triage_evaluator: None,
         },
     ));
     tx.send(group_test_event(
@@ -1803,6 +1820,7 @@ async fn group_event_loop_busy_session_falls_back_to_agent_workdir() {
             send_online_notification: false,
             manager_context: None,
             owner_approval: None,
+            thread_triage_evaluator: None,
         },
     ));
     tx.send(group_test_event(
@@ -1886,6 +1904,7 @@ async fn group_event_loop_status_uses_bound_group_workdir() {
             send_online_notification: false,
             manager_context: None,
             owner_approval: None,
+            thread_triage_evaluator: None,
         },
     ));
     tx.send(group_test_event(
@@ -1983,6 +2002,7 @@ async fn group_event_loop_routes_concurrent_context_to_the_active_external_sessi
             send_online_notification: false,
             manager_context: None,
             owner_approval: None,
+            thread_triage_evaluator: None,
         },
     ));
     tx.send(group_test_event(
@@ -2284,6 +2304,8 @@ async fn disabled_and_busy_external_runner_paths_preserve_group_queue_state() {
             thread_anchor_message_id: None,
             thread_fallback_message: None,
             priority_worker_task_id: None,
+            suppress_reactions: false,
+            passive_auto_follow: false,
         },
     )
     .await;
@@ -2348,6 +2370,8 @@ async fn disabled_and_busy_external_runner_paths_preserve_group_queue_state() {
             thread_anchor_message_id: None,
             thread_fallback_message: None,
             priority_worker_task_id: None,
+            suppress_reactions: false,
+            passive_auto_follow: false,
         },
     )
     .await;
@@ -2401,6 +2425,8 @@ async fn external_runner_reset_reports_stop_control_failure() {
             thread_anchor_message_id: None,
             thread_fallback_message: None,
             priority_worker_task_id: None,
+            suppress_reactions: false,
+            passive_auto_follow: false,
         },
     )
     .await;
@@ -2758,6 +2784,9 @@ async fn bare_mention_in_already_bound_thread_and_fallback_read_full_thread_cont
                 fallback_message: None,
                 initial_event_json: None,
                 state: "ready".to_string(),
+                auto_follow: None,
+                last_bot_active_at: None,
+                last_observed_seq: 0,
             },
             1,
         )
@@ -2884,6 +2913,9 @@ async fn bare_mention_in_already_bound_thread_and_fallback_read_full_thread_cont
                 fallback_message: None,
                 initial_event_json: None,
                 state: "ready".to_string(),
+                auto_follow: None,
+                last_bot_active_at: None,
+                last_observed_seq: 0,
             },
             1,
         )
@@ -3308,6 +3340,9 @@ async fn thread_hydration_and_route_helpers_cover_missing_root_recovery_and_erro
                 fallback_message: None,
                 initial_event_json: None,
                 state: "recovering".to_string(),
+                auto_follow: None,
+                last_bot_active_at: None,
+                last_observed_seq: 0,
             },
             1,
         )
