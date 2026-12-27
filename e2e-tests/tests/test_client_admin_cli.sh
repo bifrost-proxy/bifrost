@@ -82,7 +82,16 @@ get_non_loopback_ip() {
     if [[ -z "$ip" ]] && command -v route >/dev/null 2>&1 && command -v ipconfig >/dev/null 2>&1; then
         local interface=""
         interface="$(route -n get default 2>/dev/null | awk '/interface:/ {print $2; exit}' || true)"
-        [[ -z "$interface" ]] || ip="$(ipconfig getifaddr "$interface" 2>/dev/null || true)"
+        # A macOS VPN can own the default route without accepting local LAN connections.
+        if [[ "$interface" == utun* ]] && command -v ifconfig >/dev/null 2>&1; then
+            local candidate
+            for candidate in $(ifconfig -l); do
+                [[ "$candidate" == en[0-9]* ]] || continue
+                ip="$(ipconfig getifaddr "$candidate" 2>/dev/null || true)"
+                [[ -z "$ip" ]] || break
+            done
+        fi
+        [[ -n "$ip" || -z "$interface" ]] || ip="$(ipconfig getifaddr "$interface" 2>/dev/null || true)"
     fi
     if [[ -z "$ip" ]]; then
         ip="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
