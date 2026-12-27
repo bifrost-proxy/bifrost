@@ -759,9 +759,9 @@ impl ComputerService {
                 ));
             }
             #[cfg(any(target_os = "macos", test))]
-            let last = cursor
-                .as_ref()
-                .and_then(|(key, positions)| positions.get(key).copied());
+            let last = cursor.as_ref().and_then(|(key, positions)| {
+                positions.get(key).copied().map(window_target::to_screen)
+            });
             #[cfg(not(any(target_os = "macos", test)))]
             let last: Option<(f64, f64)> = None;
             let (cx, cy) = match last {
@@ -780,7 +780,7 @@ impl ComputerService {
         self.backend.mouse_move(x, y)?;
         #[cfg(any(target_os = "macos", test))]
         if let Some((key, mut positions)) = cursor {
-            positions.insert(key, (x, y));
+            positions.insert(key, window_target::to_local((x, y)));
         }
         self.settle_after_control(args, cfg)?;
         Ok(json!({
@@ -1024,7 +1024,9 @@ impl ComputerService {
         } else {
             #[cfg(any(target_os = "macos", test))]
             {
-                target.and_then(|key| self.cursors.lock().get(&key).copied())
+                target
+                    .and_then(|key| self.cursors.lock().get(&key).copied())
+                    .map(window_target::to_screen)
             }
             #[cfg(not(any(target_os = "macos", test)))]
             {
@@ -1041,7 +1043,9 @@ impl ComputerService {
         )?;
         #[cfg(any(target_os = "macos", test))]
         if let (Some(key), Some(point)) = (target, coords) {
-            self.cursors.lock().insert(key, point);
+            self.cursors
+                .lock()
+                .insert(key, window_target::to_local(point));
         }
         self.settle_after_control(args, cfg)?;
         let mut scrolled = json!({ "direction": dir, "amount": amount, "unit": unit });

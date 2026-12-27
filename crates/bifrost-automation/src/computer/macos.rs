@@ -1,6 +1,7 @@
 mod ax_tree;
 use ax_tree::{ax_element_doc_text, find_document_text_in_tree, walk_ax};
 mod chromium;
+mod scroll;
 
 use std::collections::HashSet;
 use std::ffi::c_void;
@@ -362,6 +363,11 @@ extern "C" {
         element: AXUIElementRef,
         attribute: CFTypeRef,
         value: *mut CFTypeRef,
+    ) -> i32;
+    fn AXUIElementIsAttributeSettable(
+        element: AXUIElementRef,
+        attribute: CFTypeRef,
+        settable: *mut u8,
     ) -> i32;
     pub(crate) fn AXUIElementSetAttributeValue(
         element: AXUIElementRef,
@@ -1220,6 +1226,11 @@ impl ComputerBackend for MacOsComputerBackend {
     ) -> Result<()> {
         require_accessibility()?;
         if let (Some(px), Some(py)) = (x, y) {
+            if let Some(target) = super::window_target::target_window() {
+                if scroll::try_scroll(target, (px, py), direction, amount, unit)? {
+                    return Ok(());
+                }
+            }
             post_mouse_event(K_CG_EVENT_MOUSE_MOVED, CGPoint { x: px, y: py }, 0, 0, None)?;
         }
         let (cg_unit, delta) = scroll_unit_and_delta(unit, amount);

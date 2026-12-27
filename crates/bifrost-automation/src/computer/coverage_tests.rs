@@ -1415,7 +1415,7 @@ fn targeted_input_activates_only_for_unsupported_controls() {
     let at = json!({"app":"Notes","x":30,"y":40});
     let target = super::window_target::Destination {
         pid: 100,
-        chromium_window: None,
+        ..Default::default()
     };
     super::window_target::with_destination(Some(target), || {
         *mock.ax_flags.write() = [true; 4];
@@ -1444,4 +1444,49 @@ fn targeted_input_activates_only_for_unsupported_controls() {
             assert_eq!(super::window_target::destination(), Some(100));
         }
     });
+}
+
+#[test]
+fn virtual_cursor_tracks_window_motion_for_scroll_and_relative_moves() {
+    use super::window_target::{route, with_destination};
+
+    let mock = Arc::new(CovMockBackend::new());
+    let svc = ComputerService::new(mock.clone(), AbortSwitch::new());
+    let cfg = fast_cfg();
+    let send = |op: &str, mut args: Value| {
+        args["app"] = json!("Notes");
+        args["window_id"] = json!(10);
+        let target = route(op, &args, Some(&mock.windows.read()[0])).unwrap();
+        with_destination(Some(target), || ctrl(&svc, op, args, &cfg)).unwrap()
+    };
+
+    mock.windows.write()[0].y = 100.0;
+    send(
+        "mouse_move",
+        json!({"x":120,"y":140,"coordinate_space":"logical"}),
+    );
+    // Move the window across displays while the user's pointer is elsewhere.
+    {
+        let mut windows = mock.windows.write();
+        windows[0].x = -900.0;
+        windows[0].y = 50.0;
+    }
+    *mock.cursor.write() = (600.0, 400.0);
+    let scroll = send("scroll", json!({"direction":"down","amount":4}));
+    assert_eq!(scroll["scrolled"]["x"], -780.0);
+    assert_eq!(scroll["scrolled"]["y"], 90.0);
+    assert!(mock
+        .calls
+        .lock()
+        .iter()
+        .any(|s| s.starts_with("scroll_u:Some(-780.0),Some(90.0)")));
+    let moved = send("mouse_move", json!({"relative":true,"dx":5,"dy":-3}));
+    assert_eq!(moved["moved"]["x"], -775.0);
+    assert_eq!(moved["moved"]["y"], 87.0);
+    assert!(mock.calls.lock().iter().any(|s| s == "move:-775,87"));
+
+    svc.on_abort();
+    let after_abort = send("scroll", json!({"direction":"up"}));
+    assert!(after_abort["scrolled"].get("x").is_none());
+    assert!(after_abort["scrolled"].get("y").is_none());
 }

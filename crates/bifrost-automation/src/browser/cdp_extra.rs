@@ -1062,42 +1062,122 @@ impl BrowserService {
         endpoint: &str,
         data_dir: &Path,
     ) -> Result<Value> {
-        let mut claimed: Vec<String> = self.claimed_tabs.write().drain().collect();
+        let mut claimed = Vec::new();
+        let mut released = Vec::new();
+        for ((_, id), origin) in self
+            .claimed_tabs
+            .write()
+            .extract_if(|(ep, _), _| ep == endpoint)
+        {
+            match origin {
+                super::TabOrigin::User => released.push(id),
+                super::TabOrigin::Temporary => claimed.push(id),
+            }
+        }
         claimed.sort();
-        for tid in &claimed {
+        released.sort();
+        for tid in claimed.iter().chain(&released) {
             self.tab_snapshots.write().remove(tid);
             self.remove_tab_sessions(endpoint, tid).await;
         }
-        if claimed.is_empty() {
-            return Ok(json!({ "closed": [], "errors": [], "count": 0 }));
+        if claimed.is_empty() && released.is_empty() {
+            return Ok(json!({ "closed": [], "released": [], "errors": [], "count": 0 }));
         }
         if endpoint.starts_with(EXTENSION_ENDPOINT_PREFIX) {
-            let client = ExtensionBridgeClient::load_from(data_dir).ok_or_else(|| {
-                AutomationError::BrowserCdp("extension bridge is not running".to_string())
-            })?;
-            let numeric_ids: Vec<i64> = claimed.iter().filter_map(|s| s.parse().ok()).collect();
-            let call_params = if client.mode == BridgeProtocolMode::CodexCompat {
-                let claimed_set: HashSet<i64> = numeric_ids.iter().copied().collect();
-                let keep: Vec<Value> = match client.call("listSessionTabs", json!({})).await {
-                    Ok(val) => normalize_extension_tabs(&val)
-                        .into_iter()
-                        .filter_map(|t| t.id.parse::<i64>().ok())
-                        .filter(|id| !claimed_set.contains(id))
-                        .map(|id| json!({ "tabId": id, "status": "handoff" }))
-                        .collect(),
-                    Err(_) => Vec::new(),
-                };
-                json!({ "tabIds": numeric_ids, "keep": keep })
-            } else {
-                json!({ "tabIds": numeric_ids })
-            };
-            if let Ok(res) = client.call("finalizeTabs", call_params).await {
-                let closed = res.get("closed").cloned().unwrap_or_else(|| json!(claimed));
-                let errors = res.get("errors").cloned().unwrap_or_else(|| json!([]));
-                let count = closed.as_array().map(|a| a.len()).unwrap_or(claimed.len());
-                return Ok(json!({ "closed": closed, "errors": errors, "count": count }));
+            match Self::finalize_extension_tabs(data_dir, &claimed, &released).await {
+                Ok(res) => {
+                    let closed = res.get("closed").cloned().unwrap_or_else(|| json!(claimed));
+                    let errors = res.get("errors").cloned().unwrap_or_else(|| json!([]));
+                    let count = closed.as_array().map_or(claimed.len(), Vec::len);
+                    return Ok(
+                        json!({ "closed": closed, "released": released, "errors": errors, "count": count }),
+                    );
+                }
+                Err(err) if !released.is_empty() => {
+                    // Closing individual tabs cannot release a borrowed lease.
+                    // Preserve the work set so the caller can retry finalization.
+                    let mut tabs = self.claimed_tabs.write();
+                    for (ids, origin) in [
+                        (claimed, super::TabOrigin::Temporary),
+                        (released, super::TabOrigin::User),
+                    ] {
+                        for id in ids {
+                            tabs.entry((endpoint.to_owned(), id)).or_insert(origin);
+                        }
+                    }
+                    return Err(err);
+                }
+                // No borrowed tabs. Close only pages we explicitly created.
+                Err(_) => {}
             }
         }
+        self.close_temporary_tabs(endpoint, data_dir, claimed, released)
+            .await
+    }
+
+    async fn finalize_extension_tabs(
+        data_dir: &Path,
+        claimed: &[String],
+        released: &[String],
+    ) -> Result<Value> {
+        let client = ExtensionBridgeClient::load_from(data_dir).ok_or_else(|| {
+            AutomationError::BrowserCdp("extension bridge is not running".to_string())
+        })?;
+        if client.mode == BridgeProtocolMode::CodexCompat {
+            // Handoff retains leases. Omit borrowed tabs to release them without
+            // closing their pages, and temporary tabs to close them.
+            let finished: HashSet<i64> = claimed
+                .iter()
+                .chain(released)
+                .filter_map(|id| id.parse().ok())
+                .collect();
+            let session = client.call("listSessionTabs", json!({})).await?;
+            // The normal list view tolerates malformed entries. Dropping even
+            // one here could close an unrelated tab by omitting it from keep.
+            let ids: Vec<i64> = normalize_extension_tabs(&session)
+                .into_iter()
+                .filter_map(|t| t.id.parse().ok())
+                .collect();
+            if session
+                .get("tabs")
+                .unwrap_or(&session)
+                .as_array()
+                .map(Vec::len)
+                != Some(ids.len())
+            {
+                return Err(AutomationError::BrowserCdp(
+                    "invalid extension session tab list".into(),
+                ));
+            }
+            let keep: Vec<Value> = ids
+                .into_iter()
+                .filter(|id| !finished.contains(id))
+                .map(|id| json!({ "tabId": id, "status": "handoff" }))
+                .collect();
+            return client.call("finalizeTabs", json!({ "keep": keep })).await;
+        }
+        // Bifrost finalizeTabs closes every supplied ID. Detach borrowed
+        // tabs separately, even when there are no temporary tabs to close.
+        for id in released {
+            let tab_id = id.parse::<i64>().map_err(|_| {
+                AutomationError::BrowserCdp(format!("invalid extension tab_id '{id}'"))
+            })?;
+            client.call("detach", json!({"tabId": tab_id})).await?;
+        }
+        if claimed.is_empty() {
+            return Ok(json!({}));
+        }
+        let ids: Vec<i64> = claimed.iter().filter_map(|id| id.parse().ok()).collect();
+        client.call("finalizeTabs", json!({ "tabIds": ids })).await
+    }
+
+    async fn close_temporary_tabs(
+        &self,
+        endpoint: &str,
+        data_dir: &Path,
+        claimed: Vec<String>,
+        released: Vec<String>,
+    ) -> Result<Value> {
         let mut closed = Vec::new();
         let mut errors = Vec::new();
         for tid in claimed {
@@ -1108,6 +1188,7 @@ impl BrowserService {
         }
         Ok(json!({
             "count": closed.len(),
+            "released": released,
             "closed": closed,
             "errors": errors,
         }))

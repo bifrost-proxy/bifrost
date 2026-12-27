@@ -195,6 +195,7 @@ fn builds_computer_and_browser_remote_args() {
         ("screenshot --tab-id t1 --full-page", "screenshot"),
         ("click --element-index 2 --selector #go --force", "click"),
         ("type-text hi --selector #q", "type_text"),
+        ("select-text --selector #q --text term --prefix pre --suffix tail --selection-type cursor_after --tab-id page", "select_text"),
         ("set-value --selector #q --value v --force", "set_value"),
         ("hover --selector .menu --tab-id t1 --force", "hover"),
         ("drag --from-selector #a --to-selector #b --steps 8 --duration-ms 250", "drag"),
@@ -216,6 +217,13 @@ fn builds_computer_and_browser_remote_args() {
         assert_eq!(args["endpoint"], "http://127.0.0.1:9222");
         match op.as_str() {
             "tabs" => assert_eq!(args["claimed_only"], true),
+            "select_text" => {
+                assert_eq!(args["selector"], "#q");
+                assert_eq!(args["prefix"], "pre");
+                assert_eq!(args["suffix"], "tail");
+                assert_eq!(args["selection_type"], "cursor_after");
+                assert_eq!(args["tab_id"], "page");
+            }
             "claim_tab" | "release_tab" => assert_eq!(args["tab_id"], "t1"),
             "activate_tab" => assert_eq!(args["tab_id"], "t1"),
             "back" | "forward" => assert_eq!(args["tab_id"], "t1"),

@@ -147,3 +147,81 @@ app.run()
     client.shutdown().unwrap();
     assert!(wait_for(|| helper.0.try_wait().unwrap()).success());
 }
+
+// Exercise real AX geometry with a passive titled window. Only the Helper's
+// virtual pointer moves. Run on an unlocked Mac with AX access.
+#[test]
+fn native_controls_yield_to_virtual_pointer() {
+    if std::env::var("BIFROST_TEST_MACOS_CONTROLS").as_deref() != Ok("1") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let fixture = data.join("titled.swift");
+    std::fs::write(
+        &fixture,
+        r#"
+import AppKit
+let app = NSApplication.shared
+app.setActivationPolicy(.accessory)
+let window = NSWindow(contentRect:NSRect(x:120,y:180,width:340,height:140),
+  styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
+window.title = "Bifrost isolated controls test"
+window.animationBehavior = .none
+if window.frame.insetBy(dx:-24,dy:-24).contains(NSEvent.mouseLocation) {
+    window.setFrameOrigin(NSPoint(x:520,y:180))
+}
+window.orderBack(nil)
+app.run()
+"#,
+    )
+    .unwrap();
+    let target = TestProcess(
+        Command::new("/usr/bin/swift")
+            .arg(&fixture)
+            .spawn()
+            .unwrap(),
+    );
+    let observer = bifrost_automation::computer::default_computer_backend();
+    let pid = target.0.id();
+    let window = wait_for(|| {
+        observer
+            .list_windows()
+            .ok()?
+            .into_iter()
+            .find(|w| w.pid == pid)
+    });
+    let mut helper = TestProcess(
+        Command::new(env!("CARGO_BIN_EXE_bifrost"))
+            .env("BIFROST_DISABLE_ESC_TAP", "1")
+            .env("BIFROST_AUTOMATION_DRY_RUN_OPEN", "1")
+            .env("BIFROST_DATA_DIR", data)
+            .arg("__cua-helper")
+            .arg("--data-dir")
+            .arg(data)
+            .spawn()
+            .unwrap(),
+    );
+    let client = wait_for(|| CuaHelperClient::connect(data));
+    assert_eq!(client.ping().unwrap()["accessibility_trusted"], true);
+    let _ = client.execute_cua(
+        "state",
+        &json!({"pid":pid,"window_id":window.id,"include_screenshot":false,"max_depth":1}),
+    );
+    let expect = |visible: bool| {
+        wait_for(|| {
+            let ping = client.ping().ok()?;
+            (ping["overlay_window_id"] == window.id && ping["overlay_controls_visible"] == visible)
+                .then_some(())
+        })
+    };
+    expect(true);
+    client.cursor_move(window.x + 16., window.y + 16.).unwrap();
+    expect(false);
+    client.cursor_move(window.x + 130., window.y + 80.).unwrap();
+    expect(true);
+    client.overlay_hide().unwrap();
+    assert_eq!(client.ping().unwrap()["overlay_controls_visible"], false);
+    client.shutdown().unwrap();
+    assert!(wait_for(|| helper.0.try_wait().unwrap()).success());
+}

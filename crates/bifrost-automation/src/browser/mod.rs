@@ -134,12 +134,19 @@ fn remove_persisted_tab_download_dir(data_dir: &Path, tab_id: &str) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TabOrigin {
+    User,
+    Temporary,
+}
+
 pub struct BrowserService {
     http: CdpHttpClient,
     abort_switch: AbortSwitch,
     managed_child: Mutex<Option<Child>>,
     pub(crate) tab_snapshots: RwLock<HashMap<String, AxSnapshot>>,
-    pub(crate) claimed_tabs: RwLock<HashSet<String>>,
+    // A claim grants control, not permission to discard an existing page.
+    claimed_tabs: RwLock<HashMap<(String, String), TabOrigin>>,
     pub(crate) configured_download_dirs: RwLock<HashMap<String, String>>,
     sessions: tokio::sync::Mutex<HashMap<String, PooledSession>>,
     /// Per-tab async locks keyed by `session_pool_key(endpoint, tab_id)`.
@@ -156,7 +163,7 @@ impl BrowserService {
             abort_switch,
             managed_child: Mutex::new(None),
             tab_snapshots: RwLock::new(HashMap::new()),
-            claimed_tabs: RwLock::new(HashSet::new()),
+            claimed_tabs: RwLock::new(HashMap::new()),
             configured_download_dirs: RwLock::new(HashMap::new()),
             sessions: tokio::sync::Mutex::new(HashMap::new()),
             tab_locks: Mutex::new(HashMap::new()),
@@ -175,6 +182,15 @@ impl BrowserService {
         !self.tab_snapshots.read().is_empty()
             || !self.claimed_tabs.read().is_empty()
             || !self.configured_download_dirs.read().is_empty()
+    }
+
+    fn claims_for(&self, endpoint: &str) -> HashSet<String> {
+        self.claimed_tabs
+            .read()
+            .keys()
+            .filter(|(ep, _)| ep == endpoint)
+            .map(|(_, id)| id.clone())
+            .collect()
     }
 
     fn session_pool_key(endpoint: &str, tab_id: &str) -> String {
@@ -634,7 +650,7 @@ impl BrowserService {
             let report = self
                 .status_for_endpoint(config, data_dir, override_ep)
                 .await;
-            let mut claimed: Vec<String> = self.claimed_tabs.read().iter().cloned().collect();
+            let mut claimed: Vec<String> = self.claims_for(&report.endpoint).into_iter().collect();
             claimed.sort();
             return cdp_observability::build_compact_browser_status(
                 &report,
@@ -687,7 +703,23 @@ impl BrowserService {
                             "release_tab requires non-empty 'tab_id'".to_string(),
                         )
                     })?;
-                let was_claimed = self.claimed_tabs.write().remove(tab_id);
+                // A CLI client may release a tab by ID without repeating the
+                // endpoint used to claim it. Never guess between two browsers.
+                let mut claims = self.claimed_tabs.write();
+                let endpoint = args["endpoint"]
+                    .as_str()
+                    .map(|s| s.trim().trim_end_matches('/'))
+                    .filter(|s| !s.is_empty());
+                let mut matching = claims
+                    .keys()
+                    .filter(|(ep, id)| id == tab_id && endpoint.is_none_or(|e| e == ep));
+                let key = matching.next().cloned();
+                if matching.next().is_some() {
+                    return Err(AutomationError::InvalidArgument(
+                        "tab claimed in multiple browsers; specify endpoint".into(),
+                    ));
+                }
+                let was_claimed = key.is_some_and(|k| claims.remove(&k).is_some());
                 return Ok(json!({
                     "tab_id": tab_id,
                     "claimed": false,
@@ -733,7 +765,10 @@ impl BrowserService {
                         }
                     }
                 }
-                self.claimed_tabs.write().insert(tab_id.to_string());
+                self.claimed_tabs
+                    .write()
+                    .entry((endpoint, tab_id.into()))
+                    .or_insert(TabOrigin::User);
                 Ok(json!({
                     "tab_id": tab_id,
                     "url": matched_tab.url,
@@ -751,7 +786,7 @@ impl BrowserService {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 let tabs = self.list_tabs_any(&endpoint, data_dir).await?;
-                let claimed_set = self.claimed_tabs.read().clone();
+                let claimed_set = self.claims_for(&endpoint);
                 let annotated: Vec<Value> = tabs
                     .into_iter()
                     .filter(|t| !claimed_only || claimed_set.contains(&t.id))
@@ -775,7 +810,9 @@ impl BrowserService {
                 enforce_origin_policy(&config.browser_use, url)?;
                 let tab = self.open_tab_any(&endpoint, data_dir, url).await?;
                 if claim && !tab.id.is_empty() {
-                    self.claimed_tabs.write().insert(tab.id.clone());
+                    self.claimed_tabs
+                        .write()
+                        .insert((endpoint, tab.id.clone()), TabOrigin::Temporary);
                 }
                 let mut val = serde_json::to_value(tab)?;
                 if let Some(obj) = val.as_object_mut() {
@@ -788,7 +825,9 @@ impl BrowserService {
                     AutomationError::InvalidArgument("close_tab requires 'tab_id'".to_string())
                 })?;
                 let closed = self.close_tab_any(&endpoint, data_dir, tab_id).await?;
-                self.claimed_tabs.write().remove(tab_id);
+                self.claimed_tabs
+                    .write()
+                    .remove(&(endpoint.clone(), tab_id.into()));
                 self.tab_snapshots.write().remove(tab_id);
                 remove_persisted_tab_download_dir(data_dir, tab_id);
                 self.remove_tab_sessions(&endpoint, tab_id).await;
@@ -797,10 +836,10 @@ impl BrowserService {
             "finalize_tabs" => Box::pin(self.exec_finalize_tabs(&endpoint, data_dir)).await,
             "state" => Box::pin(self.exec_state(&endpoint, data_dir, args, config)).await,
             "navigate" | "back" | "forward" | "reload" | "activate_tab" | "screenshot"
-            | "extract_content" | "click" | "hover" | "drag" | "type_text" | "set_value"
-            | "select_option" | "upload_file" | "press_key" | "scroll" | "handle_dialog"
-            | "wait_for" | "wait_for_response" | "console" | "downloads" | "cookies"
-            | "storage" | "set_viewport" | "print_pdf" | "history" | "eval" | "cdp" => {
+            | "extract_content" | "click" | "hover" | "drag" | "type_text" | "select_text"
+            | "set_value" | "select_option" | "upload_file" | "press_key" | "scroll"
+            | "handle_dialog" | "wait_for" | "wait_for_response" | "console" | "downloads"
+            | "cookies" | "storage" | "set_viewport" | "print_pdf" | "history" | "eval" | "cdp" => {
                 if op == "navigate" {
                     let url = args.get("url").and_then(Value::as_str).ok_or_else(|| {
                         AutomationError::InvalidArgument("navigate requires 'url'".to_string())
@@ -872,6 +911,18 @@ impl BrowserService {
                         let idx = indices.clone();
                         let replay_dir = replay_download_dir.clone();
                         Box::pin(async move {
+                            if session.pending_dialog().is_some() && !matches!(
+                                op_s.as_str(),
+                                "handle_dialog" | "cdp" | "console" | "activate_tab" | "downloads" | "wait_for_response"
+                            ) {
+                                // The user may have dismissed it from the browser UI.
+                                session.drain_events(Duration::from_millis(10)).await?;
+                                if session.pending_dialog().is_some() {
+                                    return Err(AutomationError::BrowserCdp(
+                                        "JavaScript dialog pending; use handle_dialog first".into(),
+                                    ));
+                                }
+                            }
                             if let Some(ref dir_str) = replay_dir {
                                 if session.configured_download_dir.as_deref()
                                     != Some(dir_str.as_str())
@@ -956,6 +1007,15 @@ impl BrowserService {
                 let o = opts.clone();
                 Box::pin(async move {
                     let _ = session.drain_events(Duration::from_millis(15)).await;
+                    // A modal blocks the renderer, including AX and screenshots.
+                    if let Some(dialog) = session.pending_dialog().cloned() {
+                        return Ok((
+                            AxSnapshot::default(),
+                            None,
+                            Some(dialog),
+                            session.console_error_count(),
+                        ));
+                    }
                     let snap = session
                         .capture_ax_snapshot_with_options(Some(t), Some(u), &o)
                         .await?;
@@ -974,13 +1034,23 @@ impl BrowserService {
         let (view_snapshot, ax_text, is_diff) = {
             let mut cache = self.tab_snapshots.write();
             let prev = cache.get(&target.id).cloned();
-            cache.insert(target.id.clone(), snapshot.clone());
+            // A modal prevents fresh AX capture. Keep the same page's tree
+            // visible so incremental clients retain the correct diff baseline.
+            let snapshot = if pending_dialog.is_some() {
+                prev.as_ref()
+                    .filter(|s| s.url.as_deref() == Some(&target.url))
+                    .cloned()
+                    .unwrap_or(snapshot)
+            } else {
+                cache.insert(target.id.clone(), snapshot.clone());
+                snapshot
+            };
             if let Some(q) = query.as_deref() {
                 let filtered = snapshot.filter_query(q);
                 let text = filtered.render_full();
                 (filtered, text, false)
             } else {
-                let (text, diffed) = if disable_diff {
+                let (text, diffed) = if disable_diff || pending_dialog.is_some() {
                     (snapshot.render_full(), false)
                 } else {
                     snapshot.render_diff(prev.as_ref())

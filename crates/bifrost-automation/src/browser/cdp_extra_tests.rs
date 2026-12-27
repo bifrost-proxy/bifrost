@@ -588,10 +588,39 @@ async fn oopif_interactive_loop_actionability_network_viewport_pdf_history_tabs_
     assert!(ctl("claim_tab", json!({})).await.is_err());
     assert!(ctl("release_tab", json!({})).await.is_err());
 
+    ctl("claim_tab", json!({"tab_id":"tab-12"})).await.unwrap();
+    // Re-claiming our own tab preserves its original ownership.
+    ctl("claim_tab", json!({"tab_id":"tab-11"})).await.unwrap();
+    let other = ctl("finalize_tabs", json!({"endpoint":"http://127.0.0.1:1"}))
+        .await
+        .unwrap();
+    assert_eq!(other["count"], 0);
     let fin = ctl("finalize_tabs", json!({})).await.unwrap();
+    assert_eq!(fin["released"], json!(["tab-12"]));
+    assert!(!closed_targets.lock().contains(&"tab-12".to_string()));
     assert_eq!(fin["count"], 1);
     assert_eq!(fin["closed"][0], "tab-11");
     assert!(closed_targets.lock().contains(&"tab-11".to_string()));
+    // Repeated IDs across browser endpoints must never release a different tab.
+    for ep in ["http://one", "http://two"] {
+        svc.claimed_tabs
+            .write()
+            .insert((ep.into(), "same".into()), crate::browser::TabOrigin::User);
+    }
+    assert!(ctl("release_tab", json!({"tab_id":"same"})).await.is_err());
+    assert_eq!(
+        ctl(
+            "release_tab",
+            json!({"tab_id":"same","endpoint":"http://one/"})
+        )
+        .await
+        .unwrap()["was_claimed"],
+        true
+    );
+    assert_eq!(
+        ctl("release_tab", json!({"tab_id":"same"})).await.unwrap()["was_claimed"],
+        true
+    );
     let fin_empty = ctl("finalize_tabs", json!({})).await.unwrap();
     assert_eq!(fin_empty["count"], 0);
 
@@ -1028,6 +1057,10 @@ async fn click_handles_background_tab_activation_and_hidden_tab_dom_fallback() {
                                     "hidden"
                                 };
                                 json!({ "id": id, "result": { "result": { "value": state } } })
+                            } else if expr.contains("new view.MouseEvent('mousemove'") {
+                                assert!(expr.contains("deepElementFromPoint(document,"));
+                                assert!(expr.contains("clientX: hit.x, clientY: hit.y"));
+                                json!({ "id": id, "result": { "result": { "value": m.load(Ordering::SeqCst) != 2 } } })
                             } else if expr.contains("deepElementFromPoint") {
                                 if m.load(Ordering::SeqCst) == 2 {
                                     json!({
@@ -1099,8 +1132,32 @@ async fn click_handles_background_tab_activation_and_hidden_tab_dom_fallback() {
     .await
     .unwrap();
 
-    // 1. Background tab awakens via Page.bringToFront -> dispatches trusted cdp_input click!
+    // Background input must not activate a user tab. Explicit activation
+    // still provides the trusted compositor path when requested.
     methods.lock().clear();
+    let background = svc
+        .execute_command(
+            "click",
+            &json!({"selector":"#submit"}),
+            AutomationScope::Control,
+            &cfg,
+            dir.path(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(background["clicked"]["method"], "dom_fallback");
+    assert!(!methods.lock().iter().any(|m| m == "Page.bringToFront"));
+    svc.execute_command(
+        "activate_tab",
+        &json!({}),
+        AutomationScope::Control,
+        &cfg,
+        dir.path(),
+        None,
+    )
+    .await
+    .unwrap();
     let bg_res = svc
         .execute_command(
             "click",
@@ -1165,17 +1222,24 @@ async fn click_handles_background_tab_activation_and_hidden_tab_dom_fallback() {
         .unwrap();
     assert_eq!(by_pt["clicked"]["method"], "dom_fallback");
 
-    svc.execute_command(
-        "hover",
-        &json!({ "x": 50.0, "y": 40.0 }),
-        AutomationScope::Control,
-        &cfg,
-        dir.path(),
-        None,
-    )
-    .await
-    .unwrap();
+    let background_hover = svc
+        .execute_command(
+            "hover",
+            &json!({ "x": 50.0, "y": 40.0 }),
+            AutomationScope::Control,
+            &cfg,
+            dir.path(),
+            None,
+        )
+        .await
+        .unwrap();
 
+    assert_eq!(background_hover["status"], "partial");
+    assert_eq!(background_hover["hovered"]["css_hover"], "unsupported");
+    assert!(background_hover["warning"]
+        .as_str()
+        .unwrap()
+        .contains("CSS :hover"));
     {
         let recorded = methods.lock();
         assert!(
@@ -1199,6 +1263,20 @@ async fn click_handles_background_tab_activation_and_hidden_tab_dom_fallback() {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("visibilityState='hidden'"));
+    let hover_err = svc
+        .execute_command(
+            "hover",
+            &json!({"x":5.0,"y":5.0}),
+            AutomationScope::Control,
+            &cfg,
+            dir.path(),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(hover_err
+        .to_string()
+        .contains("DOM hover fallback found no element"));
 
     let sel_err = svc
         .execute_command(

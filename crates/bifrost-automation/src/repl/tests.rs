@@ -618,6 +618,7 @@ async fn repl_exercises_computer_and_browser_wrappers_and_endpoint_injection() {
                     const fin = browser.finalizeTabs();
                     const bBatch = browser.batch([{ command: 'tabs', args: {} }]);
                     ({
+                      selectionAPIs: [typeof browser.selectText, typeof browser.async.selectText],
                       connected: st.connected,
                       tabCount: tabs.length,
                       openedId: opened.id,
@@ -636,6 +637,10 @@ async fn repl_exercises_computer_and_browser_wrappers_and_endpoint_injection() {
         )
         .await
         .unwrap();
+    assert_eq!(
+        brow_res["value"]["selectionAPIs"],
+        json!(["function", "function"])
+    );
     assert_eq!(brow_res["value"]["connected"], true);
     assert_eq!(brow_res["value"]["tabCount"], 2);
     assert_eq!(brow_res["value"]["openedId"], "tab-3");

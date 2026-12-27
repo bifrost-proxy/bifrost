@@ -155,6 +155,7 @@ pub(crate) struct StrictCodexExtensionState {
     pub(crate) force_attach_error_tab: Option<i64>,
     pub(crate) force_bring_to_front_error: bool,
     pub(crate) force_get_tabs_error: bool,
+    pub(crate) malformed_session_tabs: bool,
     pub(crate) force_upload_other_error: bool,
     pub(crate) force_upload_js_exception: bool,
     pub(crate) force_navigate_error_url: Option<String>,
@@ -290,6 +291,8 @@ impl StrictCodexExtensionState {
                 Ok((sid, _)) => {
                     if self.force_get_tabs_error {
                         Err("simulated getTabs failure".to_string())
+                    } else if self.malformed_session_tabs {
+                        Ok(Some(json!([{"id": 101}, {"title": "missing id"}])))
                     } else {
                         let mut list: Vec<&MockTab> = self
                             .tabs

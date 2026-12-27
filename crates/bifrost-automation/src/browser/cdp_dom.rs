@@ -357,61 +357,47 @@ pub(crate) const ACTIONABILITY_FN_JS: &str = r#"function() {
   };
 }"#;
 
-pub(crate) const SCROLL_DOM_AT_POINT_JS: &str = r#"function(px, py, dx, dy) {
+// Walk the same chain for both measurement and delivery. A non-scrolling
+// same-origin frame (or shadow root) should not swallow the parent's wheel.
+pub(crate) const SCROLL_CHAIN_JS: &str = r#"function* scrollChain(px, py) {
   const hit = deepElementFromPoint(document, px, py);
-  let el = hit ? hit.el : null;
-  const doc = (el && el.ownerDocument) || document;
-  const win = (doc && doc.defaultView) || window;
-  while (el && el !== doc.body && el !== doc.documentElement) {
-    const st = win && win.getComputedStyle ? win.getComputedStyle(el) : null;
-    const canY = dy !== 0 && el.scrollHeight > el.clientHeight && st && /(auto|scroll|overlay)/.test(st.overflowY || '');
-    const canX = dx !== 0 && el.scrollWidth > el.clientWidth && st && /(auto|scroll|overlay)/.test(st.overflowX || '');
-    if (canY || canX) {
-      const bx = el.scrollLeft, by = el.scrollTop;
-      el.scrollBy({ left: dx, top: dy, behavior: 'instant' });
-      if (el.scrollLeft !== bx || el.scrollTop !== by) return true;
-    }
-    el = el.parentElement;
+  let el = hit?.el || document.documentElement;
+  while (el) {
+    const doc = el.ownerDocument, win = doc.defaultView;
+    const root = el === doc.documentElement || el === doc.scrollingElement;
+    if (root) el = doc.scrollingElement || doc.documentElement;
+    const st = win.getComputedStyle(el);
+    const canY = el.scrollHeight > el.clientHeight && (root || /auto|scroll|overlay/.test(st.overflowY));
+    const canX = el.scrollWidth > el.clientWidth && (root || /auto|scroll|overlay/.test(st.overflowX));
+    if (canY || canX || (root && doc === document)) yield {el, st, canY, canX};
+    el = root ? (doc === document ? null : win.frameElement) : el.parentElement || el.getRootNode().host;
   }
-  win.scrollBy({ left: dx, top: dy, behavior: 'instant' });
-  return true;
+}"#;
+
+pub(crate) const SCROLL_DOM_AT_POINT_JS: &str = r#"function(px, py, dx, dy) {
+  for (const {el, st, canY, canX} of scrollChain(px, py)) {
+    const bx = el.scrollLeft, by = el.scrollTop;
+    el.scrollBy({left: canX ? dx : 0, top: canY ? dy : 0, behavior: 'instant'});
+    if (el.scrollLeft !== bx || el.scrollTop !== by) return true;
+    if ((dy && canY && st.overscrollBehaviorY !== 'auto') ||
+        (dx && canX && st.overscrollBehaviorX !== 'auto')) break;
+  }
+  return false;
 }"#;
 
 pub(crate) const READ_SCROLL_POS_AT_POINT_JS: &str = r#"function(px, py) {
-  const hit = deepElementFromPoint(document, px, py);
-  let el = hit ? hit.el : null;
-  while (el && el !== document.body && el !== document.documentElement) {
-    const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
-    const st = win && win.getComputedStyle ? win.getComputedStyle(el) : null;
-    if (
-      ((el.scrollHeight > el.clientHeight) && st && /(auto|scroll|overlay)/.test(st.overflowY || '')) ||
-      ((el.scrollWidth > el.clientWidth) && st && /(auto|scroll|overlay)/.test(st.overflowX || ''))
-    ) {
-      const maxX = Math.max(0, el.scrollWidth - el.clientWidth);
-      const maxY = Math.max(0, el.scrollHeight - el.clientHeight);
-      return {
-        scroll_pos_x: el.scrollLeft,
-        scroll_pos_y: el.scrollTop,
-        max_scroll_x: maxX,
-        max_scroll_y: maxY,
-        at_top: el.scrollTop <= 1,
-        at_bottom: el.scrollTop >= maxY - 1,
-      };
-    }
-    el = el.parentElement;
-  }
-  const se = document.scrollingElement || document.documentElement || document.body;
-  const sx = window.scrollX || (se ? se.scrollLeft : 0) || 0;
-  const sy = window.scrollY || (se ? se.scrollTop : 0) || 0;
-  const maxX = se ? Math.max(0, (se.scrollWidth || 0) - (window.innerWidth || se.clientWidth || 0)) : 0;
-  const maxY = se ? Math.max(0, (se.scrollHeight || 0) - (window.innerHeight || se.clientHeight || 0)) : 0;
+  const chain = Array.from(scrollChain(px, py));
+  const {el} = chain[0];
+  const maxY = Math.max(0, el.scrollHeight - el.clientHeight);
   return {
-    scroll_pos_x: sx,
-    scroll_pos_y: sy,
-    max_scroll_x: maxX,
+    scroll_pos_x: el.scrollLeft,
+    scroll_pos_y: el.scrollTop,
+    chain_x: chain.reduce((sum, c) => sum + c.el.scrollLeft, 0),
+    chain_y: chain.reduce((sum, c) => sum + c.el.scrollTop, 0),
+    max_scroll_x: Math.max(0, el.scrollWidth - el.clientWidth),
     max_scroll_y: maxY,
-    at_top: sy <= 1,
-    at_bottom: sy >= maxY - 1,
+    at_top: el.scrollTop <= 1,
+    at_bottom: el.scrollTop >= maxY - 1,
   };
 }"#;
 

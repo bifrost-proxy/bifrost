@@ -474,6 +474,7 @@ async fn mcp_protocol_initialize_list_call_and_image_blocks() {
         "browser_storage",
         "browser_hover",
         "browser_drag",
+        "browser_select_text",
         "browser_select_option",
         "browser_upload_file",
         "browser_handle_dialog",

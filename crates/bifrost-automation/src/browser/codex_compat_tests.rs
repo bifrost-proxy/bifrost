@@ -228,6 +228,31 @@ async fn strict_codex_compat_exercises_every_bua_tool_zero_errors() {
     assert!(state.lock().leases.contains_key(&101));
     assert!(state.lock().attached.contains(&101));
 
+    // A user-only turn still needs a wire-level finalize. A failed listing
+    // must leave the claim available for retry, without closing the page.
+    ctl("claim_tab", json!({"tab_id": "101"})).await.unwrap();
+    state.lock().force_get_tabs_error = true;
+    assert!(ctl("finalize_tabs", json!({})).await.is_err());
+    assert!(state.lock().leases.contains_key(&101));
+    assert!(state.lock().ended_turns.is_empty());
+    state.lock().force_get_tabs_error = false;
+    let user_only = ctl("finalize_tabs", json!({})).await.unwrap();
+    assert_eq!(user_only["count"], 0);
+    assert_eq!(user_only["closed"], json!([]));
+    assert_eq!(user_only["released"], json!(["101"]));
+    assert!(state.lock().tabs.contains_key(&101));
+    assert!(!state.lock().leases.contains_key(&101));
+    assert!(!state.lock().attached.contains(&101));
+    assert_eq!(state.lock().ended_turns.len(), 1);
+    ctl(
+        "eval",
+        json!({"tab_id": "101", "expression": "document.title"}),
+    )
+    .await
+    .unwrap();
+    assert!(state.lock().attached.contains(&101));
+    assert!(state.lock().observed_turns.len() >= 2);
+
     // 3. open_tab: real Codex createTab returns about:blank, and open_tab navigates to Google!
     let opened = ctl("open_tab", json!({"url": "https://www.google.com"}))
         .await
@@ -614,7 +639,19 @@ async fn strict_codex_compat_exercises_every_bua_tool_zero_errors() {
     let kept_id = kept_tab["id"].as_str().unwrap().to_string();
     let kept_num: i64 = kept_id.parse().unwrap();
 
+    ctl("claim_tab", json!({"tab_id": "101"})).await.unwrap();
+    state.lock().malformed_session_tabs = true;
+    let error = ctl("finalize_tabs", json!({})).await.unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("invalid extension session tab list"));
+    assert!(state.lock().tabs.contains_key(&tab_num));
+    assert!(state.lock().tabs.contains_key(&kept_num));
+    state.lock().malformed_session_tabs = false;
     let fin = ctl("finalize_tabs", json!({})).await.unwrap();
+    assert_eq!(fin["released"], json!(["101"]));
+    assert!(!state.lock().leases.contains_key(&101));
+    assert!(state.lock().leases.contains_key(&kept_num));
     assert_eq!(fin["count"], 1);
     assert!(!state.lock().tabs.contains_key(&tab_num));
     assert!(state.lock().tabs.contains_key(&kept_num));
@@ -629,7 +666,7 @@ async fn strict_codex_compat_exercises_every_bua_tool_zero_errors() {
     assert_eq!(eval_next_turn["result"], "eval:next-turn");
     assert!(state.lock().observed_turns.len() >= 2);
 
-    // 20. finalize_tabs fallback when getTabs fails (still succeeds with keep: [])
+    // 20. finalize_tabs fallback when getTabs fails (close only known temporary tabs)
     let extra_tab = ctl("open_tab", json!({"url": "about:blank"}))
         .await
         .unwrap();

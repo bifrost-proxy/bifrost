@@ -4,14 +4,33 @@ use super::{opt_str, opt_u64, DisplayBounds, WindowSummary};
 use serde_json::Value;
 use std::cell::Cell;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Destination {
     pub pid: i32,
     pub chromium_window: Option<u32>,
+    pub window_id: u32,
+    pub origin: (f64, f64),
 }
 
 thread_local! {
     static DESTINATION: Cell<Option<Destination>> = const { Cell::new(None) };
+}
+
+// The overlay follows its window. Persist the virtual input point in the
+// same window-local space so relative motion and implicit scroll follow too.
+pub(super) fn to_local((x, y): (f64, f64)) -> (f64, f64) {
+    let (ox, oy) = DESTINATION.get().unwrap_or_default().origin;
+    (x - ox, y - oy)
+}
+
+pub(super) fn to_screen((x, y): (f64, f64)) -> (f64, f64) {
+    let (ox, oy) = DESTINATION.get().unwrap_or_default().origin;
+    (x + ox, y + oy)
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn target_window() -> Option<(i32, u32)> {
+    DESTINATION.get().map(|d| (d.pid, d.window_id))
 }
 
 pub(super) fn destination() -> Option<i32> {
@@ -113,6 +132,8 @@ pub(super) fn route(op: &str, args: &Value, window: Option<&WindowSummary>) -> O
         });
     supported.then_some(Destination {
         pid: w.pid as i32,
+        window_id: w.id as u32,
+        origin: (w.x, w.y),
         chromium_window: chromium.then_some(w.id as u32),
     })
 }
@@ -212,6 +233,7 @@ mod tests {
         browser.bundle_id = Some("com.google.Chrome".into());
         for op in ["type_text", "press_key", "click"] {
             let d = route(op, &args, Some(&browser)).unwrap();
+            assert_eq!(d.window_id, 14);
             assert_eq!(d.chromium_window, (op != "click").then_some(14));
         }
         assert_eq!(
@@ -225,7 +247,7 @@ mod tests {
         with_destination(
             Some(Destination {
                 pid: 42,
-                chromium_window: None,
+                ..Default::default()
             }),
             || {
                 assert_eq!(std::thread::spawn(destination).join().unwrap(), None);

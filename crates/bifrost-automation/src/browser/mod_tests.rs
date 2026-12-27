@@ -62,6 +62,21 @@ async fn spawn_mock_cdp_server() -> (String, Arc<MockCdpState>, tokio::task::Joi
                         break;
                     }
 
+                    // Chromium holds the triggering input response until the user answers.
+                    if (method == "Input.dispatchMouseEvent"
+                        && matches!(
+                            (params["type"].as_str(), params["x"].as_f64()),
+                            (Some("mouseReleased"), Some(177.0))
+                                | (Some("mousePressed"), Some(178.0))
+                                | (Some("mouseMoved"), Some(179.0))
+                        ))
+                        || (method == "Input.dispatchKeyEvent"
+                            && params["type"] == "keyDown"
+                            && params["key"] == "F8")
+                    {
+                        ws.send(Message::Text(json!({"method":"Page.javascriptDialogOpening","params":{"type":"prompt","message":"name"}}).to_string().into())).await.unwrap();
+                        continue;
+                    }
                     if method == "Page.navigate" {
                         for ev in [
                             json!({
@@ -143,7 +158,10 @@ async fn spawn_mock_cdp_server() -> (String, Arc<MockCdpState>, tokio::task::Joi
                                 .get("functionDeclaration")
                                 .and_then(Value::as_str)
                                 .unwrap_or("");
-                            if fn_decl.contains("selected_value") {
+                            if fn_decl.contains("setSelectionRange") {
+                                assert_eq!(params["arguments"][0]["value"]["text"], "hello");
+                                json!({"result":{"value":{"start":5,"end":5}}})
+                            } else if fn_decl.contains("selected_value") {
                                 json!({ "result": { "value": { "selected_value": "us", "selected_label": "United States", "selected_index": 1 } } })
                             } else {
                                 json!({ "result": { "value": { "kind": "input", "value": "hello" } } })
@@ -368,6 +386,49 @@ async fn browser_service_pooled_sessions_events_and_all_bua_commands() {
     ctl("type_text", json!({"selector": "#input", "text": "hi"}))
         .await
         .unwrap();
+    for args in [
+        json!({ "text":"test" }),
+        json!({"text":"test","selector":"#q","selection_type":"unknown"}),
+        json!({"text":"","selector":"#q"}),
+    ] {
+        assert!(ctl("select_text", args).await.is_err());
+    }
+    let selected = ctl(
+        "select_text",
+        json!({"selector":"#input","text":"hello","selection_type":"cursor_after"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(selected["detail"]["start"], 5);
+    assert!(obs("select_text", json!({"text":"x","selector":"#q"}))
+        .await
+        .is_err());
+    for (action, args) in [
+        ("click", json!({"x":177,"y":80,"click_count":2})),
+        ("click", json!({"x":178,"y":80})),
+        ("click", json!({"x":179,"y":80})),
+        ("press_key", json!({"key":"F8"})),
+    ] {
+        let interrupted =
+            tokio::time::timeout(std::time::Duration::from_secs(2), ctl(action, args))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(interrupted["pending_dialog"]["message"], "name");
+        let modal = obs("state", json!({"include_screenshot":true}))
+            .await
+            .unwrap();
+        assert_eq!(modal["pending_dialog"]["message"], "name");
+        assert!(ctl("click", json!({"x":5,"y":5}))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("handle_dialog"));
+        let answer = ctl("handle_dialog", json!({"accept":true,"prompt_text":"ok"}))
+            .await
+            .unwrap();
+        assert!(answer.to_string().contains("ok"));
+    }
     let sv = ctl("set_value", json!({"selector": "#input", "value": "hello"}))
         .await
         .unwrap();

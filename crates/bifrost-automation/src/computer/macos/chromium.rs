@@ -2,14 +2,6 @@
 //! drops them. Replace the focused plain text selection through AX instead.
 use super::*;
 
-extern "C" {
-    fn AXUIElementIsAttributeSettable(
-        element: AXUIElementRef,
-        attribute: CFTypeRef,
-        settable: *mut u8,
-    ) -> i32;
-}
-
 fn failure(message: &str) -> AutomationError {
     AutomationError::ComputerUse(message.to_owned())
 }
@@ -214,6 +206,8 @@ mod tests {
         let dest = Destination {
             pid,
             chromium_window: Some(window),
+            window_id: window,
+            ..Default::default()
         };
         with_destination(Some(dest), || {
             backend.type_text("你🌱").unwrap();
