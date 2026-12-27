@@ -24,4 +24,4 @@ exec pnpm --dir web exec playwright test \
   tests/ui/sidebar-webkit-compatibility.spec.ts \
   --grep "$critical_pattern" \
   --workers=1 \
-  "${shard_args[@]}"
+  ${shard_args[@]+"${shard_args[@]}"}

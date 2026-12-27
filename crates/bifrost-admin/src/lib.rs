@@ -115,9 +115,10 @@ pub mod voice {
 pub mod vpn;
 pub use handlers::cert::ProxyCertificate;
 pub use ip_tls_pending::{IpTlsPendingManager, PendingIpTls, PendingIpTlsEvent};
+pub use metrics::{runtime_version, set_runtime_version};
 pub use metrics::{
-    runtime_version, set_runtime_version, start_metrics_collector_task, MetricsCollector,
-    MetricsSnapshot, TrafficType, TrafficTypeMetrics,
+    start_metrics_collector_task, MetricsCollector, MetricsSnapshot, TrafficType,
+    TrafficTypeMetrics,
 };
 pub use notification_db::{
     count_notifications, count_unread, create_notification, list_notifications, mark_all_as_read,

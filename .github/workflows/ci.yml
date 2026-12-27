@@ -115,7 +115,7 @@ jobs:
                 ;;
             esac
             case "$path" in
-              Cargo.toml|*/Cargo.toml|Cargo.lock|*/Cargo.lock|crates/*.rs|.github/workflows/ci.yml|scripts/ci/rust-dependency-audit.sh)
+              Cargo.toml|*/Cargo.toml|Cargo.lock|*/Cargo.lock|crates/*.rs|tests/*.rs|.github/workflows/ci.yml|scripts/ci/rust-dependency-audit.sh)
                 deps_changed=true
                 ;;
             esac

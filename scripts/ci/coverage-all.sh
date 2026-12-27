@@ -238,20 +238,7 @@ snapshot_profiles() {
   local destination="$1"
   mkdir -p "$destination"
   local moved
-  moved="$(
-    python3 - "$PROFILE_ROOT" "$destination" <<'PY'
-from pathlib import Path
-import shutil
-import sys
-
-src, dst = Path(sys.argv[1]), Path(sys.argv[2])
-count = 0
-for profile in src.glob("*.profraw"):
-    shutil.move(str(profile), str(dst / profile.name))
-    count += 1
-print(count)
-PY
-  )"
+  moved="$(python3 -c 'import pathlib, shutil, sys; src, dst = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]); files = list(src.glob("*.profraw")); [shutil.move(str(p), str(dst / p.name)) for p in files]; print(len(files))' "$PROFILE_ROOT" "$destination")"
   if [[ "${moved:-0}" -lt 1 ]]; then
     echo -e "${RED}No coverage profiles were produced${NC}" >&2
     return 1
@@ -260,15 +247,7 @@ PY
 
 restore_profiles() {
   local source_dir="$1"
-  python3 - "$source_dir" "$PROFILE_ROOT" <<'PY'
-from pathlib import Path
-import shutil
-import sys
-
-src, dst = Path(sys.argv[1]), Path(sys.argv[2])
-for profile in src.glob("*.profraw"):
-    shutil.copy2(profile, dst / profile.name)
-PY
+  python3 -c 'import pathlib, shutil, sys; src, dst = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]); [shutil.copy2(p, dst / p.name) for p in src.glob("*.profraw")]' "$source_dir" "$PROFILE_ROOT"
 }
 
 sanitize_profiles() {
