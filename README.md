@@ -195,6 +195,17 @@ bifrost remote browser --local status
 bifrost remote mcp
 ```
 
+**在浏览器中局部编辑文本**
+
+假设测试页的 `#field` 内容为“甲 CUA 乙 CUA 丙”。从 `bifrost browser tabs` 获取目标页 ID 并赋给 `TAB_ID`，用相邻文本定位第二个 CUA，再向当前选区输入。
+
+```bash
+bifrost browser select-text --tab-id "$TAB_ID" --selector '#field' --text CUA --prefix '乙 ' --suffix ' 丙'
+bifrost browser type-text --tab-id "$TAB_ID" 'Bifrost'
+```
+
+匹配必须唯一。添加 `--selection-type cursor_before` 或 `cursor_after` 可改为在匹配文本前或后插入。REPL 方法为 `browser.selectText`，MCP 工具为 `browser_select_text`，需要控制权限和目标来源的写入许可。有关后台操作和标签页回收，见[自动化设计](design/remote-computer-browser-use.md)。
+
 搜索命令补充说明：
 
 - `bifrost search` 与 `bifrost traffic search` 等价

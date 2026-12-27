@@ -156,7 +156,7 @@ crates/bifrost-automation/src/
      - 独立运行（无上游 Codex 宿主）时自动回复扩展 30 秒心跳 `ping`（`"pong"`），防止扩展自动分离所有调试会话。
    - **多 Profile 发现与会话级 Tab Claiming**：
      - `profiles`：自动发现本机已安装的 Chromium/Chrome/Edge Profile 清单，辅助选择或排查浏览器上下文。
-     - **标签页归属**。服务按浏览器端点和标签页 ID 记录认领来源。`claim_tab` 借用已有页面，`open_tab` 默认创建并认领临时页面，重复认领保留来源。`tabs --claimed-only` 列出工作集，`release_tab` 取消认领。`finalize_tabs` 只关闭该端点仍受管的临时页，分别返回 `closed`、`released`（保留的用户页）及 `errors`。同一服务同一端点的调用方共享工作集。
+     - **标签页归属**。服务按浏览器端点和标签页 ID 记录认领来源。`claim_tab` 借用已有页面，`open_tab` 默认创建并认领临时页面，重复认领保留来源。`tabs --claimed-only` 列出工作集，`release_tab` 取消认领。`finalize_tabs` 只关闭该端点仍受管的临时页，分别返回 `closed`、`released`（保留的用户页）及 `errors`。同一服务同一端点的调用方共享工作集。兼容扩展中，即使只借用了用户页，也要调用 `finalizeTabs` 释放租约、解除调试连接并轮换轮次。仅将工作集之外的会话页列入 `keep`。有借用页时，若读取会话列表或结束轮次失败，返回错误并保留认领记录供重试。
      - **后台操作与弹窗**。隐藏页的点击、悬停、拖动与滚动使用 DOM 路径，不自动切换标签。需要可信输入或原生悬停效果时，调用方应明确选择 `activate_tab`。滚动先检查内层滚动容器，再沿同源 iframe 和开放 Shadow DOM 向外查找。前台滚轮留出合成器响应时间以避免双滚。点击和按键触发模态框后返回 `pending_dialog`，调用方用 `handle_dialog` 显式确认或取消。等待期间，`state` 返回弹窗信息，保留上次有效元素索引，后续页面输入快速拒绝。macOS 上的托管无头 Chromium 启动时解除帧率限制，以免锁屏停止显示时钟后阻塞输入和截图。普通可见窗口和外部浏览器不改启动参数。
      - **局部编辑**。`browser select-text --selector '#field' --text CUA --prefix '乙 ' --suffix ' 丙'` 在可编辑表单或富文本中要求唯一匹配，支持用 `--element-index` 替代选择器。默认选中匹配片段，`--selection-type cursor_before` 或 `cursor_after` 移动插入点。返回 UTF-16 偏移，随后用无目标的 `type-text` 在当前选区输入。REPL 对应 `browser.selectText`，MCP 对应 `browser_select_text`，均要求控制权限和来源写入许可。密码框不开放选区查询。只读、禁用和非编辑控件拒绝填值。
    - **历史导航、导航历史查看与标签页切换**：支持 `back`、`forward`、`history`（`--limit`）、`reload`（`--ignore-cache`、`--wait-until`）与 `activate_tab`，完善多 Tab 切换与页面生命周期控制。
