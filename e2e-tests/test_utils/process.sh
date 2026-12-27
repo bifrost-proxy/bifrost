@@ -7,6 +7,11 @@
 : "${BIFROST_DISABLE_TRAY:=1}"
 export BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT
 export BIFROST_DISABLE_TRAY
+# A detached test daemon must not outlive the script, even after SIGKILL.
+# An ordinary CLI launch outside the test harness has no owner.
+if [[ "${BIFROST_E2E_ALLOW_PRODUCTION_DATA_DIR:-0}" != 1 ]] && ! [[ "$OSTYPE" == msys* || "$OSTYPE" == cygwin* ]]; then
+    export BIFROST_E2E_OWNER_PID="$$"
+fi
 
 E2E_OWNERSHIP_MARKER=".bifrost-e2e-owned"
 

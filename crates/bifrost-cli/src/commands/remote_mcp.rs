@@ -1071,6 +1071,7 @@ pub async fn run_mcp_stdio_server(
     args: &RemoteMcpArgs,
     remote_opts: Option<&RemoteOptions>,
 ) -> Result<()> {
+    crate::process::owner::stdio("Bifrost MCP");
     let default_remote = resolve_mcp_remote_options(args, remote_opts);
     let default_relay_url = remote_opts
         .map(|o| o.relay_url.clone())

@@ -28,10 +28,10 @@ Bifrost 桌面端内嵌 backend sidecar，如果关闭按钮就把 backend 一�
   - Dock 图标继续显示 Bifrost；
   - 关闭事件在 bootstrap log 中留有记录。
 - macOS：`Cmd+Q` / App 菜单 Quit / Dock 菜单 Quit：
-  - 触发 `RunEvent::ExitRequested`；
+  - 自定义菜单、Tauri `RunEvent::ExitRequested` 和 AppKit `applicationShouldTerminate:` 分别处理对应入口；
   - 走 `request_desktop_shutdown`；
   - 隐藏 host 窗口 → 后台发出 `bifrost stop` helper → 等待 app-bound Service 与
-    Tray helper 退出 → 回收 managed child → 最后 `app.exit(0)`；
+    Tray helper 退出 → 回收 managed child → 确认 AppKit 的挂起请求或调用 `app.exit(0)`；
   - stop helper 失败或超时时 Desktop 不得先退出：恢复 host 窗口、清除 shutdown
     状态并允许用户重试。
 - Tray：
@@ -85,11 +85,20 @@ Bifrost 桌面端内嵌 backend sidecar，如果关闭按钮就把 backend 一�
 | Close 按钮 / File → Close Window / `Cmd+W`（macOS） | `WindowEvent::CloseRequested` | 只隐藏窗口 | `handle_host_window_close_request` → `HideWindow` → `window.hide()` |
 | Close 按钮（非 macOS） | `WindowEvent::CloseRequested` | 关闭并退出应用 | `handle_host_window_close_request` → `ShutdownApp` → `request_desktop_shutdown` |
 | Quit（App 菜单 / `Cmd+Q`） | 自定义 `MenuEvent(app-quit)` | 等 owned backend/tray 停止后最后退出 Desktop | `macos_menu_action` → `request_desktop_shutdown` |
-| 外部系统退出请求（包括 Dock Quit） | `RunEvent::ExitRequested` | 作为非菜单退出兜底，等 owned backend/tray 停止后最后退出 Desktop | `should_intercept_exit` + `api.prevent_exit()` + `request_desktop_shutdown` |
+| Dock Quit / Quit AppleEvent | AppKit `applicationShouldTerminate:` | 等待清理结果，失败时保留窗口供重试 | `TerminateLater` → `request_desktop_shutdown` → 主队列回复 AppKit |
+| Tauri 退出请求 | `RunEvent::ExitRequested` | 作为非菜单退出兜底，等 owned backend/tray 停止后最后退出 Desktop | `should_intercept_exit` + `api.prevent_exit()` + `request_desktop_shutdown` |
 | Tray `Quit Bifrost`（Desktop 正常） | `bifrost-desktop --bifrost-upgrade-shutdown` 的单实例回调 | Tray 先退出，Desktop 等 owned backend 停止后最后退出 | Tray `QuitDesktop` → Desktop `request_desktop_shutdown` |
 | Tray `Quit Bifrost`（Desktop 已异常消失） | Tray 校验 runtime PID + start time + owner mode | 只对同一 orphan App runtime 执行内部授权 stop，然后退出 Tray | Tray `QuitDesktop` → trusted orphan stop fallback |
 | Tray `Stop Bifrost`（CLI-owned Service） | CLI `bifrost stop` | 只停止 CLI Service | Tray `StopService` → CLI stop |
 | Dock 图标点击（无窗口） | `RunEvent::Reopen { has_visible_windows: false }` | 恢复 host 窗口 | `restore_host_window` |
+
+### 进程归属和异常退出
+
+Desktop 给新建的 Core 注入 `BIFROST_DESKTOP_OWNER_PID`。Core 记录 PID 和可用的启动时间，每秒检查一次。仅当系统确认宿主已退出或 PID 已被复用时才走正常停止流程，按已有的代理归属和重启策略恢复设置、关闭 Worker 并移除自身标记。无法确认宿主状态时继续运行。Core 自身被强制结束时，原有的独立代理恢复 helper 和 watchdog 仍按既有策略处理。
+
+Tray 在 Desktop 和服务都消失后退出。替换服务仍存活或正启动时保留托盘。独立 CLI daemon 不跟随桌面端或启动它的终端。使用 `e2e-tests/test_utils/process.sh` 的 Unix 测试脚本通过 `BIFROST_E2E_OWNER_PID` 将测试服务绑定到脚本，正常结束时仍应执行原有的精确清理。
+
+MCP 和辅助 Worker 通过标准输入 EOF 正常退出。Unix 额外检测标准输出管道的读端，断开后留三秒给正常退出流程，复查仍断开才结束自身。空闲连接保持可用。macOS 通过 `setprogname` 设置 Core、Daemon、Proxy、Tray、Worker 和 MCP 的角色名。系统的 `proc_name` 可读取角色名，可执行文件路径保持不变。
 
 ### “隐藏”不是“最小化”
 

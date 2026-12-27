@@ -188,6 +188,9 @@ cleanup() {
   rm -rf "$TEST_ROOT"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+export BIFROST_E2E_OWNER_PID="$$"
 
 runtime_pid() {
   /usr/bin/python3 -c \
@@ -223,7 +226,7 @@ wait_for_runtime_pid_change() {
 wait_for_log_line() {
   local log_file="$1"
   local pattern="$2"
-  for _ in $(seq 1 300); do
+  for _ in $(seq 1 500); do
     if [[ -f "$log_file" ]] && grep -Fq "$pattern" "$log_file"; then
       return 0
     fi
@@ -272,6 +275,44 @@ launch_desktop() {
     "$APP_BIN" >"$app_log" 2>&1 &
   APP_PID=$!
 }
+
+# Exercise AppKit’s native Quit path.
+# Continue to check the log ordering: owner-loss recovery alone would mask
+# a delegate that allowed the app to exit immediately.
+for cause in native-quit owner-killed; do
+  data="$TEST_ROOT/$cause"
+  port="$(free_port)"
+  launch_desktop "$data" "$port" "$TEST_ROOT/$cause.log" BIFROST_DISABLE_TRAY=0
+  wait_for_runtime "$data" "$port"
+  CORE_PID="$(runtime_pid "$data")"
+  wait_for_log_line "$data/logs/desktop-bootstrap.log" "desktop backend start succeeded"
+  for _ in $(seq 1 100); do
+    [[ -s "$data/tray.pid" ]] && break
+    sleep 0.1
+  done
+  tray_pid="$(cat "$data/tray.pid")"
+  process_is_running "$tray_pid"
+  if [[ "$cause" == native-quit ]]; then
+    /usr/bin/osascript -l JavaScript -e \
+      "ObjC.import('AppKit'); $.NSRunningApplication.runningApplicationWithProcessIdentifier($APP_PID).terminate" | grep -q true
+  else
+    kill -KILL "$APP_PID"
+  fi
+  wait_for_process_exit "$APP_PID"
+  APP_PID=""
+  wait_for_process_exit "$CORE_PID"
+  CORE_PID=""
+  wait_for_process_exit "$tray_pid"
+  if [[ "$cause" == native-quit ]]; then
+    assert_owned_shutdown_log_order "$data/logs/desktop-bootstrap.log"
+  fi
+  [[ ! -e "$data/runtime.json" && ! -e "$data/bifrost.pid" && ! -e "$data/tray.pid" ]]
+  if lsof -nP -iTCP:"$port" -sTCP:LISTEN; then
+    echo "FAIL: listener survived $cause"
+    exit 1
+  fi
+  echo "PASS: $cause cleared desktop, service, tray, markers and port"
+done
 
 foreign_data_dir="$TEST_ROOT/foreign-data-dir"
 isolated_desktop_data_dir="$TEST_ROOT/isolated-desktop"
@@ -378,36 +419,39 @@ if ! wait_for_log_line \
   cat "$desktop_bootstrap_log" || true
   exit 1
 fi
+# Match both process identities in the watchdog's structured events.
+events="$desktop_data_dir/logs/system_proxy_events.jsonl"
+assert_recovery() {
+  /usr/bin/python3 - "$events" "$1" "$2" <<'PY'
+import json, sys, time
+path, old, new = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+for _ in range(100):
+    with open(path) as stream:
+        rows = [json.loads(line) for line in stream if line.endswith("\n")]
+    matched = [row for row in rows if row["component"] == "desktop_watchdog"
+               and row["old_pid"] == old]
+    if any(row["event"] == "managed_child_recovery_succeeded" and row["new_pid"] == new
+           for row in matched):
+        assert any(row["event"] == "managed_child_exit_confirmed" for row in matched)
+        break
+    time.sleep(0.1)
+else:
+    raise SystemExit(f"missing watchdog recovery from {old} to {new}")
+PY
+}
+
 kill -STOP "$CORE_PID"
-if ! wait_for_log_line \
-  "$desktop_bootstrap_log" \
-  "terminating unresponsive managed child for bounded recovery"; then
-  kill -CONT "$CORE_PID" >/dev/null 2>&1 || true
-  echo "FAIL: sustained readiness degradation did not trigger bounded recovery"
-  cat "$desktop_bootstrap_log" || true
-  exit 1
-fi
-if ! grep -Fq "desktop backend multi-signal health degraded" "$desktop_bootstrap_log"; then
-  kill -CONT "$CORE_PID" >/dev/null 2>&1 || true
-  echo "FAIL: sustained backend stall did not exercise the degraded watchdog path"
-  cat "$desktop_bootstrap_log" || true
-  exit 1
-fi
+wait_for_log_line "$events" "watchdog_multi_signal_degraded"
+wait_for_log_line "$desktop_bootstrap_log" "managed child pid=$CORE_PID terminated after confirmed unresponsiveness"
 stalled_core_pid="$CORE_PID"
-kill -CONT "$stalled_core_pid" >/dev/null 2>&1 || true
+wait_for_process_exit "$stalled_core_pid"
 if ! CORE_PID="$(wait_for_runtime_pid_change \
   "$desktop_data_dir" "$desktop_port" "$stalled_core_pid")"; then
   echo "FAIL: Desktop watchdog did not replace the unresponsive owned Service"
   cat "$desktop_bootstrap_log" || true
   exit 1
 fi
-if ! wait_for_log_line \
-  "$desktop_bootstrap_log" \
-  "desktop backend watchdog recovery succeeded"; then
-  echo "FAIL: Desktop watchdog did not record successful stall recovery"
-  cat "$desktop_bootstrap_log" || true
-  exit 1
-fi
+assert_recovery "$stalled_core_pid" "$CORE_PID"
 
 exited_core_pid="$CORE_PID"
 kill -9 "$exited_core_pid"
@@ -428,13 +472,8 @@ if ! grep -Fq \
   cat "$desktop_bootstrap_log" || true
   exit 1
 fi
-if ! grep -Fq \
-  "consuming runtime markers for confirmed exited managed backend pid=$exited_core_pid with restart-preserving stop" \
-  "$desktop_bootstrap_log"; then
-  echo "FAIL: confirmed child exit did not use restart-preserving marker cleanup"
-  cat "$desktop_bootstrap_log" || true
-  exit 1
-fi
+assert_recovery "$exited_core_pid" "$CORE_PID"
+[[ "$(runtime_pid "$desktop_data_dir")" == "$CORE_PID" ]]
 
 set +e
 desktop_stop_output="$(

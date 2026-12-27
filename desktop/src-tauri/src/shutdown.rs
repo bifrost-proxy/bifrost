@@ -119,6 +119,10 @@ fn complete_desktop_shutdown(app: &AppHandle) {
         &state.data_dir,
         "desktop lifecycle group shutdown complete; requesting final app exit",
     );
+    #[cfg(target_os = "macos")]
+    if macos_quit::reply(true) {
+        return;
+    }
     app.exit(0);
 }
 
@@ -129,6 +133,8 @@ fn cancel_desktop_shutdown(app: &AppHandle, state: &BackendState, error: &str) {
             "desktop shutdown cancelled because owned backend/tray stop failed; keeping Desktop alive: {error}"
         ),
     );
+    #[cfg(target_os = "macos")]
+    macos_quit::reply(false);
     abort_cancelled_upgrade_relaunch(state, error);
     state.shutdown_started.store(false, Ordering::SeqCst);
     if let Some(window) = app.get_window(HOST_WINDOW_LABEL) {

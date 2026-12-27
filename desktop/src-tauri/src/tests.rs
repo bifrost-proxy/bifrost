@@ -440,6 +440,9 @@ fn desktop_sidecar_disables_launchd_cleanup_registration() {
         .iter()
         .any(|(key, value)| *key == "BIFROST_DESKTOP_CORE" && value == "1"));
     assert!(env.iter().any(|(key, value)| {
+        *key == "BIFROST_DESKTOP_OWNER_PID" && value == &std::process::id().to_string()
+    }));
+    assert!(env.iter().any(|(key, value)| {
         *key == "BIFROST_DESKTOP_STARTUP_SESSION_ID" && value == "session-123"
     }));
     assert!(env

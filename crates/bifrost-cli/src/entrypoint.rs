@@ -354,8 +354,11 @@ pub(crate) fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
             data_dir: _,
             admin_host,
             admin_port,
-        }) => bifrost_admin::worker_runtime::run_auxiliary_worker(&kind, &admin_host, admin_port)
-            .map_err(BifrostError::Config),
+        }) => {
+            crate::process::owner::stdio(&format!("Bifrost Worker {kind}"));
+            bifrost_admin::worker_runtime::run_auxiliary_worker(&kind, &admin_host, admin_port)
+                .map_err(BifrostError::Config)
+        }
         Some(Commands::AsrDiarizationWorker { request }) => {
             bifrost_admin::run_asr_diarization_worker_stdio(&request).map_err(BifrostError::Config)
         }
