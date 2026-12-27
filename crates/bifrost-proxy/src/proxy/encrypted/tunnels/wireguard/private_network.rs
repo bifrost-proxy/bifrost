@@ -7,11 +7,14 @@ mod authority;
 mod bridge_registry;
 #[cfg(any(test, target_os = "linux"))]
 mod etcd;
+#[cfg(test)]
+mod flow_tests;
 #[cfg(target_os = "linux")]
 mod ha_config;
 #[cfg(target_os = "linux")]
 mod ha_runtime;
 mod reject_rst;
+mod slot;
 use bifrost_admin::policy::{
     devices::{
         Account, PrivateIdentity, PrivateNetworkPolicy, PrivateNetworkPolicySpec, PrivateRule,
@@ -23,6 +26,7 @@ use parking_lot::Mutex;
 use reject_rst::tcp_reject_reset;
 pub(super) use reject_rst::ConsumeOutcome;
 use serde::Deserialize;
+pub(crate) use slot::NetworkSlot;
 use std::{
     collections::HashMap,
     io,
@@ -212,6 +216,8 @@ pub(super) type MemberStamp = authority::MemberStamp;
 #[cfg(not(target_os = "linux"))]
 pub(super) type MemberStamp = ();
 
+const TCP_UNCONFIRMED_IDLE: Duration = Duration::from_secs(30);
+
 struct Flow {
     policy_revision: u64,
     ha: Option<HaStamp>,
@@ -219,15 +225,19 @@ struct Flow {
     to: u64,
     last: Instant,
     fin: u8,
+    seen_reply: bool,
 }
 impl Flow {
+    fn idle(&self, tuple: Tuple) -> Duration {
+        if self.fin == 3 || (tuple.proto == 6 && !self.seen_reply) {
+            TCP_UNCONFIRMED_IDLE
+        } else {
+            tuple.idle()
+        }
+    }
+
     fn live(&self, tuple: Tuple, now: Instant) -> bool {
-        now.duration_since(self.last)
-            < if self.fin == 3 {
-                Duration::from_secs(30)
-            } else {
-                tuple.idle()
-            }
+        now.duration_since(self.last) < self.idle(tuple)
     }
 }
 
@@ -255,10 +265,10 @@ enum ForwardOrigin {
     },
 }
 
-pub(super) struct Forwarded {
+pub(crate) struct Forwarded {
     policy_revision: u64,
     ha: Option<HaStamp>,
-    pub(super) bytes: Vec<u8>,
+    pub(crate) bytes: Vec<u8>,
     origin: ForwardOrigin,
 }
 
@@ -296,7 +306,7 @@ impl Drop for DnsLease {
     }
 }
 
-pub(super) struct Registration {
+pub(crate) struct Registration {
     network: Arc<Network>,
     ip: Ipv4Addr,
     generation: u64,
@@ -621,7 +631,7 @@ impl Network {
         let _ = (a, src, b, dst);
         (!self.ha_enabled).then_some(None)
     }
-    pub(super) fn register(
+    pub(crate) fn register(
         self: &Arc<Self>,
         account: &Account,
     ) -> Option<(Registration, mpsc::Receiver<Forwarded>)> {
@@ -993,6 +1003,9 @@ impl Network {
             } else if existing_forward || existing_reverse {
                 if let Some(flow) = state.flows.get_mut(&key) {
                     flow.last = now;
+                    if existing_reverse {
+                        flow.seen_reply = true;
+                    }
                     if parsed.fin {
                         flow.fin |= if existing_reverse { 2 } else { 1 };
                     }
@@ -1007,6 +1020,7 @@ impl Network {
                         to: to_generation,
                         last: now,
                         fin: 0,
+                        seen_reply: false,
                     },
                 );
             }

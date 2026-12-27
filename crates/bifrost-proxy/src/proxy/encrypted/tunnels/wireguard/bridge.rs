@@ -37,22 +37,30 @@ pub(crate) struct BridgeContext {
 }
 
 impl BridgeContext {
+    pub(crate) fn from_identity(
+        network: Option<Arc<Network>>,
+        policies: &Arc<Center>,
+        identity: &PrivateIdentity,
+    ) -> Option<Self> {
+        let network = network?;
+        if !network.private_bridge_enabled() {
+            return None;
+        }
+        Some(Self {
+            network,
+            policies: policies.clone(),
+            identity: identity.clone(),
+        })
+    }
+
     pub(crate) fn capture(
         network: Option<&Arc<Network>>,
         policies: &Arc<Center>,
         protocol: &str,
         account: &Account,
     ) -> Option<Self> {
-        let network = network?.clone();
-        if !network.private_bridge_enabled() {
-            return None;
-        }
         let identity = policies.devices.private_identity(protocol, account)?;
-        Some(Self {
-            network,
-            policies: policies.clone(),
-            identity,
-        })
+        Self::from_identity(network.cloned(), policies, &identity)
     }
 
     pub(crate) fn permitted(&self) -> bool {

@@ -476,9 +476,14 @@ impl ExtraListeners {
         if let Some(state) = server.admin_state() {
             *state.proxy_certificates.write() = self.certificates()?;
         }
-        self.serve_bound(server).await
+        self.serve_bound(server, wireguard::private_network::NetworkSlot::default())
+            .await
     }
-    async fn serve_bound(self, server: &ProxyServer) -> Result<()> {
+    async fn serve_bound(
+        self,
+        server: &ProxyServer,
+        private_network: wireguard::private_network::NetworkSlot,
+    ) -> Result<()> {
         let policies = server
             .admin_state()
             .map(|s| s.policies.clone())
@@ -518,14 +523,15 @@ impl ExtraListeners {
                 })
             })
         };
-        let private_network = self
-            .wireguard
-            .as_ref()
-            .and_then(|listener| listener.private_network());
-        if let Some(network) = &private_network {
-            // Seeds only if absent. Disabled never-enabled listener remains
-            // ordinary; once enabled/bound, namespace reservation is sticky.
-            network.initialize(&policies)?;
+        let mut _private_network_guard = None;
+        if let Some(wg) = &self.wireguard {
+            let wg_private = wg.private_network();
+            if let Some(network) = &wg_private {
+                // Seeds only if absent. Disabled never-enabled listener remains
+                // ordinary; once enabled/bound, namespace reservation is sticky.
+                network.initialize(&policies)?;
+            }
+            _private_network_guard = private_network.publish(wg_private);
         }
         let routes = |port| Routes {
             inspection: inspector(port),

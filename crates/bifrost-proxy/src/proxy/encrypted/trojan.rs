@@ -4,7 +4,7 @@ use super::{
     target as address,
     tunnels::wireguard::{
         bridge::{BridgeContext, BridgeDatagram, BridgePermit},
-        private_network::Network,
+        private_network::NetworkSlot,
     },
     UdpFlow,
 };
@@ -368,7 +368,7 @@ pub(crate) async fn serve(
     policies: Arc<bifrost_admin::policy::Center>,
     rules: Arc<dyn RulesResolver>,
     dns: Arc<crate::dns::DnsResolver>,
-    private_network: Option<Arc<Network>>,
+    private_network: NetworkSlot,
 ) -> io::Result<()> {
     let rules = routing::listener_rules(rules, "trojan://", &listener)?;
     policies
@@ -407,7 +407,8 @@ pub(crate) async fn serve(
                     let account=&accounts[index];
                     // The index came from the constant-time authenticated token
                     // lookup. Capture this generation once, before any route.
-                    let bridge=BridgeContext::capture(private_network.as_ref(), &policies, "trojan", account);
+                    let current_private_network = private_network.current();
+                    let bridge = BridgeContext::capture(current_private_network.as_ref(), &policies, "trojan", account);
                     super::device::run(account,async {
                     let mut tls=super::device::Meter(tls,account.connect(client));
                     if command==CONNECT&&super::device::feed(&target){
@@ -659,7 +660,7 @@ mod tests {
             Default::default(),
             Arc::new(crate::server::NoOpRulesResolver),
             Arc::new(crate::dns::DnsResolver::new(false)),
-            None,
+            NetworkSlot::default(),
         ));
         let connect = || async {
             let stream = TcpStream::connect(addr).await.unwrap();

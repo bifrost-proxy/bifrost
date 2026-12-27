@@ -30,7 +30,7 @@ pub(crate) struct Routes {
     pub(crate) rules: Arc<dyn RulesResolver>,
     pub(crate) dns: Arc<DnsResolver>,
     pub(crate) policies: Arc<bifrost_admin::policy::Center>,
-    pub(crate) private_network: Option<Arc<wireguard::private_network::Network>>,
+    pub(crate) private_network: wireguard::private_network::NetworkSlot,
 }
 #[derive(Clone)]
 struct Session {
@@ -40,7 +40,11 @@ struct Session {
     rules: Arc<dyn RulesResolver>,
     dns: Arc<DnsResolver>,
     client: SocketAddr,
-    private_bridge: Option<wireguard::bridge::BridgeContext>,
+    private_network: wireguard::private_network::NetworkSlot,
+    private_identity: Option<(
+        Arc<bifrost_admin::policy::Center>,
+        bifrost_admin::policy::devices::PrivateIdentity,
+    )>,
 }
 impl Routes {
     fn session(&self, protocol: &'static str, user: &str, client: SocketAddr) -> Session {
@@ -56,11 +60,21 @@ impl Routes {
             rules,
             dns: self.dns.clone(),
             client,
-            private_bridge: None,
+            private_network: self.private_network.clone(),
+            private_identity: None,
         }
     }
 }
 impl Session {
+    fn private_bridge(&self) -> Option<wireguard::bridge::BridgeContext> {
+        let (policies, identity) = self.private_identity.as_ref()?;
+        wireguard::bridge::BridgeContext::from_identity(
+            self.private_network.current(),
+            policies,
+            identity,
+        )
+    }
+
     fn set_source(&mut self, addr: SocketAddr) {
         self.client = addr;
         if let Some(peer) = &mut self.peer {
@@ -82,7 +96,7 @@ impl Session {
             return timeout(HANDSHAKE, self.feed.clone().serve(stream)).await?;
         }
         if self.rules.private_network_reserved() && routing::is_private_overlay_host(&dest.host()) {
-            let result = match &self.private_bridge {
+            let result = match self.private_bridge() {
                 Some(bridge) => bridge.connect_tcp(&dest).await,
                 None => Err(io::ErrorKind::PermissionDenied.into()),
             };
@@ -288,8 +302,7 @@ async fn relay<K: Copy>(
 ) -> io::Result<()> {
     if s.rules.private_network_reserved() && routing::is_private_overlay_host(&addr.host()) {
         let mut bridge = s
-            .private_bridge
-            .as_ref()
+            .private_bridge()
             .ok_or(io::ErrorKind::PermissionDenied)?
             .open_udp(&addr)?;
         let meter = s.peer.as_ref().map(|peer| {
