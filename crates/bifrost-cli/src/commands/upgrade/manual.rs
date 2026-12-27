@@ -1,5 +1,34 @@
 use super::{integrity::load_release_checksums, *};
 
+fn is_write_denied(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+    )
+}
+
+pub(super) fn install_error(target: &Path, error: BifrostError) -> BifrostError {
+    match error {
+        BifrostError::Io(e) if is_write_denied(&e) => BifrostError::Io(io::Error::new(
+            e.kind(),
+            format!(
+                "Cannot replace {}: {e}. The installation directory must be writable. Ask the installation owner to update Bifrost or use the original deployment method.",
+                target.display()
+            ),
+        )),
+        other => other,
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn check_install_directory(target: &Path) -> Result<(), BifrostError> {
+    // Atomic replacement needs a sibling file, even when the executable itself is writable.
+    let dir = target.parent().unwrap_or_else(|| Path::new("."));
+    tempfile::NamedTempFile::new_in(dir)
+        .and_then(|probe| probe.close())
+        .map_err(|e| install_error(target, BifrostError::Io(e)))
+}
+
 pub(super) fn upgrade_manual(
     target_path: &Path,
     version: &str,
@@ -68,15 +97,16 @@ pub(super) fn upgrade_manual_with_assets(
         Ok(UpgradeInstallOutcome::Installed) => !verify_binary(target_path),
         #[cfg(windows)]
         Ok(UpgradeInstallOutcome::DeferredWindows(_)) => false,
+        // A different libc cannot fix local access errors after preflight.
+        Err(BifrostError::Io(e)) if is_write_denied(e) => false,
         Err(_) => true,
     };
 
     let install_outcome = if needs_musl_fallback {
         if let Some(musl_target) = get_musl_fallback_triple(target) {
-            let reason = if install_result.is_err() {
-                "download/install failed"
-            } else {
-                "binary failed to run — likely a glibc version mismatch"
+            let reason = match &install_result {
+                Err(error) => format!("download/install failed: {error}"),
+                Ok(_) => "binary failed to run — likely a glibc version mismatch".to_owned(),
             };
             println!(
                 "{}",
@@ -256,6 +286,51 @@ mod tests {
                 stream.write_all(&archive).unwrap();
             });
             (base, handle)
+        }
+
+        #[test]
+        fn install_directory_probe_leaves_no_files_and_preserves_missing_directory_error() {
+            let tmp = tempfile::tempdir().unwrap();
+            let target = tmp.path().join("bifrost");
+            fs::write(&target, b"installed CLI").unwrap();
+            check_install_directory(&target).unwrap();
+            assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+            let missing = tmp.path().join("missing/bifrost");
+            let error = check_install_directory(&missing).unwrap_err();
+            assert!(matches!(error, BifrostError::Io(e) if e.kind() == io::ErrorKind::NotFound));
+            assert!(!missing.parent().unwrap().exists());
+        }
+
+        #[test]
+        fn manual_upgrade_preserves_late_permission_denial_instead_of_retrying_musl() {
+            let _guard = crate::commands::UPGRADE_ENV_LOCK.lock().unwrap();
+            let tmp = tempfile::tempdir().unwrap();
+            let target = tmp.path().join("bifrost");
+            fs::write(&target, b"installed CLI").unwrap();
+            check_install_directory(&target).unwrap();
+            // Simulate losing access between preflight and atomic replacement.
+            let (name, bytes) = fixture_archive(GNU, 0);
+            let assets = manifest(&name, &bytes);
+            fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o555)).unwrap();
+            if tempfile::NamedTempFile::new_in(tmp.path()).is_ok() {
+                // Privileged test runners can bypass directory mode bits.
+                fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+                return;
+            }
+            let (base, handle) = serve_archive(name, bytes);
+            let result =
+                upgrade_manual_with_assets(GNU, &target, FIXTURE_VERSION, &assets, &|_, _| {
+                    vec![base.clone()]
+                });
+            fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+            handle.join().unwrap();
+            let error = result.expect_err("the GNU install must fail");
+            assert!(
+                matches!(&error, BifrostError::Io(e) if e.kind() == io::ErrorKind::PermissionDenied)
+            );
+            assert!(error.to_string().contains(&target.display().to_string()));
+            assert_eq!(fs::read(&target).unwrap(), b"installed CLI");
+            assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
         }
 
         #[test]

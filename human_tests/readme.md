@@ -63,6 +63,7 @@
 | [cli-import-export.md](./cli-import-export.md) | CLI 导入导出与杂项 | 30 | export/import、metrics、sync、version-check、upgrade、completions、install-skill，含 version-check 空输出、upgrade 子进程超时不阻塞、显式 GitHub mirror 并行负载顺序稳定性、标准 `.agents/skills` + Claude 目标与旧 vendor target 拒绝回归，以及 version-check redirect 优先、HTML highlights 降级、独立资源 release 不污染 Bifrost Latest/upgrade 目标验证 |
 | [cli-upgrade-progress.md](./cli-upgrade-progress.md) | CLI / Desktop 升级进度流式展示 | 3 | CLI 本地 fixture 下载百分比/字节/速度、父 upgrade 实时转发 Desktop 子安装进度、stderr 实时可见且失败摘要保留 |
 | [windows-desktop-cli-upgrade.md](./windows-desktop-cli-upgrade.md) | Windows Desktop 与独立 CLI 自动升级 | 7 | Windows Desktop 等待 deferred helper 终态、替换 sharing violation 有界重试、无终端闪窗、helper 失败透传、GitHub API 限流时公开 Releases HTML fallback、本地目录 CLI/MSI 资产的 ARM64 VM 成功/失败回滚矩阵、machine-wide MSI 作用域/UAC/AppSearch 目录固定，以及本地全绿后才进入公开 Release 验收 |
+| [cli-upgrade-permissions.md](./cli-upgrade-permissions.md) | CLI 升级目录权限 | 1 | 手动安装目录不可写时提前退出，保留原程序并跳过 musl 重试 |
 | [cli-upgrade-install-source.md](./cli-upgrade-install-source.md) | CLI Upgrade 安装来源识别 | 6 | `update`/`upgrade` 等价别名，Homebrew/npm/pnpm/官方脚本/manual 来源矩阵，npm/pnpm 固定版本全局升级、升级后新二进制解析、失败不回退，以及 Bash/PowerShell script marker |
 | [upgrade-tls-trust.md](./upgrade-tls-trust.md) | Upgrade / Outbound TLS Trust | 12 | 区分镜像 TLS 传输和正式官方发布清单；分别检查受控 CA 兼容性，以及隔离的 `upgrade` 命令在清单缺失、摘要匹配和摘要不匹配时的行为，及真实 CLI 连续升级与断网恢复 |
 | [port-conflict-restart.md](./port-conflict-restart.md) | 端口冲突检测与自动重启 | 6 | 端口占用检测、进程信息显示、交互式终止确认、--yes 自动确认、PID 检测兼容性、非交互端口冲突早于系统代理摘要回归 |

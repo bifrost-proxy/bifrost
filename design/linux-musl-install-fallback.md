@@ -14,7 +14,7 @@ Debian 10 / RHEL 8 / 部分企业内网机器只有 glibc 2.28。这些机器直
 1. `install-binary.sh`：Linux glibc < 2.39 或无法可靠识别时选择 musl。
 2. `install-binary.ps1`：Windows 无关，跳过。
 3. `npm` 主包：`install.js`（安装阶段）与 `lib/platform.js`（运行时）共用同一份纯函数，避免安装期和运行期选择不同包；`ldd` 输出或 `/lib/ld-musl-*.so.1` loader 存在也可判定 musl。
-4. `bifrost upgrade`：手动 release 下载路径使用相同 glibc 阈值，GNU 下载或校验失败时保留二次 musl fallback。
+4. `bifrost upgrade`：手动 release 下载路径使用相同 glibc 阈值，GNU 下载或校验失败时保留二次 musl fallback。Unix 手动或脚本安装在下载升级包前，先在目标目录创建并删除临时文件。若目录不可写，提示安装路径和原部署方式。安装途中遇到权限拒绝或只读文件系统也直接返回原错误，跳过 musl 重试，保留现有二进制。
 
 Linux ARMv7 当前没有 musl artifact，继续走 `linux-arm-glibc`，不参与回退。
 
