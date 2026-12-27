@@ -30,6 +30,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
   CARGO_HTTP_MULTIPLEXING: "false"
   CARGO_HTTP_TIMEOUT: "120"
   CARGO_NET_RETRY: "10"
@@ -199,16 +200,22 @@ jobs:
           import subprocess
 
           repo = os.environ["GH_REPO"]
-          raw = subprocess.check_output(
-              [
-                  "gh",
-                  "api",
-                  f"repos/{repo}/actions/caches?per_page=100&sort=last_accessed_at&direction=asc",
-              ],
-              text=True,
-          )
-          data = json.loads(raw)
-          caches = data.get("actions_caches", [])
+          caches = []
+          for page in range(1, 6):
+              raw = subprocess.check_output(
+                  [
+                      "gh",
+                      "api",
+                      f"repos/{repo}/actions/caches?per_page=100&page={page}&sort=last_accessed_at&direction=asc",
+                  ],
+                  text=True,
+              )
+              batch = json.loads(raw).get("actions_caches", [])
+              if not batch:
+                  break
+              caches.extend(batch)
+              if len(batch) < 100:
+                  break
           cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
           try:
               usage_raw = subprocess.check_output(
@@ -218,11 +225,11 @@ jobs:
               total_bytes = int(json.loads(usage_raw).get("active_caches_size_in_bytes", 0))
           except Exception:
               total_bytes = sum(int(c.get("size_in_bytes", 0)) for c in caches)
-          target_bytes = 6 * 1024 * 1024 * 1024
+          target_bytes = 4 * 1024 * 1024 * 1024
           deleted = 0
 
           for cache in caches:
-              if deleted >= 50:
+              if deleted >= 150:
                   break
               ref = cache.get("ref") or ""
               if ref == "refs/heads/main" or ref.startswith("refs/tags/"):
@@ -276,12 +283,22 @@ jobs:
         run: pnpm install --frozen-lockfile
         working-directory: web
 
-      - name: Build frontend
-        run: pnpm run build
+      - name: Typecheck frontend once
+        run: pnpm exec tsc -b
         working-directory: web
 
-      - name: Build desktop frontend
-        run: pnpm --dir web run build:desktop
+      - name: Build web and desktop frontends in parallel
+        shell: bash
+        working-directory: web
+        run: |
+          pnpm run build:vite &
+          pid_web=$!
+          pnpm run build:desktop:vite &
+          pid_desktop=$!
+          rc=0
+          wait "$pid_web" || rc=$?
+          wait "$pid_desktop" || rc=$?
+          exit "$rc"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -418,6 +435,12 @@ jobs:
         run: cargo install cross --git https://github.com/cross-rs/cross
 
       - name: Cache cargo
+        # Keep a single root workspace entry (`. -> target`): Swatinem/rust-cache
+        # cleans each workspace.target sequentially against only that workspace's
+        # deps, so listing two workspaces against the same `target` dir would
+        # wipe CLI-only crates during the desktop cleanup pass. With aligned
+        # [profile.release] and lockfile versions, desktop reuses CLI deps from
+        # this cache while keeping saved cache archives compact under 10 GB.
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: rust-${{ matrix.target }}
@@ -440,7 +463,7 @@ jobs:
         # only bifrost-asr core metadata/capability code.
         if: matrix.target == 'aarch64-apple-darwin'
         shell: bash
-        run: bash scripts/ci/prepare-sherpa-onnx-archive.sh ${{ matrix.target }}
+        run: bash scripts/ci/prepare-sherpa-onnx-archive.sh ${{ matrix.target }} static --stage-link-dir
 
       - name: Build (native)
         if: ${{ !matrix.cross }}
@@ -467,8 +490,18 @@ jobs:
           cp README.md "dist/${ARCHIVE_NAME}/" 2>/dev/null || true
           cp LICENSE "dist/${ARCHIVE_NAME}/" 2>/dev/null || true
           cd dist
-          tar -czvf "${ARCHIVE_NAME}.tar.gz" "${ARCHIVE_NAME}"
-          tar -cJvf "${ARCHIVE_NAME}.tar.xz" "${ARCHIVE_NAME}"
+          tar -czf "${ARCHIVE_NAME}.tar.gz" "${ARCHIVE_NAME}" &
+          pid_gz=$!
+          if command -v xz >/dev/null 2>&1; then
+            (set -o pipefail; tar -cf - "${ARCHIVE_NAME}" | xz -T0 -c > "${ARCHIVE_NAME}.tar.xz") &
+          else
+            tar -cJf "${ARCHIVE_NAME}.tar.xz" "${ARCHIVE_NAME}" &
+          fi
+          pid_xz=$!
+          rc=0
+          wait "$pid_gz" || rc=$?
+          wait "$pid_xz" || rc=$?
+          exit "$rc"
 
       - name: Verify macOS CLI core package stays lightweight
         if: runner.os == 'macOS'
@@ -561,7 +594,7 @@ jobs:
           BIFROST_VERSION: ${{ needs.prepare.outputs.version }}
           APPLE_SIGNING_IDENTITY: ${{ env.APPLE_SIGNING_IDENTITY }}
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
-        run: pnpm exec tauri build --config desktop/src-tauri/tauri.conf.json --target ${{ matrix.target }}
+        run: pnpm exec tauri build --config desktop/src-tauri/tauri.conf.json --target ${{ matrix.target }} --bundles msi
 
       - name: Build macOS desktop app bundle
         if: runner.os == 'macOS'
