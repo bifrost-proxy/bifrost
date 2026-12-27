@@ -129,6 +129,7 @@ export interface Device {
   up: number;
   down: number;
   private_ip?: string | null;
+  private_device_id?: string | null;
   wireguard_status?: {
     online: boolean;
     last: number | null;

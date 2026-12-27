@@ -265,3 +265,15 @@ request, separately handshake re-establishment. Publish P50/P95/P99,
 sample size, raw failures/timeouts, CPU/RSS and packet/flow drops. Track
 sleep and network transition, plus real WAN distinct from CI loopback.
 Green CI or two configured gateways is not proof of WAN reliability.
+
+## Fencing implementation checkpoint
+
+The local authority/fence Rust module is currently included under test
+configuration only. Its deterministic tests validate immutable network
+metadata, lease owner/epoch and snapshot revision, bounded monotonic expiry,
+credential-generation changes, exact pair-bound delivery stamps, failure
+and recovery. This is an implementation prerequisite, not a production HA
+mode. Cluster operation still needs a concrete shared transactional
+authority and verified data-plane integration, and a real two-gateway
+partition/failover fixture. No cluster configuration may be advertised as
+usable at this point.

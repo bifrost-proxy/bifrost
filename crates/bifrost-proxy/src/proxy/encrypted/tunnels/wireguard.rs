@@ -8,7 +8,9 @@ use boringtun::{
 };
 use futures_util::{SinkExt, StreamExt};
 use netstack_smoltcp::StackBuilder;
-mod private_network;
+pub(crate) mod bridge;
+mod bridge_transport;
+pub(crate) mod private_network;
 mod tcp;
 use shadowsocks::relay::socks5::Address;
 use std::{
@@ -96,6 +98,10 @@ fn key(value: &str) -> io::Result<[u8; 32]> {
     Ok(key)
 }
 impl Listener {
+    pub(crate) fn private_network(&self) -> Option<Arc<private_network::Network>> {
+        self.private_network.clone()
+    }
+
     pub(crate) fn local_addr(&self) -> io::Result<std::net::SocketAddr> {
         self.socket.local_addr()
     }
@@ -503,7 +509,8 @@ async fn datagrams(udp: netstack_smoltcp::UdpSocket, mut s: Session) -> io::Resu
                 s.set_source(src);
                 flows.forward(&s, src, Address::SocketAddress(dst), data);
             }
-            Some((src, (Address::SocketAddress(dst), data))) = flows.rx.recv() => {
+            Some((src, (Address::SocketAddress(dst), data, permit))) = flows.rx.recv() => {
+                if permit.as_ref().is_some_and(|permit| !permit.permitted()) { continue; }
                 writer.send((data, dst, src)).await?;
             }
         }
@@ -648,21 +655,25 @@ mod udp_tunnel_tests {
     async fn private_network_real_peers_acl_and_proxy_isolation() {
         timeout(Duration::from_secs(12), async {
             let dir = tempfile::tempdir().unwrap();
-            let rows = [(MESH_A, A, [41;32]), (MESH_B, B, [42;32]), (MESH_C, C, [43;32])]
+            let proxy_id = "00000000-0000-0000-0000-000000000004";
+            let mut rows = [(MESH_A, A, [41;32]), (MESH_B, B, [42;32]), (MESH_C, C, [43;32])]
                 .into_iter().map(|(id, ip, key)| {
                     (id.to_owned(), serde_json::json!({"protocol":"wireguard","name":id,"target":"auto",
                         "enabled":true,"secret":STANDARD.encode(key),"feed_secret":null,
                         "address":std::net::Ipv4Addr::from(ip).to_string()}))
                 }).collect::<serde_json::Map<_,_>>();
-            std::fs::write(dir.path().join("devices.json"), serde_json::to_vec(&serde_json::json!({"revision":1,"rows":rows})).unwrap()).unwrap();
+            rows.insert(proxy_id.into(), serde_json::json!({"protocol":"hysteria2","name":"bridge-source","target":"auto","enabled":true,"secret":"fixture-only","feed_secret":null,"address":null}));
+            std::fs::write(dir.path().join("devices.json"), serde_json::to_vec(&serde_json::json!({"revision":1,"rows":rows,"private_bindings":{(proxy_id):MESH_A}})).unwrap()).unwrap();
             let policies = Arc::new(bifrost_admin::policy::Center::open(dir.path()));
+            policies.devices.attach("hysteria2", 45678, bifrost_admin::policy::devices::Endpoint::Tls { name:"fixture".into(), ca:"fixture".into() }, vec![]);
             let config = serde_json::json!({"rules":[{"from":MESH_A,"to":MESH_B,"tcp":[7455],"udp":[7455]}]}).to_string();
             let read = |key: &str| {
                 if key == "BIFROST_WIREGUARD_PRIVATE_NETWORK_ACL" { Some(config.clone()) } else { creds(key) }
             };
             let server = Listener::bind("127.0.0.1:0".parse().unwrap(), &read).await.unwrap();
+            let private_network = server.private_network().unwrap();
             let addr = server.local_addr().unwrap();
-            let routes = Routes { inspection:None, rules:Arc::new(NoOpRulesResolver), dns:Arc::default(), policies:policies.clone() };
+            let routes = Routes { inspection:None, rules:Arc::new(NoOpRulesResolver), dns:Arc::default(), policies:policies.clone(), private_network:None };
             let task = tokio::spawn(server.serve(routes));
             let mut a = Client::pair(addr, [41;32], 3).await;
             let account = policies.devices.accounts("wireguard").into_iter().find(|account| account.id == MESH_A).unwrap();
@@ -737,6 +748,78 @@ mod udp_tunnel_tests {
             let response = Message::from_vec(&reply[28..]).unwrap();
             assert_eq!(response.metadata.response_code, ResponseCode::NXDomain);
             assert!(response.answers.is_empty());
+            query.queries[0].set_query_type(RecordType::AAAA);
+            a.send(&udp_packet(A, [10,77,0,1], 33000, 53, &query.to_vec().unwrap())).await;
+            let reply = a.recv().await;
+            let response = Message::from_vec(&reply[28..]).unwrap();
+            assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+            assert!(response.answers.is_empty());
+            query.queries[0].set_query_class(hickory_resolver::proto::rr::DNSClass::CH);
+            a.send(&udp_packet(A, [10,77,0,1], 33000, 53, &query.to_vec().unwrap())).await;
+            let response = Message::from_vec(&a.recv().await[28..]).unwrap();
+            assert_eq!(response.metadata.response_code, ResponseCode::Refused);
+            a.send(&udp_packet(A, [10,77,0,1], 33000, 53, b"invalid-dns")).await;
+            assert!(timeout(Duration::from_millis(120), a.recv()).await.is_err());
+            c.send(&udp_packet(A, [10,77,0,1], 33000, 53, &bytes)).await;
+            assert!(timeout(Duration::from_millis(120), c.recv()).await.is_err());
+
+            // The private bridge uses a canonical authenticated proxy identity
+            // and the live real WireGuard target, never a host OS socket.
+            let proxy = policies.devices.accounts("hysteria2").into_iter().find(|account| account.id == proxy_id).unwrap();
+            let bridge = super::bridge::BridgeContext::capture(Some(&private_network), &policies, "hysteria2", &proxy).unwrap();
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let addr = Address::SocketAddress(SocketAddr::from((B, 7455)));
+            let denied = Address::SocketAddress(SocketAddr::from((B, 7456)));
+            assert!(bridge.open_udp(&denied).is_err());
+            let mut udp = bridge.open_udp(&addr).unwrap();
+            assert!(udp.send(b"bridge request".to_vec()));
+            let packet = b.recv().await;
+            assert_eq!(&packet[12..16], &[10,77,0,1]);
+            assert_eq!(&packet[16..20], &B);
+            let port = u16::from_be_bytes([packet[20], packet[21]]);
+            assert!(port >= 49152);
+            assert!(packet.ends_with(b"bridge request"));
+            b.send(&udp_packet(B, [10,77,0,1], 7455, port, b"bridge response")).await;
+            assert_eq!(udp.recv().await.unwrap(), b"bridge response");
+            drop(udp);
+
+            // Establish one real smoltcp TCP client through the same gateway.
+            // The BoringTun target's fixture answers SYN and echoes payload.
+            let connect = bridge.connect_tcp(&addr);
+            tokio::pin!(connect);
+            let syn = tokio::select! {
+                result = &mut connect => panic!("unexpected pre-SYN connection state: {}", result.is_ok()),
+                packet = b.recv() => packet,
+            };
+            assert_eq!(syn[9], 6);
+            assert_eq!(&syn[12..16], &[10,77,0,1]);
+            let sport = u16::from_be_bytes([syn[20], syn[21]]);
+            let sequence = u32::from_be_bytes(syn[24..28].try_into().unwrap());
+            let peer_sequence = 915000u32;
+            let mut synack = Vec::new();
+            PacketBuilder::ipv4(B, [10,77,0,1], 64)
+                .tcp(7455, sport, peer_sequence, 32768).syn().ack(sequence.wrapping_add(1))
+                .write(&mut synack, &[]).unwrap();
+            b.send(&synack).await;
+            let mut app = connect.await.unwrap();
+            app.write_all(b"private-tcp").await.unwrap();
+            let payload = loop {
+                let packet = b.recv().await;
+                let offset = 20 + (packet[32] >> 4) as usize * 4;
+                if packet.len() > offset { break packet; }
+            };
+            let offset = 20 + (payload[32] >> 4) as usize * 4;
+            assert_eq!(&payload[offset..], b"private-tcp");
+            let seq = u32::from_be_bytes(payload[24..28].try_into().unwrap());
+            let mut reply = Vec::new();
+            PacketBuilder::ipv4(B, [10,77,0,1], 64)
+                .tcp(7455, sport, peer_sequence.wrapping_add(1), 32768).ack(seq.wrapping_add(11))
+                .write(&mut reply, b"private-reply").unwrap();
+            b.send(&reply).await;
+            let mut answer = [0;13];
+            app.read_exact(&mut answer).await.unwrap();
+            assert_eq!(&answer, b"private-reply");
+            drop(app);
 
             // Ordinary internet destinations are still handled by the proxy.
             let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -766,6 +849,7 @@ mod udp_tunnel_tests {
                 rules: Arc::new(NoOpRulesResolver),
                 dns: Arc::default(),
                 policies: Arc::default(),
+                private_network: None,
             };
             let task = tokio::spawn(server.serve(routes));
             let mut client = Tunn::new(

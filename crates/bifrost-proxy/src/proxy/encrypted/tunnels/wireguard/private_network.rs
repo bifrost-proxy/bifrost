@@ -1,6 +1,14 @@
 //! Opt-in, IPv4-only device network. Never send private destinations into the
 //! internet proxy; authorization is tied to managed account identities, not IPs.
+// The fence is exercised independently until a real shared authority is
+// connected to the runtime. Single-gateway operation does not claim HA.
+#[cfg(test)]
+mod authority;
+mod bridge_registry;
+#[cfg(test)]
+mod etcd;
 use bifrost_admin::policy::{devices::Account, Center};
+pub(crate) use bridge_registry::{BridgeProtocol, BridgeRegistration};
 use parking_lot::Mutex;
 use serde::Deserialize;
 use std::{
@@ -33,6 +41,11 @@ struct Rule {
 #[serde(deny_unknown_fields)]
 struct Config {
     rules: Vec<Rule>,
+    #[serde(default = "default_dns_rate")]
+    dns_queries_per_second: u16,
+}
+fn default_dns_rate() -> u16 {
+    64
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -190,17 +203,31 @@ struct State {
     next: u64,
     online: HashMap<Ipv4Addr, Online>,
     flows: HashMap<Tuple, Flow>,
+    dns_limits: HashMap<String, (Instant, u16)>,
+    bridge: bridge_registry::BridgeState,
+}
+
+enum ForwardOrigin {
+    Wireguard {
+        source: Account,
+        source_ip: Ipv4Addr,
+        source_generation: u64,
+        target_generation: u64,
+    },
+    Bridge {
+        port: u16,
+        generation: u64,
+    },
 }
 
 pub(super) struct Forwarded {
     pub(super) bytes: Vec<u8>,
-    source: Account,
-    source_ip: Ipv4Addr,
-    generation: u64,
+    origin: ForwardOrigin,
 }
 
-pub(super) struct Network {
+pub(crate) struct Network {
     rules: Vec<Rule>,
+    dns_rate: u16,
     state: Mutex<State>,
 }
 
@@ -223,6 +250,7 @@ impl Drop for Registration {
         state
             .flows
             .retain(|_, f| f.from != self.generation && f.to != self.generation);
+        state.bridge.retire_target(self.generation);
     }
 }
 
@@ -232,7 +260,9 @@ impl Network {
             return Err(super::invalid());
         }
         let config: Config = serde_json::from_str(json).map_err(|_| super::invalid())?;
-        if config.rules.len() > MAX_RULES
+        if config.dns_queries_per_second == 0
+            || config.dns_queries_per_second > 1024
+            || config.rules.len() > MAX_RULES
             || config.rules.iter().any(|r| {
                 uuid::Uuid::parse_str(&r.from).is_err()
                     || uuid::Uuid::parse_str(&r.to).is_err()
@@ -247,6 +277,7 @@ impl Network {
         }
         Ok(Arc::new(Self {
             rules: config.rules,
+            dns_rate: config.dns_queries_per_second,
             state: Mutex::default(),
         }))
     }
@@ -269,6 +300,7 @@ impl Network {
             state
                 .flows
                 .retain(|_, flow| flow.from != old && flow.to != old);
+            state.bridge.retire_target(old);
         }
         state.next = state.next.checked_add(1)?;
         let generation = state.next;
@@ -300,10 +332,6 @@ impl Network {
         packet: &[u8],
         policies: &Center,
     ) -> Option<Vec<u8>> {
-        use hickory_resolver::proto::{
-            op::{Message, MessageType, OpCode, ResponseCode},
-            rr::{rdata::A, DNSClass, RData, Record, RecordType},
-        };
         let parsed = parse(packet)?;
         let t = parsed.tuple;
         if t.dst != Ipv4Addr::new(10, 77, 0, 1)
@@ -321,7 +349,64 @@ impl Network {
         {
             return None;
         }
-        let request = Message::from_vec(&packet[28..]).ok()?;
+        let payload = self.private_dns_payload(&source.id, &packet[28..], policies)?;
+        if source.is_revoked() {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        etherparse::PacketBuilder::ipv4(t.dst.octets(), t.src.octets(), 64)
+            .udp(t.dport, t.sport)
+            .write(&mut bytes, &payload)
+            .ok()?;
+        Some(bytes)
+    }
+
+    /// Caller must have already authenticated and validated the canonical
+    /// identity. DNS visibility never grants a destination port.
+    pub(super) fn private_dns_payload(
+        &self,
+        canonical_id: &str,
+        query_bytes: &[u8],
+        policies: &Center,
+    ) -> Option<Vec<u8>> {
+        use hickory_resolver::proto::{
+            op::{Message, MessageType, OpCode, ResponseCode},
+            rr::{rdata::A, DNSClass, RData, Record, RecordType},
+        };
+        if query_bytes.len() > 512
+            || policies.view().broken
+            || policies
+                .devices
+                .target("wireguard", canonical_id)
+                .as_deref()
+                .is_none_or(|target| target == "deny")
+        {
+            return None;
+        }
+        {
+            let now = Instant::now();
+            let mut state = self.state.lock();
+            if !state.dns_limits.contains_key(canonical_id) {
+                state.dns_limits.retain(|_, (last, _)| {
+                    now.saturating_duration_since(*last) < Duration::from_secs(60)
+                });
+                if state.dns_limits.len() >= 1024 {
+                    return None;
+                }
+            }
+            let limit = state
+                .dns_limits
+                .entry(canonical_id.to_owned())
+                .or_insert((now, 0));
+            if now.saturating_duration_since(limit.0) >= Duration::from_secs(1) {
+                *limit = (now, 0);
+            }
+            if limit.1 >= self.dns_rate {
+                return None;
+            }
+            limit.1 += 1;
+        }
+        let request = Message::from_vec(query_bytes).ok()?;
         if request.metadata.message_type != MessageType::Query
             || request.metadata.op_code != OpCode::Query
             || request.queries.len() != 1
@@ -338,11 +423,11 @@ impl Network {
         let target = label
             .and_then(|label| policies.devices.private_dns_lookup(label))
             .filter(|(id, _)| {
-                id == &source.id
+                id == canonical_id
                     || self
                         .rules
                         .iter()
-                        .any(|rule| rule.from == source.id && rule.to == *id)
+                        .any(|rule| rule.from == canonical_id && rule.to == *id)
             });
         let mut response = Message::response(request.metadata.id, request.metadata.op_code);
         response.metadata.authoritative = true;
@@ -362,15 +447,10 @@ impl Network {
             response.metadata.response_code = ResponseCode::NXDomain;
         }
         let payload = response.to_vec().ok()?;
-        if payload.len() > 512 || source.is_revoked() {
+        if payload.len() > 512 {
             return None;
         }
-        let mut bytes = Vec::new();
-        etherparse::PacketBuilder::ipv4(t.dst.octets(), t.src.octets(), 64)
-            .udp(t.dport, t.sport)
-            .write(&mut bytes, &payload)
-            .ok()?;
-        Some(bytes)
+        Some(payload)
     }
 
     /// Return true for *all* private destinations, including denied, offline,
@@ -387,6 +467,12 @@ impl Network {
         };
         let t = parsed.tuple;
         if source.is_revoked() || source.address != Some(t.src.into()) || t.src == t.dst {
+            return true;
+        }
+        if t.dst == bridge_registry::GATEWAY {
+            // The gateway IP is a terminal private namespace, not an ordinary
+            // proxy target. DNS replies are handled separately before consume.
+            self.bridge_response(source, packet, &parsed, policies);
             return true;
         }
         let now = Instant::now();
@@ -460,9 +546,12 @@ impl Network {
         if sender
             .try_send(Forwarded {
                 bytes,
-                source: source.clone(),
-                source_ip: t.src,
-                generation: from_generation,
+                origin: ForwardOrigin::Wireguard {
+                    source: source.clone(),
+                    source_ip: t.src,
+                    source_generation: from_generation,
+                    target_generation: to_generation,
+                },
             })
             .is_ok()
         {
@@ -498,27 +587,48 @@ impl Network {
         packet: &Forwarded,
         policies: &Center,
     ) -> bool {
-        if dest.is_revoked()
-            || packet.source.is_revoked()
-            || policies.view().broken
-            || policies
-                .devices
-                .target("wireguard", &dest.id)
-                .as_deref()
-                .is_none_or(|target| target == "deny")
-            || policies
-                .devices
-                .target("wireguard", &packet.source.id)
-                .as_deref()
-                .is_none_or(|target| target == "deny")
-        {
+        if dest.is_revoked() || policies.view().broken {
             return false;
         }
-        self.state
-            .lock()
-            .online
-            .get(&packet.source_ip)
-            .is_some_and(|p| p.generation == packet.generation && !p.account.is_revoked())
+        match &packet.origin {
+            ForwardOrigin::Bridge { port, generation } => {
+                self.bridge_still_allowed(dest, &packet.bytes, *port, *generation, policies)
+            }
+            ForwardOrigin::Wireguard {
+                source,
+                source_ip,
+                source_generation,
+                target_generation,
+            } => {
+                if source.is_revoked()
+                    || policies
+                        .devices
+                        .target("wireguard", &dest.id)
+                        .as_deref()
+                        .is_none_or(|target| target == "deny")
+                    || policies
+                        .devices
+                        .target("wireguard", &source.id)
+                        .as_deref()
+                        .is_none_or(|target| target == "deny")
+                {
+                    return false;
+                }
+                let Some(ip) = dest.address.and_then(managed) else {
+                    return false;
+                };
+                let state = self.state.lock();
+                state
+                    .online
+                    .get(source_ip)
+                    .is_some_and(|p| p.generation == *source_generation && !p.account.is_revoked())
+                    && state.online.get(&ip).is_some_and(|p| {
+                        p.generation == *target_generation
+                            && p.account.id == dest.id
+                            && !p.account.is_revoked()
+                    })
+            }
+        }
     }
 }
 

@@ -93,7 +93,19 @@ pub(super) fn profile(
     host: &str,
     tuic: Option<&Listener>,
 ) -> Result<Value, String> {
-    profile_with_private(id, r, l, host, tuic, None)
+    profile_inner(id, r, l, host, tuic, None, false)
+}
+
+/// A proxy-only profile uses the authenticated gateway for private
+/// destinations. The server enforces the explicit canonical identity
+/// binding and ACL; it does not grant the client an L3 receiving address.
+pub(super) fn profile_bound_private(
+    id: &str,
+    r: &Record,
+    l: &Listener,
+    host: &str,
+) -> Result<Value, String> {
+    profile_inner(id, r, l, host, None, None, true)
 }
 
 /// A single sing-box TUN with independent internet and private-plane credentials.
@@ -105,6 +117,18 @@ pub(super) fn profile_with_private(
     host: &str,
     tuic: Option<&Listener>,
     private: Option<(&str, &Record, &Listener)>,
+) -> Result<Value, String> {
+    profile_inner(id, r, l, host, tuic, private, false)
+}
+
+fn profile_inner(
+    id: &str,
+    r: &Record,
+    l: &Listener,
+    host: &str,
+    tuic: Option<&Listener>,
+    private: Option<(&str, &Record, &Listener)>,
+    proxy_private: bool,
 ) -> Result<Value, String> {
     let host = host.trim();
     if !host_valid(host) && host.parse::<IpAddr>().is_err()
@@ -191,6 +215,12 @@ pub(super) fn profile_with_private(
                 "allowed_ips":["10.77.0.0/24"],"persistent_keepalive_interval":25}]
         }]);
         private_routes(&mut config, "private-network");
+    }
+    if proxy_private {
+        if !matches!(r.protocol.as_str(), "tuic" | "hysteria2" | "trojan" | "ss") {
+            return Err("Unsupported private proxy account".into());
+        }
+        private_routes(&mut config, "gateway");
     }
     config["outbounds"].as_array_mut().unwrap().push(out);
     config["route"]["rule_set"]=json!(["gateway","local","tcp","fakeip","ipv4"].map(|rule|json!({

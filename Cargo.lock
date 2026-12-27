@@ -803,6 +803,7 @@ dependencies = [
  "tokio-util",
  "tower",
  "tracing",
+ "ureq",
  "url",
  "urlencoding",
  "uuid",

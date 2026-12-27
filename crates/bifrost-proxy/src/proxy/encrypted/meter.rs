@@ -10,19 +10,19 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-pub(super) struct Stream {
-    inner: ProxyStream,
+pub(super) struct Stream<T = ProxyStream> {
+    inner: T,
     meter: Option<Meter>,
 }
-impl Stream {
-    pub(super) fn new(inner: ProxyStream, peer: Option<&Peer>, host: &str, port: u16) -> Self {
+impl<T> Stream<T> {
+    pub(super) fn new(inner: T, peer: Option<&Peer>, host: &str, port: u16) -> Self {
         Self {
             inner,
             meter: peer.map(|p| p.flow(host, bifrost_admin::usage::Transport::Tcp(port))),
         }
     }
 }
-impl AsyncRead for Stream {
+impl<T: AsyncRead + Unpin> AsyncRead for Stream<T> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -36,7 +36,7 @@ impl AsyncRead for Stream {
         result
     }
 }
-impl AsyncWrite for Stream {
+impl<T: AsyncWrite + Unpin> AsyncWrite for Stream<T> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,

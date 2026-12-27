@@ -4,11 +4,15 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use std::{
     collections::BTreeMap,
     net::{IpAddr, SocketAddr},
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     time::{Duration, Instant},
 };
 use tokio::sync::watch;
 mod export;
+mod private_ha;
+mod private_identity;
+pub use private_ha::{PrivateHaGuard, PrivateHaProjection, PrivateHaRow};
+pub use private_identity::PrivateIdentity;
 
 #[derive(Default)]
 struct Traffic {
@@ -195,6 +199,7 @@ pub enum Endpoint {
     ReadOnly,
 }
 struct Listener {
+    epoch: watch::Sender<bool>,
     port: u16,
     endpoint: Endpoint,
     bootstrap: Vec<Account>,
@@ -269,6 +274,14 @@ struct Record {
 struct Store {
     revision: u64,
     rows: BTreeMap<String, Record>,
+    // Explicit administrator-owned credential UUID -> canonical WireGuard
+    // device UUID. An existing device database has no cross-protocol grants.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    private_bindings: BTreeMap<String, String>,
+    // Old exported proxy-only profiles must never dial the host LAN after
+    // an identity is unbound or the listener is disabled and restarted.
+    #[serde(default)]
+    private_namespace_reserved: bool,
 }
 #[derive(Default)]
 struct State {
@@ -281,6 +294,9 @@ struct State {
 pub struct Devices {
     state: RwLock<State>,
     changes: watch::Sender<u64>,
+    // Latch the reserved private namespace until process restart. Losing
+    // the WireGuard listener must not cause ordinary proxy fallback.
+    private_network_reserved: AtomicBool,
 }
 impl Devices {
     pub(super) fn open(dir: &Path) -> Self {
@@ -293,6 +309,9 @@ impl Devices {
                 .and_then(|b| serde_json::from_slice::<Store>(&b).ok())
             {
                 Some(store) => {
+                    if store.private_namespace_reserved || !store.private_bindings.is_empty() {
+                        devices.reserve_private_network();
+                    }
                     for (id, r) in &store.rows {
                         state.accounts.insert(
                             id.clone(),
@@ -314,21 +333,46 @@ impl Devices {
         endpoint: Endpoint,
         users: Vec<(String, String)>,
     ) {
+        if matches!(
+            &endpoint,
+            Endpoint::Wireguard {
+                private_network: true,
+                ..
+            }
+        ) {
+            self.private_network_reserved.store(true, Relaxed);
+        }
         let bootstrap = users
             .into_iter()
             .map(|(id, s)| Account::new(id, s, None))
             .collect();
-        self.state.write().listeners.insert(
+        let mut state = self.state.write();
+        if let Some(old) = state.listeners.insert(
             protocol.into(),
             Listener {
+                epoch: watch::channel(false).0,
                 port,
                 endpoint,
                 bootstrap,
             },
-        );
+        ) {
+            old.epoch.send_replace(true);
+        }
     }
+    /// Reserve before encrypted listeners start accepting requests. This is
+    /// intentionally one-way for the lifetime of this Devices instance.
+    pub fn reserve_private_network(&self) {
+        self.private_network_reserved.store(true, Relaxed);
+    }
+
+    pub fn private_network_reserved(&self) -> bool {
+        self.private_network_reserved.load(Relaxed)
+    }
+
     pub fn detach(&self, protocol: &str) {
-        self.state.write().listeners.remove(protocol);
+        if let Some(old) = self.state.write().listeners.remove(protocol) {
+            old.epoch.send_replace(true);
+        }
     }
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.changes.subscribe()
@@ -403,7 +447,16 @@ impl Devices {
             let IpAddr::V4(ip) = record.address? else {
                 return None;
             };
-            if ip.octets()[..3] != [10, 77, 0] || !(2..=254).contains(&ip.octets()[3]) {
+            if ip.octets()[..3] != [10, 77, 0]
+                || !(2..=254).contains(&ip.octets()[3])
+                || state
+                    .store
+                    .rows
+                    .values()
+                    .filter(|row| row.address == Some(ip.into()))
+                    .count()
+                    != 1
+            {
                 return None;
             }
             let stable = label
@@ -453,6 +506,13 @@ enum Command {
         id: String,
     },
     Delete {
+        id: String,
+    },
+    BindPrivate {
+        id: String,
+        private_id: String,
+    },
+    UnbindPrivate {
         id: String,
     },
     ExportStartup {
@@ -545,7 +605,7 @@ impl State {
                     (ip, last, t.active.load(Relaxed) > 0)
                 }
             };
-            rows.push(json!({"id":a.id,"protocol":protocol,"name":name,"managed":managed,"target":target,"enabled":enabled,"available":available,"export_blocked":export_blocked,"ip":ip,"last":last,"online":online,"up":t.up.load(Relaxed),"down":t.down.load(Relaxed),"private_ip":a.address,"wireguard_status":wg}));
+            rows.push(json!({"id":a.id,"protocol":protocol,"name":name,"managed":managed,"target":target,"enabled":enabled,"available":available,"export_blocked":export_blocked,"ip":ip,"last":last,"online":online,"up":t.up.load(Relaxed),"down":t.down.load(Relaxed),"private_ip":a.address,"wireguard_status":wg,"private_device_id":if managed { self.store.private_bindings.get(&a.id) } else { None }}));
         };
         for (p, l) in &self.listeners {
             listeners.push(
@@ -668,6 +728,24 @@ impl Center {
             }
             Command::Delete { id } => {
                 next.rows.remove(&id).ok_or("Unknown device")?;
+                // Never transfer a stale grant to a replacement at the same
+                // address or with the same display name.
+                next.private_bindings.remove(&id);
+                next.private_bindings.retain(|_, device| device != &id);
+                id
+            }
+            Command::BindPrivate { id, private_id } => {
+                state.check_private_binding(&id, &private_id)?;
+                refresh = next.private_bindings.get(&id) != Some(&private_id);
+                next.private_bindings.insert(id.clone(), private_id);
+                next.private_namespace_reserved = true;
+                id
+            }
+            Command::UnbindPrivate { id } => {
+                state.check_private_source(&id)?;
+                // Unbinding remains possible while the listener/device is
+                // unavailable. Refreshing the credential revokes old sessions.
+                refresh = next.private_bindings.remove(&id).is_some();
                 id
             }
             Command::ExportStartup { protocol, id, host } => {
@@ -736,6 +814,10 @@ impl Center {
                 if !r.enabled || l.has_startup(&id) || !l.accepts(r) {
                     return Err("Device unavailable".into());
                 }
+                if let Some(private_id) = state.store.private_bindings.get(&id) {
+                    state.check_private_binding(&id, private_id)?;
+                    return export::profile_bound_private(&id, r, l, &host);
+                }
                 return export::profile(&id, r, l, &host, state.listeners.get("tuic"));
             }
         };
@@ -767,6 +849,9 @@ impl Center {
             if let Some(a) = old {
                 a.revoked.send_replace(true);
             }
+        }
+        if next.private_namespace_reserved {
+            self.devices.reserve_private_network();
         }
         state.store = next;
         self.devices.changes.send_replace(state.store.revision);

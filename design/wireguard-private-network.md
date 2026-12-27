@@ -89,3 +89,23 @@ and tests. Replicating an independent gateway without authoritative identity
 and policy state is not HA. Real SFM/SFI, system interface inbound service
 reachability, multi-gateway failover, hot ACL updates, and all-protocol
 private destination containment remain acceptance requirements.
+
+Reserved namespace containment: authenticated encrypted ingress now checks
+the private IPv4 pool (including mapped IPv6) and private DNS suffix before
+normal encrypted routing or sniffing, after host rewrite, and before local
+direct dialing of resolved addresses. The reservation latches until process
+restart if the WG listener is lost. This rejects unbridged requests; it
+does not turn HY2/TUIC/Trojan/SS client credentials into overlay identities.
+The remaining unified policy enforcement must cover inspection paths,
+ordinary HTTP/SOCKS ingress and upstream gateway resolution as applicable;
+none of these should be claimed cross-protocol bridge support.
+
+An explicit revisioned private-identity association now links a managed
+proxy credential UUID to a managed WireGuard device UUID. It is never
+inferred from the display name, a supplied IP, or a rules-only TUIC
+credential. Old databases migrate with no bindings. Listener and credential
+generation checks invalidate tokens on detach, rebind, enable/disable,
+rotation or deletion; identity association is not a port ACL. The
+production cross-protocol TCP/UDP transport must use these tokens and
+recheck both endpoints at delivery. The association alone does not make
+a proxy-only client a reachable private host.

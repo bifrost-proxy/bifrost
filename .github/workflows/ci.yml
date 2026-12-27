@@ -527,6 +527,19 @@ jobs:
           BIFROST_BIN: ${{ github.workspace }}/target/debug/bifrost
           SKIP_BUILD: "true"
         run: bash e2e-tests/tests/test_im_gateway_live_model_switch.sh
+      - name: Verify isolated real etcd private HA authority
+        shell: bash
+        env:
+          BIFROST_HA_TEST_USE_NEXTEST: "1"
+        run: |
+          set -euo pipefail
+          mkdir -p target/interop
+          asset="etcd-v3.7.5-linux-amd64.tar.gz"
+          curl --fail --location --retry 3 --max-time 120 -o "target/interop/$asset" "https://github.com/etcd-io/etcd/releases/download/v3.7.5/$asset"
+          echo "c94423a71b2fd7ce4f291968ae7d7bc76194ee16b99d2d8a83001f25f64712b4  target/interop/$asset" | sha256sum -c -
+          tar -xzf "target/interop/$asset" -C target/interop
+          export PATH="$PWD/target/interop/etcd-v3.7.5-linux-amd64:$PATH"
+          bash e2e-tests/tests/test_private_etcd_authority.sh
 
   coverage:
     name: Coverage (Unit + Proxy E2E) & 90% Gate
@@ -706,7 +719,9 @@ jobs:
         env:
           BIFROST_BIN: ${{ github.workspace }}/target/release/bifrost
           SING_BOX_BIN: ${{ github.workspace }}/target/interop/sing-box-1.14.11-linux-amd64/sing-box
-        run: python3 e2e-tests/tests/test_policy_devices.py
+        run: |
+          python3 e2e-tests/tests/test_policy_devices.py
+          python3 e2e-tests/tests/test_private_cross_protocol.py
 
   e2e-rules:
     name: E2E Rules (Linux)

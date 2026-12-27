@@ -368,6 +368,32 @@ impl Center {
     pub fn view(&self) -> Arc<View> {
         self.current.read().clone()
     }
+
+    /// Capture policy revision and credential-free device projection while
+    /// the policy view is stable. No upstream or device secret material.
+    pub fn private_ha_projection(&self) -> Option<(u64, devices::PrivateHaProjection)> {
+        let view = self.current.read();
+        if view.broken {
+            return None;
+        }
+        Some((view.revision, self.devices.private_ha_projection()?))
+    }
+
+    /// Short synchronous send gate. Do not re-enter policy/device locks
+    /// or await in action; the local mutation cannot interleave with it.
+    pub fn with_private_ha_guard<R>(
+        &self,
+        policy_revision: u64,
+        device: &devices::PrivateHaGuard,
+        action: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let view = self.current.read();
+        if view.broken || view.revision != policy_revision {
+            return None;
+        }
+        self.devices.with_private_ha_guard(device, action)
+    }
+
     fn publish(&self, revision: u64, document: Document) -> Result<Arc<View>, String> {
         document.validate()?;
         let _lock = self.writer.lock();

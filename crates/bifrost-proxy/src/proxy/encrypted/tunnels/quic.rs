@@ -376,6 +376,12 @@ async fn session(
             bifrost_admin::policy::TuicRuleFeed::for_protocol(routes.policies, "wireguard", &user);
         return super::super::device::run(&account, serve_rules(c, feed)).await;
     }
+    ctx.private_bridge = super::wireguard::bridge::BridgeContext::capture(
+        routes.private_network.as_ref(),
+        &routes.policies,
+        auth.protocol(),
+        &account,
+    );
     probe.authenticated(&user, &mut ctx);
     let meter = account.connect(c.remote_address());
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(SAMPLE_INTERVAL_SECS));
@@ -433,7 +439,8 @@ async fn session(
                 (bytes::Bytes::from(data), true)
             }
             data = c.read_datagram() => (data?, false),
-            Some(((id, reliable), (addr, payload))) = flows.rx.recv() => {
+            Some(((id, reliable), (addr, payload, permit))) = flows.rx.recv() => {
+                if permit.as_ref().is_some_and(|permit| !permit.permitted()) { continue; }
                 let payload_len = payload.len() as u64;
                 seq = seq.wrapping_add(1);
                 let size = if reliable { MAX_FRAME } else { c.max_datagram_size().unwrap_or_default() };
@@ -445,6 +452,7 @@ async fn session(
                 };
                 let mut sent_any = false;
                 for pkt in packets {
+                    if permit.as_ref().is_some_and(|permit| !permit.permitted()) { break; }
                     if !reliable {
                         if let Err(err) = c.send_datagram(pkt.into()) {
                             if let Some(h) = &metrics {
@@ -455,7 +463,7 @@ async fn session(
                             sent_any = true;
                         }
                     } else if streams.len() < MAX_FLOWS {
-                        streams.spawn(send_uni(c.clone(), pkt));
+                        streams.spawn(send_uni(c.clone(), pkt, permit.clone()));
                         sent_any = true;
                     } else if let Some(h) = &metrics {
                         h.record_udp_queue_overflow();
@@ -493,10 +501,44 @@ async fn session(
         }
     }
 }
-async fn send_uni(c: Connection, pkt: Vec<u8>) -> io::Result<()> {
+async fn send_uni(
+    c: Connection,
+    pkt: Vec<u8>,
+    permit: Option<super::wireguard::bridge::BridgePermit>,
+) -> io::Result<()> {
     timeout(HANDSHAKE, async {
-        let mut out = c.open_uni().await?;
-        out.write_all(&pkt).await?;
+        let mut out = if let Some(permit) = &permit {
+            if !permit.permitted() {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            tokio::select! {
+                biased;
+                _ = permit.revoked() => return Err(io::ErrorKind::PermissionDenied.into()),
+                stream = c.open_uni() => stream?,
+            }
+        } else {
+            c.open_uni().await?
+        };
+        if let Some(permit) = &permit {
+            if !permit.permitted() {
+                let _ = out.reset(0u32.into());
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            tokio::select! {
+                biased;
+                _ = permit.revoked() => {
+                    let _ = out.reset(0u32.into());
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                result = out.write_all(&pkt) => result?,
+            }
+            if !permit.permitted() {
+                let _ = out.reset(0u32.into());
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+        } else {
+            out.write_all(&pkt).await?;
+        }
         out.finish().map_err(io::Error::other)
     })
     .await?

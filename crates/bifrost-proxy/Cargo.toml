@@ -80,6 +80,7 @@ windows = { version = "0.58", features = [
 ] }
 
 [dev-dependencies]
+ureq.workspace = true
 rcgen.workspace = true
 bifrost-admin = { path = "../bifrost-admin", features = ["test-support"] }
 tokio = { version = "1", features = ["test-util"] }

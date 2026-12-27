@@ -312,3 +312,11 @@ Mac 上接受本地应用连接需要系统 WireGuard 隧道；手机应在同�
 按私网 CIDR 分流，不要求更改 Sill 或将其端口暴露到公网。此初版仅支持 IPv4
 管理账号之间的 TCP/UDP，不保证 ICMP、跨网关组网或公网 NAT 穿透。
 见 [私有网络设计](https://github.com/bifrost-proxy/bifrost/blob/main/design/wireguard-private-network.md)。
+
+
+私网访问可选择两种客户端方式：
+
+- **同一 sing-box 配置中的 WireGuard endpoint**：导出代理账号时选择同一设备的 WireGuard 账号，私网 CIDR 单独走 WireGuard，其他站点继续使用原出口策略。手机不需要同时启用两个 VPN。
+- **代理协议入口访问私网**：在设备账号中显式关联 HY2、TUIC、Trojan 或 Shadowsocks 托管账号和实际私有 WireGuard 设备身份，再导出该代理账号。私网目标经服务器桥接，ACL 仍按关联设备 UUID 和目标端口执行，不会变成可被其他设备主动连接的三层客户端。解除关联、停用或重置凭据会阻止旧会话。私网身份关联本身不授予端口权限。
+
+设备可使用 `device-<UUID>.bifrost.internal` 或唯一的简单 ASCII 设备名称访问；私网 DNS 仅通过虚拟网关 `10.77.0.1:53`，不会转发至公网 DNS。私网 UDP 当前限单包 1252 字节；支持的服务仍需实际测试。高可用控制面尚在验证阶段，不应将独立部署多个服务器等同于跨网关组网。注意不要向公网开放待访问的 Sill 端口。

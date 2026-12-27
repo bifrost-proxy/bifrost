@@ -1,16 +1,22 @@
 //! Trojan CONNECT and UDP ASSOCIATE inside an authenticated TLS transport.
 use super::{
     routing::{self, DatagramRouter, MAX_UDP_PEERS},
-    target as address, UdpFlow,
+    target as address,
+    tunnels::wireguard::{
+        bridge::{BridgeContext, BridgeDatagram, BridgePermit},
+        private_network::Network,
+    },
+    UdpFlow,
 };
 use crate::server::RulesResolver;
 use sha2::{Digest, Sha224};
 use shadowsocks::relay::socks5::Address;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io::{self, ErrorKind},
     net::SocketAddr,
     sync::Arc,
+    task::{Context, Poll},
     time::Duration,
 };
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
@@ -168,14 +174,104 @@ async fn receive(socket: &Option<UdpSocket>, buf: &mut [u8]) -> io::Result<(usiz
     }
 }
 
+// One authenticated Trojan UDP association may alternate private and normal
+// destinations. Private datagrams are demultiplexed to a bounded per-target
+// map. Poll each bridge directly (no extra stale-reply queue), round-robin to
+// avoid starving quieter flows when one remote service is busy.
+#[derive(Default)]
+struct PrivateUdpFlows {
+    flows: HashMap<Address, (BridgeDatagram, Option<bifrost_admin::usage::Meter>)>,
+    order: VecDeque<Address>,
+}
+impl PrivateUdpFlows {
+    fn len(&self) -> usize {
+        self.flows.len()
+    }
+
+    fn forward(
+        &mut self,
+        bridge: Option<&BridgeContext>,
+        inspect: Option<&super::inspect::Peer>,
+        target: Address,
+        data: Vec<u8>,
+        ordinary_peers: usize,
+    ) {
+        // UDP has no CONNECT failure framing. An unbound/denied private
+        // datagram is dropped without affecting an unrelated public flow,
+        // and must never touch the ordinary router.
+        if let Some((association, usage)) = self.flows.get(&target) {
+            let n = data.len();
+            if association.send(data) {
+                if let Some(m) = usage {
+                    m.add(n as u64, 0);
+                }
+            }
+            return;
+        }
+        if self.len() + ordinary_peers >= MAX_UDP_PEERS {
+            return;
+        }
+        let Some(bridge) = bridge else {
+            return;
+        };
+        let Ok(association) = bridge.open_udp(&target) else {
+            return;
+        };
+        let usage = inspect.map(|p| {
+            p.flow(
+                &target.host(),
+                bifrost_admin::usage::Transport::Udp(target.port()),
+            )
+        });
+        let n = data.len();
+        if association.send(data) {
+            if let Some(m) = &usage {
+                m.add(n as u64, 0);
+            }
+        }
+        self.order.push_back(target.clone());
+        self.flows.insert(target, (association, usage));
+    }
+
+    fn poll_reply(&mut self, cx: &mut Context<'_>) -> Poll<(Address, Vec<u8>, BridgePermit)> {
+        // An empty map remains pending until the next request creates a flow.
+        for _ in 0..self.order.len() {
+            let address = self.order.pop_front().expect("bounded iteration");
+            let Some((association, usage)) = self.flows.get_mut(&address) else {
+                continue;
+            };
+            match association.poll_recv(cx) {
+                Poll::Ready(Some(data)) => {
+                    let permit = association.permit_token();
+                    if permit.permitted() {
+                        if let Some(m) = usage {
+                            m.add(0, data.len() as u64);
+                        }
+                        self.order.push_back(address.clone());
+                        return Poll::Ready((address, data, permit));
+                    }
+                    self.flows.remove(&address);
+                }
+                Poll::Ready(None) => {
+                    self.flows.remove(&address);
+                }
+                Poll::Pending => self.order.push_back(address),
+            }
+        }
+        Poll::Pending
+    }
+}
+
 async fn relay_udp(
     stream: impl AsyncRead + AsyncWrite + Unpin,
     rules: &dyn RulesResolver,
     dns: &crate::dns::DnsResolver,
     client: SocketAddr,
     peer: Option<super::inspect::Peer>,
+    bridge: Option<BridgeContext>,
 ) -> io::Result<()> {
-    let mut router = DatagramRouter::new().with_peer(peer);
+    let mut router = DatagramRouter::new().with_peer(peer.clone());
+    let mut private = PrivateUdpFlows::default();
     let (mut reader, mut writer) = tokio::io::split(stream);
     let mut sockets = [None, None];
     let mut peers: HashMap<SocketAddr, Option<bifrost_admin::usage::Meter>> = HashMap::new();
@@ -189,7 +285,19 @@ async fn relay_udp(
             let (received, buf) = tokio::select! {
                 packet = &mut next => break packet?,
                 Some((peer, data)) = router.replies.recv() => {
+                    if rules.private_network_reserved() && routing::is_private_overlay_host(&peer.host()) { continue; }
                     timeout(HANDSHAKE_TIMEOUT, write_packet(&mut writer, &peer, &data)).await??;
+                    continue;
+                }
+                (peer, data, permit) = std::future::poll_fn(|cx| private.poll_reply(cx)) => {
+                    if !permit.permitted() { continue; }
+                    // If authorization expires while the encrypted response is
+                    // partially written, close the whole stream; subsequent
+                    // frames cannot be appended to a truncated Trojan frame.
+                    tokio::select! { biased;
+                        _ = permit.revoked() => return Err(ErrorKind::PermissionDenied.into()),
+                        result = timeout(HANDSHAKE_TIMEOUT, write_packet(&mut writer, &peer, &data)) => result??,
+                    }
                     continue;
                 }
                 reply = receive(&sockets[0], &mut v4) => (reply?, &v4),
@@ -197,6 +305,11 @@ async fn relay_udp(
                 _ = tokio::time::sleep(UDP_IDLE) => return Ok(()),
             };
             let (size, source) = received;
+            if rules.private_network_reserved()
+                && routing::is_private_overlay_host(&source.ip().to_string())
+            {
+                continue;
+            }
             if let Some(meter) = peers.get(&source) {
                 if let Some(m) = meter {
                     m.add(0, size as u64);
@@ -208,12 +321,16 @@ async fn relay_udp(
                 .await??;
             }
         };
+        if rules.private_network_reserved() && routing::is_private_overlay_host(&target.host()) {
+            private.forward(bridge.as_ref(), peer.as_ref(), target, data, peers.len());
+            continue;
+        }
         let Some((target, held)) = router.direct(rules, dns, client, target, &data).await? else {
             continue;
         };
         let packets = held.iter().chain(std::iter::once(&data));
         let peer = timeout(HANDSHAKE_TIMEOUT, resolve(target)).await??;
-        if !peers.contains_key(&peer) && peers.len() >= MAX_UDP_PEERS {
+        if !peers.contains_key(&peer) && peers.len() + private.len() >= MAX_UDP_PEERS {
             return Err(io::Error::new(ErrorKind::InvalidData, "Too many UDP peers"));
         }
         let meter = peers.entry(peer).or_insert_with(|| router.direct_meter());
@@ -238,6 +355,7 @@ async fn relay_udp(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve(
     listener: TcpListener,
     acceptor: TlsAcceptor,
@@ -249,6 +367,7 @@ pub(crate) async fn serve(
     policies: Arc<bifrost_admin::policy::Center>,
     rules: Arc<dyn RulesResolver>,
     dns: Arc<crate::dns::DnsResolver>,
+    private_network: Option<Arc<Network>>,
 ) -> io::Result<()> {
     let rules = routing::listener_rules(rules, "trojan://", &listener)?;
     policies
@@ -273,6 +392,7 @@ pub(crate) async fn serve(
                 let acceptor = acceptor.clone();
 
                 let policies = policies.clone();
+                let private_network = private_network.clone();
 
                 let inspector=inspection.clone();
                 sessions.spawn(async move {
@@ -284,6 +404,9 @@ pub(crate) async fn serve(
                         Ok::<_, io::Error>((tls, command, target, index))
                     }).await??;
                     let account=&accounts[index];
+                    // The index came from the constant-time authenticated token
+                    // lookup. Capture this generation once, before any route.
+                    let bridge=BridgeContext::capture(private_network.as_ref(), &policies, "trojan", account);
                     super::device::run(account,async {
                     let mut tls=super::device::Meter(tls,account.connect(client));
                     if command==CONNECT&&super::device::feed(&target){
@@ -292,7 +415,19 @@ pub(crate) async fn serve(
                     let rules = routing::scoped(rules, policies, "trojan", &account.id);
                     let peer=super::inspect::peer(&inspector,&rules,"trojan",&account.id,client);
                     if command == UDP_ASSOCIATE {
-                        return relay_udp(tls, rules.as_ref(), &dns, client,peer).await;
+                        return relay_udp(tls, rules.as_ref(), &dns, client,peer,bridge).await;
+                    }
+                    if rules.private_network_reserved() && routing::is_private_overlay_host(&target.host()) {
+                        let bridge=bridge.as_ref().ok_or(ErrorKind::PermissionDenied)?;
+                        let outbound=bridge.connect_tcp(&target).await.map_err(|_| ErrorKind::PermissionDenied)?;
+                        let permit=outbound.permit_token();
+                        let mut upstream=super::meter::Stream::new(outbound, peer.as_ref(), &target.host(), target.port());
+                        let (sent,received)=tokio::select! { biased;
+                            _=permit.revoked()=>return Err(ErrorKind::PermissionDenied.into()),
+                            result=copy_bidirectional_with_sizes(&mut tls, &mut upstream, 16 * 1024, 16 * 1024)=>result?,
+                        };
+                        tracing::debug!(protocol="trojan", uploaded=sent, downloaded=received, "private encrypted relay finished");
+                        return Ok(());
                     }
                     let (mut upstream,prefix)=match routing::connect(&mut tls,rules.as_ref(),&dns,target,"trojan",peer.as_ref()).await?{
                         routing::Next::Relay(up,n)=>(up,n),
@@ -319,6 +454,69 @@ mod tests {
     use bifrost_tls::{generate_root_ca, DynamicCertGenerator, TlsConfig};
     use tokio::net::TcpStream;
     use tokio_rustls::TlsConnector;
+
+    #[tokio::test]
+    async fn unbound_private_udp_is_dropped_without_disrupting_public_association() {
+        struct ReservedRules;
+        impl RulesResolver for ReservedRules {
+            fn private_network_reserved(&self) -> bool {
+                true
+            }
+            fn resolve_with_context(
+                &self,
+                url: &str,
+                _: &str,
+                _: &HashMap<String, String>,
+                _: &HashMap<String, String>,
+            ) -> crate::server::ResolvedRules {
+                // Private destinations must not enter ordinary rule resolution.
+                assert!(!url.contains("10.77.0.2") && !url.contains("bifrost.internal"));
+                Default::default()
+            }
+        }
+        timeout(Duration::from_secs(5), async {
+            let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let public = Address::SocketAddress(target.local_addr().unwrap());
+            let (mut client, server) = tokio::io::duplex(512);
+            let task = tokio::spawn(async move {
+                relay_udp(
+                    server,
+                    &ReservedRules,
+                    &crate::dns::DnsResolver::new(false),
+                    "127.0.0.1:12345".parse().unwrap(),
+                    None,
+                    None,
+                )
+                .await
+            });
+            for destination in [
+                address("10.77.0.2", 7455).unwrap(),
+                address("private-peer.bifrost.internal", 7455).unwrap(),
+            ] {
+                write_packet(&mut client, &destination, b"denied")
+                    .await
+                    .unwrap();
+            }
+            write_packet(&mut client, &public, b"allowed")
+                .await
+                .unwrap();
+            let mut bytes = [0; 32];
+            let (n, source) = target.recv_from(&mut bytes).await.unwrap();
+            assert_eq!(&bytes[..n], b"allowed");
+            target.send_to(b"reply", source).await.unwrap();
+            assert_eq!(
+                read_packet(&mut client).await.unwrap(),
+                (public, b"reply".to_vec())
+            );
+            client.shutdown().await.unwrap();
+            assert_eq!(
+                task.await.unwrap().unwrap_err().kind(),
+                ErrorKind::UnexpectedEof
+            );
+        })
+        .await
+        .unwrap();
+    }
 
     #[tokio::test]
     async fn request_header_matches_wire_format_and_preserves_following_bytes() {
@@ -459,6 +657,7 @@ mod tests {
             Default::default(),
             Arc::new(crate::server::NoOpRulesResolver),
             Arc::new(crate::dns::DnsResolver::new(false)),
+            None,
         ));
         let connect = || async {
             let stream = TcpStream::connect(addr).await.unwrap();
@@ -670,6 +869,7 @@ mod tests {
                 &crate::dns::DnsResolver::new(false),
                 addr,
                 None,
+                None,
             )
             .await
             .unwrap_err();
@@ -690,6 +890,7 @@ mod tests {
                 &crate::server::NoOpRulesResolver,
                 &crate::dns::DnsResolver::new(false),
                 "127.0.0.1:12345".parse().unwrap(),
+                None,
                 None,
             )
             .await

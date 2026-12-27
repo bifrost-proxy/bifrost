@@ -505,11 +505,19 @@ impl ExtraListeners {
                 })
             })
         };
+        let private_network = self
+            .wireguard
+            .as_ref()
+            .and_then(|listener| listener.private_network());
+        if private_network.is_some() {
+            policies.devices.reserve_private_network();
+        }
         let routes = |port| Routes {
             inspection: inspector(port),
             rules: server.rules.clone(),
             dns: server.dns_resolver.clone(),
             policies: policies.clone(),
+            private_network: private_network.clone(),
         };
         for q in self.quic {
             let context = routes(q.endpoint.local_addr()?.port());
@@ -522,6 +530,7 @@ impl ExtraListeners {
         }
         if let Some(ss) = self.shadowsocks {
             let policies = policies.clone();
+            let private_network = private_network.clone();
             register("ss", ss.local_addr()?);
             let inspect = inspector(ss.port()?);
             tasks.push(
@@ -532,6 +541,7 @@ impl ExtraListeners {
                             server.dns_resolver.clone(),
                             policies,
                             inspect,
+                            private_network,
                         )
                         .serve()
                         .await?)
@@ -556,6 +566,7 @@ impl ExtraListeners {
                         policies,
                         server.rules.clone(),
                         server.dns_resolver.clone(),
+                        private_network,
                     )
                     .await?)
                 })

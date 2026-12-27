@@ -202,7 +202,9 @@ pub(crate) async fn connect_direct(
 
 // A non-responsive first family must not stall the other. Only the winning
 // TCP socket leaves this function, so no application bytes can be duplicated.
-async fn race_addresses(mut addresses: Vec<SocketAddr>) -> std::io::Result<tokio::net::TcpStream> {
+pub(crate) async fn race_addresses(
+    mut addresses: Vec<SocketAddr>,
+) -> std::io::Result<tokio::net::TcpStream> {
     use crate::utils::upstream_stability::connect_tcp;
     use futures_util::stream::{FuturesUnordered, StreamExt};
     let Some(first) = addresses.first().copied() else {

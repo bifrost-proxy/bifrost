@@ -30,6 +30,7 @@ pub(crate) struct Routes {
     pub(crate) rules: Arc<dyn RulesResolver>,
     pub(crate) dns: Arc<DnsResolver>,
     pub(crate) policies: Arc<bifrost_admin::policy::Center>,
+    pub(crate) private_network: Option<Arc<wireguard::private_network::Network>>,
 }
 #[derive(Clone)]
 struct Session {
@@ -39,6 +40,7 @@ struct Session {
     rules: Arc<dyn RulesResolver>,
     dns: Arc<DnsResolver>,
     client: SocketAddr,
+    private_bridge: Option<wireguard::bridge::BridgeContext>,
 }
 impl Routes {
     fn session(&self, protocol: &'static str, user: &str, client: SocketAddr) -> Session {
@@ -54,6 +56,7 @@ impl Routes {
             rules,
             dns: self.dns.clone(),
             client,
+            private_bridge: None,
         }
     }
 }
@@ -77,6 +80,34 @@ impl Session {
                 stream.flush().await?;
             }
             return timeout(HANDSHAKE, self.feed.clone().serve(stream)).await?;
+        }
+        if self.rules.private_network_reserved() && routing::is_private_overlay_host(&dest.host()) {
+            let result = match &self.private_bridge {
+                Some(bridge) => bridge.connect_tcp(&dest).await,
+                None => Err(io::ErrorKind::PermissionDenied.into()),
+            };
+            if hy2 {
+                use tokio::io::AsyncWriteExt;
+                timeout(HANDSHAKE, async {
+                    stream.write_all(&[u8::from(result.is_err()), 0, 0]).await?;
+                    if result.is_err() {
+                        stream.shutdown().await
+                    } else {
+                        stream.flush().await
+                    }
+                })
+                .await??;
+            }
+            let upstream = result?;
+            let permit = upstream.permit_token();
+            let mut upstream =
+                super::meter::Stream::new(upstream, self.peer.as_ref(), &dest.host(), dest.port());
+            tokio::select! {
+                biased;
+                _ = permit.revoked() => return Err(io::ErrorKind::PermissionDenied.into()),
+                result = copy_bidirectional_with_sizes(&mut stream, &mut upstream, 64 * 1024, 64 * 1024) => { result?; }
+            }
+            return Ok(());
         }
         let result = routing::prepare(
             &mut stream,
@@ -186,14 +217,15 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for QuicMeteredStream<S> {
 }
 
 type Message = (Address, Vec<u8>);
+type FlowReply = (Address, Vec<u8>, Option<wireguard::bridge::BridgePermit>);
 type Sender = mpsc::Sender<Vec<u8>>;
 // Key by association *and* original destination. A rewrite must not change
 // the address used for the reverse path (notably the WireGuard IP tuple).
 struct Flows<K> {
     map: HashMap<(K, Address), Sender>,
     tasks: JoinSet<io::Result<()>>,
-    tx: mpsc::Sender<(K, Message)>,
-    rx: mpsc::Receiver<(K, Message)>,
+    tx: mpsc::Sender<(K, FlowReply)>,
+    rx: mpsc::Receiver<(K, FlowReply)>,
 }
 impl<K: Copy + Eq + Hash + Send + 'static> Flows<K> {
     fn new() -> Self {
@@ -240,8 +272,44 @@ async fn relay<K: Copy>(
     key: K,
     addr: Address,
     mut input: mpsc::Receiver<Vec<u8>>,
-    tx: mpsc::Sender<(K, Message)>,
+    tx: mpsc::Sender<(K, FlowReply)>,
 ) -> io::Result<()> {
+    if s.rules.private_network_reserved() && routing::is_private_overlay_host(&addr.host()) {
+        let mut bridge = s
+            .private_bridge
+            .as_ref()
+            .ok_or(io::ErrorKind::PermissionDenied)?
+            .open_udp(&addr)?;
+        let meter = s.peer.as_ref().map(|peer| {
+            peer.flow(
+                &addr.host(),
+                bifrost_admin::usage::Transport::Udp(addr.port()),
+            )
+        });
+        loop {
+            tokio::select! {
+                data = input.recv() => {
+                    let Some(data) = data else { return Ok(()); };
+                    let size = data.len() as u64;
+                    if bridge.send(data) {
+                        if let Some(meter) = &meter { meter.add(size, 0); }
+                    }
+                }
+                data = bridge.recv() => {
+                    let Some(data) = data else { return Ok(()); };
+                    let permit = bridge.permit_token();
+                    if !permit.permitted() { return Ok(()); }
+                    let size = data.len() as u64;
+                    if tokio::select! {
+                        result = tx.send((key, (addr.clone(), data, Some(permit.clone())))) => result.is_err(),
+                        _ = permit.revoked() => true,
+                    } { return Ok(()); }
+                    if let Some(meter) = &meter { meter.add(0, size); }
+                }
+                _ = tokio::time::sleep(IDLE) => return Ok(()),
+            }
+        }
+    }
     let mut router = DatagramRouter::new().with_peer(s.peer.clone());
     let mut direct: Option<(Address, UdpSocket, Option<bifrost_admin::usage::Meter>)> = None;
     let mut buf = vec![0; 65535];
@@ -281,13 +349,13 @@ async fn relay<K: Copy>(
             Some((_, data)) = router.replies.recv() => {
                 // Keep the bounded QUIC sender backpressured all the way
                 // through the outer transport queue during large downloads.
-                if tx.send((key, (addr.clone(), data))).await.is_err() {
+                if tx.send((key, (addr.clone(), data, None))).await.is_err() {
                     return Ok(());
                 }
                 continue;
             }
             _ = tokio::time::sleep(IDLE) => return Ok(()),
         };
-        let _ = tx.try_send((key, (addr.clone(), data)));
+        let _ = tx.try_send((key, (addr.clone(), data, None)));
     }
 }

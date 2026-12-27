@@ -178,7 +178,9 @@ function ImportProfile({
             aria-label={l("Private network account", "私有网络账号")}
             allowClear
             value={privateId}
-            placeholder={l("Internet proxy only", "仅互联网代理")}
+            placeholder={row.private_device_id
+              ? l("Use server-side private identity", "使用服务端私网身份")
+              : l("Internet proxy only", "仅互联网代理")}
             options={privateDevices.map((device) => ({
               value: device.id,
               label: `${device.name} · ${device.private_ip ?? device.id.slice(0, 8)}`,
@@ -335,6 +337,8 @@ export default function Devices({ nodes }: { nodes: string[] }) {
   const [busy, setBusy] = useState(false);
   const [edit, setEdit] = useState<{ row?: Device; revision: number }>();
   const [share, setShare] = useState<{ row: Device; revision: number }>();
+  const [binding, setBinding] = useState<{ row: Device; revision: number }>();
+  const [bindingId, setBindingId] = useState<string>();
   const seq = useRef(0);
   const [form] = Form.useForm();
   async function refresh() {
@@ -362,6 +366,10 @@ export default function Devices({ nodes }: { nodes: string[] }) {
     };
   }, [busy, error]);
   const listeners = data?.listeners ?? [];
+  const privateEnabled = listeners.some((listener) => listener.protocol === "wireguard" && listener.private_network);
+  const privateMembers = privateEnabled
+    ? (data?.rows ?? []).filter((row) => row.managed && row.protocol === "wireguard" && row.enabled && row.available && !row.export_blocked)
+    : [];
   const options = listeners
     .filter((x) => x.supported)
     .map((x) => ({
@@ -382,6 +390,7 @@ export default function Devices({ nodes }: { nodes: string[] }) {
     try {
       setData(await changeDevice(revision, change));
       setEdit(undefined);
+      setBinding(undefined);
       message.success(l("Account updated", "账号已更新"));
     } catch (e) {
       message.error(getApiErrorPayload(e).message);
@@ -505,6 +514,11 @@ export default function Devices({ nodes }: { nodes: string[] }) {
                 >
                   {r.name || l("Startup account", "启动账号")}
                 </Typography.Text>
+                {r.private_device_id && (
+                  <Tag color="blue">
+                    {l("Private identity", "私网身份")}: {data?.rows.find((device) => device.managed && device.protocol === "wireguard" && device.id === r.private_device_id)?.name || r.private_device_id.slice(0, 8)}
+                  </Tag>
+                )}
                 {r.id && (
                   <Typography.Text
                     style={{ fontSize: 12, maxWidth: 195 }}
@@ -629,6 +643,19 @@ export default function Devices({ nodes }: { nodes: string[] }) {
                     >
                       {l("Edit", "编辑")}
                     </Button>
+                    {r.protocol !== "wireguard" && (privateEnabled || r.private_device_id) && (
+                      <Button
+                        type="link"
+                        size="small"
+                        disabled={busy || !!error}
+                        onClick={() => {
+                          setBindingId(r.private_device_id ?? undefined);
+                          setBinding({ row: r, revision: data!.revision });
+                        }}
+                      >
+                        {l("Private identity", "私网身份")}
+                      </Button>
+                    )}
                     {(["enable", "rotate", "delete"] as const).map((action) => {
                       const label =
                         action === "enable"
@@ -740,6 +767,37 @@ export default function Devices({ nodes }: { nodes: string[] }) {
         </Form>
       </Modal>
       <Modal
+        title={l("Associate a private device", "关联私有设备身份")}
+        open={!!binding}
+        confirmLoading={busy}
+        onCancel={() => setBinding(undefined)}
+        onOk={() => {
+          if (!binding) return;
+          void mutate(bindingId
+            ? { action: "bind_private", id: binding.row.id, private_id: bindingId }
+            : { action: "unbind_private", id: binding.row.id }, binding.revision);
+        }}
+        okButtonProps={{ disabled: bindingId === (binding?.row.private_device_id ?? undefined) }}
+      >
+        <Flex vertical gap={12}>
+          <Alert showIcon type="info" title={l(
+            "This links an authenticated proxy credential to a private device. It does not grant any port permission; the private network ACL and gateway still govern access. Changing it disconnects existing authenticated sessions.",
+            "这会显式关联代理账号和私有设备身份，不会授予任何端口权限；实际访问由私网 ACL 和网关决定。变更会断开当前认证会话。"
+          )} />
+          <Select
+            aria-label={l("Canonical private device", "私网设备")}
+            allowClear
+            value={bindingId}
+            placeholder={l("Not associated", "未关联")}
+            options={privateMembers.map((device) => ({
+              value: device.id,
+              label: `${device.name} · ${device.private_ip ?? device.id.slice(0, 8)}`,
+            }))}
+            onChange={setBindingId}
+          />
+        </Flex>
+      </Modal>
+      <Modal
         title={
           "sing-box · " +
           (current?.row.name || (source && protocols[source.protocol]) || "")
@@ -755,9 +813,7 @@ export default function Devices({ nodes }: { nodes: string[] }) {
             host={source?.host ?? ""}
             localIps={data?.local_ips ?? []}
             revision={current.revision}
-            privateDevices={listeners.some((listener) => listener.protocol === "wireguard" && listener.private_network)
-              ? (data?.rows ?? []).filter((row) => row.managed && row.protocol === "wireguard" && row.enabled && row.available && !row.export_blocked)
-              : []}
+            privateDevices={privateMembers}
           />
         )}
       </Modal>
