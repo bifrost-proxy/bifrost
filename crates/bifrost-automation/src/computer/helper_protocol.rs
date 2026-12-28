@@ -16,6 +16,18 @@ use crate::permissions::{require_permission_settings_url, PermissionState};
 pub const CUA_HELPER_APP_NAME: &str = "Bifrost Computer Use.app";
 pub const CUA_HELPER_EXECUTABLE_NAME: &str = "BifrostComputerUse";
 pub const CUA_HELPER_BUNDLE_ID: &str = "com.bifrost.computer-use";
+/// Explicit CUA Helper protocol/ABI version.
+///
+/// Bump this constant only when the Helper RPC interface or Helper-resident
+/// capabilities change incompatibly so older Helpers cannot satisfy callers.
+/// Routine Bifrost upgrades without Helper ABI changes reuse an existing
+/// Helper with `protocol_version >= CUA_HELPER_PROTOCOL_VERSION` to preserve
+/// macOS TCC grants (avoiding ad-hoc CDHash invalidation).
+pub const CUA_HELPER_PROTOCOL_VERSION: u32 = 2;
+/// Protocol version assumed for historical <=0.0.221 Helpers that predate the
+/// `protocol_version` / `BifrostHelperProtocolVersion` fields.
+pub const CUA_HELPER_LEGACY_PROTOCOL_VERSION: u32 = 1;
+pub const CUA_HELPER_PROTOCOL_VERSION_PLIST_KEY: &str = "BifrostHelperProtocolVersion";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
 const WRITE_TIMEOUT: Duration = Duration::from_millis(500);
@@ -41,12 +53,22 @@ fn default_unknown_permission_state() -> PermissionState {
     PermissionState::Unknown
 }
 
+fn default_legacy_protocol_version() -> u32 {
+    CUA_HELPER_LEGACY_PROTOCOL_VERSION
+}
+
+fn default_required_protocol_version() -> u32 {
+    CUA_HELPER_PROTOCOL_VERSION
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CuaHelperEndpoint {
     pub port: u16,
     pub token: String,
     pub pid: u32,
     pub bundle_id: String,
+    #[serde(default = "default_legacy_protocol_version")]
+    pub protocol_version: u32,
     pub accessibility_trusted: bool,
     pub screen_recording_granted: bool,
     #[serde(default = "default_unknown_permission_state")]
@@ -61,6 +83,12 @@ pub struct CuaHelperStatus {
     pub signed: bool,
     pub running: bool,
     pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<u32>,
+    #[serde(default = "default_required_protocol_version")]
+    pub required_protocol_version: u32,
+    #[serde(default)]
+    pub upgrade_required: bool,
     pub accessibility_trusted: bool,
     pub screen_recording_granted: bool,
     #[serde(default = "default_unknown_permission_state")]
@@ -68,6 +96,18 @@ pub struct CuaHelperStatus {
     pub overlay_available: bool,
     #[serde(default)]
     pub screencapturekit_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frontmost_app: Option<crate::computer::AppSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CuaHelperUpgradeAction {
+    /// Installed/running helper already satisfies `CUA_HELPER_PROTOCOL_VERSION`;
+    /// reused in place without modifying the bundle or macOS TCC grants.
+    Reused(CuaHelperStatus),
+    /// Existing helper protocol was older than `CUA_HELPER_PROTOCOL_VERSION`;
+    /// refreshed/restarted a compatible helper bundle.
+    Refreshed(CuaHelperStatus),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -185,6 +225,8 @@ pub fn render_helper_info_plist(version: &str) -> String {
   <string>{ver}</string>
   <key>CFBundleVersion</key>
   <string>{ver}</string>
+  <key>{CUA_HELPER_PROTOCOL_VERSION_PLIST_KEY}</key>
+  <integer>{CUA_HELPER_PROTOCOL_VERSION}</integer>
   <key>LSUIElement</key>
   <true/>
   <key>NSHighResolutionCapable</key>
@@ -251,11 +293,73 @@ pub fn cua_helper_search_paths(data_dir: &Path) -> Vec<PathBuf> {
     out
 }
 
+pub(crate) fn parse_helper_protocol_version_from_plist(plist_xml: &str) -> u32 {
+    let key_tag = format!("<key>{CUA_HELPER_PROTOCOL_VERSION_PLIST_KEY}</key>");
+    let Some((_, after_key)) = plist_xml.split_once(&key_tag) else {
+        return CUA_HELPER_LEGACY_PROTOCOL_VERSION;
+    };
+    let rest = after_key.trim_start();
+    for (open, close) in [("<integer>", "</integer>"), ("<string>", "</string>")] {
+        if let Some(after_open) = rest.strip_prefix(open) {
+            if let Some((raw_value, _)) = after_open.split_once(close) {
+                if let Ok(parsed) = raw_value.trim().parse::<u32>() {
+                    if parsed > 0 {
+                        return parsed;
+                    }
+                }
+            }
+            return CUA_HELPER_LEGACY_PROTOCOL_VERSION;
+        }
+    }
+    CUA_HELPER_LEGACY_PROTOCOL_VERSION
+}
+
+/// Reads the helper ABI protocol version from a bundle's `Info.plist`.
+/// Returns `None` if `app_path` is not a valid helper bundle, and defaults to
+/// [`CUA_HELPER_LEGACY_PROTOCOL_VERSION`] (`1`) when the key is absent.
+pub fn read_helper_bundle_protocol_version(app_path: &Path) -> Option<u32> {
+    if !is_valid_helper_bundle(app_path) {
+        return None;
+    }
+    let plist_path = app_path.join("Contents").join("Info.plist");
+    match std::fs::read_to_string(&plist_path) {
+        Ok(raw) => Some(parse_helper_protocol_version_from_plist(&raw)),
+        Err(_) => Some(CUA_HELPER_LEGACY_PROTOCOL_VERSION),
+    }
+}
+
+/// Extracts the helper ABI protocol version from a live `ping` RPC payload.
+/// Missing or zero values from legacy <=0.0.221 helpers map to
+/// [`CUA_HELPER_LEGACY_PROTOCOL_VERSION`] (`1`).
+pub fn helper_ping_protocol_version(ping: &Value) -> u32 {
+    ping.get("protocol_version")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(CUA_HELPER_LEGACY_PROTOCOL_VERSION)
+}
+
+pub fn find_installed_cua_helper_app_for_protocol_in(
+    candidates: &[PathBuf],
+    required_protocol_version: u32,
+) -> Option<PathBuf> {
+    let mut best_legacy: Option<(u32, &PathBuf)> = None;
+    for candidate in candidates {
+        let Some(version) = read_helper_bundle_protocol_version(candidate) else {
+            continue;
+        };
+        if version >= required_protocol_version {
+            return Some(candidate.clone());
+        }
+        if best_legacy.is_none_or(|(best_ver, _)| version > best_ver) {
+            best_legacy = Some((version, candidate));
+        }
+    }
+    best_legacy.map(|(_, path)| path.clone())
+}
+
 pub fn find_installed_cua_helper_app_in(candidates: &[PathBuf]) -> Option<PathBuf> {
-    candidates
-        .iter()
-        .find(|p| is_valid_helper_bundle(p))
-        .cloned()
+    find_installed_cua_helper_app_for_protocol_in(candidates, CUA_HELPER_PROTOCOL_VERSION)
 }
 
 pub fn find_installed_cua_helper_app(data_dir: &Path) -> Option<PathBuf> {
@@ -380,9 +484,13 @@ fn wait_for_helper(data_dir: &Path, timeout: Duration) -> Result<CuaHelperStatus
 }
 
 /// Returns true when an already-running helper should be restarted on `--launch-helper`:
-/// either Accessibility or Screen Recording is still denied (macOS caches TCC per-PID),
-/// or the running helper's version differs from `current_version`.
-pub(crate) fn should_restart_running_helper(ping: &Value, current_version: &str) -> bool {
+/// - Accessibility or Screen Recording is still denied (smoothly restarts the unmodified
+///   binary to refresh macOS per-PID TCC caches without altering its CDHash), OR
+/// - The running helper's `protocol_version` is strictly below `required_protocol_version`.
+///
+/// Differences in `CARGO_PKG_VERSION` alone never trigger a restart when the helper ABI
+/// satisfies `required_protocol_version`.
+pub(crate) fn should_restart_running_helper(ping: &Value, required_protocol_version: u32) -> bool {
     let ax_ok = ping
         .get("accessibility_trusted")
         .and_then(Value::as_bool)
@@ -394,44 +502,107 @@ pub(crate) fn should_restart_running_helper(ping: &Value, current_version: &str)
     if !ax_ok || !sr_ok {
         return true;
     }
-    match ping
-        .get("version")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(ver) => ver != current_version.trim(),
-        None => true,
+    helper_ping_protocol_version(ping) < required_protocol_version
+}
+
+/// Refreshes or restarts `Bifrost Computer Use.app` after a `bifrost upgrade` completes,
+/// gated strictly on `CUA_HELPER_PROTOCOL_VERSION` rather than `CARGO_PKG_VERSION`.
+/// - When the installed/running helper already satisfies `CUA_HELPER_PROTOCOL_VERSION`,
+///   reuses it in place without copying, re-signing, or restarting (preserving macOS TCC).
+/// - When the installed or running helper has `protocol_version < CUA_HELPER_PROTOCOL_VERSION`,
+///   refreshes/restarts a compatible helper bundle.
+/// - When no helper is installed or running, returns `Ok(None)`.
+fn stop_previous_unless_dry_run(data_dir: &Path) {
+    if !cfg!(test) && std::env::var("BIFROST_AUTOMATION_DRY_RUN_OPEN").as_deref() != Ok("1") {
+        let _ = super::helper_install::stop_previous(data_dir);
     }
 }
 
-/// Refreshes or restarts `Bifrost Computer Use.app` after a `bifrost upgrade` completes.
-/// - If a managed copy exists under `data_dir/helpers/`, reinstalls it from `bifrost_exe`
-///   (and relaunches if a helper was previously running).
-/// - If no managed copy exists but a bundled helper is running, stops and relaunches it
-///   without creating a duplicate bundle under `data_dir/helpers/`.
-/// - If no helper is installed or running, returns `Ok(None)`.
 pub fn refresh_cua_helper_after_upgrade(
     data_dir: &Path,
     bifrost_exe: &Path,
-) -> Result<Option<CuaHelperStatus>> {
+) -> Result<Option<CuaHelperUpgradeAction>> {
+    refresh_cua_helper_after_upgrade_for_protocol(
+        data_dir,
+        bifrost_exe,
+        CUA_HELPER_PROTOCOL_VERSION,
+    )
+}
+
+pub(crate) fn refresh_cua_helper_after_upgrade_for_protocol(
+    data_dir: &Path,
+    bifrost_exe: &Path,
+    required_protocol_version: u32,
+) -> Result<Option<CuaHelperUpgradeAction>> {
+    refresh_cua_helper_after_upgrade_with_candidates(
+        data_dir,
+        bifrost_exe,
+        required_protocol_version,
+        &cua_helper_search_paths(data_dir),
+    )
+}
+
+pub(crate) fn refresh_cua_helper_after_upgrade_with_candidates(
+    data_dir: &Path,
+    bifrost_exe: &Path,
+    required_protocol_version: u32,
+    candidates: &[PathBuf],
+) -> Result<Option<CuaHelperUpgradeAction>> {
     let managed = data_dir.join("helpers").join(CUA_HELPER_APP_NAME);
-    let managed_installed = is_valid_helper_bundle(&managed);
+    let managed_protocol = read_helper_bundle_protocol_version(&managed);
     let status = probe_cua_helper_status(data_dir);
-    if managed_installed {
+    let running_compatible = !status.running
+        || status
+            .protocol_version
+            .unwrap_or(CUA_HELPER_LEGACY_PROTOCOL_VERSION)
+            >= required_protocol_version;
+
+    if let Some(installed_protocol) = managed_protocol {
+        if installed_protocol >= required_protocol_version {
+            if running_compatible {
+                return Ok(Some(CuaHelperUpgradeAction::Reused(status)));
+            }
+            // Managed bundle already satisfies the required protocol; restart the unmodified
+            // bundle without copying or re-signing so its CDHash stays intact.
+            stop_previous_unless_dry_run(data_dir);
+            return Ok(Some(CuaHelperUpgradeAction::Refreshed(
+                launch_cua_helper_app(data_dir)?,
+            )));
+        }
+
+        // Managed bundle protocol is older than required -> refresh in place.
         let updated = if status.running {
             reinstall_and_launch_cua_helper(data_dir, bifrost_exe)?
         } else {
             install_cua_helper_app(data_dir, bifrost_exe)?
         };
-        return Ok(Some(updated));
+        return Ok(Some(CuaHelperUpgradeAction::Refreshed(updated)));
     }
+
     if status.running {
-        if !(cfg!(test) || std::env::var("BIFROST_AUTOMATION_DRY_RUN_OPEN").as_deref() == Ok("1")) {
-            let _ = super::helper_install::stop_previous(data_dir);
+        if running_compatible {
+            return Ok(Some(CuaHelperUpgradeAction::Reused(status)));
         }
-        return Ok(Some(launch_cua_helper_app(data_dir)?));
+        // Running helper is below required protocol and no managed copy exists.
+        // Prefer an existing compatible bundle (e.g. upgraded Bifrost.app/Contents/Helpers)
+        // before falling back to installing a managed copy under data_dir/helpers/.
+        let compatible_candidate =
+            find_installed_cua_helper_app_for_protocol_in(candidates, required_protocol_version)
+                .filter(|path| {
+                    read_helper_bundle_protocol_version(path)
+                        .is_some_and(|version| version >= required_protocol_version)
+                });
+        if let Some(app_path) = compatible_candidate {
+            stop_previous_unless_dry_run(data_dir);
+            return Ok(Some(CuaHelperUpgradeAction::Refreshed(
+                launch_cua_helper_app_at(data_dir, app_path)?,
+            )));
+        }
+        return Ok(Some(CuaHelperUpgradeAction::Refreshed(
+            reinstall_and_launch_cua_helper(data_dir, bifrost_exe)?,
+        )));
     }
+
     Ok(None)
 }
 
@@ -441,19 +612,21 @@ pub fn launch_cua_helper_app(data_dir: &Path) -> Result<CuaHelperStatus> {
             "{CUA_HELPER_APP_NAME} is not installed; run `bifrost remote setup --install-helper` first"
         ))
     })?;
+    launch_cua_helper_app_at(data_dir, app_path)
+}
 
+fn launch_cua_helper_app_at(data_dir: &Path, app_path: PathBuf) -> Result<CuaHelperStatus> {
     if let Some(client) = CuaHelperClient::connect(data_dir) {
         if let Ok(ping) = client.ping() {
-            if !should_restart_running_helper(&ping, env!("CARGO_PKG_VERSION")) {
+            if !should_restart_running_helper(&ping, CUA_HELPER_PROTOCOL_VERSION) {
                 return Ok(probe_cua_helper_status_with_path(data_dir, Some(app_path)));
             }
             if cfg!(test) || std::env::var("BIFROST_AUTOMATION_DRY_RUN_OPEN").as_deref() == Ok("1")
             {
                 return Ok(probe_cua_helper_status_with_path(data_dir, Some(app_path)));
             }
-            // macOS caches TCC grants per-PID (notably CGPreflightScreenCaptureAccess), and an
-            // older helper binary stays resident after upgrade. Restart cleanly so the new PID
-            // observes freshly toggled permissions and matches the current Bifrost version.
+            // Smoothly restart the unmodified binary when macOS per-PID TCC caches still
+            // report denied permissions, or when switching off a protocol-incompatible helper.
             let _ = super::helper_install::stop_previous(data_dir);
         }
     }
@@ -717,9 +890,10 @@ pub fn probe_cua_helper_status_with_path(
     data_dir: &Path,
     installed_path: Option<PathBuf>,
 ) -> CuaHelperStatus {
-    let installed = installed_path
+    let installed_protocol_version = installed_path
         .as_deref()
-        .is_some_and(is_valid_helper_bundle);
+        .and_then(read_helper_bundle_protocol_version);
+    let installed = installed_protocol_version.is_some();
     let signed = installed_path
         .as_deref()
         .is_some_and(is_helper_bundle_signed);
@@ -735,6 +909,7 @@ pub fn probe_cua_helper_status_with_path(
                 .and_then(Value::as_u64)
                 .map(|v| v as u32)
                 .or(Some(client.endpoint.pid));
+            let running_protocol_version = helper_ping_protocol_version(&ping);
             let (ax, sr) = live_required_permissions(&ping);
             let automation_permission = ping
                 .get("automation_permission")
@@ -745,6 +920,10 @@ pub fn probe_cua_helper_status_with_path(
                 .get("screencapturekit_available")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let frontmost_app = ping
+                .get("frontmost_app")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<crate::computer::AppSummary>(v).ok());
             return CuaHelperStatus {
                 installed,
                 app_path,
@@ -752,11 +931,15 @@ pub fn probe_cua_helper_status_with_path(
                 signed,
                 running: true,
                 pid,
+                protocol_version: Some(running_protocol_version),
+                required_protocol_version: CUA_HELPER_PROTOCOL_VERSION,
+                upgrade_required: running_protocol_version < CUA_HELPER_PROTOCOL_VERSION,
                 accessibility_trusted: ax,
                 screen_recording_granted: sr,
                 automation_permission,
                 overlay_available: true,
                 screencapturekit_available,
+                frontmost_app,
             };
         }
     }
@@ -768,11 +951,16 @@ pub fn probe_cua_helper_status_with_path(
         signed,
         running: false,
         pid: None,
+        protocol_version: installed_protocol_version,
+        required_protocol_version: CUA_HELPER_PROTOCOL_VERSION,
+        upgrade_required: installed_protocol_version
+            .is_some_and(|version| version < CUA_HELPER_PROTOCOL_VERSION),
         accessibility_trusted: false,
         screen_recording_granted: false,
         automation_permission: PermissionState::Unknown,
         overlay_available: false,
         screencapturekit_available: false,
+        frontmost_app: None,
     }
 }
 
@@ -954,6 +1142,7 @@ mod tests {
                             Ok(req) => match req.method.as_str() {
                                 "ping" => HelperRpcResponse::ok(json!({
                                     "bundle_id": CUA_HELPER_BUNDLE_ID,
+                                    "protocol_version": CUA_HELPER_PROTOCOL_VERSION,
                                     "pid": 4242,
                                     "accessibility_trusted": true,
                                     "screen_recording_granted": true,
@@ -1261,6 +1450,7 @@ mod tests {
                 token,
                 pid: 4242,
                 bundle_id: CUA_HELPER_BUNDLE_ID.into(),
+                protocol_version: CUA_HELPER_PROTOCOL_VERSION,
                 accessibility_trusted: false,
                 screen_recording_granted: true,
                 automation_permission: PermissionState::Unknown,
@@ -1314,6 +1504,7 @@ mod tests {
                 token,
                 pid: 4242,
                 bundle_id: CUA_HELPER_BUNDLE_ID.into(),
+                protocol_version: CUA_HELPER_PROTOCOL_VERSION,
                 accessibility_trusted: false,
                 screen_recording_granted: true,
                 automation_permission: PermissionState::Unknown,
@@ -1342,6 +1533,7 @@ mod tests {
                     port,
                     pid: 4242,
                     bundle_id: CUA_HELPER_BUNDLE_ID.into(),
+                    protocol_version: CUA_HELPER_PROTOCOL_VERSION,
                     accessibility_trusted: true,
                     screen_recording_granted: true,
                     automation_permission: PermissionState::Unknown,
@@ -1424,6 +1616,7 @@ mod tests {
             token: token.clone(),
             pid: 4242,
             bundle_id: CUA_HELPER_BUNDLE_ID.to_string(),
+            protocol_version: CUA_HELPER_PROTOCOL_VERSION,
             accessibility_trusted: true,
             screen_recording_granted: true,
             automation_permission: PermissionState::Granted,
@@ -1565,6 +1758,7 @@ mod tests {
                 token: String::new(),
                 pid: 1,
                 bundle_id: CUA_HELPER_BUNDLE_ID.to_string(),
+                protocol_version: CUA_HELPER_PROTOCOL_VERSION,
                 accessibility_trusted: false,
                 screen_recording_granted: false,
                 automation_permission: PermissionState::Unknown,
@@ -1634,6 +1828,7 @@ mod tests {
             token: "tok".into(),
             pid: 1,
             bundle_id: CUA_HELPER_BUNDLE_ID.into(),
+            protocol_version: CUA_HELPER_PROTOCOL_VERSION,
             accessibility_trusted: false,
             screen_recording_granted: false,
             automation_permission: PermissionState::Unknown,
@@ -1647,6 +1842,7 @@ mod tests {
             token: "tok".into(),
             pid: 1,
             bundle_id: CUA_HELPER_BUNDLE_ID.into(),
+            protocol_version: CUA_HELPER_PROTOCOL_VERSION,
             accessibility_trusted: false,
             screen_recording_granted: false,
             automation_permission: PermissionState::Unknown,
@@ -1666,6 +1862,7 @@ mod tests {
                 token: tok,
                 pid: 4242,
                 bundle_id: CUA_HELPER_BUNDLE_ID.into(),
+                protocol_version: CUA_HELPER_PROTOCOL_VERSION,
                 accessibility_trusted: true,
                 screen_recording_granted: true,
                 automation_permission: PermissionState::Granted,
@@ -1750,6 +1947,7 @@ mod tests {
             token: token.clone(),
             pid: 4242,
             bundle_id: CUA_HELPER_BUNDLE_ID.to_string(),
+            protocol_version: CUA_HELPER_PROTOCOL_VERSION,
             accessibility_trusted: true,
             screen_recording_granted: true,
             automation_permission: PermissionState::Granted,
@@ -1856,6 +2054,7 @@ mod tests {
                 token: String::new(),
                 pid: 1,
                 bundle_id: CUA_HELPER_BUNDLE_ID.to_string(),
+                protocol_version: CUA_HELPER_PROTOCOL_VERSION,
                 accessibility_trusted: false,
                 screen_recording_granted: false,
                 automation_permission: PermissionState::Unknown,
@@ -1892,6 +2091,7 @@ mod tests {
                 token: "no-sr-tok".to_string(),
                 pid: 4243,
                 bundle_id: CUA_HELPER_BUNDLE_ID.to_string(),
+                protocol_version: CUA_HELPER_PROTOCOL_VERSION,
                 accessibility_trusted: true,
                 screen_recording_granted: false,
                 automation_permission: PermissionState::Unknown,
@@ -1906,52 +2106,200 @@ mod tests {
     }
 
     #[test]
-    fn should_restart_running_helper_checks_permissions_and_version() {
+    fn helper_protocol_version_parses_plist_endpoint_and_ping_with_legacy_v1_fallback() {
+        let plist_v2 = render_helper_info_plist("0.0.223");
+        assert!(plist_v2.contains("<key>BifrostHelperProtocolVersion</key>"));
+        assert!(plist_v2.contains(&format!("<integer>{CUA_HELPER_PROTOCOL_VERSION}</integer>")));
+        assert_eq!(
+            parse_helper_protocol_version_from_plist(&plist_v2),
+            CUA_HELPER_PROTOCOL_VERSION
+        );
+
+        let legacy_plist = "<plist><dict><key>CFBundleShortVersionString</key><string>0.0.221</string></dict></plist>";
+        assert_eq!(
+            parse_helper_protocol_version_from_plist(legacy_plist),
+            CUA_HELPER_LEGACY_PROTOCOL_VERSION
+        );
+
+        let string_plist =
+            "<plist><dict><key>BifrostHelperProtocolVersion</key><string>3</string></dict></plist>";
+        assert_eq!(parse_helper_protocol_version_from_plist(string_plist), 3);
+
+        let bad_plist = "<plist><dict><key>BifrostHelperProtocolVersion</key><integer>0</integer></dict></plist>";
+        assert_eq!(
+            parse_helper_protocol_version_from_plist(bad_plist),
+            CUA_HELPER_LEGACY_PROTOCOL_VERSION
+        );
+        let unexpected_tag_plist =
+            "<plist><dict><key>BifrostHelperProtocolVersion</key><true/></dict></plist>";
+        assert_eq!(
+            parse_helper_protocol_version_from_plist(unexpected_tag_plist),
+            CUA_HELPER_LEGACY_PROTOCOL_VERSION
+        );
+
+        let bin_dir = tempfile::tempdir().unwrap();
+        let bin_app = bin_dir.path().join(CUA_HELPER_APP_NAME);
+        std::fs::create_dir_all(bin_app.join("Contents/MacOS")).unwrap();
+        std::fs::write(
+            bin_app
+                .join("Contents/MacOS")
+                .join(CUA_HELPER_EXECUTABLE_NAME),
+            b"bin",
+        )
+        .unwrap();
+        std::fs::write(bin_app.join("Contents/Info.plist"), [0xff, 0xfe, 0x00]).unwrap();
+        assert_eq!(
+            read_helper_bundle_protocol_version(&bin_app),
+            Some(CUA_HELPER_LEGACY_PROTOCOL_VERSION)
+        );
+
+        // Legacy cua-helper.json without protocol_version deserializes as v1.
+        let legacy_ep: CuaHelperEndpoint = serde_json::from_value(json!({
+            "port": 1234,
+            "token": "tok",
+            "pid": 99,
+            "bundle_id": CUA_HELPER_BUNDLE_ID,
+            "accessibility_trusted": true,
+            "screen_recording_granted": true,
+        }))
+        .unwrap();
+        assert_eq!(
+            legacy_ep.protocol_version,
+            CUA_HELPER_LEGACY_PROTOCOL_VERSION
+        );
+
+        assert_eq!(
+            helper_ping_protocol_version(&json!({"version": "0.0.221"})),
+            CUA_HELPER_LEGACY_PROTOCOL_VERSION
+        );
+        assert_eq!(
+            helper_ping_protocol_version(&json!({"protocol_version": 0})),
+            CUA_HELPER_LEGACY_PROTOCOL_VERSION
+        );
+        assert_eq!(
+            helper_ping_protocol_version(&json!({"protocol_version": 2})),
+            2
+        );
+    }
+
+    #[test]
+    fn find_installed_helper_prefers_compatible_managed_copy_and_skips_stale_managed_for_bundled() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_bundle = |root: &Path, plist: &str| {
+            let app = root.join(CUA_HELPER_APP_NAME);
+            std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+            std::fs::write(
+                app.join("Contents/MacOS").join(CUA_HELPER_EXECUTABLE_NAME),
+                b"bin",
+            )
+            .unwrap();
+            std::fs::write(app.join("Contents/Info.plist"), plist).unwrap();
+            app
+        };
+
+        let managed_root = dir.path().join("managed");
+        let bundled_root = dir.path().join("bundled");
+        let legacy_plist = "<plist><dict><key>CFBundleShortVersionString</key><string>0.0.221</string></dict></plist>";
+        let current_plist = render_helper_info_plist("0.0.223");
+
+        // 1. Both managed and bundled satisfy protocol v2 -> managed wins to preserve TCC.
+        let managed = make_bundle(&managed_root, &current_plist);
+        let bundled = make_bundle(&bundled_root, &current_plist);
+        assert_eq!(
+            find_installed_cua_helper_app_in(&[managed.clone(), bundled.clone()]),
+            Some(managed.clone())
+        );
+
+        // 2. Managed is legacy v1 while bundled satisfies v2 -> bundled wins.
+        std::fs::write(managed.join("Contents/Info.plist"), legacy_plist).unwrap();
+        assert_eq!(
+            find_installed_cua_helper_app_in(&[managed.clone(), bundled.clone()]),
+            Some(bundled.clone())
+        );
+
+        // 3. Only legacy v1 exists -> falls back to legacy bundle and probe marks upgrade_required.
+        assert_eq!(
+            find_installed_cua_helper_app_in(std::slice::from_ref(&managed)),
+            Some(managed.clone())
+        );
+        let status = probe_cua_helper_status_with_path(dir.path(), Some(managed));
+        assert!(status.installed);
+        assert!(!status.running);
+        assert_eq!(
+            status.protocol_version,
+            Some(CUA_HELPER_LEGACY_PROTOCOL_VERSION)
+        );
+        assert_eq!(
+            status.required_protocol_version,
+            CUA_HELPER_PROTOCOL_VERSION
+        );
+        assert!(status.upgrade_required);
+    }
+
+    #[test]
+    fn should_restart_running_helper_checks_permissions_and_protocol_version_not_pkg_version() {
+        // Different Bifrost version string (e.g. 0.0.223 vs 0.0.224) with compatible protocol_version
+        // and granted permissions must NOT restart.
         assert!(!should_restart_running_helper(
             &json!({
                 "accessibility_trusted": true,
                 "screen_recording_granted": true,
-                "version": "0.0.222",
+                "version": "0.0.223",
+                "protocol_version": CUA_HELPER_PROTOCOL_VERSION,
             }),
-            "0.0.222"
+            CUA_HELPER_PROTOCOL_VERSION
         ));
-        // Missing Screen Recording or Accessibility triggers restart to refresh per-PID TCC cache.
+        assert!(!should_restart_running_helper(
+            &json!({
+                "accessibility_trusted": true,
+                "screen_recording_granted": true,
+                "version": "0.0.999",
+                "protocol_version": CUA_HELPER_PROTOCOL_VERSION + 1,
+            }),
+            CUA_HELPER_PROTOCOL_VERSION
+        ));
+        // Missing Screen Recording or Accessibility triggers smooth same-binary restart to refresh TCC cache.
         assert!(should_restart_running_helper(
             &json!({
                 "accessibility_trusted": true,
                 "screen_recording_granted": false,
-                "version": "0.0.222",
+                "version": "0.0.223",
+                "protocol_version": CUA_HELPER_PROTOCOL_VERSION,
             }),
-            "0.0.222"
+            CUA_HELPER_PROTOCOL_VERSION
         ));
         assert!(should_restart_running_helper(
             &json!({
                 "accessibility_trusted": false,
                 "screen_recording_granted": true,
-                "version": "0.0.222",
+                "version": "0.0.223",
+                "protocol_version": CUA_HELPER_PROTOCOL_VERSION,
             }),
-            "0.0.222"
+            CUA_HELPER_PROTOCOL_VERSION
         ));
-        // Older or missing version triggers restart after upgrade.
+        // Older or missing protocol_version (<=0.0.221 legacy v1) triggers restart.
+        assert!(should_restart_running_helper(
+            &json!({
+                "accessibility_trusted": true,
+                "screen_recording_granted": true,
+                "version": "0.0.223",
+                "protocol_version": CUA_HELPER_LEGACY_PROTOCOL_VERSION,
+            }),
+            CUA_HELPER_PROTOCOL_VERSION
+        ));
         assert!(should_restart_running_helper(
             &json!({
                 "accessibility_trusted": true,
                 "screen_recording_granted": true,
                 "version": "0.0.221",
             }),
-            "0.0.222"
-        ));
-        assert!(should_restart_running_helper(
-            &json!({
-                "accessibility_trusted": true,
-                "screen_recording_granted": true,
-            }),
-            "0.0.222"
+            CUA_HELPER_PROTOCOL_VERSION
         ));
     }
 
     #[test]
-    fn refresh_cua_helper_after_upgrade_noop_when_absent_and_updates_managed_bundle() {
+    fn refresh_cua_helper_after_upgrade_reuses_compatible_helper_and_refreshes_only_when_abi_lags()
+    {
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("bifrost");
         #[cfg(target_os = "macos")]
@@ -1959,29 +2307,57 @@ mod tests {
         #[cfg(not(target_os = "macos"))]
         std::fs::write(&exe, b"exe").unwrap();
 
-        // Not installed and not running -> Ok(None) without creating any bundle.
+        // 1. Not installed and not running -> Ok(None) without creating any bundle.
         assert!(refresh_cua_helper_after_upgrade(dir.path(), &exe)
             .unwrap()
             .is_none());
-        assert!(!dir
-            .path()
-            .join("helpers")
-            .join(CUA_HELPER_APP_NAME)
-            .exists());
+        let managed = dir.path().join("helpers").join(CUA_HELPER_APP_NAME);
+        assert!(!managed.exists());
 
-        // When managed copy exists, upgrade refreshes it in place.
+        // 2. Managed copy already satisfies CUA_HELPER_PROTOCOL_VERSION -> strictly reused
+        //    without overwriting or re-signing (preserve sentinel marker inside bundle).
         let _ = install_cua_helper_app(dir.path(), &exe).unwrap();
-        let updated = refresh_cua_helper_after_upgrade(dir.path(), &exe)
+        let sentinel = managed.join("Contents/Resources/tcc-preserve-marker");
+        std::fs::write(&sentinel, b"keep-cdhash").unwrap();
+        let reused = refresh_cua_helper_after_upgrade(dir.path(), &exe)
             .unwrap()
-            .expect("managed helper should be refreshed");
-        assert!(updated.installed);
+            .expect("compatible managed helper should return Reused");
+        assert!(
+            matches!(reused, CuaHelperUpgradeAction::Reused(ref st) if st.installed && !st.upgrade_required)
+        );
+        assert!(
+            sentinel.exists(),
+            "compatible helper bundle must not be overwritten or re-signed"
+        );
 
-        let spawn_mock_ping = |pid: u32, sr_granted: bool, ver: &'static str| {
+        // 3. Managed copy downgraded to legacy v1 Info.plist -> ABI mismatch triggers refresh.
+        std::fs::write(
+            managed.join("Contents/Info.plist"),
+            "<plist><dict><key>CFBundleShortVersionString</key><string>0.0.221</string></dict></plist>",
+        )
+        .unwrap();
+        let refreshed = refresh_cua_helper_after_upgrade(dir.path(), &exe)
+            .unwrap()
+            .expect("legacy v1 managed helper must be refreshed");
+        assert!(
+            matches!(refreshed, CuaHelperUpgradeAction::Refreshed(ref st) if st.installed && !st.upgrade_required)
+        );
+        assert!(
+            !sentinel.exists(),
+            "stale v1 bundle should be replaced cleanly when protocol_version lags"
+        );
+        assert_eq!(
+            read_helper_bundle_protocol_version(&managed),
+            Some(CUA_HELPER_PROTOCOL_VERSION)
+        );
+
+        let spawn_mock_ping = |pid: u32, sr_granted: bool, proto: Option<u32>| {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
             let port = listener.local_addr().unwrap().port();
             let stop = Arc::new(AtomicBool::new(false));
             let stop_c = stop.clone();
+            let data_dir_c = dir.path().to_path_buf();
             let handle = std::thread::spawn(move || {
                 while !stop_c.load(Ordering::SeqCst) {
                     match listener.accept() {
@@ -1991,13 +2367,26 @@ mod tests {
                             let mut line = String::new();
                             let mut reader = BufReader::new(stream.try_clone().unwrap());
                             if reader.read_line(&mut line).unwrap_or(0) > 0 {
-                                let resp = HelperRpcResponse::ok(json!({
-                                    "bundle_id": CUA_HELPER_BUNDLE_ID,
-                                    "version": ver,
-                                    "pid": pid,
-                                    "accessibility_trusted": true,
-                                    "screen_recording_granted": sr_granted,
-                                }));
+                                let is_shutdown =
+                                    serde_json::from_str::<HelperRpcRequest>(line.trim())
+                                        .is_ok_and(|req| req.method == "shutdown");
+                                let resp = if is_shutdown {
+                                    remove_cua_helper_endpoint(&data_dir_c);
+                                    stop_c.store(true, Ordering::SeqCst);
+                                    HelperRpcResponse::ok(json!({ "stopping": true }))
+                                } else {
+                                    let mut payload = json!({
+                                        "bundle_id": CUA_HELPER_BUNDLE_ID,
+                                        "version": "0.0.221",
+                                        "pid": pid,
+                                        "accessibility_trusted": true,
+                                        "screen_recording_granted": sr_granted,
+                                    });
+                                    if let Some(p) = proto {
+                                        payload["protocol_version"] = json!(p);
+                                    }
+                                    HelperRpcResponse::ok(payload)
+                                };
                                 let mut out = serde_json::to_string(&resp).unwrap();
                                 out.push('\n');
                                 let _ = stream.write_all(out.as_bytes());
@@ -2014,45 +2403,243 @@ mod tests {
             (port, stop, handle)
         };
 
-        // Exercise launch_cua_helper_app against live mock helper (healthy vs denied).
-        for (sr_granted, ver) in [(true, env!("CARGO_PKG_VERSION")), (false, "0.0.1")] {
-            let (port, stop, srv) = spawn_mock_ping(9876, sr_granted, ver);
-            write_cua_helper_endpoint(
-                dir.path(),
-                &CuaHelperEndpoint {
-                    port,
-                    token: "launch-tok".into(),
-                    pid: 9876,
-                    bundle_id: CUA_HELPER_BUNDLE_ID.into(),
-                    accessibility_trusted: true,
-                    screen_recording_granted: sr_granted,
-                    automation_permission: PermissionState::Granted,
-                },
-            )
-            .unwrap();
-            let st = launch_cua_helper_app(dir.path()).unwrap();
-            assert!(st.installed);
-            stop.store(true, Ordering::SeqCst);
-            let _ = srv.join();
-        }
-
-        // Also cover refresh_cua_helper_after_upgrade when helper is running from a non-managed bundle.
-        std::fs::remove_dir_all(dir.path().join("helpers").join(CUA_HELPER_APP_NAME)).unwrap();
-        let (port, stop, srv) = spawn_mock_ping(9877, true, env!("CARGO_PKG_VERSION"));
+        // 4. Running helper with compatible protocol_version + granted perms -> Reused even when
+        //    its reported Bifrost version string differs from CARGO_PKG_VERSION.
+        let (port, stop, srv) = spawn_mock_ping(9876, true, Some(CUA_HELPER_PROTOCOL_VERSION));
         write_cua_helper_endpoint(
             dir.path(),
             &CuaHelperEndpoint {
                 port,
-                token: "non-managed-tok".into(),
-                pid: 9877,
+                token: "launch-tok".into(),
+                pid: 9876,
                 bundle_id: CUA_HELPER_BUNDLE_ID.into(),
+                protocol_version: CUA_HELPER_PROTOCOL_VERSION,
                 accessibility_trusted: true,
                 screen_recording_granted: true,
                 automation_permission: PermissionState::Granted,
             },
         )
         .unwrap();
-        let _ = refresh_cua_helper_after_upgrade(dir.path(), &exe);
+        let st = launch_cua_helper_app(dir.path()).unwrap();
+        assert!(st.installed && st.running && !st.upgrade_required);
+        assert_eq!(st.protocol_version, Some(CUA_HELPER_PROTOCOL_VERSION));
+        let outcome = refresh_cua_helper_after_upgrade(dir.path(), &exe)
+            .unwrap()
+            .expect("running compatible helper reused");
+        assert!(matches!(outcome, CuaHelperUpgradeAction::Reused(_)));
+        stop.store(true, Ordering::SeqCst);
+        let _ = srv.join();
+
+        // 5. Running legacy v1 helper (no protocol_version in ping) with compatible managed bundle
+        //    on disk -> restarts unmodified bundle without overwriting it.
+        std::fs::write(&sentinel, b"keep-existing-v2").unwrap();
+        let (port, stop, srv) = spawn_mock_ping(9877, true, None);
+        write_cua_helper_endpoint(
+            dir.path(),
+            &CuaHelperEndpoint {
+                port,
+                token: "legacy-tok".into(),
+                pid: 9877,
+                bundle_id: CUA_HELPER_BUNDLE_ID.into(),
+                protocol_version: CUA_HELPER_LEGACY_PROTOCOL_VERSION,
+                accessibility_trusted: true,
+                screen_recording_granted: true,
+                automation_permission: PermissionState::Granted,
+            },
+        )
+        .unwrap();
+        let probed = probe_cua_helper_status(dir.path());
+        assert_eq!(
+            probed.protocol_version,
+            Some(CUA_HELPER_LEGACY_PROTOCOL_VERSION)
+        );
+        assert!(probed.upgrade_required);
+        let outcome = refresh_cua_helper_after_upgrade(dir.path(), &exe)
+            .unwrap()
+            .expect("running legacy process should refresh");
+        assert!(matches!(outcome, CuaHelperUpgradeAction::Refreshed(_)));
+        assert!(
+            sentinel.exists(),
+            "compatible disk bundle was not overwritten"
+        );
+        stop.store(true, Ordering::SeqCst);
+        let _ = srv.join();
+
+        // 6. Non-managed running helper: compatible -> Reused without creating managed copy.
+        std::fs::remove_dir_all(&managed).unwrap();
+        let (port, stop, srv) = spawn_mock_ping(9878, true, Some(CUA_HELPER_PROTOCOL_VERSION));
+        write_cua_helper_endpoint(
+            dir.path(),
+            &CuaHelperEndpoint {
+                port,
+                token: "non-managed-tok".into(),
+                pid: 9878,
+                bundle_id: CUA_HELPER_BUNDLE_ID.into(),
+                protocol_version: CUA_HELPER_PROTOCOL_VERSION,
+                accessibility_trusted: true,
+                screen_recording_granted: true,
+                automation_permission: PermissionState::Granted,
+            },
+        )
+        .unwrap();
+        let outcome = refresh_cua_helper_after_upgrade(dir.path(), &exe)
+            .unwrap()
+            .expect("non-managed compatible helper reused");
+        assert!(matches!(outcome, CuaHelperUpgradeAction::Reused(_)));
+        assert!(!managed.exists());
+
+        // 7. Non-managed running helper below required protocol with a compatible bundled candidate
+        //    restarts from that bundled candidate without creating a duplicate managed copy.
+        let bundled_dir = tempfile::tempdir().unwrap();
+        let bundled_app = bundled_dir.path().join(CUA_HELPER_APP_NAME);
+        std::fs::create_dir_all(bundled_app.join("Contents/MacOS")).unwrap();
+        std::fs::write(
+            bundled_app
+                .join("Contents/MacOS")
+                .join(CUA_HELPER_EXECUTABLE_NAME),
+            b"bin",
+        )
+        .unwrap();
+        std::fs::write(
+            bundled_app.join("Contents/Info.plist"),
+            format!(
+                "<plist><dict><key>{CUA_HELPER_PROTOCOL_VERSION_PLIST_KEY}</key><integer>{}</integer></dict></plist>",
+                CUA_HELPER_PROTOCOL_VERSION + 1
+            ),
+        )
+        .unwrap();
+        let outcome_bundled = refresh_cua_helper_after_upgrade_with_candidates(
+            dir.path(),
+            &exe,
+            CUA_HELPER_PROTOCOL_VERSION + 1,
+            std::slice::from_ref(&bundled_app),
+        )
+        .unwrap()
+        .expect("non-managed outdated helper should relaunch compatible bundled candidate");
+        assert!(matches!(
+            outcome_bundled,
+            CuaHelperUpgradeAction::Refreshed(_)
+        ));
+        assert!(!managed.exists());
+
+        // 8. Non-managed running helper below required protocol with no compatible candidate falls back to managed install.
+        let outcome_upgrade = refresh_cua_helper_after_upgrade_with_candidates(
+            dir.path(),
+            &exe,
+            CUA_HELPER_PROTOCOL_VERSION + 1,
+            &[],
+        )
+        .unwrap()
+        .expect("non-managed outdated helper refreshed");
+        assert!(matches!(
+            outcome_upgrade,
+            CuaHelperUpgradeAction::Refreshed(_)
+        ));
+        stop.store(true, Ordering::SeqCst);
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn exec_status_prefers_helper_frontmost_app_and_falls_back_when_legacy_ping_omits_it() {
+        use crate::computer::coverage_tests::CovMockBackend;
+        use crate::computer::{AppSummary, ComputerService};
+        use crate::policy::{AbortSwitch, AutomationScope};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mock_backend = Arc::new(CovMockBackend::new());
+        // Simulate a stale CLI/worker NSWorkspace snapshot stuck on loginwindow.
+        *mock_backend.frontmost.write() = Some(AppSummary {
+            id: "com.apple.loginwindow".into(),
+            name: "loginwindow".into(),
+            pid: 100,
+            active: true,
+        });
+        let svc = ComputerService::new(mock_backend.clone(), AbortSwitch::new())
+            .with_data_dir(dir.path().to_path_buf());
+        let cfg = AutomationConfig::default();
+
+        // Spawn mock helper whose ping reports live Finder frontmost_app.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let send_frontmost = Arc::new(AtomicBool::new(true));
+        let stop_c = stop.clone();
+        let send_fm_c = send_frontmost.clone();
+        let srv = std::thread::spawn(move || {
+            while !stop_c.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                        let mut line = String::new();
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        if reader.read_line(&mut line).unwrap_or(0) > 0 {
+                            let mut body = json!({
+                                "bundle_id": CUA_HELPER_BUNDLE_ID,
+                                "protocol_version": CUA_HELPER_PROTOCOL_VERSION,
+                                "pid": 7777,
+                                "accessibility_trusted": true,
+                                "screen_recording_granted": true,
+                                "automation_permission": "granted",
+                            });
+                            if send_fm_c.load(Ordering::SeqCst) {
+                                body["frontmost_app"] = json!({
+                                    "id": "com.apple.finder",
+                                    "name": "Finder",
+                                    "pid": 1257,
+                                    "active": true,
+                                });
+                            }
+                            let resp = HelperRpcResponse::ok(body);
+                            let mut out = serde_json::to_string(&resp).unwrap();
+                            out.push('\n');
+                            let _ = stream.write_all(out.as_bytes());
+                            let _ = stream.flush();
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        write_cua_helper_endpoint(
+            dir.path(),
+            &CuaHelperEndpoint {
+                port,
+                token: "fm-tok".into(),
+                pid: 7777,
+                bundle_id: CUA_HELPER_BUNDLE_ID.into(),
+                protocol_version: CUA_HELPER_PROTOCOL_VERSION,
+                accessibility_trusted: true,
+                screen_recording_granted: true,
+                automation_permission: PermissionState::Granted,
+            },
+        )
+        .unwrap();
+
+        // 1. Live helper frontmost_app overrides stale local backend frontmost_app.
+        let status_live = svc
+            .execute_command("status", &json!({}), AutomationScope::Observe, &cfg)
+            .unwrap();
+        assert_eq!(status_live["frontmost_app"]["id"], "com.apple.finder");
+        assert_eq!(status_live["frontmost_app"]["name"], "Finder");
+        assert_eq!(status_live["frontmost_app"]["pid"], 1257);
+
+        // 2. Legacy helper omitting frontmost_app falls back cleanly to local backend.
+        send_frontmost.store(false, Ordering::SeqCst);
+        let status_legacy = svc
+            .execute_command("status", &json!({}), AutomationScope::Observe, &cfg)
+            .unwrap();
+        assert_eq!(
+            status_legacy["frontmost_app"]["id"],
+            "com.apple.loginwindow"
+        );
+        assert_eq!(status_legacy["frontmost_app"]["pid"], 100);
+
         stop.store(true, Ordering::SeqCst);
         let _ = srv.join();
     }

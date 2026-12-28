@@ -210,57 +210,12 @@ pub(crate) fn manage_window_with_action_macos(
         }
     }
 
-    if let (Some(px), Some(py)) = (x, y) {
-        let pt = CGPoint { x: px, y: py };
-        // SAFETY: Creates owned AXValueRef for CGPoint, sets AXPosition, then releases it.
-        let rc = unsafe {
-            let val = AXValueCreate(K_AX_VALUE_CGPOINT_TYPE, (&pt as *const CGPoint).cast());
-            if val.is_null() {
-                -25200
-            } else {
-                let attr = CFString::new("AXPosition");
-                let rc = AXUIElementSetAttributeValue(
-                    win_ref,
-                    attr.as_concrete_TypeRef() as CFTypeRef,
-                    val as CFTypeRef,
-                );
-                CFRelease(val.cast());
-                rc
-            }
-        };
-        if rc != 0 {
-            drop(ax_windows);
-            unsafe { CFRelease(app_ref.cast()) };
-            return Err(ax_err("window_manage move", "AXPosition", rc));
-        }
-    }
-
-    if let (Some(w), Some(h)) = (width, height) {
-        let sz = CGSize {
-            width: w,
-            height: h,
-        };
-        // SAFETY: Creates owned AXValueRef for CGSize, sets AXSize, then releases it.
-        let rc = unsafe {
-            let val = AXValueCreate(K_AX_VALUE_CGSIZE_TYPE, (&sz as *const CGSize).cast());
-            if val.is_null() {
-                -25200
-            } else {
-                let attr = CFString::new("AXSize");
-                let rc = AXUIElementSetAttributeValue(
-                    win_ref,
-                    attr.as_concrete_TypeRef() as CFTypeRef,
-                    val as CFTypeRef,
-                );
-                CFRelease(val.cast());
-                rc
-            }
-        };
-        if rc != 0 {
-            drop(ax_windows);
-            unsafe { CFRelease(app_ref.cast()) };
-            return Err(ax_err("window_manage resize", "AXSize", rc));
-        }
+    let requested_pos = x.zip(y);
+    let requested_size = width.zip(height);
+    if let Err(err) = apply_ax_window_geometry(win_ref, requested_pos, requested_size) {
+        drop(ax_windows);
+        unsafe { CFRelease(app_ref.cast()) };
+        return Err(err);
     }
 
     match action {
@@ -305,40 +260,21 @@ pub(crate) fn manage_window_with_action_macos(
         _ => {}
     }
 
-    let mut updated_bounds = ax_bounds(win_ref);
-    let mut moved: Option<bool> = None;
-    if let (Some(px), Some(py)) = (x, y) {
-        let (final_bounds, did_move, move_warning) =
-            reconcile_window_move_with(px, py, updated_bounds, || {
-                std::thread::sleep(std::time::Duration::from_millis(30));
-                let _ = set_ax_position_point(win_ref, px, py);
-                ax_bounds(win_ref)
-            });
-        updated_bounds = final_bounds;
-        moved = Some(did_move);
-        if let Some(w) = move_warning {
-            warnings.push(w);
-        }
-    }
-    let title = ax_string_attr(win_ref, "AXTitle");
+    let resp = finalize_ax_window_manage(
+        win_ref,
+        WindowManageMeta {
+            window_id: resolved_wid.or(window_id),
+            pid: target_pid,
+            focused: focus_applied,
+            action,
+            requested_pos,
+            requested_size,
+        },
+        warnings,
+    );
     drop(ax_windows);
     unsafe { CFRelease(app_ref.cast()) };
-
-    let mut win_obj = json!({
-        "window_id": resolved_wid.or(window_id),
-        "pid": target_pid,
-        "title": title,
-        "focused": focus_applied,
-        "action": action,
-        "bounds": updated_bounds,
-    });
-    if let Some(m) = moved {
-        win_obj["moved"] = json!(m);
-    }
-    if !warnings.is_empty() {
-        win_obj["warnings"] = json!(warnings);
-    }
-    Ok(json!({ "window": win_obj }))
+    Ok(resp)
 }
 
 fn set_ax_position_point(win_ref: AXUIElementRef, px: f64, py: f64) -> i32 {
@@ -360,7 +296,37 @@ fn set_ax_position_point(win_ref: AXUIElementRef, px: f64, py: f64) -> i32 {
     }
 }
 
+fn set_ax_size(win_ref: AXUIElementRef, w: f64, h: f64) -> i32 {
+    let sz = CGSize {
+        width: w,
+        height: h,
+    };
+    // SAFETY: Creates owned AXValueRef for CGSize, sets AXSize, then releases it.
+    unsafe {
+        let val = AXValueCreate(K_AX_VALUE_CGSIZE_TYPE, (&sz as *const CGSize).cast());
+        if val.is_null() {
+            return -25200;
+        }
+        let attr = CFString::new("AXSize");
+        let rc = AXUIElementSetAttributeValue(
+            win_ref,
+            attr.as_concrete_TypeRef() as CFTypeRef,
+            val as CFTypeRef,
+        );
+        CFRelease(val.cast());
+        rc
+    }
+}
+
 const WINDOW_MOVE_TOLERANCE_PX: f64 = 20.0;
+const WINDOW_SIZE_TOLERANCE_PX: f64 = 10.0;
+
+pub(crate) struct WindowGeometryReconcile {
+    pub bounds: Option<crate::ax::AxRect>,
+    pub moved: Option<bool>,
+    pub resized: Option<bool>,
+    pub warnings: Vec<String>,
+}
 
 pub(crate) fn window_move_mismatch(
     requested_x: f64,
@@ -377,28 +343,220 @@ pub(crate) fn window_move_mismatch(
     }
 }
 
+pub(crate) fn window_size_mismatch(
+    requested_w: f64,
+    requested_h: f64,
+    actual: Option<&crate::ax::AxRect>,
+) -> Option<(f64, f64)> {
+    let b = actual?;
+    if (b.width - requested_w).abs() > WINDOW_SIZE_TOLERANCE_PX
+        || (b.height - requested_h).abs() > WINDOW_SIZE_TOLERANCE_PX
+    {
+        Some((b.width, b.height))
+    } else {
+        None
+    }
+}
+
+/// Applies `AXSize` before `AXPosition` so AppKit windows (e.g. TextEdit) do not shift their
+/// top-left `y` origin or partially converge when resized and moved in the same call.
+fn apply_ax_window_geometry(
+    win_ref: AXUIElementRef,
+    requested_pos: Option<(f64, f64)>,
+    requested_size: Option<(f64, f64)>,
+) -> Result<()> {
+    apply_window_geometry_with(
+        requested_pos,
+        requested_size,
+        |w, h| set_ax_size(win_ref, w, h),
+        |px, py| set_ax_position_point(win_ref, px, py),
+    )
+}
+
+fn reconcile_ax_window_geometry(
+    win_ref: AXUIElementRef,
+    requested_pos: Option<(f64, f64)>,
+    requested_size: Option<(f64, f64)>,
+    initial_bounds: Option<crate::ax::AxRect>,
+) -> WindowGeometryReconcile {
+    reconcile_window_geometry_with_hooks(
+        requested_pos,
+        requested_size,
+        initial_bounds,
+        || std::thread::sleep(std::time::Duration::from_millis(30)),
+        |w, h| set_ax_size(win_ref, w, h),
+        |px, py| set_ax_position_point(win_ref, px, py),
+        || ax_bounds(win_ref),
+    )
+}
+
+struct WindowManageMeta<'a> {
+    window_id: Option<u64>,
+    pid: u32,
+    focused: bool,
+    action: Option<&'a str>,
+    requested_pos: Option<(f64, f64)>,
+    requested_size: Option<(f64, f64)>,
+}
+
+fn finalize_ax_window_manage(
+    win_ref: AXUIElementRef,
+    meta: WindowManageMeta<'_>,
+    warnings: Vec<String>,
+) -> Value {
+    let reconciled = reconcile_ax_window_geometry(
+        win_ref,
+        meta.requested_pos,
+        meta.requested_size,
+        ax_bounds(win_ref),
+    );
+    let title = ax_string_attr(win_ref, "AXTitle");
+    build_window_manage_response(
+        meta.window_id,
+        meta.pid,
+        title,
+        meta.focused,
+        meta.action,
+        reconciled,
+        warnings,
+    )
+}
+
+fn build_window_manage_response(
+    window_id: Option<u64>,
+    pid: u32,
+    title: Option<String>,
+    focused: bool,
+    action: Option<&str>,
+    reconciled: WindowGeometryReconcile,
+    mut warnings: Vec<String>,
+) -> Value {
+    warnings.extend(reconciled.warnings);
+    let mut win_obj = json!({
+        "window_id": window_id,
+        "pid": pid,
+        "title": title,
+        "focused": focused,
+        "action": action,
+        "bounds": reconciled.bounds,
+    });
+    if let Some(m) = reconciled.moved {
+        win_obj["moved"] = json!(m);
+    }
+    if let Some(r) = reconciled.resized {
+        win_obj["resized"] = json!(r);
+    }
+    if !warnings.is_empty() {
+        win_obj["warnings"] = json!(warnings);
+    }
+    json!({ "window": win_obj })
+}
+
+pub(crate) fn apply_window_geometry_with(
+    requested_pos: Option<(f64, f64)>,
+    requested_size: Option<(f64, f64)>,
+    mut set_size: impl FnMut(f64, f64) -> i32,
+    mut set_pos: impl FnMut(f64, f64) -> i32,
+) -> Result<()> {
+    if let Some((w, h)) = requested_size {
+        let rc = set_size(w, h);
+        if rc != 0 {
+            return Err(ax_err("window_manage resize", "AXSize", rc));
+        }
+    }
+    if let Some((px, py)) = requested_pos {
+        let rc = set_pos(px, py);
+        if rc != 0 {
+            return Err(ax_err("window_manage move", "AXPosition", rc));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn reconcile_window_geometry_with_hooks(
+    requested_pos: Option<(f64, f64)>,
+    requested_size: Option<(f64, f64)>,
+    initial_bounds: Option<crate::ax::AxRect>,
+    sleep_once: impl FnOnce(),
+    mut set_size: impl FnMut(f64, f64) -> i32,
+    mut set_pos: impl FnMut(f64, f64) -> i32,
+    read_bounds: impl FnOnce() -> Option<crate::ax::AxRect>,
+) -> WindowGeometryReconcile {
+    if requested_pos.is_none() && requested_size.is_none() {
+        return WindowGeometryReconcile {
+            bounds: initial_bounds,
+            moved: None,
+            resized: None,
+            warnings: Vec::new(),
+        };
+    }
+    reconcile_window_geometry_with(requested_pos, requested_size, initial_bounds, || {
+        sleep_once();
+        if let Some((w, h)) = requested_size {
+            let _ = set_size(w, h);
+        }
+        if let Some((px, py)) = requested_pos {
+            let _ = set_pos(px, py);
+        }
+        read_bounds()
+    })
+}
+
+pub(crate) fn reconcile_window_geometry_with(
+    requested_pos: Option<(f64, f64)>,
+    requested_size: Option<(f64, f64)>,
+    initial_bounds: Option<crate::ax::AxRect>,
+    retry: impl FnOnce() -> Option<crate::ax::AxRect>,
+) -> WindowGeometryReconcile {
+    let needs_retry = requested_pos
+        .is_some_and(|(px, py)| window_move_mismatch(px, py, initial_bounds.as_ref()).is_some())
+        || requested_size
+            .is_some_and(|(w, h)| window_size_mismatch(w, h, initial_bounds.as_ref()).is_some());
+    let final_bounds = if needs_retry { retry() } else { initial_bounds };
+
+    let mut warnings = Vec::new();
+    let moved = requested_pos.map(|(px, py)| {
+        if let Some((ax, ay)) = window_move_mismatch(px, py, final_bounds.as_ref()) {
+            warnings.push(format!(
+                "AXPosition returned success but window remained at ({ax:.1}, {ay:.1}) instead of requested ({px:.1}, {py:.1}); macOS may have clamped cross-display or cross-Space movement"
+            ));
+            false
+        } else {
+            true
+        }
+    });
+    let resized = requested_size.map(|(w, h)| {
+        if let Some((aw, ah)) = window_size_mismatch(w, h, final_bounds.as_ref()) {
+            warnings.push(format!(
+                "AXSize returned success but window remained {aw:.1}x{ah:.1} instead of requested {w:.1}x{h:.1}; application may enforce min/max size constraints"
+            ));
+            false
+        } else {
+            true
+        }
+    });
+
+    WindowGeometryReconcile {
+        bounds: final_bounds,
+        moved,
+        resized,
+        warnings,
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn reconcile_window_move_with(
     px: f64,
     py: f64,
     initial_bounds: Option<crate::ax::AxRect>,
     retry: impl FnOnce() -> Option<crate::ax::AxRect>,
 ) -> (Option<crate::ax::AxRect>, bool, Option<String>) {
-    let final_bounds = if window_move_mismatch(px, py, initial_bounds.as_ref()).is_some() {
-        retry()
-    } else {
-        initial_bounds
-    };
-    if let Some((ax, ay)) = window_move_mismatch(px, py, final_bounds.as_ref()) {
-        (
-            final_bounds,
-            false,
-            Some(format!(
-                "AXPosition returned success but window remained at ({ax:.1}, {ay:.1}) instead of requested ({px:.1}, {py:.1}); macOS may have clamped cross-display or cross-Space movement"
-            )),
-        )
-    } else {
-        (final_bounds, true, None)
-    }
+    let res = reconcile_window_geometry_with(Some((px, py)), None, initial_bounds, retry);
+    (
+        res.bounds,
+        res.moved.unwrap_or(true),
+        res.warnings.into_iter().next(),
+    )
 }
 
 #[cfg(test)]
@@ -448,5 +606,179 @@ mod window_move_tests {
             reconcile_window_move_with(300.0, 150.0, Some(clamped.clone()), || Some(clamped));
         assert!(!ok3);
         assert!(warn3.unwrap().contains("remained at (-694.0, 148.0)"));
+    }
+
+    #[test]
+    fn reconciles_simultaneous_move_and_resize_convergence_and_reports_size_mismatch() {
+        let half_converged = AxRect {
+            x: 180.0,
+            y: 109.0,
+            width: 607.0,
+            height: 391.0,
+        };
+        let target = AxRect {
+            x: 180.0,
+            y: 140.0,
+            width: 560.0,
+            height: 360.0,
+        };
+        assert_eq!(
+            window_size_mismatch(560.0, 360.0, Some(&half_converged)),
+            Some((607.0, 391.0))
+        );
+        assert_eq!(window_size_mismatch(560.0, 360.0, Some(&target)), None);
+        assert_eq!(window_size_mismatch(560.0, 360.0, None), None);
+        assert_ne!(set_ax_size(std::ptr::null_mut(), 560.0, 360.0), 0);
+
+        // Retry triggered when size half-converges -> converges cleanly on second pass.
+        let mut retried = false;
+        let ok = reconcile_window_geometry_with(
+            Some((180.0, 140.0)),
+            Some((560.0, 360.0)),
+            Some(half_converged.clone()),
+            || {
+                retried = true;
+                Some(target.clone())
+            },
+        );
+        assert!(retried);
+        assert_eq!(ok.moved, Some(true));
+        assert_eq!(ok.resized, Some(true));
+        assert!(ok.warnings.is_empty());
+        assert_eq!(ok.bounds, Some(target.clone()));
+
+        // Already converged -> no retry.
+        let no_retry = reconcile_window_geometry_with(
+            Some((180.0, 140.0)),
+            Some((560.0, 360.0)),
+            Some(target.clone()),
+            || panic!("must not retry when both position and size match"),
+        );
+        assert_eq!(no_retry.moved, Some(true));
+        assert_eq!(no_retry.resized, Some(true));
+        assert!(no_retry.warnings.is_empty());
+
+        // Still mismatched after retry -> resized=false + clear AXSize warning.
+        let clamped_size = AxRect {
+            x: 180.0,
+            y: 140.0,
+            width: 600.0,
+            height: 390.0,
+        };
+        let failed = reconcile_window_geometry_with(
+            Some((180.0, 140.0)),
+            Some((560.0, 360.0)),
+            Some(clamped_size.clone()),
+            || Some(clamped_size),
+        );
+        assert_eq!(failed.moved, Some(true));
+        assert_eq!(failed.resized, Some(false));
+        assert_eq!(failed.warnings.len(), 1);
+        assert!(failed.warnings[0].contains("600.0x390.0"));
+        assert!(failed.warnings[0].contains("560.0x360.0"));
+
+        // Verify AXSize is applied strictly before AXPosition and errors propagate cleanly.
+        let order = std::cell::RefCell::new(Vec::new());
+        apply_window_geometry_with(
+            Some((180.0, 140.0)),
+            Some((560.0, 360.0)),
+            |w, h| {
+                order.borrow_mut().push(format!("size:{w}x{h}"));
+                0
+            },
+            |x, y| {
+                order.borrow_mut().push(format!("pos:{x},{y}"));
+                0
+            },
+        )
+        .unwrap();
+        assert_eq!(*order.borrow(), vec!["size:560x360", "pos:180,140"]);
+        assert!(
+            apply_window_geometry_with(None, Some((560.0, 360.0)), |_, _| -25200, |_, _| 0)
+                .is_err()
+        );
+        assert!(
+            apply_window_geometry_with(Some((10.0, 20.0)), None, |_, _| 0, |_, _| -25200).is_err()
+        );
+
+        // Hooks reconcile: no-op when neither pos nor size requested.
+        let noop = reconcile_window_geometry_with_hooks(
+            None,
+            None,
+            Some(target.clone()),
+            || panic!("no sleep"),
+            |_, _| 0,
+            |_, _| 0,
+            || None,
+        );
+        assert!(noop.moved.is_none() && noop.resized.is_none() && noop.warnings.is_empty());
+
+        // Hooks reconcile: mismatch sleeps once, re-applies size then pos, and reads final bounds.
+        let retry_steps = std::cell::RefCell::new(Vec::new());
+        let retried_res = reconcile_window_geometry_with_hooks(
+            Some((180.0, 140.0)),
+            Some((560.0, 360.0)),
+            Some(half_converged),
+            || retry_steps.borrow_mut().push("sleep"),
+            |_, _| {
+                retry_steps.borrow_mut().push("size");
+                0
+            },
+            |_, _| {
+                retry_steps.borrow_mut().push("pos");
+                0
+            },
+            || Some(target.clone()),
+        );
+        assert_eq!(*retry_steps.borrow(), vec!["sleep", "size", "pos"]);
+        assert_eq!(retried_res.moved, Some(true));
+        assert_eq!(retried_res.resized, Some(true));
+        assert!(retried_res.warnings.is_empty());
+
+        // Exercise AX wrapper helpers safely with a null AXUIElementRef.
+        assert!(apply_ax_window_geometry(std::ptr::null_mut(), None, None).is_ok());
+        assert!(
+            apply_ax_window_geometry(std::ptr::null_mut(), None, Some((560.0, 360.0))).is_err()
+        );
+        assert!(
+            apply_ax_window_geometry(std::ptr::null_mut(), Some((180.0, 140.0)), None).is_err()
+        );
+        let null_rec = reconcile_ax_window_geometry(
+            std::ptr::null_mut(),
+            Some((180.0, 140.0)),
+            Some((560.0, 360.0)),
+            Some(AxRect {
+                x: 180.0,
+                y: 109.0,
+                width: 607.0,
+                height: 391.0,
+            }),
+        );
+        assert!(null_rec.bounds.is_none());
+        let resp = build_window_manage_response(
+            Some(42),
+            1234,
+            Some("TextEdit".into()),
+            true,
+            None,
+            failed,
+            vec![],
+        );
+        assert_eq!(resp["window"]["moved"], true);
+        assert_eq!(resp["window"]["resized"], false);
+        assert!(resp["window"]["warnings"].is_array());
+        let fin = finalize_ax_window_manage(
+            std::ptr::null_mut(),
+            WindowManageMeta {
+                window_id: Some(42),
+                pid: 1234,
+                focused: false,
+                action: None,
+                requested_pos: None,
+                requested_size: None,
+            },
+            vec![],
+        );
+        assert_eq!(fin["window"]["window_id"], 42);
     }
 }

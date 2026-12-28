@@ -1,5 +1,5 @@
 mod ax_tree;
-use ax_tree::{ax_element_doc_text, find_document_text_in_tree, walk_ax};
+use ax_tree::{ax_element_doc_text, find_document_text_in_tree, find_target_ax_window, walk_ax};
 mod chromium;
 mod scroll;
 
@@ -996,6 +996,10 @@ impl ComputerBackend for MacOsComputerBackend {
 
         let focused_ref = ax_copy_attr(root, "AXFocusedUIElement");
         let app_title = ax_string_attr(root, "AXTitle").or_else(|| app.map(str::to_string));
+        let target_window = opts
+            .window_id
+            .and_then(|wid| find_target_ax_window(root, wid));
+        let walk_root = target_window.as_ref().map_or(root, |w| w.0);
 
         let mut walk_state = AxWalkState {
             max_depth: opts.max_depth.clamp(1, 32),
@@ -1010,7 +1014,8 @@ impl ComputerBackend for MacOsComputerBackend {
             truncated_by_depth: false,
             omitted_nodes: 0,
         };
-        walk_ax(root, 0, &mut walk_state);
+        walk_ax(walk_root, 0, &mut walk_state);
+        drop(target_window);
 
         if let Some(f) = focused_ref {
             unsafe { CFRelease(f) };

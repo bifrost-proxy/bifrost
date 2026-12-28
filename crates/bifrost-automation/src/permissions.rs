@@ -276,13 +276,21 @@ pub(crate) fn permissions_for_helper(
         .join(CUA_HELPER_EXECUTABLE_NAME);
     let mut carrier = detect_carrier_from(&executable, None);
     if !helper.running {
-        let action = if helper.installed {
+        let action = if helper.installed && !helper.upgrade_required {
             "--launch-helper"
         } else {
             "--install-helper --launch-helper"
         };
         carrier.warning = Some(format!(
             "Run `bifrost remote setup {action} --open` to authorize Bifrost Computer Use.app."
+        ));
+    } else if helper.upgrade_required {
+        let actual = helper
+            .protocol_version
+            .unwrap_or(crate::computer::CUA_HELPER_LEGACY_PROTOCOL_VERSION);
+        carrier.warning = Some(format!(
+            "Bifrost Computer Use.app helper protocol v{actual} is older than required v{}. Run `bifrost remote setup --install-helper --launch-helper --open` to upgrade (re-grant macOS permissions if prompted).",
+            helper.required_protocol_version
         ));
     }
     let state = |granted| {
@@ -303,10 +311,12 @@ pub(crate) fn permissions_for_helper(
             PermissionState::Unknown
         },
     );
-    if let Some(warning) = &report.carrier.warning {
-        for item in &mut report.items {
-            item.guidance.clone_from(warning);
-            item.settings_url = None;
+    if !helper.running {
+        if let Some(warning) = &report.carrier.warning {
+            for item in &mut report.items {
+                item.guidance.clone_from(warning);
+                item.settings_url = None;
+            }
         }
     }
     report
@@ -1002,6 +1012,9 @@ mod tests {
             signed: true,
             running: true,
             pid: Some(42),
+            protocol_version: Some(crate::computer::CUA_HELPER_PROTOCOL_VERSION),
+            required_protocol_version: crate::computer::CUA_HELPER_PROTOCOL_VERSION,
+            upgrade_required: false,
             app_path: "Bifrost Computer Use.app".into(),
             bundle_id: "com.bifrost.computer-use".into(),
             accessibility_trusted: true,
@@ -1009,6 +1022,7 @@ mod tests {
             automation_permission: Granted,
             overlay_available: true,
             screencapturekit_available: true,
+            frontmost_app: None,
         };
         let ready = permissions_for_helper(Some(&helper));
         assert!(ready.computer_use_ready);
@@ -1040,6 +1054,18 @@ mod tests {
             assert_eq!(hint.contains("--install-helper"), !installed);
             assert!(hint.contains("--launch-helper"));
         }
+        helper.running = true;
+        helper.installed = true;
+        helper.protocol_version = Some(crate::computer::CUA_HELPER_LEGACY_PROTOCOL_VERSION);
+        helper.upgrade_required = true;
+        let outdated = permissions_for_helper(Some(&helper));
+        assert!(outdated.computer_use_ready);
+        let warning = outdated
+            .carrier
+            .warning
+            .expect("outdated protocol must emit upgrade warning");
+        assert!(warning.contains("protocol v1"));
+        assert!(warning.contains("--install-helper --launch-helper --open"));
     }
 
     #[test]

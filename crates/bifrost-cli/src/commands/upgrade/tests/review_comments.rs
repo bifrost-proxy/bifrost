@@ -654,18 +654,45 @@ fn vanished_windows_owner_removes_pending_executable_before_scheduling() {
 }
 
 #[test]
-fn format_cua_helper_upgrade_notice_covers_restarted_refreshed_none_and_error() {
+fn format_cua_helper_upgrade_notice_covers_reused_restarted_refreshed_none_and_error() {
+    use bifrost_automation::computer::CuaHelperUpgradeAction;
+
     let dir = tempfile::tempdir().unwrap();
     let mut status =
         bifrost_automation::computer::helper_protocol::probe_cua_helper_status(dir.path());
+    status.protocol_version = Some(bifrost_automation::computer::CUA_HELPER_PROTOCOL_VERSION);
+
+    let reused_msg =
+        format_cua_helper_upgrade_notice(Ok(Some(CuaHelperUpgradeAction::Reused(status.clone()))))
+            .unwrap();
+    assert!(reused_msg.contains("Reusing existing"));
+    assert!(reused_msg.contains("preserve macOS permissions"));
+
     status.running = true;
-    assert!(format_cua_helper_upgrade_notice(Ok(Some(status.clone())))
-        .unwrap()
-        .contains("restarted"));
+    status.accessibility_trusted = true;
+    status.screen_recording_granted = true;
+    let intact_msg = format_cua_helper_upgrade_notice(Ok(Some(CuaHelperUpgradeAction::Refreshed(
+        status.clone(),
+    ))))
+    .unwrap();
+    assert!(intact_msg.contains("restarted"));
+    assert!(intact_msg.contains("macOS permissions intact"));
+
+    status.screen_recording_granted = false;
+    let reauth_msg = format_cua_helper_upgrade_notice(Ok(Some(CuaHelperUpgradeAction::Refreshed(
+        status.clone(),
+    ))))
+    .unwrap();
+    assert!(reauth_msg.contains("restarted"));
+    assert!(reauth_msg.contains("bifrost remote setup --launch-helper --open"));
+
     status.running = false;
-    assert!(format_cua_helper_upgrade_notice(Ok(Some(status)))
-        .unwrap()
-        .contains("refreshed"));
+    let refreshed_msg =
+        format_cua_helper_upgrade_notice(Ok(Some(CuaHelperUpgradeAction::Refreshed(status))))
+            .unwrap();
+    assert!(refreshed_msg.contains("refreshed"));
+    assert!(refreshed_msg.contains("re-authorize"));
+
     assert!(format_cua_helper_upgrade_notice(Ok(None)).is_none());
     let err_msg = format_cua_helper_upgrade_notice(Err(
         bifrost_automation::config::AutomationError::ComputerUse("boom".into()),

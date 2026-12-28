@@ -60,6 +60,39 @@ pub(crate) fn should_skip_ax_subtree(role: &str, include_menu_bar: bool) -> bool
     !include_menu_bar && matches!(role, "AXMenuBar" | "AXMenuBarItem")
 }
 
+/// Pure selector for locating a target `window_id` among an application's `AXWindows` list.
+pub(crate) fn select_ax_window_index(
+    window_ids: &[Option<u64>],
+    target_window_id: u64,
+) -> Option<usize> {
+    window_ids
+        .iter()
+        .position(|wid| *wid == Some(target_window_id))
+}
+
+/// Locates the `AXWindow` matching `target_window_id` under an `AXApplication` root so
+/// `computer state --window-id <wid>` only walks that window instead of every background window.
+pub(super) fn find_target_ax_window(
+    app_root: AXUIElementRef,
+    target_window_id: u64,
+) -> Option<OwnedAxRef> {
+    let windows_raw = (!app_root.is_null()).then(|| ax_copy_attr(app_root, "AXWindows"))??;
+    // SAFETY: Owned CFArray of AXUIElementRef windows from AXWindows attribute.
+    let windows: CFArray<CFType> = unsafe { CFArray::wrap_under_create_rule(windows_raw.cast()) };
+    let ids: Vec<Option<u64>> = windows
+        .iter()
+        .map(|w| {
+            let mut wnum: u32 = 0;
+            // SAFETY: Private Apple SPI returning CGWindowID for an AXUIElement window.
+            (unsafe { _AXUIElementGetWindow(w.as_CFTypeRef() as AXUIElementRef, &mut wnum) } == 0)
+                .then_some(wnum as u64)
+        })
+        .collect();
+    let matched = windows.get(select_ax_window_index(&ids, target_window_id)? as isize)?;
+    // SAFETY: Retaining valid non-null AXUIElementRef before CFArray drops.
+    Some(unsafe { OwnedAxRef::retain(matched.as_CFTypeRef() as AXUIElementRef) })
+}
+
 pub(super) fn walk_ax(element: AXUIElementRef, depth: usize, state: &mut AxWalkState) {
     if element.is_null() {
         return;

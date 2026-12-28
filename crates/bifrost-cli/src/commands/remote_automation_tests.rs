@@ -434,6 +434,27 @@ async fn format_doctor_report_covers_all_permission_states_and_branches() {
     assert!(text_b.contains("Installed Chromium Browsers: Google Chrome, Microsoft Edge"));
     assert!(text_b.contains("Local Coding Agents (MCP):"));
     assert!(text_b.contains("Status: Ready for Computer Use & Browser Use."));
+    let mut report_ok_helper = report.clone();
+    report_ok_helper.cua_helper = Some(bifrost_automation::computer::CuaHelperStatus {
+        installed: true,
+        app_path: "Bifrost Computer Use.app".into(),
+        bundle_id: "com.bifrost.computer-use".into(),
+        signed: true,
+        running: true,
+        pid: Some(1234),
+        protocol_version: Some(bifrost_automation::computer::CUA_HELPER_PROTOCOL_VERSION),
+        required_protocol_version: bifrost_automation::computer::CUA_HELPER_PROTOCOL_VERSION,
+        upgrade_required: false,
+        accessibility_trusted: true,
+        screen_recording_granted: true,
+        automation_permission: bifrost_automation::permissions::PermissionState::Granted,
+        overlay_available: true,
+        screencapturekit_available: true,
+        frontmost_app: None,
+    });
+    let formatted_ok = format_doctor_report(&report_ok_helper);
+    assert!(formatted_ok.contains("protocol=v2 (required v2)"));
+    assert!(!formatted_ok.contains("upgrade_required=true"));
 }
 
 #[tokio::test]
@@ -1376,4 +1397,59 @@ async fn batch_failure_error_and_repl_include_docs_and_format_args_work() {
         build_computer_remote_args(&RemoteComputerAction::Status { verbose: true });
     assert_eq!(c_op, "status");
     assert_eq!(c_args["verbose"], true);
+}
+
+#[test]
+fn write_to_ignoring_broken_pipe_swallows_broken_pipe_and_propagates_other_io_errors() {
+    struct BrokenPipeWriter;
+    impl std::io::Write for BrokenPipeWriter {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+        }
+    }
+
+    struct FlushBrokenPipeWriter(Vec<u8>);
+    impl std::io::Write for FlushBrokenPipeWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+        }
+    }
+
+    struct PermissionDeniedWriter;
+    impl std::io::Write for PermissionDeniedWriter {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut bp = BrokenPipeWriter;
+    write_to_ignoring_broken_pipe(&mut bp, "hello", true).expect("broken pipe line ok");
+    write_to_ignoring_broken_pipe(&mut bp, "hello", false).expect("broken pipe raw ok");
+
+    let mut flush_bp = FlushBrokenPipeWriter(Vec::new());
+    write_to_ignoring_broken_pipe(&mut flush_bp, "hello", true).expect("flush broken pipe ok");
+
+    let mut denied = PermissionDeniedWriter;
+    let err = write_to_ignoring_broken_pipe(&mut denied, "hello", true).unwrap_err();
+    assert!(
+        matches!(err, BifrostError::Io(io_err) if io_err.kind() == std::io::ErrorKind::PermissionDenied)
+    );
+
+    let mut ok_buf = Vec::new();
+    write_to_ignoring_broken_pipe(&mut ok_buf, "hello", true).expect("normal line ok");
+    assert_eq!(ok_buf, b"hello\n");
+
+    let mut raw_buf = Vec::new();
+    write_to_ignoring_broken_pipe(&mut raw_buf, "hello", false).expect("normal raw ok");
+    assert_eq!(raw_buf, b"hello");
 }

@@ -44,11 +44,61 @@ struct SanitizedLocalConnection {
     #[serde(default)]
     grant_mode: String,
     #[serde(default)]
+    caller_fingerprint: String,
+    #[serde(default)]
     connected_at: u64,
     #[serde(default)]
     auth_method: Option<String>,
     #[serde(default)]
+    caller_ephemeral_pub: Option<String>,
+    #[serde(default)]
+    caller_long_term_fp: Option<String>,
+    #[serde(default)]
     grant_session_expires_at: Option<String>,
+    #[serde(default)]
+    revoked: bool,
+    #[serde(default)]
+    status: Option<String>,
+}
+
+fn has_permanent_refresh_credentials(conn: &SanitizedLocalConnection) -> bool {
+    !conn.relay_url.trim().is_empty()
+        && conn
+            .caller_ephemeral_pub
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+        && (!conn.caller_fingerprint.trim().is_empty()
+            || conn
+                .caller_long_term_fp
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty()))
+}
+
+fn is_connection_expired(
+    conn: &SanitizedLocalConnection,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    if conn.revoked
+        || conn
+            .status
+            .as_deref()
+            .is_some_and(|status| status.trim().eq_ignore_ascii_case("revoked"))
+    {
+        return true;
+    }
+    let session_expired = conn
+        .grant_session_expires_at
+        .as_deref()
+        .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+        .is_some_and(|dt| dt.with_timezone(&chrono::Utc) <= now);
+    if !session_expired {
+        return false;
+    }
+    // Permanent grants auto-refresh their short-lived 24h v5 session token via
+    // CallerRelayClient::find_reusable_grant when saved transport/identity metadata
+    // is present, so a stale grant_session_expires_at alone does not expire them.
+    !(conn.grant_mode.trim().eq_ignore_ascii_case("permanent")
+        && has_permanent_refresh_credentials(conn))
 }
 
 pub(crate) fn local_device_name() -> String {
@@ -90,11 +140,7 @@ pub(crate) fn list_managed_devices(data_dir: &Path) -> Vec<ManagedDeviceInfo> {
 
     let now_rfc3339 = chrono::Utc::now();
     for conn in file.connections {
-        let expired = conn
-            .grant_session_expires_at
-            .as_deref()
-            .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
-            .is_some_and(|dt| dt.with_timezone(&chrono::Utc) <= now_rfc3339);
+        let expired = is_connection_expired(&conn, now_rfc3339);
         devices.push(ManagedDeviceInfo {
             id: conn.client_instance_id,
             device_name: if conn.device_name.trim().is_empty() {
@@ -332,5 +378,134 @@ mod tests {
                 "check status"
             ]
         );
+    }
+
+    #[test]
+    fn permanent_grant_with_expired_short_session_stays_ready_when_refreshable() {
+        let temp = tempfile::tempdir().expect("temp data dir");
+        let payload = serde_json::json!({
+            "version": 2,
+            "connections": [
+                {
+                    "client_instance_id": "perm-refreshable-01",
+                    "device_name": "eden-macmini",
+                    "platform": "macos",
+                    "relay_url": "https://relay.example.com",
+                    "grant_id": "",
+                    "grant_mode": "permanent",
+                    "caller_fingerprint": "",
+                    "caller_ephemeral_pub": "eph-pub-b64",
+                    "caller_long_term_fp": "lt-fp-1",
+                    "connected_at": 1700000000,
+                    "auth_method": "pair_code",
+                    "grant_session_expires_at": "2020-01-01T00:00:00Z"
+                },
+                {
+                    "client_instance_id": "perm-revoked-02",
+                    "device_name": "revoked-box",
+                    "platform": "linux",
+                    "relay_url": "https://relay.example.com",
+                    "grant_mode": "permanent",
+                    "caller_fingerprint": "fp-caller-2",
+                    "caller_ephemeral_pub": "eph-pub-b64-2",
+                    "connected_at": 1700000001,
+                    "revoked": true,
+                    "grant_session_expires_at": "2099-01-01T00:00:00Z"
+                },
+                {
+                    "client_instance_id": "perm-status-revoked-03",
+                    "device_name": "status-revoked-box",
+                    "platform": "linux",
+                    "relay_url": "https://relay.example.com",
+                    "grant_mode": "permanent",
+                    "caller_fingerprint": "fp-caller-3",
+                    "caller_ephemeral_pub": "eph-pub-b64-3",
+                    "connected_at": 1700000002,
+                    "status": "revoked",
+                    "grant_session_expires_at": "2020-01-01T00:00:00Z"
+                },
+                {
+                    "client_instance_id": "perm-no-refresh-04",
+                    "device_name": "incomplete-perm-box",
+                    "platform": "linux",
+                    "relay_url": "https://relay.example.com",
+                    "grant_mode": "permanent",
+                    "caller_fingerprint": "fp-caller-4",
+                    "connected_at": 1700000003,
+                    "grant_session_expires_at": "2020-01-01T00:00:00Z"
+                },
+                {
+                    "client_instance_id": "once-expired-05",
+                    "device_name": "once-box",
+                    "platform": "linux",
+                    "relay_url": "https://relay.example.com",
+                    "grant_mode": "once",
+                    "caller_fingerprint": "fp-caller-5",
+                    "caller_ephemeral_pub": "eph-pub-b64-5",
+                    "connected_at": 1700000004,
+                    "grant_session_expires_at": "2020-01-01T00:00:00Z"
+                },
+                {
+                    "client_instance_id": "temp-expired-06",
+                    "device_name": "temp-box",
+                    "platform": "linux",
+                    "relay_url": "https://relay.example.com",
+                    "grant_mode": "temporary",
+                    "caller_fingerprint": "fp-caller-6",
+                    "caller_ephemeral_pub": "eph-pub-b64-6",
+                    "connected_at": 1700000005,
+                    "grant_session_expires_at": "2020-01-01T00:00:00Z"
+                }
+            ]
+        });
+        std::fs::write(
+            temp.path().join(REMOTE_CONNECTIONS_FILE),
+            serde_json::to_string(&payload).unwrap(),
+        )
+        .unwrap();
+
+        let devices = list_managed_devices(temp.path());
+        let by_id = |id: &str| {
+            devices
+                .iter()
+                .find(|d| d.id == id)
+                .cloned()
+                .expect("device present")
+        };
+
+        assert!(!by_id("perm-refreshable-01").expired);
+        let resolved =
+            resolve_remote_device_selector(temp.path(), "eden-macmini").expect("permanent ready");
+        assert_eq!(resolved.id, "perm-refreshable-01");
+        assert!(!resolved.expired);
+
+        assert!(by_id("perm-revoked-02").expired);
+        assert!(resolve_remote_device_selector(temp.path(), "revoked-box")
+            .unwrap_err()
+            .contains("expired"));
+
+        assert!(by_id("perm-status-revoked-03").expired);
+        assert!(
+            resolve_remote_device_selector(temp.path(), "status-revoked-box")
+                .unwrap_err()
+                .contains("expired")
+        );
+
+        assert!(by_id("perm-no-refresh-04").expired);
+        assert!(
+            resolve_remote_device_selector(temp.path(), "incomplete-perm-box")
+                .unwrap_err()
+                .contains("expired")
+        );
+
+        assert!(by_id("once-expired-05").expired);
+        assert!(resolve_remote_device_selector(temp.path(), "once-box")
+            .unwrap_err()
+            .contains("expired"));
+
+        assert!(by_id("temp-expired-06").expired);
+        assert!(resolve_remote_device_selector(temp.path(), "temp-box")
+            .unwrap_err()
+            .contains("expired"));
     }
 }

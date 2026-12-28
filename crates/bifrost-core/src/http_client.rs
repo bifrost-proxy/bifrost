@@ -180,6 +180,14 @@ pub fn direct_blocking_reqwest_client_builder() -> reqwest::blocking::ClientBuil
     reqwest::blocking::Client::builder().no_proxy()
 }
 
+/// Blocking client builder for plaintext HTTP (e.g. loopback Admin API) that avoids
+/// loading OS/Keychain native root certificates on client construction.
+pub fn direct_blocking_plaintext_reqwest_client_builder() -> reqwest::blocking::ClientBuilder {
+    direct_blocking_reqwest_client_builder()
+        .tls_built_in_webpki_certs(true)
+        .tls_built_in_native_certs(false)
+}
+
 pub fn remote_relay_uses_native_certs_eagerly() -> bool {
     should_eagerly_load_native_certs(REMOTE_RELAY_TRUST_PROFILE)
         || crate::native_cert_cache::cached_native_certificate_generation().is_some()

@@ -322,6 +322,12 @@ impl AdminState {
         }
     }
 
+    #[cfg(test)]
+    pub fn with_version_checker(mut self, version_checker: SharedVersionChecker) -> Self {
+        self.version_checker = version_checker;
+        self
+    }
+
     pub fn port(&self) -> u16 {
         self.port.load(Ordering::Relaxed)
     }

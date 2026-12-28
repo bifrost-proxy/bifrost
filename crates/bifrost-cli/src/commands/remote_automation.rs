@@ -799,11 +799,9 @@ pub(crate) async fn execute_local_repl_in(data_dir: &Path, args: &RemoteReplArgs
 
 pub async fn handle_local_repl_in(data_dir: &Path, args: &RemoteReplArgs) -> Result<()> {
     let result = execute_local_repl_in(data_dir, args).await?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&result)
-            .map_err(|e| BifrostError::Config(format!("format json: {e}")))?
-    );
+    let rendered = serde_json::to_string_pretty(&result)
+        .map_err(|e| BifrostError::Config(format!("format json: {e}")))?;
+    write_stdout_line_ignoring_broken_pipe(&rendered)?;
     Ok(())
 }
 
@@ -861,14 +859,31 @@ pub(crate) async fn execute_local_computer_in(
     Ok(result)
 }
 
-pub(crate) fn write_stdout_line_ignoring_broken_pipe(line: &str) -> Result<()> {
-    use std::io::Write;
-    let mut out = std::io::stdout().lock();
-    match writeln!(out, "{line}") {
+pub(crate) fn write_to_ignoring_broken_pipe<W: std::io::Write>(
+    writer: &mut W,
+    text: &str,
+    trailing_newline: bool,
+) -> Result<()> {
+    let write_res = if trailing_newline {
+        writeln!(writer, "{text}")
+    } else {
+        writer.write_all(text.as_bytes())
+    };
+    match write_res.and_then(|()| writer.flush()) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
         Err(err) => Err(BifrostError::Io(err)),
     }
+}
+
+pub(crate) fn write_stdout_ignoring_broken_pipe(text: &str) -> Result<()> {
+    let mut out = std::io::stdout().lock();
+    write_to_ignoring_broken_pipe(&mut out, text, false)
+}
+
+pub(crate) fn write_stdout_line_ignoring_broken_pipe(line: &str) -> Result<()> {
+    let mut out = std::io::stdout().lock();
+    write_to_ignoring_broken_pipe(&mut out, line, true)
 }
 
 pub async fn handle_local_computer_in(data_dir: &Path, args: &RemoteComputerArgs) -> Result<()> {
@@ -1034,16 +1049,12 @@ pub fn handle_top_level_mcp(
 pub fn handle_install_mcp(args: &InstallMcpArgs) -> Result<()> {
     let report = apply_install_mcp(args)?;
     if args.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&report)
-                .map_err(|e| BifrostError::Config(format!("format json: {e}")))?
-        );
+        let rendered = serde_json::to_string_pretty(&report)
+            .map_err(|e| BifrostError::Config(format!("format json: {e}")))?;
+        write_stdout_line_ignoring_broken_pipe(&rendered)?;
     } else {
-        print!(
-            "{}",
-            bifrost_automation::agent_mcp::format_agent_mcp_apply_report(&report)
-        );
+        let rendered = bifrost_automation::agent_mcp::format_agent_mcp_apply_report(&report);
+        write_stdout_ignoring_broken_pipe(&rendered)?;
     }
     Ok(())
 }
@@ -1206,13 +1217,11 @@ pub async fn handle_remote_setup_in(data_dir: &Path, args: &RemoteSetupArgs) -> 
     }
 
     if args.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&report)
-                .map_err(|e| BifrostError::Config(format!("format json: {e}")))?
-        );
+        let rendered = serde_json::to_string_pretty(&report)
+            .map_err(|e| BifrostError::Config(format!("format json: {e}")))?;
+        write_stdout_line_ignoring_broken_pipe(&rendered)?;
     } else {
-        print!("{}", format_doctor_report(&report));
+        write_stdout_ignoring_broken_pipe(&format_doctor_report(&report))?;
     }
     Ok(())
 }
@@ -1240,13 +1249,11 @@ pub async fn handle_remote_doctor_in(data_dir: &Path, args: &RemoteDoctorArgs) -
     let mgr = AutomationManager::new(data_dir.to_path_buf(), None);
     let report = mgr.status_report().await;
     if args.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&report)
-                .map_err(|e| BifrostError::Config(format!("format json: {e}")))?
-        );
+        let rendered = serde_json::to_string_pretty(&report)
+            .map_err(|e| BifrostError::Config(format!("format json: {e}")))?;
+        write_stdout_line_ignoring_broken_pipe(&rendered)?;
     } else {
-        print!("{}", format_doctor_report(&report));
+        write_stdout_ignoring_broken_pipe(&format_doctor_report(&report))?;
     }
     Ok(())
 }
@@ -1260,6 +1267,21 @@ pub fn format_doctor_report(report: &bifrost_automation::AutomationStatusReport)
         report.permissions.carrier.display_name,
         report.permissions.carrier.kind
     ));
+    if let Some(helper) = &report.cua_helper {
+        let proto = helper
+            .protocol_version
+            .map(|v| format!("v{v}"))
+            .unwrap_or_else(|| "none".to_string());
+        let upgrade_note = if helper.upgrade_required {
+            " | upgrade_required=true"
+        } else {
+            ""
+        };
+        lines.push(format!(
+            "  Helper: installed={} | running={} | protocol={proto} (required v{}){upgrade_note}",
+            helper.installed, helper.running, helper.required_protocol_version
+        ));
+    }
     if let Some(warn) = &report.permissions.carrier.warning {
         lines.push(format!("  Notice: {warn}"));
     }
@@ -1389,7 +1411,7 @@ pub fn print_startup_automation_hint(data_dir: &Path) {
     }
     let perms = bifrost_automation::permissions::permissions_for_data_dir(data_dir);
     if let Some(hint) = format_startup_automation_hint(&cfg, &perms) {
-        println!("{hint}");
+        let _ = write_stdout_line_ignoring_broken_pipe(&hint);
     }
 }
 

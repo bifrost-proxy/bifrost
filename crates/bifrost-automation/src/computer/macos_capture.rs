@@ -106,6 +106,10 @@ pub struct AxQueryOptions {
     /// When false (default), collapsed top-level AXMenuBar subtrees are skipped to cut AX bloat.
     #[serde(default)]
     pub include_menu_bar: bool,
+    /// Optional target CGWindowID to scope AX traversal to a single AXWindow
+    /// instead of walking every window of a multi-window application (e.g. Finder).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<u64>,
 }
 
 impl Default for AxQueryOptions {
@@ -115,6 +119,7 @@ impl Default for AxQueryOptions {
             max_nodes: 1200,
             auto_launch: false,
             include_menu_bar: false,
+            window_id: None,
         }
     }
 }

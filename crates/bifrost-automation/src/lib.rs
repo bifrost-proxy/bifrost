@@ -651,6 +651,7 @@ mod tests {
                 token,
                 pid: 4321,
                 bundle_id: computer::helper_protocol::CUA_HELPER_BUNDLE_ID.to_string(),
+                protocol_version: computer::CUA_HELPER_PROTOCOL_VERSION,
                 accessibility_trusted: true,
                 screen_recording_granted: false,
                 automation_permission: permissions::PermissionState::Unknown,

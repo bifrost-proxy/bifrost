@@ -48,11 +48,11 @@ pub use executable_resolver::{
     DEFAULT_WINDOWS_PATHEXT,
 };
 pub use http_client::{
-    apply_remote_relay_headers, direct_blocking_reqwest_client_builder,
-    direct_reqwest_client_builder, direct_sse_reqwest_client_builder, direct_ureq_agent,
-    direct_ureq_agent_builder, format_reqwest_error, github_blocking_reqwest_client_builder,
-    github_reqwest_client_builder, load_reqwest_certificate,
-    outbound_blocking_reqwest_client_builder, outbound_reqwest_client,
+    apply_remote_relay_headers, direct_blocking_plaintext_reqwest_client_builder,
+    direct_blocking_reqwest_client_builder, direct_reqwest_client_builder,
+    direct_sse_reqwest_client_builder, direct_ureq_agent, direct_ureq_agent_builder,
+    format_reqwest_error, github_blocking_reqwest_client_builder, github_reqwest_client_builder,
+    load_reqwest_certificate, outbound_blocking_reqwest_client_builder, outbound_reqwest_client,
     outbound_reqwest_client_builder, parse_remote_relay_headers, proxied_reqwest_client_builder,
     remote_relay_headers_from_env, remote_relay_reqwest_client_builder,
     remote_relay_sse_reqwest_client_builder, BIFROST_CA_BUNDLE_ENV, BIFROST_CA_DIR_ENV,

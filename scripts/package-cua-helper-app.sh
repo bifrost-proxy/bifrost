@@ -26,6 +26,7 @@ VERSION="${VERSION:-0.0.0}"
 HELPER_APP_NAME="Bifrost Computer Use.app"
 HELPER_EXECUTABLE_NAME="BifrostComputerUse"
 HELPER_BUNDLE_ID="com.bifrost.computer-use"
+HELPER_PROTOCOL_VERSION="${BIFROST_HELPER_PROTOCOL_VERSION:-2}"
 HELPER_APP_PATH="${OUTPUT_DIR}/${HELPER_APP_NAME}"
 
 mkdir -p "${HELPER_APP_PATH}/Contents/MacOS" "${HELPER_APP_PATH}/Contents/Resources"
@@ -59,6 +60,8 @@ cat > "${HELPER_APP_PATH}/Contents/Info.plist" <<EOF
   <string>${VERSION}</string>
   <key>CFBundleVersion</key>
   <string>${VERSION}</string>
+  <key>BifrostHelperProtocolVersion</key>
+  <integer>${HELPER_PROTOCOL_VERSION}</integer>
   <key>LSUIElement</key>
   <true/>
   <key>NSHighResolutionCapable</key>

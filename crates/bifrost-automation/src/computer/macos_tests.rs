@@ -332,3 +332,21 @@ fn input_cleanup_guard_always_releases_modifiers_and_restores_cursor() {
 
     let _noop = input_cleanup_guard(None, Modifiers::default());
 }
+
+#[test]
+fn select_ax_window_index_matches_requested_window_id_and_handles_missing_entries() {
+    assert_eq!(
+        ax_tree::select_ax_window_index(&[Some(101), None, Some(202), Some(303)], 202),
+        Some(2)
+    );
+    assert_eq!(
+        ax_tree::select_ax_window_index(&[Some(101), None, Some(303)], 999),
+        None
+    );
+    assert_eq!(ax_tree::select_ax_window_index(&[], 101), None);
+    assert!(ax_tree::find_target_ax_window(std::ptr::null_mut(), 101).is_none());
+    // Exercise non-null AXUIElementRef safely on the current test process (no AXWindows).
+    let self_app = unsafe { AXUIElementCreateApplication(std::process::id() as i32) };
+    assert!(ax_tree::find_target_ax_window(self_app, u64::MAX).is_none());
+    unsafe { CFRelease(self_app.cast()) };
+}

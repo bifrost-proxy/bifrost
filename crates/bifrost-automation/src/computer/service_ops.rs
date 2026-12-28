@@ -77,7 +77,11 @@ impl ComputerService {
         );
         let abort = self.abort_status();
         let screen_locked = self.backend.is_screen_locked();
-        let frontmost = self.backend.frontmost_app().ok().flatten();
+        let frontmost = helper
+            .as_ref()
+            .filter(|h| h.running)
+            .and_then(|h| h.frontmost_app.clone())
+            .or_else(|| self.backend.frontmost_app().ok().flatten());
         let (displays, displays_error) = match self.backend.list_displays() {
             Ok(d) => (d, None),
             Err(e) => (Vec::new(), Some(e.to_string())),
@@ -131,6 +135,9 @@ impl ComputerService {
                     json!({
                         "installed": helper.installed,
                         "running": helper.running,
+                        "protocol_version": helper.protocol_version,
+                        "required_protocol_version": helper.required_protocol_version,
+                        "upgrade_required": helper.upgrade_required,
                         "accessibility_trusted": helper.accessibility_trusted,
                         "screen_recording_granted": helper.screen_recording_granted,
                     }),

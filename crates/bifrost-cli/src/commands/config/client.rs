@@ -13,6 +13,29 @@ pub struct ConfigApiClient {
     bearer_token: Option<String>,
 }
 
+fn url_uses_plaintext_http(url: &str) -> bool {
+    url.trim_start().len() >= 7 && url.trim_start()[..7].eq_ignore_ascii_case("http://")
+}
+
+fn build_admin_api_blocking_client_builder(url: &str) -> reqwest::blocking::ClientBuilder {
+    let builder = if url_uses_plaintext_http(url) {
+        // Plaintext HTTP requests with redirects disabled never establish TLS;
+        // avoid triggering a ~95ms macOS Keychain root-certificate scan.
+        bifrost_core::direct_blocking_plaintext_reqwest_client_builder()
+    } else {
+        bifrost_core::direct_blocking_reqwest_client_builder()
+    };
+    builder
+        .redirect(reqwest::redirect::Policy::none())
+        .http1_only()
+        .no_gzip()
+        .no_brotli()
+        .no_zstd()
+        .no_deflate()
+        .connect_timeout(std::time::Duration::from_secs(30))
+        .timeout(None)
+}
+
 impl ConfigApiClient {
     pub fn new(host: &str, port: u16) -> Self {
         if let Ok(base_url) = std::env::var("BIFROST_INTERNAL_CLIENT_BASE_URL") {
@@ -507,15 +530,7 @@ impl ConfigApiClient {
         // Own the blocking client's runtime here, outside callers' Tokio runtime.
         std::thread::spawn(move || {
             let context = format!("{method} {url}");
-            let client = bifrost_core::direct_blocking_reqwest_client_builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .http1_only()
-                .no_gzip()
-                .no_brotli()
-                .no_zstd()
-                .no_deflate()
-                .connect_timeout(std::time::Duration::from_secs(30))
-                .timeout(None)
+            let client = build_admin_api_blocking_client_builder(&url)
                 .build()
                 .map_err(|error| {
                     format!("Failed to create Admin API client for {context}: {error}")
@@ -1391,5 +1406,30 @@ mod tests {
         let decoded: SyncStatusResponse = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded.enabled, status.enabled);
         assert_eq!(decoded.user.unwrap().email, "a@example.com");
+    }
+
+    #[test]
+    fn admin_api_blocking_client_builder_selects_plaintext_mode_for_http_urls() {
+        assert!(url_uses_plaintext_http(
+            "http://127.0.0.1:9900/_bifrost/api/sync/status"
+        ));
+        assert!(url_uses_plaintext_http(
+            "HTTP://localhost:9900/_bifrost/api/sync/status"
+        ));
+        assert!(!url_uses_plaintext_http(
+            "https://admin.example.com/_bifrost/api/sync/status"
+        ));
+        assert!(!url_uses_plaintext_http("http:/broken"));
+
+        let client = build_admin_api_blocking_client_builder(
+            "http://127.0.0.1:9900/_bifrost/api/sync/status",
+        )
+        .build()
+        .expect("plaintext admin client should build");
+        drop(client);
+        let https_builder = build_admin_api_blocking_client_builder(
+            "https://admin.example.com/_bifrost/api/sync/status",
+        );
+        drop(https_builder);
     }
 }
