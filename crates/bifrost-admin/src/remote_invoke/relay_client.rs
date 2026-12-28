@@ -682,4 +682,89 @@ mod tests {
         server.join().expect("mock relay thread");
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
     }
+
+    #[tokio::test]
+    async fn publish_pair_code_sends_ttl_and_expires_at_to_relay() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock relay");
+        let addr = listener.local_addr().expect("mock relay addr");
+        let captured = Arc::new(parking_lot::Mutex::new(String::new()));
+        let captured_for_server = Arc::clone(&captured);
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept connection");
+            let mut raw = Vec::new();
+            let mut buf = [0_u8; 4096];
+            let header_end;
+            loop {
+                let n = stream.read(&mut buf).expect("read request");
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = pos + 4;
+                    let header_text = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+                    let content_len = header_text
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while raw.len() < header_end + content_len {
+                        let m = stream.read(&mut buf).expect("read request body");
+                        if m == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&buf[..m]);
+                    }
+                    *captured_for_server.lock() = String::from_utf8_lossy(&raw).into_owned();
+                    break;
+                }
+            }
+            let body = r#"{"code":0,"message":"ok","data":null}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body,
+            );
+            stream
+                .write_all(response.as_bytes())
+                .expect("write mock relay response");
+        });
+
+        let client = RelayClient::new(
+            &format!("http://{addr}"),
+            "client-ttl",
+            "device",
+            "platform",
+        );
+        client.set_auth_token("token-ttl".to_string());
+        client
+            .publish_pair_code(&PublishPairCodeRequest {
+                client_instance_id: "client-ttl".to_string(),
+                pair_code: "654321".to_string(),
+                expires_at: 1_700_000_600_000,
+                ttl: Some(600),
+                discovery_session_id: Some("sess-ttl".to_string()),
+            })
+            .await
+            .expect("publish_pair_code should succeed");
+
+        server.join().expect("mock relay thread");
+        let raw_req = captured.lock().clone();
+        assert!(raw_req.starts_with("POST /v4/remote-invoke/client/pair-code "));
+        assert!(raw_req
+            .to_ascii_lowercase()
+            .contains("authorization: bearer token-ttl"));
+        let (_, json_body) = raw_req.split_once("\r\n\r\n").expect("http body");
+        let payload: serde_json::Value =
+            serde_json::from_str(json_body).expect("parse request JSON");
+        assert_eq!(payload["client_instance_id"], "client-ttl");
+        assert_eq!(payload["pair_code"], "654321");
+        assert_eq!(payload["expires_at"], 1_700_000_600_000_u64);
+        assert_eq!(payload["ttl"], 600);
+        assert_eq!(payload["discovery_session_id"], "sess-ttl");
+    }
 }

@@ -50,7 +50,7 @@ use crate::cli::{
 mod pop;
 mod transfer;
 
-const PAIRING_WATCH_TIMEOUT_SECS: u64 = 180;
+const PAIRING_WATCH_TIMEOUT_SECS: u64 = 600;
 // PR #5a: interpreted as an IDLE deadline (resets on every chunk/event),
 // not an overall wall-clock deadline. 300s matches executor-side
 // DEFAULT_IDLE_TIMEOUT_MS so client and server agree on liveness.
@@ -12244,6 +12244,15 @@ mod coverage_boost_v2 {
                 .as_ref()
                 .and_then(|s| s.mode.as_deref()),
             Some("permanent")
+        );
+    }
+
+    #[test]
+    fn pairing_watch_timeout_matches_10_minute_pair_code_ttl() {
+        assert_eq!(PAIRING_WATCH_TIMEOUT_SECS, 600);
+        assert_eq!(
+            PAIRING_WATCH_TIMEOUT_SECS,
+            bifrost_admin::RemoteInvokeConfig::default().pair_code_ttl_secs
         );
     }
 

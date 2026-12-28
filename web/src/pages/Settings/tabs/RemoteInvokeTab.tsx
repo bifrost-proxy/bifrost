@@ -669,8 +669,12 @@ function formatSshGrantMode(t: TFunction, mode: GrantMode): string {
   return mode === "permanent" ? t("remoteInvoke.grantMode.permanent") : mode;
 }
 
-function formatCountdown(t: TFunction, expiresAt: number): string {
-  const remaining = Math.max(0, Math.floor((expiresAt - Date.now()) / 1000));
+export function formatCountdown(
+  t: TFunction,
+  expiresAt: number,
+  nowMs: number = Date.now(),
+): string {
+  const remaining = Math.max(0, Math.floor((expiresAt - nowMs) / 1000));
   if (remaining <= 0) return t("remoteInvoke.discovery.expired");
   const m = Math.floor(remaining / 60);
   const s = remaining % 60;
@@ -1246,19 +1250,20 @@ export default function RemoteInvokeTab({
     };
   }, [refresh, refreshGrants, refreshCalls, refreshSshKey, refreshShellConfig, refreshFileAccessConfig, sshApiAvailable]);
 
+  const discoveryExpiresAt = status?.discovery_session?.expires_at ?? null;
+
   useEffect(() => {
-    const session = status?.discovery_session;
-    if (!session) {
+    if (discoveryExpiresAt == null) {
       setCountdown("");
       return;
     }
     const tick = () => {
-      setCountdown(formatCountdown(t, session.expires_at));
+      setCountdown(formatCountdown(t, discoveryExpiresAt));
     };
     tick();
     const timer = window.setInterval(tick, 1000);
     return () => window.clearInterval(timer);
-  }, [status?.discovery_session, t]);
+  }, [discoveryExpiresAt, t]);
 
   const handleEnterDiscovery = async () => {
     setDiscoveryLoading(true);
