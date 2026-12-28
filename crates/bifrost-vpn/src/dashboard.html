@@ -178,6 +178,7 @@
       <h2 data-zh="可访问的服务">Authorized services</h2>
       <div id="services"></div>
       <p id="peers"></p>
+      <p id="full"></p>
     </section>
     <footer>
       <span data-zh="仅私网 · 10.77.0.0/24">Private only · 10.77.0.0/24</span>
@@ -225,7 +226,7 @@
       );
       $("state").className = "";
       $("services").replaceChildren();
-      for (const id of ["ip", "tx", "rx", "dns", "time", "iface", "peers"])
+      for (const id of ["ip", "tx", "rx", "dns", "time", "iface", "peers", "full"])
         $(id).textContent = "—";
       $("refresh").disabled = $("stop").disabled = true;
     }
@@ -254,6 +255,9 @@
         $("peers").textContent =
           t("Observed peers · ", "已发现设备 · ") +
           (data.peers.join(", ") || "—");
+        $("full").textContent =
+          t("Mutual grants · ", "网关完全互通授权 · ") +
+          (data.full_access.join(", ") || "—");
         $("services").replaceChildren();
         if (!data.services.length)
           $("services").textContent = t(

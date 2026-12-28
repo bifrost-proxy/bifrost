@@ -753,7 +753,10 @@ jobs:
         run: |
           python3 e2e-tests/tests/test_policy_devices.py
           python3 e2e-tests/tests/test_managed_devices.py
-          python3 e2e-tests/tests/test_native_vpn.py
+          cargo test -p bifrost-vpn --lib --locked --no-run --message-format=json > vpn-tests.json
+          BIFROST_VPN_TEST_BIN=$(python3 -c 'import json,sys; [exe] = [x["executable"] for x in map(json.loads, sys.stdin) if x.get("executable") and x["target"]["name"] == "bifrost_vpn"]; print(exe)' < vpn-tests.json)
+          test -x "$BIFROST_VPN_TEST_BIN"
+          BIFROST_VPN_TEST_BIN="$BIFROST_VPN_TEST_BIN" python3 e2e-tests/tests/test_native_vpn.py
           python3 e2e-tests/tests/test_private_cross_protocol.py
       - name: Two real private network gateways and persistent etcd
         shell: bash

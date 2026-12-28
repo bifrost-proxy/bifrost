@@ -157,6 +157,23 @@ fn parse(packet: &[u8]) -> Option<Packet> {
     }
     let proto = packet[9];
     let header = &packet[20..];
+    // For Echo the two tuple fields hold identifier and sequence instead
+    // of ports. Reverse them on replies, including valid zero values.
+    if proto == 1 {
+        let (sport, dport) = echo_key(header)?;
+        return Some(Packet {
+            tuple: Tuple {
+                src: Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]),
+                dst,
+                sport,
+                dport,
+                proto,
+            },
+            syn: false,
+            rst: false,
+            fin: false,
+        });
+    }
     let (syn, rst, fin) = match proto {
         6 if header.len() >= 20 => {
             let offset = usize::from(header[12] >> 4) * 4;
@@ -191,11 +208,27 @@ fn parse(packet: &[u8]) -> Option<Packet> {
     })
 }
 
+fn echo_key(header: &[u8]) -> Option<(u16, u16)> {
+    if header[1] != 0 || checksum(header) != 0 {
+        return None;
+    }
+    let id = u16::from_be_bytes([header[4], header[5]]);
+    let seq = u16::from_be_bytes([header[6], header[7]]);
+    match header[0] {
+        8 => Some((id, seq)),
+        0 => Some((seq, id)),
+        _ => None,
+    }
+}
+
 fn checksum(bytes: &[u8]) -> u16 {
     let mut sum = bytes
         .chunks_exact(2)
         .map(|c| u32::from(u16::from_be_bytes([c[0], c[1]])))
         .sum::<u32>();
+    if let Some(&last) = bytes.chunks_exact(2).remainder().first() {
+        sum += u32::from(last) << 8;
+    }
     while sum > 0xffff {
         sum = (sum & 0xffff) + (sum >> 16);
     }
@@ -416,6 +449,7 @@ impl Network {
                 udp.sort_unstable();
                 udp.dedup();
                 PrivateRule {
+                    full: false,
                     from: r.from.clone(),
                     to: r.to.clone(),
                     tcp,
@@ -958,6 +992,49 @@ impl Network {
         response.queries = request.queries.clone();
         if query.query_class() != DNSClass::IN {
             response.metadata.response_code = ResponseCode::Refused;
+        } else if name == "_peers.bifrost.internal."
+            && query.query_type() == RecordType::TXT
+            && self.dynamic
+            && !self.ha_enabled
+        {
+            // One octet per online device, at most 252 other addresses in
+            // this /24. Never publish the full membership list to a client.
+            let mut full = Vec::new();
+            let mut scoped = Vec::new();
+            let online: Vec<_> = self
+                .state
+                .lock()
+                .online
+                .iter()
+                .map(|(addr, p)| (*addr, p.account.clone()))
+                .collect();
+            for (addr, account) in online {
+                let id = &account.id;
+                if id == canonical_id
+                    || account.is_revoked()
+                    || !policy.visible(canonical_id, id)
+                    || policies
+                        .devices
+                        .target("wireguard", id)
+                        .as_deref()
+                        .is_none_or(|v| v == "deny")
+                {
+                    continue;
+                }
+                let list = if policy.full_access(canonical_id, id) {
+                    &mut full
+                } else {
+                    &mut scoped
+                };
+                list.push(addr.octets()[3]);
+            }
+            response.add_answer(Record::from_rdata(
+                query.name().clone(),
+                8,
+                RData::TXT(hickory_resolver::proto::rr::rdata::TXT::from_bytes(vec![
+                    b"BF1", &full, &scoped,
+                ])),
+            ));
         } else if let Some((_, ip)) = target {
             if query.query_type() == RecordType::A {
                 response.add_answer(Record::from_rdata(
@@ -1055,7 +1132,13 @@ impl Network {
             return reject();
         }
         let sender = to.sender.clone();
-        let permitted = policy.allows(&source.id, &dest_id, t.proto, t.dport);
+        let echo = t.proto == 1;
+        let reply = echo && packet[20] == 0;
+        let permitted = if echo {
+            policy.full_access(&source.id, &dest_id)
+        } else {
+            policy.allows(&source.id, &dest_id, t.proto, t.dport)
+        };
         let valid = |f: &Flow, a, b| {
             f.policy_revision == policy.revision
                 && f.from == a
@@ -1063,16 +1146,26 @@ impl Network {
                 && f.live(t, now)
                 && self.valid_ha(&f.ha)
         };
-        let existing_forward = state
-            .flows
-            .get(&t)
-            .is_some_and(|f| valid(f, from_generation, to_generation));
-        let existing_reverse = state
-            .flows
-            .get(&t.reverse())
-            .is_some_and(|f| valid(f, to_generation, from_generation));
+        let existing_forward = !reply
+            && state
+                .flows
+                .get(&t)
+                .is_some_and(|f| valid(f, from_generation, to_generation));
+        let existing_reverse = (!echo || reply)
+            && state
+                .flows
+                .get(&t.reverse())
+                .is_some_and(|f| valid(f, to_generation, from_generation));
+        // An Echo reply must match an outstanding request. Full access
+        // does not authorize ICMP errors, redirects or unsolicited replies.
+        if echo && (!permitted || (reply && !existing_reverse)) {
+            return reject();
+        }
         // A new TCP association can only start with an authorized SYN.
-        if !existing_forward && !existing_reverse && !(permitted && (t.proto == 17 || parsed.syn)) {
+        if !existing_forward
+            && !existing_reverse
+            && !(permitted && (echo || t.proto == 17 || parsed.syn))
+        {
             return reject();
         }
         if existing_reverse && parsed.syn && !permitted {
@@ -1146,7 +1239,7 @@ impl Network {
             .unwrap_or(false);
         if queued {
             let key = if existing_reverse { t.reverse() } else { t };
-            if parsed.rst {
+            if parsed.rst || reply {
                 state.flows.remove(&key);
             } else if existing_forward || existing_reverse {
                 if let Some(flow) = state.flows.get_mut(&key) {

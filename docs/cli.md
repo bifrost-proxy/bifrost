@@ -86,7 +86,8 @@ bifrost device revoke phone studio --tcp 8080
 ```
 
 - 使用唯一的设备名或 UUID。默认协议为 Hysteria 2。加 `--private` 自动分配私网 IP，首次分配也可用 `--ip` 指定池内的空闲地址。已有独立代理账号可用 `device update 名称 --private` 增加新身份。
-- `device update studio --name desk --listen-tcp 7455 --listen-udp none` 替换接收端口。用 `--direct` 切回 WireGuard 直连。客户端需重新导出并导入。私网端口留空时不接受入站连接。
+- `device update studio --name desk --listen-tcp 7455 --listen-udp none` 替换接收端口。用 `--direct` 切回 WireGuard 直连。客户端需重新导出并导入。sing-box 用户态配置的接收端口留空时不转发入站连接。原生客户端的接收策略见下文。
+- 两台可信设备在网关上执行 `bifrost device allow laptop studio --full` 即可完全互通，顺序不限。用 `bifrost device revoke laptop studio --full` 取消这项授权。该开关不能与端口参数混用，保留其他单独配置的端口规则。若可信组也授予完全互通，请先修改组策略。
 - `allow` 和 `revoke` 按来源、目标和 TCP/UDP 端口热更新网关规则。`revoke` 省略端口时删除该方向所有单独授权。若互通组仍授权相同端口，先调整组策略。修改本机接收端口不会撤销网关授权。
 - `disable`、`enable`、`rotate`、`delete` 后接设备名或 UUID。轮换会使旧配置失效，删除会清理配对身份及其关联授权。文件含密钥，请私下交付。命令不会覆盖已有文件。创建成功但导出失败时，按返回的 UUID 重试导出。
 
@@ -110,7 +111,7 @@ bifrost device advertise studio --clear
 
 在 macOS、Windows 或 Linux 上使用 Bifrost 连接私网，无需运行 sing-box。该命令只接管 `10.77.0.0/24`，不修改默认路由、系统代理和系统 DNS。网关端继续使用 `start --vpn`。
 
-1. 确认网关已启用私网，客户端能直接访问其 WireGuard UDP 端口。在网关上执行 `bifrost device add laptop --private --host vpn.example.com --export laptop.bpf`，替换为可达的网关地址。每台设备使用独立身份。请通过安全渠道传输配置。经代理转发的 `--via-proxy` 配置和全局路由配置无法导入。
+1. 确认网关已启用私网，客户端能直接访问其 WireGuard UDP 端口。在网关上执行 `bifrost device add laptop --private --system-interface --host vpn.example.com --export laptop.bpf`，替换为可达的网关地址。每台设备使用独立身份。请通过安全渠道传输配置。经代理转发的 `--via-proxy` 配置和全局路由配置无法导入。
 2. 在客户端使用同一系统账号、权限和数据目录执行以下命令。macOS 需要创建 utun 的权限。Linux 需要 TUN 设备和 CAP_NET_ADMIN。Windows 需以管理员身份运行，将[官方 Wintun](https://www.wintun.net/) 中与架构匹配的已签名 `wintun.dll` 放在受保护的 `bifrost.exe` 同目录。
 3. `check` 只读校验。导入会在数据目录的 `vpn` 子目录保存一份私有副本，不覆盖同名文件。更新时使用新名称。不要把密钥、配置或管理链接发给别人。连接前先停用相同身份的其他客户端，包括使用该身份的 SFM。`probe` 会真实握手并查询私网 DNS，可能迁移原会话，但不创建网卡。
 
@@ -134,7 +135,10 @@ bifrost vpn disconnect
 
 - `dashboard` 打印当前会话的本机管理链接，在浏览器中打开即可查看状态、重连或断开。链接包含临时授权，重新加载页面后请重新打开完整链接。
 - `peers` 只列出此客户端通过私网 DNS、服务记录或最近入站通信观察到的设备。默认查询 HTTP、HTTPS、Sill、SSH。可用 `--service sill:tcp,http:tcp` 指定最多八种类型。每种类型最多返回四条获授权记录。用 `--resolve studio` 查询设备名。客户端在隧道内解析这些记录，其他应用可直接访问返回的私网 IP 和端口。
-- 默认拒绝主动入站。要接收 Sill 和网页访问，启动时加 `--listen-tcp 7455,8080`。UDP 使用 `--listen-udp`。同时需要网关定向授权、主机防火墙许可和应用认证。服务应监听私网地址。只监听回环的服务无法直接访问。导入时不会沿用原配置的回环转发规则。
+- **完全互通**。在单网关管理端打开「私有网络」，为两台设备选择「完全互通」，或在可信设备组开启「组内双向互访」并选择「完全互通」，再应用策略。也可以使用上文的 `--full`。请只对可信设备启用。所有成员都能主动访问彼此现在和以后开放的 TCP、UDP 端口，并可互相 Ping。
+- 两端使用新版原生客户端，分别运行 `bifrost vpn connect laptop` 和 `bifrost vpn connect studio`。等待私网目录刷新后，通过 `bifrost vpn status` 的 `full_access` 或面板确认互通设备。无需为新端口修改网关或重启客户端。主机防火墙、服务监听地址和应用认证仍然生效。需要在 `services` 中展示的服务仍需发布。
+- **指定端口**。默认拒绝未获授权的流量。单向端口规则仍要求接收端指定本机端口。例如网关执行 `bifrost device allow laptop studio --tcp 7455,8080`，接收端执行 `bifrost vpn connect studio --listen-tcp 7455,8080`。UDP 使用 `--udp` 和 `--listen-udp`。显式指定端口也会限制完全互通设备的入站访问，并关闭入站 Ping。使用 `--outbound-only` 可拒绝所有主动入站。
+- 旧网关无法下发完全互通授权。旧客户端及 sing-box 仍按原有接收配置工作。仅支持 IPv4 Echo 请求和匹配的应答，不转发广播或组播。仅监听回环的服务无法直接访问。
 - 如需自动启动，可将已验证的前台连接命令交给 macOS 的 launchd、Windows 任务计划程序或 Linux 的 systemd。使用受保护的可执行文件及同一服务账号和数据目录，避免重复启动。Bifrost 不会自动安装启动项。
 
 ## 全局参数

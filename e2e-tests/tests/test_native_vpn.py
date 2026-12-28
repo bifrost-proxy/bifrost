@@ -47,7 +47,8 @@ def main():
             run("vpn", "import", "laptop.bpf")
             run("vpn", "import", "laptop.bpf", fail=True)
             run("vpn", "status", fail=True)
-            studio = json.loads(run("device", "add", "studio", "--private", "--listen-tcp", "7455"))
+            studio = json.loads(run("device", "add", "studio", "--private", "--system-interface"))
+            run("device", "export", "studio", "--host", HOST, "--output", "studio.bpf")
             run("device", "advertise", "studio", "sill:tcp:7455")
             first = probe()
             assert first["private_dns"] and first["state"] == "connected"
@@ -60,6 +61,20 @@ def main():
             run("device", "revoke", "laptop", "studio")
             assert not probe()["peers"]
             print("PASS authorized private name, offline service suppression and live ACL revoke")
+            run("device", "allow", "studio", "laptop", "--full", "--tcp", "22", fail=True)
+            run("device", "allow", "studio", "laptop", "--full")
+            assert probe()["resolved"] == [studio["private_ip"]]
+            run("device", "revoke", "laptop", "studio", "--tcp", "80", fail=True)
+            run("device", "revoke", "laptop", "studio", "--full")
+            assert not probe()["resolved"]
+            print("PASS bidirectional full grant, conflicting flags and reverse revoke")
+            if test_bin := os.environ.get("BIFROST_VPN_TEST_BIN"):
+                subprocess.run(
+                    [str(Path(test_bin).resolve()), "--ignored", "--exact",
+                     "tests::two_native_clients", "--nocapture"],
+                    env=dict(env, BIFROST_DATA_DIR=str(root / "data"), BIFROST_BIN=binary,
+                             TEST_ADMIN_PORT=str(admin)), cwd=root, check=True, timeout=45,
+                )
 
 
 if __name__ == "__main__":

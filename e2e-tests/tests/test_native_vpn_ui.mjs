@@ -62,6 +62,8 @@ try {
     page.on("pageerror", (e) => errors.push(e.message));
     await page.goto(local + "/#" + state.token);
     await page.getByText("10.77.0.212:7455", { exact: true }).waitFor();
+    assert.match(await page.locator("#peers").innerText(), /10\.77\.0\.213/);
+    assert.match(await page.locator("#full").innerText(), /10\.77\.0\.212$/);
     assert.equal(new URL(page.url()).hash, "");
     assert.equal(await page.locator("#ip").innerText(), "10.77.0.211");
     assert.equal(

@@ -5,6 +5,7 @@ import {
   Card,
   Flex,
   Input,
+  Radio,
   Select,
   Space,
   Switch,
@@ -24,6 +25,14 @@ import {
 } from "../../api/policy";
 import { getApiErrorPayload } from "../../api/client";
 import { useI18n } from "../../i18n";
+
+// Preserve port edits while previewing both modes. Send exactly one mode.
+function grantOf<T extends PrivateNetworkRule | PrivateNetworkGroup>(row: T) {
+  if (row.full) return { ...row, tcp: [], udp: [] };
+  const grant = { ...row };
+  delete grant.full;
+  return grant;
+}
 
 const documentOf = (snapshot: PrivateNetworkSnapshot): PrivateNetworkPolicy => ({
   enabled: snapshot.enabled,
@@ -107,7 +116,11 @@ export default function PrivateNetwork() {
     setError("");
     setNotice("");
     try {
-      const next = await applyPrivateNetwork(snapshot.revision, draft);
+      const next = await applyPrivateNetwork(snapshot.revision, {
+        enabled: draft.enabled,
+        rules: draft.rules.map(grantOf),
+        groups: draft.groups.map(grantOf),
+      });
       setSnapshot(next);
       setDraft(documentOf(next));
       setNotice(t("policy.privateNetwork.saved", { revision: next.revision }));
@@ -130,6 +143,22 @@ export default function PrivateNetwork() {
       ...current,
       groups: current.groups.map((row, i) => i === index ? { ...row, ...change } : row),
     }));
+
+  const mode = (full: boolean | undefined, change: (value: boolean) => void) => (
+    <Radio.Group
+      size="small"
+      optionType="button"
+      buttonStyle="solid"
+      disabled={!grantEditable}
+      value={!!full}
+      onChange={(event) => change(event.target.value)}
+      aria-label={t("policy.privateNetwork.mode")}
+      options={[
+        { value: false, label: t("policy.privateNetwork.ports") },
+        { value: true, label: t("policy.privateNetwork.full") },
+      ]}
+    />
+  );
 
   const ports = (value: number[], onChange: (next: number[]) => void, label: string) => (
     <Select
@@ -194,6 +223,9 @@ export default function PrivateNetwork() {
           {snapshot.ha_mode && <Alert showIcon type="info" message={t("policy.privateNetwork.haReadOnly")} />}
           {!snapshot.listener_available && <Alert showIcon type="warning" message={t("policy.privateNetwork.noListener")} />}
           {snapshot.listener_available && !snapshot.ha_mode && !snapshot.hot_update && <Alert showIcon type="warning" message={t(snapshot.initialization_required ? "policy.privateNetwork.initializeFirst" : "policy.privateNetwork.unsupported")} />}
+          {(draft.rules.some((r) => r.full) || draft.groups.some((g) => g.full)) && (
+            <Alert type="warning" showIcon message={t("policy.privateNetwork.fullWarning")} />
+          )}
           <Card size="small" title={t("policy.privateNetwork.groups")} extra={
             <Button disabled={!grantEditable} icon={<PlusOutlined />} onClick={() => setDraft({ ...draft, groups: [...draft.groups, { id: "", members: [], mutual: false, tcp: [], udp: [] }] })}>{t("policy.privateNetwork.addGroup")}</Button>
           }>
@@ -203,14 +235,15 @@ export default function PrivateNetwork() {
                 <Card size="small" key={index} data-testid="private-network-group">
                   <Flex gap={8} align="center" wrap="wrap">
                     <Input aria-label={t("policy.privateNetwork.groupId")} placeholder={t("policy.privateNetwork.groupId")} value={group.id} disabled={!grantEditable} onChange={(event) => patchGroup(index, { id: event.target.value })} style={{ flex: "1 1 160px" }} />
-                    <Switch checked={group.mutual} disabled={!grantEditable} onChange={(mutual) => patchGroup(index, { mutual })} aria-label={t("policy.privateNetwork.mutual")} />
+                    <Switch checked={group.mutual} disabled={!grantEditable} onChange={(mutual) => patchGroup(index, { mutual, full: mutual && group.full })} aria-label={t("policy.privateNetwork.mutual")} />
                     <Typography.Text>{t("policy.privateNetwork.mutual")}</Typography.Text>
                     <Button aria-label={t("policy.privateNetwork.remove")} icon={<DeleteOutlined />} danger disabled={!grantEditable} onClick={() => setDraft({ ...draft, groups: draft.groups.filter((_, i) => i !== index) })} />
                   </Flex>
                   <Flex gap={8} wrap="wrap" style={{ marginTop: 10 }}>
                     <Select mode="multiple" options={options} value={group.members} onChange={(members) => patchGroup(index, { members })} placeholder={t("policy.privateNetwork.members")} aria-label={t("policy.privateNetwork.members")} disabled={!grantEditable} style={{ flex: "2 1 240px" }} />
-                    {ports(group.tcp, (tcp) => patchGroup(index, { tcp }), "TCP")}
-                    {ports(group.udp, (udp) => patchGroup(index, { udp }), "UDP")}
+                    {group.mutual && mode(group.full, (full) => patchGroup(index, { full }))}
+                    {!group.full && ports(group.tcp, (tcp) => patchGroup(index, { tcp }), "TCP")}
+                    {!group.full && ports(group.udp, (udp) => patchGroup(index, { udp }), "UDP")}
                   </Flex>
                 </Card>
               ))}
@@ -225,10 +258,11 @@ export default function PrivateNetwork() {
               {draft.rules.map((rule, index) => (
                 <Flex key={index} gap={8} align="center" wrap="wrap" data-testid="private-network-rule">
                   <Select options={options} value={rule.from || undefined} onChange={(from) => patchRule(index, { from })} placeholder={t("policy.privateNetwork.from")} aria-label={t("policy.privateNetwork.from")} disabled={!grantEditable} style={{ flex: "1 1 170px" }} />
-                  <Typography.Text aria-hidden>→</Typography.Text>
+                  <Typography.Text aria-hidden>{rule.full ? "↔" : "→"}</Typography.Text>
                   <Select options={options} value={rule.to || undefined} onChange={(to) => patchRule(index, { to })} placeholder={t("policy.privateNetwork.to")} aria-label={t("policy.privateNetwork.to")} disabled={!grantEditable} style={{ flex: "1 1 170px" }} />
-                  {ports(rule.tcp, (tcp) => patchRule(index, { tcp }), "TCP")}
-                  {ports(rule.udp, (udp) => patchRule(index, { udp }), "UDP")}
+                  {mode(rule.full, (full) => patchRule(index, { full }))}
+                  {!rule.full && ports(rule.tcp, (tcp) => patchRule(index, { tcp }), "TCP")}
+                  {!rule.full && ports(rule.udp, (udp) => patchRule(index, { udp }), "UDP")}
                   <Button aria-label={t("policy.privateNetwork.remove")} icon={<DeleteOutlined />} danger disabled={!grantEditable} onClick={() => setDraft({ ...draft, rules: draft.rules.filter((_, i) => i !== index) })} />
                 </Flex>
               ))}

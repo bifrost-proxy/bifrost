@@ -18,7 +18,47 @@ struct Pending {
     kind: String,
     port: Option<u16>,
 }
+// A versioned, authenticated gateway response. Entries are final octets
+// within the fixed managed /24, never arbitrary addresses or routes.
+#[derive(Clone, Default)]
+pub struct Peers {
+    pub full: BTreeSet<Ipv4Addr>,
+    pub scoped: BTreeSet<Ipv4Addr>,
+    expires: Option<Instant>,
+}
+impl Peers {
+    pub(crate) fn decode(
+        txt: &hickory_proto::rr::rdata::TXT,
+        own: Ipv4Addr,
+        ttl: u32,
+    ) -> Option<Self> {
+        let [version, full, scoped] = txt.txt_data.as_ref() else {
+            return None;
+        };
+        if &**version != b"BF1" || !(1..=8).contains(&ttl) || full.len() + scoped.len() > 252 {
+            return None;
+        }
+        let mut peers = Self {
+            expires: Some(Instant::now() + Duration::from_secs(ttl.into())),
+            ..Self::default()
+        };
+        for (list, ids) in [(&mut peers.full, full), (&mut peers.scoped, scoped)] {
+            for &id in ids.iter() {
+                let ip = Ipv4Addr::new(10, 77, 0, id);
+                if !device(ip) || ip == own || !list.insert(ip) {
+                    return None;
+                }
+            }
+        }
+        peers.full.is_disjoint(&peers.scoped).then_some(peers)
+    }
+    pub fn current(&self, now: Instant) -> bool {
+        self.expires.is_some_and(|until| now < until)
+    }
+}
+
 pub struct Directory {
+    pub peers: Peers,
     own: Ipv4Addr,
     source: u16,
     pending: HashMap<u16, Pending>,
@@ -48,6 +88,7 @@ impl Directory {
     pub fn new(own: Ipv4Addr) -> Self {
         Self {
             own,
+            peers: Peers::default(),
             source: 49152 + (rand::random::<u16>() % 16384),
             pending: HashMap::new(),
             services: BTreeSet::new(),
@@ -101,6 +142,12 @@ impl Directory {
                 Name::from_ascii(format!("{label}.bifrost.internal.")).map_err(io::Error::other)?;
             packets.push(self.ask("", name, RecordType::A, None)?);
         }
+        packets.push(self.ask(
+            "",
+            Name::from_ascii("_peers.bifrost.internal.").map_err(io::Error::other)?,
+            RecordType::TXT,
+            None,
+        )?);
         Ok(packets)
     }
     pub fn done(&self) -> bool {
@@ -133,6 +180,19 @@ impl Directory {
             return Ok(requests);
         };
         self.responded = true;
+        if p.query.query_type() == RecordType::TXT {
+            self.peers = Peers::default();
+            if r.metadata.authoritative && r.metadata.response_code == ResponseCode::NoError {
+                if let [a] = r.answers.as_slice() {
+                    if a.name == *p.query.name() && a.dns_class == p.query.query_class() {
+                        if let RData::TXT(data) = &a.data {
+                            self.peers = Peers::decode(data, self.own, a.ttl).unwrap_or_default();
+                        }
+                    }
+                }
+            }
+            return Ok(requests);
+        }
         if r.metadata.response_code == ResponseCode::NXDomain {
             return Ok(requests);
         }

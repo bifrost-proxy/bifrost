@@ -105,8 +105,9 @@ pub struct Status {
     tx_bytes: usize,
     rx_bytes: usize,
     private_dns: bool,
-    services: BTreeSet<Service>,
+    pub(super) services: BTreeSet<Service>,
     peers: BTreeSet<Ipv4Addr>,
+    pub(super) full_access: BTreeSet<Ipv4Addr>,
     resolved: BTreeSet<Ipv4Addr>,
 }
 impl Status {
@@ -122,6 +123,7 @@ impl Status {
             private_dns: false,
             services: BTreeSet::new(),
             peers: BTreeSet::new(),
+            full_access: BTreeSet::new(),
             resolved: BTreeSet::new(),
         }
     }
@@ -145,6 +147,12 @@ impl Status {
             .chain(self.resolved.iter().copied())
             .filter(|ip| *ip != self.ip)
             .collect();
+        self.full_access.clear();
+        if dir.peers.current(Instant::now()) {
+            self.full_access.clone_from(&dir.peers.full);
+            self.peers
+                .extend(dir.peers.full.iter().chain(&dir.peers.scoped));
+        }
     }
 }
 
@@ -236,8 +244,10 @@ pub async fn session<L: Link>(
                 }
                 send(&socket, tunnel.update_timers(&mut out)).await?;
                 if online && now >= next_lookup {
+                    let mut next = Directory::new(p.ip);
+                    next.peers.clone_from(&dir.peers);
                     previous = Some((dir, now + Duration::from_secs(1)));
-                    dir = Directory::new(p.ip);
+                    dir = next;
                     queries = dir.start(options)?;
                     next_lookup = now + Duration::from_secs(4);
                 }
@@ -286,7 +296,13 @@ pub async fn session<L: Link>(
                                             return Ok(());
                                         }
                                     }
-                                } else if filter.permit(&packet, options, last) {
+                                } else if filter.permit(
+                                    &packet,
+                                    options,
+                                    last,
+                                    dir.peers.current(last)
+                                        && dir.peers.full.contains(&packet.flow.peer),
+                                ) {
                                     if device(packet.flow.peer) {
                                         seen.insert(packet.flow.peer, last);
                                     }

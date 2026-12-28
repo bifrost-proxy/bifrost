@@ -1826,7 +1826,7 @@ fn managed_device_lifecycle() {
         .unwrap();
     assert_eq!(second["private_ip"], "10.77.0.3");
     let other = &second["pair"]["id"];
-    let spec=serde_json::from_value(json!({"enabled":true,"rules":[{"from":other,"to":peer,"tcp":[80]}],"groups":[{"id":"test","members":[other,peer],"mutual":true,"udp":[53]}]})).unwrap();
+    let spec=serde_json::from_value(json!({"enabled":true,"rules":[{"from":other,"to":peer,"tcp":[80]}],"groups":[{"id":"test","members":[other,peer],"mutual":true,"udp":[53]},{"id":"full","members":[peer,other],"mutual":true,"full":true}]})).unwrap();
     c.set_private_network_policy(1, spec).unwrap();
     let watcher = c.subscribe_private_network_policy();
     apply(&c, json!({"action":"delete","id":id})).unwrap();
@@ -1834,6 +1834,7 @@ fn managed_device_lifecycle() {
     let policy = c.private_network_policy();
     assert!(policy.rules.is_empty());
     assert!(!policy.groups[0].mutual);
+    assert!(!policy.groups[1].mutual && !policy.groups[1].full);
     assert_eq!(policy.groups[0].members.len(), 1);
     assert!(apply(&c, export).is_err());
     assert_eq!(open().devices.state.read().store.rows.len(), 2);

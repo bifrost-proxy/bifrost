@@ -479,6 +479,7 @@ mod tests {
             vec![]
         } else {
             vec![PrivateRule {
+                full: false,
                 from: A.into(),
                 to: B.into(),
                 tcp: vec![7455],
@@ -487,6 +488,7 @@ mod tests {
         };
         let groups = if group {
             vec![PrivateGroup {
+                full: false,
                 id: "test".into(),
                 members: ids,
                 mutual: true,

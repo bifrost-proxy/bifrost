@@ -229,3 +229,31 @@ fn device_client_round_trip() {
     assert_eq!(writes[12]["action"], "export_private_wireguard");
     assert_eq!(writes[12]["host"], "192.168.1.5");
 }
+
+#[test]
+fn mutual_grants_add_and_remove_without_losing_directional_rules() {
+    assert!(
+        Invocation::try_parse_from(["device", "allow", "a", "b", "--full", "--udp", "42"]).is_err()
+    );
+    let mut rules = Vec::new();
+    let mut apply = |args: &str, groups: &[PrivateGroup]| {
+        let (g, allow) = match parse(args) {
+            DeviceCommand::Allow(g) => (g, true),
+            DeviceCommand::Revoke(g) => (g, false),
+            _ => unreachable!(),
+        };
+        update_grants(&mut rules, groups, g.from.clone(), g.to.clone(), g, allow)?;
+        Ok::<_, bifrost_core::BifrostError>(rules.clone())
+    };
+    let ports = apply("allow a b --tcp 22", &[]).unwrap();
+    let both = apply("allow b a --full", &[]).unwrap();
+    assert_eq!(both.len(), 2);
+    assert!(both[1].full_pair("a", "b"));
+    assert_eq!(apply("allow a b --full", &[]).unwrap().len(), 2);
+    assert!(apply("revoke b a --tcp 22", &[]).is_err());
+    let groups: Vec<PrivateGroup> =
+        serde_json::from_value(json!([{"members":["a","b"],"id":"all","mutual":true,"full":true}]))
+            .unwrap();
+    assert!(apply("revoke a b --full", &groups).is_err());
+    assert_eq!(apply("revoke a b --full", &[]).unwrap(), ports);
+}

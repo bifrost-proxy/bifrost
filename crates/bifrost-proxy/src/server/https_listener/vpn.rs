@@ -1081,6 +1081,7 @@ mod tests {
                 PrivateNetworkPolicySpec {
                     enabled: true,
                     rules: vec![PrivateRule {
+                        full: false,
                         from: wg_source_id.into(),
                         to: wg_target_id.into(),
                         tcp: vec![7455],

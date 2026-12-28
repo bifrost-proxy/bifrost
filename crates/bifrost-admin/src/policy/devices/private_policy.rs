@@ -1,7 +1,6 @@
 //! Persistent, revision-fenced private-network policy. The public policy
-//! describes only managed device UUIDs and explicit TCP/UDP destination
-//! ports. It contains no credentials, addresses, wildcard grants or groups
-//! that implicitly confer access.
+//! binds permissions to exact managed UUIDs. Only explicit full grants
+//! are symmetric across all ports and include ICMP echo.
 use super::*;
 use std::{
     collections::{BTreeSet, HashSet},
@@ -23,6 +22,9 @@ pub struct PrivateRule {
     pub tcp: Vec<u16>,
     #[serde(default)]
     pub udp: Vec<u16>,
+    /// Explicit, bidirectional all-port access. Never inferred from empty ports.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub full: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -36,6 +38,9 @@ pub struct PrivateGroup {
     pub tcp: Vec<u16>,
     #[serde(default)]
     pub udp: Vec<u16>,
+    /// Explicit, bidirectional all-port access. Never inferred from empty ports.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub full: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -68,6 +73,20 @@ pub(super) fn valid_ports(tcp: &[u16], udp: &[u16], required: bool) -> bool {
         && udp.iter().collect::<HashSet<_>>().len() == udp.len()
 }
 
+fn valid_access(tcp: &[u16], udp: &[u16], full: bool, active: bool) -> bool {
+    if full {
+        active && tcp.is_empty() && udp.is_empty()
+    } else {
+        valid_ports(tcp, udp, active)
+    }
+}
+
+impl PrivateRule {
+    pub fn full_pair(&self, a: &str, b: &str) -> bool {
+        self.full && ((self.from == a && self.to == b) || (self.from == b && self.to == a))
+    }
+}
+
 impl PrivateNetworkPolicySpec {
     fn validate(&self) -> Result<(), String> {
         if self.rules.len() > MAX_RULES || self.groups.len() > MAX_GROUPS {
@@ -77,9 +96,9 @@ impl PrivateNetworkPolicySpec {
             if !canonical_uuid(&rule.from)
                 || !canonical_uuid(&rule.to)
                 || rule.from == rule.to
-                || !valid_ports(&rule.tcp, &rule.udp, true)
+                || !valid_access(&rule.tcp, &rule.udp, rule.full, true)
             {
-                return Err("Invalid private ACL: exact distinct device UUIDs and nonzero destination ports required".into());
+                return Err("Invalid private ACL: choose distinct device UUIDs and either destination ports or full access".into());
             }
         }
         let mut ids = HashSet::new();
@@ -95,9 +114,9 @@ impl PrivateNetworkPolicySpec {
                 || group.members.iter().any(|id| !canonical_uuid(id))
                 || group.members.iter().collect::<HashSet<_>>().len() != group.members.len()
                 || (group.mutual && group.members.len() < 2)
-                || !valid_ports(&group.tcp, &group.udp, group.mutual)
+                || !valid_access(&group.tcp, &group.udp, group.full, group.mutual)
             {
-                return Err("Invalid private group: unique ID, exact UUID members and explicit mutual destination ports required".into());
+                return Err("Invalid private group: unique ID, exact UUID members and mutual ports or explicit full access required".into());
             }
         }
         if serde_json::to_vec(self)
@@ -145,9 +164,24 @@ impl PrivateNetworkPolicy {
         self.revision != 0 && self.spec().validate().is_ok()
     }
 
+    pub fn full_access(&self, from: &str, to: &str) -> bool {
+        self.enabled
+            && from != to
+            && (self.rules.iter().any(|r| r.full_pair(from, to))
+                || self.groups.iter().any(|g| {
+                    g.full
+                        && g.mutual
+                        && g.members.iter().any(|id| id == from)
+                        && g.members.iter().any(|id| id == to)
+                }))
+    }
+
     pub fn allows(&self, from: &str, to: &str, protocol: u8, port: u16) -> bool {
         if !self.enabled || from == to || port == 0 || !matches!(protocol, 6 | 17) {
             return false;
+        }
+        if self.full_access(from, to) {
+            return true;
         }
         let contains = |tcp: &[u16], udp: &[u16]| {
             if protocol == 6 {
@@ -172,6 +206,7 @@ impl PrivateNetworkPolicy {
     pub fn visible(&self, from: &str, to: &str) -> bool {
         self.enabled
             && (from == to
+                || self.full_access(from, to)
                 || self.rules.iter().any(|r| r.from == from && r.to == to)
                 || self.groups.iter().any(|g| {
                     g.mutual
@@ -679,6 +714,7 @@ mod tests {
 
     fn rule() -> PrivateRule {
         PrivateRule {
+            full: false,
             from: A.into(),
             to: B.into(),
             tcp: vec![443],
@@ -686,8 +722,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn explicit_full_access_is_pair_scoped_and_mutual() {
+        let mut spec = PrivateNetworkPolicySpec {
+            enabled: true,
+            rules: vec![rule()],
+            groups: vec![],
+        };
+        let legacy = serde_json::to_value(&spec).unwrap();
+        assert!(legacy["rules"][0].get("full").is_none());
+        spec.rules[0].full = true;
+        assert!(spec.validate().is_err());
+        spec.rules[0].tcp.clear();
+        spec.rules[0].udp.clear();
+        spec.validate().unwrap();
+        let p = spec.clone().into_policy(1);
+        assert!(p.visible(B, A) && p.allows(A, B, 6, 1) && p.allows(B, A, 17, 65535));
+        assert!(!p.allows(A, B, 6, 0) && !p.allows(B, A, 47, 22));
+        assert!(!p.full_access(A, A) && !p.full_access(A, C));
+        spec.rules.clear();
+        let mut g = group(false);
+        g.full = true;
+        g.tcp.clear();
+        spec.groups.push(g);
+        assert!(spec.validate().is_err());
+        spec.groups[0].mutual = true;
+        spec.validate().unwrap();
+        let p = spec.clone().into_policy(2);
+        assert!(p.full_access(B, C) && p.full_access(C, B));
+        assert!(p.visible(C, B) && !p.visible(A, C));
+        spec.enabled = false;
+        assert!(!spec.into_policy(3).full_access(C, B));
+    }
+
     fn group(mutual: bool) -> PrivateGroup {
         PrivateGroup {
+            full: false,
             id: "family".into(),
             members: vec![B.into(), C.into()],
             mutual,
@@ -950,6 +1020,7 @@ mod tests {
         let seed = PrivateNetworkPolicySpec {
             enabled: true,
             rules: vec![PrivateRule {
+                full: false,
                 from: A.into(),
                 to: "00000000-0000-0000-0000-000000000099".into(),
                 tcp: vec![443],

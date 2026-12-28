@@ -182,6 +182,7 @@ impl Store {
                 group.members.retain(|m| m != &pair.id);
                 if group.members.len() < 2 {
                     group.mutual = false;
+                    group.full = false;
                 }
             }
             if *policy != original {

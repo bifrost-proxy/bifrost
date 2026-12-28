@@ -7,11 +7,12 @@ pub struct Flow {
     pub peer: Ipv4Addr,
     pub local: u16,
     pub remote: u16,
-    pub udp: bool,
+    protocol: u8,
 }
 pub struct Packet {
     pub flow: Flow,
     new_syn: bool,
+    echo_request: bool,
 }
 
 impl Packet {
@@ -31,7 +32,31 @@ impl Packet {
             return None;
         }
         let data = &bytes[20..];
-        let (from, to, new_syn) = match h.protocol().0 {
+        let protocol = h.protocol().0;
+        if protocol == 1 {
+            if peer == DNS
+                || data.len() < 8
+                || !matches!(data[0], 0 | 8)
+                || data[1] != 0
+                || etherparse::checksum::Sum16BitWords::new()
+                    .add_slice(data)
+                    .ones_complement()
+                    != 0
+            {
+                return None;
+            }
+            return Some(Self {
+                flow: Flow {
+                    peer,
+                    protocol,
+                    local: u16::from_be_bytes([data[4], data[5]]),
+                    remote: u16::from_be_bytes([data[6], data[7]]),
+                },
+                new_syn: false,
+                echo_request: data[0] == 8,
+            });
+        }
+        let (from, to, new_syn) = match protocol {
             6 => {
                 let t = TcpHeaderSlice::from_slice(data).ok()?;
                 (t.source_port(), t.destination_port(), t.syn() && !t.ack())
@@ -46,8 +71,8 @@ impl Packet {
             _ => return None,
         };
         let (local, remote) = if inbound { (to, from) } else { (from, to) };
-        let udp = h.protocol().0 == 17;
-        if local == 0 || remote == 0 || (peer == DNS && !(udp && remote == 53)) {
+
+        if local == 0 || remote == 0 || (peer == DNS && !(protocol == 17 && remote == 53)) {
             return None;
         }
         Some(Self {
@@ -55,9 +80,10 @@ impl Packet {
                 peer,
                 local,
                 remote,
-                udp,
+                protocol,
             },
             new_syn,
+            echo_request: false,
         })
     }
 }
@@ -67,7 +93,8 @@ pub struct Filter(HashMap<Flow, Instant>);
 impl Filter {
     pub fn outbound(&mut self, packet: &Packet, now: Instant) {
         let key = packet.flow;
-        if key.udp || packet.new_syn || self.0.contains_key(&key) {
+        if key.protocol == 17 || packet.echo_request || packet.new_syn || self.0.contains_key(&key)
+        {
             if self.0.len() >= 4096 && !self.0.contains_key(&key) {
                 return;
             }
@@ -75,11 +102,30 @@ impl Filter {
         }
     }
     pub fn prune(&mut self, now: Instant) {
-        self.0
-            .retain(|key, at| now.duration_since(*at).as_secs() < if key.udp { 90 } else { 7200 });
+        self.0.retain(|key, at| {
+            now.duration_since(*at).as_secs()
+                < match key.protocol {
+                    1 => 10,
+                    17 => 90,
+                    _ => 7200,
+                }
+        });
     }
-    pub fn permit(&mut self, packet: &Packet, ports: &Options, now: Instant) -> bool {
+    pub fn permit(&mut self, packet: &Packet, ports: &Options, now: Instant, full: bool) -> bool {
         let key = packet.flow;
+        let unrestricted = full
+            && !ports.outbound_only
+            && ports.listen_tcp.is_empty()
+            && ports.listen_udp.is_empty();
+        if key.protocol == 1 {
+            return if packet.echo_request {
+                unrestricted
+            } else {
+                self.0
+                    .remove(&key)
+                    .is_some_and(|t| now.duration_since(t) < Duration::from_secs(10))
+            };
+        }
         if !packet.new_syn {
             if let Some(at) = self.0.get_mut(&key) {
                 *at = now;
@@ -87,10 +133,11 @@ impl Filter {
             }
         }
         key.peer != DNS
-            && if key.udp {
-                ports.listen_udp.contains(&key.local)
-            } else {
-                ports.listen_tcp.contains(&key.local)
-            }
+            && (unrestricted
+                || if key.protocol == 17 {
+                    ports.listen_udp.contains(&key.local)
+                } else {
+                    ports.listen_tcp.contains(&key.local)
+                })
     }
 }

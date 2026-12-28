@@ -43,12 +43,15 @@ pub enum Command {
         #[command(flatten)]
         options: Options,
     },
-    /// Run in the foreground. Only routes 10.77.0.0/24. Requires adapter privileges.
+    /// Route 10.77.0.0/24 in the foreground. Trust only full-access peers by default.
     Connect {
         profile: String,
         #[command(flatten)]
         options: Options,
-        /// Allow incoming connections to these ports on the private address
+        /// Reject new inbound requests even from full-access peers
+        #[arg(long, conflicts_with_all=["listen_tcp","listen_udp"])]
+        outbound_only: bool,
+        /// Restrict inbound connections to the specified TCP/UDP ports
         #[arg(long,value_delimiter=',',value_parser=clap::value_parser!(u16).range(1..))]
         listen_tcp: Vec<u16>,
         #[arg(long,value_delimiter=',',value_parser=clap::value_parser!(u16).range(1..))]
@@ -79,6 +82,8 @@ pub struct Options {
     /// Additionally resolve a private device label (without .bifrost.internal)
     #[arg(long)]
     resolve: Option<String>,
+    #[arg(skip)]
+    outbound_only: bool,
     #[arg(skip)]
     listen_tcp: Vec<u16>,
     #[arg(skip)]
@@ -153,9 +158,11 @@ async fn execute(cmd: Command, dir: &Path) -> io::Result<String> {
         Connect {
             profile,
             mut options,
+            outbound_only,
             listen_tcp,
             listen_udp,
         } => {
+            options.outbound_only = outbound_only;
             options.listen_tcp = listen_tcp;
             options.listen_udp = listen_udp;
             options.validate()?;
