@@ -966,6 +966,41 @@ mod udp_tunnel_tests {
             assert!(timeout(Duration::from_millis(120), a.recv()).await.is_err());
             c.send(&udp_packet(A, [10,77,0,1], 33000, 53, &bytes)).await;
             assert!(timeout(Duration::from_millis(120), c.recv()).await.is_err());
+            // Authorized service directory SRV query over real WireGuard peers.
+            policies
+                .approve_private_service(
+                    MESH_B.into(),
+                    "sill".into(),
+                    bifrost_admin::policy::devices::PrivateServiceTransport::Tcp,
+                    7455,
+                    60,
+                )
+                .unwrap();
+            let mut srv_query = Message::query();
+            srv_query.metadata.id = 43;
+            srv_query.metadata.op_code = OpCode::Query;
+            srv_query.add_query(Query::query(
+                Name::from_ascii("_sill._tcp.services.bifrost.internal.").unwrap(),
+                RecordType::SRV,
+            ));
+            let srv_bytes = srv_query.to_vec().unwrap();
+            a.send(&udp_packet(A, [10, 77, 0, 1], 33001, 53, &srv_bytes))
+                .await;
+            let srv_reply = Message::from_vec(&a.recv().await[28..]).unwrap();
+            assert_eq!(srv_reply.metadata.id, 43);
+            assert_eq!(srv_reply.metadata.response_code, ResponseCode::NoError);
+            assert_eq!(srv_reply.answers.len(), 1);
+            assert!(matches!(
+                &srv_reply.answers[0].data,
+                hickory_resolver::proto::rr::RData::SRV(srv)
+                    if srv.port == 7455
+                        && srv.target.to_ascii() == format!("device-{MESH_B}.bifrost.internal.")
+            ));
+            c.send(&udp_packet(C, [10, 77, 0, 1], 33001, 53, &srv_bytes))
+                .await;
+            let unauth_srv = Message::from_vec(&c.recv().await[28..]).unwrap();
+            assert_eq!(unauth_srv.metadata.response_code, ResponseCode::NXDomain);
+            assert!(unauth_srv.answers.is_empty());
 
             // The private bridge uses a canonical authenticated proxy identity
             // and the live real WireGuard target, never a host OS socket.

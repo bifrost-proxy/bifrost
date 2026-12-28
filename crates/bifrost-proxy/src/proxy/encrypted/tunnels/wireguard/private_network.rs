@@ -1483,6 +1483,46 @@ mod tests {
             resolve(a, &query).unwrap().to_vec().unwrap(),
             unknown.to_vec().unwrap()
         );
+        let mut bad_ip = query.clone();
+        bad_ip[10] ^= 0xff;
+        assert!(!network.service_dns_reply(a, &bad_ip, &center, |_| panic!("invalid ipv4")));
+        let mut response_packet = Vec::new();
+        let mut qr_payload = query[28..].to_vec();
+        qr_payload[2] |= 0x80;
+        PacketBuilder::ipv4(A, [10, 77, 0, 1], 64)
+            .udp(1234, 53)
+            .write(&mut response_packet, &qr_payload)
+            .unwrap();
+        assert!(
+            !network.service_dns_reply(a, &response_packet, &center, |_| panic!("dns response"))
+        );
+        for ignored in [
+            make_query("_sill._tcp.example.com", 33, A),
+            make_query("plain.services.bifrost.internal", 33, A),
+            make_query("_sill._sctp.services.bifrost.internal", 33, A),
+        ] {
+            assert!(
+                !network.service_dns_reply(a, &ignored, &center, |_| panic!("non-directory srv"))
+            );
+        }
+        {
+            let mut state = network.state.lock();
+            state
+                .dns_limits
+                .insert(A_ID.to_owned(), (Instant::now(), network.dns_rate));
+        }
+        assert!(resolve(a, &query).is_none());
+        assert!(network.dns_reply(a, &ordinary, &center).is_none());
+        {
+            let mut state = network.state.lock();
+            state.dns_limits.clear();
+            let now = Instant::now();
+            for i in 0..1024 {
+                state.dns_limits.insert(format!("peer-{i}"), (now, 1));
+            }
+        }
+        assert!(!network.take_dns_budget("overflow-peer"));
+        network.state.lock().dns_limits.clear();
         center.devices.detach("wireguard");
         assert!(resolve(a, &query).is_none());
     }

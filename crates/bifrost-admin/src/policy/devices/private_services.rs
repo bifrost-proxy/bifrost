@@ -558,5 +558,40 @@ mod tests {
         center.devices.enable_private_ha_mode();
         assert!(publish(&center, B, "sill", TCP, 7455, 60).is_err());
         assert!(resolve(&center, &a, enabled.revision, "sill", TCP).is_none());
+        let unavailable = center.private_services_api(None).unwrap();
+        assert_eq!(unavailable["available"], json!(false));
+        assert_eq!(unavailable["records"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn http_handler_validation_and_invalid_withdraw() {
+        let dir = tempfile::tempdir().unwrap();
+        let center = Arc::new(fixture(dir.path(), 2, false));
+        assert!(center
+            .private_services_api(Some(ServiceChange::Withdraw {
+                device_id: B.into(),
+                service: "sill".into(),
+                transport: TCP,
+                port: 0,
+            }))
+            .is_err());
+        let make_req = |method: Method, body: Vec<u8>| {
+            Request::builder()
+                .method(method)
+                .uri("/api/policy/private-services")
+                .body(http_body_util::Full::new(hyper::body::Bytes::from(body)))
+                .unwrap()
+        };
+        let wrong_method =
+            handle_private_services(make_req(Method::PUT, vec![]), center.clone()).await;
+        assert_eq!(wrong_method.status(), StatusCode::METHOD_NOT_ALLOWED);
+        let bad_json =
+            handle_private_services(make_req(Method::POST, b"{invalid".to_vec()), center.clone())
+                .await;
+        assert_eq!(bad_json.status(), StatusCode::BAD_REQUEST);
+        let too_large =
+            handle_private_services(make_req(Method::POST, vec![b'x'; MAX_REQUEST + 1]), center)
+                .await;
+        assert_eq!(too_large.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 }
