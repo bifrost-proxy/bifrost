@@ -489,9 +489,9 @@ dependencies = [
  "url",
  "urlencoding",
  "uuid",
+ "x25519-dalek",
  "zip",
  "zstd",
- "x25519-dalek",
 ]
 
 [[package]]

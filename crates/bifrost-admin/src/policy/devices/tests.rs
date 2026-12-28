@@ -1466,12 +1466,13 @@ fn private_only_invalid_tag_flag_and_duplicate_public_identity_fail_closed() {
     let mut equivalent = raw;
     equivalent[0] ^= 1;
     let key = STANDARD.encode(raw);
-    for (flag, secret, feed, duplicate, reserved) in [
-        (true, key.clone(), None, false, true),
+    for (flag, secret, feed, address, duplicate, reserved) in [
+        (true, key.clone(), None, Some("10.77.0.3"), false, true),
         (
             false,
             format!("{PRIVATE_ONLY_KEY_PREFIX}{key}"),
             None,
+            Some("10.77.0.3"),
             false,
             true,
         ),
@@ -1479,6 +1480,7 @@ fn private_only_invalid_tag_flag_and_duplicate_public_identity_fail_closed() {
             true,
             format!("{PRIVATE_ONLY_KEY_PREFIX}{key}"),
             Some("fixture"),
+            Some("10.77.0.3"),
             false,
             true,
         ),
@@ -1486,6 +1488,15 @@ fn private_only_invalid_tag_flag_and_duplicate_public_identity_fail_closed() {
             true,
             format!("{PRIVATE_ONLY_KEY_PREFIX}{key}"),
             None,
+            None,
+            false,
+            true,
+        ),
+        (
+            true,
+            format!("{PRIVATE_ONLY_KEY_PREFIX}{key}"),
+            None,
+            Some("10.77.0.3"),
             true,
             true,
         ),
@@ -1493,12 +1504,13 @@ fn private_only_invalid_tag_flag_and_duplicate_public_identity_fail_closed() {
             true,
             format!("{PRIVATE_ONLY_KEY_PREFIX}{key}"),
             None,
+            Some("10.77.0.3"),
             false,
             false,
         ),
     ] {
         let dir = tempfile::tempdir().unwrap();
-        let mut rows = json!({(id):{"protocol":"wireguard","name":"A","target":"auto","enabled":true,"secret":secret,"address":"10.77.0.3","private_only":flag,"feed_secret":feed}});
+        let mut rows = json!({(id):{"protocol":"wireguard","name":"A","target":"auto","enabled":true,"secret":secret,"address":address,"private_only":flag,"feed_secret":feed}});
         if duplicate {
             rows[other] = json!({"protocol":"wireguard","name":"B","target":"auto","enabled":true,"secret":STANDARD.encode(equivalent),"address":"10.77.0.4","feed_secret":null});
         }
@@ -1513,6 +1525,184 @@ fn private_only_invalid_tag_flag_and_duplicate_public_identity_fail_closed() {
         let center = Center::open(dir.path());
         assert!(center.devices.state.read().broken);
         assert!(center.devices.private_network_reserved());
+        assert!(center.devices.accounts("wireguard").is_empty());
         assert!(center.devices_api(None).is_err());
     }
+    let bad_unflagged = Record {
+        protocol: "wireguard".into(),
+        name: "bad".into(),
+        target: "auto".into(),
+        enabled: true,
+        secret: format!("{PRIVATE_ONLY_KEY_PREFIX}{key}"),
+        feed_secret: None,
+        address: Some([10, 77, 0, 3].into()),
+        private_only: false,
+    };
+    assert!(Account::from_record(id.into(), &bad_unflagged).is_none());
+}
+
+#[test]
+fn private_only_guards_reject_mixed_binding_unavailable_listener_and_invalid_gateway() {
+    let dir = tempfile::tempdir().unwrap();
+    let center = Center::open(dir.path());
+    center
+        .seed_private_network_policy(
+            Some(PrivateNetworkPolicySpec {
+                enabled: true,
+                ..Default::default()
+            }),
+            false,
+        )
+        .unwrap();
+    center.devices.set_private_policy_runtime(true);
+    center.devices.attach(
+        "tuic",
+        8444,
+        Endpoint::Tls {
+            name: "vpn.test".into(),
+            ca: "certificate".into(),
+        },
+        vec![],
+    );
+    center.devices.attach(
+        "wireguard",
+        8000,
+        Endpoint::Wireguard {
+            public_key: STANDARD.encode([11; 32]),
+            reserved: vec![[10, 77, 0, 2].into()],
+            private_network: false,
+        },
+        vec![],
+    );
+    assert_eq!(
+        apply(
+            &center,
+            json!({"action":"create_private_wireguard","name":"no-private-listener"})
+        )
+        .unwrap_err(),
+        "Private WireGuard listener unavailable"
+    );
+
+    center.devices.attach(
+        "wireguard",
+        8000,
+        Endpoint::Wireguard {
+            public_key: STANDARD.encode([11; 32]),
+            reserved: vec![[10, 77, 0, 2].into()],
+            private_network: true,
+        },
+        vec![],
+    );
+    center.devices.attach(
+        "hysteria2",
+        8443,
+        Endpoint::Tls {
+            name: "vpn.test".into(),
+            ca: "certificate".into(),
+        },
+        vec![],
+    );
+    let created_private = apply(
+        &center,
+        json!({"action":"create_private_wireguard","name":"scoped"}),
+    )
+    .unwrap();
+    let private_id = created_private["rows"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    apply(
+        &center,
+        json!({"action":"create","name":"hy2","target":"auto","protocol":"hysteria2"}),
+    )
+    .unwrap();
+    let hy2_id = center.devices.accounts("hysteria2").pop().unwrap().id;
+    apply(
+        &center,
+        json!({"action":"create","name":"wg-ordinary","target":"auto","protocol":"wireguard"}),
+    )
+    .unwrap();
+    let ordinary_wg_id = center
+        .devices
+        .accounts("wireguard")
+        .into_iter()
+        .find(|a| a.id != private_id)
+        .unwrap()
+        .id;
+
+    assert_eq!(
+        apply(
+            &center,
+            json!({"action":"bind_private","id":hy2_id,"private_id":private_id})
+        )
+        .unwrap_err(),
+        "Scoped credential cannot bind to another protocol"
+    );
+    assert_eq!(
+        apply(
+            &center,
+            json!({"action":"export_mixed","id":hy2_id,"private_id":private_id,"host":"vpn.test"})
+        )
+        .unwrap_err(),
+        "Private-only credential cannot export mixed profile"
+    );
+    assert_eq!(
+        apply(
+            &center,
+            json!({"action":"export_private_wireguard","id":ordinary_wg_id,"host":"127.0.0.1"})
+        )
+        .unwrap_err(),
+        "Private-only credential unavailable"
+    );
+
+    let private_row = center.devices.state.read().store.rows[&private_id].clone();
+    let non_private_listener = Listener {
+        epoch: watch::channel(false).0,
+        port: 8000,
+        endpoint: Endpoint::Wireguard {
+            public_key: STANDARD.encode([11; 32]),
+            reserved: vec![],
+            private_network: false,
+        },
+        bootstrap: vec![],
+    };
+    let zero_key_listener = Listener {
+        epoch: watch::channel(false).0,
+        port: 8000,
+        endpoint: Endpoint::Wireguard {
+            public_key: STANDARD.encode([0; 32]),
+            reserved: vec![],
+            private_network: true,
+        },
+        bootstrap: vec![],
+    };
+    assert_eq!(
+        export::profile(
+            &private_id,
+            &private_row,
+            &non_private_listener,
+            "127.0.0.1",
+            None
+        )
+        .unwrap_err(),
+        "Private-only scope cannot use general profile"
+    );
+    assert_eq!(
+        export::private_only_profile(&private_row, &non_private_listener, "127.0.0.1").unwrap_err(),
+        "Private listener unavailable"
+    );
+    assert_eq!(
+        export::private_only_profile(&private_row, &zero_key_listener, "127.0.0.1").unwrap_err(),
+        "Invalid gateway identity"
+    );
+
+    center.devices.set_private_policy_runtime(false);
+    assert_eq!(
+        apply(
+            &center,
+            json!({"action":"export_private_wireguard","id":private_id,"host":"127.0.0.1"})
+        )
+        .unwrap_err(),
+        "Private network unavailable"
+    );
 }

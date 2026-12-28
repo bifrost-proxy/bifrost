@@ -1091,6 +1091,44 @@ mod udp_tunnel_tests {
     }
 
     #[tokio::test]
+    async fn private_only_bootstrap_identity_conflict_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let rows = serde_json::json!({
+            (MESH_A): {
+                "protocol": "wireguard",
+                "name": "scoped-conflict",
+                "target": "auto",
+                "enabled": true,
+                "secret": format!("private-only:{}", STANDARD.encode([22; 32])),
+                "feed_secret": null,
+                "address": "10.77.0.11",
+                "private_only": true
+            }
+        });
+        std::fs::write(
+            dir.path().join("devices.json"),
+            serde_json::to_vec(
+                &serde_json::json!({"revision": 1, "private_namespace_reserved": true, "rows": rows}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let policies = Arc::new(bifrost_admin::policy::Center::open(dir.path()));
+        let server = Listener::bind("127.0.0.1:0".parse().unwrap(), &creds)
+            .await
+            .unwrap();
+        let routes = Routes {
+            inspection: None,
+            rules: Arc::new(NoOpRulesResolver),
+            dns: Arc::default(),
+            policies,
+            private_network: private_network::NetworkSlot::default(),
+        };
+        let err = server.serve(routes).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[tokio::test]
     async fn authenticated_wireguard_routes_only_allowed_sources() {
         timeout(Duration::from_secs(8), async {
             let server = Listener::bind("127.0.0.1:0".parse().unwrap(), &creds)
