@@ -1,7 +1,51 @@
 //! Bounded AX document lookup and snapshot traversal.
 use super::*;
 
+pub(crate) const SECURE_FIELD_REDACTED: &str = "[REDACTED]";
+
+pub(crate) fn is_secure_text_field(role: &str, subrole: Option<&str>) -> bool {
+    role.eq_ignore_ascii_case("AXSecureTextField")
+        || subrole.is_some_and(|s| s.eq_ignore_ascii_case("AXSecureTextField"))
+}
+
+pub(super) fn is_secure_text_field_element(element: AXUIElementRef) -> bool {
+    if element.is_null() {
+        return false;
+    }
+    let role = ax_string_attr(element, "AXRole").unwrap_or_default();
+    let subrole = ax_string_attr(element, "AXSubrole");
+    is_secure_text_field(&role, subrole.as_deref())
+}
+
+/// Redacts sensitive `AXValue`, `AXTitle`, and `AXSelectedText` on `AXSecureTextField` controls
+/// so password plaintext can never leak into AX snapshots while keeping safe labels/placeholders.
+pub(crate) fn redact_secure_ax_fields(
+    role: &str,
+    subrole: Option<&str>,
+    title: Option<String>,
+    desc: Option<String>,
+    value: Option<String>,
+    selected_text: Option<String>,
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+) {
+    if !is_secure_text_field(role, subrole) {
+        return (title, desc, value, selected_text);
+    }
+    let redacted_value = value
+        .as_deref()
+        .filter(|v| !v.is_empty())
+        .map(|_| SECURE_FIELD_REDACTED.to_string());
+    (None, desc, redacted_value, None)
+}
+
 pub(super) fn ax_element_doc_text(element: AXUIElementRef, max_chars: usize) -> Option<String> {
+    if is_secure_text_field_element(element) {
+        return None;
+    }
     ax_string_attr(element, "AXValue")
         .and_then(|s| truncate_document_text(&s, max_chars))
         .or_else(|| {
@@ -124,11 +168,28 @@ pub(super) fn walk_ax(element: AXUIElementRef, depth: usize, state: &mut AxWalkS
     }
     let is_app_root = depth == 0 && role == "AXApplication";
     let subrole = ax_string_attr(element, "AXSubrole");
-    let title = ax_string_attr(element, "AXTitle");
-    let desc = ax_string_attr(element, "AXDescription");
-    let value = ax_string_attr(element, "AXValue");
+    let is_secure = is_secure_text_field(&role, subrole.as_deref());
+    let raw_title = if is_secure {
+        None
+    } else {
+        ax_string_attr(element, "AXTitle")
+    };
+    let raw_desc = ax_string_attr(element, "AXDescription");
+    let raw_value = ax_string_attr(element, "AXValue");
     let placeholder = ax_string_attr(element, "AXPlaceholderValue");
-    let selected_text = ax_string_attr(element, "AXSelectedText");
+    let raw_selected_text = if is_secure {
+        None
+    } else {
+        ax_string_attr(element, "AXSelectedText")
+    };
+    let (title, desc, value, selected_text) = redact_secure_ax_fields(
+        &role,
+        subrole.as_deref(),
+        raw_title,
+        raw_desc,
+        raw_value,
+        raw_selected_text,
+    );
     let mut focused = ax_bool_attr(element, "AXFocused").unwrap_or(false);
     let disabled = ax_bool_attr(element, "AXEnabled").is_some_and(|e| !e);
     let selected = ax_bool_attr(element, "AXSelected").unwrap_or(false);
@@ -145,6 +206,7 @@ pub(super) fn walk_ax(element: AXUIElementRef, depth: usize, state: &mut AxWalkS
     }
 
     let interesting = focused
+        || is_secure
         || !actions.is_empty()
         || non_empty(&name)
         || non_empty(&value)
@@ -219,5 +281,70 @@ pub(super) fn walk_ax(element: AXUIElementRef, depth: usize, state: &mut AxWalkS
                 walk_ax(win.as_CFTypeRef() as AXUIElementRef, depth + 1, state);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secure_text_field_detection_covers_subrole_and_role() {
+        assert!(is_secure_text_field(
+            "AXTextField",
+            Some("AXSecureTextField")
+        ));
+        assert!(is_secure_text_field(
+            "AXTextField",
+            Some("axsecuretextfield")
+        ));
+        assert!(is_secure_text_field("AXSecureTextField", None));
+        assert!(!is_secure_text_field("AXTextField", None));
+        assert!(!is_secure_text_field("AXTextField", Some("AXSearchField")));
+        assert!(!is_secure_text_field_element(std::ptr::null_mut()));
+        let app = OwnedAxRef(unsafe { AXUIElementCreateApplication(std::process::id() as i32) });
+        assert!(!is_secure_text_field_element(app.0));
+        let _ = ax_element_doc_text(app.0, 64);
+    }
+
+    #[test]
+    fn secure_text_field_redacts_value_title_and_selected_text_while_preserving_description() {
+        let (title, desc, value, selected) = redact_secure_ax_fields(
+            "AXTextField",
+            Some("AXSecureTextField"),
+            Some("leaked-secret-title".into()),
+            Some("Password".into()),
+            Some("SuperSecret123!".into()),
+            Some("Secret".into()),
+        );
+        assert_eq!(title, None);
+        assert_eq!(desc.as_deref(), Some("Password"));
+        assert_eq!(value.as_deref(), Some(SECURE_FIELD_REDACTED));
+        assert_eq!(selected, None);
+
+        // Empty secure field stays None rather than pretending a password is filled.
+        let (t2, d2, v2, s2) = redact_secure_ax_fields(
+            "AXTextField",
+            Some("AXSecureTextField"),
+            Some("secret".into()),
+            None,
+            Some(String::new()),
+            None,
+        );
+        assert_eq!((t2, d2, v2, s2), (None, None, None, None));
+
+        // Non-secure fields pass through untouched.
+        let (t3, d3, v3, s3) = redact_secure_ax_fields(
+            "AXTextField",
+            Some("AXSearchField"),
+            Some("Search".into()),
+            Some("Search box".into()),
+            Some("hello".into()),
+            Some("ell".into()),
+        );
+        assert_eq!(t3.as_deref(), Some("Search"));
+        assert_eq!(d3.as_deref(), Some("Search box"));
+        assert_eq!(v3.as_deref(), Some("hello"));
+        assert_eq!(s3.as_deref(), Some("ell"));
     }
 }

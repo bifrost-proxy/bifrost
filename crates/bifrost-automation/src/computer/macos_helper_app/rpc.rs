@@ -461,6 +461,7 @@ pub(super) fn handle_helper_rpc_request(
             "status": abort.status(),
         })),
         "abort.reset" => {
+            macos_objc::reset_mouse_takeover_tracker();
             computer.reset_abort();
             HelperRpcResponse::ok(json!({
                 "aborted": false,
@@ -575,6 +576,217 @@ mod tests {
         send("scroll", json!({"app":"Safari"}), (89., 50.));
         computer.on_abort();
         send("hover", delta, (84., 49.));
+    }
+
+    #[test]
+    fn desktop_mutation_lock_serializes_concurrent_control_rpcs_without_blocking_abort_or_status() {
+        assert!(crate::computer::requires_desktop_mutation_lock("click"));
+        assert!(crate::computer::requires_desktop_mutation_lock("type_text"));
+        assert!(crate::computer::requires_desktop_mutation_lock("press_key"));
+        assert!(crate::computer::requires_desktop_mutation_lock("scroll"));
+        assert!(crate::computer::requires_desktop_mutation_lock("drag"));
+        assert!(crate::computer::requires_desktop_mutation_lock("paste"));
+        assert!(crate::computer::requires_desktop_mutation_lock(
+            "clipboard_set"
+        ));
+        assert!(crate::computer::requires_desktop_mutation_lock(
+            "window_manage"
+        ));
+        assert!(!crate::computer::requires_desktop_mutation_lock("status"));
+        assert!(!crate::computer::requires_desktop_mutation_lock("state"));
+        assert!(!crate::computer::requires_desktop_mutation_lock(
+            "screenshot"
+        ));
+        assert!(!crate::computer::requires_desktop_mutation_lock("apps"));
+        assert!(!crate::computer::requires_desktop_mutation_lock("windows"));
+        assert!(!crate::computer::requires_desktop_mutation_lock("abort"));
+        assert!(!crate::computer::requires_desktop_mutation_lock(
+            "approve_app"
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let abort = AbortSwitch::new();
+        let backend = Arc::new(CovMockBackend::new());
+        let computer = Arc::new(ComputerService::new(backend.clone(), abort.clone()));
+        let state = Arc::new(Mutex::new(HelperRuntimeState::new()));
+        let mut cfg = AutomationConfig::default();
+        cfg.computer_use.settle_ms = 0;
+
+        // Hold desktop_mutation_lock to simulate Worker A mid-action; Worker B's mutating RPC
+        // must wait until released, while status/abort must proceed immediately without deadlock.
+        let held = computer.desktop_mutation_lock.lock();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let c_b = computer.clone();
+        let s_b = state.clone();
+        let a_b = abort.clone();
+        let d_b = dir.path().to_path_buf();
+        let cfg_b = cfg.clone();
+        let worker_b = std::thread::spawn(move || {
+            let resp = handle_helper_rpc_request(
+                HelperRpcRequest {
+                    token: "test".into(),
+                    method: "cua.execute".into(),
+                    params: json!({
+                        "op": "type_text",
+                        "args": {"text": "worker-b"},
+                        "config": cfg_b,
+                    }),
+                },
+                "test",
+                &s_b,
+                &c_b,
+                &a_b,
+                &d_b,
+                None,
+            );
+            let _ = done_tx.send(resp);
+        });
+
+        // Worker B is blocked on the mutex while Worker A holds it.
+        assert!(done_rx.recv_timeout(Duration::from_millis(60)).is_err());
+
+        // Read-only status succeeds immediately even while mutation lock is held.
+        let status_resp = handle_helper_rpc_request(
+            HelperRpcRequest {
+                token: "test".into(),
+                method: "cua.execute".into(),
+                params: json!({"op": "status", "args": {}, "config": cfg}),
+            },
+            "test",
+            &state,
+            &computer,
+            &abort,
+            dir.path(),
+            None,
+        );
+        assert!(status_resp.ok, "{:?}", status_resp.error);
+
+        // Release Worker A's lock -> Worker B proceeds cleanly.
+        drop(held);
+        let b_resp = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker B should complete after lock release");
+        assert!(b_resp.ok, "{:?}", b_resp.error);
+        worker_b.join().unwrap();
+
+        // Trigger abort while lock is held -> queued mutating RPC aborts immediately once unblocked.
+        let held2 = computer.desktop_mutation_lock.lock();
+        let (abort_tx, abort_rx) = std::sync::mpsc::channel();
+        let c_c = computer.clone();
+        let s_c = state.clone();
+        let a_c = abort.clone();
+        let d_c = dir.path().to_path_buf();
+        let cfg_c = cfg.clone();
+        let worker_c = std::thread::spawn(move || {
+            let resp = handle_helper_rpc_request(
+                HelperRpcRequest {
+                    token: "test".into(),
+                    method: "cua.execute".into(),
+                    params: json!({
+                        "op": "type_text",
+                        "args": {"text": "should-abort"},
+                        "config": cfg_c,
+                    }),
+                },
+                "test",
+                &s_c,
+                &c_c,
+                &a_c,
+                &d_c,
+                None,
+            );
+            let _ = abort_tx.send(resp);
+        });
+        std::thread::sleep(Duration::from_millis(40));
+        let abort_resp = handle_helper_rpc_request(
+            HelperRpcRequest {
+                token: "test".into(),
+                method: "cua.execute".into(),
+                params: json!({"op": "abort", "args": {"reason": "user takeover"}, "config": cfg}),
+            },
+            "test",
+            &state,
+            &computer,
+            &abort,
+            dir.path(),
+            None,
+        );
+        assert!(abort_resp.ok);
+        drop(held2);
+        let c_resp = abort_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(!c_resp.ok);
+        assert!(c_resp.error.as_deref().unwrap_or("").contains("aborted:"));
+        worker_c.join().unwrap();
+
+        // Worker A waiting on interactive app approval MUST NOT hold desktop_mutation_lock or
+        // stall Worker B targeting an already-approved app.
+        abort.reset();
+        let mut approval_cfg = cfg.clone();
+        approval_cfg.computer_use.require_app_approval = true;
+        computer.approvals.approve("Notes");
+        let (wait_tx, wait_rx) = std::sync::mpsc::channel();
+        let c_wait = computer.clone();
+        let s_wait = state.clone();
+        let a_wait = abort.clone();
+        let d_wait = dir.path().to_path_buf();
+        let cfg_wait = approval_cfg.clone();
+        let waiting_worker = std::thread::spawn(move || {
+            let resp = handle_helper_rpc_request(
+                HelperRpcRequest {
+                    token: "test".into(),
+                    method: "cua.execute".into(),
+                    params: json!({
+                        "op": "click",
+                        "args": {"x": 640, "y": 45, "wait_for_approval_ms": 2000},
+                        "config": cfg_wait,
+                    }),
+                },
+                "test",
+                &s_wait,
+                &c_wait,
+                &a_wait,
+                &d_wait,
+                None,
+            );
+            let _ = wait_tx.send(resp);
+        });
+        let until = Instant::now() + Duration::from_secs(2);
+        while !computer
+            .approvals
+            .snapshot()
+            .pending
+            .iter()
+            .any(|id| id == "com.apple.safari")
+        {
+            assert!(
+                Instant::now() < until,
+                "worker A did not enter approval wait"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Worker B targeting already-approved Notes must complete immediately while Worker A waits.
+        let fast_resp = handle_helper_rpc_request(
+            HelperRpcRequest {
+                token: "test".into(),
+                method: "cua.execute".into(),
+                params: json!({
+                    "op": "type_text",
+                    "args": {"app": "Notes", "text": "approved-fast"},
+                    "config": approval_cfg,
+                }),
+            },
+            "test",
+            &state,
+            &computer,
+            &abort,
+            dir.path(),
+            None,
+        );
+        assert!(fast_resp.ok, "{:?}", fast_resp.error);
+        computer.approvals.deny("com.apple.safari");
+        let a_resp = wait_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(!a_resp.ok);
+        waiting_worker.join().unwrap();
     }
 }
 

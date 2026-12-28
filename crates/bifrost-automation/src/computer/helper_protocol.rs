@@ -35,7 +35,7 @@ const OVERLAY_READ_TIMEOUT: Duration = Duration::from_millis(300);
 const CUA_READ_TIMEOUT: Duration = Duration::from_secs(15);
 // A triple click can hold for 3 x 5s, then settle for another 10s.
 // Preserve the normal transport budget on top of the operation itself.
-fn rpc_deadline(method: &str, params: &Value) -> Duration {
+pub(super) fn rpc_deadline(method: &str, params: &Value) -> Duration {
     if method != "cua.execute" {
         return CUA_READ_TIMEOUT;
     }
@@ -703,6 +703,17 @@ impl CuaHelperClient {
         self.call_inner(method, params, read_timeout, None)
     }
 
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn call_inner_with_approval(
+        &self,
+        method: &str,
+        params: Value,
+        read_timeout: Duration,
+        approve: Option<&super::approval_channel::Check<'_>>,
+    ) -> Result<Value> {
+        self.call_inner(method, params, read_timeout, approve)
+    }
+
     fn call_inner(
         &self,
         method: &str,
@@ -1032,26 +1043,13 @@ pub(super) fn execute_on_helper(
     config: &AutomationConfig,
     host: &super::ComputerService,
 ) -> Result<Value> {
-    let client = CuaHelperClient::connect(data_dir).ok_or_else(|| {
-        AutomationError::PermissionDenied(
-            "Bifrost Computer Use.app is not running. Run `bifrost remote setup --launch-helper --open`."
-                .into(),
-        )
-    })?;
-    host.retain_helper();
-    let params = json!({"op":op,"args":args,"config":config,
-        "approvals":host.approvals.snapshot(),"live_approval":true});
-    let timeout = rpc_deadline("cua.execute", &params);
-    let cfg = &config.computer_use;
-    let wait_ms = super::ComputerService::approval_wait_ms(args, cfg);
-    client.call_inner(
-        "cua.execute",
-        params,
-        timeout,
-        Some(&|app, bundle| {
-            host.abort_switch.check()?;
-            host.enforce_app_and_approval(cfg, app, bundle, wait_ms)
-        }),
+    super::helper_recovery::execute_on_helper_with_recovery(
+        data_dir,
+        op,
+        args,
+        config,
+        host,
+        super::helper_recovery::recover_cua_helper_without_resign,
     )
 }
 
