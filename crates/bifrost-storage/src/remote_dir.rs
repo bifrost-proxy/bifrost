@@ -71,9 +71,20 @@ mod tests {
             .write(true)
             .open(path.join(".bifrost-controller.lock"))
             .unwrap();
-        assert!(fs2::FileExt::try_lock_exclusive(&other).is_err());
+        assert_eq!(
+            fs2::FileExt::try_lock_exclusive(&other).unwrap_err().kind(),
+            fs2::lock_contended_error().kind()
+        );
         drop(guard);
-        fs2::FileExt::try_lock_exclusive(&other).unwrap();
+        // A concurrent fork can briefly hold the descriptor until exec. Wait
+        // for release as a real caller does, but fail if the lock leaks.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(fs2::FileExt::lock_exclusive(&other));
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(2))
+            .expect("controller lock was not released")
+            .unwrap();
         assert!(RemoteDir::open(path.join(".bifrost-controller.lock")).is_err());
         #[cfg(unix)]
         {
