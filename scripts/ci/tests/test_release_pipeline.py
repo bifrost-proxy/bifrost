@@ -1,7 +1,9 @@
 import hashlib
 from pathlib import Path
 import re
+import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -14,6 +16,8 @@ import release_recovery as recovery
 TAG = "v1.2.3-rc.1"
 SHA = "a" * 40
 WORKFLOW = (HERE.parents[1] / ".github/workflows/release.yml").read_text()
+MAC_JOB = WORKFLOW.split("\n  build-macos:\n")[1].split("\n  release:\n")[0]
+UNIX_PACKAGE = HERE / "package-release-unix.sh"
 
 
 class Assets(unittest.TestCase):
@@ -70,21 +74,68 @@ class Assets(unittest.TestCase):
 
     def test_one_build_per_target_and_no_duplicate_cli_compile(self):
         targets = re.findall(r"^            target: (\S+)$", WORKFLOW, re.M)
-        self.assertCountEqual(targets, assets.LINUX + assets.MAC + assets.WINDOWS)
-        self.assertCountEqual(re.findall(r"target: (\S+)\n +bundle_ext:", WORKFLOW),
-                              assets.MAC + assets.WINDOWS)
-        self.assertEqual(WORKFLOW.count("cargo build -p bifrost-cli"), 1)
+        self.assertCountEqual(targets, assets.LINUX + assets.WINDOWS)
+        self.assertCountEqual(re.findall(r"target: (\S+)\n +bundle_ext:", WORKFLOW), assets.WINDOWS)
+        self.assertEqual(WORKFLOW.split("\n  build-macos:")[0].count("cargo build -p bifrost-cli"), 1)
+        self.assertEqual(MAC_JOB.count("cargo build -p bifrost-cli"), 1)
         self.assertEqual(WORKFLOW.count("pnpm run build:desktop:vite"), 1)
         self.assertIn("node scripts/prepare-tauri-sidecar.mjs release", WORKFLOW)
         self.assertIn("git push --atomic", WORKFLOW)
         self.assertLess(WORKFLOW.index("release_assets.py"), WORKFLOW.index("action-gh-release"))
         self.assertNotIn("Download checksums", WORKFLOW)
 
+    def test_macos_targets_share_one_runner_and_upload_separate_artifacts(self):
+        self.assertEqual(WORKFLOW.count("runs-on: macos-15"), 1)
+        self.assertNotIn("matrix:", MAC_JOB)
+        self.assertIn("needs: [prepare, frontends]", MAC_JOB)
+        self.assertIn("needs: [prepare, build, build-macos]", WORKFLOW)
+        self.assertEqual(re.findall(r"^ +TARGET: (\S+)$", MAC_JOB, re.M), list(assets.MAC))
+        self.assertIn('target="x86_64-apple-darwin,aarch64-apple-darwin"', MAC_JOB)
+        intel, arm = MAC_JOB.split("- name: Build and package macOS Apple Silicon")
+        self.assertIn("TARGET: x86_64-apple-darwin\n        run: &build-macos-target |", intel)
+        self.assertIn("TARGET: aarch64-apple-darwin\n        run: *build-macos-target", arm)
+        self.assertIn('node scripts/prepare-tauri-sidecar.mjs release "${TARGET}"', intel)
+        self.assertIn('bash scripts/validate-macos-desktop-architectures.sh "${APP_PATH}" "${TARGET}"', intel)
+        for target, section in zip(assets.MAC, (intel, arm)):
+            self.assertEqual(section.count("actions/upload-artifact@"), 2)
+            self.assertEqual(section.count("overwrite: true"), 2)
+            for kind in ("cli", "desktop"):
+                artifact = f"{kind}-{target}"
+                self.assertIn(f"name: {artifact}\n          path: dist/{artifact}/", section)
+
+    def test_unix_archives_do_not_mix_targets_or_upload_staging_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for target in (assets.LINUX[0], *assets.MAC):
+                binary = Path(tmp, "target", target, "release", "bifrost")
+                binary.parent.mkdir(parents=True)
+                binary.write_text(target)
+                args = ["bash", str(UNIX_PACKAGE), TAG[1:], target]
+                if target in assets.MAC:
+                    args.append(f"dist/cli-{target}")
+                subprocess.run(args, cwd=tmp, check=True)
+            for target in (assets.LINUX[0], *assets.MAC):
+                directory = Path(tmp, "dist", f"cli-{target}" if target in assets.MAC else "")
+                base = f"bifrost-{TAG}-{target}"
+                files = list(directory.iterdir() if target in assets.MAC else directory.glob("bifrost-*"))
+                self.assertCountEqual([p.name for p in files], [base + ".tar.gz", base + ".tar.xz"])
+                for file in files:
+                    with tarfile.open(file) as archive:
+                        self.assertEqual(archive.extractfile(base + "/bifrost").read(), target.encode())
+
+    def test_missing_cli_stops_packaging(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = subprocess.run(
+                ["bash", str(UNIX_PACKAGE), TAG[1:], assets.MAC[0]],
+                cwd=tmp, capture_output=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(list(Path(tmp, "dist").glob("*")))
+
     def test_macos_bundles_package_dedicated_helper_before_signing(self):
         ci = (HERE.parents[1] / ".github/workflows/ci.yml").read_text()
-        for workflow in (WORKFLOW, ci):
+        for workflow, target in ((MAC_JOB, "${TARGET}"), (ci, "${{ matrix.target }}")):
             build = workflow.index("-p bifrost-automation --bin bifrost-cua-helper")
-            package = workflow.index('bash scripts/package-cua-helper-app.sh "target/${{ matrix.target }}/release/bifrost-cua-helper"')
+            package = workflow.index(f'bash scripts/package-cua-helper-app.sh "target/{target}/release/bifrost-cua-helper"')
             sign = workflow.index("bash scripts/resign-macos-app.sh")
             validate = workflow.index("bash scripts/validate-macos-desktop-architectures.sh")
             self.assertLess(build, package)
@@ -94,10 +145,8 @@ class Assets(unittest.TestCase):
     def test_release_phase1_speedup_contracts(self):
         # 1) x86_64-apple-darwin cross-compiles on Apple Silicon macos-15 (no slow macos-15-intel).
         self.assertNotIn("macos-15-intel", WORKFLOW)
-        self.assertRegex(
-            WORKFLOW,
-            r"- os: macos-15\n\s+target: x86_64-apple-darwin",
-        )
+        self.assertIn("runs-on: macos-15", MAC_JOB)
+        self.assertIn("TARGET: x86_64-apple-darwin", MAC_JOB)
         self.assertIn("bash scripts/validate-macos-desktop-architectures.sh", WORKFLOW)
 
         # 2) prepare job has actions: write and tolerant CI slot reclamation + stale PR cache pruning.
@@ -114,7 +163,7 @@ class Assets(unittest.TestCase):
             2,
         )
         self.assertNotIn("desktop/src-tauri/target", WORKFLOW)
-        self.assertIn('target/${{ matrix.target }}/release/bundle/macos', WORKFLOW)
+        self.assertIn('${BUNDLE_DIR}/macos/Bifrost.app', MAC_JOB)
         self.assertIn('target/${TARGET}/release/bundle', WORKFLOW)
         self.assertIn('target/$TARGET/release/bundle', WORKFLOW)
         sidecar_script = (HERE.parents[1] / "scripts/prepare-tauri-sidecar.mjs").read_text()
@@ -176,7 +225,8 @@ class Assets(unittest.TestCase):
         self.assertIn("for page in range(1, 6):", prepare_section)
 
         # 5) Unix packaging uses multi-threaded xz -T0 in parallel with tar.gz.
-        self.assertIn("xz -T0 -c >", WORKFLOW)
+        self.assertEqual(WORKFLOW.count("bash scripts/ci/package-release-unix.sh"), 2)
+        self.assertIn("xz -T0 -c >", UNIX_PACKAGE.read_text())
 
         # 6) npm publish uses bounded parallel workers for platform packages before main package.
         npm_publish_ci = (HERE.parents[1] / "scripts/npm-publish.mjs").read_text().split("async function publishCI()")[1]
@@ -189,7 +239,7 @@ class Recovery(unittest.TestCase):
         self.run = dict(id=42, status="completed", conclusion="failure", run_attempt=1,
                         path=".github/workflows/release.yml", html_url="run", event="workflow_dispatch",
                         head_branch="main")
-        self.job = dict(name="Build (aarch64-apple-darwin)", id=99, conclusion="cancelled",
+        self.job = dict(name=MAC_JOB.split("name: ", 1)[1].splitlines()[0], id=99, conclusion="cancelled",
                         completed_at="2020-01-01T00:00:00Z")
         self.jobs = [dict(name="Prepare Release", conclusion="success"),
                      dict(name=f"Frontends ({TAG} @ {SHA})", conclusion="success"), self.job]
