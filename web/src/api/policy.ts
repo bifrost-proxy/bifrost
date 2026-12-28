@@ -118,7 +118,13 @@ export interface Device {
   owner_id?: string;
   pair?: {
     id: string;
-    network: { ip: string; via_proxy: boolean; tcp: number[]; udp: number[] };
+    network: {
+      ip: string;
+      via_proxy: boolean;
+      system_interface?: boolean;
+      tcp: number[];
+      udp: number[];
+    };
   };
   id: string;
   protocol: string;
@@ -151,7 +157,23 @@ export interface Device {
     endpoint_changes: number;
   } | null;
 }
+export interface PrivateService {
+  service: string;
+  transport: "tcp" | "udp";
+  port: number;
+}
+export interface ServiceDirectory {
+  available: boolean;
+  records: (PrivateService & {
+    device_id: string;
+    address: string;
+    ttl_seconds: number;
+  })[];
+}
+export const loadPrivateServices = () =>
+  get<ServiceDirectory>("/policy/private-services");
 export interface Accounts {
+  auto_services?: Record<string, PrivateService[]>;
   created_id?: string;
   private_enabled?: boolean;
   revision: number;

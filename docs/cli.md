@@ -89,6 +89,22 @@ bifrost device revoke phone studio --tcp 8080
 - `allow` 和 `revoke` 按来源、目标和 TCP/UDP 端口热更新网关规则。`revoke` 省略端口时删除该方向所有单独授权。若互通组仍授权相同端口，先调整组策略。修改本机接收端口不会撤销网关授权。
 - `disable`、`enable`、`rotate`、`delete` 后接设备名或 UUID。轮换会使旧配置失效，删除会清理配对身份及其关联授权。文件含密钥，请私下交付。命令不会覆盖已有文件。创建成功但导出失败时，按返回的 UUID 重试导出。
 
+### 私网服务发现
+
+在启用私网策略的单机网关上，用「设备 → 服务发现」查看设备在线状态、服务和获准访问的来源。以下示例沿用上面的设备。
+
+```bash
+bifrost device advertise studio http:tcp:8080 sill:tcp:7455
+bifrost device services
+bifrost device advertise studio --clear
+```
+
+第一条命令替换该设备的自动登记列表，最多 8 项。设备的 WireGuard 会话在线时，网关向具备对应协议和端口权限的设备提供记录。登记不会开放端口，也不检测应用是否正常。用户态设备需先配置接收端口。第二条命令显示管理端可见的在线记录，最后一条命令清空自动登记。要继续测试，请保留登记并确认已授权对应端口。
+
+在已接入私网的 Mac 上运行 `bifrost device bonjour http`。另开终端执行 `dns-sd -lo -B _http._tcp local.`。每个进程镜像一种服务，默认 TCP，可用 `--transport udp`。仅在当前 Mac 发布，不向局域网广播。需要经同一 utun 接口访问私网 DNS 和服务。按 Ctrl+C 停止。应用需支持对应的 Bonjour 服务类型。
+
+默认导出用户态配置。独立运行且有权限创建系统网卡的 sing-box 客户端可选用 `bifrost device add laptop --private --via-proxy --system-interface --host vpn.example.com --export laptop.bpf`。使用前先配置主机防火墙和应用认证。系统网卡与本地回环转发端口互斥。用 `bifrost device update laptop --userspace` 切回，按需指定接收端口。每次切换都要重新导出并导入。SFM 和 iOS 客户端请保留默认模式。
+
 ## 全局参数
 
 ```txt

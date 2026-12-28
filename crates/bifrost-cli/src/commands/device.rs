@@ -10,12 +10,31 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod bonjour;
+
 const DEVICES: &str = "/_bifrost/api/policy/devices";
 const POLICY: &str = "/_bifrost/api/policy/private-network";
 
 #[derive(Subcommand)]
 pub enum DeviceCommand {
     List,
+    /// Show active private DNS advertisements (admin view)
+    Services,
+    /// Replace a device's automatic services with name:tcp:port or name:udp:port entries
+    Advertise {
+        device: String,
+        #[arg(required_unless_present = "clear", conflicts_with = "clear")]
+        services: Vec<String>,
+        /// Remove all automatic service declarations for this device
+        #[arg(long)]
+        clear: bool,
+    },
+    /// Mirror an authorized service type into local-only macOS Bonjour until interrupted
+    Bonjour {
+        service: String,
+        #[arg(long,default_value="tcp", value_parser=["tcp","udp"])]
+        transport: String,
+    },
     Show {
         device: String,
     },
@@ -91,6 +110,12 @@ pub struct NetworkArgs {
     /// Pair a WireGuard endpoint with the internet proxy
     #[arg(long)]
     private: bool,
+    /// Use a privileged OS interface and host firewall instead of userspace forwarding
+    #[arg(long, conflicts_with = "userspace")]
+    system_interface: bool,
+    /// Return to userspace WireGuard
+    #[arg(long)]
+    userspace: bool,
     /// Request a specific free address when pairing
     #[arg(long)]
     ip: Option<std::net::Ipv4Addr>,
@@ -110,6 +135,8 @@ impl NetworkArgs {
     fn settings(self, row: &Value) -> Result<Value> {
         if !self.private
             && !self.via_proxy
+            && !self.system_interface
+            && !self.userspace
             && !self.direct
             && self.ip.is_none()
             && self.listen_tcp.is_none()
@@ -123,6 +150,9 @@ impl NetworkArgs {
                 return Err(Config("Use --private to add a private endpoint".into()));
             }
             network = json!({});
+        }
+        if self.system_interface || self.userspace {
+            network["system_interface"] = json!(self.system_interface);
         }
         if self.via_proxy || self.direct {
             network["via_proxy"] = json!(self.via_proxy);
@@ -308,6 +338,9 @@ fn export(
 
 fn execute(action: DeviceCommand, client: &PortApiClient) -> Result<Value> {
     use DeviceCommand::*;
+    if matches!(action, Services) {
+        return client.get_json("/_bifrost/api/policy/private-services");
+    }
     if matches!(action, Acl { .. }) {
         return client.get_json(POLICY);
     }
@@ -318,6 +351,23 @@ fn execute(action: DeviceCommand, client: &PortApiClient) -> Result<Value> {
     };
     match action {
         List => Ok(json!(devices(&data)?)),
+        Advertise {
+            device, services, ..
+        } => {
+            let id = identity(&data, &device)?;
+            let mut specs = Vec::new();
+            for entry in services {
+                let invalid = || Config("Expected name:tcp:port or name:udp:port".into());
+                let parts: Vec<_> = entry.split(':').collect();
+                let [name, transport, port] = parts.as_slice() else {
+                    return Err(invalid());
+                };
+                let port = port.parse::<u16>().map_err(|_| invalid())?;
+                specs.push(json!({"service":name,"transport":transport,"port":port}));
+            }
+            let view = post(json!({"action":"set_services","id":id,"services":specs}))?;
+            Ok(json!({"revision":view["revision"],"device_id":id,"services":specs}))
+        }
         Show { device } => Ok(resolve(&data, &device)?.clone()),
         Add {
             name,
@@ -386,10 +436,13 @@ fn execute(action: DeviceCommand, client: &PortApiClient) -> Result<Value> {
             let next = post(body)?;
             Ok(json!({"id":id,"revision":next["revision"]}))
         }
-        Acl { .. } => unreachable!(),
+        Services | Bonjour { .. } | Acl { .. } => unreachable!(),
     }
 }
 pub fn run(action: DeviceCommand, port: u16) -> Result<()> {
+    if let DeviceCommand::Bonjour { service, transport } = action {
+        return bonjour::run(&service, &transport);
+    }
     println!("{}", execute(action, &PortApiClient::new(port))?);
     Ok(())
 }

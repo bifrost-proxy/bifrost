@@ -1,4 +1,4 @@
-//! Opt-in, RAM-only directory of explicitly approved canonical device services.
+//! Opt-in, directory of explicitly approved canonical device services.
 //! Discovery is not an access grant. All returned records are filtered against
 //! the current directional destination-port ACL while both authorities are held.
 use super::*;
@@ -48,6 +48,128 @@ impl ServiceKey {
             .is_ok_and(|id| !id.is_nil() && id.to_string() == self.device_id)
             && valid_service(&self.service)
             && self.port != 0
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Advertisement {
+    service: String,
+    transport: PrivateServiceTransport,
+    port: u16,
+}
+
+impl Advertisement {
+    fn matches(&self, key: &ServiceKey) -> bool {
+        self.service == key.service && self.transport == key.transport
+    }
+}
+
+impl Store {
+    fn auto_count(&self) -> usize {
+        self.auto_services.values().map(Vec::len).sum()
+    }
+
+    pub(super) fn valid_advertisements(&self) -> bool {
+        self.auto_count() <= MAX_LEASES
+            && self.auto_services.iter().all(|(id, specs)| {
+                let mut names = std::collections::BTreeSet::new();
+                let network = self
+                    .pairs
+                    .values()
+                    .find(|pair| &pair.id == id)
+                    .map(|pair| &pair.network);
+                self.rows
+                    .get(id)
+                    .is_some_and(|row| row.protocol == "wireguard")
+                    && !specs.is_empty()
+                    && specs.len() <= MAX_PER_DEVICE
+                    && specs.iter().all(|spec| {
+                        valid_service(&spec.service)
+                            && spec.port != 0
+                            && names.insert((&spec.service, spec.transport))
+                            && network.is_none_or(|net| {
+                                net.system_interface
+                                    || match spec.transport {
+                                        PrivateServiceTransport::Tcp => {
+                                            net.tcp.contains(&spec.port)
+                                        }
+                                        PrivateServiceTransport::Udp => {
+                                            net.udp.contains(&spec.port)
+                                        }
+                                    }
+                            })
+                    })
+            })
+    }
+
+    pub(super) fn set_advertisements(
+        &mut self,
+        state: &State,
+        id: &str,
+        specs: Vec<Advertisement>,
+    ) -> Result<(), String> {
+        if specs.is_empty() {
+            self.auto_services
+                .remove(id)
+                .ok_or("No automatic services on that device")?;
+            return Ok(());
+        }
+        state
+            .canonical_service_identity(id)
+            .ok_or("Select a managed, enabled WireGuard identity")?;
+        let now = Instant::now();
+        let mut total = 0;
+        let mut own = specs.len();
+        for (key, lease) in &state.private_services {
+            if lease.record(key, now, state).is_none() {
+                continue;
+            }
+            total += 1;
+            if key.device_id == id {
+                if specs.iter().any(|s| s.matches(key)) {
+                    return Err(
+                        "Withdraw the existing lease before enabling automatic publication".into(),
+                    );
+                }
+                own += 1;
+            }
+        }
+        self.auto_services.insert(id.to_owned(), specs);
+        if own > MAX_PER_DEVICE || total + self.auto_count() > MAX_LEASES {
+            return Err("Private service directory capacity reached".into());
+        }
+        Ok(())
+    }
+}
+
+impl State {
+    fn live_services(&self, now: Instant) -> impl Iterator<Item = PrivateServiceRecord> + '_ {
+        let leases = self
+            .private_services
+            .iter()
+            .filter_map(move |(key, lease)| lease.record(key, now, self));
+        let automatic = self
+            .store
+            .auto_services
+            .iter()
+            .filter_map(|(id, specs)| {
+                let account = self.accounts.get(id)?;
+                if !account.wireguard_status().online {
+                    return None;
+                }
+                let address = self.canonical_service_identity(id)?.address();
+                Some(specs.iter().map(move |spec| PrivateServiceRecord {
+                    device_id: id.clone(),
+                    service: spec.service.clone(),
+                    transport: spec.transport,
+                    port: spec.port,
+                    address,
+                    ttl_seconds: 5,
+                }))
+            })
+            .flatten();
+        leases.chain(automatic)
     }
 }
 
@@ -107,7 +229,7 @@ impl ServiceLease {
 }
 
 impl Center {
-    fn private_services_available(&self, state: &State) -> bool {
+    pub(super) fn private_services_available(&self, state: &State) -> bool {
         self.devices.private_policy_runtime()
             && !self.devices.private_ha_mode()
             && state.enabled_policy_revision(state.private_policy_snapshot.revision)
@@ -146,6 +268,14 @@ impl Center {
                 let owner = state
                     .canonical_service_identity(&key.device_id)
                     .ok_or("Private WireGuard owner unavailable")?;
+                let automatic = state
+                    .store
+                    .auto_services
+                    .get(&key.device_id)
+                    .map_or(&[][..], Vec::as_slice);
+                if automatic.iter().any(|s| s.matches(&key)) {
+                    return Err("Service is configured for automatic publication".into());
+                }
                 let previous = state
                     .private_services
                     .keys()
@@ -156,12 +286,13 @@ impl Center {
                     })
                     .cloned();
                 if previous.is_none()
-                    && (state.private_services.len() >= MAX_LEASES
+                    && (state.private_services.len() + state.store.auto_count() >= MAX_LEASES
                         || state
                             .private_services
                             .keys()
                             .filter(|row| row.device_id == key.device_id)
                             .count()
+                            + automatic.len()
                             >= MAX_PER_DEVICE)
                 {
                     return Err("Private service directory capacity reached".into());
@@ -193,16 +324,24 @@ impl Center {
                 if !key.valid() {
                     return Err("Invalid service identity, port or transport".into());
                 }
+                if state
+                    .store
+                    .auto_services
+                    .get(&key.device_id)
+                    .is_some_and(|specs| {
+                        specs.iter().any(|s| s.matches(&key) && s.port == key.port)
+                    })
+                {
+                    return Err(
+                        "Edit the device's automatic services to withdraw this record".into(),
+                    );
+                }
                 state.private_services.remove(&key);
             }
             None => {}
         }
         let records: Vec<_> = if available {
-            state
-                .private_services
-                .iter()
-                .filter_map(|(key, lease)| lease.record(key, now, &state))
-                .collect()
+            state.live_services(now).collect()
         } else {
             vec![]
         };
@@ -260,9 +399,8 @@ impl Center {
         }
         let now = Instant::now();
         let results: Vec<_> = state
-            .private_services
-            .iter()
-            .filter(|(key, _)| {
+            .live_services(now)
+            .filter(|key| {
                 key.service == service
                     && key.transport == transport
                     && state.private_policy_snapshot.allows(
@@ -272,7 +410,6 @@ impl Center {
                         key.port,
                     )
             })
-            .filter_map(|(key, lease)| lease.record(key, now, &state))
             .take(MAX_RESULTS)
             .collect();
         Some(action(&results))
@@ -409,6 +546,79 @@ mod tests {
         ttl: u16,
     ) -> Result<(), String> {
         center.approve_private_service(owner.into(), label.into(), transport, port, ttl)
+    }
+
+    #[test]
+    fn automatic_services_track_authenticated_presence_and_acl() {
+        let dir = tempfile::tempdir().unwrap();
+        let center = fixture(dir.path(), 3, false);
+        let set = |id: &str, services: Value| {
+            let revision = center.devices.state.read().store.revision;
+            center.devices_api(Some(
+                serde_json::from_value(json!({
+                    "revision":revision,"action":"set_services","id":id,"services":services
+                }))
+                .unwrap(),
+            ))
+        };
+        let spec = json!({"service":"sill","transport":"tcp","port":7455});
+        assert!(set("missing", json!([spec])).is_err());
+        assert!(set(B, json!([])).is_err());
+        assert!(set(B, json!([spec, spec])).is_err());
+        for (name, port) in [("bad.", 7455), ("http", 0)] {
+            assert!(set(B, json!([{"service":name,"transport":"tcp","port":port}])).is_err());
+        }
+        let many = |count| {
+            Value::Array(
+                (0..count)
+                    .map(|i| json!({"service":format!("s{i}"),"transport":"tcp","port":7455}))
+                    .collect(),
+            )
+        };
+        assert!(set(B, many(9)).is_err());
+        publish(&center, B, "http", TCP, 8080, 60).unwrap();
+        assert!(set(B, many(8)).is_err());
+        assert!(set(B, json!([{"service":"http","transport":"tcp","port":80}])).is_err());
+        let a = account(&center, A);
+        let c = account(&center, C);
+        let b = account(&center, B);
+        let rev = center.private_network_policy().revision;
+        let view = set(B, json!([spec])).unwrap();
+        assert_eq!(view["auto_services"][B], json!([spec]));
+        assert!(publish(&center, B, "sill", TCP, 80, 10).is_err());
+        assert!(center
+            .private_services_api(Some(ServiceChange::Withdraw {
+                device_id: B.into(),
+                service: "sill".into(),
+                transport: TCP,
+                port: 7455,
+            }))
+            .unwrap_err()
+            .contains("automatic"));
+        assert!(resolve(&center, &a, rev, "sill", TCP).unwrap().is_empty());
+        let presence = b.wireguard_session();
+        presence.authenticated("127.0.0.1:12345".parse().unwrap());
+        let rows = resolve(&center, &a, rev, "sill", TCP).unwrap();
+        assert_eq!(
+            (rows.len(), rows[0].port, rows[0].ttl_seconds),
+            (1, 7455, 5)
+        );
+        assert!(resolve(&center, &c, rev, "sill", TCP).unwrap().is_empty());
+        assert_eq!(
+            center.private_services_api(None).unwrap()["records"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        presence.disconnected();
+        assert!(resolve(&center, &a, rev, "sill", TCP).unwrap().is_empty());
+        let stored = Center::open(dir.path());
+        assert_eq!(stored.devices.state.read().store.auto_services[B].len(), 1);
+        set(B, json!([])).unwrap();
+        assert!(center.devices.state.read().store.auto_services.is_empty());
+        center.devices.set_private_policy_runtime(false);
+        assert!(set(B, json!([spec])).is_err());
     }
 
     #[test]

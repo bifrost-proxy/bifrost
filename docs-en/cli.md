@@ -72,6 +72,22 @@ bifrost device revoke phone studio --tcp 8080
 - `allow` and `revoke` update directional gateway rules live. Omitting ports on revoke removes all explicit grants in that direction. Adjust overlapping mutual groups first. Changing receiver settings leaves gateway grants in place.
 - Use `disable`, `enable`, `rotate` or `delete` with a device name or UUID. Rotation invalidates old profiles. Deleting a paired device removes both identities and their grants. Keep exported credentials private. Existing files are never overwritten. If export fails after creation, retry the export using the returned UUID.
 
+### Private service discovery
+
+On a standalone gateway with private policy enabled, open Devices → Service discovery to view online status, services and authorized sources. The commands below reuse the devices above.
+
+```bash
+bifrost device advertise studio http:tcp:8080 sill:tcp:7455
+bifrost device services
+bifrost device advertise studio --clear
+```
+
+The first command replaces up to eight automatic entries. The gateway publishes them to authorized peers while the WireGuard session is online. Registration neither opens ports nor checks application health. Configure receiver ports first in userspace mode. The second command lists active records for administrators. The last command clears automatic registration. For browsing, keep the registration and grant the matching protocol and destination port first.
+
+On a connected Mac, run `bifrost device bonjour http` and browse with `dns-sd -lo -B _http._tcp local.` in another terminal. Each process mirrors one service type, using TCP by default or `--transport udp`. Records stay local to that Mac. Private DNS and the service must use the same utun interface. Press Ctrl+C to stop. Applications must support that Bonjour type.
+
+Exports default to userspace. For standalone sing-box with permission to create an OS interface, use `bifrost device add laptop --private --via-proxy --system-interface --host vpn.example.com --export laptop.bpf`. Configure the host firewall and application authentication first. System mode excludes loopback forwarding ports. Switch back with `bifrost device update laptop --userspace` and specify receiver ports as needed. Export and import again after each switch. Keep the default for SFM and iOS.
+
 ## Global Options and Environment Variables
 
 ```txt

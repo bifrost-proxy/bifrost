@@ -6,12 +6,34 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
+import struct
 import subprocess
 import tempfile
 
 from test_policy_devices import api, listeners, verify_file, wait_for_listeners
 from test_private_cross_protocol import make_echo, private_probe, write_config, check_config
-from test_sing_box_encrypted import ROOT, HOST, bifrost, free_port, running
+from test_sing_box_encrypted import ROOT, HOST, bifrost, free_port, running, read_exact
+
+
+def private_dns(socks, name, kind, expected):
+    """Send an exact DNS-SD question through the client's real WireGuard route."""
+    labels = b"".join(bytes([len(s)]) + s.encode("ascii") for s in name.split("."))
+    question = struct.pack("!6H", 123, 256, 1, 0, 0, 0) + labels + struct.pack("!BHH", 0, kind, 1)
+    with socket.create_connection((HOST, socks), timeout=6) as tcp, socket.socket(type=socket.SOCK_DGRAM) as udp:
+        udp.settimeout(6)
+        tcp.sendall(bytes([5, 1, 0]))
+        assert read_exact(tcp, 2) == bytes([5, 0])
+        tcp.sendall(bytes([5, 3, 0, 1]) + bytes(6))
+        reply = read_exact(tcp, 10)
+        assert reply[:4] == bytes([5, 0, 0, 1])
+        header = bytes([0, 0, 0, 1, 10, 77, 0, 1, 0, 53])
+        udp.sendto(header + question, (HOST, int.from_bytes(reply[-2:], "big")))
+        packet = udp.recv(1024)
+        assert packet[:10] == header
+        ident, flags, questions, answers = struct.unpack("!4H", packet[10:18])
+        assert (ident, questions, answers, flags & 15) == (123, 1, int(expected), 0 if expected else 3)
+        return packet[10 + len(question):]
 
 
 def main():
@@ -62,6 +84,17 @@ def main():
                       "--listen-tcp", port, "--listen-udp", port)
             assert mac["private_ip"] == "10.77.0.9"
             assert len(cli("list")) == 2
+            cli("update", "phone", "--system-interface")
+            native = api(admin, "export", id=cli("show", "phone")["id"],
+                         revision=api(admin)["revision"], host=HOST)
+            verify_file(native)
+            assert native["config"]["endpoints"][0]["system"] is True
+            write_config(folder / "system.json", native["config"])
+            check_config(sb, folder / "system.json")
+            cli("update", "phone", "--userspace")
+            assert not cli("show", "phone")["pair"]["network"].get("system_interface")
+            cli("update", "mac", "--system-interface", fails=True)
+            print("PASS opt-in system interface profile check, userspace restore and port guard", flush=True)
             cli("add", "collision", "--private", "--ip", mac["private_ip"], fails=True)
             cli("update", "mac", "--name", "studio")
             cli("export", "studio", "--host", HOST, "-o", "studio.bpf")
@@ -69,6 +102,10 @@ def main():
             before = api(admin, "export", id=mac["id"], revision=api(admin)["revision"], host=HOST)
             verify_file(before)
             assert (folder / "studio.bpf").stat().st_mode & 0o077 == 0
+            cli("advertise", "studio", f"http:tcp:{denied[0]}", fails=True)
+            cli("advertise", "studio", f"http:tcp:{port}")
+            assert not cli("services")["records"]
+            assert not cli("acl", "list")["rules"]
             cli("allow", "phone", "studio", "--tcp", f"{port},{denied[0]}", "--udp", port)
             print("PASS create, update, export, collision and file protection", flush=True)
             with ExitStack() as profiles:
@@ -78,7 +115,26 @@ def main():
                 private_probe(source, ip, echo, resolved_ip=ip)
                 private_probe(source, ip, echo, udp=True, resolved_ip=ip)
                 private_probe(source, ip, denied, reject=True, resolved_ip=ip)
+                records = cli("services")["records"]
+                assert len(records) == 1 and records[0]["address"] == ip
+                service = "_http._tcp.services.bifrost.internal"
+                label = "device-" + mac["pair"]["id"]
+                instance = label + "." + service
+                assert label.encode() in private_dns(source, service, 12, True)
+                assert struct.pack("!HHH", 0, 0, int(port)) in private_dns(source, instance, 33, True)
+                private_dns(source, instance, 16, True)
+                # Withdrawing discovery must not tear down either peer or revoke the service port.
+                cli("advertise", "studio", "--clear")
+                assert not cli("services")["records"]
+                private_dns(source, service, 12, False)
+                private_probe(source, ip, echo, resolved_ip=ip)
+                cli("advertise", "studio", f"http:tcp:{port}")
+                private_dns(source, service, 12, True)
                 cli("revoke", "phone", "studio", "--tcp", port)
+                private_dns(source, service, 12, False)
+                private_dns(source, instance, 33, False)
+                private_dns(source, instance, 16, False)
+                print("PASS online registration, DNS-SD PTR/SRV/TXT and ACL withdrawal", flush=True)
                 private_probe(source, ip, echo, reject=True, resolved_ip=ip)
                 private_probe(source, ip, echo, udp=True, resolved_ip=ip)
                 cli("revoke", "phone", "studio")
@@ -95,7 +151,10 @@ def main():
             wait_for_listeners(admin)
             assert cli("show", "studio")["id"] == mac["id"]
             assert len(cli("acl", "list")["rules"]) == 1
+            assert mac["pair"]["id"] in api(admin)["auto_services"]
+            assert not cli("services")["records"]
             cli("delete", "studio")
+            assert not api(admin)["auto_services"]
             assert not cli("acl", "list")["rules"]
             assert len(cli("list")) == 1
             print("PASS disable, enable, rotate, restart, delete and ACL cleanup")

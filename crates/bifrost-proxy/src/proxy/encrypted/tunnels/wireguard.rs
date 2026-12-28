@@ -1023,6 +1023,17 @@ mod udp_tunnel_tests {
             assert_eq!(unauth_srv.metadata.response_code, ResponseCode::NXDomain);
             assert!(unauth_srv.answers.is_empty());
 
+            srv_query.queries[0].set_query_type(RecordType::PTR);
+            let browse = srv_query.to_vec().unwrap();
+            a.send(&udp_packet(A,[10,77,0,1],33001,53,&browse)).await;
+            let answer=Message::from_vec(&a.recv().await[28..]).unwrap();
+            assert!(matches!(&answer.answers[0].data,
+                hickory_resolver::proto::rr::RData::PTR(instance) if instance.0.to_ascii()==format!("device-{MESH_B}._sill._tcp.services.bifrost.internal.")));
+            c.send(&udp_packet(C,[10,77,0,1],33001,53,&browse)).await;
+            let denied=Message::from_vec(&c.recv().await[28..]).unwrap();
+            assert_eq!(denied.metadata.response_code,ResponseCode::NXDomain);
+            assert!(denied.answers.is_empty());
+
             // The private bridge uses a canonical authenticated proxy identity
             // and the live real WireGuard target, never a host OS socket.
             let proxy = policies.devices.accounts("hysteria2").into_iter().find(|account| account.id == proxy_id).unwrap();

@@ -526,6 +526,7 @@ fn target_command(args: Vec<OsString>) -> Result<()> {
 
 fn validate_client_command(command: &Commands) -> Result<()> {
     let unsupported = match command {
+        Commands::Device { action: super::device::DeviceCommand::Bonjour { .. } } => Some("Run device bonjour locally on the connected Mac"),
         Commands::Status { tui: false, .. }
         | Commands::Rule { .. }
         | Commands::Group { .. }
@@ -892,6 +893,7 @@ mod tests {
         }
 
         let unsupported = [
+            vec!["bifrost", "device", "bonjour", "http"],
             vec!["bifrost", "start"],
             vec!["bifrost", "stop"],
             vec!["bifrost", "ca", "info"],
