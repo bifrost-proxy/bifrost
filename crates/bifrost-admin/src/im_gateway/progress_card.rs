@@ -3045,11 +3045,6 @@ fn build_progress_action_bar_element(
                     command: stop_command,
                     danger: true,
                 },
-                crate::im_gateway::feishu::card_action::FeishuQuickActionButton {
-                    label: "📊 状态".to_string(),
-                    command: "/status".to_string(),
-                    danger: false,
-                },
             ]
         }
         ImProgressPhase::Finished | ImProgressPhase::Failed => vec![

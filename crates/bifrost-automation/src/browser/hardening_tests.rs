@@ -13,7 +13,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::browser::cdp::CdpSession;
 use crate::browser::cdp_events::{CdpEventStore, MAX_EVENT_BUFFER};
-use crate::browser::cdp_forms::MODERN_SET_VALUE_JS;
+use crate::browser::cdp_forms::{select_all_cdp_modifiers, MODERN_SET_VALUE_JS};
 use crate::browser::extension::{
     bridge_endpoint_file_path, read_native_message, remove_bridge_endpoint_if_owned,
     resolve_host_request_timeout, run_browser_host_with_io, write_bridge_endpoint_atomic,
@@ -991,6 +991,265 @@ async fn set_element_value_delegates_to_cdp_insert_text_and_backspace_when_reque
             "insertText:Rich Text".to_string(),
             "key:keyDown:Backspace".to_string(),
             "key:keyUp:Backspace".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn modern_set_value_js_detects_hidden_proxy_textarea_without_affecting_standard_forms() {
+    let rt = rquickjs::Runtime::new().unwrap();
+    let ctx = rquickjs::Context::full(&rt).unwrap();
+    ctx.with(|ctx| {
+        let script = format!(
+            r#"
+            class MockEvent {{
+              constructor(type, init = {{}}) {{
+                this.type = type;
+                this.bubbles = Boolean(init.bubbles);
+                this.composed = Boolean(init.composed);
+                this.cancelable = Boolean(init.cancelable);
+                this.inputType = init.inputType;
+                this.data = init.data;
+              }}
+            }}
+            globalThis.Event = MockEvent;
+            globalThis.InputEvent = MockEvent;
+            let currentPlatform = "MacIntel";
+            const styleMap = new WeakMap();
+            globalThis.window = {{
+              Event: MockEvent,
+              InputEvent: MockEvent,
+              innerWidth: 1280,
+              innerHeight: 900,
+              get navigator() {{ return {{ platform: currentPlatform }}; }},
+              getComputedStyle: (n) => styleMap.get(n) || {{ display: "block", visibility: "visible", opacity: "1", color: "rgb(0, 0, 0)", overflow: "visible" }},
+              HTMLInputElement: {{ prototype: {{}} }},
+              HTMLTextAreaElement: {{ prototype: {{}} }},
+            }};
+            const fn = ({MODERN_SET_VALUE_JS});
+
+            function makeTextarea(rect, style, parent) {{
+              let active = null;
+              const doc = {{ defaultView: globalThis.window, get activeElement() {{ return active; }} }};
+              const events = [];
+              const el = {{
+                nodeType: 1,
+                tagName: "TEXTAREA",
+                isContentEditable: false,
+                value: "",
+                parentElement: parent || null,
+                ownerDocument: doc,
+                matches: (s) => s.includes("textarea"),
+                focus() {{ active = this; }},
+                scrollIntoView() {{}},
+                getBoundingClientRect: () => rect,
+                dispatchEvent(ev) {{ events.push(ev.type); }},
+                _events: events,
+              }};
+              if (style) styleMap.set(el, style);
+              return el;
+            }}
+
+            // 1. Standard visible textarea (including React controlled forms) keeps native setter + input/change.
+            const visibleTa = makeTextarea({{ left: 20, top: 20, right: 320, bottom: 140, width: 300, height: 120 }});
+            visibleTa.value = "old text";
+            const rVis = fn.call(visibleTa, "new text");
+            if (rVis.needs_cdp_insert || rVis.value !== "new text" || !visibleTa._events.includes("input")) {{
+              throw new Error("visible textarea should use native setter: " + JSON.stringify(rVis));
+            }}
+
+            // 2. Hidden proxy textarea (1x1 box + low opacity, no framework class names) delegates to CDP selectAll+insert.
+            const proxy1x1 = makeTextarea(
+              {{ left: 0, top: 0, right: 1, bottom: 1, width: 1, height: 1 }},
+              {{ display: "block", visibility: "visible", opacity: "0.01", color: "rgb(0, 0, 0)" }}
+            );
+            const rProxy1 = fn.call(proxy1x1, "const y = 2;");
+            if (!rProxy1.needs_cdp_insert || !rProxy1.needs_cdp_select_all || rProxy1.select_all_platform !== "mac" || proxy1x1._events.length !== 0) {{
+              throw new Error("1x1 hidden proxy textarea must delegate to CDP select-all replace: " + JSON.stringify(rProxy1));
+            }}
+
+            // 3. Transparent-text proxy textarea on Linux detects non-mac platform.
+            currentPlatform = "Linux x86_64";
+            const proxyTransparent = makeTextarea(
+              {{ left: 10, top: 10, right: 30, bottom: 30, width: 20, height: 20 }},
+              {{ display: "block", visibility: "visible", opacity: "1", color: "rgba(0, 0, 0, 0)" }}
+            );
+            const rProxy2 = fn.call(proxyTransparent, "let z = 3;");
+            if (!rProxy2.needs_cdp_select_all || rProxy2.select_all_platform !== "other") {{
+              throw new Error("transparent-text proxy must delegate with other platform: " + JSON.stringify(rProxy2));
+            }}
+
+            // 4. Collapsed overflow:hidden ancestor wrapper (e.g. offscreen wrapper box) also delegates cleanly.
+            const collapsedParent = {{
+              parentElement: null,
+              getBoundingClientRect: () => ({{ left: 0, top: 0, right: 3, bottom: 0, width: 3, height: 0 }}),
+            }};
+            styleMap.set(collapsedParent, {{ overflow: "hidden" }});
+            const proxyWrapped = makeTextarea(
+              {{ left: 0, top: 0, right: 1000, bottom: 16, width: 1000, height: 16 }},
+              {{ display: "block", visibility: "visible", opacity: "1", color: "rgb(0, 0, 0)" }},
+              collapsedParent
+            );
+            const rProxy3 = fn.call(proxyWrapped, "replaced");
+            if (!rProxy3.needs_cdp_select_all) {{
+              throw new Error("collapsed overflow:hidden parent proxy must delegate: " + JSON.stringify(rProxy3));
+            }}
+
+            // 5. display:none form textarea is NOT a focusable proxy editor; keep native form path.
+            const displayNoneTa = makeTextarea(
+              {{ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }},
+              {{ display: "none", visibility: "visible", opacity: "1", color: "rgb(0, 0, 0)" }}
+            );
+            const rHidden = fn.call(displayNoneTa, "hidden form value");
+            if (rHidden.needs_cdp_insert || rHidden.value !== "hidden form value") {{
+              throw new Error("display:none textarea must not route to CDP keys: " + JSON.stringify(rHidden));
+            }}
+
+            "ok"
+            "#
+        );
+        let res: String = ctx.eval(script).unwrap();
+        assert_eq!(res, "ok");
+    });
+}
+
+#[tokio::test]
+async fn set_element_value_replaces_hidden_proxy_textarea_via_select_all_backspace_and_insert_text()
+{
+    assert_eq!(select_all_cdp_modifiers(Some("mac")), 4);
+    assert_eq!(select_all_cdp_modifiers(Some("other")), 2);
+    assert!(matches!(select_all_cdp_modifiers(None), 2 | 4));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_url = format!(
+        "ws://127.0.0.1:{}/devtools/page/proxy-ta-replace",
+        listener.local_addr().unwrap().port()
+    );
+    let model = Arc::new(Mutex::new("const x = 1;".to_string()));
+    let selected_all = Arc::new(Mutex::new(false));
+    let recorded = Arc::new(Mutex::new(Vec::<String>::new()));
+    let platform = Arc::new(Mutex::new("mac".to_string()));
+
+    let model_srv = Arc::clone(&model);
+    let sel_srv = Arc::clone(&selected_all);
+    let rec_srv = Arc::clone(&recorded);
+    let plat_srv = Arc::clone(&platform);
+
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let model = Arc::clone(&model_srv);
+            let sel = Arc::clone(&sel_srv);
+            let rec = Arc::clone(&rec_srv);
+            let plat = Arc::clone(&plat_srv);
+            tokio::spawn(async move {
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                while let Some(Ok(Message::Text(raw))) = ws.next().await {
+                    let req: Value = serde_json::from_str(&raw).unwrap();
+                    let id = req["id"].as_u64().unwrap();
+                    let method = req["method"].as_str().unwrap_or("");
+                    let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+                    let result = match method {
+                        "DOM.resolveNode" => json!({ "object": { "objectId": "obj-proxy-ta" } }),
+                        "Runtime.callFunctionOn" => json!({
+                            "result": {
+                                "value": {
+                                    "kind": "textarea",
+                                    "needs_cdp_insert": true,
+                                    "needs_cdp_select_all": true,
+                                    "select_all_platform": plat.lock().clone(),
+                                    "value": ""
+                                }
+                            }
+                        }),
+                        "Input.dispatchKeyEvent" => {
+                            let ty = params["type"].as_str().unwrap_or("");
+                            let key = params["key"].as_str().unwrap_or("");
+                            let mods = params["modifiers"].as_u64().unwrap_or(0);
+                            rec.lock().push(format!("key:{ty}:{key}:mods={mods}"));
+                            if ty == "keyDown" && key == "a" && (mods == 4 || mods == 2) {
+                                *sel.lock() = true;
+                            } else if ty == "keyDown" && key == "Backspace" {
+                                let mut s = sel.lock();
+                                let mut m = model.lock();
+                                if *s {
+                                    m.clear();
+                                    *s = false;
+                                } else {
+                                    m.pop();
+                                }
+                            }
+                            json!({})
+                        }
+                        "Input.insertText" => {
+                            let txt = params["text"].as_str().unwrap_or("");
+                            rec.lock().push(format!("insertText:{txt}"));
+                            let mut s = sel.lock();
+                            let mut m = model.lock();
+                            if *s {
+                                m.clear();
+                                *s = false;
+                            }
+                            m.push_str(txt);
+                            json!({})
+                        }
+                        _ => json!({}),
+                    };
+                    let _ = ws
+                        .send(Message::Text(
+                            json!({ "id": id, "result": result }).to_string().into(),
+                        ))
+                        .await;
+                }
+            });
+        }
+    });
+
+    let mut sess = CdpSession::connect(&ws_url).await.unwrap();
+
+    // 1. Replace existing editor model on macOS ("const x = 1;" -> "const y = 2;", NOT appended).
+    let r1 = sess
+        .set_element_value(Some(20), None, "const y = 2;")
+        .await
+        .unwrap();
+    assert_eq!(r1["kind"], "textarea");
+    assert_eq!(r1["method"], "cdp_insert_text");
+    assert_eq!(r1["value"], "const y = 2;");
+    assert!(r1.get("needs_cdp_select_all").is_none());
+    assert!(r1.get("select_all_platform").is_none());
+    assert_eq!(*model.lock(), "const y = 2;");
+
+    // 2. Replace on Linux/Windows uses Control+a (modifiers = 2).
+    *platform.lock() = "other".to_string();
+    recorded.lock().clear();
+    let r2 = sess
+        .set_element_value(Some(20), None, "const z = 3;")
+        .await
+        .unwrap();
+    assert_eq!(r2["value"], "const z = 3;");
+    assert_eq!(*model.lock(), "const z = 3;");
+    assert_eq!(
+        *recorded.lock(),
+        vec![
+            "key:keyDown:a:mods=2".to_string(),
+            "key:keyUp:a:mods=2".to_string(),
+            "key:keyDown:Backspace:mods=0".to_string(),
+            "key:keyUp:Backspace:mods=0".to_string(),
+            "insertText:const z = 3;".to_string(),
+        ]
+    );
+
+    // 3. Clearing to empty string runs SelectAll + Backspace without Input.insertText.
+    recorded.lock().clear();
+    let r3 = sess.set_element_value(Some(20), None, "").await.unwrap();
+    assert_eq!(r3["value"], "");
+    assert_eq!(*model.lock(), "");
+    assert_eq!(
+        *recorded.lock(),
+        vec![
+            "key:keyDown:a:mods=2".to_string(),
+            "key:keyUp:a:mods=2".to_string(),
+            "key:keyDown:Backspace:mods=0".to_string(),
+            "key:keyUp:Backspace:mods=0".to_string(),
         ]
     );
 }

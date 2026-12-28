@@ -4929,7 +4929,7 @@ fn progress_card_renders_quick_action_bar_for_running_worker_and_terminal_phases
         worker_task_id: None,
     });
 
-    // Running normal session -> [⏹ 停止 (/stop), 📊 状态 (/status)]
+    // Running normal session -> [⏹ 停止 (/stop)] (no 📊 状态 button)
     let running_card = build_feishu_progress_card(&snapshot, true);
     let actions = running_card["body"]["elements"]
         .as_array()
@@ -4939,7 +4939,8 @@ fn progress_card_renders_quick_action_bar_for_running_worker_and_terminal_phases
     assert_eq!(actions["element_id"], ACTIONS_ELEMENT_ID);
     assert_eq!(actions["tag"], "column_set");
     let cols = actions["columns"].as_array().unwrap();
-    assert_eq!(cols.len(), 2);
+    assert_eq!(cols.len(), 1);
+    assert_eq!(cols[0]["elements"][0]["text"]["content"], "⏹ 停止");
     assert_eq!(
         cols[0]["elements"][0]["behaviors"][0]["value"]["command"],
         "/stop"
@@ -4947,12 +4948,9 @@ fn progress_card_renders_quick_action_bar_for_running_worker_and_terminal_phases
     assert!(cols[0]["elements"][0]["behaviors"][0]["value"]["sig"]
         .as_str()
         .is_some_and(|s| s.len() == 32));
-    assert_eq!(
-        cols[1]["elements"][0]["behaviors"][0]["value"]["command"],
-        "/status"
-    );
+    assert!(!running_card.to_string().contains("📊 状态"));
 
-    // Running Worker session -> [⏹ 停止 (/task_stop wt_99), 📊 状态 (/status)]
+    // Running Worker session -> [⏹ 停止 (/task_stop wt_99)] (no 📊 状态 button)
     snapshot.action_context.as_mut().unwrap().worker_task_id = Some("wt_99".to_string());
     let worker_card = build_feishu_progress_card(&snapshot, true);
     let worker_cols = worker_card["body"]["elements"]
@@ -4962,10 +4960,13 @@ fn progress_card_renders_quick_action_bar_for_running_worker_and_terminal_phases
         .unwrap()["columns"]
         .as_array()
         .unwrap();
+    assert_eq!(worker_cols.len(), 1);
+    assert_eq!(worker_cols[0]["elements"][0]["text"]["content"], "⏹ 停止");
     assert_eq!(
         worker_cols[0]["elements"][0]["behaviors"][0]["value"]["command"],
         "/task_stop wt_99"
     );
+    assert!(!worker_card.to_string().contains("📊 状态"));
 
     // Finished -> [🔄 切模型 (/model), 🧭 新会话 (/resume new)]
     snapshot.phase = ImProgressPhase::Finished;
