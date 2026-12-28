@@ -1,8 +1,8 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use serde_json::Value;
 
-use crate::ax::{AxElement, AxSnapshot};
+use crate::ax::{AxElement, AxRect, AxSnapshot};
 use crate::browser::cdp_actions::DEFAULT_AX_MAX_NODES;
 
 pub fn is_interactive_ax_role(role: &str) -> bool {
@@ -328,4 +328,199 @@ pub fn parse_cdp_ax_nodes_with_stats(
         });
     }
     (elements, omitted)
+}
+
+/// Parsed O(1) layout geometry and in-process frame inventory from `DOMSnapshot.captureSnapshot`.
+#[derive(Debug, Default, Clone)]
+pub struct DomSnapshotBounds {
+    pub root_frame_id: Option<String>,
+    pub child_frame_ids: Vec<String>,
+    pub bounds_by_backend_id: HashMap<i64, AxRect>,
+}
+
+fn resolve_snapshot_string<'a>(strings: &'a [Value], value: Option<&'a Value>) -> Option<&'a str> {
+    let v = value?;
+    if let Some(idx) = v.as_u64() {
+        strings
+            .get(idx as usize)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    } else {
+        v.as_str().filter(|s| !s.is_empty())
+    }
+}
+
+fn parse_rect_array(val: &Value) -> Option<[f64; 4]> {
+    let arr = val.as_array()?;
+    if arr.len() < 4 {
+        return None;
+    }
+    let x = arr[0].as_f64()?;
+    let y = arr[1].as_f64()?;
+    let w = arr[2].as_f64()?;
+    let h = arr[3].as_f64()?;
+    if !(x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite()) {
+        return None;
+    }
+    if w <= 0.0 && h <= 0.0 {
+        return None;
+    }
+    Some([x, y, w, h])
+}
+
+/// Parses a `DOMSnapshot.captureSnapshot` response into viewport-relative `AxRect` entries
+/// keyed by `backendNodeId`, plus the root and same-process child frame IDs.
+pub fn parse_dom_snapshot_bounds(snapshot: &Value) -> Option<DomSnapshotBounds> {
+    let documents = snapshot.get("documents").and_then(Value::as_array)?;
+    let strings = snapshot
+        .get("strings")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    if documents.is_empty() {
+        return Some(DomSnapshotBounds::default());
+    }
+
+    let doc_count = documents.len();
+    let mut scroll_offsets = vec![(0.0_f64, 0.0_f64); doc_count];
+    let mut doc_node_rects: Vec<HashMap<usize, [f64; 4]>> = vec![HashMap::new(); doc_count];
+
+    for (doc_idx, doc) in documents.iter().enumerate() {
+        let sx = doc
+            .get("scrollOffsetX")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+        let sy = doc
+            .get("scrollOffsetY")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+        scroll_offsets[doc_idx] = (sx, sy);
+
+        if let (Some(node_indices), Some(bounds_arr)) = (
+            doc.pointer("/layout/nodeIndex").and_then(Value::as_array),
+            doc.pointer("/layout/bounds").and_then(Value::as_array),
+        ) {
+            let rects = &mut doc_node_rects[doc_idx];
+            for (ni_val, b_val) in node_indices.iter().zip(bounds_arr.iter()) {
+                let Some(node_idx) = ni_val.as_u64().map(|n| n as usize) else {
+                    continue;
+                };
+                let Some(rect) = parse_rect_array(b_val) else {
+                    continue;
+                };
+                rects.entry(node_idx).or_insert(rect);
+            }
+        }
+    }
+
+    // Compute viewport-relative origin of each embedded same-process document via BFS from root 0.
+    let mut doc_origins = vec![(0.0_f64, 0.0_f64); doc_count];
+    let mut visited = vec![false; doc_count];
+    let mut queue = VecDeque::new();
+    visited[0] = true;
+    queue.push_back(0usize);
+
+    while let Some(parent_idx) = queue.pop_front() {
+        let (p_ox, p_oy) = doc_origins[parent_idx];
+        let (p_sx, p_sy) = scroll_offsets[parent_idx];
+        let doc = &documents[parent_idx];
+        if let (Some(indices), Some(values)) = (
+            doc.pointer("/nodes/contentDocumentIndex/index")
+                .and_then(Value::as_array),
+            doc.pointer("/nodes/contentDocumentIndex/value")
+                .and_then(Value::as_array),
+        ) {
+            for (idx_val, child_val) in indices.iter().zip(values.iter()) {
+                let (Some(owner_node_idx), Some(child_doc_idx)) = (
+                    idx_val.as_u64().map(|n| n as usize),
+                    child_val.as_u64().map(|n| n as usize),
+                ) else {
+                    continue;
+                };
+                if child_doc_idx >= doc_count || visited[child_doc_idx] {
+                    continue;
+                }
+                let (owner_x, owner_y) = doc_node_rects[parent_idx]
+                    .get(&owner_node_idx)
+                    .map(|r| (r[0], r[1]))
+                    .unwrap_or((0.0, 0.0));
+                doc_origins[child_doc_idx] = (p_ox + owner_x - p_sx, p_oy + owner_y - p_sy);
+                visited[child_doc_idx] = true;
+                queue.push_back(child_doc_idx);
+            }
+        }
+    }
+
+    let root_frame_id =
+        resolve_snapshot_string(strings, documents[0].get("frameId")).map(str::to_string);
+    let mut child_frame_ids = Vec::new();
+    let mut seen_frames = HashSet::new();
+    if let Some(ref root_id) = root_frame_id {
+        seen_frames.insert(root_id.clone());
+    }
+    let mut bounds_by_backend_id = HashMap::new();
+
+    for (doc_idx, doc) in documents.iter().enumerate() {
+        if doc_idx > 0 {
+            if let Some(fid) = resolve_snapshot_string(strings, doc.get("frameId")) {
+                if seen_frames.insert(fid.to_string()) {
+                    child_frame_ids.push(fid.to_string());
+                }
+            }
+        }
+        let Some(backend_ids) = doc
+            .pointer("/nodes/backendNodeId")
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        let (ox, oy) = doc_origins[doc_idx];
+        let (sx, sy) = scroll_offsets[doc_idx];
+        if let (Some(node_indices), Some(bounds_arr)) = (
+            doc.pointer("/layout/nodeIndex").and_then(Value::as_array),
+            doc.pointer("/layout/bounds").and_then(Value::as_array),
+        ) {
+            for (ni_val, b_val) in node_indices.iter().zip(bounds_arr.iter()) {
+                let Some(node_idx) = ni_val.as_u64().map(|n| n as usize) else {
+                    continue;
+                };
+                let Some(backend_id) = backend_ids
+                    .get(node_idx)
+                    .and_then(Value::as_i64)
+                    .filter(|id| *id > 0)
+                else {
+                    continue;
+                };
+                let Some([x, y, width, height]) = parse_rect_array(b_val) else {
+                    continue;
+                };
+                bounds_by_backend_id.entry(backend_id).or_insert(AxRect {
+                    x: ox + x - sx,
+                    y: oy + y - sy,
+                    width,
+                    height,
+                });
+            }
+        }
+    }
+
+    Some(DomSnapshotBounds {
+        root_frame_id,
+        child_frame_ids,
+        bounds_by_backend_id,
+    })
+}
+
+/// Returns `true` when any AX node in `nodes` represents an iframe container.
+pub fn ax_nodes_contain_iframe(nodes: &[Value]) -> bool {
+    nodes.iter().any(|node| {
+        node.pointer("/role/value")
+            .and_then(Value::as_str)
+            .is_some_and(|r| {
+                r.eq_ignore_ascii_case("iframe") || r.eq_ignore_ascii_case("iframepresentational")
+            })
+    })
 }

@@ -336,3 +336,43 @@ fn upgrade_behavior_executes_companion_and_runtime_ownership_branches() {
         }
     }
 }
+
+#[test]
+fn upgrade_refreshes_existing_browser_host_launchers_without_creating_missing_ones() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let old_bin = dir.path().join("v0.0.215").join("bifrost");
+    let new_bin = dir.path().join("v0.0.225").join("bifrost");
+
+    // No launchers exist yet -> best-effort helper stays silent and creates nothing.
+    refresh_browser_host_launchers_after_upgrade_best_effort(dir.path(), &new_bin);
+    assert!(
+        !bifrost_automation::browser::extension::host_launcher_script_path(dir.path(), false)
+            .exists()
+    );
+    assert!(
+        !bifrost_automation::browser::extension::host_launcher_script_path(dir.path(), true)
+            .exists()
+    );
+
+    // Seed an old codex launcher -> helper refreshes it to new_bin without creating native one.
+    let codex_launcher = bifrost_automation::browser::extension::write_host_launcher_script(
+        dir.path(),
+        &old_bin,
+        true,
+    )
+    .expect("write old launcher");
+    refresh_browser_host_launchers_after_upgrade_best_effort(dir.path(), &new_bin);
+    let updated = std::fs::read_to_string(&codex_launcher).expect("read updated launcher");
+    assert!(updated.contains(&new_bin.display().to_string()));
+    assert!(updated.contains("--codex-compat"));
+    assert!(
+        !bifrost_automation::browser::extension::host_launcher_script_path(dir.path(), false)
+            .exists()
+    );
+
+    // Invalid UTF-8 launcher file exercises best-effort warning path without panicking.
+    let bad_launcher =
+        bifrost_automation::browser::extension::host_launcher_script_path(dir.path(), false);
+    std::fs::write(&bad_launcher, [0xff_u8, 0xfe, 0xfd]).expect("write invalid utf8");
+    refresh_browser_host_launchers_after_upgrade_best_effort(dir.path(), &new_bin);
+}

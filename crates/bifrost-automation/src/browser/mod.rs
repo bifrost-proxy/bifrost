@@ -219,16 +219,24 @@ impl BrowserService {
             &'a mut CdpSession,
         ) -> Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>,
     {
-        self.with_tab_session_opts(endpoint, target, data_dir, false, op)
-            .await
+        self.with_tab_session_opts(
+            endpoint,
+            target,
+            data_dir,
+            false,
+            cdp_observability::DEFAULT_TAB_OP_TIMEOUT,
+            op,
+        )
+        .await
     }
 
-    async fn with_tab_session_opts<T, F>(
+    pub(crate) async fn with_tab_session_opts<T, F>(
         &self,
         endpoint: &str,
         target: &CdpTargetInfo,
         data_dir: &Path,
         skip_codex_attach: bool,
+        op_timeout: Duration,
         mut op: F,
     ) -> Result<T>
     where
@@ -238,29 +246,94 @@ impl BrowserService {
     {
         let key = Self::session_pool_key(endpoint, &target.id);
         let tab_lock = self.tab_lock_for(&key);
-        let _tab_guard = tab_lock.lock().await;
-        let cached = {
-            let mut guard = self.sessions.lock().await;
-            let now = Instant::now();
-            guard.retain(|_, entry| now.duration_since(entry.last_used) < SESSION_IDLE_TTL);
-            guard.remove(&key).map(|entry| entry.session)
-        };
+        let deadline = tokio::time::Instant::now() + op_timeout;
+        let _tab_guard = tokio::time::timeout_at(deadline, tab_lock.lock())
+            .await
+            .map_err(|_| {
+                AutomationError::BrowserCdp(format!(
+                    "tab '{}' is busy; timed out waiting for tab lock after {}ms",
+                    target.id,
+                    op_timeout.as_millis()
+                ))
+            })?;
 
-        let (mut session, was_cached) = match cached {
-            Some(s) => (s, true),
-            None => (
-                self.connect_tab_with_options(target, data_dir, skip_codex_attach, false)
-                    .await?,
-                false,
-            ),
-        };
-        session
-            .events
-            .set_network_broadcaster(self.network_broadcaster_for(&key));
+        let work = async {
+            let cached = {
+                let mut guard = self.sessions.lock().await;
+                let now = Instant::now();
+                guard.retain(|_, entry| now.duration_since(entry.last_used) < SESSION_IDLE_TTL);
+                guard.remove(&key).map(|entry| entry.session)
+            };
 
-        match op(&mut session).await {
-            Ok(val) => {
-                if !session.is_broken() {
+            let (mut session, was_cached, did_fresh_attach) = match cached {
+                Some(s) => (s, true, false),
+                None => {
+                    let (s, attached) = self
+                        .connect_tab_with_options(target, data_dir, skip_codex_attach, false)
+                        .await?;
+                    (s, false, attached)
+                }
+            };
+            session
+                .events
+                .set_network_broadcaster(self.network_broadcaster_for(&key));
+
+            let op_started = Instant::now();
+            match op(&mut session).await {
+                Ok(val) => {
+                    if !session.is_broken() {
+                        self.sessions.lock().await.insert(
+                            key,
+                            PooledSession {
+                                session,
+                                last_used: Instant::now(),
+                            },
+                        );
+                    }
+                    Ok(val)
+                }
+                Err(err) => {
+                    if session.is_broken() {
+                        let elapsed = op_started.elapsed();
+                        let remaining =
+                            deadline.saturating_duration_since(tokio::time::Instant::now());
+                        if cdp_observability::should_retry_broken_session(
+                            was_cached,
+                            session.is_extension_transport(),
+                            did_fresh_attach,
+                            &err,
+                            elapsed,
+                            remaining,
+                            op_timeout,
+                        ) {
+                            debug!(tab_id = %target.id, "CDP session broken; reconnecting once");
+                            let (mut fresh, _) = self
+                                .connect_tab_with_options(target, data_dir, false, true)
+                                .await?;
+                            fresh
+                                .events
+                                .set_network_broadcaster(self.network_broadcaster_for(&key));
+                            let retry = op(&mut fresh).await;
+                            if !fresh.is_broken() {
+                                self.sessions.lock().await.insert(
+                                    key,
+                                    PooledSession {
+                                        session: fresh,
+                                        last_used: Instant::now(),
+                                    },
+                                );
+                            }
+                            return retry;
+                        }
+                        debug!(
+                            tab_id = %target.id,
+                            elapsed_ms = elapsed.as_millis() as u64,
+                            was_cached,
+                            did_fresh_attach,
+                            "CDP session broken; skipping reconnect retry to avoid latency amplification"
+                        );
+                        return Err(err);
+                    }
                     self.sessions.lock().await.insert(
                         key,
                         PooledSession {
@@ -268,43 +341,18 @@ impl BrowserService {
                             last_used: Instant::now(),
                         },
                     );
+                    Err(err)
                 }
-                Ok(val)
             }
-            Err(err) => {
-                if session.is_broken() {
-                    if was_cached || session.is_extension_transport() {
-                        debug!(tab_id = %target.id, "CDP session broken; reconnecting once");
-                        let mut fresh = self
-                            .connect_tab_with_options(target, data_dir, false, true)
-                            .await?;
-                        fresh
-                            .events
-                            .set_network_broadcaster(self.network_broadcaster_for(&key));
-                        let retry = op(&mut fresh).await;
-                        if !fresh.is_broken() {
-                            self.sessions.lock().await.insert(
-                                key,
-                                PooledSession {
-                                    session: fresh,
-                                    last_used: Instant::now(),
-                                },
-                            );
-                        }
-                        return retry;
-                    }
-                    return Err(err);
-                }
-                self.sessions.lock().await.insert(
-                    key,
-                    PooledSession {
-                        session,
-                        last_used: Instant::now(),
-                    },
-                );
-                Err(err)
-            }
-        }
+        };
+
+        tokio::time::timeout_at(deadline, work).await.map_err(|_| {
+            AutomationError::BrowserCdp(format!(
+                "browser operation on tab '{}' timed out after {}ms",
+                target.id,
+                op_timeout.as_millis()
+            ))
+        })?
     }
 
     pub async fn status(&self, config: &AutomationConfig, data_dir: &Path) -> BrowserStatusReport {
@@ -433,7 +481,11 @@ impl BrowserService {
         }
 
         let setup_guidance = if connected {
-            format!("Connected via {connection_mode} ({endpoint}).")
+            if let Some(warning) = extension.host_version_warning.as_deref() {
+                format!("Connected via {connection_mode} ({endpoint}). Warning: {warning}")
+            } else {
+                format!("Connected via {connection_mode} ({endpoint}).")
+            }
         } else {
             extension.recommended_action.clone()
         };
@@ -806,11 +858,13 @@ impl BrowserService {
                 // For `handle_dialog` in CodexCompat mode, dispatch directly without redundant
                 // `attach`/`claimUserTab` probes that trigger `executeScript` cleanup deadlocks.
                 let skip_codex_attach = op == "handle_dialog";
+                let op_timeout = cdp_observability::tab_op_timeout_for(&op_owned, &args_owned);
                 let res = Box::pin(self.with_tab_session_opts(
                     &endpoint,
                     &target,
                     data_dir,
                     skip_codex_attach,
+                    op_timeout,
                     |session| {
                         let op_s = op_owned.clone();
                         let tid = tab_id.clone();
@@ -907,35 +961,43 @@ impl BrowserService {
         let title = target.title.clone();
         let url = target.url.clone();
 
+        let state_timeout = cdp_observability::tab_op_timeout_for("state", args);
         let (snapshot, screenshot, pending_dialog, console_error_count) = self
-            .with_tab_session(endpoint, &target, data_dir, |session| {
-                let t = title.clone();
-                let u = url.clone();
-                let o = opts.clone();
-                Box::pin(async move {
-                    let _ = session.drain_events(Duration::from_millis(15)).await;
-                    // A modal blocks the renderer, including AX and screenshots.
-                    if let Some(dialog) = session.pending_dialog().cloned() {
-                        return Ok((
-                            AxSnapshot::default(),
-                            None,
-                            Some(dialog),
-                            session.console_error_count(),
-                        ));
-                    }
-                    let snap = session
-                        .capture_ax_snapshot_with_options(Some(t), Some(u), &o)
-                        .await?;
-                    let shot = if include_screenshot {
-                        Some(session.capture_screenshot(false).await?)
-                    } else {
-                        None
-                    };
-                    let dlg = session.pending_dialog().cloned();
-                    let err_cnt = session.console_error_count();
-                    Ok((snap, shot, dlg, err_cnt))
-                })
-            })
+            .with_tab_session_opts(
+                endpoint,
+                &target,
+                data_dir,
+                false,
+                state_timeout,
+                |session| {
+                    let t = title.clone();
+                    let u = url.clone();
+                    let o = opts.clone();
+                    Box::pin(async move {
+                        let _ = session.drain_events(Duration::from_millis(15)).await;
+                        // A modal blocks the renderer, including AX and screenshots.
+                        if let Some(dialog) = session.pending_dialog().cloned() {
+                            return Ok((
+                                AxSnapshot::default(),
+                                None,
+                                Some(dialog),
+                                session.console_error_count(),
+                            ));
+                        }
+                        let snap = session
+                            .capture_ax_snapshot_with_options(Some(t), Some(u), &o)
+                            .await?;
+                        let shot = if include_screenshot {
+                            Some(session.capture_screenshot(false).await?)
+                        } else {
+                            None
+                        };
+                        let dlg = session.pending_dialog().cloned();
+                        let err_cnt = session.console_error_count();
+                        Ok((snap, shot, dlg, err_cnt))
+                    })
+                },
+            )
             .await?;
 
         let (view_snapshot, ax_text, is_diff) = {
@@ -1296,8 +1358,10 @@ impl BrowserService {
 
     #[cfg(test)]
     async fn connect_tab(&self, target: &CdpTargetInfo, data_dir: &Path) -> Result<CdpSession> {
-        self.connect_tab_with_options(target, data_dir, false, false)
-            .await
+        Ok(self
+            .connect_tab_with_options(target, data_dir, false, false)
+            .await?
+            .0)
     }
 
     async fn connect_tab_with_options(
@@ -1306,7 +1370,7 @@ impl BrowserService {
         data_dir: &Path,
         skip_codex_attach: bool,
         force_attach: bool,
-    ) -> Result<CdpSession> {
+    ) -> Result<(CdpSession, bool)> {
         let ws_url = target.ws_debugger_url.as_deref().ok_or_else(|| {
             AutomationError::BrowserCdp(format!("tab '{}' has no webSocketDebuggerUrl", target.id))
         })?;
@@ -1320,6 +1384,7 @@ impl BrowserService {
                     target.id
                 ))
             })?;
+            let mut did_attach = false;
             if client.mode == BridgeProtocolMode::CodexCompat {
                 let need_attach = if force_attach {
                     true
@@ -1330,16 +1395,20 @@ impl BrowserService {
                 };
                 if need_attach {
                     client.ensure_codex_attached(numeric_id).await?;
+                    did_attach = true;
                 }
             }
-            return Ok(CdpSession::from_extension_bridge(client, numeric_id));
+            return Ok((
+                CdpSession::from_extension_bridge(client, numeric_id),
+                did_attach,
+            ));
         }
         let mut session = CdpSession::connect(ws_url).await?;
         if ws_url.contains("/devtools/browser/") {
             session.attach_to_target(&target.id).await?;
         }
         session.enable_default_domains().await?;
-        Ok(session)
+        Ok((session, false))
     }
 
     fn resolve_backend_node_ref(

@@ -48,6 +48,8 @@ pub struct BridgeEndpointFile {
     pub token: String,
     pub mode: BridgeProtocolMode,
     pub pid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -74,6 +76,14 @@ pub struct ExtensionBridgeStatus {
     pub bridge_connected: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bridge_mode: Option<BridgeProtocolMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_host_version: Option<String>,
+    #[serde(default)]
+    pub host_version_mismatch: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_version_warning: Option<String>,
     pub recommended_action: String,
     pub chrome_store_codex_url: String,
     pub edge_addons_codex_url: String,
@@ -393,6 +403,54 @@ pub fn extract_bifrost_extension(data_dir: &Path) -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// Returns the path of a Bifrost-managed native messaging host launcher script under `data_dir/bin`.
+pub fn host_launcher_script_path(data_dir: &Path, codex_compat: bool) -> PathBuf {
+    let bin_dir = data_dir.join("bin");
+    #[cfg(windows)]
+    {
+        bin_dir.join(if codex_compat {
+            "bifrost-codex-browser-host.cmd"
+        } else {
+            "bifrost-browser-host.cmd"
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        bin_dir.join(if codex_compat {
+            "bifrost-codex-browser-host.sh"
+        } else {
+            "bifrost-browser-host.sh"
+        })
+    }
+}
+
+/// Renders the exact content of a Bifrost-managed native messaging host launcher script.
+pub fn render_host_launcher_script(
+    data_dir: &Path,
+    bifrost_exe: &Path,
+    codex_compat: bool,
+) -> String {
+    let compat_flag = if codex_compat { " --codex-compat" } else { "" };
+    #[cfg(windows)]
+    {
+        format!(
+            "@echo off\r\n\"{}\" remote browser-host{} --data-dir \"{}\"\r\n",
+            bifrost_exe.display(),
+            compat_flag,
+            data_dir.display()
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        format!(
+            "#!/bin/sh\nexec \"{}\" remote browser-host{} --data-dir \"{}\"\n",
+            bifrost_exe.display(),
+            compat_flag,
+            data_dir.display()
+        )
+    }
+}
+
 /// Creates a thin executable wrapper script launching `bifrost remote browser-host`
 /// (required because Chrome Native Messaging manifests accept only a single executable path
 /// with no argv array).
@@ -404,34 +462,8 @@ pub fn write_host_launcher_script(
     let bin_dir = data_dir.join("bin");
     std::fs::create_dir_all(&bin_dir)?;
 
-    #[cfg(windows)]
-    let script_path = bin_dir.join(if codex_compat {
-        "bifrost-codex-browser-host.cmd"
-    } else {
-        "bifrost-browser-host.cmd"
-    });
-    #[cfg(not(windows))]
-    let script_path = bin_dir.join(if codex_compat {
-        "bifrost-codex-browser-host.sh"
-    } else {
-        "bifrost-browser-host.sh"
-    });
-
-    let compat_flag = if codex_compat { " --codex-compat" } else { "" };
-    #[cfg(windows)]
-    let content = format!(
-        "@echo off\r\n\"{}\" remote browser-host{} --data-dir \"{}\"\r\n",
-        bifrost_exe.display(),
-        compat_flag,
-        data_dir.display()
-    );
-    #[cfg(not(windows))]
-    let content = format!(
-        "#!/bin/sh\nexec \"{}\" remote browser-host{} --data-dir \"{}\"\n",
-        bifrost_exe.display(),
-        compat_flag,
-        data_dir.display()
-    );
+    let script_path = host_launcher_script_path(data_dir, codex_compat);
+    let content = render_host_launcher_script(data_dir, bifrost_exe, codex_compat);
 
     std::fs::write(&script_path, content)?;
     #[cfg(unix)]
@@ -440,6 +472,32 @@ pub fn write_host_launcher_script(
         std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))?;
     }
     Ok(script_path)
+}
+
+/// Refreshes any already-existing Bifrost-managed native host launcher scripts under
+/// `data_dir/bin` (`bifrost-browser-host.{sh,cmd}` and `bifrost-codex-browser-host.{sh,cmd}`)
+/// so they point to `bifrost_exe`. Never creates launcher scripts that do not already exist.
+pub fn refresh_existing_host_launcher_scripts(
+    data_dir: &Path,
+    bifrost_exe: &Path,
+) -> Result<Vec<PathBuf>> {
+    let mut refreshed = Vec::new();
+    for codex_compat in [false, true] {
+        let script_path = host_launcher_script_path(data_dir, codex_compat);
+        if !script_path.is_file() {
+            continue;
+        }
+        let existing = std::fs::read_to_string(&script_path)?;
+        if !existing.contains("browser-host") {
+            continue;
+        }
+        let expected = render_host_launcher_script(data_dir, bifrost_exe, codex_compat);
+        if existing != expected {
+            write_host_launcher_script(data_dir, bifrost_exe, codex_compat)?;
+            refreshed.push(script_path);
+        }
+    }
+    Ok(refreshed)
 }
 
 pub fn install_bifrost_native_host_in(
@@ -954,6 +1012,7 @@ pub struct ExtensionBridgeClient {
     port: u16,
     token: String,
     pub mode: BridgeProtocolMode,
+    pub host_version: Option<String>,
 }
 
 impl ExtensionBridgeClient {
@@ -965,6 +1024,10 @@ impl ExtensionBridgeClient {
             port: info.port,
             token: info.token,
             mode: info.mode,
+            host_version: info
+                .host_version
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty()),
         })
     }
 
@@ -1107,6 +1170,30 @@ pub(crate) fn is_codex_close_race_error(err: &AutomationError) -> bool {
         || msg.contains("chrome_debugger_detached")
 }
 
+/// Evaluates whether a connected `browser-host` process has drifted from `expected_version`.
+/// Returns `(is_mismatch, warning_with_recovery_guidance)`.
+pub fn evaluate_host_version_drift(
+    host_version: Option<&str>,
+    expected_version: &str,
+) -> (bool, Option<String>) {
+    let expected = expected_version.trim();
+    match host_version.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(actual) if actual == expected => (false, None),
+        Some(actual) => (
+            true,
+            Some(format!(
+                "Running browser-host v{actual} differs from current Bifrost v{expected}. Stale browser-host processes can silently degrade protocol features such as `isAttached` caching. Run `bifrost remote setup --enable-codex-compat` (or `--install-extension`) to refresh the native host launcher, then reload the extension or restart your browser."
+            )),
+        ),
+        None => (
+            true,
+            Some(format!(
+                "Running browser-host did not report a version (legacy host; current Bifrost is v{expected}). Stale browser-host processes can silently degrade protocol features such as `isAttached` caching. Run `bifrost remote setup --enable-codex-compat` (or `--install-extension`) to refresh the native host launcher, then reload the extension or restart your browser."
+            )),
+        ),
+    }
+}
+
 pub async fn probe_extension_bridge_status(data_dir: &Path) -> ExtensionBridgeStatus {
     let host_dirs = native_messaging_host_dirs();
     probe_extension_bridge_status_with_dirs_and_registry(
@@ -1164,13 +1251,25 @@ pub(crate) async fn probe_extension_bridge_status_with_dirs_and_registry(
         .collect();
     let codex_extension_installed = detect_codex_extension_installed_in(&user_roots);
 
-    let (bridge_connected, bridge_mode) = match ExtensionBridgeClient::load_from(data_dir) {
-        Some(client) if client.ping().await => (true, Some(client.mode)),
-        _ => (false, None),
+    let (bridge_connected, bridge_mode, host_version) =
+        match ExtensionBridgeClient::load_from(data_dir) {
+            Some(client) if client.ping().await => (true, Some(client.mode), client.host_version),
+            _ => (false, None, None),
+        };
+
+    let current_version = env!("CARGO_PKG_VERSION");
+    let (expected_host_version, host_version_mismatch, host_version_warning) = if bridge_connected {
+        let (mismatch, warning) =
+            evaluate_host_version_drift(host_version.as_deref(), current_version);
+        (Some(current_version.to_string()), mismatch, warning)
+    } else {
+        (None, false, None)
     };
 
     let recommended_action = if bridge_connected {
-        "Extension bridge is connected and ready.".to_string()
+        host_version_warning
+            .clone()
+            .unwrap_or_else(|| "Extension bridge is connected and ready.".to_string())
     } else if codex_extension_installed && !codex_compat_enabled {
         "Codex Chrome/Edge extension detected! Click 'Enable Codex Extension Bridge' or run `bifrost remote setup --enable-codex-compat` to reuse it immediately with zero new plugins (transparently coexists with Codex).".to_string()
     } else if !bifrost_extension_extracted || !bifrost_native_host_registered {
@@ -1195,6 +1294,10 @@ pub(crate) async fn probe_extension_bridge_status_with_dirs_and_registry(
         codex_backup_exists,
         bridge_connected,
         bridge_mode,
+        host_version,
+        expected_host_version,
+        host_version_mismatch,
+        host_version_warning,
         recommended_action,
         chrome_store_codex_url: CHROME_STORE_CODEX_URL.to_string(),
         edge_addons_codex_url: EDGE_ADDONS_CODEX_URL.to_string(),

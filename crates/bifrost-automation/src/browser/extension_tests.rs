@@ -123,6 +123,7 @@ async fn write_endpoint_file(data_dir: &Path, port: u16, token: &str, mode: Brid
             token: token.to_string(),
             mode,
             pid: std::process::id(),
+            host_version: Some(env!("CARGO_PKG_VERSION").to_string()),
         })
         .unwrap(),
     )
@@ -523,6 +524,7 @@ async fn run_browser_host_with_io_bifrost_mode_full_lifecycle() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let ep = ep.expect("endpoint file written");
+    assert_eq!(ep.host_version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
 
     // 1. Empty TCP connection (EOF immediately)
     {

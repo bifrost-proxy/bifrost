@@ -169,6 +169,11 @@ pub(crate) struct StrictCodexExtensionState {
     pub(crate) active_tab_id: Option<i64>,
     pub(crate) history_entries: Vec<(i64, String, String)>,
     pub(crate) history_index: usize,
+    pub(crate) disable_dom_snapshot: bool,
+    pub(crate) require_accessibility_enable: bool,
+    pub(crate) accessibility_enabled: bool,
+    pub(crate) cdp_delay_ms: u64,
+    pub(crate) mock_child_frames: Vec<String>,
 }
 
 impl StrictCodexExtensionState {
@@ -533,9 +538,17 @@ impl StrictCodexExtensionState {
                         } else if !self.attached.contains(&tab_id) {
                             Err("Debugger unattached".to_string())
                         } else if let Some(detach_err) = self.detach_next_cdp_error.take() {
+                            if self.cdp_delay_ms > 0 {
+                                std::thread::sleep(Duration::from_millis(self.cdp_delay_ms));
+                            }
+                            self.cdp_log
+                                .push((tab_id, cdp_method.to_string(), cmd_params.clone()));
                             self.attached.remove(&tab_id);
                             Err(detach_err)
                         } else {
+                            if self.cdp_delay_ms > 0 {
+                                std::thread::sleep(Duration::from_millis(self.cdp_delay_ms));
+                            }
                             self.cdp_log
                                 .push((tab_id, cdp_method.to_string(), cmd_params.clone()));
                             self.handle_cdp(tab_id, cdp_method, cmd_params, in_tx)
@@ -577,10 +590,13 @@ impl StrictCodexExtensionState {
         in_tx: &mpsc::Sender<Vec<u8>>,
     ) -> std::result::Result<Option<Value>, String> {
         match method {
+            "Accessibility.enable" => {
+                self.accessibility_enabled = true;
+                Ok(None)
+            }
             "Page.enable"
             | "Runtime.enable"
             | "DOM.enable"
-            | "Accessibility.enable"
             | "Log.enable"
             | "Network.enable"
             | "DOM.focus"
@@ -754,33 +770,75 @@ impl StrictCodexExtensionState {
                     "childFrames": []
                 }
             }))),
-            "Accessibility.getFullAXTree" => Ok(Some(json!({
-                "nodes": [
-                    { "nodeId": "1", "role": { "value": "RootWebArea" }, "name": { "value": "Google" }, "childIds": ["2", "3", "4"] },
-                    {
-                        "nodeId": "2",
-                        "backendDOMNodeId": 501,
-                        "role": { "value": "combobox" },
-                        "name": { "value": "Search" },
-                        "properties": [
-                            { "name": "focused", "value": { "value": true } },
-                            { "name": "placeholder", "value": { "value": "Search Google" } }
+            "DOMSnapshot.captureSnapshot" => {
+                if self.disable_dom_snapshot {
+                    return Err("DOMSnapshot.captureSnapshot is not supported".to_string());
+                }
+                let mut strings = vec![json!("main-frame")];
+                let mut documents = vec![json!({
+                    "frameId": 0,
+                    "scrollOffsetX": 0.0,
+                    "scrollOffsetY": 0.0,
+                    "nodes": {
+                        "backendNodeId": [500, 501, 502, 503]
+                    },
+                    "layout": {
+                        "nodeIndex": [1, 2, 3],
+                        "bounds": [
+                            [100.0, 200.0, 200.0, 40.0],
+                            [100.0, 260.0, 140.0, 36.0],
+                            [260.0, 260.0, 120.0, 36.0]
                         ]
-                    },
-                    {
-                        "nodeId": "3",
-                        "backendDOMNodeId": 502,
-                        "role": { "value": "button" },
-                        "name": { "value": "Google Search" }
-                    },
-                    {
-                        "nodeId": "4",
-                        "backendDOMNodeId": 503,
-                        "role": { "value": "combobox" },
-                        "name": { "value": "Language" }
                     }
-                ]
-            }))),
+                })];
+                for fid in &self.mock_child_frames {
+                    let str_idx = strings.len();
+                    strings.push(json!(fid));
+                    documents.push(json!({
+                        "frameId": str_idx,
+                        "scrollOffsetX": 0.0,
+                        "scrollOffsetY": 0.0,
+                        "nodes": { "backendNodeId": [] },
+                        "layout": { "nodeIndex": [], "bounds": [] }
+                    }));
+                }
+                Ok(Some(json!({
+                    "documents": documents,
+                    "strings": strings
+                })))
+            }
+            "Accessibility.getFullAXTree" => {
+                if self.require_accessibility_enable && !self.accessibility_enabled {
+                    return Err("Accessibility agent is not enabled".to_string());
+                }
+                Ok(Some(json!({
+                    "nodes": [
+                        { "nodeId": "1", "role": { "value": "RootWebArea" }, "name": { "value": "Google" }, "childIds": ["2", "3", "4"] },
+                        {
+                            "nodeId": "2",
+                            "backendDOMNodeId": 501,
+                            "role": { "value": "combobox" },
+                            "name": { "value": "Search" },
+                            "properties": [
+                                { "name": "focused", "value": { "value": true } },
+                                { "name": "placeholder", "value": { "value": "Search Google" } }
+                            ]
+                        },
+                        {
+                            "nodeId": "3",
+                            "backendDOMNodeId": 502,
+                            "role": { "value": "button" },
+                            "name": { "value": "Google Search" }
+                        },
+                        {
+                            "nodeId": "4",
+                            "backendDOMNodeId": 503,
+                            "role": { "value": "combobox" },
+                            "name": { "value": "Language" }
+                        }
+                    ]
+                })))
+            }
             "DOM.getBoxModel" => Ok(Some(json!({
                 "model": {
                     "content": [100.0, 200.0, 300.0, 200.0, 300.0, 240.0, 100.0, 240.0],

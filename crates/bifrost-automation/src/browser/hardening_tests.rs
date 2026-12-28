@@ -626,6 +626,7 @@ async fn extension_bridge_supports_oopif_session_id_dynamic_timeout_dialog_early
         token: "other-host-token".to_string(),
         mode: BridgeProtocolMode::Bifrost,
         pid: std::process::id().wrapping_add(99),
+        host_version: Some(env!("CARGO_PKG_VERSION").to_string()),
     };
     write_bridge_endpoint_atomic(&ep_path, &other_host).unwrap();
 

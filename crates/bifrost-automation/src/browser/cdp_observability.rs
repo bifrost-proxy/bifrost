@@ -78,6 +78,85 @@ pub(crate) fn format_cdp_js_exception(prefix: &str, exc: &Value) -> AutomationEr
 
 /// Builds a compact (~450-650 B) browser status payload by default; emits the full
 /// `BrowserStatusReport` only when `verbose == true`.
+pub(crate) const DEFAULT_TAB_OP_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const MAX_TAB_OP_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const MIN_TAB_OP_TIMEOUT: Duration = Duration::from_millis(500);
+pub(crate) const SESSION_RETRY_MAX_ELAPSED: Duration = Duration::from_secs(10);
+
+pub(crate) fn is_timeout_error(err: &AutomationError) -> bool {
+    let lower = err.to_string().to_ascii_lowercase();
+    lower.contains("timed out") || lower.contains("timeout")
+}
+
+/// Derives an overall wall-clock deadline for a single tab operation (including waiting for
+/// `tab_lock` and executing CDP calls) so a stuck command cannot monopolize `tab_lock`.
+pub(crate) fn tab_op_timeout_for(op: &str, args: &Value) -> Duration {
+    let explicit_ms = args
+        .get("timeout_ms")
+        .or_else(|| args.get("timeoutMs"))
+        .or_else(|| (op == "downloads").then(|| args.get("wait_ms")).flatten())
+        .and_then(Value::as_u64)
+        .filter(|ms| *ms > 0);
+
+    let is_wait_op = matches!(
+        op,
+        "navigate"
+            | "reload"
+            | "wait_for"
+            | "wait_for_response"
+            | "downloads"
+            | "click"
+            | "hover"
+            | "drag"
+            | "type_text"
+            | "select_text"
+            | "set_value"
+            | "select_option"
+            | "upload_file"
+    );
+    if is_wait_op {
+        match explicit_ms {
+            Some(ms) => Duration::from_millis(ms.saturating_add(15_000))
+                .clamp(Duration::from_secs(5), MAX_TAB_OP_TIMEOUT),
+            None => DEFAULT_TAB_OP_TIMEOUT,
+        }
+    } else {
+        match explicit_ms {
+            Some(ms) => Duration::from_millis(ms).clamp(MIN_TAB_OP_TIMEOUT, MAX_TAB_OP_TIMEOUT),
+            None => DEFAULT_TAB_OP_TIMEOUT,
+        }
+    }
+}
+
+/// Decides whether `with_tab_session_opts` should reconnect (`force_attach = true`) and replay
+/// `op` once after `session.is_broken()`.
+///
+/// Prevents retry amplification where an already-slow or timed-out operation (for example a
+/// 20s `state` failing with `Debugger unattached`) would blindly force-attach and re-run from
+/// scratch, doubling latency to 40s+ and starving `tab_lock`.
+pub(crate) fn should_retry_broken_session(
+    was_cached: bool,
+    is_extension_transport: bool,
+    did_fresh_attach: bool,
+    err: &AutomationError,
+    op_elapsed: Duration,
+    remaining_budget: Duration,
+    op_timeout: Duration,
+) -> bool {
+    if is_timeout_error(err) {
+        return false;
+    }
+    if !(was_cached || (is_extension_transport && !did_fresh_attach)) {
+        return false;
+    }
+    let max_elapsed = SESSION_RETRY_MAX_ELAPSED.min(op_timeout / 2);
+    if op_elapsed >= max_elapsed {
+        return false;
+    }
+    let min_remaining = Duration::from_secs(3).min(op_timeout / 4);
+    remaining_budget >= min_remaining
+}
+
 pub(crate) fn build_compact_browser_status(
     report: &BrowserStatusReport,
     claimed_tabs: &[String],
@@ -126,6 +205,18 @@ pub(crate) fn build_compact_browser_status(
             "extension_mode".to_string(),
             json!(report.extension.bridge_mode),
         );
+        if let Some(hv) = &report.extension.host_version {
+            obj.insert("host_version".to_string(), json!(hv));
+        }
+        if report.extension.host_version_mismatch {
+            obj.insert("host_version_mismatch".to_string(), json!(true));
+            if let Some(expected) = &report.extension.expected_host_version {
+                obj.insert("expected_host_version".to_string(), json!(expected));
+            }
+            if let Some(warning) = &report.extension.host_version_warning {
+                obj.insert("host_version_warning".to_string(), json!(warning));
+            }
+        }
     }
     Ok(Value::Object(obj))
 }
@@ -275,9 +366,11 @@ impl CdpSession {
 
         let mut network_temporarily_enabled = false;
         if network_idle {
-            let network_already_enabled =
-                self.domains_enabled() && !self.disabled_domains.iter().any(|d| d == "Network");
-            if !network_already_enabled
+            let network_already_enabled = self.is_domain_enabled("Network")
+                || (self.domains_enabled()
+                    && !self.disabled_domains.iter().any(|d| d == "Network"));
+            if self.event_stream_supported
+                && !network_already_enabled
                 && self.send_command("Network.enable", json!({})).await.is_ok()
             {
                 network_temporarily_enabled = true;

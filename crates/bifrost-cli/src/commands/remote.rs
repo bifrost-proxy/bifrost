@@ -122,6 +122,10 @@ fn multiple_connections_error(connections: &[LocalConnection]) -> String {
     )
 }
 
+fn should_cancel_remote_call_on_subscribe_error(kind: CommandKind) -> bool {
+    matches!(kind, CommandKind::BrowserUse | CommandKind::ComputerUse)
+}
+
 fn remote_call_idle_timeout_message(timeout_secs: u64) -> String {
     format!(
         "remote call received no events for {timeout_secs}s (idle timeout, not total process timeout)\n→ Quiet or long-running commands should use `bifrost remote exec --detach ...` and then `bifrost remote job watch <call_id> --output-file <log>`"
@@ -2210,7 +2214,16 @@ async fn async_handle_remote_command(opts: RemoteOptions) -> bifrost_core::Resul
             );
             std::process::exit(1);
         }
-        Err(err) => return Err(err),
+        Err(err) => {
+            if should_cancel_remote_call_on_subscribe_error(command.kind) {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    caller.cancel_call(&call_result.call_id, &call_result.relay_token),
+                )
+                .await;
+            }
+            return Err(err);
+        }
     };
 
     // If the remote client lost its grant crypto (e.g. data corruption / reinstall),
@@ -13829,6 +13842,15 @@ mod coverage_boost_v3 {
             CommandKind::ComputerUse.to_admin_kind(),
             admin_types::CommandKind::ComputerUse
         );
+        assert!(should_cancel_remote_call_on_subscribe_error(
+            CommandKind::BrowserUse
+        ));
+        assert!(should_cancel_remote_call_on_subscribe_error(
+            CommandKind::ComputerUse
+        ));
+        assert!(!should_cancel_remote_call_on_subscribe_error(
+            CommandKind::ShellExec
+        ));
         assert_eq!(
             CommandKind::BrowserUse.to_admin_kind(),
             admin_types::CommandKind::BrowserUse
