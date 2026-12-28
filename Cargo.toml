@@ -14,6 +14,7 @@ members = [
   "crates/bifrost-automation",
   "crates/bifrost-admin",
   "crates/bifrost-cli",
+  "crates/bifrost-vpn",
   "crates/bifrost-power",
   "crates/bifrost-tests",
   "crates/bifrost-e2e",

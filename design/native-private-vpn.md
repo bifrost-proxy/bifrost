@@ -1,0 +1,11 @@
+# Native private network client
+
+The local `vpn` command owns a single ephemeral layer-3 adapter. The existing `start --vpn` listeners and the gateway policy remain independent. A client consumes a managed direct WireGuard endpoint from a local BPF and ignores all internet routes and proxy credentials. A detour has different transport semantics and must be rejected. Imported profiles use a private directory with no overwrite and never appear in the dashboard.
+
+BoringTun handles the session over connected UDP. The adapter receives a managed IPv4 address, prefix 24 and MTU 1280. macOS uses utun, Linux uses TUN and Windows uses an adjacent Wintun DLL. The client checks for address conflicts and verifies the selected source address before use. Closing the adapter releases the route. Neither the default route nor global DNS changes. While reconnecting the adapter stays up and traffic can only enter the encrypted link. Drop frames with unexpected addresses, fragments and protocols. Inbound requests need an explicit local port plus the gateway grant. Hosts must bind the private IP or a suitable wildcard address and enforce their own firewall.
+
+Private DNS queries travel inside the encrypted session. Service records are short-lived, filtered by the existing gateway and resolved to individual private addresses. Peer observations are scoped to this client. A diagnostic probe uses the same handshake and DNS code without creating an interface. Running two copies of an identity can move its WireGuard session. Use a dedicated identity.
+
+The optional desktop dashboard runs on loopback and controls the single selected profile. A random per-process capability stays in a private state file and browser fragment. Requests must match the listener and authorization header. No file paths, credentials or arbitrary host commands pass through this surface. The CLI and dashboard share lifecycle and statistics. For unattended use the foreground client can be supervised by the OS.
+
+Tests cover parser rejection, both packet directions, private directory changes, two real BoringTun peers, a managed Bifrost listener, desktop controls and adapter setup on disposable platform runners. No deployment or automatic startup installation belongs to the build.

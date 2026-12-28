@@ -753,6 +753,7 @@ jobs:
         run: |
           python3 e2e-tests/tests/test_policy_devices.py
           python3 e2e-tests/tests/test_managed_devices.py
+          python3 e2e-tests/tests/test_native_vpn.py
           python3 e2e-tests/tests/test_private_cross_protocol.py
       - name: Two real private network gateways and persistent etcd
         shell: bash

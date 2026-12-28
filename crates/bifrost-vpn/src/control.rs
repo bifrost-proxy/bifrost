@@ -1,0 +1,311 @@
+use super::*;
+use crate::{profile::Profile, tunnel::Status};
+use http_body_util::{BodyExt, Full};
+use hyper::{
+    body::Bytes,
+    header::{AUTHORIZATION, HOST, ORIGIN},
+    Request, Response,
+};
+use hyper_util::rt::TokioIo;
+use serde::Deserialize;
+use std::{convert::Infallible, fs, net::Ipv4Addr};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    sync::mpsc,
+    time::{sleep, timeout},
+};
+
+pub fn lock(dir: &Path) -> io::Result<fs::File> {
+    profile::prepare(dir)?;
+    let file = fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("session.lock"))?;
+    file.try_lock()
+        .map_err(|_| invalid("Another VPN session is active in this data directory"))?;
+    Ok(file)
+}
+#[derive(Serialize, Deserialize, Clone)]
+struct Local {
+    port: u16,
+    token: String,
+}
+impl Local {
+    fn host(&self) -> String {
+        format!("127.0.0.1:{}", self.port)
+    }
+    fn url(&self) -> String {
+        format!("http://{}", self.host())
+    }
+    fn auth(&self) -> String {
+        format!("Bearer {}", self.token)
+    }
+}
+struct Lease(PathBuf);
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+#[derive(Clone, Copy)]
+enum Action {
+    Stop,
+    Refresh,
+}
+#[derive(Clone)]
+struct Panel {
+    local: Local,
+    status: watch::Receiver<Status>,
+    control: mpsc::Sender<Action>,
+}
+
+impl Panel {
+    async fn respond<B>(&self, r: Request<B>) -> Result<Response<Full<Bytes>>, Infallible> {
+        let path = r.uri().path();
+        let host = r
+            .headers()
+            .get(HOST)
+            .is_some_and(|h| h == self.local.host().as_str());
+        let origin = r
+            .headers()
+            .get(ORIGIN)
+            .is_none_or(|v| v == self.local.url().as_str());
+        let auth = r
+            .headers()
+            .get(AUTHORIZATION)
+            .is_some_and(|h| h == self.local.auth().as_str());
+        let (code, mime, body) = if !host || !origin {
+            (403, "text/plain", "Forbidden".into())
+        } else if path == "/" && r.method() == "GET" {
+            (
+                200,
+                "text/html; charset=utf-8",
+                include_str!("dashboard.html").to_string(),
+            )
+        } else if !auth {
+            (403, "text/plain", "Forbidden".into())
+        } else if path == "/status" && r.method() == "GET" {
+            (
+                200,
+                "application/json",
+                serde_json::to_string(&*self.status.borrow()).unwrap_or_default(),
+            )
+        } else if r.method() == "POST" && matches!(path, "/disconnect" | "/reconnect") {
+            let action = if path == "/disconnect" {
+                Action::Stop
+            } else {
+                Action::Refresh
+            };
+            if self.control.try_send(action).is_ok() {
+                (202, "text/plain", "Accepted".into())
+            } else {
+                (409, "text/plain", "Busy".into())
+            }
+        } else {
+            (404, "text/plain", "Unknown action".into())
+        };
+        Ok(Response::builder().status(code)
+            .header("Content-Type",mime)
+            .header("Cache-Control","no-store")
+            .header("X-Content-Type-Options","nosniff")
+            .header("Referrer-Policy","no-referrer")
+            .header("Content-Security-Policy","default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+            .body(Full::new(Bytes::from(body))).unwrap())
+    }
+}
+
+pub async fn request(dir: &Path, cmd: Command) -> io::Result<String> {
+    profile::prepare(dir)?;
+    let local: Local = serde_json::from_reader(
+        fs::File::open(dir.join("session.json"))
+            .map_err(|_| invalid("No active VPN for this data directory"))?,
+    )?;
+    if matches!(cmd, Command::Dashboard) {
+        return Ok(format!("{}/#{}", local.url(), local.token));
+    }
+    let (method, path) = match cmd {
+        Command::Reconnect => ("POST", "/reconnect"),
+        Command::Disconnect => ("POST", "/disconnect"),
+        _ => ("GET", "/status"),
+    };
+    timeout(Duration::from_secs(3), async {
+        let socket = TcpStream::connect((Ipv4Addr::LOCALHOST, local.port)).await?;
+        let (mut client, conn) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
+            .await
+            .map_err(io::Error::other)?;
+        tokio::spawn(conn);
+        let req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(HOST, local.host())
+            .header(AUTHORIZATION, local.auth())
+            .body(http_body_util::Empty::<Bytes>::new())
+            .map_err(io::Error::other)?;
+        let res = client.send_request(req).await.map_err(io::Error::other)?;
+        if !res.status().is_success() {
+            return Err(invalid("VPN control request refused"));
+        }
+        if method == "POST" {
+            return Ok("Accepted".to_string());
+        }
+        let data = http_body_util::Limited::new(res.into_body(), 65536)
+            .collect()
+            .await
+            .map_err(io::Error::other)?
+            .to_bytes();
+        let value: serde_json::Value = serde_json::from_slice(&data)?;
+        Ok(match cmd {
+            Command::Peers => value["peers"].to_string(),
+            Command::Services => value["services"].to_string(),
+            _ => value.to_string(),
+        })
+    })
+    .await?
+}
+
+pub async fn serve<L: tunnel::Link>(
+    dir: &Path,
+    p: &Profile,
+    options: &Options,
+    dev: &L,
+    name: &str,
+) -> io::Result<()> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let local = Local {
+        port: listener.local_addr()?.port(),
+        token: uuid::Uuid::new_v4().to_string(),
+    };
+    let path = dir.join("session.json");
+    if path.try_exists()? {
+        fs::remove_file(&path)?
+    }
+    profile::persist(dir, &path, &serde_json::to_vec(&local)?)?;
+    let _lease = Lease(path);
+    let (tx, status) = watch::channel(Status::new(p, name));
+    let (control, mut actions) = mpsc::channel(4);
+    let panel = Panel {
+        local,
+        status,
+        control,
+    };
+    let mut workers = tokio::task::JoinSet::new();
+
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
+    'reconnect: for retry in 0u64.. {
+        tx.send_modify(|s| {
+            *s = Status::new(p, name);
+            s.reconnects = retry;
+        });
+        let run = async {
+            if let Err(err) = tunnel::session(p, options, dev, &tx, retry).await {
+                eprintln!("Private link unavailable ({}) · retrying", err.kind());
+            }
+            tx.send_modify(|s| {
+                *s = Status::new(p, name);
+                s.state = "reconnecting";
+                s.reconnects = retry;
+            });
+            sleep(Duration::from_secs(1 << retry.min(4))).await;
+        };
+        tokio::pin!(run);
+        loop {
+            tokio::select! {
+                _ = &mut ctrl_c => break 'reconnect,
+                _ = &mut run => break,
+                action = actions.recv() => match action {
+                    Some(Action::Refresh) => break,
+                    _ => {
+                        // Let the control connection finish its short acknowledgement.
+                        sleep(Duration::from_millis(80)).await;
+                        break 'reconnect;
+                    }
+                },
+                Some(_) = workers.join_next() => {},
+                accepted = listener.accept(), if workers.len() < 16 => {
+                    let (socket, _) = accepted?;
+                    workers.spawn(handle(socket, panel.clone()));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn handle(socket: TcpStream, panel: Panel) {
+    let service = hyper::service::service_fn(move |r| {
+        let view = panel.clone();
+        async move { view.respond(r).await }
+    });
+    let conn = hyper::server::conn::http1::Builder::new()
+        .keep_alive(false)
+        .serve_connection(TokioIo::new(socket), service);
+    let _ = timeout(Duration::from_secs(4), conn).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn local_origin_and_capability_required_for_control() {
+        let p = crate::tests::test_profile();
+        let (_tx, status) = watch::channel(Status::new(&p, "test"));
+        let (control, _actions) = mpsc::channel(1);
+        let local = Local {
+            port: 12345,
+            token: "test-only".into(),
+        };
+        let panel = Panel {
+            local: local.clone(),
+            control,
+            status,
+        };
+        let request = |method: &str, path: &str, host: &str, origin: &str, token: &str| {
+            Request::builder()
+                .method(method)
+                .uri(path)
+                .header(HOST, host)
+                .header(ORIGIN, origin)
+                .header(AUTHORIZATION, token)
+                .body(())
+                .unwrap()
+        };
+        let host = local.host();
+        let origin = local.url();
+        let token = local.auth();
+        let home = panel
+            .respond(request("GET", "/", &host, &origin, ""))
+            .await
+            .unwrap();
+        assert_eq!(home.status(), 200);
+        assert_eq!(home.headers()["Cache-Control"], "no-store");
+        for (auth, h, o) in [
+            ("wrong", &host, &origin),
+            (&token, &"example.org".to_owned(), &origin),
+            (&token, &host, &"null".to_owned()),
+        ] {
+            let res = panel
+                .respond(request("POST", "/disconnect", h, o, auth))
+                .await
+                .unwrap();
+            assert_eq!(res.status(), 403);
+        }
+        for (method, path, expected) in [
+            ("GET", "/status", 200),
+            ("GET", "/disconnect", 404),
+            ("POST", "/reconnect", 202),
+            ("POST", "/disconnect", 409),
+        ] {
+            assert_eq!(
+                panel
+                    .respond(request(method, path, &host, &origin, &token))
+                    .await
+                    .unwrap()
+                    .status(),
+                expected
+            );
+        }
+    }
+}

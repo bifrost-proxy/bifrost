@@ -1,0 +1,299 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Bifrost · Private VPN</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --paper: #f4f7fa;
+      --panel: #fff;
+      --ink: #122533;
+      --dim: #526473;
+      --line: #dbe4ec;
+      --accent: #006652;
+      --wash: #e4f7f0;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --paper: #0e151c;
+        --panel: #15212b;
+        --ink: #e7eff5;
+        --dim: #afc1d0;
+        --line: #324454;
+        --accent: #7fedd4;
+        --wash: #163a36;
+      }
+    }
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      background: var(--paper);
+      color: var(--ink);
+      font:
+        15px/1.5 system-ui,
+        sans-serif;
+    }
+    main {
+      max-width: 840px;
+      margin: auto;
+      padding: 5vh 22px;
+    }
+    header,
+    footer,
+    .bar,
+    .row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    header {
+      font-size: 18px;
+      font-weight: 700;
+    }
+    svg {
+      vertical-align: middle;
+      margin-right: 9px;
+      color: var(--accent);
+    }
+    section {
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 18px;
+      padding: 24px;
+      margin: 22px 0;
+    }
+    small,
+    footer,
+    p {
+      color: var(--dim);
+      font-size: 14px;
+    }
+    h1 {
+      font:
+        600 clamp(25px, 6vw, 42px)/1.2 ui-monospace,
+        monospace;
+      letter-spacing: -1px;
+      margin: 8px 0 20px;
+    }
+    h2 {
+      font-size: 17px;
+      margin: 0 0 16px;
+    }
+    .stats {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+      gap: 16px;
+      border-top: 1px solid var(--line);
+      padding-top: 18px;
+    }
+    b {
+      display: block;
+      margin-top: 4px;
+      font-size: 16px;
+      font-variant-numeric: tabular-nums;
+    }
+    #state {
+      background: var(--paper);
+      color: var(--dim);
+      border-radius: 30px;
+      font-size: 14px;
+      padding: 6px 14px;
+    }
+    #state.up {
+      background: var(--wash);
+      color: var(--accent);
+    }
+    button {
+      font: inherit;
+      background: var(--panel);
+      color: var(--ink);
+      border: 1px solid var(--line);
+      border-radius: 9px;
+      padding: 8px 14px;
+      cursor: pointer;
+    }
+    button:hover {
+      border-color: var(--accent);
+    }
+    button:disabled {
+      opacity: 0.5;
+      cursor: default;
+    }
+    #stop {
+      color: light-dark(#b32c30, #ff9999);
+    }
+    .row {
+      padding: 10px 0;
+      border-top: 1px solid var(--line);
+    }
+    code {
+      font-size: 15px;
+      overflow-wrap: anywhere;
+    }
+    p {
+      margin: 8px 0 0;
+    }
+  </style>
+  <main>
+    <header>
+      <span
+        ><svg
+          width="31"
+          height="31"
+          viewBox="0 0 32 32"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="3"
+          aria-hidden="true"
+        >
+          <path
+            d="M3 25V15a13 13 0 0126 0v10M9 25V15a7 7 0 0114 0v10M16 14v11"
+          /></svg
+        >Bifrost</span
+      ><span id="state" role="status"></span>
+    </header>
+    <section>
+      <div class="bar">
+        <small data-zh="本机私网地址">Private address</small
+        ><code id="iface"></code>
+      </div>
+      <h1 id="ip">—</h1>
+      <div class="stats">
+        <div>
+          <small data-zh="上次握手">Last handshake</small><b id="time">—</b>
+        </div>
+        <div><small data-zh="发送">Sent</small><b id="tx">—</b></div>
+        <div><small data-zh="接收">Received</small><b id="rx">—</b></div>
+        <div>
+          <small data-zh="私网 DNS">Private DNS</small><b id="dns">—</b>
+        </div>
+      </div>
+    </section>
+    <section>
+      <h2 data-zh="可访问的服务">Authorized services</h2>
+      <div id="services"></div>
+      <p id="peers"></p>
+    </section>
+    <footer>
+      <span data-zh="仅私网 · 10.77.0.0/24">Private only · 10.77.0.0/24</span>
+      <div>
+        <button disabled id="refresh" data-zh="重新连接">Reconnect</button>
+        <button disabled id="stop" data-zh="断开连接">Disconnect</button>
+      </div>
+    </footer>
+  </main>
+  <script>
+    "use strict";
+    const $ = (id) => document.getElementById(id),
+      zh = navigator.language.startsWith("zh"),
+      t = (en, cn) => (zh ? cn : en);
+    if (zh) {
+      document.documentElement.lang = "zh";
+      document
+        .querySelectorAll("[data-zh]")
+        .forEach((node) => (node.textContent = node.dataset.zh));
+    }
+    const key = location.hash.slice(1);
+    history.replaceState(null, "", "/");
+    const format = (n) =>
+      n < 1024
+        ? n + " B"
+        : n < 1048576
+          ? (n / 1024).toFixed(1) + " KiB"
+          : (n / 1048576).toFixed(1) + " MiB";
+    let ended = false;
+    async function api(name, method = "GET") {
+      if (!key) throw Error();
+      const r = await fetch("/" + name, {
+        method,
+        headers: { Authorization: "Bearer " + key },
+        redirect: "error",
+        signal: AbortSignal.timeout(3000),
+      });
+      if (!r.ok) throw Error();
+      return r;
+    }
+    function off() {
+      $("state").textContent = t(
+        "Disconnected · reopen from CLI",
+        "连接已断开 · 请从命令行重新打开",
+      );
+      $("state").className = "";
+      $("services").replaceChildren();
+      for (const id of ["ip", "tx", "rx", "dns", "time", "iface", "peers"])
+        $(id).textContent = "—";
+      $("refresh").disabled = $("stop").disabled = true;
+    }
+    async function poll() {
+      try {
+        const data = await (await api("status")).json();
+        if (ended) return;
+        const up = data.state === "connected";
+        $("state").textContent = up
+          ? t("Connected", "已连接")
+          : data.state === "connecting"
+            ? t("Connecting…", "正在连接…")
+            : t("Reconnecting…", "正在重连…");
+        $("state").className = up ? "up" : "";
+        $("ip").textContent = data.ip;
+        $("iface").textContent = data.interface;
+        $("time").textContent =
+          data.handshake_age_seconds === null
+            ? "—"
+            : data.handshake_age_seconds + t(" s ago", " 秒前");
+        $("tx").textContent = format(data.tx_bytes);
+        $("rx").textContent = format(data.rx_bytes);
+        $("dns").textContent = data.private_dns
+          ? t("Available", "可用")
+          : t("Waiting", "等待响应");
+        $("peers").textContent =
+          t("Observed peers · ", "已发现设备 · ") +
+          (data.peers.join(", ") || "—");
+        $("services").replaceChildren();
+        if (!data.services.length)
+          $("services").textContent = t(
+            "No authorized services found for these types.",
+            "当前查询的类型下没有已授权服务。",
+          );
+        for (const s of data.services) {
+          const row = document.createElement("div"),
+            label = document.createElement("strong"),
+            addr = document.createElement("code");
+          row.className = "row";
+          label.textContent = s.kind;
+          addr.textContent = s.ip + ":" + s.port;
+          row.append(label, addr);
+          $("services").append(row);
+        }
+        $("refresh").disabled = $("stop").disabled = false;
+      } catch {
+        off();
+      }
+      if (!ended) setTimeout(poll, 1500);
+    }
+    $("refresh").onclick = async () => {
+      try {
+        await api("reconnect", "POST");
+        $("refresh").disabled = true;
+      } catch {
+        off();
+      }
+    };
+    $("stop").onclick = async () => {
+      if (confirm(t("Disconnect this VPN session?", "断开当前私网连接？"))) {
+        try {
+          await api("disconnect", "POST");
+          ended = true;
+        } finally {
+          off();
+        }
+      }
+    };
+    poll();
+  </script>
+</html>

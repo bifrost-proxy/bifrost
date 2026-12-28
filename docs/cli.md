@@ -41,6 +41,7 @@ bifrost <command> <subcommand> --help
 | `group` | 管理远端/共享 Group 与 Group 规则 | [Group 管理](#group-管理) |
 | `port` | 绑定临时代理端口到显式规则集 | [临时端口规则绑定](#临时端口规则绑定) |
 | `device` | 管理设备、导出配置、按方向授权私网端口 | [设备管理](#设备管理) |
+| `vpn` | 使用本机虚拟网卡连接、查看和断开私网 | [原生私网客户端](#原生私网客户端) |
 | `policy` | 管理加密入口的策略中心版本、设备账号绑定、校验与回滚 | [策略中心](./rules/policy-center.md) |
 | `ca` | 生成、安装、导出、查看 Bifrost CA | [CA 证书管理](#ca-证书管理) |
 | `whitelist` | 管理本机代理访问控制、待审批请求和临时放行 | [白名单管理](#白名单管理) |
@@ -104,6 +105,37 @@ bifrost device advertise studio --clear
 在已接入私网的 Mac 上运行 `bifrost device bonjour http`。另开终端执行 `dns-sd -lo -B _http._tcp local.`。每个进程镜像一种服务，默认 TCP，可用 `--transport udp`。仅在当前 Mac 发布，不向局域网广播。需要经同一 utun 接口访问私网 DNS 和服务。按 Ctrl+C 停止。应用需支持对应的 Bonjour 服务类型。
 
 默认导出用户态配置。独立运行且有权限创建系统网卡的 sing-box 客户端可选用 `bifrost device add laptop --private --via-proxy --system-interface --host vpn.example.com --export laptop.bpf`。使用前先配置主机防火墙和应用认证。系统网卡与本地回环转发端口互斥。用 `bifrost device update laptop --userspace` 切回，按需指定接收端口。每次切换都要重新导出并导入。SFM 和 iOS 客户端请保留默认模式。
+
+## 原生私网客户端
+
+在 macOS、Windows 或 Linux 上使用 Bifrost 连接私网，无需运行 sing-box。该命令只接管 `10.77.0.0/24`，不修改默认路由、系统代理和系统 DNS。网关端继续使用 `start --vpn`。
+
+1. 确认网关已启用私网，客户端能直接访问其 WireGuard UDP 端口。在网关上执行 `bifrost device add laptop --private --host vpn.example.com --export laptop.bpf`，替换为可达的网关地址。每台设备使用独立身份。请通过安全渠道传输配置。经代理转发的 `--via-proxy` 配置和全局路由配置无法导入。
+2. 在客户端使用同一系统账号、权限和数据目录执行以下命令。macOS 需要创建 utun 的权限。Linux 需要 TUN 设备和 CAP_NET_ADMIN。Windows 需以管理员身份运行，将[官方 Wintun](https://www.wintun.net/) 中与架构匹配的已签名 `wintun.dll` 放在受保护的 `bifrost.exe` 同目录。
+3. `check` 只读校验。导入会在数据目录的 `vpn` 子目录保存一份私有副本，不覆盖同名文件。更新时使用新名称。不要把密钥、配置或管理链接发给别人。连接前先停用相同身份的其他客户端，包括使用该身份的 SFM。`probe` 会真实握手并查询私网 DNS，可能迁移原会话，但不创建网卡。
+
+```bash
+bifrost vpn check laptop.bpf
+bifrost vpn import laptop.bpf --name laptop
+bifrost vpn probe laptop --resolve studio
+bifrost vpn connect laptop --mode private
+```
+
+连接命令在前台运行，网关失联后会重试。另开终端执行以下命令。用 `ifconfig`、`ipconfig` 或 `ip addr` 检查本机私网地址。按 Ctrl+C 或使用 `disconnect` 释放网卡。
+
+```bash
+bifrost vpn status
+bifrost vpn peers
+bifrost vpn services
+bifrost vpn dashboard
+bifrost vpn reconnect
+bifrost vpn disconnect
+```
+
+- `dashboard` 打印当前会话的本机管理链接，在浏览器中打开即可查看状态、重连或断开。链接包含临时授权，重新加载页面后请重新打开完整链接。
+- `peers` 只列出此客户端通过私网 DNS、服务记录或最近入站通信观察到的设备。默认查询 HTTP、HTTPS、Sill、SSH。可用 `--service sill:tcp,http:tcp` 指定最多八种类型。每种类型最多返回四条获授权记录。用 `--resolve studio` 查询设备名。客户端在隧道内解析这些记录，其他应用可直接访问返回的私网 IP 和端口。
+- 默认拒绝主动入站。要接收 Sill 和网页访问，启动时加 `--listen-tcp 7455,8080`。UDP 使用 `--listen-udp`。同时需要网关定向授权、主机防火墙许可和应用认证。服务应监听私网地址。只监听回环的服务无法直接访问。导入时不会沿用原配置的回环转发规则。
+- 如需自动启动，可将已验证的前台连接命令交给 macOS 的 launchd、Windows 任务计划程序或 Linux 的 systemd。使用受保护的可执行文件及同一服务账号和数据目录，避免重复启动。Bifrost 不会自动安装启动项。
 
 ## 全局参数
 

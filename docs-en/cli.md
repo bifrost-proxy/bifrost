@@ -25,6 +25,7 @@ The top-level help intentionally stays short. Exact flag parsing is defined by e
 | `group` | Manage remote or shared groups and group rules. |
 | `port` | Bind temporary proxy ports to explicit rule sets. |
 | `device` | Manage devices, export profiles and grant directional access. See [Device management](#device-management). |
+| `vpn` | Connect and manage this computer’s [native private VPN](#native-private-vpn-client). |
 | `policy` | Manage Policy Center revisions, device routing bindings, validation, and rollback. See [Policy Center](./rules/policy-center.md). |
 | `ca` | Generate, install, export, and inspect the Bifrost CA. |
 | `whitelist` | Manage local access control, pending approvals, and temporary allow rules. |
@@ -87,6 +88,37 @@ The first command replaces up to eight automatic entries. The gateway publishes 
 On a connected Mac, run `bifrost device bonjour http` and browse with `dns-sd -lo -B _http._tcp local.` in another terminal. Each process mirrors one service type, using TCP by default or `--transport udp`. Records stay local to that Mac. Private DNS and the service must use the same utun interface. Press Ctrl+C to stop. Applications must support that Bonjour type.
 
 Exports default to userspace. For standalone sing-box with permission to create an OS interface, use `bifrost device add laptop --private --via-proxy --system-interface --host vpn.example.com --export laptop.bpf`. Configure the host firewall and application authentication first. System mode excludes loopback forwarding ports. Switch back with `bifrost device update laptop --userspace` and specify receiver ports as needed. Export and import again after each switch. Keep the default for SFM and iOS.
+
+## Native private VPN client
+
+Connect from macOS, Windows or Linux without running sing-box. Only `10.77.0.0/24` uses the tunnel. The default route, system proxy and system DNS stay unchanged. The gateway still runs `start --vpn`.
+
+1. Enable private networking on the gateway and make sure its WireGuard UDP listener is directly reachable. On the gateway run `bifrost device add laptop --private --host vpn.example.com --export laptop.bpf` with a reachable hostname. Issue separate identities and transfer profiles securely. Proxy detours (`--via-proxy`) and full-tunnel profiles are rejected.
+2. Use the same account, privileges and data directory for every client command. macOS needs permission to create utun. Linux needs TUN and CAP_NET_ADMIN. On Windows run as administrator and place the signed `wintun.dll` for your architecture from [Wintun](https://www.wintun.net/) beside the protected `bifrost.exe`.
+3. Check is read-only. Import saves a private copy under the data directory's `vpn` subdirectory. Use a new name for updates. Protect profiles, keys and management links. Stop other clients using the same identity before probing or connecting. Probe performs a real handshake and private DNS queries without opening an adapter and can move an existing peer session.
+
+```bash
+bifrost vpn check laptop.bpf
+bifrost vpn import laptop.bpf --name laptop
+bifrost vpn probe laptop --resolve studio
+bifrost vpn connect laptop --mode private
+```
+
+Connect runs in the foreground and retries after connection loss. Use another terminal for these controls. Verify the assigned address with `ifconfig`, `ipconfig` or `ip addr`. Ctrl+C or disconnect releases the adapter.
+
+```bash
+bifrost vpn status
+bifrost vpn peers
+bifrost vpn services
+bifrost vpn dashboard
+bifrost vpn reconnect
+bifrost vpn disconnect
+```
+
+- Open the private link printed by `dashboard` in a local browser to inspect, reconnect or stop this session. The link carries temporary authorization. Reopen the full link after reloading.
+- Peers lists devices observed from private DNS, service records and recent incoming traffic. Default types are HTTP, HTTPS, Sill and SSH. Specify up to eight with `--service sill:tcp,http:tcp`. The gateway returns at most four authorized records per type. Resolve a device label with `--resolve studio`. Queries stay inside the tunnel. Use returned private addresses and ports in other applications.
+- Incoming connections are denied by default. Add `--listen-tcp 7455,8080` or `--listen-udp` with the desired ports when connecting. Require the matching directional gateway grant, host firewall rule and application authentication. Bind services to the private address. Loopback-only services and existing loopback forwarding rules do not apply.
+- For automatic startup, supervise the tested foreground command using launchd, Windows Task Scheduler or systemd. Protect the executable and use the same service account and data directory. Avoid duplicate instances. No startup entries are installed automatically.
 
 ## Global Options and Environment Variables
 
