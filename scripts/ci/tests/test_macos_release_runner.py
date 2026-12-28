@@ -51,6 +51,14 @@ class Runner(unittest.TestCase):
         self.assertNotIn("synthetic-", result.stdout + result.stderr + calls)
         return result, calls
 
+    def test_base_image_needs_only_macos_sdk_and_command_line_tools(self):
+        script = SCRIPT.read_text()
+        self.assertIn("ghcr.io/cirruslabs/macos-sequoia-base:latest", script)
+        self.assertNotIn("macos-sequoia-xcode", script)
+        self.assertNotIn("xcodebuild", script)
+        self.assertIn("xcrun --sdk macosx --show-sdk-path", script)
+        self.assertIn('xcrun clang -arch "$arch"', script)
+
     def test_check_does_not_register_or_share_host_data(self):
         result, calls = self.launch("check")
         self.assertEqual(result.returncode, 0, result.stderr)

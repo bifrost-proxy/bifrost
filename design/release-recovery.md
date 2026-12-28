@@ -14,9 +14,9 @@ Release 的两个 macOS 目标共用一台 ARM64 构建机。先交叉编译、�
 
 在 [Release → Run workflow](https://github.com/bifrost-proxy/bifrost/actions/workflows/release.yml) 选择 main，然后选择 **macOS 构建机**。默认的 `github-hosted` 和直接推送版本 Tag 都走 GitHub 的 `macos-15`。`self-hosted` 只允许从 main 手动发起。准备步骤在升版前拒绝其他分支的本机请求和非法选项。
 
-选择本机前，先在 Apple Silicon Mac 安装 [Tart](https://tart.run/quick-start/)，并在仓库根目录运行 [启动脚本](../scripts/ci/macos-release-runner.sh)。脚本使用 8 核和 16 GiB 内存，首次下载带 Xcode 的 macOS 15 镜像需要数十 GB 流量，另需预留虚拟磁盘和编译空间。
+选择本机前，先在 Apple Silicon Mac 安装 [Tart](https://tart.run/quick-start/)，并在仓库根目录运行 [启动脚本](../scripts/ci/macos-release-runner.sh)。脚本使用 8 核和 16 GiB 内存，首次下载 macOS 15 基础镜像约 26 GB，另需预留虚拟磁盘和编译空间。基础镜像提供虚拟机管理工具，打包使用 Command Line Tools 和 macOS SDK，无需安装完整 Xcode。
 
-1. 首次运行 `bash scripts/ci/macos-release-runner.sh check`。在临时虚拟机内检查 Xcode、双架构编译、签名和官方 Runner 的 SHA-256 与版本，不注册。
+1. 首次运行 `bash scripts/ci/macos-release-runner.sh check`。在临时虚拟机内检查 macOS SDK、双架构编译、签名和官方 Runner 的 SHA-256 与版本，不注册。
 2. 运行 `bash scripts/ci/macos-release-runner.sh manual`。打开 [仓库注册页](https://github.com/bifrost-proxy/bifrost/settings/actions/runners/new)，选 macOS / ARM64，在本机的隐藏输入提示中只粘贴 `--token` 后的一小时注册令牌。不要输入个人访问令牌。已有仓库 Runner 管理权限的 GitHub CLI 用户也可以用 `start` 自动申请注册令牌。长期令牌留在宿主机。
 3. 看到 `Listening for Jobs` 且 [Runners](https://github.com/bifrost-proxy/bifrost/settings/actions/runners) 显示空闲后，在 Release 选择 `self-hosted`，保持终端运行和 Mac 唤醒。核对任务使用的 Runner 名称以 `bifrost-release-` 开头。四个标签 `self-hosted`、`macOS`、`ARM64`、`bifrost-release` 必须全部匹配。离线时任务会排队，可启动一台匹配的 Runner 接单，无须再次升版。
 4. 一台虚拟机只接一个任务。任务结束后 Runner 自动注销，脚本删除临时克隆，保留 `bifrost-macos-base` 供下次使用。中途退出后如有离线记录，可在仓库 Runners 中移除。需要重跑同一轮本机打包时重新启动脚本。GitHub 的 Re-run 保留原提交和选择，旧版本的运行不能通过重跑切换构建机。

@@ -31,8 +31,8 @@ vmctl() (
 
 base=bifrost-macos-base
 if ! vmctl get "$base" >/dev/null 2>&1; then
-  echo "Downloading the macOS 15 Xcode base image (tens of GB)."
-  vmctl clone ghcr.io/cirruslabs/macos-sequoia-xcode:latest "$base"
+  echo "Downloading the macOS 15 base image (~26 GB)."
+  vmctl clone ghcr.io/cirruslabs/macos-sequoia-base:latest "$base"
 fi
 vm="bifrost-release-$(uuidgen | tr '[:upper:]' '[:lower:]')"
 vmctl clone "$base" "$vm"
@@ -65,7 +65,7 @@ vmctl exec "$vm" /bin/bash -euc '
   export PATH="/opt/homebrew/bin:$HOME/.cargo/bin:$PATH"
   test "$(uname -m)" = arm64
   test "$(id -u)" != 0
-  xcodebuild -version
+  xcode-select --print-path
   xcrun --sdk macosx --show-sdk-path
   for cmd in git clang codesign hdiutil lipo python3; do command -v "$cmd"; done
   mkdir "$HOME/bifrost-actions"
