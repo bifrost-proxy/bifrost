@@ -52,7 +52,33 @@ pub(crate) const DEEP_QUERY_SELECTOR_JS: &str = r#"function querySelectorDeep(ro
 
 /// Accumulates ancestor same-origin iframe offsets (including border & padding) so elements
 /// inside nested iframes resolve to accurate top-level viewport coordinates.
-pub(crate) const VIEWPORT_RECT_DEEP_JS: &str = r#"function scrollElementIntoViewDeep(node) {
+pub(crate) const VIEWPORT_RECT_DEEP_JS: &str = r#"function isElementFullyInViewport(node, view) {
+  if (!node || typeof node.getBoundingClientRect !== 'function') return false;
+  const rect = node.getBoundingClientRect();
+  if (!(rect.width > 0 && rect.height > 0)) return false;
+  const vw = view && typeof view.innerWidth === 'number' ? view.innerWidth : 0;
+  const vh = view && typeof view.innerHeight === 'number' ? view.innerHeight : 0;
+  if (!(vw > 0 && vh > 0)) return false;
+  if (rect.left < 0 || rect.top < 0 || rect.right > vw || rect.bottom > vh) return false;
+  const doc = node.ownerDocument;
+  let anc = node.parentElement;
+  let guard = 0;
+  while (anc && anc !== (doc && doc.body) && anc !== (doc && doc.documentElement) && guard < 32) {
+    guard++;
+    const cs = view && typeof view.getComputedStyle === 'function' ? view.getComputedStyle(anc) : null;
+    if (cs && /(auto|scroll|clip|hidden)/.test((cs.overflowY || '') + ' ' + (cs.overflowX || ''))) {
+      const ar = typeof anc.getBoundingClientRect === 'function' ? anc.getBoundingClientRect() : null;
+      if (ar && ar.width > 0 && ar.height > 0) {
+        if (rect.top < ar.top || rect.bottom > ar.bottom || rect.left < ar.left || rect.right > ar.right) {
+          return false;
+        }
+      }
+    }
+    anc = anc.parentElement;
+  }
+  return true;
+}
+function scrollElementIntoViewDeep(node) {
   const el = (node && node.nodeType === 3) ? node.parentElement : node;
   if (!el) return;
   const frames = [];
@@ -67,11 +93,13 @@ pub(crate) const VIEWPORT_RECT_DEEP_JS: &str = r#"function scrollElementIntoView
     depth++;
   }
   for (let i = frames.length - 1; i >= 0; i--) {
-    if (typeof frames[i].scrollIntoView === 'function') {
+    const fwin = frames[i].ownerDocument && frames[i].ownerDocument.defaultView;
+    if (!isElementFullyInViewport(frames[i], fwin) && typeof frames[i].scrollIntoView === 'function') {
       try { frames[i].scrollIntoView({ block: 'center', inline: 'center' }); } catch (_) {}
     }
   }
-  if (typeof el.scrollIntoView === 'function') {
+  const elWin = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+  if (!isElementFullyInViewport(el, elWin) && typeof el.scrollIntoView === 'function') {
     el.scrollIntoView({ block: 'center', inline: 'center' });
   }
 }
@@ -155,7 +183,29 @@ pub(crate) const DOM_CLICK_ELEMENT_JS: &str = r#"function(x, y, buttonCode, clic
   const doc = el.ownerDocument || document;
   const win = (doc && doc.defaultView) || window;
   if (typeof el.scrollIntoView === 'function') {
-    el.scrollIntoView({ block: 'center', inline: 'center' });
+    const r = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null;
+    const vw = win && typeof win.innerWidth === 'number' ? win.innerWidth : 0;
+    const vh = win && typeof win.innerHeight === 'number' ? win.innerHeight : 0;
+    let inView = Boolean(r && r.width > 0 && r.height > 0 && vw > 0 && vh > 0 && r.left >= 0 && r.top >= 0 && r.right <= vw && r.bottom <= vh);
+    if (inView) {
+      let anc = el.parentElement;
+      let guard = 0;
+      while (anc && anc !== (doc && doc.body) && anc !== (doc && doc.documentElement) && guard < 32) {
+        guard++;
+        const cs = win && typeof win.getComputedStyle === 'function' ? win.getComputedStyle(anc) : null;
+        if (cs && /(auto|scroll|clip|hidden)/.test((cs.overflowY || '') + ' ' + (cs.overflowX || ''))) {
+          const ar = typeof anc.getBoundingClientRect === 'function' ? anc.getBoundingClientRect() : null;
+          if (ar && ar.width > 0 && ar.height > 0 && (r.top < ar.top || r.bottom > ar.bottom || r.left < ar.left || r.right > ar.right)) {
+            inView = false;
+            break;
+          }
+        }
+        anc = anc.parentElement;
+      }
+    }
+    if (!inView) {
+      el.scrollIntoView({ block: 'center', inline: 'center' });
+    }
   }
   if (typeof el.focus === 'function') {
     try { el.focus(); } catch (_) {}
@@ -304,13 +354,45 @@ pub(crate) const ACTIONABILITY_FN_JS: &str = r#"function() {
       w = w.parent;
       d++;
     }
+    const isFullyInView = (target, view) => {
+      if (!target || typeof target.getBoundingClientRect !== 'function') return false;
+      const tr = target.getBoundingClientRect();
+      if (!(tr.width > 0 && tr.height > 0)) return false;
+      const tvw = view && typeof view.innerWidth === 'number' ? view.innerWidth : 0;
+      const tvh = view && typeof view.innerHeight === 'number' ? view.innerHeight : 0;
+      if (!(tvw > 0 && tvh > 0)) return false;
+      if (tr.left < 0 || tr.top < 0 || tr.right > tvw || tr.bottom > tvh) return false;
+      const tdoc = target.ownerDocument;
+      let anc = target.parentElement;
+      let guard = 0;
+      while (anc && anc !== (tdoc && tdoc.body) && anc !== (tdoc && tdoc.documentElement) && guard < 32) {
+        guard++;
+        const cs = view && typeof view.getComputedStyle === 'function' ? view.getComputedStyle(anc) : null;
+        if (cs && /(auto|scroll|clip|hidden)/.test((cs.overflowY || '') + ' ' + (cs.overflowX || ''))) {
+          const ar = typeof anc.getBoundingClientRect === 'function' ? anc.getBoundingClientRect() : null;
+          if (ar && ar.width > 0 && ar.height > 0) {
+            if (tr.top < ar.top || tr.bottom > ar.bottom || tr.left < ar.left || tr.right > ar.right) {
+              return false;
+            }
+          }
+        }
+        anc = anc.parentElement;
+      }
+      return true;
+    };
     for (let i = frames.length - 1; i >= 0; i--) {
-      if (typeof frames[i].scrollIntoView === 'function') {
+      const fwin = frames[i].ownerDocument && frames[i].ownerDocument.defaultView;
+      if (!isFullyInView(frames[i], fwin) && typeof frames[i].scrollIntoView === 'function') {
         try { frames[i].scrollIntoView({ block: 'center', inline: 'center' }); } catch (_) {}
       }
     }
+    if (!isFullyInView(el, win) && typeof el.scrollIntoView === 'function') {
+      el.scrollIntoView({ block: 'center', inline: 'center' });
+    }
   }
-  if (typeof el.scrollIntoView === 'function') el.scrollIntoView({ block: 'center', inline: 'center' });
+  if (el.isConnected === false) {
+    return { ok: false, ready: false, found: false, occluded: false, reason: 'element is disconnected' };
+  }
   const style = win && typeof win.getComputedStyle === 'function' ? win.getComputedStyle(el) : null;
   if (style && (style.display === 'none' || style.visibility === 'hidden')) {
     return { ok: false, ready: false, found: true, occluded: false, reason: 'element is hidden' };

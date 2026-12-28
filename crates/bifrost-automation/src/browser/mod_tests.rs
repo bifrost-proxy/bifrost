@@ -203,7 +203,7 @@ async fn spawn_mock_cdp_server() -> (String, Arc<MockCdpState>, tokio::task::Joi
                             } else if expr.contains("innerText") {
                                 let found = st.wait_text_polls.fetch_add(1, Ordering::SeqCst) >= 1;
                                 json!({ "result": { "value": found } })
-                            } else if expr.contains("performance.getEntriesByType") {
+                            } else if expr.contains("document.readyState === 'complete'") {
                                 json!({ "result": { "value": { "ready": true, "count": 3 } } })
                             } else {
                                 json!({ "result": { "value": 42 } })

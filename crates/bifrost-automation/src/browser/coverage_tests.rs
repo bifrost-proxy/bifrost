@@ -836,7 +836,7 @@ async fn cdp_actions_all_branches_errors_and_dispatch_paths() {
                                 && expr.contains("#bad-rect")
                             {
                                 json!({ "id": id, "result": { "result": { "value": {} } } })
-                            } else if expr.contains("performance.getEntriesByType") {
+                            } else if expr.contains("document.readyState === 'complete'") {
                                 let n = idle.fetch_add(1, Ordering::SeqCst);
                                 let ready = n >= 1;
                                 json!({ "id": id, "result": { "result": { "value": { "ready": ready, "count": 5 } } } })

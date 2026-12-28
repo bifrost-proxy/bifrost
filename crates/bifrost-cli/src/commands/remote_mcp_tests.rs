@@ -1,6 +1,7 @@
 use super::*;
 use crate::cli::RemoteCommands;
 use parking_lot::Mutex;
+use std::io;
 use tempfile::tempdir;
 
 type RecordedCall = (Option<String>, String, String, Value);
@@ -1256,8 +1257,12 @@ async fn mcp_observability_pdf_offload_32kb_cap_batch_is_error_and_structured_er
     let multibyte = "中文测试字符".repeat(5_000);
     let mb_blocks = format_mcp_tool_content(json!({ "text": multibyte }));
     let mb_text = mb_blocks[0]["text"].as_str().unwrap();
-    assert!(mb_text.len() <= MAX_MCP_TEXT_BYTES + 256);
-    assert!(mb_text.contains("...[truncated"));
+    assert!(mb_text.len() <= MAX_MCP_TEXT_BYTES);
+    let mb_parsed: Value =
+        serde_json::from_str(mb_text).expect("truncated block must stay valid JSON");
+    assert_eq!(mb_parsed["truncated"], true);
+    assert!(mb_parsed["original_bytes"].as_u64().unwrap() > MAX_MCP_TEXT_BYTES as u64);
+    assert!(mb_parsed["preview"].as_str().is_some());
 }
 
 #[test]
@@ -1276,4 +1281,369 @@ fn annotate_mcp_error_surfaces_launch_helper_guidance_for_helper_not_running() {
             .to_string(),
     );
     assert!(!already.contains("Next step:"));
+}
+
+#[tokio::test]
+async fn mcp_hardening_image_budget_valid_json_truncation_repl_pdf_fallback_and_cancel() {
+    use base64::Engine as _;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    // 1. Valid JSON truncation under 32 KiB even for escape-heavy payloads.
+    let escape_heavy = "\"\\\n\t".repeat(15_000);
+    let truncated_esc = truncate_mcp_text_block(escape_heavy);
+    assert!(truncated_esc.len() <= MAX_MCP_TEXT_BYTES);
+    let parsed_esc: Value =
+        serde_json::from_str(&truncated_esc).expect("escape-heavy truncation must stay valid JSON");
+    assert_eq!(parsed_esc["truncated"], true);
+    assert!(parsed_esc["omitted_bytes"].as_u64().unwrap() > 0);
+    assert!(parsed_esc["tail_preview"].as_str().is_some());
+
+    // 2. Inline image budget caps total bytes <= limit, emits warning & summary, and handles omission.
+    let big_b64 = "A".repeat(700_000);
+    let multi_img_payload = json!({
+        "session_id": "s1",
+        "images": [
+            { "mime_type": "image/jpeg", "data_base64": big_b64 },
+            { "mime_type": "image/jpeg", "data_base64": big_b64 },
+            { "mime_type": "image/jpeg", "data_base64": big_b64 },
+            { "mime_type": "image/jpeg", "data_base64": big_b64 },
+        ]
+    });
+    let img_blocks = format_mcp_tool_content(multi_img_payload);
+    let summary_json: Value =
+        serde_json::from_str(img_blocks[0]["text"].as_str().unwrap()).unwrap();
+    assert!(summary_json["image_budget_warning"]
+        .as_str()
+        .unwrap()
+        .contains("exceeded"));
+    assert_eq!(summary_json["inline_images_summary"]["total"], 4);
+    assert!(
+        summary_json["inline_images_summary"]["omitted"]
+            .as_u64()
+            .unwrap()
+            >= 1
+    );
+    let total_returned_b64: usize = img_blocks
+        .iter()
+        .filter(|b| b["type"] == "image")
+        .map(|b| b["data"].as_str().unwrap().len())
+        .sum();
+    assert!(total_returned_b64 <= MAX_MCP_INLINE_IMAGE_BYTES);
+
+    // Also test non-object summary value wrapping in enforce_mcp_image_budget_with_cap.
+    let mut raw_imgs = vec![
+        ("image/jpeg".to_string(), "B".repeat(120)),
+        ("image/jpeg".to_string(), "C".repeat(120)),
+    ];
+    let mut non_obj_val = json!(["raw"]);
+    enforce_mcp_image_budget_with_cap(&mut raw_imgs, &mut non_obj_val, 150);
+    assert_eq!(raw_imgs.len(), 1);
+    assert!(non_obj_val.get("image_budget_warning").is_some());
+
+    // On macOS/Windows, verify real PNG downsampling reduces oversized PNGs under the budget.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        let mut rgba = image::RgbaImage::new(600, 600);
+        for (x, y, px) in rgba.enumerate_pixels_mut() {
+            *px = image::Rgba([
+                ((x * 37 + y * 13) % 256) as u8,
+                (((x * 17) ^ (y * 29)) % 256) as u8,
+                ((x.wrapping_mul(y) + x) % 256) as u8,
+                255,
+            ]);
+        }
+        let mut png_bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(rgba)
+            .write_to(&mut png_bytes, image::ImageFormat::Png)
+            .unwrap();
+        let png_b64 = base64::engine::general_purpose::STANDARD.encode(png_bytes.into_inner());
+        assert!(png_b64.len() > 200_000, "test PNG should be large enough");
+        let mut png_imgs = vec![("image/png".to_string(), png_b64.clone())];
+        let mut val = json!({});
+        let small_cap = png_b64.len() / 2;
+        enforce_mcp_image_budget_with_cap(&mut png_imgs, &mut val, small_cap);
+        assert_eq!(png_imgs.len(), 1);
+        assert!(png_imgs[0].1.len() <= small_cap);
+        assert_eq!(val["inline_images_summary"]["downsampled"], 1);
+    }
+
+    // 3. Nested REPL PDF offload (both single `value` object and array inside `value`).
+    let dir = tempdir().unwrap();
+    let pdf_b64 = base64::engine::general_purpose::STANDARD.encode(b"%PDF-1.4\nrepl\n%%EOF");
+    let repl_pdf_blocks = format_mcp_tool_content_with_pdf(
+        json!({
+            "session_id": "s1",
+            "value": {
+                "mime_type": "application/pdf",
+                "data_base64": pdf_b64,
+                "byte_length": 20
+            }
+        }),
+        false,
+        Some(dir.path().join("nested.pdf").to_str().unwrap()),
+        false,
+    );
+    let repl_pdf_json: Value =
+        serde_json::from_str(repl_pdf_blocks[0]["text"].as_str().unwrap()).unwrap();
+    assert!(repl_pdf_json["value"].get("data_base64").is_none());
+    assert_eq!(
+        repl_pdf_json["value"]["saved_to"],
+        dir.path().join("nested.pdf").display().to_string()
+    );
+    assert_eq!(
+        std::fs::read(dir.path().join("nested.pdf")).unwrap(),
+        b"%PDF-1.4\nrepl\n%%EOF"
+    );
+
+    let repl_arr_blocks = format_mcp_tool_content_with_pdf(
+        json!({
+            "session_id": "s1",
+            "value": [{
+                "mime_type": "application/pdf",
+                "data_base64": pdf_b64,
+                "byte_length": 20
+            }]
+        }),
+        false,
+        None,
+        false,
+    );
+    let repl_arr_json: Value =
+        serde_json::from_str(repl_arr_blocks[0]["text"].as_str().unwrap()).unwrap();
+    assert!(repl_arr_json["value"][0].get("data_base64").is_none());
+    let temp_saved = repl_arr_json["value"][0]["saved_to"].as_str().unwrap();
+    assert!(std::path::Path::new(temp_saved).exists());
+    let _ = std::fs::remove_file(temp_saved);
+
+    // 4. Remote REPL kind routing + scope-denial fallback for computer-use-only devices.
+    assert_eq!(
+        select_preferred_remote_repl_kind("repl", &json!({ "code": "computer.status()" })),
+        CommandKind::ComputerUse
+    );
+    assert_eq!(
+        select_preferred_remote_repl_kind("repl", &json!({ "code": "browser.status()" })),
+        CommandKind::BrowserUse
+    );
+    assert_eq!(
+        select_preferred_remote_repl_kind(
+            "repl",
+            &json!({ "code": "computer.status(); browser.status()" })
+        ),
+        CommandKind::BrowserUse
+    );
+    assert_eq!(
+        select_preferred_remote_repl_kind("repl_docs", &json!({})),
+        CommandKind::BrowserUse
+    );
+
+    assert!(is_remote_repl_kind_scope_denied(
+        "open_call failed with status 403: grant_scope_mismatch"
+    ));
+    assert!(is_remote_repl_kind_scope_denied(
+        "grant scope RemoteQuery / browser_use None does not allow command kind BrowserUse"
+    ));
+    assert!(is_remote_repl_kind_scope_denied(
+        "browser use is disabled on target device"
+    ));
+    assert!(!is_remote_repl_kind_scope_denied("connection refused"));
+
+    // BrowserUse denied -> retries ComputerUse and succeeds!
+    let mut attempts = Vec::new();
+    let fb_ok = execute_with_repl_kind_fallback(CommandKind::BrowserUse, |kind| {
+        attempts.push(kind);
+        async move {
+            if kind == CommandKind::BrowserUse {
+                Err(BifrostError::Network(
+                    "open_call failed with status 403: grant_scope_mismatch".to_string(),
+                ))
+            } else {
+                Ok(json!({ "ok": true, "routed": "computer_use" }))
+            }
+        }
+    })
+    .await
+    .expect("should fall back to ComputerUse when BrowserUse is denied");
+    assert_eq!(
+        attempts,
+        vec![CommandKind::BrowserUse, CommandKind::ComputerUse]
+    );
+    assert_eq!(fb_ok["routed"], "computer_use");
+
+    // Non-scope error does NOT retry.
+    let mut no_retry_attempts = Vec::new();
+    let non_scope_err = execute_with_repl_kind_fallback(CommandKind::BrowserUse, |kind| {
+        no_retry_attempts.push(kind);
+        async move { Err(BifrostError::Network("connection reset".to_string())) }
+    })
+    .await
+    .expect_err("non-scope error must not retry");
+    assert_eq!(no_retry_attempts, vec![CommandKind::BrowserUse]);
+    assert!(non_scope_err.contains("connection reset"));
+
+    // 5. MCP `notifications/cancelled` promptly cancels slow in-flight tools/call and runs Drop cleanup!
+    assert_eq!(
+        extract_cancelled_request_id(&json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": 7, "reason": "user aborted" }
+        })),
+        Some("v:7".to_string())
+    );
+    assert_eq!(
+        extract_cancelled_request_id(&json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": "req-abc" }
+        })),
+        Some("s:req-abc".to_string())
+    );
+    assert!(extract_cancelled_request_id(&json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized"
+    }))
+    .is_none());
+
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    struct SlowCancelExec {
+        started: Arc<tokio::sync::Notify>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl McpExecutor for SlowCancelExec {
+        fn execute_computer<'a>(&'a self, _: &'a str, _: &'a Value) -> McpExecFuture<'a> {
+            Box::pin(async { Ok(json!({})) })
+        }
+        fn execute_browser<'a>(&'a self, _: &'a str, _: &'a Value) -> McpExecFuture<'a> {
+            Box::pin(async { Ok(json!({})) })
+        }
+        fn execute_repl<'a>(&'a self, _: &'a Value) -> McpExecFuture<'a> {
+            let started = Arc::clone(&self.started);
+            let dropped = Arc::clone(&self.dropped);
+            Box::pin(async move {
+                let _guard = DropFlag(dropped);
+                started.notify_one();
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Ok(json!({ "never": true }))
+            })
+        }
+        fn execute_repl_docs<'a>(&'a self, _: &'a Value) -> McpExecFuture<'a> {
+            Box::pin(async { Ok(json!({})) })
+        }
+    }
+
+    let started = Arc::new(tokio::sync::Notify::new());
+    let dropped = Arc::new(AtomicBool::new(false));
+    let exec = SlowCancelExec {
+        started: Arc::clone(&started),
+        dropped: Arc::clone(&dropped),
+    };
+
+    let (mut client_w, server_r) = tokio::io::duplex(4096);
+    let mut server_out = Vec::<u8>::new();
+    let started_wait = Arc::clone(&started);
+    let writer_task = tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt;
+        client_w
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"automation_repl\",\"arguments\":{\"code\":\"sleep(30000)\"}}}\n",
+            )
+            .await
+            .unwrap();
+        client_w.flush().await.unwrap();
+        started_wait.notified().await;
+        client_w
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":7,\"reason\":\"abort\"}}\n",
+            )
+            .await
+            .unwrap();
+        client_w
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"ping\"}\n")
+            .await
+            .unwrap();
+        client_w.flush().await.unwrap();
+        drop(client_w);
+    });
+
+    let t0 = Instant::now();
+    run_mcp_async_io_loop(
+        tokio::io::BufReader::new(server_r),
+        &mut server_out,
+        &exec,
+        None,
+        "full",
+    )
+    .await
+    .unwrap();
+    writer_task.await.unwrap();
+
+    assert!(
+        t0.elapsed() < Duration::from_secs(3),
+        "notifications/cancelled must cancel 30s call promptly"
+    );
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "cancelled tool future must be dropped for cleanup"
+    );
+    let out_lines: Vec<Value> = String::from_utf8(server_out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(
+        out_lines.len(),
+        1,
+        "cancelled request must emit no response"
+    );
+    assert_eq!(out_lines[0]["id"], 8);
+}
+
+#[test]
+fn batch_tool_schemas_document_required_command_field() {
+    let tools = mcp_tools_schema();
+    let arr = tools.as_array().unwrap();
+    for tool_name in ["browser_batch", "computer_batch"] {
+        let tool = arr
+            .iter()
+            .find(|t| t["name"] == tool_name)
+            .unwrap_or_else(|| panic!("missing tool {tool_name}"));
+        let items = &tool["inputSchema"]["properties"]["steps"]["items"];
+        assert_eq!(items["type"], "object");
+        assert_eq!(items["required"], json!(["command"]));
+        assert_eq!(items["properties"]["command"]["type"], "string");
+        assert_eq!(items["properties"]["args"]["type"], "object");
+    }
+}
+
+#[test]
+fn prepare_remote_browser_args_strips_print_pdf_output_only() {
+    let pdf_path = std::env::temp_dir().join("local.pdf").display().to_string();
+    let pdf_args = json!({ "output": pdf_path, "landscape": true });
+    let stripped = prepare_remote_browser_args("print_pdf", &pdf_args);
+    assert!(stripped.get("output").is_none());
+    assert_eq!(stripped["landscape"], true);
+
+    let png_path = std::env::temp_dir().join("keep.png").display().to_string();
+    let other = json!({ "output": png_path });
+    assert_eq!(prepare_remote_browser_args("screenshot", &other), other);
+
+    let tools = mcp_tools_schema();
+    let launch = tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "browser_launch")
+        .unwrap();
+    assert_eq!(
+        launch["inputSchema"]["properties"]["proxy_port"]["type"],
+        "integer"
+    );
 }

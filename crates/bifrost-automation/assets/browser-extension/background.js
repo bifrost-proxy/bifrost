@@ -1,12 +1,78 @@
 const HOST_NAME = "com.bifrost.browserhost";
 const KEEPALIVE_ALARM = "bifrost-native-host-keepalive";
+const ATTACHED_TABS_STORAGE_KEY = "bifrost_attached_tabs";
 const RECONNECT_DELAY_MS = 2000;
 const MAX_TAB_EVENTS = 200;
 
 let port = null;
 let reconnectTimer = null;
 const attachedTabs = new Set();
+const explicitlyDetachedTabs = new Set();
 const tabEventBuffers = new Map();
+
+function persistAttachedTabs() {
+  if (!chrome.storage?.session?.set) return;
+  void chrome.storage.session
+    .set({ [ATTACHED_TABS_STORAGE_KEY]: [...attachedTabs] })
+    .catch(() => {});
+}
+
+async function hydrateAttachedTabs() {
+  try {
+    if (chrome.storage?.session?.get) {
+      const stored = await chrome.storage.session.get(ATTACHED_TABS_STORAGE_KEY);
+      const ids = stored?.[ATTACHED_TABS_STORAGE_KEY];
+      if (Array.isArray(ids)) {
+        for (const raw of ids) {
+          const tabId = Number(raw);
+          if (Number.isInteger(tabId) && !explicitlyDetachedTabs.has(tabId)) {
+            attachedTabs.add(tabId);
+          }
+        }
+      }
+    }
+  } catch {
+    // Ignore storage read errors in restricted contexts.
+  }
+  try {
+    if (typeof chrome.debugger?.getTargets === "function") {
+      const targets = await chrome.debugger.getTargets();
+      if (Array.isArray(targets)) {
+        for (const target of targets) {
+          if (
+            target?.attached &&
+            typeof target.tabId === "number" &&
+            !explicitlyDetachedTabs.has(target.tabId)
+          ) {
+            attachedTabs.add(target.tabId);
+          }
+        }
+      }
+    }
+  } catch {
+    // Ignore debugger target enumeration errors.
+  }
+  persistAttachedTabs();
+}
+
+const attachedTabsReady = hydrateAttachedTabs();
+
+function markTabAttached(tabId) {
+  explicitlyDetachedTabs.delete(tabId);
+  if (!attachedTabs.has(tabId)) {
+    attachedTabs.add(tabId);
+    persistAttachedTabs();
+  }
+}
+
+function markTabDetached(tabId) {
+  explicitlyDetachedTabs.add(tabId);
+  const changed = attachedTabs.delete(tabId);
+  tabEventBuffers.delete(tabId);
+  if (changed) {
+    persistAttachedTabs();
+  }
+}
 
 function bufferTabEvent(tabId, entry) {
   let buf = tabEventBuffers.get(tabId);
@@ -51,40 +117,58 @@ function scheduleReconnect() {
 
 chrome.debugger.onEvent.addListener((source, method, params) => {
   const tabId = source?.tabId;
-  if (typeof tabId !== "number" || !attachedTabs.has(tabId)) return;
+  if (typeof tabId !== "number") return;
+  if (!attachedTabs.has(tabId)) {
+    if (explicitlyDetachedTabs.has(tabId)) return;
+    // Chrome only dispatches onEvent to the extension currently attached to this tab.
+    // Re-register after MV3 Service Worker idle wakeup so events are never silently dropped.
+    markTabAttached(tabId);
+  }
+  if (!port) {
+    connectNativeHost();
+  }
   const eventParams = params && typeof params === "object" ? params : {};
+  const sessionId =
+    typeof source?.sessionId === "string" && source.sessionId ? source.sessionId : undefined;
   let pushed = false;
   if (port) {
     try {
-      port.postMessage({
+      const payload = {
         event: "cdpEvent",
         tabId,
         method,
         params: eventParams,
-      });
+      };
+      if (sessionId) {
+        payload.sessionId = sessionId;
+      }
+      port.postMessage(payload);
       pushed = true;
     } catch {
       pushed = false;
     }
   }
   if (!pushed) {
-    bufferTabEvent(tabId, { method, params: eventParams });
+    const entry = sessionId
+      ? { method, params: eventParams, sessionId }
+      : { method, params: eventParams };
+    bufferTabEvent(tabId, entry);
   }
 });
 
 chrome.debugger.onDetach.addListener((source) => {
   if (typeof source?.tabId === "number") {
-    attachedTabs.delete(source.tabId);
-    tabEventBuffers.delete(source.tabId);
+    markTabDetached(source.tabId);
   }
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
-  attachedTabs.delete(tabId);
-  tabEventBuffers.delete(tabId);
+  markTabDetached(tabId);
 });
 
 async function ensureAttached(tabId) {
+  await attachedTabsReady;
+  explicitlyDetachedTabs.delete(tabId);
   if (attachedTabs.has(tabId)) return;
   try {
     await chrome.debugger.attach({ tabId }, "1.3");
@@ -94,10 +178,11 @@ async function ensureAttached(tabId) {
       throw err;
     }
   }
-  attachedTabs.add(tabId);
+  markTabAttached(tabId);
 }
 
 async function dispatchMethod(method, params) {
+  await attachedTabsReady;
   switch (method) {
     case "ping":
       return { ok: true, extension: "bifrost-browser-bridge", version: "1.0.0" };
@@ -124,19 +209,20 @@ async function dispatchMethod(method, params) {
     }
     case "createTab": {
       const url = typeof params?.url === "string" && params.url ? params.url : "about:blank";
-      const created = await chrome.tabs.create({ url, active: true });
+      const active = typeof params?.active === "boolean" ? params.active : false;
+      const created = await chrome.tabs.create({ url, active });
       return {
         id: String(created.id),
         type: "page",
         title: created.title || "",
         url: created.url || url,
+        active: Boolean(created.active),
       };
     }
     case "closeTab": {
       const tabId = Number(params?.tabId);
       if (!Number.isInteger(tabId)) throw new Error("invalid tabId");
-      attachedTabs.delete(tabId);
-      tabEventBuffers.delete(tabId);
+      markTabDetached(tabId);
       await chrome.tabs.remove(tabId);
       return { closed: String(tabId) };
     }
@@ -149,9 +235,8 @@ async function dispatchMethod(method, params) {
         if (!Number.isInteger(tabId)) continue;
         if (attachedTabs.has(tabId)) {
           await chrome.debugger.detach({ tabId }).catch(() => {});
-          attachedTabs.delete(tabId);
         }
-        tabEventBuffers.delete(tabId);
+        markTabDetached(tabId);
         try {
           await chrome.tabs.remove(tabId);
           closed.push(String(tabId));
@@ -194,19 +279,21 @@ async function dispatchMethod(method, params) {
       if (!Number.isInteger(tabId)) throw new Error("invalid tabId");
       if (attachedTabs.has(tabId)) {
         await chrome.debugger.detach({ tabId }).catch(() => {});
-        attachedTabs.delete(tabId);
       }
-      tabEventBuffers.delete(tabId);
+      markTabDetached(tabId);
       return { detached: String(tabId) };
     }
     case "executeCdp": {
       const tabId = Number(params?.tabId);
       const cdpMethod = params?.method;
       const cdpParams = params?.params && typeof params.params === "object" ? params.params : {};
+      const sessionId =
+        typeof params?.sessionId === "string" && params.sessionId ? params.sessionId : null;
       if (!Number.isInteger(tabId)) throw new Error("invalid tabId");
       if (typeof cdpMethod !== "string" || !cdpMethod) throw new Error("missing cdp method");
       await ensureAttached(tabId);
-      const result = await chrome.debugger.sendCommand({ tabId }, cdpMethod, cdpParams);
+      const target = sessionId ? { tabId, sessionId } : { tabId };
+      const result = await chrome.debugger.sendCommand(target, cdpMethod, cdpParams);
       return result ?? {};
     }
     default:
