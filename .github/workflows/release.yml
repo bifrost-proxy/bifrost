@@ -338,14 +338,6 @@ jobs:
             target: aarch64-unknown-linux-musl
             archive: tar.gz
             cross: true
-          - os: macos-15
-            target: x86_64-apple-darwin
-            bundle_ext: dmg
-            archive: tar.gz
-          - os: macos-15
-            target: aarch64-apple-darwin
-            bundle_ext: dmg
-            archive: tar.gz
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             bundle_ext: msi
@@ -385,7 +377,6 @@ jobs:
         run: test -s web/dist/index.html && test -s web/dist-desktop/index.html
 
       - name: Install Rust toolchain
-        if: runner.os != 'macOS'
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -403,33 +394,6 @@ jobs:
           Add-Content -Path $env:GITHUB_PATH -Value $rustLldDir
           Add-Content -Path $env:GITHUB_ENV -Value "RUSTFLAGS=-C linker=rust-lld -C linker-flavor=lld-link -C link-arg=/STACK:8388608"
 
-      - name: Install Rust toolchain with retry
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
-          if ! command -v rustup >/dev/null 2>&1; then
-            curl --proto '=https' --tlsv1.2 --retry 10 --retry-connrefused --location --silent --show-error --fail https://sh.rustup.rs | sh -s -- --default-toolchain none -y
-            echo "${cargo_home}/bin" >> "${GITHUB_PATH}"
-            export PATH="${cargo_home}/bin:${PATH}"
-          fi
-
-          target="${{ matrix.target }}"
-          for attempt in 1 2 3; do
-            echo "Installing stable Rust toolchain for ${target} (attempt ${attempt}/3)"
-            if rustup toolchain install stable --target "${target}" --profile minimal --no-self-update; then
-              rustup default stable
-              exit 0
-            fi
-
-            if [[ "${attempt}" == "3" ]]; then
-              echo "Failed to install stable Rust toolchain for ${target} after 3 attempts"
-              exit 1
-            fi
-
-            sleep "$((attempt * 20))"
-          done
-
       - name: Install cross
         if: matrix.cross
         run: cargo install cross --git https://github.com/cross-rs/cross
@@ -444,26 +408,6 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: rust-${{ matrix.target }}
-
-      - name: Cache sherpa-onnx archive
-        # Local ASR native assets are distributed only for the supported
-        # Apple Silicon macOS CLI target. Windows/Linux release packages must
-        # not fetch or bundle sherpa/qwen ASR runtime artifacts.
-        if: matrix.target == 'aarch64-apple-darwin'
-        uses: actions/cache@v4
-        with:
-          path: .ci-cache/sherpa-onnx
-          key: sherpa-onnx-${{ hashFiles('Cargo.lock') }}-${{ matrix.target }}
-          restore-keys: |
-            sherpa-onnx-${{ hashFiles('Cargo.lock') }}-
-            sherpa-onnx-
-
-      - name: Prepare sherpa-onnx archive
-        # Keep ASR packaging gated to macOS aarch64. Unsupported targets expose
-        # only bifrost-asr core metadata/capability code.
-        if: matrix.target == 'aarch64-apple-darwin'
-        shell: bash
-        run: bash scripts/ci/prepare-sherpa-onnx-archive.sh ${{ matrix.target }} static --stage-link-dir
 
       - name: Build (native)
         if: ${{ !matrix.cross }}
@@ -481,36 +425,7 @@ jobs:
       - name: Package (Unix)
         if: matrix.archive == 'tar.gz'
         shell: bash
-        run: |
-          VERSION="${{ needs.prepare.outputs.version }}"
-          ARCHIVE_NAME="bifrost-v${VERSION}-${{ matrix.target }}"
-          mkdir -p "dist/${ARCHIVE_NAME}"
-          cp "target/${{ matrix.target }}/release/bifrost" "dist/${ARCHIVE_NAME}/"
-          strip "dist/${ARCHIVE_NAME}/bifrost" 2>/dev/null || true
-          cp README.md "dist/${ARCHIVE_NAME}/" 2>/dev/null || true
-          cp LICENSE "dist/${ARCHIVE_NAME}/" 2>/dev/null || true
-          cd dist
-          tar -czf "${ARCHIVE_NAME}.tar.gz" "${ARCHIVE_NAME}" &
-          pid_gz=$!
-          if command -v xz >/dev/null 2>&1; then
-            (set -o pipefail; tar -cf - "${ARCHIVE_NAME}" | xz -T0 -c > "${ARCHIVE_NAME}.tar.xz") &
-          else
-            tar -cJf "${ARCHIVE_NAME}.tar.xz" "${ARCHIVE_NAME}" &
-          fi
-          pid_xz=$!
-          rc=0
-          wait "$pid_gz" || rc=$?
-          wait "$pid_xz" || rc=$?
-          exit "$rc"
-
-      - name: Verify macOS CLI core package stays lightweight
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          VERSION="${{ needs.prepare.outputs.version }}"
-          ARCHIVE_NAME="bifrost-v${VERSION}-${{ matrix.target }}"
-          bash scripts/ci/check-macos-release-core-payload.sh "dist/${ARCHIVE_NAME}.tar.gz"
-          bash scripts/ci/check-macos-release-core-payload.sh "dist/${ARCHIVE_NAME}.tar.xz"
+        run: bash scripts/ci/package-release-unix.sh "${{ needs.prepare.outputs.version }}" "${{ matrix.target }}"
 
       - name: Package (Windows)
         if: matrix.archive == 'zip'
@@ -530,11 +445,7 @@ jobs:
           cd dist
           for asset in *.tar.gz *.tar.xz *.zip; do
             [ -e "$asset" ] || continue
-            if [ "${{ runner.os }}" = "macOS" ]; then
-              shasum -a 256 "$asset" > "$asset.sha256"
-            else
-              sha256sum "$asset" > "$asset.sha256"
-            fi
+            sha256sum "$asset" > "$asset.sha256"
           done
 
       - name: Upload CLI artifact
@@ -581,93 +492,12 @@ jobs:
         if: matrix.bundle_ext
         run: node scripts/prepare-tauri-sidecar.mjs release ${{ matrix.target }}
 
-      - name: Resolve macOS signing mode
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          echo "APPLE_SIGNING_IDENTITY=-" >> "${GITHUB_ENV}"
-          echo "Using ad-hoc signing for macOS desktop bundle to avoid Gatekeeper damaged-app errors."
-
       - name: Build desktop bundle
         if: runner.os == 'Windows'
         env:
           BIFROST_VERSION: ${{ needs.prepare.outputs.version }}
-          APPLE_SIGNING_IDENTITY: ${{ env.APPLE_SIGNING_IDENTITY }}
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
         run: pnpm exec tauri build --config desktop/src-tauri/tauri.conf.json --target ${{ matrix.target }} --bundles msi
-
-      - name: Build macOS desktop app bundle
-        if: runner.os == 'macOS'
-        env:
-          BIFROST_VERSION: ${{ needs.prepare.outputs.version }}
-          APPLE_SIGNING_IDENTITY: ${{ env.APPLE_SIGNING_IDENTITY }}
-          CARGO_TARGET_DIR: ${{ github.workspace }}/target
-        run: pnpm exec tauri build --config desktop/src-tauri/tauri.conf.json --target ${{ matrix.target }} --bundles app
-
-      - name: Package Bifrost Computer Use helper app
-        if: runner.os == 'macOS'
-        shell: bash
-        env:
-          BIFROST_VERSION: ${{ needs.prepare.outputs.version }}
-          APPLE_SIGNING_IDENTITY: ${{ env.APPLE_SIGNING_IDENTITY }}
-        run: |
-          APP_PATH=$(find "target/${{ matrix.target }}/release/bundle/macos" -maxdepth 1 -type d -name "*.app" | head -n 1)
-          if [[ -z "${APP_PATH}" ]]; then
-            echo "macOS app bundle not found"
-            exit 1
-          fi
-
-          cargo build --locked --release --target ${{ matrix.target }} -p bifrost-automation --bin bifrost-cua-helper
-          bash scripts/package-cua-helper-app.sh "target/${{ matrix.target }}/release/bifrost-cua-helper" "${APP_PATH}/Contents/Helpers"
-
-      - name: Re-sign macOS app bundle
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          APP_PATH=$(find "target/${{ matrix.target }}/release/bundle/macos" -maxdepth 1 -type d -name "*.app" | head -n 1)
-          if [[ -z "${APP_PATH}" ]]; then
-            echo "macOS app bundle not found"
-            exit 1
-          fi
-
-          bash scripts/resign-macos-app.sh "${APP_PATH}"
-          bash scripts/validate-macos-desktop-architectures.sh "${APP_PATH}" "${{ matrix.target }}"
-
-      - name: Package macOS desktop dmg
-        if: runner.os == 'macOS'
-        shell: bash
-        env:
-          BIFROST_VERSION: ${{ needs.prepare.outputs.version }}
-        run: |
-          APP_PATH=$(find "target/${{ matrix.target }}/release/bundle/macos" -maxdepth 1 -type d -name "*.app" | head -n 1)
-          if [[ -z "${APP_PATH}" ]]; then
-            echo "macOS app bundle not found"
-            exit 1
-          fi
-
-          bash scripts/ci/check-macos-release-core-payload.sh "${APP_PATH}"
-
-          ARCH_SUFFIX=$( [[ "${{ matrix.target }}" == "x86_64-apple-darwin" ]] && echo x64 || echo aarch64 )
-          DMG_PATH="target/${{ matrix.target }}/release/bundle/dmg/Bifrost_${BIFROST_VERSION}_${ARCH_SUFFIX}.dmg"
-          bash scripts/package-macos-dmg.sh "${APP_PATH}" "${DMG_PATH}"
-          bash scripts/ci/check-macos-release-core-payload.sh "${DMG_PATH}"
-
-      - name: Package desktop artifact
-        shell: bash
-        if: runner.os == 'macOS'
-        run: |
-          VERSION="${{ needs.prepare.outputs.version }}"
-          TARGET="${{ matrix.target }}"
-          EXT="${{ matrix.bundle_ext }}"
-          mkdir -p dist
-          BUNDLE_PATH=$(find "target/${TARGET}/release/bundle" -type f -name "*.${EXT}" | head -n 1)
-          if [[ -z "${BUNDLE_PATH}" ]]; then
-            echo "Desktop bundle not found for extension ${EXT}"
-            exit 1
-          fi
-          ASSET_NAME="bifrost-desktop-v${VERSION}-${TARGET}.${EXT}"
-          cp "${BUNDLE_PATH}" "dist/${ASSET_NAME}"
-          echo "ASSET=${ASSET_NAME}" >> "$GITHUB_ENV"
 
       - name: Package desktop artifact (Windows)
         if: runner.os == 'Windows'
@@ -685,13 +515,6 @@ jobs:
           $asset = "bifrost-desktop-v$VERSION-$TARGET.$EXT"
           Copy-Item $bundle.FullName "dist/$asset"
           "ASSET=$asset" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-
-      - name: Generate checksum
-        shell: bash
-        if: runner.os == 'macOS'
-        run: |
-          cd dist
-          shasum -a 256 "${{ env.ASSET }}" > "${{ env.ASSET }}.sha256"
 
       - name: Generate checksum (Windows)
         if: runner.os == 'Windows'
@@ -716,9 +539,146 @@ jobs:
         shell: bash
         run: rm -rf "target/${{ matrix.target }}/release/bundle"
 
+  build-macos:
+    name: Build (macOS x86_64 + arm64)
+    needs: [prepare, frontends]
+    runs-on: macos-15
+    env:
+      SKIP_FRONTEND_BUILD: "1"
+      BIFROST_VERSION: ${{ needs.prepare.outputs.version }}
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      APPLE_SIGNING_IDENTITY: "-"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: frontends
+          path: web
+      - name: Check extracted assets
+        run: test -s web/dist/index.html && test -s web/dist-desktop/index.html
+
+      - name: Install Rust toolchain with retry
+        shell: bash
+        run: |
+          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 --retry 10 --retry-connrefused --location --silent --show-error --fail https://sh.rustup.rs | sh -s -- --default-toolchain none -y
+            echo "${cargo_home}/bin" >> "${GITHUB_PATH}"
+            export PATH="${cargo_home}/bin:${PATH}"
+          fi
+
+          target="x86_64-apple-darwin,aarch64-apple-darwin"
+          for attempt in 1 2 3; do
+            echo "Installing stable Rust toolchain for ${target} (attempt ${attempt}/3)"
+            if rustup toolchain install stable --target "${target}" --profile minimal --no-self-update; then
+              rustup default stable
+              exit 0
+            fi
+
+            if [[ "${attempt}" == "3" ]]; then
+              echo "Failed to install stable Rust toolchain for ${target} after 3 attempts"
+              exit 1
+            fi
+
+            sleep "$((attempt * 20))"
+          done
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust-macos-dual-arch
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+          cache-dependency-path: pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: node scripts/sync-tauri-version.mjs
+
+      # Both builds use the same runner and sidecar destination. Finish Intel
+      # before staging ARM-only sherpa libraries in GITHUB_ENV.
+      - name: Build and package macOS Intel
+        shell: bash
+        env:
+          TARGET: x86_64-apple-darwin
+        run: &build-macos-target |
+          set -eu
+          CLI_DIR="dist/cli-${TARGET}"
+          DESKTOP_DIR="dist/desktop-${TARGET}"
+          ARCHIVE_NAME="bifrost-v${BIFROST_VERSION}-${TARGET}"
+          cargo build -p bifrost-cli --release --target "${TARGET}"
+          bash scripts/ci/package-release-unix.sh "${BIFROST_VERSION}" "${TARGET}" "${CLI_DIR}"
+
+          echo "Verify macOS CLI core package stays lightweight"
+          for ext in tar.gz tar.xz; do
+            file="${ARCHIVE_NAME}.${ext}"
+            bash scripts/ci/check-macos-release-core-payload.sh "${CLI_DIR}/${file}"
+            (cd "${CLI_DIR}" && shasum -a 256 "${file}" > "${file}.sha256")
+          done
+
+          node scripts/prepare-tauri-sidecar.mjs release "${TARGET}"
+          pnpm exec tauri build --config desktop/src-tauri/tauri.conf.json --target "${TARGET}" --bundles app
+          BUNDLE_DIR="target/${TARGET}/release/bundle"
+          APP_PATH="${BUNDLE_DIR}/macos/Bifrost.app"
+          test -d "${APP_PATH}"
+          cargo build --locked --release --target "${TARGET}" -p bifrost-automation --bin bifrost-cua-helper
+          bash scripts/package-cua-helper-app.sh "target/${TARGET}/release/bifrost-cua-helper" "${APP_PATH}/Contents/Helpers"
+          bash scripts/resign-macos-app.sh "${APP_PATH}"
+          bash scripts/validate-macos-desktop-architectures.sh "${APP_PATH}" "${TARGET}"
+          bash scripts/ci/check-macos-release-core-payload.sh "${APP_PATH}"
+
+          ASSET="bifrost-desktop-v${BIFROST_VERSION}-${TARGET}.dmg"
+          DMG_PATH="${DESKTOP_DIR}/${ASSET}"
+          bash scripts/package-macos-dmg.sh "${APP_PATH}" "${DMG_PATH}"
+          bash scripts/ci/check-macos-release-core-payload.sh "${DMG_PATH}"
+          (cd "${DESKTOP_DIR}" && shasum -a 256 "${ASSET}" > "${ASSET}.sha256")
+          rm -rf "${BUNDLE_DIR}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-x86_64-apple-darwin
+          path: dist/cli-x86_64-apple-darwin/
+          if-no-files-found: error
+          overwrite: true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-x86_64-apple-darwin
+          path: dist/desktop-x86_64-apple-darwin/
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Cache sherpa-onnx archive
+        uses: actions/cache@v4
+        with:
+          path: .ci-cache/sherpa-onnx
+          key: sherpa-onnx-${{ hashFiles('Cargo.lock') }}-aarch64-apple-darwin
+          restore-keys: |
+            sherpa-onnx-${{ hashFiles('Cargo.lock') }}-
+            sherpa-onnx-
+      - name: Prepare sherpa-onnx archive
+        run: bash scripts/ci/prepare-sherpa-onnx-archive.sh aarch64-apple-darwin static --stage-link-dir
+      - name: Build and package macOS Apple Silicon
+        shell: bash
+        env:
+          TARGET: aarch64-apple-darwin
+        run: *build-macos-target
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-aarch64-apple-darwin
+          path: dist/cli-aarch64-apple-darwin/
+          if-no-files-found: error
+          overwrite: true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-aarch64-apple-darwin
+          path: dist/desktop-aarch64-apple-darwin/
+          if-no-files-found: error
+          overwrite: true
+
   release:
     name: Create Release
-    needs: [prepare, build]
+    needs: [prepare, build, build-macos]
     permissions:
       contents: write
     outputs:
