@@ -82,6 +82,30 @@ describe.each(["light", "dark"] as const)("private-network policy (%s)", (appear
     expect(find("private-network-save").disabled).toBe(true);
   });
 
+  it("switches a pair and group to mutual full access only on apply", async () => {
+    const rule = { from: "a", to: "b", tcp: [80], udp: [53] };
+    const group = { id: "trusted", members: ["a","c"], mutual: true, tcp: [22], udp: [] };
+    const full = { full: true, tcp: [], udp: [] };
+    const changed = { enabled: true, rules: [{ ...rule, ...full }], groups: [{ ...group, ...full }] };
+    apply.mockResolvedValue({ ...snapshot, revision: 5, ...changed });
+    await mount({ ...snapshot, enabled: true, rules: [rule], groups: [group] });
+    const toggle = async (kind: string, index: number) =>
+      click(find("private-network-" + kind).querySelectorAll<HTMLInputElement>('input[type="radio"]')[index]);
+    await toggle("rule",1);
+    expect(container.textContent).toContain("policy.privateNetwork.fullWarning");
+    expect(find("private-network-rule").textContent).toContain("↔");
+    await toggle("rule",0);
+    expect(find("private-network-rule").textContent).toContain("80");
+    await toggle("rule",1);
+    await toggle("group",1);
+    expect(apply).not.toHaveBeenCalled();
+    await click(find("private-network-save"));
+    expect(apply).toHaveBeenCalledExactlyOnceWith(4, changed);
+    expect(find("private-network-save").disabled).toBe(true);
+    await click(find("private-network-group").querySelector<HTMLButtonElement>('[role="switch"]')!);
+    expect(find("private-network-group").querySelector('input[type="radio"]')).toBeNull();
+  });
+
   it("blocks grant edits when devices cannot refresh but allows disabling the unchanged policy", async () => {
     const active = {
       ...snapshot, enabled: true, effective: true,

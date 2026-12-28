@@ -558,7 +558,8 @@ fn validate_client_command(command: &Commands) -> Result<()> {
         Commands::Start(_) | Commands::Stop | Commands::Restart { .. } => Some(
             "service lifecycle commands require local access or an explicit Remote Invoke workflow",
         ),
-        Commands::CliProxy { .. }
+        Commands::Vpn { .. }
+        | Commands::CliProxy { .. }
         | Commands::SystemProxy { .. }
         | Commands::KeepAwake { .. }
         | Commands::Upgrade { .. }
@@ -893,6 +894,7 @@ mod tests {
         }
 
         let unsupported = [
+            vec!["bifrost", "vpn", "status"],
             vec!["bifrost", "device", "bonjour", "http"],
             vec!["bifrost", "start"],
             vec!["bifrost", "stop"],

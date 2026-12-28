@@ -251,6 +251,7 @@ export function profileFile(profile: Profile, format: "bpf" | "json") {
 }
 
 export interface PrivateNetworkRule {
+  full?: boolean;
   from: string;
   to: string;
   tcp: number[];
@@ -258,6 +259,7 @@ export interface PrivateNetworkRule {
 }
 
 export interface PrivateNetworkGroup {
+  full?: boolean;
   id: string;
   members: string[];
   mutual: boolean;

@@ -630,6 +630,11 @@ pub enum Commands {
         #[command(subcommand)]
         action: PortCommands,
     },
+    /// Connect this computer to a private Bifrost network (direct WireGuard)
+    Vpn {
+        #[command(subcommand)]
+        action: bifrost_vpn::Command,
+    },
     /// Manage devices, private access and sing-box profiles on a running gateway
     Device {
         #[command(subcommand)]

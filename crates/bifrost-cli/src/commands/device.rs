@@ -83,9 +83,9 @@ pub enum DeviceCommand {
         #[arg(long)]
         host: Option<String>,
     },
-    /// Grant explicit, directional destination ports
+    /// Grant directional ports, or mutual TCP, UDP and ping with --full
     Allow(Grant),
-    /// Remove explicit grants (omit ports to remove all from this source to this target)
+    /// Remove directional ports (default all), or remove a mutual grant with --full
     Revoke(Grant),
     Acl {
         #[command(subcommand)]
@@ -98,6 +98,9 @@ pub enum Acl {
 }
 #[derive(Args)]
 pub struct Grant {
+    /// Manage only the mutual all-port grant for this pair. Keeps existing port rules.
+    #[arg(long,conflicts_with_all=["tcp","udp"])]
+    full: bool,
     from: String,
     to: String,
     #[arg(long, value_delimiter = ',')]
@@ -229,9 +232,9 @@ fn grant(client: &PortApiClient, data: &Value, g: Grant, allow: bool) -> Result<
     let from = identity(data, &g.from)?;
     let to = identity(data, &g.to)?;
     let all = g.tcp.is_empty() && g.udp.is_empty();
-    if from == to || (allow && all) || g.tcp.contains(&0) || g.udp.contains(&0) {
+    if from == to || (allow && all && !g.full) || g.tcp.contains(&0) || g.udp.contains(&0) {
         return Err(Config(
-            "Choose two different devices and explicit nonzero ports for grants".into(),
+            "Choose two different devices and explicit nonzero ports or --full".into(),
         ));
     }
     let current: Value = client.get_json(POLICY)?;
@@ -239,28 +242,62 @@ fn grant(client: &PortApiClient, data: &Value, g: Grant, allow: bool) -> Result<
         .map_err(|_| Config("Invalid ACL rules".into()))?;
     let groups: Vec<PrivateGroup> = serde_json::from_value(current["groups"].clone())
         .map_err(|_| Config("Invalid ACL groups".into()))?;
+    update_grants(&mut rules, &groups, from, to, g, allow)?;
+    client.post_json(POLICY,&json!({"revision":current["revision"],"enabled":current["enabled"],"rules":rules,"groups":groups}))
+}
+
+fn update_grants(
+    rules: &mut Vec<PrivateRule>,
+    groups: &[PrivateGroup],
+    from: String,
+    to: String,
+    g: Grant,
+    allow: bool,
+) -> Result<()> {
+    let all = g.tcp.is_empty() && g.udp.is_empty();
     if !allow
         && groups.iter().any(|group| {
             group.mutual
                 && group.members.contains(&from)
                 && group.members.contains(&to)
-                && (all
-                    || group.tcp.iter().any(|p| g.tcp.contains(p))
-                    || group.udp.iter().any(|p| g.udp.contains(p)))
+                && (group.full
+                    || (!g.full
+                        && (all
+                            || group.tcp.iter().any(|p| g.tcp.contains(p))
+                            || group.udp.iter().any(|p| g.udp.contains(p)))))
         })
     {
         return Err(Config(
             "A mutual group also grants access. Update the group first. No rules changed".into(),
         ));
     }
+    if g.full {
+        rules.retain(|r| !r.full_pair(&from, &to));
+        if allow {
+            rules.push(PrivateRule {
+                from,
+                to,
+                full: true,
+                tcp: vec![],
+                udp: vec![],
+            });
+        }
+        return Ok(());
+    }
+    if !allow && rules.iter().any(|r| r.full_pair(&from, &to)) {
+        return Err(Config(
+            "Revoke the mutual grant with --full first. No rules changed".into(),
+        ));
+    }
     let mut merged = PrivateRule {
+        full: false,
         from,
         to,
         tcp: vec![],
         udp: vec![],
     };
     rules.retain(|rule| {
-        if rule.from != merged.from || rule.to != merged.to {
+        if rule.full || rule.from != merged.from || rule.to != merged.to {
             return true;
         }
         merged.tcp.extend(&rule.tcp);
@@ -279,7 +316,7 @@ fn grant(client: &PortApiClient, data: &Value, g: Grant, allow: bool) -> Result<
     if !merged.tcp.is_empty() || !merged.udp.is_empty() {
         rules.push(merged);
     }
-    client.post_json(POLICY,&json!({"revision":current["revision"],"enabled":current["enabled"],"rules":rules,"groups":groups}))
+    Ok(())
 }
 
 fn check_output_path(path: &Path) -> Result<&Path> {

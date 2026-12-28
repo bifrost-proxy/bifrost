@@ -255,3 +255,97 @@ fn replied_tcp_flow_promotes_to_long_idle_timeout_while_fin_and_udp_keep_theirs(
     assert!(!udp_flow.seen_reply);
     assert_eq!(udp_flow.idle(udp_tuple), Duration::from_secs(60));
 }
+
+#[test]
+fn full_access_echo_and_online_peers_follow_live_grants() {
+    use hickory_resolver::proto::{
+        op::{Message, Query},
+        rr::{Name, RData, RecordType},
+    };
+    let (_dir, center, a, b, c) = setup_three_peers();
+    let net = Network::production(Some(r#"{"rules":[]}"#), None).unwrap();
+    net.initialize(&center).unwrap();
+    let (_ar, mut ar) = net.register(&a).unwrap();
+    let (_br, mut br) = net.register(&b).unwrap();
+    let (_cr, mut cr) = net.register(&c).unwrap();
+    let mut req = Vec::new();
+    PacketBuilder::ipv4(A, B, 64)
+        .icmpv4_echo_request(77, 0)
+        .write(&mut req, b"odd")
+        .unwrap();
+    let mut reply = Vec::new();
+    PacketBuilder::ipv4(B, A, 64)
+        .icmpv4_echo_reply(77, 0)
+        .write(&mut reply, b"odd")
+        .unwrap();
+    let mut broken = req.clone();
+    broken[30] ^= 1;
+    assert!(parse(&broken).is_none());
+    assert!(echo_key(&[3, 0, 252, 255, 0, 0, 0, 0]).is_none());
+    assert!(net.consume(&a, &req, &center));
+    assert!(br.try_recv().is_err());
+    let spec = serde_json::from_value(serde_json::json!({"enabled":true,"groups":[],"rules":[
+        {"from":b.id,"to":a.id,"full":true},
+        {"from":a.id,"to":c.id,"tcp":[80]}]}))
+    .unwrap();
+    let revision = center
+        .set_private_network_policy(net.snapshot(&center).revision, spec)
+        .unwrap()
+        .revision;
+    let list = |who: &str, rev| {
+        let mut q = Message::query();
+        q.add_query(Query::query(
+            Name::from_ascii("_peers.bifrost.internal.").unwrap(),
+            RecordType::TXT,
+        ));
+        let payload = net
+            .private_dns_payload(who, &q.to_vec().unwrap(), &center, rev)
+            .unwrap();
+        let msg = Message::from_vec(&payload).unwrap();
+        let RData::TXT(t) = &msg.answers[0].data else {
+            panic!()
+        };
+        assert_eq!(&*t.txt_data[0], b"BF1");
+        (t.txt_data[1].to_vec(), t.txt_data[2].to_vec())
+    };
+    assert_eq!(list(&a.id, revision), (vec![3], vec![4]));
+    assert_eq!(list(&c.id, revision), (vec![], vec![]));
+    assert!(net.consume(&b, &reply, &center));
+    assert!(ar.try_recv().is_err());
+    assert!(net.consume(&a, &req, &center));
+    let fwd = br.try_recv().unwrap();
+    assert_eq!(fwd.bytes[8], 63);
+    assert!(parse(&fwd.bytes).is_some());
+    assert!(net.consume(&b, &reply, &center));
+    assert_eq!(&ar.try_recv().unwrap().bytes[20..], &reply[20..]);
+    assert!(net.consume(&b, &reply, &center));
+    assert!(ar.try_recv().is_err());
+    let mut other = Vec::new();
+    PacketBuilder::ipv4(A, C, 64)
+        .icmpv4_echo_request(0, 0)
+        .write(&mut other, &[])
+        .unwrap();
+    net.consume(&a, &other, &center);
+    assert!(cr.try_recv().is_err());
+    net.consume(
+        &a,
+        &tcp_packet((A, 46555), (B, 60444), true, None, false, b""),
+        &center,
+    );
+    assert!(br.try_recv().is_ok());
+    let mut datagram = Vec::new();
+    PacketBuilder::ipv4(B, A, 64)
+        .udp(2388, 32789)
+        .write(&mut datagram, b"hello")
+        .unwrap();
+    net.consume(&b, &datagram, &center);
+    assert!(ar.try_recv().is_ok());
+    let mut spec = net.snapshot(&center).spec();
+    spec.rules.remove(0);
+    let next = center.set_private_network_policy(revision, spec).unwrap();
+    assert!(!net.still_allowed(&b, &fwd, &center));
+    assert_eq!(list(&a.id, next.revision), (vec![], vec![4]));
+    net.consume(&a, &req, &center);
+    net.consume(&b, &datagram, &center);
+    assert!(br.try_recv().is_err() && ar.try_recv().is_err());
+}

@@ -1,0 +1,737 @@
+use super::*;
+use crate::tunnel::Link;
+use base64::{engine::general_purpose::STANDARD, Engine};
+use boringtun::{
+    noise::{Tunn, TunnResult},
+    x25519::{PublicKey, StaticSecret},
+};
+use clap::Parser;
+use etherparse::PacketBuilder;
+use hickory_proto::{
+    op::{Message, OpCode, ResponseCode},
+    rr::{
+        rdata::{A, SRV},
+        Name, RData, Record, RecordType,
+    },
+};
+use serde_json::{json, Value};
+use std::{
+    fs,
+    io::Write,
+    net::SocketAddr,
+    sync::atomic::{AtomicBool, Ordering},
+};
+use tokio::{
+    net::UdpSocket,
+    time::{sleep, timeout},
+};
+
+const LOCAL: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 211);
+const OTHER: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 212);
+const SERVER: [u8; 32] = [91; 32];
+const CLIENT: [u8; 32] = [19; 32];
+const TARGET: &str = "device-00000000-0000-0000-0000-000000000110.bifrost.internal.";
+const WAIT: Duration = Duration::from_secs(10);
+
+#[derive(Parser)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Command,
+}
+fn cmd(s: &str) -> Command {
+    Cli::try_parse_from(std::iter::once("vpn").chain(s.split_whitespace()))
+        .unwrap()
+        .cmd
+}
+fn conf(port: u16) -> Value {
+    json!({"endpoints":[{"type":"wireguard","tag":"private-network","address":["10.77.0.211/32"],
+        "private_key":STANDARD.encode(CLIENT),"peers":[{"address":"127.0.0.1","port":port,
+        "public_key":STANDARD.encode(PublicKey::from(&StaticSecret::from(SERVER)).as_bytes()),"allowed_ips":["10.77.0.0/24"]}]}]})
+}
+fn bpf(raw: &Value) -> Vec<u8> {
+    let bytes = serde_json::to_vec(raw).unwrap();
+    let mut gzip = flate2::write::GzEncoder::new(vec![3, 1], flate2::Compression::fast());
+    let n = bytes.len();
+    assert!((128..16384).contains(&n));
+    gzip.write_all(&[1, b'X', 0, 0, 0, 0, n as u8 | 128, (n >> 7) as u8])
+        .unwrap();
+    gzip.write_all(&bytes).unwrap();
+    gzip.finish().unwrap()
+}
+fn options() -> Options {
+    let Command::Probe { options, .. } = cmd("probe test --resolve studio") else {
+        unreachable!()
+    };
+    options
+}
+fn udp(src: Ipv4Addr, dst: Ipv4Addr, from: u16, to: u16, body: &[u8]) -> Vec<u8> {
+    let mut data = vec![];
+    PacketBuilder::ipv4(src.octets(), dst.octets(), 64)
+        .udp(from, to)
+        .write(&mut data, body)
+        .unwrap();
+    data
+}
+fn tcp(src: Ipv4Addr, dst: Ipv4Addr, from: u16, to: u16, syn: bool) -> Vec<u8> {
+    let mut data = vec![];
+    let b = PacketBuilder::ipv4(src.octets(), dst.octets(), 64).tcp(from, to, 11, 3000);
+    (if syn { b.syn() } else { b.ack(12) })
+        .write(&mut data, b"")
+        .unwrap();
+    data
+}
+
+#[test]
+fn strict_profiles_and_nonsecret_errors() {
+    let cfg = conf(1024);
+    let p = profile::parse(&bpf(&cfg)).unwrap();
+    assert_eq!((p.ip, p.port), (LOCAL, 1024));
+    for bytes in [vec![], vec![3, 1, 0], bpf(&json!("x".repeat(500)))] {
+        assert!(profile::parse(&bytes).is_err())
+    }
+    for (pointer, invalids) in [
+        ("/endpoints/0/type", vec![json!("other")]),
+        (
+            "/endpoints/0/address",
+            vec![
+                json!(["10.77.0.1/32"]),
+                json!(["10.77.0.255/32"]),
+                json!(["10.77.0.2/24"]),
+                json!(["192.168.0.1/32"]),
+                json!([]),
+            ],
+        ),
+        (
+            "/endpoints/0/private_key",
+            vec![json!("secret"), json!(STANDARD.encode([0; 32]))],
+        ),
+        ("/endpoints/0/peers/0/port", vec![json!(0), json!(65536)]),
+        (
+            "/endpoints/0/peers/0/address",
+            vec![
+                json!("10.77.0.211"),
+                json!("::ffff:10.77.0.3"),
+                json!("::"),
+                json!("bad/name"),
+                json!("a..b"),
+            ],
+        ),
+        (
+            "/endpoints/0/peers/0/allowed_ips",
+            vec![json!(["0.0.0.0/0"])],
+        ),
+    ] {
+        for wrong in invalids {
+            let mut c = cfg.clone();
+            *c.pointer_mut(pointer).unwrap() = wrong;
+            let err = profile::parse(&bpf(&c)).err().unwrap();
+            assert!(!err.to_string().contains("secret"));
+        }
+    }
+    let mut direct = cfg.clone();
+    direct["endpoints"][0]["peers"][0]["address"] = json!("vpn.example.com");
+    assert!(profile::parse(&bpf(&direct)).is_ok());
+    direct["endpoints"][0]["detour"] = json!("gateway");
+    assert!(profile::parse(&bpf(&direct)).is_err());
+    for line in [
+        "connect n --listen-tcp 0",
+        "connect n --mode global",
+        "probe n --service bad",
+        "probe n --service a:ftp",
+        "probe n --service a.b:udp",
+    ] {
+        assert!(Cli::try_parse_from(std::iter::once("vpn").chain(line.split_whitespace())).is_err())
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("sg.bpf");
+    fs::write(&f, bpf(&cfg)).unwrap();
+    run(Command::Check { file: f.clone() }, dir.path().into()).unwrap();
+    run(
+        Command::Import {
+            file: f.clone(),
+            name: None,
+        },
+        dir.path().into(),
+    )
+    .unwrap();
+    let vpn = dir.path().join("vpn");
+    assert!(profile::store(&vpn, &f, "sg").is_err());
+    assert!(profile::store(&vpn, &f, "../sg").is_err());
+    fs::write(&f, vec![0; 1024 * 1024 + 1]).unwrap();
+    assert!(profile::bytes(&f).is_err());
+    assert!(run(cmd("status"), dir.path().into()).is_err());
+    assert!(run(cmd("connect sg --resolve .."), dir.path().into()).is_err());
+    let _lock = control::lock(&vpn).unwrap();
+    assert!(control::lock(&vpn).is_err());
+    assert!(run(
+        cmd("connect sg --listen-udp 123 --listen-tcp 123"),
+        dir.path().into()
+    )
+    .is_err());
+}
+
+#[test]
+fn packet_boundaries_and_reverse_flow_lifetime() {
+    use packets::{Filter, Packet};
+    let parse = |b: &[u8]| Packet::parse(b, LOCAL, true);
+    for data in [
+        udp(LOCAL, LOCAL, 123, 444, b""),
+        udp(OTHER, DNS, 123, 444, b""),
+        udp(DNS, LOCAL, 123, 444, b""),
+        udp(OTHER, LOCAL, 0, 444, b""),
+        udp(Ipv4Addr::LOCALHOST, LOCAL, 123, 444, b""),
+        udp(OTHER, LOCAL, 123, 444, &[0; 1280]),
+        vec![1, 2, 3],
+    ] {
+        assert!(parse(&data).is_none())
+    }
+    for (offset, val) in [(0, 0x46), (6, 32), (9, 1), (25, 1), (3, 0)] {
+        let mut data = udp(OTHER, LOCAL, 80, 444, b"");
+        data[offset] = val;
+        assert!(parse(&data).is_none());
+    }
+    let mut filter = Filter::default();
+    let o = options();
+    let now = Instant::now();
+    let resp = parse(&udp(OTHER, LOCAL, 80, 444, b"")).unwrap();
+    let ack = parse(&tcp(OTHER, LOCAL, 80, 444, false)).unwrap();
+    let syn = parse(&tcp(OTHER, LOCAL, 80, 444, true)).unwrap();
+    assert!(!filter.permit(&resp, &o, now, false));
+    assert!(!filter.permit(&ack, &o, now, false));
+    for bytes in [
+        udp(LOCAL, OTHER, 444, 80, b""),
+        tcp(LOCAL, OTHER, 444, 80, true),
+    ] {
+        filter.outbound(&Packet::parse(&bytes, LOCAL, false).unwrap(), now);
+    }
+    assert!(filter.permit(&resp, &o, now, false));
+    assert!(filter.permit(&ack, &o, now, false));
+    assert!(!filter.permit(&syn, &o, now, false));
+    filter.prune(now + Duration::from_secs(91));
+    assert!(!filter.permit(&resp, &o, now, false));
+    assert!(filter.permit(&ack, &o, now, false));
+    filter.prune(now + Duration::from_secs(7201));
+    assert!(!filter.permit(&ack, &o, now, false));
+    let ports = Options {
+        listen_tcp: vec![444],
+        listen_udp: vec![444],
+        ..o
+    };
+    assert!(filter.permit(&syn, &ports, now, false));
+    assert!(filter.permit(&resp, &ports, now, false));
+}
+
+fn answer(bytes: &[u8], visible: bool) -> Vec<u8> {
+    let q = Message::from_vec(&bytes[28..]).unwrap();
+    let query = q.queries[0].clone();
+    let mut msg = Message::response(q.metadata.id, OpCode::Query);
+    msg.metadata.authoritative = true;
+    msg.add_query(query.clone());
+    let name = query.name().to_ascii();
+    if name == "_peers.bifrost.internal." && visible {
+        msg.add_answer(Record::from_rdata(
+            query.name().clone(),
+            8,
+            RData::TXT(hickory_proto::rr::rdata::TXT::from_bytes(vec![
+                b"BF1",
+                &[OTHER.octets()[3]],
+                &[213],
+            ])),
+        ));
+    } else if visible && name == "_sill._tcp.services.bifrost.internal." {
+        msg.add_answer(Record::from_rdata(
+            query.name().clone(),
+            5,
+            RData::SRV(SRV::new(0, 0, 7455, Name::from_ascii(TARGET).unwrap())),
+        ));
+    } else if visible
+        && query.query_type() == RecordType::A
+        && (name == TARGET || name == "studio.bifrost.internal.")
+    {
+        msg.add_answer(Record::from_rdata(
+            query.name().clone(),
+            15,
+            RData::A(A(OTHER)),
+        ));
+    } else {
+        msg.metadata.response_code = ResponseCode::NXDomain
+    }
+    udp(
+        DNS,
+        LOCAL,
+        53,
+        u16::from_be_bytes([bytes[20], bytes[21]]),
+        &msg.to_vec().unwrap(),
+    )
+}
+
+#[test]
+fn private_dns_requires_an_exact_response() {
+    let mut d = directory::Directory::new(LOCAL);
+    let mut requests = d.start(&options()).unwrap();
+    let first = &requests[0][28..];
+    assert!(d.answer(first).unwrap().is_empty());
+    assert!(d.answer(&[0, 1]).unwrap().is_empty());
+    let mut changed = answer(&requests[0], true);
+    changed[28] ^= 1;
+    assert!(d.answer(&changed[28..]).unwrap().is_empty());
+    assert!(!d.responded);
+    while let Some(q) = requests.pop() {
+        requests.extend(d.answer(&answer(&q, true)[28..]).unwrap());
+    }
+    assert!(d.done());
+    assert!(d.peers.current(Instant::now()));
+    assert!(!d.peers.current(Instant::now() + Duration::from_secs(9)));
+    assert!(d.peers.full.contains(&OTHER));
+    assert!(d.peers.scoped.contains(&Ipv4Addr::new(10, 77, 0, 213)));
+    assert_eq!(d.services.len(), 1);
+    assert_eq!(d.resolved.first(), Some(&OTHER));
+}
+
+async fn gateway(sock: UdpSocket, visible: &AtomicBool) {
+    let mut server = Tunn::new(
+        StaticSecret::from(SERVER),
+        PublicKey::from(&StaticSecret::from(CLIENT)),
+        None,
+        None,
+        1,
+        None,
+    );
+    let mut incoming = vec![0; 65536];
+    let mut output = vec![0; 65536];
+    loop {
+        let (n, addr) = sock.recv_from(&mut incoming).await.unwrap();
+        let packet = match server.decapsulate(Some(addr.ip()), &incoming[..n], &mut output) {
+            TunnResult::WriteToNetwork(data) => data.to_vec(),
+            TunnResult::WriteToTunnelV4(data, _) => {
+                let reply = if data[16..20] == DNS.octets() {
+                    answer(data, visible.load(Ordering::Relaxed))
+                } else if data[9] == 1 {
+                    assert_eq!(data[20], 8);
+                    let mut echo = vec![];
+                    PacketBuilder::ipv4(OTHER.octets(), LOCAL.octets(), 64)
+                        .icmpv4_echo_reply(
+                            u16::from_be_bytes([data[24], data[25]]),
+                            u16::from_be_bytes([data[26], data[27]]),
+                        )
+                        .write(&mut echo, &data[28..])
+                        .unwrap();
+                    echo
+                } else {
+                    assert_eq!(data[16..20], OTHER.octets());
+                    udp(
+                        OTHER,
+                        LOCAL,
+                        7455,
+                        u16::from_be_bytes([data[20], data[21]]),
+                        &data[28..],
+                    )
+                };
+                let TunnResult::WriteToNetwork(buf) = server.encapsulate(&reply, &mut output)
+                else {
+                    panic!()
+                };
+                buf.to_vec()
+            }
+            _ => continue,
+        };
+        sock.send_to(&packet, addr).await.unwrap();
+    }
+}
+async fn fixture() -> (UdpSocket, profile::Profile, Vec<u8>) {
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let bytes = bpf(&conf(sock.local_addr().unwrap().port()));
+    let cfg = profile::parse(&bytes).unwrap();
+    (sock, cfg, bytes)
+}
+#[tokio::test]
+async fn real_handshake_dns_and_probe_cli() {
+    let folder = tempfile::tempdir().unwrap();
+    let dir = &folder.path().join("vpn");
+    let (sock, _, bytes) = fixture().await;
+    profile::prepare(dir).unwrap();
+    fs::write(dir.join("profile-demo.bpf"), bytes).unwrap();
+    let visible = AtomicBool::new(true);
+    tokio::select! {
+        _=gateway(sock,&visible)=>panic!(),
+        result=execute(cmd("probe demo --resolve studio"),dir)=>{
+            let status:Value=serde_json::from_str(&result.unwrap()).unwrap();
+            assert_eq!(status["state"],"connected");
+            assert_eq!(status["services"][0]["port"],7455);
+            assert_eq!(status["peers"],json!([OTHER,"10.77.0.213"]));
+            assert_eq!(status["full_access"],json!([OTHER]));
+            assert_eq!(status["resolved"],json!([OTHER]));
+        }
+    }
+}
+
+struct Memory(UdpSocket, SocketAddr);
+impl Link for Memory {
+    async fn read(&self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.0.recv(bytes).await
+    }
+    async fn write(&self, bytes: &[u8]) -> io::Result<()> {
+        self.0.send_to(bytes, self.1).await.map(|_| ())
+    }
+}
+async fn memory() -> (Memory, UdpSocket) {
+    let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    b.connect(a.local_addr().unwrap()).await.unwrap();
+    (Memory(a, b.local_addr().unwrap()), b)
+}
+async fn wait_state(dir: &Path, state: &str) -> Value {
+    timeout(WAIT, async {
+        loop {
+            if let Ok(data) = control::request(dir, Command::Status).await {
+                let status: Value = serde_json::from_str(&data).unwrap();
+                if status["state"] == state {
+                    return status;
+                }
+            }
+            sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+#[tokio::test]
+async fn live_control_and_data_path() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = &root.path().join("vpn");
+    let (sock, p, _) = fixture().await;
+    let visible = AtomicBool::new(true);
+    let opts = options();
+    profile::prepare(dir).unwrap();
+    let (mem, app) = memory().await;
+    let scenario = async {
+        let status = wait_state(dir, "connected").await;
+        assert_eq!(status["interface"], "fixture");
+        assert_eq!(status["full_access"], json!([OTHER]));
+        assert!(execute(Command::Peers, dir)
+            .await
+            .unwrap()
+            .contains("10.77.0.212"));
+        assert!(execute(Command::Services, dir)
+            .await
+            .unwrap()
+            .contains("sill:tcp"));
+        let url = execute(Command::Dashboard, dir).await.unwrap();
+        assert!(url.starts_with("http://127.0.0.1:"));
+        app.send(&udp(LOCAL, OTHER, 8421, 7455, b"hello"))
+            .await
+            .unwrap();
+        let mut out = [0; 200];
+        let n = timeout(WAIT, app.recv(&mut out)).await.unwrap().unwrap();
+        assert_eq!(&out[..n], &udp(OTHER, LOCAL, 7455, 8421, b"hello"));
+        visible.store(false, Ordering::Relaxed);
+        execute(Command::Reconnect, dir).await.unwrap();
+        let s = wait_state(dir, "connected").await;
+        assert!(s["reconnects"].as_u64().unwrap() >= 1);
+        assert_eq!(s["services"], json!([]));
+        assert_eq!(s["full_access"], json!([]));
+        execute(Command::Disconnect, dir).await.unwrap();
+    };
+    tokio::select! {
+        _=gateway(sock,&visible)=>panic!(),
+        result=timeout(WAIT,async{tokio::join!(control::serve(dir,&p,&opts,&mem,"fixture"),scenario).0})=>result.unwrap().unwrap(),
+    }
+    assert!(!dir.join("session.json").exists());
+}
+
+#[tokio::test]
+#[ignore = "ephemeral hosted runners only, needs a privileged adapter"]
+async fn platform_adapter_round_trip() {
+    let (sock, p, _) = fixture().await;
+    let visible = AtomicBool::new(true);
+    let dev = tunnel::adapter(LOCAL)
+        .await
+        .expect("create a private TUN and verify its route");
+    let name = dev.name().unwrap();
+    println!("Private adapter {name} {LOCAL}/24");
+    assert!(tunnel::adapter(LOCAL).await.is_err());
+    let (tx, mut rx) = watch::channel(tunnel::Status::new(&p, &name));
+    let opts = options();
+    let exchange = async {
+        rx.wait_for(|s| s.state == "connected").await.unwrap();
+        let app = UdpSocket::bind((LOCAL, 0)).await.unwrap();
+        app.connect((OTHER, 7455)).await.unwrap();
+        app.send(b"platform echo").await.unwrap();
+        let mut data = [0; 256];
+        let n = app.recv(&mut data).await.unwrap();
+        assert_eq!(&data[..n], b"platform echo");
+        let flag = if cfg!(windows) { "-n" } else { "-c" };
+        let result = tokio::process::Command::new("ping")
+            .args([flag, "1", &OTHER.to_string()])
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        println!("System ping passed on {name}");
+    };
+    tokio::select! {
+        _=gateway(sock,&visible)=>panic!(),
+        result=tunnel::session(&p,&opts,&dev,&tx,0)=>panic!("{result:?}"),
+        result=timeout(WAIT,exchange)=>result.unwrap()
+    }
+    drop(dev);
+    timeout(WAIT, async {
+        while getifaddrs::getifaddrs()
+            .unwrap()
+            .any(|i| i.address.ip_addr() == Some(LOCAL.into()))
+        {
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("release private adapter");
+}
+
+#[tokio::test]
+#[ignore = "used by the desktop browser acceptance test"]
+async fn browser_fixture() {
+    let root = PathBuf::from(std::env::var_os("BIFROST_VPN_UI_FIXTURE").unwrap());
+    let dir = root.join("vpn");
+    let _lock = control::lock(&dir).unwrap();
+    let (sock, p, _) = fixture().await;
+    let visible = AtomicBool::new(true);
+    let (mem, _app) = memory().await;
+    let opts = options();
+    tokio::select! {
+        _=gateway(sock,&visible)=>panic!(),
+        result=timeout(Duration::from_secs(90),control::serve(&dir,&p,&opts,&mem,"private-test"))=>result.unwrap().unwrap(),
+    }
+}
+
+pub fn test_profile() -> profile::Profile {
+    profile::parse(&bpf(&conf(23001))).unwrap()
+}
+
+#[tokio::test]
+async fn reconnects_after_link_failure_and_removes_stale_session() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("vpn");
+    let _lock = control::lock(&dir).unwrap();
+    fs::write(dir.join("session.json"), b"stale").unwrap();
+    let mut p = test_profile();
+    p.host = "10.77.0.1".into();
+    let (mem, _) = memory().await;
+    let opts = options();
+    let verify = async {
+        let first = wait_state(&dir, "reconnecting").await;
+        assert_eq!(first["reconnects"], 0);
+        sleep(Duration::from_millis(1150)).await;
+        let second = wait_state(&dir, "reconnecting").await;
+        assert_eq!(second["reconnects"], 1);
+        assert!(second["services"].as_array().unwrap().is_empty());
+        let path = dir.join("session.json");
+        let old = fs::read(&path).unwrap();
+        let mut local: Value = serde_json::from_slice(&old).unwrap();
+        local["token"] = json!("stale");
+        fs::write(&path, local.to_string()).unwrap();
+        assert!(execute(Command::Status, &dir).await.is_err());
+        fs::write(path, &old).unwrap();
+        execute(Command::Disconnect, &dir).await.unwrap();
+    };
+    timeout(WAIT, async {
+        tokio::join!(control::serve(&dir, &p, &opts, &mem, "test"), verify).0
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!dir.join("session.json").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn reject_shared_or_redirected_storage() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let root = tempfile::tempdir().unwrap();
+    let shared = root.path().join("shared");
+    fs::create_dir(&shared).unwrap();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(profile::prepare(&shared).is_err());
+    let redirect = root.path().join("redirect");
+    symlink(&shared, &redirect).unwrap();
+    assert!(profile::prepare(&redirect).is_err());
+}
+
+#[test]
+fn return_flows_have_a_hard_cap() {
+    let mut filter = packets::Filter::default();
+    let now = Instant::now();
+    for port in 1..=4097 {
+        let b = udp(LOCAL, OTHER, port, 80, b"");
+        let packet = packets::Packet::parse(&b, LOCAL, false).unwrap();
+        filter.outbound(&packet, now);
+    }
+    let response = packets::Packet::parse(&udp(OTHER, LOCAL, 80, 4097, b""), LOCAL, true).unwrap();
+    assert!(!filter.permit(&response, &Options::default(), now, false));
+}
+
+#[test]
+fn authenticated_directory_and_local_limits() {
+    use hickory_proto::rr::rdata::TXT;
+    for data in [
+        vec![&b"wrong"[..], &[212], &[]],
+        vec![b"BF1", &[212]],
+        vec![b"BF1", &[1], &[]],
+        vec![b"BF1", &[211], &[]],
+        vec![b"BF1", &[212], &[212]],
+        vec![b"BF1", &[212, 212], &[]],
+    ] {
+        assert!(directory::Peers::decode(&TXT::from_bytes(data), LOCAL, 8).is_none());
+    }
+    assert!(directory::Peers::decode(&TXT::from_bytes(vec![b"BF1", &[], &[]]), LOCAL, 9).is_none());
+    let now = Instant::now();
+    let mut filter = packets::Filter::default();
+    let mut opts = options();
+    assert!(Cli::try_parse_from([
+        "vpn",
+        "connect",
+        "home",
+        "--outbound-only",
+        "--listen-tcp",
+        "80"
+    ])
+    .is_err());
+    for bytes in [
+        udp(OTHER, LOCAL, 7777, 61111, b"new"),
+        tcp(OTHER, LOCAL, 3100, 61111, true),
+    ] {
+        let packet = packets::Packet::parse(&bytes, LOCAL, true).unwrap();
+        assert!(!filter.permit(&packet, &opts, now, false));
+        assert!(filter.permit(&packet, &opts, now, true));
+        opts.outbound_only = true;
+        assert!(!filter.permit(&packet, &opts, now, true));
+        opts.outbound_only = false;
+        opts.listen_tcp.push(80);
+        assert!(!filter.permit(&packet, &opts, now, true));
+        opts.listen_tcp.clear();
+    }
+}
+
+#[test]
+fn echo_only_full_or_matched_reply() {
+    let mut f = packets::Filter::default();
+    let now = Instant::now();
+    let mut request = vec![];
+    PacketBuilder::ipv4(OTHER.octets(), LOCAL.octets(), 64)
+        .icmpv4_echo_request(0, 9)
+        .write(&mut request, b"123")
+        .unwrap();
+    let p = packets::Packet::parse(&request, LOCAL, true).unwrap();
+    assert!(!f.permit(&p, &options(), now, false));
+    assert!(f.permit(&p, &options(), now, true));
+    request[30] ^= 1;
+    assert!(packets::Packet::parse(&request, LOCAL, true).is_none());
+    let mut bytes = vec![];
+    PacketBuilder::ipv4(LOCAL.octets(), OTHER.octets(), 64)
+        .icmpv4_echo_request(1, 0)
+        .write(&mut bytes, b"x")
+        .unwrap();
+    let q = packets::Packet::parse(&bytes, LOCAL, false).unwrap();
+    let mut reply = vec![];
+    PacketBuilder::ipv4(OTHER.octets(), LOCAL.octets(), 64)
+        .icmpv4_echo_reply(1, 0)
+        .write(&mut reply, b"x")
+        .unwrap();
+    let a = packets::Packet::parse(&reply, LOCAL, true).unwrap();
+    assert!(!f.permit(&a, &options(), now, true));
+    f.outbound(&q, now);
+    assert!(f.permit(&a, &options(), now, false));
+    assert!(!f.permit(&a, &options(), now, true));
+    f.outbound(&q, now);
+    f.prune(now + Duration::from_secs(11));
+    assert!(!f.permit(&a, &options(), now, true));
+}
+
+// Invoked by test_native_vpn.py with two ephemeral gateway-issued profiles.
+// Only the OS adapter is replaced, both control and data use the real gateway.
+#[tokio::test]
+#[ignore = "requires an isolated Bifrost test gateway"]
+async fn two_native_clients() {
+    let load = |name| profile::parse(&profile::bytes(Path::new(name)).unwrap()).unwrap();
+    let (a, b) = (load("laptop.bpf"), load("studio.bpf"));
+    let (ta, mut ra) = watch::channel(tunnel::Status::new(&a, "a"));
+    let (tb, mut rb) = watch::channel(tunnel::Status::new(&b, "b"));
+    let (left, app_a) = memory().await;
+    let (right, app_b) = memory().await;
+    let opts = Options {
+        service: vec!["sill:tcp".into()],
+        ..Options::default()
+    };
+    let update = |verb: &str| {
+        let result = std::process::Command::new(std::env::var_os("BIFROST_BIN").unwrap())
+            .args([
+                "--port",
+                &std::env::var("TEST_ADMIN_PORT").unwrap(),
+                "device",
+                verb,
+                "laptop",
+                "studio",
+                "--full",
+            ])
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+    };
+    let scenario = async {
+        ra.wait_for(|s| s.state == "connected").await.unwrap();
+        rb.wait_for(|s| s.state == "connected").await.unwrap();
+        let mut buf = [0; 1500];
+        let datagram = udp(b.ip, a.ip, 9347, 54782, b"new-port");
+        app_b.send(&datagram).await.unwrap();
+        assert!(timeout(Duration::from_millis(350), app_a.recv(&mut buf))
+            .await
+            .is_err());
+        update("allow");
+        ra.wait_for(|s| s.full_access.contains(&b.ip) && s.services.iter().any(|x| x.port == 7455))
+            .await
+            .unwrap();
+        rb.wait_for(|s| s.full_access.contains(&a.ip))
+            .await
+            .unwrap();
+        app_b.send(&datagram).await.unwrap();
+        let n = app_a.recv(&mut buf).await.unwrap();
+        assert_eq!(&buf[20..n], &datagram[20..]);
+        let syn = tcp(a.ip, b.ip, 45277, 31234, true);
+        app_a.send(&syn).await.unwrap();
+        let n = app_b.recv(&mut buf).await.unwrap();
+        assert_eq!(&buf[20..n], &syn[20..]);
+        let mut echo = vec![];
+        PacketBuilder::ipv4(a.ip.octets(), b.ip.octets(), 64)
+            .icmpv4_echo_request(9, 0)
+            .write(&mut echo, b"ping!")
+            .unwrap();
+        app_a.send(&echo).await.unwrap();
+        let n = app_b.recv(&mut buf).await.unwrap();
+        assert_eq!(&buf[20..n], &echo[20..]);
+        let mut reply = vec![];
+        PacketBuilder::ipv4(b.ip.octets(), a.ip.octets(), 64)
+            .icmpv4_echo_reply(9, 0)
+            .write(&mut reply, b"ping!")
+            .unwrap();
+        app_b.send(&reply).await.unwrap();
+        let n = app_a.recv(&mut buf).await.unwrap();
+        assert_eq!(&buf[20..n], &reply[20..]);
+        update("revoke");
+        app_b.send(&datagram).await.unwrap();
+        assert!(timeout(Duration::from_millis(350), app_a.recv(&mut buf))
+            .await
+            .is_err());
+        ra.wait_for(|s| s.full_access.is_empty() && s.services.is_empty())
+            .await
+            .unwrap();
+        rb.wait_for(|s| s.full_access.is_empty()).await.unwrap();
+        println!(
+            "PASS hot allow, service discovery, arbitrary UDP, TCP SYN, ping, immediate revoke"
+        );
+    };
+    tokio::select! {
+        result=tunnel::session(&a,&opts,&left,&ta,0)=>panic!("{result:?}"),
+        result=tunnel::session(&b,&opts,&right,&tb,0)=>panic!("{result:?}"),
+        result=timeout(Duration::from_secs(30),scenario)=>result.unwrap(),
+    }
+}

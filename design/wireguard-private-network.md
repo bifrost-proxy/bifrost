@@ -10,7 +10,7 @@ any grants. Subsequent single-gateway startup loads the persisted policy, not
 the environment seed. The managed allocation is reserved for private routing;
 the bootstrap account is not a managed member.
 
-Each rule binds a source account UUID to a destination account UUID and exact
+Each legacy seed rule binds a source account UUID to a destination account UUID and exact
 TCP and/or UDP destination ports. A new TCP flow must begin with a SYN; return
 traffic is allowed only for an authorized live flow's reverse tuple and current
 peer generations. UDP return traffic is similarly tuple-bound. No public
@@ -141,9 +141,15 @@ revision, listener availability, HA mode, and whether hot updates are supported
 and currently effective. The corresponding POST replaces the complete policy
 with its expected `revision`, `enabled`, `rules`, and `groups`. Account IDs
 must denote managed private identities; group membership alone grants nothing.
-A trusted group can explicitly enable mutual access on a set of TCP/UDP
-destination ports. Other directed grants remain explicit and all other private
-traffic is denied. An empty policy never grants access.
+The optional boolean `full` on an exact pair or a mutual group authorizes
+bidirectional TCP and UDP on nonzero ports and IPv4 Echo. This flag is
+exclusive with nonempty port lists in the same grant and defaults to false.
+Otherwise a group can explicitly enable mutual access on selected ports.
+Legacy seed rules and HA policy do not gain this mode. Removing a member
+clears both mutual and full flags when fewer than two members remain.
+Echo requests and replies must have code zero and valid checksums. Match the
+identifier and sequence within the existing generation and revision fences,
+then remove state on a matching reply. Other private traffic is denied. An empty policy never grants access.
 
 Use the Private Network panel under Devices & Accounts, or
 `bifrost policy private-network show` to view the current revision.

@@ -1,0 +1,366 @@
+use super::*;
+use crate::{
+    directory::{Directory, Service},
+    packets::{Filter, Packet},
+    profile::Profile,
+};
+use boringtun::noise::{Tunn, TunnResult};
+use std::{
+    collections::{BTreeSet, HashMap},
+    net::{IpAddr, SocketAddr},
+};
+use tokio::{
+    net::{lookup_host, UdpSocket},
+    time::{interval, sleep, timeout},
+};
+
+/// Interface lifetime is bound to this process. No global route or resolver writes.
+pub async fn adapter(ip: Ipv4Addr) -> io::Result<tun_rs::AsyncDevice> {
+    ensure_free(getifaddrs::getifaddrs()?.filter_map(|i| i.address.ip_addr()))?;
+    let builder = tun_rs::DeviceBuilder::new().mtu(MTU).ipv4(ip, 24, None);
+    open(builder, ip).await
+}
+
+fn ensure_free(mut addresses: impl Iterator<Item = IpAddr>) -> io::Result<()> {
+    if addresses.any(|addr| matches!(addr,IpAddr::V4(a) if in_net(a))) {
+        return Err(invalid(
+            "Another interface already owns an address in 10.77.0.0/24",
+        ));
+    }
+    Ok(())
+}
+async fn open(builder: tun_rs::DeviceBuilder, ip: Ipv4Addr) -> io::Result<tun_rs::AsyncDevice> {
+    #[cfg(target_os = "windows")]
+    let builder = {
+        let dll = std::env::current_exe()?.with_file_name("wintun.dll");
+        if !dll.is_file() {
+            return Err(invalid("Install the signed Wintun DLL beside bifrost.exe"));
+        }
+        builder.wintun_file(
+            dll.to_str()
+                .ok_or_else(|| invalid("Invalid Wintun path"))?
+                .to_owned(),
+        )
+    };
+    let dev = builder.build_async()?;
+    // Allow time for Windows duplicate address detection.
+    for _ in 0..30 {
+        if route_ready(ip, source_for) {
+            return Ok(dev);
+        }
+        sleep(Duration::from_millis(200)).await;
+    }
+    Err(invalid(
+        "Cannot verify the private interface route. Check competing VPN routes.",
+    ))
+}
+fn route_ready(ip: Ipv4Addr, source: impl Fn(Ipv4Addr) -> Option<Ipv4Addr>) -> bool {
+    let sample = if ip.octets()[3] == 254 { 253 } else { 254 };
+    source(DNS) == Some(ip) && source(Ipv4Addr::new(10, 77, 0, sample)) == Some(ip)
+}
+
+fn source_for(ip: Ipv4Addr) -> Option<Ipv4Addr> {
+    let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.connect((ip, 53)).ok()?;
+    match s.local_addr().ok()?.ip() {
+        IpAddr::V4(a) => Some(a),
+        _ => None,
+    }
+}
+
+pub(crate) trait Link {
+    const PROBE: bool = false;
+    async fn read(&self, buf: &mut [u8]) -> io::Result<usize>;
+    async fn write(&self, buf: &[u8]) -> io::Result<()>;
+}
+impl Link for tun_rs::AsyncDevice {
+    async fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        self.recv(buf).await
+    }
+    async fn write(&self, buf: &[u8]) -> io::Result<()> {
+        if self.send(buf).await? != buf.len() {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        Ok(())
+    }
+}
+pub struct Probe;
+impl Link for Probe {
+    const PROBE: bool = true;
+    async fn read(&self, _: &mut [u8]) -> io::Result<usize> {
+        std::future::pending().await
+    }
+    async fn write(&self, _: &[u8]) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Serialize, Clone)]
+pub struct Status {
+    pub state: &'static str,
+    ip: Ipv4Addr,
+    interface: String,
+    pub reconnects: u64,
+    handshake_age_seconds: Option<u64>,
+    tx_bytes: usize,
+    rx_bytes: usize,
+    private_dns: bool,
+    pub(super) services: BTreeSet<Service>,
+    peers: BTreeSet<Ipv4Addr>,
+    pub(super) full_access: BTreeSet<Ipv4Addr>,
+    resolved: BTreeSet<Ipv4Addr>,
+}
+impl Status {
+    pub fn new(p: &Profile, interface: &str) -> Self {
+        Self {
+            state: "connecting",
+            ip: p.ip,
+            interface: interface.into(),
+            reconnects: 0,
+            handshake_age_seconds: None,
+            tx_bytes: 0,
+            rx_bytes: 0,
+            private_dns: false,
+            services: BTreeSet::new(),
+            peers: BTreeSet::new(),
+            full_access: BTreeSet::new(),
+            resolved: BTreeSet::new(),
+        }
+    }
+    fn update(&mut self, t: &Tunn, dir: &Directory, seen: &HashMap<Ipv4Addr, Instant>) {
+        let (age, tx, rx, _, _) = t.stats();
+        self.handshake_age_seconds = age.map(|a| a.as_secs());
+        self.state = if age.is_some() {
+            "connected"
+        } else {
+            "connecting"
+        };
+        self.tx_bytes = tx;
+        self.rx_bytes = rx;
+        self.private_dns = dir.responded;
+        self.services = dir.services.clone();
+        self.resolved = dir.resolved.clone();
+        self.peers = seen
+            .keys()
+            .copied()
+            .chain(self.services.iter().map(|s| s.ip))
+            .chain(self.resolved.iter().copied())
+            .filter(|ip| *ip != self.ip)
+            .collect();
+        self.full_access.clear();
+        if dir.peers.current(Instant::now()) {
+            self.full_access.clone_from(&dir.peers.full);
+            self.peers
+                .extend(dir.peers.full.iter().chain(&dir.peers.scoped));
+        }
+    }
+}
+
+async fn udp(p: &Profile, retry: u64) -> io::Result<UdpSocket> {
+    let addrs: Vec<_> = timeout(
+        Duration::from_secs(8),
+        lookup_host((p.host.as_str(), p.port)),
+    )
+    .await??
+    .filter(|s| profile::valid_gateway(s.ip()))
+    .collect();
+    let target = addrs
+        .get(retry as usize % addrs.len().max(1))
+        .ok_or_else(|| invalid("No valid direct gateway address"))?;
+    let bind = if target.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    };
+    let socket = UdpSocket::bind(bind).await?;
+    socket.connect(target).await?;
+    Ok(socket)
+}
+fn inactive() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        "No recent authenticated WireGuard response",
+    )
+}
+async fn send(socket: &UdpSocket, result: TunnResult<'_>) -> io::Result<()> {
+    match result {
+        TunnResult::WriteToNetwork(bytes) => {
+            socket.send(bytes).await?;
+        }
+        TunnResult::Done => {}
+        _ => return Err(inactive()),
+    }
+    Ok(())
+}
+
+pub async fn session<L: Link>(
+    p: &Profile,
+    options: &Options,
+    dev: &L,
+    tx: &watch::Sender<Status>,
+    retry: u64,
+) -> io::Result<()> {
+    let socket = udp(p, retry).await?;
+    let remote: SocketAddr = socket.peer_addr()?;
+    let mut tunnel = Tunn::new(
+        p.private.clone(),
+        p.public,
+        None,
+        Some(25),
+        rand::random::<u32>() >> 8,
+        None,
+    );
+    let mut frame = vec![0; 65536];
+    let mut incoming = vec![0; 65536];
+    let mut out = vec![0; 65536 + 256];
+    let mut tick = interval(Duration::from_millis(250));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last = Instant::now();
+    let mut next_lookup = last;
+    let mut next_publish = last;
+    let mut filter = Filter::default();
+    let mut seen = HashMap::new();
+    let mut dir = Directory::new(p.ip);
+    let mut previous = None;
+    send(&socket, tunnel.format_handshake_initiation(&mut out, false)).await?;
+    enum Event {
+        Tick,
+        Local(usize),
+        Network(usize),
+    }
+    loop {
+        let mut queries = vec![];
+        let event = tokio::select! {
+            _ = tick.tick() => Event::Tick,
+            n = dev.read(&mut frame) => Event::Local(n?),
+            n = socket.recv(&mut incoming) => Event::Network(n?),
+        };
+        match event {
+            Event::Tick => {
+                let now = Instant::now();
+                let online = tunnel.time_since_last_handshake().is_some();
+                if last.elapsed().as_secs() >= if online { 45 } else { 15 } {
+                    return Err(inactive());
+                }
+                send(&socket, tunnel.update_timers(&mut out)).await?;
+                if online && now >= next_lookup {
+                    let mut next = Directory::new(p.ip);
+                    next.peers.clone_from(&dir.peers);
+                    previous = Some((dir, now + Duration::from_secs(1)));
+                    dir = next;
+                    queries = dir.start(options)?;
+                    next_lookup = now + Duration::from_secs(4);
+                }
+                if now >= next_publish {
+                    seen.retain(|_, at| now.duration_since(*at) < Duration::from_secs(90));
+                    filter.prune(now);
+                    let visible = previous
+                        .as_ref()
+                        .filter(|(_, until)| now < *until && !dir.done())
+                        .map(|(d, _)| d)
+                        .unwrap_or(&dir);
+                    tx.send_modify(|s| s.update(&tunnel, visible, &seen));
+                    next_publish = now + Duration::from_secs(1);
+                }
+            }
+            Event::Local(n) => {
+                if n == 0 {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                let bytes = &frame[..n];
+                let Some(packet) = Packet::parse(bytes, p.ip, false) else {
+                    continue;
+                };
+                filter.outbound(&packet, Instant::now());
+                send(&socket, tunnel.encapsulate(bytes, &mut out)).await?;
+            }
+            Event::Network(n) => {
+                if n == 0 {
+                    continue;
+                }
+                let mut raw = &incoming[..n];
+                // Empty follow-up calls flush the queue held during rekeying.
+                loop {
+                    match tunnel.decapsulate(Some(remote.ip()), raw, &mut out) {
+                        TunnResult::WriteToNetwork(bytes) => {
+                            socket.send(bytes).await?;
+                        }
+                        TunnResult::WriteToTunnelV4(bytes, _) => {
+                            last = Instant::now();
+                            if let Some(packet) = Packet::parse(bytes, p.ip, true) {
+                                if dir.owns(&packet.flow) {
+                                    queries = dir.answer(&bytes[28..])?;
+                                    if dir.done() {
+                                        tx.send_modify(|s| s.update(&tunnel, &dir, &seen));
+                                        if L::PROBE {
+                                            return Ok(());
+                                        }
+                                    }
+                                } else if filter.permit(
+                                    &packet,
+                                    options,
+                                    last,
+                                    dir.peers.current(last)
+                                        && dir.peers.full.contains(&packet.flow.peer),
+                                ) {
+                                    if device(packet.flow.peer) {
+                                        seen.insert(packet.flow.peer, last);
+                                    }
+                                    dev.write(bytes).await?;
+                                }
+                            }
+                            break;
+                        }
+                        TunnResult::Done => {
+                            if !raw.is_empty() {
+                                last = Instant::now()
+                            }
+                            break;
+                        }
+                        _ => break,
+                    }
+                    if !raw.is_empty() && tunnel.time_since_last_handshake().is_some() {
+                        last = Instant::now();
+                    }
+                    raw = &[];
+                }
+            }
+        }
+        for packet in queries {
+            send(&socket, tunnel.encapsulate(&packet, &mut out)).await?;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn preflight_and_route_validation() {
+        let ip = Ipv4Addr::new(10, 77, 0, 254);
+        ensure_free(
+            [
+                Ipv4Addr::LOCALHOST.into(),
+                std::net::Ipv6Addr::LOCALHOST.into(),
+            ]
+            .into_iter(),
+        )
+        .unwrap();
+        assert!(ensure_free([ip.into()].into_iter()).is_err());
+        assert_eq!(source_for(Ipv4Addr::LOCALHOST), Some(Ipv4Addr::LOCALHOST));
+        assert!(route_ready(ip, |a| {
+            assert_ne!(a, ip);
+            Some(ip)
+        }));
+        assert!(!route_ready(DNS, |_| None));
+        assert!(!route_ready(ip, |a| (a == DNS).then_some(ip)));
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        assert!(send(
+            &socket,
+            TunnResult::Err(boringtun::noise::errors::WireGuardError::ConnectionExpired)
+        )
+        .await
+        .is_err());
+        Probe.write(&[]).await.unwrap();
+    }
+}
