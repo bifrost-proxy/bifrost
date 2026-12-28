@@ -538,7 +538,7 @@ fn default_sse_keepalive_ms() -> u64 {
 }
 
 fn default_pair_code_ttl_secs() -> u64 {
-    120
+    600
 }
 
 fn default_max_active_calls() -> u32 {
@@ -1987,6 +1987,24 @@ pub fn verify_caller_ephemeral_sig_v2(
     expected_contexts: &[String],
     now_ms: u64,
 ) -> Result<String> {
+    verify_caller_ephemeral_sig_v2_with_max_age(
+        caller_long_term_pubkey_b64,
+        caller_ephemeral_pub_b64,
+        wire_sig,
+        expected_contexts,
+        now_ms,
+        EPHEMERAL_SIG_MAX_AGE_MS,
+    )
+}
+
+pub fn verify_caller_ephemeral_sig_v2_with_max_age(
+    caller_long_term_pubkey_b64: &str,
+    caller_ephemeral_pub_b64: &str,
+    wire_sig: &str,
+    expected_contexts: &[String],
+    now_ms: u64,
+    max_age_ms: u64,
+) -> Result<String> {
     if caller_long_term_pubkey_b64.trim().is_empty() {
         return Err(BifrostError::Config(
             "caller_pubkey is required for authenticated ephemeral handshake".to_string(),
@@ -2009,7 +2027,7 @@ pub fn verify_caller_ephemeral_sig_v2(
     let timestamp_ms: u64 = ts_str.parse().map_err(|_| {
         BifrostError::Config("invalid timestamp in caller_ephemeral_sig".to_string())
     })?;
-    if now_ms.abs_diff(timestamp_ms) > EPHEMERAL_SIG_MAX_AGE_MS {
+    if now_ms.abs_diff(timestamp_ms) > max_age_ms {
         return Err(BifrostError::Config(
             "caller_ephemeral_sig timestamp is outside the allowed freshness window".to_string(),
         ));
@@ -2289,6 +2307,8 @@ pub struct PublishPairCodeRequest {
     pub client_instance_id: String,
     pub pair_code: String,
     pub expires_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub discovery_session_id: Option<String>,
 }
@@ -2553,6 +2573,61 @@ mod tests {
     #[test]
     fn test_remote_invoke_default_max_records_is_capped_at_1000() {
         assert_eq!(RemoteInvokeConfig::default().max_records, 1_000);
+    }
+
+    #[test]
+    fn test_remote_invoke_default_pair_code_ttl_is_600_secs() {
+        assert_eq!(RemoteInvokeConfig::default().pair_code_ttl_secs, 600);
+
+        let from_missing: RemoteInvokeConfig = serde_json::from_value(serde_json::json!({
+            "relay_url": "https://relay.example.com"
+        }))
+        .expect("deserialize config without pair_code_ttl_secs");
+        assert_eq!(from_missing.pair_code_ttl_secs, 600);
+
+        let from_custom: RemoteInvokeConfig = serde_json::from_value(serde_json::json!({
+            "relay_url": "https://relay.example.com",
+            "pair_code_ttl_secs": 900
+        }))
+        .expect("deserialize config with custom pair_code_ttl_secs");
+        assert_eq!(from_custom.pair_code_ttl_secs, 900);
+    }
+
+    #[test]
+    fn test_publish_pair_code_request_serializes_ttl_and_keeps_backward_compat() {
+        let with_ttl = PublishPairCodeRequest {
+            client_instance_id: "inst-1".to_string(),
+            pair_code: "123456".to_string(),
+            expires_at: 1_700_000_600_000,
+            ttl: Some(600),
+            discovery_session_id: Some("sess-1".to_string()),
+        };
+        let serialized = serde_json::to_value(&with_ttl).expect("serialize with ttl");
+        assert_eq!(serialized["client_instance_id"], "inst-1");
+        assert_eq!(serialized["pair_code"], "123456");
+        assert_eq!(serialized["expires_at"], 1_700_000_600_000_u64);
+        assert_eq!(serialized["ttl"], 600);
+        assert_eq!(serialized["discovery_session_id"], "sess-1");
+
+        let without_ttl = PublishPairCodeRequest {
+            client_instance_id: "inst-1".to_string(),
+            pair_code: "123456".to_string(),
+            expires_at: 1_700_000_600_000,
+            ttl: None,
+            discovery_session_id: None,
+        };
+        let serialized_none = serde_json::to_value(&without_ttl).expect("serialize without ttl");
+        assert!(serialized_none.get("ttl").is_none());
+        assert!(serialized_none.get("discovery_session_id").is_none());
+
+        let legacy: PublishPairCodeRequest = serde_json::from_value(serde_json::json!({
+            "client_instance_id": "inst-1",
+            "pair_code": "123456",
+            "expires_at": 1_700_000_600_000_u64
+        }))
+        .expect("deserialize legacy payload without ttl");
+        assert_eq!(legacy.ttl, None);
+        assert_eq!(legacy.expires_at, 1_700_000_600_000);
     }
 
     #[test]
@@ -3692,6 +3767,38 @@ mod pr1_large_output_protocol_tests {
             &wire,
             std::slice::from_ref(&ctx),
             now + EPHEMERAL_SIG_MAX_AGE_MS + 1,
+        )
+        .is_err());
+
+        // Custom freshness window (e.g. 10-minute pairing approval) accepts 8m and exact 10m,
+        // rejects past 10m, while default verify_caller_ephemeral_sig_v2 still enforces 5m.
+        let pairing_max_age_ms = default_pair_code_ttl_secs() * 1000;
+        let verified_at_8m = verify_caller_ephemeral_sig_v2_with_max_age(
+            &caller_lt_b64,
+            caller_eph,
+            &wire,
+            std::slice::from_ref(&ctx),
+            now + 8 * 60 * 1000,
+            pairing_max_age_ms,
+        )
+        .expect("8-minute signature should pass within 10-minute pairing window");
+        assert_eq!(verified_at_8m, caller_fp);
+        assert!(verify_caller_ephemeral_sig_v2_with_max_age(
+            &caller_lt_b64,
+            caller_eph,
+            &wire,
+            std::slice::from_ref(&ctx),
+            now + pairing_max_age_ms,
+            pairing_max_age_ms,
+        )
+        .is_ok());
+        assert!(verify_caller_ephemeral_sig_v2_with_max_age(
+            &caller_lt_b64,
+            caller_eph,
+            &wire,
+            std::slice::from_ref(&ctx),
+            now + pairing_max_age_ms + 1,
+            pairing_max_age_ms,
         )
         .is_err());
 

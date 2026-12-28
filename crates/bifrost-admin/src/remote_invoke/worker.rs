@@ -47,15 +47,15 @@ use super::types::{
     decrypt_open_call_command_v3, derive_call_subkey_v3, encode_target_ephemeral_sig,
     encrypt_call_payload_v3, grant_mode_ttl_ms, pair_code_binding_context,
     scope_allows_command_with_automation, ssh_device_binding_context,
-    verify_caller_ephemeral_sig_v2, verify_ssh_e2e_proof, AuthMethod, AutomationScope, CallInfo,
-    CallStatus, CallSubkeyPurpose, CallerInfo, ClientCallExitRequest, ClientCallFrameRequest,
-    ClientCallStreamFrameRequest, ClientHeartbeatRequest, ClientRegistrationChallengeRequest,
-    ClientRegistrationRequest, CommandKind, CommandSummary, DiscoverySession, EncryptedEnvelope,
-    EncryptedPayload, FileAccessScope, FrameDeliveryMode, FrameDirection, GrantDecision,
-    GrantDecisionRequest, GrantInfo, GrantMode, GrantScope, GrantStatus, PairingRequest,
-    PublishPairCodeRequest, RemoteCommand, RemoteInvokeConfig, SshConnectEvent,
-    SshConnectResultRequest, SshConnectResultStatus, StreamFrame, UpdateGrantRequest, WorkerState,
-    EPHEMERAL_SIG_MAX_AGE_MS,
+    verify_caller_ephemeral_sig_v2, verify_caller_ephemeral_sig_v2_with_max_age,
+    verify_ssh_e2e_proof, AuthMethod, AutomationScope, CallInfo, CallStatus, CallSubkeyPurpose,
+    CallerInfo, ClientCallExitRequest, ClientCallFrameRequest, ClientCallStreamFrameRequest,
+    ClientHeartbeatRequest, ClientRegistrationChallengeRequest, ClientRegistrationRequest,
+    CommandKind, CommandSummary, DiscoverySession, EncryptedEnvelope, EncryptedPayload,
+    FileAccessScope, FrameDeliveryMode, FrameDirection, GrantDecision, GrantDecisionRequest,
+    GrantInfo, GrantMode, GrantScope, GrantStatus, PairingRequest, PublishPairCodeRequest,
+    RemoteCommand, RemoteInvokeConfig, SshConnectEvent, SshConnectResultRequest,
+    SshConnectResultStatus, StreamFrame, UpdateGrantRequest, WorkerState, EPHEMERAL_SIG_MAX_AGE_MS,
 };
 use crate::state::SharedAdminState;
 
@@ -957,6 +957,7 @@ impl RemoteInvokeWorker {
             client_instance_id: self.identity.instance_id.clone(),
             pair_code: pair_code.clone(),
             expires_at,
+            ttl: Some(self.config.pair_code_ttl_secs),
             discovery_session_id: Some(session_id.clone()),
         };
 
@@ -1026,6 +1027,7 @@ impl RemoteInvokeWorker {
             client_instance_id: self.identity.instance_id.clone(),
             pair_code: pair_code.clone(),
             expires_at,
+            ttl: Some(self.config.pair_code_ttl_secs),
             discovery_session_id: Some(old.session_id.clone()),
         };
 
@@ -1052,11 +1054,14 @@ impl RemoteInvokeWorker {
         Ok(Some(session))
     }
 
+    fn pair_code_retention_window_ms(&self) -> u64 {
+        EPHEMERAL_SIG_MAX_AGE_MS.max(self.config.pair_code_ttl_secs.saturating_mul(1000))
+    }
+
     fn remember_pair_code(&self, pair_code: &str, now_ms: u64) {
+        let retention_ms = self.pair_code_retention_window_ms();
         let mut recent = self.recent_pair_codes.write();
-        recent.retain(|(code, ts)| {
-            code != pair_code && now_ms.saturating_sub(*ts) <= EPHEMERAL_SIG_MAX_AGE_MS
-        });
+        recent.retain(|(code, ts)| code != pair_code && now_ms.saturating_sub(*ts) <= retention_ms);
         recent.push((pair_code.to_string(), now_ms));
         if recent.len() > RECENT_PAIR_CODE_MAX_ENTRIES {
             let excess = recent.len() - RECENT_PAIR_CODE_MAX_ENTRIES;
@@ -1069,6 +1074,7 @@ impl RemoteInvokeWorker {
         snapshot: Option<&str>,
         now_ms: u64,
     ) -> Vec<String> {
+        let retention_ms = self.pair_code_retention_window_ms();
         let mut seen = HashSet::new();
         let mut contexts = Vec::new();
         let mut push_code = |code: &str| {
@@ -1084,7 +1090,7 @@ impl RemoteInvokeWorker {
             push_code(&session.pair_code);
         }
         for (code, ts) in self.recent_pair_codes.read().iter() {
-            if now_ms.saturating_sub(*ts) <= EPHEMERAL_SIG_MAX_AGE_MS {
+            if now_ms.saturating_sub(*ts) <= retention_ms {
                 push_code(code);
             }
         }
@@ -1228,12 +1234,13 @@ impl RemoteInvokeWorker {
         let now_auth = now_millis();
         let expected_contexts =
             self.active_pair_code_binding_contexts(pair_code_snapshot.as_deref(), now_auth);
-        let verified_caller_fp = verify_caller_ephemeral_sig_v2(
+        let verified_caller_fp = verify_caller_ephemeral_sig_v2_with_max_age(
             &caller_long_term_pubkey,
             &caller_ephemeral_pub,
             &caller_ephemeral_sig,
             &expected_contexts,
             now_auth,
+            self.pair_code_retention_window_ms(),
         )?;
         let crypto_material = build_grant_crypto_material(
             &caller_ephemeral_pub,
@@ -10108,6 +10115,22 @@ mod coverage_boost {
         worker.remember_pair_code("654321", now);
         let contexts = worker.active_pair_code_binding_contexts(Some("111111"), now);
         assert_eq!(contexts.len(), 2);
+        // Pair codes remain valid across the full 10-minute (600s) TTL window even after refresh.
+        let six_minutes_later = now + 6 * 60 * 1000;
+        worker.remember_pair_code("777777", six_minutes_later);
+        let ctx_at_6m = worker.active_pair_code_binding_contexts(None, six_minutes_later);
+        assert!(ctx_at_6m.contains(&pair_code_binding_context("654321")));
+        assert!(ctx_at_6m.contains(&pair_code_binding_context("777777")));
+        let after_ten_minutes = now + 600 * 1000 + 1;
+        assert!(!worker
+            .active_pair_code_binding_contexts(None, after_ten_minutes)
+            .contains(&pair_code_binding_context("654321")));
+        worker.remember_pair_code("888888", after_ten_minutes);
+        assert!(!worker
+            .recent_pair_codes
+            .read()
+            .iter()
+            .any(|(code, _)| code == "654321"));
 
         // Pending pairing without caller_pubkey fails closed.
         let pid1 = "pair-no-pubkey";
@@ -10322,6 +10345,7 @@ mod coverage_boost {
                 client_instance_id: "inst-1".to_string(),
                 pair_code: "123456".to_string(),
                 expires_at: 1,
+                ttl: Some(600),
                 discovery_session_id: None,
             })
             .await
@@ -10541,6 +10565,7 @@ mod coverage_boost {
             .enter_discovery_mode()
             .await
             .expect("enter discovery");
+        assert_eq!(session.expires_at - session.created_at, 600_000);
         let pair_code = session.pair_code.clone();
         let refreshed = worker
             .refresh_pair_code()
@@ -10548,6 +10573,23 @@ mod coverage_boost {
             .expect("refresh pair code")
             .expect("session");
         assert_ne!(refreshed.pair_code, pair_code);
+        assert_eq!(refreshed.expires_at - refreshed.created_at, 600_000);
+
+        {
+            let recorded = records.lock();
+            let pair_code_requests: Vec<serde_json::Value> = recorded
+                .iter()
+                .filter(|(path, _)| path == "/v4/remote-invoke/client/pair-code")
+                .map(|(_, body)| serde_json::from_str(body).expect("parse pair-code payload"))
+                .collect();
+            assert_eq!(pair_code_requests.len(), 2);
+            assert_eq!(pair_code_requests[0]["ttl"], 600);
+            assert_eq!(pair_code_requests[0]["pair_code"], pair_code);
+            assert_eq!(pair_code_requests[0]["expires_at"], session.expires_at);
+            assert_eq!(pair_code_requests[1]["ttl"], 600);
+            assert_eq!(pair_code_requests[1]["pair_code"], refreshed.pair_code);
+            assert_eq!(pair_code_requests[1]["expires_at"], refreshed.expires_at);
+        }
 
         // Poll pending pairings via mock relay.
         worker.poll_pending_pairings_from_relay().await;
@@ -10596,7 +10638,7 @@ mod coverage_boost {
                         caller_ephemeral_sig: Some(wire_sig.clone()),
                         ..Default::default()
                     },
-                    caller_pubkey: caller_pub_b64,
+                    caller_pubkey: caller_pub_b64.clone(),
                     command_summary: CommandSummary::default(),
                     command: RemoteCommand::default(),
                     caller_ephemeral_pub: Some(caller_eph.clone()),
@@ -10683,6 +10725,124 @@ mod coverage_boost {
             .grant_crypto
             .read()
             .contains_key("grant-e2e-approved"));
+
+        // Pairing signed 8 minutes ago (between 5m EPHEMERAL_SIG_MAX_AGE_MS and 10m TTL) must still
+        // approve cleanly via pair_code_retention_window_ms(), while default 5m verification rejects it.
+        let eight_minutes_ago = now_millis().saturating_sub(8 * 60 * 1000);
+        let pair_code_8m = worker
+            .discovery_session()
+            .expect("discovery session active")
+            .pair_code;
+        let payload_8m = crate::remote_invoke::types::build_ephemeral_signature_payload_v2(
+            &pair_code_binding_context(&pair_code_8m),
+            &caller_fp,
+            &caller_eph,
+            eight_minutes_ago,
+        );
+        let sig_8m_b64 = base64::engine::general_purpose::STANDARD
+            .encode(caller_pop_kp.sign(payload_8m.as_bytes()).as_ref());
+        let wire_sig_8m =
+            crate::remote_invoke::types::encode_ephemeral_sig_v2(eight_minutes_ago, &sig_8m_b64);
+        assert!(
+            verify_caller_ephemeral_sig_v2(
+                &caller_pub_b64,
+                &caller_eph,
+                &wire_sig_8m,
+                &[pair_code_binding_context(&pair_code_8m)],
+                now_millis(),
+            )
+            .is_err(),
+            "default 5-minute ssh_connect verification must continue rejecting 8-minute-old sigs"
+        );
+        worker.pending_pairings.write().insert(
+            "pair-8m-window".to_string(),
+            TimestampedPairing {
+                request: PairingRequest {
+                    pairing_id: "pair-8m-window".to_string(),
+                    caller_info: CallerInfo {
+                        fingerprint: "fp-ignored".to_string(),
+                        caller_pubkey: Some(caller_pub_b64.clone()),
+                        display_name: Some("Delayed Approver".to_string()),
+                        caller_ephemeral_sig: Some(wire_sig_8m.clone()),
+                        ..Default::default()
+                    },
+                    caller_pubkey: caller_pub_b64.clone(),
+                    command_summary: CommandSummary::default(),
+                    command: RemoteCommand::default(),
+                    caller_ephemeral_pub: Some(caller_eph.clone()),
+                    client_ephemeral_pub: None,
+                    expires_at: Some(eight_minutes_ago + 600_000),
+                },
+                received_at: eight_minutes_ago,
+                caller_ephemeral_sig: Some(wire_sig_8m),
+                pair_code_snapshot: Some(pair_code_8m.clone()),
+            },
+        );
+        worker
+            .approve_pairing(
+                "pair-8m-window",
+                GrantMode::Once,
+                Some(GrantScope::RemoteQuery),
+                Some(FileAccessScope::None),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("approve pairing within 6-9 minute window");
+
+        // Pairing signed beyond the 10-minute retention window (10m + 5s ago) must still be rejected.
+        let expired_sig_ts = now_millis().saturating_sub(605 * 1000);
+        let payload_expired = crate::remote_invoke::types::build_ephemeral_signature_payload_v2(
+            &pair_code_binding_context(&pair_code_8m),
+            &caller_fp,
+            &caller_eph,
+            expired_sig_ts,
+        );
+        let sig_expired_b64 = base64::engine::general_purpose::STANDARD
+            .encode(caller_pop_kp.sign(payload_expired.as_bytes()).as_ref());
+        let wire_sig_expired =
+            crate::remote_invoke::types::encode_ephemeral_sig_v2(expired_sig_ts, &sig_expired_b64);
+        worker.pending_pairings.write().insert(
+            "pair-over-10m".to_string(),
+            TimestampedPairing {
+                request: PairingRequest {
+                    pairing_id: "pair-over-10m".to_string(),
+                    caller_info: CallerInfo {
+                        fingerprint: "fp-ignored".to_string(),
+                        caller_pubkey: Some(caller_pub_b64.clone()),
+                        display_name: Some("Expired Approver".to_string()),
+                        caller_ephemeral_sig: Some(wire_sig_expired.clone()),
+                        ..Default::default()
+                    },
+                    caller_pubkey: caller_pub_b64,
+                    command_summary: CommandSummary::default(),
+                    command: RemoteCommand::default(),
+                    caller_ephemeral_pub: Some(caller_eph.clone()),
+                    client_ephemeral_pub: None,
+                    expires_at: Some(now_millis() + 60_000),
+                },
+                received_at: now_millis(),
+                caller_ephemeral_sig: Some(wire_sig_expired),
+                pair_code_snapshot: Some(pair_code_8m),
+            },
+        );
+        let expired_err = worker
+            .approve_pairing(
+                "pair-over-10m",
+                GrantMode::Once,
+                Some(GrantScope::RemoteQuery),
+                Some(FileAccessScope::None),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect_err("pairing signature older than 10-minute retention window must be rejected");
+        assert!(expired_err
+            .to_string()
+            .contains("outside the allowed freshness window"));
+
         relay_task.abort();
     }
 
