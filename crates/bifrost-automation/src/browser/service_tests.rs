@@ -864,6 +864,14 @@ async fn browser_service_p0_p1_navigation_oopif_shadow_content_actionability_dow
                                 })
                             }
                         }
+                        "DOM.getFrameOwner" => {
+                            let fid = params.get("frameId").and_then(Value::as_str).unwrap_or("");
+                            if matches!(fid, "oopif-99" | "oopif-axerr") {
+                                json!({ "id": id, "result": { "backendNodeId": 500 } })
+                            } else {
+                                json!({ "id": id, "error": { "code": -32000, "message": "No frame with given id found" } })
+                            }
+                        }
                         "DOM.getBoxModel" => json!({
                             "id": id,
                             "result": { "model": { "border": [10, 20, 110, 20, 110, 60, 10, 60], "content": [10, 20, 110, 20, 110, 60, 10, 60] } }

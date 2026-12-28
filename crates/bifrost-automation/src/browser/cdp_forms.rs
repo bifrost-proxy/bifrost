@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use crate::browser::cdp::CdpSession;
 use crate::config::{AutomationError, Result};
 
-const MODERN_SET_VALUE_JS: &str = r#"function(v) {
+pub(crate) const MODERN_SET_VALUE_JS: &str = r#"function(v) {
   const el = (this && this.nodeType === 3) ? this.parentElement : this;
   if (!el) throw new Error('target element is null');
   if (el.disabled || el.readOnly || el.matches(':disabled,[aria-readonly=true],[aria-disabled=true]'))
@@ -15,20 +15,74 @@ const MODERN_SET_VALUE_JS: &str = r#"function(v) {
     throw new Error('target is not editable');
   const doc = el.ownerDocument || document;
   const win = (doc && doc.defaultView) || window;
-  if (typeof el.scrollIntoView === 'function') el.scrollIntoView({ block: 'center', inline: 'center' });
+  const dispatchInputEvent = (target, eventType, inputType, data, cancelable, targetRange) => {
+    const Ctor = win.InputEvent || (typeof InputEvent !== 'undefined' ? InputEvent : null);
+    if (Ctor) {
+      try {
+        const init = {
+          bubbles: true,
+          composed: true,
+          cancelable: Boolean(cancelable),
+          inputType,
+          data,
+        };
+        if (targetRange && typeof StaticRange !== 'undefined') {
+          try { init.targetRanges = [new StaticRange(targetRange)]; } catch (_) {}
+        }
+        const ev = new Ctor(eventType, init);
+        target.dispatchEvent(ev);
+        return ev;
+      } catch (_) {}
+    }
+    const fallback = new (win.Event || Event)(eventType, {
+      bubbles: true,
+      composed: true,
+      cancelable: Boolean(cancelable),
+    });
+    target.dispatchEvent(fallback);
+    return fallback;
+  };
+  if (typeof el.scrollIntoView === 'function') {
+    const r = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null;
+    const vw = win && typeof win.innerWidth === 'number' ? win.innerWidth : 0;
+    const vh = win && typeof win.innerHeight === 'number' ? win.innerHeight : 0;
+    const inView = Boolean(r && r.width > 0 && r.height > 0 && vw > 0 && vh > 0 && r.left >= 0 && r.top >= 0 && r.right <= vw && r.bottom <= vh);
+    if (!inView) el.scrollIntoView({ block: 'center', inline: 'center' });
+  }
   if (typeof el.focus === 'function') el.focus();
+  const inputType = v === '' ? 'deleteContentBackward' : 'insertText';
+  const inputData = v === '' ? null : v;
   if (el.isContentEditable) {
     const sel = win.getSelection ? win.getSelection() : null;
-    if (sel && doc.createRange) { const r = doc.createRange(); r.selectNodeContents(el); sel.removeAllRanges(); sel.addRange(r); }
+    let selectedRange = null;
+    if (sel && doc.createRange) {
+      const r = doc.createRange();
+      r.selectNodeContents(el);
+      sel.removeAllRanges();
+      sel.addRange(r);
+      selectedRange = r;
+    }
+    const readText = () => (el.textContent ?? '');
     let ok = false;
-    try { ok = doc.execCommand('insertText', false, v); } catch (_) {}
+    try {
+      ok = v === ''
+        ? doc.execCommand('delete', false)
+        : doc.execCommand('insertText', false, v);
+    } catch (_) {}
+    if (!ok && readText() === v) {
+      ok = true;
+    }
     if (!ok) {
-      el.textContent = v;
-      try { el.dispatchEvent(new (win.InputEvent || InputEvent)('input', { bubbles: true, composed: true, data: v, inputType: 'insertText' })); }
-      catch (_) { el.dispatchEvent(new (win.Event || Event)('input', { bubbles: true, composed: true })); }
+      const beforeEv = dispatchInputEvent(el, 'beforeinput', inputType, inputData, true, selectedRange);
+      if (beforeEv.defaultPrevented || readText() === v) {
+        ok = true;
+      }
+    }
+    if (!ok) {
+      return { kind: 'contenteditable', needs_cdp_insert: true, value: readText() };
     }
     el.dispatchEvent(new (win.Event || Event)('change', { bubbles: true, composed: true }));
-    return { kind: 'contenteditable', value: el.textContent ?? '' };
+    return { kind: 'contenteditable', value: readText() };
   }
   const tag = (el.tagName || '').toUpperCase();
   if (tag === 'SELECT') {
@@ -43,7 +97,7 @@ const MODERN_SET_VALUE_JS: &str = r#"function(v) {
   const proto = tag === 'TEXTAREA' ? win.HTMLTextAreaElement?.prototype : tag === 'INPUT' ? win.HTMLInputElement?.prototype : null;
   const desc = proto ? Object.getOwnPropertyDescriptor(proto, 'value') : null;
   if (desc && typeof desc.set === 'function') desc.set.call(el, v); else el.value = v;
-  el.dispatchEvent(new (win.Event || Event)('input', { bubbles: true, composed: true }));
+  dispatchInputEvent(el, 'input', inputType, inputData, false, null);
   el.dispatchEvent(new (win.Event || Event)('change', { bubbles: true, composed: true }));
   return { kind: tag === 'TEXTAREA' ? 'textarea' : tag === 'INPUT' ? 'input' : 'generic', value: el.value };
 }"#;
@@ -296,10 +350,49 @@ impl CdpSession {
                 exc,
             ));
         }
-        Ok(res
+        let mut out = res
             .pointer("/result/value")
             .cloned()
-            .unwrap_or_else(|| json!({ "kind": "unknown" })))
+            .unwrap_or_else(|| json!({ "kind": "unknown" }));
+        if out.get("needs_cdp_insert").and_then(Value::as_bool) == Some(true) {
+            if value.is_empty() {
+                self.send_scoped_command(
+                    oopif_session_id,
+                    "Input.dispatchKeyEvent",
+                    json!({
+                        "type": "keyDown",
+                        "key": "Backspace",
+                        "code": "Backspace",
+                        "windowsVirtualKeyCode": 8
+                    }),
+                )
+                .await?;
+                self.send_scoped_command(
+                    oopif_session_id,
+                    "Input.dispatchKeyEvent",
+                    json!({
+                        "type": "keyUp",
+                        "key": "Backspace",
+                        "code": "Backspace",
+                        "windowsVirtualKeyCode": 8
+                    }),
+                )
+                .await?;
+            } else {
+                self.send_scoped_command(
+                    oopif_session_id,
+                    "Input.insertText",
+                    json!({ "text": value }),
+                )
+                .await?;
+            }
+            if let Some(obj) = out.as_object_mut() {
+                obj.remove("needs_cdp_insert");
+                obj.insert("method".to_string(), json!("cdp_insert_text"));
+                obj.insert("value".to_string(), json!(value));
+            }
+        }
+        Ok(out)
     }
 
     pub async fn select_option(

@@ -233,22 +233,47 @@ impl CdpSession {
             interval_ms.clamp(20, 5_000)
         };
 
+        const NETWORK_IDLE_QUIET_MS: u64 = 500;
+        const STALE_INFLIGHT_MAX_AGE: Duration = Duration::from_secs(120);
+
+        let mut network_temporarily_enabled = false;
+        if network_idle {
+            let network_already_enabled =
+                self.domains_enabled() && !self.disabled_domains.iter().any(|d| d == "Network");
+            if !network_already_enabled
+                && self.send_command("Network.enable", json!({})).await.is_ok()
+            {
+                network_temporarily_enabled = true;
+            }
+            let initial_drain = if self.is_extension_transport() {
+                Duration::ZERO
+            } else {
+                Duration::from_millis(10)
+            };
+            let _ = self.drain_events(initial_drain).await;
+            self.prune_stale_network_inflight(STALE_INFLIGHT_MAX_AGE);
+        }
+
         let start = Instant::now();
         let deadline = start + Duration::from_millis(clamped_timeout);
-        let mut last_resource_count: Option<u64> = None;
-        let mut stable_ticks: u32 = 0;
+        let quiet_window =
+            Duration::from_millis(NETWORK_IDLE_QUIET_MS.min((clamped_timeout / 2).max(100)));
+        let mut idle_since: Option<Instant> = None;
         let mut last_sel_found = false;
         let mut last_sel_visible = false;
         let mut last_ready_state: Option<String> = None;
 
-        loop {
+        let outcome: Result<Value> = loop {
             let mut sel_ok = true;
             if let Some(selector_str) = sel {
                 let sel_json = serde_json::to_string(selector_str)?;
                 let expr = format!(
                     "(() => {{ {DEEP_QUERY_SELECTOR_JS} return ({WAIT_FOR_SELECTOR_VISIBLE_JS})({sel_json}); }})()"
                 );
-                let val = self.eval_js(&expr).await?;
+                let val = match self.eval_js(&expr).await {
+                    Ok(v) => v,
+                    Err(e) => break Err(e),
+                };
                 if let Some(b) = val.as_bool() {
                     last_sel_found = b;
                     last_sel_visible = b;
@@ -266,35 +291,61 @@ impl CdpSession {
                     let expr = format!(
                         "Boolean(document.body && ((document.body.innerText || document.body.textContent || '').includes({needle_json})))"
                     );
-                    text_ok = self.eval_js(&expr).await?.as_bool() == Some(true);
+                    text_ok = match self.eval_js(&expr).await {
+                        Ok(v) => v.as_bool() == Some(true),
+                        Err(e) => break Err(e),
+                    };
                 }
             }
             let mut idle_ok = true;
             if sel_ok && text_ok && network_idle {
-                let val = self
-                    .eval_js("(() => ({ ready: document.readyState === 'complete', readyState: document.readyState || '', count: (window.performance && performance.getEntriesByType) ? performance.getEntriesByType('resource').length : 0 }))()")
-                    .await?;
+                if self.is_extension_transport() {
+                    let _ = self.drain_events(Duration::ZERO).await;
+                } else {
+                    let drain_step = deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(20));
+                    if let Err(e) = self.drain_events(drain_step).await {
+                        break Err(e);
+                    }
+                }
+                self.prune_stale_network_inflight(STALE_INFLIGHT_MAX_AGE);
+
+                let val = match self
+                    .eval_js(
+                        "(() => ({ ready: document.readyState === 'complete', readyState: document.readyState || '' }))()",
+                    )
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(e) => break Err(e),
+                };
                 let ready = val.get("ready").and_then(Value::as_bool).unwrap_or(true);
                 if let Some(rs) = val.get("readyState").and_then(Value::as_str) {
                     last_ready_state = Some(rs.to_string());
                 }
-                let count = val.get("count").and_then(Value::as_u64).unwrap_or(0);
-                if ready {
-                    if last_resource_count == Some(count) {
-                        stable_ticks += 1;
-                    } else {
-                        last_resource_count = Some(count);
-                        stable_ticks = 0;
+                let in_flight = self.in_flight_request_count();
+                let last_activity = self.last_network_activity();
+                if ready && in_flight == 0 {
+                    if let Some(act) = last_activity {
+                        if idle_since.is_some_and(|since| act > since) {
+                            idle_since = Some(act);
+                        }
                     }
-                    idle_ok = stable_ticks >= 1;
+                    let since = *idle_since.get_or_insert_with(|| {
+                        last_activity
+                            .filter(|&a| a >= start)
+                            .unwrap_or_else(Instant::now)
+                    });
+                    idle_ok = since.elapsed() >= quiet_window;
                 } else {
-                    stable_ticks = 0;
+                    idle_since = None;
                     idle_ok = false;
                 }
             }
 
             if sel_ok && text_ok && idle_ok {
-                return Ok(json!({
+                break Ok(json!({
                     "matched": true,
                     "elapsed_ms": start.elapsed().as_millis() as u64,
                     "selector": sel,
@@ -318,6 +369,10 @@ impl CdpSession {
                 }
                 if network_idle {
                     details.insert("network_idle".to_string(), json!(true));
+                    details.insert(
+                        "in_flight_requests".to_string(),
+                        json!(self.in_flight_request_count()),
+                    );
                 }
                 if let Some((u, title, rs)) = summary {
                     details.insert("url".to_string(), json!(u));
@@ -335,10 +390,12 @@ impl CdpSession {
                     "A JS dialog is blocking the page; call `browser handle-dialog` first."
                 } else if sel.is_some() && last_sel_found && !last_sel_visible {
                     "Selector exists in DOM but is hidden (display:none/visibility:hidden/zero size); expand/reveal it or inspect `browser state`."
+                } else if network_idle && self.in_flight_request_count() > 0 {
+                    "In-flight network requests did not settle before timeout; inspect pending API calls or increase `timeout_ms`."
                 } else {
                     "Call `browser state` to inspect current DOM/URL or increase `timeout_ms`."
                 };
-                return Err(AutomationError::coded(
+                break Err(AutomationError::coded(
                     "WAIT_TIMEOUT",
                     "timeout",
                     format!(
@@ -349,7 +406,28 @@ impl CdpSession {
                     Some(Value::Object(details)),
                 ));
             }
-            tokio::time::sleep((deadline - now).min(Duration::from_millis(clamped_interval))).await;
+            let sleep_cap = if network_idle && !self.is_extension_transport() {
+                Duration::from_millis(clamped_interval).min(Duration::from_millis(50))
+            } else {
+                Duration::from_millis(clamped_interval)
+            };
+            let step = (deadline - now).min(sleep_cap);
+            if network_idle && !self.is_extension_transport() {
+                if let Err(e) = self.drain_events(step).await {
+                    break Err(e);
+                }
+            } else {
+                tokio::time::sleep(step).await;
+            }
+        };
+
+        if network_temporarily_enabled && !self.is_broken() {
+            let _ = self.send_command("Network.disable", json!({})).await;
+            self.clear_network_inflight();
+        } else if network_idle {
+            self.prune_stale_network_inflight(STALE_INFLIGHT_MAX_AGE);
         }
+
+        outcome
     }
 }

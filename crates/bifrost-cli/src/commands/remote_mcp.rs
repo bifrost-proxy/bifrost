@@ -1,12 +1,24 @@
+use std::collections::HashMap;
 use std::future::Future;
-use std::io::{self, BufRead, Write};
+use std::io::{BufRead, Write};
 use std::pin::Pin;
 
 use bifrost_automation::policy::AutomationScope;
 use bifrost_automation::AutomationManager;
 use bifrost_core::{BifrostError, Result};
 use clap::Args;
+use futures::stream::{FuturesUnordered, StreamExt};
 use serde_json::{json, Value};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::oneshot;
+
+#[path = "remote_mcp_payload.rs"]
+mod payload;
+
+pub use payload::MAX_MCP_TEXT_BYTES;
+#[cfg(test)]
+pub(crate) use payload::{enforce_mcp_image_budget_with_cap, MAX_MCP_INLINE_IMAGE_BYTES};
+pub(crate) use payload::{format_mcp_tool_content_with_pdf, truncate_mcp_text_block};
 
 use crate::commands::remote::{
     execute_remote_automation_json, list_paired_remote_devices, lookup_saved_connection_relay_url,
@@ -98,6 +110,84 @@ fn map_remote_mcp_err(err: BifrostError) -> String {
     err.to_string()
 }
 
+pub(crate) fn select_preferred_remote_repl_kind(op: &str, args: &Value) -> CommandKind {
+    if op == "repl" {
+        if let Some(code) = args.get("code").and_then(Value::as_str) {
+            let uses_computer = code.contains("computer.") || code.contains("computer[");
+            let uses_browser = code.contains("browser.") || code.contains("browser[");
+            if uses_computer && !uses_browser {
+                return CommandKind::ComputerUse;
+            }
+        }
+    }
+    CommandKind::BrowserUse
+}
+
+pub(crate) fn is_remote_repl_kind_scope_denied(err_msg: &str) -> bool {
+    let lower = err_msg.to_ascii_lowercase();
+    lower.contains("grant_scope_mismatch")
+        || lower.contains("does not allow command kind")
+        || lower.contains("browser use is disabled")
+        || lower.contains("computer use is disabled")
+        || (lower.contains("policy_denied")
+            && (lower.contains("browser_use")
+                || lower.contains("browser use")
+                || lower.contains("computer_use")
+                || lower.contains("computer use")))
+}
+
+pub(crate) async fn execute_with_repl_kind_fallback<F, Fut>(
+    preferred: CommandKind,
+    mut run: F,
+) -> std::result::Result<Value, String>
+where
+    F: FnMut(CommandKind) -> Fut,
+    Fut: Future<Output = std::result::Result<Value, BifrostError>>,
+{
+    match run(preferred).await {
+        Ok(val) => Ok(val),
+        Err(first_err) => {
+            let first_msg = map_remote_mcp_err(first_err);
+            if is_remote_repl_kind_scope_denied(&first_msg) {
+                let fallback = match preferred {
+                    CommandKind::BrowserUse => CommandKind::ComputerUse,
+                    _ => CommandKind::BrowserUse,
+                };
+                match run(fallback).await {
+                    Ok(val) => Ok(val),
+                    Err(second_err) => Err(map_remote_mcp_err(second_err)),
+                }
+            } else {
+                Err(first_msg)
+            }
+        }
+    }
+}
+
+pub(crate) fn prepare_remote_browser_args(op: &str, args: &Value) -> Value {
+    if op == "print_pdf" && args.get("output").is_some() {
+        let mut cloned = args.clone();
+        if let Some(obj) = cloned.as_object_mut() {
+            obj.remove("output");
+        }
+        cloned
+    } else {
+        args.clone()
+    }
+}
+
+async fn execute_remote_repl_routed(
+    opts: &RemoteOptions,
+    op: &str,
+    args: &Value,
+) -> std::result::Result<Value, String> {
+    let preferred = select_preferred_remote_repl_kind(op, args);
+    execute_with_repl_kind_fallback(preferred, |kind| {
+        execute_remote_automation_json(opts, kind, op, args)
+    })
+    .await
+}
+
 impl McpExecutor for LocalMcpExecutor {
     fn execute_computer<'a>(&'a self, op: &'a str, args: &'a Value) -> McpExecFuture<'a> {
         let res = self
@@ -165,26 +255,19 @@ impl McpExecutor for RemoteMcpExecutor {
 
     fn execute_browser<'a>(&'a self, op: &'a str, args: &'a Value) -> McpExecFuture<'a> {
         Box::pin(async move {
-            execute_remote_automation_json(&self.0, CommandKind::BrowserUse, op, args)
+            let forwarded = prepare_remote_browser_args(op, args);
+            execute_remote_automation_json(&self.0, CommandKind::BrowserUse, op, &forwarded)
                 .await
                 .map_err(map_remote_mcp_err)
         })
     }
 
     fn execute_repl<'a>(&'a self, args: &'a Value) -> McpExecFuture<'a> {
-        Box::pin(async move {
-            execute_remote_automation_json(&self.0, CommandKind::BrowserUse, "repl", args)
-                .await
-                .map_err(map_remote_mcp_err)
-        })
+        Box::pin(async move { execute_remote_repl_routed(&self.0, "repl", args).await })
     }
 
     fn execute_repl_docs<'a>(&'a self, args: &'a Value) -> McpExecFuture<'a> {
-        Box::pin(async move {
-            execute_remote_automation_json(&self.0, CommandKind::BrowserUse, "repl_docs", args)
-                .await
-                .map_err(map_remote_mcp_err)
-        })
+        Box::pin(async move { execute_remote_repl_routed(&self.0, "repl_docs", args).await })
     }
 }
 
@@ -305,7 +388,8 @@ impl McpExecutor for UnifiedMcpExecutor {
     ) -> McpExecFuture<'a> {
         if let Some(remote) = self.resolve_remote_for_device(device) {
             Box::pin(async move {
-                execute_remote_automation_json(&remote, CommandKind::BrowserUse, op, args)
+                let forwarded = prepare_remote_browser_args(op, args);
+                execute_remote_automation_json(&remote, CommandKind::BrowserUse, op, &forwarded)
                     .await
                     .map_err(map_remote_mcp_err)
             })
@@ -320,11 +404,7 @@ impl McpExecutor for UnifiedMcpExecutor {
         args: &'a Value,
     ) -> McpExecFuture<'a> {
         if let Some(remote) = self.resolve_remote_for_device(device) {
-            Box::pin(async move {
-                execute_remote_automation_json(&remote, CommandKind::BrowserUse, "repl", args)
-                    .await
-                    .map_err(map_remote_mcp_err)
-            })
+            Box::pin(async move { execute_remote_repl_routed(&remote, "repl", args).await })
         } else {
             self.local.execute_repl(args)
         }
@@ -336,11 +416,7 @@ impl McpExecutor for UnifiedMcpExecutor {
         args: &'a Value,
     ) -> McpExecFuture<'a> {
         if let Some(remote) = self.resolve_remote_for_device(device) {
-            Box::pin(async move {
-                execute_remote_automation_json(&remote, CommandKind::BrowserUse, "repl_docs", args)
-                    .await
-                    .map_err(map_remote_mcp_err)
-            })
+            Box::pin(async move { execute_remote_repl_routed(&remote, "repl_docs", args).await })
         } else {
             self.local.execute_repl_docs(args)
         }
@@ -485,7 +561,26 @@ fn build_tool_schemas(specs: &[ToolSpec<'_>]) -> Vec<Value> {
         .map(|(name, desc, req, fields, enums)| {
             let mut map = serde_json::Map::new();
             for (k, ty) in *fields {
-                let schema = if let Some(item_ty) = ty.strip_prefix("array:") {
+                let schema = if *ty == "array:batch_step" {
+                    json!({
+                        "type": "array",
+                        "description": "Ordered list of step objects, each with required 'command' (operation name without prefix, e.g. 'navigate', 'hover', 'click', 'eval') and optional 'args' object.",
+                        "items": {
+                            "type": "object",
+                            "required": ["command"],
+                            "properties": {
+                                "command": {
+                                    "type": "string",
+                                    "description": "Operation name without prefix (e.g. 'navigate', 'hover', 'click', 'eval')."
+                                },
+                                "args": {
+                                    "type": "object",
+                                    "description": "Optional arguments object for the command."
+                                }
+                            }
+                        }
+                    })
+                } else if let Some(item_ty) = ty.strip_prefix("array:") {
                     json!({ "type": "array", "items": { "type": item_ty } })
                 } else {
                     json!({ "type": ty })
@@ -550,7 +645,7 @@ fn computer_mcp_tools_schema() -> Vec<Value> {
         ("computer_clipboard_get", "Read current desktop clipboard contents (plain text + types by default; pass include_rich=true for HTML/Markdown).", &[], &[("include_rich", "boolean"), ("max_chars", "integer")], &[]),
         ("computer_clipboard_set", "Write plain text (and optional HTML/Markdown) to the desktop clipboard.", &["text"], &[("text", "string"), ("html", "string"), ("markdown", "string")], &[]),
         ("computer_paste", "Paste plain text, HTML, or Markdown via clipboard while preserving previous multi-type clipboard contents.", &["text"], &[("text", "string"), ("app", "string"), ("html", "string"), ("markdown", "string")], &[]),
-        ("computer_batch", "Execute multiple Computer Use operations sequentially in a single round trip.", &["steps"], &[("steps", "array:object"), ("stop_on_error", "boolean")], &[]),
+        ("computer_batch", "Execute multiple Computer Use operations sequentially in a single round trip.", &["steps"], &[("steps", "array:batch_step"), ("stop_on_error", "boolean")], &[]),
         ("computer_approve_app", "Approve an application name or bundle ID for Computer Use (mode: session or always).", &["app"], &[("app", "string")], &[("mode", APPROVE_MODE)]),
         ("computer_deny_app", "Persistently deny an application name or bundle ID for Computer Use.", &["app"], &[("app", "string")], &[]),
         ("computer_clear_app_approval", "Clear any saved or session approval/denial decision for an application name or bundle ID.", &["app"], &[("app", "string")], &[]),
@@ -571,13 +666,13 @@ fn browser_mcp_tools_schema() -> Vec<Value> {
 
     build_tool_schemas(&[
         ("browser_status", "Check Browser Use CDP connectivity, installed Chromium browsers, and open tab count.", &[], &[("verbose", "boolean")], &[]),
-        ("browser_launch", "Launch or attach to the Bifrost-managed persistent Chromium browser profile.", &[], &[("url", "string")], &[]),
+        ("browser_launch", "Launch or attach to the Bifrost-managed persistent Chromium browser profile.", &[], &[("url", "string"), ("proxy_port", "integer")], &[]),
         ("browser_tabs", "List open browser page tabs, optionally filtered to tabs claimed by the current session.", &[], &[("claimed_only", "boolean")], &[]),
         ("browser_profiles", "Discover local Chromium browser profiles available on the machine.", &[], &[], &[]),
         ("browser_claim_tab", "Claim ownership of a browser tab for the current automation session.", &["tab_id"], &[("tab_id", "string")], &[]),
         ("browser_release_tab", "Release a previously claimed browser tab.", &["tab_id"], &[("tab_id", "string")], &[]),
         ("browser_finalize_tabs", "Close temporary tabs and release claimed user tabs without closing them.", &[], &[], &[]),
-        ("browser_open_tab", "Open a new browser tab at a URL.", &[], &[("url", "string")], &[]),
+        ("browser_open_tab", "Open a new browser tab at a URL (background by default; pass active=true to focus it).", &[], &[("url", "string"), ("active", "boolean")], &[]),
         ("browser_close_tab", "Close a browser tab by tab_id.", &["tab_id"], &[("tab_id", "string")], &[]),
         ("browser_activate_tab", "Bring an open browser tab to the foreground by tab_id.", &["tab_id"], &[("tab_id", "string")], &[]),
         ("browser_navigate", "Navigate a browser tab to a URL and optionally wait for load/domcontentloaded.", &["url"], &[("url", "string"), ("tab_id", "string"), ("timeout_ms", "integer")], &[("wait_until", WAIT_UNTIL)]),
@@ -608,94 +703,15 @@ fn browser_mcp_tools_schema() -> Vec<Value> {
         ("browser_press_key", "Dispatch a key chord (e.g. Return, Tab, Super+a) to a tab.", &["key"], &[("key", "string"), ("tab_id", "string"), ("element_index", "integer"), ("selector", "string")], &[]),
         ("browser_scroll", "Scroll a browser tab.", &[], &[("amount", "number"), ("tab_id", "string"), ("element_index", "integer"), ("selector", "string"), ("x", "number"), ("y", "number")], &[("direction", DIR)]),
         ("browser_eval", "Evaluate JavaScript inside the browser tab.", &["expression"], &[("expression", "string"), ("tab_id", "string")], &[]),
-        ("browser_batch", "Execute multiple Browser Use operations sequentially in a single round trip.", &["steps"], &[("steps", "array:object"), ("stop_on_error", "boolean"), ("tab_id", "string")], &[]),
+        ("browser_batch", "Execute multiple Browser Use operations sequentially in a single round trip.", &["steps"], &[("steps", "array:batch_step"), ("stop_on_error", "boolean"), ("tab_id", "string")], &[]),
         ("browser_cdp", "Send a raw Chrome DevTools Protocol command to the tab.", &["method"], &[("method", "string"), ("params", "object"), ("tab_id", "string")], &[]),
     ])
 }
 
-pub const MAX_MCP_TEXT_BYTES: usize = 32_768;
-
-fn truncate_mcp_text_block(text: String) -> String {
-    if text.len() <= MAX_MCP_TEXT_BYTES {
-        return text;
-    }
-    let total_bytes = text.len();
-    let head_budget = 24_576usize.min(total_bytes);
-    let tail_budget = 6_144usize.min(total_bytes.saturating_sub(head_budget));
-    let mut head_end = head_budget;
-    while head_end > 0 && !text.is_char_boundary(head_end) {
-        head_end -= 1;
-    }
-    let mut tail_start = total_bytes.saturating_sub(tail_budget);
-    while tail_start < total_bytes && !text.is_char_boundary(tail_start) {
-        tail_start += 1;
-    }
-    let omitted = tail_start.saturating_sub(head_end);
-    format!(
-        "{}\n...[truncated {omitted} of {total_bytes} bytes; pass --query/--selector/--max-chars or output path to avoid truncation]...\n{}",
-        &text[..head_end],
-        &text[tail_start..]
-    )
-}
-
-fn offload_mcp_pdf_artifact(
-    obj: &mut serde_json::Map<String, Value>,
-    output_path: Option<&str>,
-    inline_base64: bool,
-) {
-    if inline_base64 {
-        return;
-    }
-    let is_pdf = obj
-        .get("mime_type")
-        .and_then(Value::as_str)
-        .is_some_and(|m| m.eq_ignore_ascii_case("application/pdf"));
-    if !is_pdf {
-        return;
-    }
-    let Some(b64) = obj
-        .get("data_base64")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-    else {
-        return;
-    };
-    use base64::Engine as _;
-    let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) else {
-        return;
-    };
-    let dest = match output_path.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(p) => std::path::PathBuf::from(p),
-        None => std::env::temp_dir().join(format!("bifrost-pdf-{}.pdf", uuid::Uuid::new_v4())),
-    };
-    if let Some(parent) = dest.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    match std::fs::write(&dest, &raw) {
-        Ok(()) => {
-            obj.remove("data_base64");
-            obj.insert("saved_to".to_string(), json!(dest.display().to_string()));
-            obj.insert("byte_length".to_string(), json!(raw.len()));
-        }
-        Err(e) => {
-            obj.remove("data_base64");
-            obj.insert("byte_length".to_string(), json!(raw.len()));
-            obj.insert(
-                "offload_error".to_string(),
-                json!(format!(
-                    "failed to write PDF to '{}': {e}; pass a writable `output` path or `inline_base64: true`",
-                    dest.display()
-                )),
-            );
-        }
-    }
-}
-
 /// Converts a tool JSON payload into MCP `content` blocks, lifting embedded base64
-/// image screenshots (top-level `data_base64`, `screenshot.data_base64`, and
-/// `images[].data_base64` emitted by `emitImage()` in the JS REPL) into native MCP
-/// `image` blocks, offloading PDF base64 payloads to disk, and enforcing compact JSON
-/// with a global 32 KiB text cap so multimodal models stay within token budgets.
+/// image screenshots into native MCP `image` blocks (capped at 2 MiB total), offloading
+/// PDF base64 payloads (top-level and nested REPL `value`) to disk, and enforcing compact
+/// valid-JSON truncation at 32 KiB so multimodal models stay within token budgets.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn format_mcp_tool_content(value: Value) -> Vec<Value> {
     format_mcp_tool_content_with_pdf(value, false, None, false)
@@ -704,99 +720,6 @@ pub fn format_mcp_tool_content(value: Value) -> Vec<Value> {
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn format_mcp_tool_content_with_options(value: Value, keep_snapshot: bool) -> Vec<Value> {
     format_mcp_tool_content_with_pdf(value, keep_snapshot, None, false)
-}
-
-pub(crate) fn format_mcp_tool_content_with_pdf(
-    mut value: Value,
-    keep_snapshot: bool,
-    pdf_output_path: Option<&str>,
-    pdf_inline_base64: bool,
-) -> Vec<Value> {
-    let mut blocks = Vec::new();
-    let mut images: Vec<(String, String)> = Vec::new();
-
-    if let Some(obj) = value.as_object_mut() {
-        offload_mcp_pdf_artifact(obj, pdf_output_path, pdf_inline_base64);
-        let top_is_image = obj
-            .get("mime_type")
-            .and_then(Value::as_str)
-            .map(|m| m.starts_with("image/"))
-            .unwrap_or(true);
-        if top_is_image && obj.get("data_base64").and_then(Value::as_str).is_some() {
-            if let Some(b64) = obj
-                .remove("data_base64")
-                .and_then(|v| v.as_str().map(str::to_string))
-            {
-                let mime = obj
-                    .get("mime_type")
-                    .and_then(Value::as_str)
-                    .unwrap_or("image/png")
-                    .to_string();
-                images.push((mime, b64));
-            }
-        } else if let Some(shot) = obj.get_mut("screenshot").and_then(Value::as_object_mut) {
-            if let Some(b64) = shot
-                .remove("data_base64")
-                .and_then(|v| v.as_str().map(str::to_string))
-            {
-                let mime = shot
-                    .get("mime_type")
-                    .and_then(Value::as_str)
-                    .unwrap_or("image/png")
-                    .to_string();
-                images.push((mime, b64));
-            }
-        }
-        if let Some(arr) = obj.get_mut("images").and_then(Value::as_array_mut) {
-            for item in arr.iter_mut() {
-                if let Some(img_obj) = item.as_object_mut() {
-                    let is_img = img_obj
-                        .get("mime_type")
-                        .and_then(Value::as_str)
-                        .map(|m| m.starts_with("image/"))
-                        .unwrap_or(true);
-                    if is_img && img_obj.get("data_base64").and_then(Value::as_str).is_some() {
-                        if let Some(b64) = img_obj
-                            .remove("data_base64")
-                            .and_then(|v| v.as_str().map(str::to_string))
-                        {
-                            let mime = img_obj
-                                .get("mime_type")
-                                .and_then(Value::as_str)
-                                .unwrap_or("image/png")
-                                .to_string();
-                            images.push((mime, b64));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let lifted_ax_text = value
-        .as_object_mut()
-        .and_then(|obj| obj.remove("ax_text"))
-        .and_then(|v| v.as_str().map(str::to_string));
-    if let Some(ax_text) = lifted_ax_text {
-        if !keep_snapshot {
-            if let Some(obj) = value.as_object_mut() {
-                obj.remove("snapshot");
-            }
-        }
-        blocks.push(json!({ "type": "text", "text": truncate_mcp_text_block(ax_text) }));
-    }
-
-    let summary = serde_json::to_string(&value).unwrap_or_else(|_| "{}".to_string());
-    blocks.push(json!({ "type": "text", "text": truncate_mcp_text_block(summary) }));
-
-    for (mime, data) in images {
-        blocks.push(json!({
-            "type": "image",
-            "data": data,
-            "mimeType": mime
-        }));
-    }
-    blocks
 }
 
 pub(crate) fn extract_device_override(arguments: &mut Value) -> Option<String> {
@@ -1021,6 +944,139 @@ pub async fn handle_mcp_request_with_mode(
     }
 }
 
+pub(crate) fn mcp_request_id_key(id: &Value) -> String {
+    match id {
+        Value::String(s) => format!("s:{s}"),
+        other => format!("v:{other}"),
+    }
+}
+
+pub(crate) fn extract_cancelled_request_id(request: &Value) -> Option<String> {
+    let method = request.get("method").and_then(Value::as_str)?;
+    if !matches!(method, "notifications/cancelled" | "$/cancelRequest") {
+        return None;
+    }
+    let req_id = request
+        .pointer("/params/requestId")
+        .or_else(|| request.pointer("/params/request_id"))
+        .or_else(|| request.pointer("/params/id"))
+        .filter(|v| !v.is_null())?;
+    Some(mcp_request_id_key(req_id))
+}
+
+async fn write_mcp_json_line<W: AsyncWrite + Unpin>(writer: &mut W, value: &Value) -> Result<()> {
+    let mut line = serde_json::to_string(value).unwrap_or_else(|_| "{}".to_string());
+    line.push('\n');
+    writer
+        .write_all(line.as_bytes())
+        .await
+        .map_err(BifrostError::Io)?;
+    writer.flush().await.map_err(BifrostError::Io)?;
+    Ok(())
+}
+
+/// Async JSON-RPC stdio loop that executes `tools/call` concurrently while continuing to read
+/// stdin so MCP `notifications/cancelled` promptly aborts and cleans up slow in-flight calls.
+pub(crate) async fn run_mcp_async_io_loop<R, W>(
+    mut reader: R,
+    writer: &mut W,
+    executor: &dyn McpExecutor,
+    endpoint_override: Option<&str>,
+    mode: &str,
+) -> Result<()>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut in_flight: HashMap<String, (u64, oneshot::Sender<()>)> = HashMap::new();
+    let mut next_seq: u64 = 0;
+    type PendingMcpTask<'a> =
+        Pin<Box<dyn Future<Output = (String, u64, Option<Option<Value>>)> + 'a>>;
+    let mut pending_tasks: FuturesUnordered<PendingMcpTask<'_>> = FuturesUnordered::new();
+    let mut line = String::new();
+    let mut eof = false;
+
+    loop {
+        if eof && pending_tasks.is_empty() {
+            break;
+        }
+
+        tokio::select! {
+            biased;
+            completed = pending_tasks.next(), if !pending_tasks.is_empty() => {
+                if let Some((id_key, seq, outcome)) = completed {
+                    if in_flight.get(&id_key).is_some_and(|(s, _)| *s == seq) {
+                        in_flight.remove(&id_key);
+                    }
+                    if let Some(Some(resp)) = outcome {
+                        write_mcp_json_line(writer, &resp).await?;
+                    }
+                }
+            }
+            read_res = reader.read_line(&mut line), if !eof => {
+                let n = read_res.map_err(BifrostError::Io)?;
+                if n == 0 {
+                    eof = true;
+                    continue;
+                }
+                let trimmed = line.trim().to_string();
+                line.clear();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let parsed: Value = match serde_json::from_str(&trimmed) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let err_resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": Value::Null,
+                            "error": { "code": -32700, "message": format!("Parse error: {e}") }
+                        });
+                        write_mcp_json_line(writer, &err_resp).await?;
+                        continue;
+                    }
+                };
+                if let Some(cancel_key) = extract_cancelled_request_id(&parsed) {
+                    if let Some((_, cancel_tx)) = in_flight.remove(&cancel_key) {
+                        let _ = cancel_tx.send(());
+                    }
+                    continue;
+                }
+                let Some(id) = parsed.get("id") else {
+                    continue;
+                };
+                let method = parsed.get("method").and_then(Value::as_str).unwrap_or("");
+                if method != "tools/call" {
+                    if let Some(resp) =
+                        handle_mcp_request_with_mode(&parsed, executor, endpoint_override, mode).await
+                    {
+                        write_mcp_json_line(writer, &resp).await?;
+                    }
+                    continue;
+                }
+                let id_key = mcp_request_id_key(id);
+                next_seq = next_seq.wrapping_add(1);
+                let seq = next_seq;
+                let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+                if let Some((_, prev_tx)) = in_flight.insert(id_key.clone(), (seq, cancel_tx)) {
+                    let _ = prev_tx.send(());
+                }
+                pending_tasks.push(Box::pin(async move {
+                    let outcome = tokio::select! {
+                        biased;
+                        _ = cancel_rx => None,
+                        resp = handle_mcp_request_with_mode(&parsed, executor, endpoint_override, mode) => Some(resp),
+                    };
+                    (id_key, seq, outcome)
+                }));
+            }
+        }
+    }
+
+    in_flight.clear();
+    Ok(())
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn run_mcp_io_loop<R: BufRead, W: Write>(
     reader: R,
@@ -1032,38 +1088,27 @@ pub(crate) async fn run_mcp_io_loop<R: BufRead, W: Write>(
 }
 
 pub(crate) async fn run_mcp_io_loop_with_mode<R: BufRead, W: Write>(
-    reader: R,
+    mut reader: R,
     writer: &mut W,
     executor: &dyn McpExecutor,
     endpoint_override: Option<&str>,
     mode: &str,
 ) -> Result<()> {
-    for line in reader.lines() {
-        let line = line.map_err(BifrostError::Io)?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let parsed: Value = match serde_json::from_str(trimmed) {
-            Ok(v) => v,
-            Err(e) => {
-                let err_resp = json!({
-                    "jsonrpc": "2.0",
-                    "id": Value::Null,
-                    "error": { "code": -32700, "message": format!("Parse error: {e}") }
-                });
-                writeln!(writer, "{err_resp}")?;
-                writer.flush()?;
-                continue;
-            }
-        };
-        if let Some(resp) =
-            handle_mcp_request_with_mode(&parsed, executor, endpoint_override, mode).await
-        {
-            writeln!(writer, "{resp}")?;
-            writer.flush()?;
-        }
-    }
+    let mut input_bytes = Vec::new();
+    reader
+        .read_to_end(&mut input_bytes)
+        .map_err(BifrostError::Io)?;
+    let mut out_bytes = Vec::new();
+    run_mcp_async_io_loop(
+        tokio::io::BufReader::new(input_bytes.as_slice()),
+        &mut out_bytes,
+        executor,
+        endpoint_override,
+        mode,
+    )
+    .await?;
+    writer.write_all(&out_bytes).map_err(BifrostError::Io)?;
+    writer.flush().map_err(BifrostError::Io)?;
     Ok(())
 }
 
@@ -1083,10 +1128,10 @@ pub async fn run_mcp_stdio_server(
         default_relay_url,
     );
 
-    let stdin = io::stdin();
-    let mut stdout = io::stdout();
-    run_mcp_io_loop_with_mode(
-        stdin.lock(),
+    let stdin = tokio::io::BufReader::new(tokio::io::stdin());
+    let mut stdout = tokio::io::stdout();
+    run_mcp_async_io_loop(
+        stdin,
         &mut stdout,
         &executor,
         args.endpoint.as_deref(),

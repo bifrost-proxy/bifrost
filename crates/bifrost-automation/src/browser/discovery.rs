@@ -173,6 +173,24 @@ pub fn build_managed_launch_args(
     headless: bool,
     initial_url: Option<&str>,
 ) -> Vec<String> {
+    build_managed_launch_args_with_spki(
+        cdp_port,
+        profile_dir,
+        proxy_port,
+        None,
+        headless,
+        initial_url,
+    )
+}
+
+pub fn build_managed_launch_args_with_spki(
+    cdp_port: u16,
+    profile_dir: &Path,
+    proxy_port: Option<u16>,
+    ca_spki_hash: Option<&str>,
+    headless: bool,
+    initial_url: Option<&str>,
+) -> Vec<String> {
     let mut args = vec![
         format!("--remote-debugging-port={cdp_port}"),
         "--remote-debugging-address=127.0.0.1".to_string(),
@@ -183,6 +201,9 @@ pub fn build_managed_launch_args(
     ];
     if let Some(p) = proxy_port {
         args.push(format!("--proxy-server=http://127.0.0.1:{p}"));
+        if let Some(spki) = ca_spki_hash.map(str::trim).filter(|s| !s.is_empty()) {
+            args.push(format!("--ignore-certificate-errors-spki-list={spki}"));
+        }
     }
     if headless {
         args.push("--headless=new".to_string());

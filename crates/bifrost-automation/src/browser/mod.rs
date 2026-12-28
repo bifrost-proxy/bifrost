@@ -7,8 +7,12 @@ pub(crate) mod cdp_events;
 pub mod cdp_extra;
 pub(crate) mod cdp_forms;
 pub(crate) mod cdp_observability;
+pub(crate) mod cdp_oopif;
 pub mod discovery;
+pub(crate) mod download_state;
 pub mod extension;
+pub(crate) mod extension_host;
+pub(crate) mod proxy_trust;
 
 #[cfg(test)]
 mod audit_fixes_tests;
@@ -21,20 +25,22 @@ mod coverage_tests;
 #[cfg(test)]
 mod extension_tests;
 #[cfg(test)]
+mod hardening_tests;
+#[cfg(test)]
 mod service_tests;
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::pin::Pin;
-use std::process::{Child, Command, Stdio};
+use std::process::Child;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tracing::{debug, info};
+use tracing::debug;
 
 use crate::ax::AxSnapshot;
 use crate::browser::cdp::{is_extension_session_broken_error, CdpSession};
@@ -44,10 +50,9 @@ use crate::browser::cdp_actions::{
 };
 use crate::browser::cdp_extra::{ResolvedElementRef, DEFAULT_HISTORY_LIMIT};
 use crate::browser::discovery::{
-    build_managed_launch_args, detect_codex_extension_host, detect_installed_browsers,
-    discover_browser_profiles, discover_devtools_active_ports, normalize_cdp_endpoint,
-    parse_history_scope, select_browser_executable, CdpHttpClient, CdpTargetInfo,
-    DevToolsActivePortInfo, InstalledBrowser,
+    detect_codex_extension_host, detect_installed_browsers, discover_browser_profiles,
+    discover_devtools_active_ports, normalize_cdp_endpoint, parse_history_scope, CdpHttpClient,
+    CdpTargetInfo, DevToolsActivePortInfo, InstalledBrowser,
 };
 use crate::browser::extension::{
     annotate_codex_dialog_error, is_codex_close_race_error, is_codex_dialog_cleanup_error,
@@ -56,8 +61,8 @@ use crate::browser::extension::{
 };
 use crate::config::{AutomationConfig, AutomationError, Result};
 use crate::policy::{
-    browser_action_tier, enforce_origin_capability, enforce_origin_policy, enforce_scope,
-    AbortSwitch, AutomationScope,
+    browser_action_tier, enforce_browser_operation_origin_policy, enforce_origin_capability,
+    enforce_origin_policy, enforce_scope, AbortSwitch, AutomationScope,
 };
 
 pub(crate) const EXTENSION_ENDPOINT_PREFIX: &str = "extension://";
@@ -88,53 +93,13 @@ pub struct BrowserStatusReport {
     pub managed_profile_dir: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct PersistedDownloadDirs {
-    #[serde(default)]
-    default_dir: Option<String>,
-    #[serde(default)]
-    tabs: HashMap<String, String>,
-}
-
-pub(crate) fn download_dir_state_path(data_dir: &Path) -> PathBuf {
-    data_dir.join("run").join("browser-download-dir.json")
-}
-
-fn load_persisted_download_dirs(data_dir: &Path) -> PersistedDownloadDirs {
-    let path = download_dir_state_path(data_dir);
-    std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<PersistedDownloadDirs>(&raw).ok())
-        .unwrap_or_default()
-}
-
-fn save_persisted_download_dir(data_dir: &Path, tab_id: &str, download_dir: &str) {
-    let mut state = load_persisted_download_dirs(data_dir);
-    state.default_dir = Some(download_dir.to_string());
-    state
-        .tabs
-        .insert(tab_id.to_string(), download_dir.to_string());
-    let path = download_dir_state_path(data_dir);
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(raw) = serde_json::to_string_pretty(&state) {
-        let _ = std::fs::write(&path, raw);
-    }
-}
-
-fn remove_persisted_tab_download_dir(data_dir: &Path, tab_id: &str) {
-    let path = download_dir_state_path(data_dir);
-    if !path.exists() {
-        return;
-    }
-    let mut state = load_persisted_download_dirs(data_dir);
-    if state.tabs.remove(tab_id).is_some() {
-        if let Ok(raw) = serde_json::to_string_pretty(&state) {
-            let _ = std::fs::write(&path, raw);
-        }
-    }
-}
+#[cfg(test)]
+pub(crate) use crate::browser::download_state::{
+    download_dir_state_path, load_persisted_download_dirs,
+};
+use crate::browser::download_state::{
+    remove_persisted_tab_download_dir, save_persisted_download_dir,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TabOrigin {
@@ -143,9 +108,9 @@ enum TabOrigin {
 }
 
 pub struct BrowserService {
-    http: CdpHttpClient,
+    pub(crate) http: CdpHttpClient,
     pub(crate) abort_switch: AbortSwitch,
-    managed_child: Mutex<Option<Child>>,
+    pub(crate) managed_child: Mutex<Option<Child>>,
     pub(crate) tab_snapshots: RwLock<HashMap<String, AxSnapshot>>,
     // A claim grants control, not permission to discard an existing page.
     claimed_tabs: RwLock<HashMap<(String, String), TabOrigin>>,
@@ -218,22 +183,6 @@ impl BrowserService {
         key: &str,
     ) -> tokio::sync::broadcast::Receiver<crate::browser::cdp::NetworkResponseEvent> {
         self.network_broadcaster_for(key).subscribe()
-    }
-
-    pub(crate) fn resolve_persisted_download_dir(
-        &self,
-        data_dir: &Path,
-        tab_id: &str,
-    ) -> Option<String> {
-        if let Some(dir) = self.configured_download_dirs.read().get(tab_id).cloned() {
-            return Some(dir);
-        }
-        let persisted = load_persisted_download_dirs(data_dir);
-        persisted
-            .tabs
-            .get(tab_id)
-            .cloned()
-            .or(persisted.default_dir)
     }
 
     pub(crate) async fn remove_tab_sessions(&self, endpoint: &str, tab_id: &str) {
@@ -501,118 +450,6 @@ impl BrowserService {
         }
     }
 
-    pub async fn launch_managed_browser(
-        &self,
-        config: &AutomationConfig,
-        data_dir: &Path,
-        proxy_port: Option<u16>,
-        initial_url: Option<&str>,
-    ) -> Result<Value> {
-        self.launch_managed_browser_with_poll(
-            config,
-            data_dir,
-            proxy_port,
-            initial_url,
-            30,
-            Duration::from_millis(200),
-        )
-        .await
-    }
-
-    pub(crate) async fn launch_managed_browser_with_poll(
-        &self,
-        config: &AutomationConfig,
-        data_dir: &Path,
-        proxy_port: Option<u16>,
-        initial_url: Option<&str>,
-        max_attempts: usize,
-        poll_interval: Duration,
-    ) -> Result<Value> {
-        let endpoint = normalize_cdp_endpoint(
-            config.browser_use.cdp_endpoint.as_deref(),
-            config.browser_use.managed_cdp_port,
-        );
-        if let Ok(ver) = self.http.probe_version(&endpoint).await {
-            return Ok(json!({
-                "already_running": true,
-                "endpoint": endpoint,
-                "browser": ver.browser,
-            }));
-        }
-
-        if let Some(url) = initial_url {
-            enforce_origin_policy(&config.browser_use, url)?;
-        }
-
-        let installed = detect_installed_browsers();
-        let exe = select_browser_executable(&config.browser_use.preferred_browser, &installed)?;
-        let profile_dir = config.managed_profile_dir(data_dir);
-        std::fs::create_dir_all(&profile_dir)?;
-
-        let effective_proxy = if config.browser_use.use_bifrost_proxy {
-            proxy_port
-        } else {
-            None
-        };
-        let args = build_managed_launch_args(
-            config.browser_use.managed_cdp_port,
-            &profile_dir,
-            effective_proxy,
-            config.browser_use.headless,
-            initial_url,
-        );
-        info!(executable = %exe.display(), port = config.browser_use.managed_cdp_port, "launching managed browser for CDP");
-
-        let child = Command::new(&exe)
-            .args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| {
-                AutomationError::BrowserCdp(format!(
-                    "failed to launch browser '{}': {e}",
-                    exe.display()
-                ))
-            })?;
-        *self.managed_child.lock() = Some(child);
-
-        for _ in 0..max_attempts {
-            tokio::time::sleep(poll_interval).await;
-            if let Ok(ver) = self.http.probe_version(&endpoint).await {
-                return Ok(json!({
-                    "already_running": false,
-                    "endpoint": endpoint,
-                    "browser": ver.browser,
-                    "profile_dir": profile_dir.display().to_string(),
-                }));
-            }
-        }
-
-        self.terminate_managed_child();
-
-        Err(AutomationError::BrowserCdp(format!(
-            "managed browser launched but CDP endpoint {endpoint} did not become ready in time"
-        )))
-    }
-
-    pub(crate) fn terminate_managed_child(&self) {
-        if let Some(mut child) = self.managed_child.lock().take() {
-            #[cfg(windows)]
-            {
-                let pid = child.id();
-                let _ = Command::new("taskkill")
-                    .args(["/PID", &pid.to_string(), "/T", "/F"])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-            }
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-
     async fn resolve_endpoint(
         &self,
         op: &str,
@@ -816,7 +653,18 @@ impl BrowserService {
             }
             "launch" => {
                 let url = args.get("url").and_then(Value::as_str);
-                Box::pin(self.launch_managed_browser(config, data_dir, proxy_port, url)).await
+                let override_port = args
+                    .get("proxy_port")
+                    .and_then(Value::as_u64)
+                    .and_then(|p| u16::try_from(p).ok())
+                    .filter(|&p| p > 0);
+                Box::pin(self.launch_managed_browser(
+                    config,
+                    data_dir,
+                    override_port.or(proxy_port),
+                    url,
+                ))
+                .await
             }
             "tabs" => {
                 let claimed_only = args
@@ -846,8 +694,11 @@ impl BrowserService {
                     .and_then(Value::as_str)
                     .unwrap_or("about:blank");
                 let claim = args.get("claim").and_then(Value::as_bool).unwrap_or(true);
+                let active = args.get("active").and_then(Value::as_bool);
                 enforce_origin_policy(&config.browser_use, url)?;
-                let tab = self.open_tab_any(&endpoint, data_dir, url).await?;
+                let tab = self
+                    .open_tab_any_with_active(&endpoint, data_dir, url, active)
+                    .await?;
                 if claim && !tab.id.is_empty() {
                     self.claimed_tabs
                         .write()
@@ -890,8 +741,12 @@ impl BrowserService {
                 }
                 let target = self.select_tab(&endpoint, data_dir, args).await?;
                 if op != "navigate" {
-                    enforce_origin_policy(&config.browser_use, &target.url)?;
-                    enforce_origin_capability(&config.browser_use, &target.url, op)?;
+                    enforce_browser_operation_origin_policy(
+                        &config.browser_use,
+                        &target.url,
+                        op,
+                        args,
+                    )?;
                 }
                 if op == "wait_for_response" {
                     return Box::pin(
@@ -1168,11 +1023,12 @@ impl BrowserService {
         }
     }
 
-    async fn open_tab_any(
+    async fn open_tab_any_with_active(
         &self,
         endpoint: &str,
         data_dir: &Path,
         url: &str,
+        active: Option<bool>,
     ) -> Result<CdpTargetInfo> {
         if endpoint.starts_with(EXTENSION_ENDPOINT_PREFIX) {
             let client = ExtensionBridgeClient::load_from(data_dir).ok_or_else(|| {
@@ -1181,7 +1037,11 @@ impl BrowserService {
                         .to_string(),
                 )
             })?;
-            let val = client.call("createTab", json!({ "url": url })).await?;
+            let mut create_params = json!({ "url": url });
+            if let Some(flag) = active {
+                create_params["active"] = json!(flag);
+            }
+            let val = client.call("createTab", create_params).await?;
             let id = val
                 .get("id")
                 .or_else(|| val.get("tabId"))

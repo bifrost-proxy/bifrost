@@ -1,5 +1,5 @@
-use std::collections::VecDeque;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::collections::{HashMap, VecDeque};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -57,6 +57,8 @@ pub(crate) struct CdpEventStore {
     pub(crate) pending_dialog: Option<DialogEvent>,
     pub(crate) downloads: VecDeque<DownloadEvent>,
     pub(crate) network_responses: VecDeque<NetworkResponseEvent>,
+    pub(crate) network_inflight: HashMap<String, Instant>,
+    pub(crate) last_network_activity: Option<Instant>,
     pub(crate) network_finished: VecDeque<String>,
     pub(crate) network_failed: VecDeque<(String, String)>,
     pub(crate) load_event_seq: u64,
@@ -230,6 +232,18 @@ impl CdpEventStore {
                     });
                 }
             }
+            "Network.requestWillBeSent" => {
+                let resource_type = params.get("type").and_then(Value::as_str).unwrap_or("");
+                if !matches!(resource_type, "WebSocket" | "EventSource") {
+                    if let Some(request_id) = params
+                        .get("requestId")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        self.mark_network_request_started(request_id.to_string());
+                    }
+                }
+            }
             "Network.responseReceived" => {
                 let request_id = params
                     .get("requestId")
@@ -267,6 +281,7 @@ impl CdpEventStore {
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                 {
+                    self.mark_network_request_settled(request_id);
                     self.push_network_finished(request_id.to_string());
                 }
             }
@@ -282,6 +297,7 @@ impl CdpEventStore {
                         .filter(|s| !s.is_empty())
                         .unwrap_or("loading failed")
                         .to_string();
+                    self.mark_network_request_settled(request_id);
                     self.push_network_failed(request_id.to_string(), reason);
                 }
             }
@@ -350,6 +366,48 @@ impl CdpEventStore {
             self.network_failed.pop_front();
         }
         self.network_failed.push_back((request_id, error_text));
+    }
+
+    fn mark_network_request_started(&mut self, request_id: String) {
+        let now = Instant::now();
+        self.last_network_activity = Some(now);
+        if !self.network_inflight.contains_key(&request_id)
+            && self.network_inflight.len() >= MAX_EVENT_BUFFER * 2
+        {
+            if let Some(oldest_key) = self
+                .network_inflight
+                .iter()
+                .min_by_key(|(_, started)| *started)
+                .map(|(k, _)| k.clone())
+            {
+                self.network_inflight.remove(&oldest_key);
+            }
+        }
+        self.network_inflight.insert(request_id, now);
+    }
+
+    fn mark_network_request_settled(&mut self, request_id: &str) {
+        self.network_inflight.remove(request_id);
+        self.last_network_activity = Some(Instant::now());
+    }
+
+    pub(crate) fn in_flight_request_count(&self) -> usize {
+        self.network_inflight.len()
+    }
+
+    pub(crate) fn last_network_activity(&self) -> Option<Instant> {
+        self.last_network_activity
+    }
+
+    pub(crate) fn prune_stale_inflight(&mut self, max_age: Duration) {
+        let now = Instant::now();
+        self.network_inflight
+            .retain(|_, started| now.saturating_duration_since(*started) < max_age);
+    }
+
+    pub(crate) fn clear_network_inflight(&mut self) {
+        self.network_inflight.clear();
+        self.last_network_activity = None;
     }
 
     pub(crate) fn is_request_loading_finished(&self, request_id: &str) -> bool {

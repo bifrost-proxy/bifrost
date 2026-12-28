@@ -727,7 +727,7 @@ async fn maybe_wait_actionable(
         oopif_sid.as_deref(),
         target.and_then(|t| t.oopif_target_id()),
     ) {
-        (Some(_), Some(tid)) => session.refresh_oopif_offset(tid, false).await,
+        (Some(_), Some(tid)) => session.refresh_oopif_offset(tid, false).await?,
         _ => offset,
     };
     Ok(Some((cx + final_offset.0, cy + final_offset.1)))
@@ -811,8 +811,8 @@ impl CdpSession {
                 }
                 let child_fids = collect_child_frame_ids(&frame_tree);
                 for fid in child_fids {
-                    known_frame_ids.insert(fid.clone());
                     if elements.len() >= max_nodes {
+                        known_frame_ids.insert(fid.clone());
                         if skipped_frames.len() < 5 {
                             skipped_frames.push(format!("{fid}:max_nodes"));
                         }
@@ -828,6 +828,7 @@ impl CdpSession {
                         .await
                     {
                         Ok(res) => {
+                            known_frame_ids.insert(fid.clone());
                             let nodes = res
                                 .get("nodes")
                                 .and_then(Value::as_array)

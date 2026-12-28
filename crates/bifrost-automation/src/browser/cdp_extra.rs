@@ -5,11 +5,8 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use serde_json::{json, Value};
 
-use crate::ax::{truncate_inline, AxElement};
-use crate::browser::cdp::{quad_center, quad_rect, CdpSession, OopifSessionInfo};
-use crate::browser::cdp_actions::{
-    is_interactive_ax_role, parse_cdp_ax_nodes, MAX_BOUNDS_ELEMENTS,
-};
+use crate::ax::truncate_inline;
+use crate::browser::cdp::{quad_center, CdpSession};
 use crate::browser::cdp_dom::VIEWPORT_RECT_DEEP_JS;
 use crate::browser::discovery::{parse_history_scope, query_browser_history_with_warnings};
 use crate::browser::extension::{
@@ -159,284 +156,6 @@ pub(crate) async fn dispatch_extra_tab_command(
 }
 
 impl CdpSession {
-    pub(crate) fn oopif_context(
-        &self,
-        target: Option<&ResolvedElementRef>,
-    ) -> (Option<String>, (f64, f64)) {
-        let Some(target_id) = target.and_then(ResolvedElementRef::oopif_target_id) else {
-            return (None, (0.0, 0.0));
-        };
-        match self.oopif_sessions.get(target_id) {
-            Some(info) => (
-                Some(info.session_id.clone()),
-                (info.offset_x, info.offset_y),
-            ),
-            None => (None, (0.0, 0.0)),
-        }
-    }
-
-    pub(crate) async fn send_scoped_command(
-        &mut self,
-        oopif_session_id: Option<&str>,
-        method: &str,
-        params: Value,
-    ) -> Result<Value> {
-        if let Some(sid) = oopif_session_id {
-            self.send_session_command(sid, method, params).await
-        } else {
-            self.send_command(method, params).await
-        }
-    }
-
-    /// Cleanly detaches all currently attached flattened OOPIF sessions.
-    pub(crate) async fn detach_oopif_sessions(&mut self) {
-        if self.oopif_sessions.is_empty() {
-            return;
-        }
-        let stale: Vec<OopifSessionInfo> = self.oopif_sessions.drain().map(|(_, v)| v).collect();
-        if self.is_broken() || self.is_extension_transport() {
-            return;
-        }
-        for info in stale {
-            let _ = self
-                .send_browser_command(
-                    "Target.detachFromTarget",
-                    json!({ "sessionId": info.session_id }),
-                )
-                .await;
-            if self.is_broken() {
-                break;
-            }
-        }
-    }
-
-    async fn resolve_oopif_iframe_offset(
-        &mut self,
-        target_id: &str,
-        scroll_into_view: bool,
-    ) -> (f64, f64) {
-        let Ok(owner) = self
-            .send_command("DOM.getFrameOwner", json!({ "frameId": target_id }))
-            .await
-        else {
-            return (0.0, 0.0);
-        };
-        let Some(owner_node_id) = owner.get("backendNodeId").and_then(Value::as_i64) else {
-            return (0.0, 0.0);
-        };
-        if let Ok(resolved) = self
-            .send_command("DOM.resolveNode", json!({ "backendNodeId": owner_node_id }))
-            .await
-        {
-            if let Some(obj_id) = resolved.pointer("/object/objectId").and_then(Value::as_str) {
-                let fn_decl = if scroll_into_view {
-                    "function() { if (typeof this.scrollIntoView === 'function') this.scrollIntoView({ block: 'center', inline: 'center' }); const r = this.getBoundingClientRect(); const cs = window.getComputedStyle ? window.getComputedStyle(this) : null; const bl = cs ? (parseFloat(cs.borderLeftWidth) || 0) : 0; const bt = cs ? (parseFloat(cs.borderTopWidth) || 0) : 0; const pl = cs ? (parseFloat(cs.paddingLeft) || 0) : 0; const pt = cs ? (parseFloat(cs.paddingTop) || 0) : 0; return { oopif_x: r.left + bl + pl, oopif_y: r.top + bt + pt }; }"
-                } else {
-                    "function() { const r = this.getBoundingClientRect(); const cs = window.getComputedStyle ? window.getComputedStyle(this) : null; const bl = cs ? (parseFloat(cs.borderLeftWidth) || 0) : 0; const bt = cs ? (parseFloat(cs.borderTopWidth) || 0) : 0; const pl = cs ? (parseFloat(cs.paddingLeft) || 0) : 0; const pt = cs ? (parseFloat(cs.paddingTop) || 0) : 0; return { oopif_x: r.left + bl + pl, oopif_y: r.top + bt + pt }; }"
-                };
-                if let Ok(call_res) = self
-                    .send_command(
-                        "Runtime.callFunctionOn",
-                        json!({
-                            "objectId": obj_id,
-                            "functionDeclaration": fn_decl,
-                            "returnByValue": true
-                        }),
-                    )
-                    .await
-                {
-                    if let (Some(ox), Some(oy)) = (
-                        call_res
-                            .pointer("/result/value/oopif_x")
-                            .and_then(Value::as_f64),
-                        call_res
-                            .pointer("/result/value/oopif_y")
-                            .and_then(Value::as_f64),
-                    ) {
-                        if ox.is_finite() && oy.is_finite() {
-                            return (ox, oy);
-                        }
-                    }
-                }
-            }
-        }
-        let Ok(box_res) = self
-            .send_command("DOM.getBoxModel", json!({ "backendNodeId": owner_node_id }))
-            .await
-        else {
-            return (0.0, 0.0);
-        };
-        let Some(quad) = box_res
-            .pointer("/model/content")
-            .or_else(|| box_res.pointer("/model/border"))
-            .and_then(Value::as_array)
-        else {
-            return (0.0, 0.0);
-        };
-        match quad_rect(quad) {
-            Ok(rect) => (rect.x, rect.y),
-            Err(_) => (0.0, 0.0),
-        }
-    }
-
-    pub(crate) async fn refresh_oopif_offset(
-        &mut self,
-        target_id: &str,
-        scroll_into_view: bool,
-    ) -> (f64, f64) {
-        let offset = self
-            .resolve_oopif_iframe_offset(target_id, scroll_into_view)
-            .await;
-        if let Some(info) = self.oopif_sessions.get_mut(target_id) {
-            info.offset_x = offset.0;
-            info.offset_y = offset.1;
-        }
-        offset
-    }
-
-    /// Best-effort discovery and AX tree stitching for cross-origin OOPIF (`type == "iframe"`)
-    /// targets over WebSocket transport using flattened CDP sessions.
-    /// Keeps successfully attached OOPIF sessions open in `self.oopif_sessions` with their
-    /// parent iframe viewport offsets so subsequent interactive actions target them directly.
-    pub(crate) async fn collect_oopif_ax_elements(
-        &mut self,
-        known_frame_ids: &HashSet<String>,
-        depth: usize,
-        remaining: usize,
-        start_index: usize,
-        include_bounds: bool,
-    ) -> Result<Vec<AxElement>> {
-        self.detach_oopif_sessions().await;
-        if self.is_extension_transport() || remaining == 0 {
-            return Ok(Vec::new());
-        }
-        let targets_res = match self
-            .send_browser_command("Target.getTargets", json!({}))
-            .await
-        {
-            Ok(v) => v,
-            Err(_) if !self.is_broken() => return Ok(Vec::new()),
-            Err(e) => return Err(e),
-        };
-        let oopif_ids: Vec<String> = targets_res
-            .get("targetInfos")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter(|t| t.get("type").and_then(Value::as_str) == Some("iframe"))
-            .filter_map(|t| t.get("targetId").and_then(Value::as_str))
-            .filter(|id| !id.is_empty() && !known_frame_ids.contains(*id))
-            .map(str::to_string)
-            .collect();
-
-        let mut stitched = Vec::new();
-        let mut bounds_fetched = 0usize;
-        for target_id in oopif_ids {
-            if stitched.len() >= remaining {
-                break;
-            }
-            let attach_res = match self
-                .send_browser_command(
-                    "Target.attachToTarget",
-                    json!({ "targetId": target_id, "flatten": true }),
-                )
-                .await
-            {
-                Ok(v) => v,
-                Err(_) if !self.is_broken() => continue,
-                Err(e) => return Err(e),
-            };
-            let Some(sid) = attach_res.get("sessionId").and_then(Value::as_str) else {
-                continue;
-            };
-            let sid = sid.to_string();
-            let ax_res = self
-                .send_session_command(
-                    &sid,
-                    "Accessibility.getFullAXTree",
-                    json!({ "depth": depth }),
-                )
-                .await;
-            match ax_res {
-                Ok(res) => {
-                    let (offset_x, offset_y) =
-                        self.resolve_oopif_iframe_offset(&target_id, false).await;
-                    self.oopif_sessions.insert(
-                        target_id.clone(),
-                        OopifSessionInfo {
-                            session_id: sid.clone(),
-                            offset_x,
-                            offset_y,
-                        },
-                    );
-                    let nodes = res
-                        .get("nodes")
-                        .and_then(Value::as_array)
-                        .map(Vec::as_slice)
-                        .unwrap_or(&[]);
-                    let frame_tag = format!("oopif:{target_id}");
-                    let budget = remaining - stitched.len();
-                    let next_idx = start_index + stitched.len();
-                    let mut parsed = parse_cdp_ax_nodes(nodes, Some(&frame_tag), budget, next_idx);
-                    if include_bounds {
-                        for el in &mut parsed {
-                            if bounds_fetched >= MAX_BOUNDS_ELEMENTS {
-                                break;
-                            }
-                            if !is_interactive_ax_role(&el.role) {
-                                continue;
-                            }
-                            let Some(node_id) =
-                                el.backend_id.as_deref().and_then(|s| s.parse::<i64>().ok())
-                            else {
-                                continue;
-                            };
-                            bounds_fetched += 1;
-                            match self
-                                .send_session_command(
-                                    &sid,
-                                    "DOM.getBoxModel",
-                                    json!({ "backendNodeId": node_id }),
-                                )
-                                .await
-                            {
-                                Ok(box_res) => {
-                                    if let Some(quad) = box_res
-                                        .pointer("/model/border")
-                                        .or_else(|| box_res.pointer("/model/content"))
-                                        .and_then(Value::as_array)
-                                    {
-                                        if let Ok(mut rect) = quad_rect(quad) {
-                                            if rect.width > 0.0 || rect.height > 0.0 {
-                                                rect.x += offset_x;
-                                                rect.y += offset_y;
-                                                el.bounds = Some(rect);
-                                            }
-                                        }
-                                    }
-                                }
-                                Err(_) if !self.is_broken() => continue,
-                                Err(e) => return Err(e),
-                            }
-                        }
-                    }
-                    stitched.extend(parsed);
-                }
-                Err(_) if !self.is_broken() => {
-                    let _ = self
-                        .send_browser_command(
-                            "Target.detachFromTarget",
-                            json!({ "sessionId": sid }),
-                        )
-                        .await;
-                    continue;
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(stitched)
-    }
-
     pub(crate) async fn resolve_backend_node_center_in_session(
         &mut self,
         backend_node_id: i64,
@@ -479,7 +198,9 @@ impl CdpSession {
                     ) {
                         if cx.is_finite() && cy.is_finite() {
                             let final_offset = match (oopif_session_id, oopif_target_id) {
-                                (Some(_), Some(tid)) => self.refresh_oopif_offset(tid, false).await,
+                                (Some(_), Some(tid)) => {
+                                    self.refresh_oopif_offset(tid, false).await?
+                                }
                                 _ => offset,
                             };
                             return Ok((cx + final_offset.0, cy + final_offset.1));
@@ -489,7 +210,7 @@ impl CdpSession {
             }
         }
         let final_offset = match (oopif_session_id, oopif_target_id) {
-            (Some(_), Some(tid)) => self.refresh_oopif_offset(tid, true).await,
+            (Some(_), Some(tid)) => self.refresh_oopif_offset(tid, true).await?,
             _ => offset,
         };
         let res = self
@@ -900,14 +621,42 @@ impl CdpSession {
         {
             params["paperHeight"] = json!(ph);
         }
-        let res = self.send_command("Page.printToPDF", params).await?;
+        let res = self
+            .send_command_with_timeout("Page.printToPDF", params, Duration::from_secs(60))
+            .await?;
         let data = res.get("data").and_then(Value::as_str).ok_or_else(|| {
             AutomationError::BrowserCdp("Page.printToPDF missing data".to_string())
         })?;
-        let byte_length = base64::engine::general_purpose::STANDARD
-            .decode(data.trim())
-            .map(|b| b.len())
-            .unwrap_or(0);
+        let decoded = base64::engine::general_purpose::STANDARD.decode(data.trim());
+        let byte_length = decoded.as_ref().map(|b| b.len()).unwrap_or(0);
+        let inline_base64 = args
+            .get("inline_base64")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if let Some(output_path) = args
+            .get("output")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let raw = decoded.map_err(|e| {
+                AutomationError::BrowserCdp(format!("Page.printToPDF invalid base64 payload: {e}"))
+            })?;
+            let dest = Path::new(output_path);
+            if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(dest, &raw)?;
+            let mut out = json!({
+                "mime_type": "application/pdf",
+                "saved_to": dest.display().to_string(),
+                "byte_length": raw.len(),
+            });
+            if inline_base64 {
+                out["data_base64"] = json!(data);
+            }
+            return Ok(out);
+        }
         Ok(json!({
             "mime_type": "application/pdf",
             "data_base64": data,

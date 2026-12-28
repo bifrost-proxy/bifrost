@@ -122,6 +122,19 @@ impl CdpSession {
         matches!(self.transport, CdpTransport::Extension { .. })
     }
 
+    pub fn supports_oopif_sessions(&self) -> bool {
+        match &self.transport {
+            CdpTransport::WebSocket(_) => true,
+            CdpTransport::Extension { client, .. } => {
+                client.mode == crate::browser::extension::BridgeProtocolMode::Bifrost
+            }
+        }
+    }
+
+    pub fn domains_enabled(&self) -> bool {
+        self.domains_enabled
+    }
+
     pub(crate) fn extension_bridge(&self) -> Option<(&ExtensionBridgeClient, i64)> {
         match &self.transport {
             CdpTransport::Extension { client, tab_id } => Some((client, *tab_id)),
@@ -159,6 +172,22 @@ impl CdpSession {
 
     pub fn network_responses(&self) -> &VecDeque<NetworkResponseEvent> {
         &self.events.network_responses
+    }
+
+    pub fn in_flight_request_count(&self) -> usize {
+        self.events.in_flight_request_count()
+    }
+
+    pub fn last_network_activity(&self) -> Option<Instant> {
+        self.events.last_network_activity()
+    }
+
+    pub(crate) fn prune_stale_network_inflight(&mut self, max_age: Duration) {
+        self.events.prune_stale_inflight(max_age);
+    }
+
+    pub(crate) fn clear_network_inflight(&mut self) {
+        self.events.clear_network_inflight();
     }
 
     pub fn is_request_loading_finished(&self, request_id: &str) -> bool {
@@ -221,6 +250,17 @@ impl CdpSession {
     pub async fn send_command(&mut self, method: &str, params: Value) -> Result<Value> {
         let sid = self.session_id.clone();
         self.send_raw(method, params, sid.as_deref()).await
+    }
+
+    pub async fn send_command_with_timeout(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value> {
+        let sid = self.session_id.clone();
+        self.send_raw_with_timeout(method, params, sid.as_deref(), timeout)
+            .await
     }
 
     /// Reads any pending CDP event frames arriving within `timeout` without sending a command.
@@ -327,6 +367,17 @@ impl CdpSession {
         params: Value,
         session_id: Option<&str>,
     ) -> Result<Value> {
+        self.send_raw_with_timeout(method, params, session_id, Duration::from_secs(15))
+            .await
+    }
+
+    async fn send_raw_with_timeout(
+        &mut self,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Value> {
         let Self {
             transport,
             next_id,
@@ -338,18 +389,41 @@ impl CdpSession {
 
         match transport {
             CdpTransport::Extension { client, tab_id } => {
+                let mut call_params = json!({
+                    "tabId": *tab_id,
+                    "method": method,
+                    "params": params,
+                });
+                if let Some(sid) = session_id {
+                    call_params["sessionId"] = json!(sid);
+                }
+                if timeout > Duration::from_secs(15) {
+                    call_params["timeoutMs"] = json!(timeout.as_millis() as u64);
+                }
                 match client
-                    .call(
-                        "executeCdp",
-                        json!({
-                            "tabId": *tab_id,
-                            "method": method,
-                            "params": params,
-                        }),
-                    )
+                    .call_with_timeout("executeCdp", call_params, timeout)
                     .await
                 {
-                    Ok(val) => Ok(if val.is_null() { json!({}) } else { val }),
+                    Ok(val) => {
+                        if let Some(dialog_params) =
+                            val.get("__bifrost_dialog_opened").filter(|v| !v.is_null())
+                        {
+                            events.record("Page.javascriptDialogOpening", dialog_params);
+                            return match method {
+                                "Input.dispatchMouseEvent" | "Input.dispatchKeyEvent" => {
+                                    Ok(json!({}))
+                                }
+                                "Runtime.evaluate" | "Runtime.callFunctionOn" => Err(
+                                    AutomationError::BrowserCdp(
+                                        "JavaScript dialog opened; use handle_dialog before resuming"
+                                            .into(),
+                                    ),
+                                ),
+                                _ => Ok(json!({})),
+                            };
+                        }
+                        Ok(if val.is_null() { json!({}) } else { val })
+                    }
                     Err(err) => {
                         if is_extension_session_broken_error(&err) {
                             *transport_broken = true;
@@ -432,7 +506,7 @@ impl CdpSession {
                     )))
                 };
 
-                tokio::time::timeout(Duration::from_secs(15), fut)
+                tokio::time::timeout(timeout, fut)
                     .await
                     .map_err(|_| AutomationError::BrowserCdp(format!("CDP '{method}' timed out")))?
             }
@@ -546,12 +620,20 @@ impl CdpSession {
         timeout_ms: u64,
     ) -> Result<Value> {
         self.detach_oopif_sessions().await;
+        self.clear_network_inflight();
         self.enable_default_domains().await?;
         let start_load_seq = self.events.load_event_seq;
         let start_page_load_seq = self.events.page_load_seq;
 
+        let nav_cmd_timeout = Duration::from_millis(if timeout_ms == 0 {
+            DEFAULT_NAVIGATE_TIMEOUT_MS
+        } else {
+            timeout_ms
+                .clamp(MIN_NAVIGATE_TIMEOUT_MS, MAX_NAVIGATE_TIMEOUT_MS)
+                .max(DEFAULT_NAVIGATE_TIMEOUT_MS)
+        });
         let nav = self
-            .send_command("Page.navigate", json!({ "url": url }))
+            .send_command_with_timeout("Page.navigate", json!({ "url": url }), nav_cmd_timeout)
             .await?;
         if let Some(err_text) = nav
             .get("errorText")

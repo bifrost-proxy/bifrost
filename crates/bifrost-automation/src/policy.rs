@@ -546,14 +546,50 @@ fn origin_rule_matches(rule: &str, parsed: &Url, origin: &str) -> bool {
     r == origin
 }
 
+fn is_blank_or_about_url(target_url: &str) -> bool {
+    let trimmed = target_url.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.eq_ignore_ascii_case("about:blank") {
+        return true;
+    }
+    Url::parse(trimmed)
+        .map(|u| u.scheme().eq_ignore_ascii_case("about"))
+        .unwrap_or(false)
+}
+
+fn has_origin_restrictions(cfg: &BrowserUseConfig) -> bool {
+    (!cfg.allowed_origins.is_empty() && !allows_wildcard_origin(cfg))
+        || !cfg.origin_policies.is_empty()
+}
+
+fn allows_wildcard_origin(cfg: &BrowserUseConfig) -> bool {
+    cfg.allowed_origins.is_empty() || cfg.allowed_origins.iter().any(|r| r.trim() == "*")
+}
+
+fn is_blank_tab_bypass_op(op: &str) -> bool {
+    matches!(op, "cookies" | "storage" | "eval" | "cdp")
+}
+
 /// Evaluates fine-grained per-origin capabilities (`BrowserUseConfig.origin_policies`)
 /// for a specific browser operation on `target_url`.
 pub fn enforce_origin_capability(cfg: &BrowserUseConfig, target_url: &str, op: &str) -> Result<()> {
-    if cfg.origin_policies.is_empty() {
+    let trimmed = target_url.trim();
+    if is_blank_or_about_url(trimmed) {
+        if has_origin_restrictions(cfg) && is_blank_tab_bypass_op(op) {
+            let label = if trimmed.is_empty() {
+                "about:blank"
+            } else {
+                trimmed
+            };
+            return Err(AutomationError::PolicyDenied(format!(
+                "operation '{op}' is denied on '{label}' while browser_use.allowed_origins or origin_policies is configured; navigate to an allowed origin first"
+            )));
+        }
         return Ok(());
     }
-    let trimmed = target_url.trim();
-    if trimmed.is_empty() || trimmed == "about:blank" {
+    if cfg.origin_policies.is_empty() {
         return Ok(());
     }
     let Ok(parsed) = Url::parse(trimmed) else {
@@ -586,6 +622,169 @@ pub fn enforce_origin_capability(cfg: &BrowserUseConfig, target_url: &str, op: &
             "operation '{op}' on origin '{origin}' is denied by browser_use.origin_policies"
         )));
     }
+    Ok(())
+}
+
+fn validate_cookie_domain_against_policy(cfg: &BrowserUseConfig, domain: &str) -> Result<()> {
+    let host = domain.trim().trim_start_matches('.');
+    if host.is_empty() {
+        return Ok(());
+    }
+    let synthetic = format!("https://{host}/");
+    enforce_origin_policy(cfg, &synthetic)?;
+    enforce_origin_capability(cfg, &synthetic, "cookies")
+}
+
+/// Enforces both tab-level origin allowlists/capabilities and argument-level cross-origin
+/// guardrails (e.g. `cookies` domain/url/all and `cdp` `Page.navigate` / `Network.*Cookie*`).
+pub fn enforce_browser_operation_origin_policy(
+    cfg: &BrowserUseConfig,
+    target_url: &str,
+    op: &str,
+    args: &serde_json::Value,
+) -> Result<()> {
+    enforce_origin_policy(cfg, target_url)?;
+    enforce_origin_capability(cfg, target_url, op)?;
+
+    if !has_origin_restrictions(cfg) {
+        return Ok(());
+    }
+
+    match op {
+        "cookies" => {
+            if let Some(url) = args
+                .get("url")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                enforce_origin_policy(cfg, url)?;
+                enforce_origin_capability(cfg, url, "cookies")?;
+            }
+            if let Some(urls) = args.get("urls").and_then(serde_json::Value::as_array) {
+                for item in urls {
+                    if let Some(u) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        enforce_origin_policy(cfg, u)?;
+                        enforce_origin_capability(cfg, u, "cookies")?;
+                    }
+                }
+            }
+            if let Some(domain) = args
+                .get("domain")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                validate_cookie_domain_against_policy(cfg, domain)?;
+            }
+            let clear_all = args
+                .get("action")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|a| a.eq_ignore_ascii_case("clear"))
+                && args
+                    .get("all")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+            if clear_all && !allows_wildcard_origin(cfg) {
+                return Err(AutomationError::PolicyDenied(
+                    "clearing all browser cookies across origins is denied while browser_use.allowed_origins is configured".to_string(),
+                ));
+            }
+        }
+        "cdp" => {
+            let method = args
+                .get("method")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let params = args.get("params");
+            match method {
+                "Page.navigate" | "Target.createTarget" | "Page.createIsolatedWorld" => {
+                    if let Some(url) = params
+                        .and_then(|p| p.get("url"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        enforce_origin_policy(cfg, url)?;
+                        enforce_origin_capability(cfg, url, "navigate")?;
+                    }
+                }
+                "Network.getAllCookies"
+                | "Network.clearBrowserCookies"
+                | "Storage.clearCookies"
+                    if !allows_wildcard_origin(cfg) =>
+                {
+                    return Err(AutomationError::PolicyDenied(format!(
+                        "CDP method '{method}' operates across all origins and is denied while browser_use.allowed_origins is configured"
+                    )));
+                }
+                "Network.setCookie"
+                | "Network.setCookies"
+                | "Network.deleteCookies"
+                | "Network.getCookies"
+                | "Storage.getCookies"
+                | "Storage.setCookies" => {
+                    if let Some(url) = params
+                        .and_then(|p| p.get("url"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        enforce_origin_policy(cfg, url)?;
+                        enforce_origin_capability(cfg, url, "cookies")?;
+                    }
+                    if let Some(urls) = params
+                        .and_then(|p| p.get("urls"))
+                        .and_then(serde_json::Value::as_array)
+                    {
+                        for item in urls {
+                            if let Some(u) = item.as_str().map(str::trim).filter(|s| !s.is_empty())
+                            {
+                                enforce_origin_policy(cfg, u)?;
+                                enforce_origin_capability(cfg, u, "cookies")?;
+                            }
+                        }
+                    }
+                    if let Some(domain) = params
+                        .and_then(|p| p.get("domain"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        validate_cookie_domain_against_policy(cfg, domain)?;
+                    }
+                    if let Some(cookies) = params
+                        .and_then(|p| p.get("cookies"))
+                        .and_then(serde_json::Value::as_array)
+                    {
+                        for cookie in cookies {
+                            if let Some(u) = cookie
+                                .get("url")
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                enforce_origin_policy(cfg, u)?;
+                                enforce_origin_capability(cfg, u, "cookies")?;
+                            }
+                            if let Some(d) = cookie
+                                .get("domain")
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                validate_cookie_domain_against_policy(cfg, d)?;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+
     Ok(())
 }
 

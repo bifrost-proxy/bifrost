@@ -965,7 +965,7 @@ impl StrictCodexExtensionState {
                     })))
                 } else if expr.contains("innerText") {
                     Ok(Some(json!({ "result": { "value": true } })))
-                } else if expr.contains("performance.getEntriesByType") {
+                } else if expr.contains("document.readyState === 'complete'") {
                     Ok(Some(json!({
                         "result": { "value": { "ready": true, "count": 4 } }
                     })))

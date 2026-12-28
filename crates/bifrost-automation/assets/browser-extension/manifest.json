@@ -9,6 +9,7 @@
     "alarms",
     "debugger",
     "nativeMessaging",
+    "storage",
     "tabs"
   ],
   "host_permissions": [
