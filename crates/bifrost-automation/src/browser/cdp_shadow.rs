@@ -1,25 +1,31 @@
 use std::collections::{HashSet, VecDeque};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
 use crate::browser::cdp::CdpSession;
 use crate::browser::cdp_content::EXTRACT_CONTENT_BODY_JS;
-use crate::browser::cdp_dom::{ACTIONABILITY_FN_JS, DOM_CLICK_ELEMENT_JS, VIEWPORT_RECT_DEEP_JS};
+use crate::browser::cdp_dom::{
+    ACTIONABILITY_FN_JS, DOM_CLICK_ELEMENT_JS, ELEMENT_VISIBLE_FN_JS, VIEWPORT_RECT_DEEP_JS,
+};
 use crate::config::{AutomationError, Result};
 
 const MAX_SHADOW_WALK_NODES: usize = 50_000;
 const MAX_SHADOW_WALK_DEPTH: usize = 64;
-const MAX_CLOSED_SHADOW_ROOTS: usize = 256;
+const FINAL_PROBE: Duration = Duration::from_millis(100);
 
-const ELEMENT_VISIBLE_FN_JS: &str = r#"function() {
-  const el = (this && this.nodeType === 3) ? this.parentElement : this;
-  if (!el || el.isConnected === false) return { found: false, visible: false };
-  const view = (el.ownerDocument && el.ownerDocument.defaultView) || window;
-  const style = view && typeof view.getComputedStyle === 'function' ? view.getComputedStyle(el) : null;
-  const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : { width: 1, height: 1 };
-  const visible = (!style || (style.display !== 'none' && style.visibility !== 'hidden' && parseFloat(style.opacity || '1') > 0)) && (rect.width > 0 || rect.height > 0);
-  return { found: true, visible: visible };
-}"#;
+// Scope discovery to one wait, so selectors in later commands never see stale nodes.
+// Re-query known roots for dynamic descendants. Discover new hosts on a slower
+// cadence than the JS poll, with one final refresh before the wait expires.
+#[derive(Default)]
+pub(crate) struct ShadowSearch {
+    roots: Vec<i64>,
+    refreshed: Option<Instant>,
+    generation: u64,
+    truncated: bool,
+    final_refresh: bool,
+    waiting: bool,
+}
 
 /// Collects CDP `nodeId`s of Closed Shadow Roots (and any non-user-agent shadow roots or
 /// same-origin `contentDocument`s nested beneath a Closed Shadow Root) from a
@@ -27,7 +33,8 @@ const ELEMENT_VISIBLE_FN_JS: &str = r#"function() {
 ///
 /// User-agent shadow roots (such as internal `<input>`/`<video>` browser widgets) are skipped so
 /// generic CSS selectors cannot accidentally bind to internal UA nodes.
-pub(crate) fn collect_closed_shadow_query_roots(doc_root: &Value) -> Vec<i64> {
+fn collect_closed_shadow_query_roots(doc_root: &Value) -> (Vec<i64>, bool) {
+    let mut truncated = false;
     let mut roots = Vec::new();
     let mut seen_roots = HashSet::new();
     let mut queue: VecDeque<(&Value, usize, bool)> = VecDeque::new();
@@ -35,12 +42,14 @@ pub(crate) fn collect_closed_shadow_query_roots(doc_root: &Value) -> Vec<i64> {
     let mut visited = 0usize;
 
     while let Some((node, depth, inside_closed)) = queue.pop_front() {
-        if visited >= MAX_SHADOW_WALK_NODES || roots.len() >= MAX_CLOSED_SHADOW_ROOTS {
+        if visited >= MAX_SHADOW_WALK_NODES {
+            truncated = true;
             break;
         }
         visited += 1;
 
         if depth >= MAX_SHADOW_WALK_DEPTH {
+            truncated = true;
             continue;
         }
 
@@ -63,18 +72,11 @@ pub(crate) fn collect_closed_shadow_query_roots(doc_root: &Value) -> Vec<i64> {
                     {
                         if seen_roots.insert(nid) {
                             roots.push(nid);
-                            if roots.len() >= MAX_CLOSED_SHADOW_ROOTS {
-                                break;
-                            }
                         }
                     }
                 }
                 queue.push_back((sr, depth + 1, next_inside_closed));
             }
-        }
-
-        if roots.len() >= MAX_CLOSED_SHADOW_ROOTS {
-            break;
         }
 
         if let Some(content_doc) = node.get("contentDocument").filter(|v| v.is_object()) {
@@ -101,7 +103,7 @@ pub(crate) fn collect_closed_shadow_query_roots(doc_root: &Value) -> Vec<i64> {
         }
     }
 
-    roots
+    (roots, truncated)
 }
 
 fn is_invalid_selector_cdp_error(err: &AutomationError) -> bool {
@@ -111,7 +113,108 @@ fn is_invalid_selector_cdp_error(err: &AutomationError) -> bool {
         || lower.contains("syntaxerror")
 }
 
+impl ShadowSearch {
+    pub(crate) fn waiting() -> Self {
+        Self {
+            waiting: true,
+            ..Default::default()
+        }
+    }
+}
+
 impl CdpSession {
+    /// Coordinate-only gestures can run in one evaluation. For selectors,
+    /// pass the resolved elements directly, even when JS cannot see their root.
+    pub(crate) async fn run_pointer_fallback(
+        &mut self,
+        from: Option<&str>,
+        to: Option<&str>,
+        body: &str,
+    ) -> Result<Value> {
+        if from.is_none() && to.is_none() {
+            return self
+                .eval_js(&format!("((src,dst)=>{{ {body} }})(null,null)"))
+                .await;
+        }
+        let mut args = Vec::new();
+        for selector in [from, to] {
+            args.push(match selector {
+                Some(sel) => match self.resolve_selector_object_id(sel).await {
+                    Ok(id) => json!({"objectId":id}),
+                    Err(err) => {
+                        if let Some(id) = args
+                            .first()
+                            .and_then(|arg: &Value| arg["objectId"].as_str())
+                        {
+                            self.release_element(id).await;
+                        }
+                        return Err(err);
+                    }
+                },
+                None => json!({"value":null}),
+            });
+        }
+        let receiver = args[0].get("objectId").unwrap_or(&args[1]["objectId"]);
+        let res = self
+            .send_command(
+                "Runtime.callFunctionOn",
+                json!({
+                    "objectId": receiver,
+                    "functionDeclaration": format!("function(src,dst){{ {body} }}"),
+                    "arguments": args,
+                    "returnByValue": true
+                }),
+            )
+            .await;
+        for arg in args {
+            if let Some(id) = arg["objectId"].as_str() {
+                self.release_element(id).await;
+            }
+        }
+        Self::element_result(res?, "pointer fallback failed")
+    }
+
+    async fn release_element(&mut self, object_id: &str) {
+        if self.pending_dialog().is_none() && !self.is_broken() {
+            let _ = self
+                .send_command("Runtime.releaseObject", json!({"objectId":object_id}))
+                .await;
+        }
+    }
+
+    fn element_result(mut response: Value, context: &str) -> Result<Value> {
+        if let Some(exc) = response.get("exceptionDetails") {
+            return Err(super::cdp_observability::format_cdp_js_exception(
+                context, exc,
+            ));
+        }
+        Ok(response
+            .pointer_mut("/result/value")
+            .map(Value::take)
+            .unwrap_or_default())
+    }
+
+    // A transient handle is owned by one probe. Long waits must not pin detached nodes.
+    async fn call_element(
+        &mut self,
+        object_id: &str,
+        function: &str,
+        arguments: Value,
+        context: &str,
+    ) -> Result<Value> {
+        let res = self
+            .send_command(
+                "Runtime.callFunctionOn",
+                json!({
+                    "objectId":object_id, "functionDeclaration":function,
+                    "arguments":arguments, "returnByValue":true
+                }),
+            )
+            .await;
+        self.release_element(object_id).await;
+        Self::element_result(res?, context)
+    }
+
     /// Fallback CSS selector resolution across Closed Shadow DOM trees using CDP
     /// `DOM.getDocument({ depth: -1, pierce: true })`, `DOM.querySelector`, and `DOM.resolveNode`.
     ///
@@ -121,35 +224,76 @@ impl CdpSession {
         &mut self,
         selector: &str,
     ) -> Result<Option<String>> {
+        self.poll_shadow_selector(
+            selector,
+            &mut ShadowSearch::default(),
+            Instant::now() + Duration::from_millis(super::cdp_content::DEFAULT_ACTION_TIMEOUT_MS),
+        )
+        .await
+    }
+
+    pub(crate) async fn poll_shadow_selector(
+        &mut self,
+        selector: &str,
+        search: &mut ShadowSearch,
+        deadline: Instant,
+    ) -> Result<Option<String>> {
         let trimmed = selector.trim();
         if trimmed.is_empty() || self.pending_dialog().is_some() {
             return Ok(None);
         }
-        self.enable_default_domains().await?;
-        let doc = match self
-            .send_command("DOM.getDocument", json!({ "depth": -1, "pierce": true }))
-            .await
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        // Allow the final probe (including zero-timeout one-shot actions)
+        // to inspect nested roots, without starting an unbounded new wait.
+        let deadline = deadline.max(Instant::now() + FINAL_PROBE);
+        let final_probe = !search.waiting || remaining <= FINAL_PROBE;
+        if search.generation != self.events.page_load_seq
+            || search
+                .refreshed
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+            || (final_probe && !search.final_refresh)
         {
-            Ok(v) => v,
-            Err(err) if self.is_broken() => return Err(err),
-            Err(_) => return Ok(None),
-        };
-        let Some(root) = doc.get("root") else {
-            return Ok(None);
-        };
-        let root_ids = collect_closed_shadow_query_roots(root);
-        if root_ids.is_empty() {
-            return Ok(None);
+            search.final_refresh = final_probe;
+            self.enable_default_domains().await?;
+            let doc = match self
+                .send_command_with_timeout(
+                    "DOM.getDocument",
+                    json!({"depth":-1,"pierce":true}),
+                    remaining.max(FINAL_PROBE),
+                )
+                .await
+            {
+                Ok(v) => v,
+                Err(err) if self.is_broken() => return Err(err),
+                // An expensive fallback must not cancel a normal DOM wait.
+                Err(err) if err.to_string().contains("invalid CDP JSON") && final_probe => {
+                    return Err(err)
+                }
+                Err(_) => Value::Null,
+            };
+            (search.roots, search.truncated) = collect_closed_shadow_query_roots(&doc["root"]);
+            search.generation = self.events.page_load_seq;
+            search.refreshed = Some(Instant::now());
         }
 
-        for root_id in root_ids {
+        // Bound round trips by elapsed time, not by a component's ordinal.
+        for (index, &root_id) in search.roots.iter().enumerate() {
+            if index > 0 && Instant::now() >= deadline {
+                return Err(AutomationError::BrowserCdp(format!(
+                    "closed shadow search timed out after {index} of {} roots",
+                    search.roots.len()
+                )));
+            }
             if self.pending_dialog().is_some() {
                 break;
             }
             let query_res = match self
-                .send_command(
+                .send_command_with_timeout(
                     "DOM.querySelector",
                     json!({ "nodeId": root_id, "selector": trimmed }),
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .max(Duration::from_millis(25)),
                 )
                 .await
             {
@@ -160,14 +304,23 @@ impl CdpSession {
                         "invalid selector '{trimmed}': {err}"
                     )));
                 }
-                Err(_) => continue,
+                Err(_) => {
+                    search.refreshed = None;
+                    continue;
+                }
             };
             let matched_id = query_res.get("nodeId").and_then(Value::as_i64).unwrap_or(0);
             if matched_id <= 0 {
                 continue;
             }
             match self
-                .send_command("DOM.resolveNode", json!({ "nodeId": matched_id }))
+                .send_command_with_timeout(
+                    "DOM.resolveNode",
+                    json!({ "nodeId": matched_id }),
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .max(Duration::from_millis(25)),
+                )
                 .await
             {
                 Ok(resolved) => {
@@ -180,29 +333,28 @@ impl CdpSession {
                     }
                 }
                 Err(err) if self.is_broken() => return Err(err),
-                Err(_) => continue,
+                Err(_) => {
+                    search.refreshed = None;
+                    continue;
+                }
             }
+        }
+        if search.truncated && final_probe {
+            return Err(AutomationError::BrowserCdp(
+                "closed shadow search incomplete: DOM traversal limit reached".into(),
+            ));
         }
         Ok(None)
     }
 
     pub(crate) async fn probe_object_actionability(&mut self, object_id: &str) -> Result<Value> {
-        let res = self
-            .send_command(
-                "Runtime.callFunctionOn",
-                json!({
-                    "objectId": object_id,
-                    "functionDeclaration": ACTIONABILITY_FN_JS,
-                    "returnByValue": true
-                }),
-            )
-            .await?;
-        if let Some(exc) = res.get("exceptionDetails") {
-            return Err(AutomationError::BrowserCdp(format!(
-                "actionability check failed: {exc}"
-            )));
-        }
-        Ok(res.pointer("/result/value").cloned().unwrap_or(Value::Null))
+        self.call_element(
+            object_id,
+            ACTIONABILITY_FN_JS,
+            json!([]),
+            "actionability check failed",
+        )
+        .await
     }
 
     pub(crate) async fn resolve_object_viewport_center(
@@ -212,22 +364,14 @@ impl CdpSession {
         let fn_decl = format!(
             "function() {{ {VIEWPORT_RECT_DEEP_JS} const el = (this && this.nodeType === 3) ? this.parentElement : this; if (!el) return null; scrollElementIntoViewDeep(el); const r = getViewportRectDeep(el); return {{ x: r.left + r.width / 2, y: r.top + r.height / 2, width: r.width, height: r.height }}; }}"
         );
-        let res = self
-            .send_command(
-                "Runtime.callFunctionOn",
-                json!({
-                    "objectId": object_id,
-                    "functionDeclaration": fn_decl,
-                    "returnByValue": true
-                }),
+        let val = self
+            .call_element(
+                object_id,
+                &fn_decl,
+                json!([]),
+                "failed to compute bounding rect center",
             )
             .await?;
-        if let Some(exc) = res.get("exceptionDetails") {
-            return Err(AutomationError::BrowserCdp(format!(
-                "failed to compute bounding rect center: {exc}"
-            )));
-        }
-        let val = res.pointer("/result/value").cloned().unwrap_or(Value::Null);
         match (
             val.get("x").and_then(Value::as_f64),
             val.get("y").and_then(Value::as_f64),
@@ -241,22 +385,14 @@ impl CdpSession {
         &mut self,
         object_id: &str,
     ) -> Result<(bool, bool)> {
-        let res = self
-            .send_command(
-                "Runtime.callFunctionOn",
-                json!({
-                    "objectId": object_id,
-                    "functionDeclaration": ELEMENT_VISIBLE_FN_JS,
-                    "returnByValue": true
-                }),
+        let val = self
+            .call_element(
+                object_id,
+                ELEMENT_VISIBLE_FN_JS,
+                json!([]),
+                "wait_for visibility probe failed",
             )
             .await?;
-        if let Some(exc) = res.get("exceptionDetails") {
-            return Err(AutomationError::BrowserCdp(format!(
-                "wait_for visibility probe failed: {exc}"
-            )));
-        }
-        let val = res.pointer("/result/value").cloned().unwrap_or(Value::Null);
         let found = val.get("found").and_then(Value::as_bool).unwrap_or(false);
         let visible = val.get("visible").and_then(Value::as_bool).unwrap_or(false);
         Ok((found, visible))
@@ -270,32 +406,19 @@ impl CdpSession {
         btn_code: u8,
         count: u32,
     ) -> Result<Option<String>> {
-        let res = self
-            .send_command(
-                "Runtime.callFunctionOn",
-                json!({
-                    "objectId": object_id,
-                    "functionDeclaration": DOM_CLICK_ELEMENT_JS,
-                    "arguments": [
-                        { "value": x },
-                        { "value": y },
-                        { "value": btn_code },
-                        { "value": count }
-                    ],
-                    "returnByValue": true
-                }),
+        let val = self
+            .call_element(
+                object_id,
+                DOM_CLICK_ELEMENT_JS,
+                json!([{"value":x},{"value":y},{"value":btn_code},{"value":count}]),
+                "DOM click fallback threw exception",
             )
             .await?;
-        if let Some(exc) = res.get("exceptionDetails") {
-            return Err(AutomationError::BrowserCdp(format!(
-                "DOM click fallback threw exception: {exc}"
-            )));
-        }
-        if res.pointer("/result/value/found").and_then(Value::as_bool) == Some(true) {
+        if val["found"] == true {
             return Ok(None);
         }
-        let reason = res
-            .pointer("/result/value/reason")
+        let reason = val
+            .get("reason")
             .and_then(Value::as_str)
             .unwrap_or("element could not be clicked")
             .to_string();
@@ -310,24 +433,13 @@ impl CdpSession {
         let fn_decl = format!(
             "function(maxChars) {{ const __bifrostRootOverride = this; const rootSelector = null; const mainOnly = false; {EXTRACT_CONTENT_BODY_JS} }}"
         );
-        let res = self
-            .send_command(
-                "Runtime.callFunctionOn",
-                json!({
-                    "objectId": object_id,
-                    "functionDeclaration": fn_decl,
-                    "arguments": [{ "value": max_chars }],
-                    "returnByValue": true
-                }),
-            )
-            .await?;
-        if let Some(exc) = res.get("exceptionDetails") {
-            return Err(crate::browser::cdp_observability::format_cdp_js_exception(
-                "extract_content failed",
-                exc,
-            ));
-        }
-        Ok(res.pointer("/result/value").cloned().unwrap_or(Value::Null))
+        self.call_element(
+            object_id,
+            &fn_decl,
+            json!([{"value":max_chars}]),
+            "extract_content failed",
+        )
+        .await
     }
 }
 
@@ -383,7 +495,8 @@ mod tests {
             ]
         });
 
-        let roots = collect_closed_shadow_query_roots(&doc);
+        let (roots, truncated) = collect_closed_shadow_query_roots(&doc);
+        assert!(!truncated);
         assert_eq!(roots, vec![20, 32, 22, 25]);
     }
 
@@ -396,28 +509,29 @@ mod tests {
                 { "nodeId": 4, "shadowRoots": [{ "nodeId": 5, "shadowRootType": "user-agent" }] }
             ]
         });
-        assert!(collect_closed_shadow_query_roots(&doc).is_empty());
-        assert!(collect_closed_shadow_query_roots(&json!({})).is_empty());
+        assert!(collect_closed_shadow_query_roots(&doc).0.is_empty());
+        assert!(collect_closed_shadow_query_roots(&json!({})).0.is_empty());
     }
 
     #[test]
-    fn enforces_depth_and_root_count_bounds_and_classifies_selector_errors() {
+    fn enforces_depth_and_node_bounds_and_classifies_selector_errors() {
         // Deeply nested chain beyond MAX_SHADOW_WALK_DEPTH terminates safely without panicking
         let mut node = json!({ "nodeId": 999, "shadowRoots": [{ "nodeId": 1000, "shadowRootType": "closed" }] });
         for i in (1..=MAX_SHADOW_WALK_DEPTH + 4).rev() {
             node = json!({ "nodeId": i, "children": [node] });
         }
-        assert!(collect_closed_shadow_query_roots(&node).is_empty());
+        assert_eq!(collect_closed_shadow_query_roots(&node), (vec![], true));
 
-        // Cap at MAX_CLOSED_SHADOW_ROOTS
-        let many: Vec<Value> = (1..=(MAX_CLOSED_SHADOW_ROOTS + 10) as i64)
+        // A component past the old cut-off is still queryable.
+        let many: Vec<Value> = (1..=266)
             .map(|id| json!({ "nodeId": id, "shadowRootType": "closed" }))
             .collect();
         let wide = json!({ "nodeId": 9999, "shadowRoots": many });
-        assert_eq!(
-            collect_closed_shadow_query_roots(&wide).len(),
-            MAX_CLOSED_SHADOW_ROOTS
-        );
+        let (roots, truncated) = collect_closed_shadow_query_roots(&wide);
+        assert_eq!(roots.len(), 266);
+        assert!(!truncated);
+        let overflow = json!({"children":vec![json!({});MAX_SHADOW_WALK_NODES]});
+        assert!(collect_closed_shadow_query_roots(&overflow).1);
 
         assert!(is_invalid_selector_cdp_error(&AutomationError::BrowserCdp(
             "DOMException: not a valid selector".into()

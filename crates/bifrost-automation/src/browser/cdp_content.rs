@@ -17,7 +17,7 @@ const ANIMATION_SETTLE_POLL_MS: u64 = 50;
 const ANIMATION_SETTLE_THRESHOLD_PX: f64 = 1.5;
 
 pub(crate) const EXTRACT_CONTENT_BODY_JS: &str = r#"
-let root = (typeof __bifrostRootOverride !== 'undefined' && __bifrostRootOverride) ? __bifrostRootOverride : null;
+let root = __bifrostRootOverride;
 if (!root) {
   if (rootSelector) {
     root = querySelectorDeep(document, rootSelector);
@@ -394,7 +394,7 @@ impl CdpSession {
         };
         let main_only = !full_page && trimmed_sel.is_none();
         let expr = format!(
-            "(() => {{ {DEEP_QUERY_SELECTOR_JS} const rootSelector = {root_sel_json}; const mainOnly = {main_only}; const maxChars = {clamped_max}; {EXTRACT_CONTENT_BODY_JS} }})()"
+            "(() => {{ {DEEP_QUERY_SELECTOR_JS} const __bifrostRootOverride = null; const rootSelector = {root_sel_json}; const mainOnly = {main_only}; const maxChars = {clamped_max}; {EXTRACT_CONTENT_BODY_JS} }})()"
         );
         let mut val = self.eval_js(&expr).await?;
         if val.get("found").and_then(Value::as_bool) == Some(false) {
@@ -517,6 +517,7 @@ impl CdpSession {
         let clamped_timeout = timeout_ms.min(30_000);
         let deadline = Instant::now() + Duration::from_millis(clamped_timeout);
         let mut prev_pos: Option<(f64, f64)> = None;
+        let mut shadow = super::cdp_shadow::ShadowSearch::waiting();
 
         loop {
             let probe = if let Some(node_id) = backend_node_id {
@@ -579,7 +580,7 @@ impl CdpSession {
                 let mut probe_val = self.eval_js(&expr).await?;
                 if probe_val.get("found").and_then(Value::as_bool) == Some(false) {
                     if let Some(object_id) = self
-                        .resolve_closed_shadow_selector_object_id(sel_str)
+                        .poll_shadow_selector(sel_str, &mut shadow, deadline)
                         .await?
                     {
                         probe_val = self.probe_object_actionability(&object_id).await?;

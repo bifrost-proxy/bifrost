@@ -240,7 +240,7 @@ pub(crate) async fn dispatch_tab_command(
                     .await?
                 }
             };
-            let method = Box::pin(session.hover_point_with_method(x, y)).await?;
+            let method = Box::pin(session.hover_target(x, y, selector)).await?;
             // A hidden renderer can defer compositor input until activation.
             // DOM events reach handlers but cannot establish CSS :hover.
             if method == "dom_fallback" {
@@ -1231,6 +1231,15 @@ impl CdpSession {
     }
 
     pub(crate) async fn hover_point_with_method(&mut self, x: f64, y: f64) -> Result<&'static str> {
+        self.hover_target(x, y, None).await
+    }
+
+    async fn hover_target(
+        &mut self,
+        x: f64,
+        y: f64,
+        selector: Option<&str>,
+    ) -> Result<&'static str> {
         if !self.is_document_hidden().await? {
             self.send_command(
                 "Input.dispatchMouseEvent",
@@ -1241,10 +1250,13 @@ impl CdpSession {
         }
         let sx = if x.is_finite() { x } else { 0.0 };
         let sy = if y.is_finite() { y } else { 0.0 };
-        let expr = format!(
-            "(() => {{\
-                {DEEP_ELEMENT_FROM_POINT_JS}\
-                const hit = deepElementFromPoint(document, {sx}, {sy});\
+        let body = format!(
+            "{DEEP_ELEMENT_FROM_POINT_JS} {VIEWPORT_RECT_DEEP_JS}\
+                let hit = deepElementFromPoint(document, {sx}, {sy});\
+                if (src) {{\
+                    const top = getViewportRectDeep(src), local = src.getBoundingClientRect();\
+                    hit = {{el:src, x:{sx} - top.left + local.left, y:{sy} - top.top + local.top}};\
+                }}\
                 if (!hit) return false;\
                 const el = hit.el, view = el.ownerDocument.defaultView;\
                 const init = {{ bubbles: true, cancelable: true, composed: true, view, clientX: hit.x, clientY: hit.y }};\
@@ -1256,9 +1268,13 @@ impl CdpSession {
                 el.dispatchEvent(new view.MouseEvent('mouseover', init));\
                 el.dispatchEvent(new view.MouseEvent('mousemove', init));\
                 return true;\
-            }})()"
+            "
         );
-        let ok = self.eval_js(&expr).await?.as_bool() == Some(true);
+        let ok = self
+            .run_pointer_fallback(selector, None, &body)
+            .await?
+            .as_bool()
+            == Some(true);
         if !ok {
             return Err(AutomationError::NotFound(format!(
                 "tab is hidden and DOM hover fallback found no element at ({sx}, {sy})"
@@ -1344,22 +1360,16 @@ impl CdpSession {
             return Ok("cdp_input");
         }
 
-        let from_sel_json = match from_selector.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(s) => serde_json::to_string(s)?,
-            None => "null".to_string(),
-        };
-        let to_sel_json = match to_selector.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(s) => serde_json::to_string(s)?,
-            None => "null".to_string(),
-        };
         let sfx = if from_x.is_finite() { from_x } else { 0.0 };
         let sfy = if from_y.is_finite() { from_y } else { 0.0 };
         let stx = if to_x.is_finite() { to_x } else { 0.0 };
         let sty = if to_y.is_finite() { to_y } else { 0.0 };
-        let expr = format!(
-            "(() => {{ {DEEP_QUERY_SELECTOR_JS} {DEEP_ELEMENT_FROM_POINT_JS} return ({DOM_DRAG_FALLBACK_JS})({from_sel_json}, {to_sel_json}, {sfx}, {sfy}, {stx}, {sty}); }})()"
+        let body = format!(
+            "{DEEP_ELEMENT_FROM_POINT_JS} return ({DOM_DRAG_FALLBACK_JS})(src, dst, {sfx}, {sfy}, {stx}, {sty});"
         );
-        let val = self.eval_js(&expr).await?;
+        let val = self
+            .run_pointer_fallback(from_selector, to_selector, &body)
+            .await?;
         if val.get("ok").and_then(Value::as_bool) != Some(true) {
             let reason = val
                 .get("reason")

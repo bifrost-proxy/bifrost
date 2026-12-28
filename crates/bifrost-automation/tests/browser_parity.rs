@@ -2,6 +2,7 @@
 //! Uses an ephemeral profile and loopback site, never attaches to a user tab.
 use bifrost_automation::{
     browser::{discovery::build_managed_launch_args, BrowserService},
+    computer::{ScreenshotFrame, ScreenshotOutput},
     config::AutomationConfig,
     policy::{AbortSwitch, AutomationScope},
 };
@@ -25,6 +26,15 @@ impl Drop for Browser {
 
 #[tokio::test]
 async fn chromium_background_input_dialog_and_tab_ownership() {
+    run_chromium(false).await;
+}
+
+#[tokio::test]
+async fn chromium_targeting_regressions() {
+    run_chromium(true).await;
+}
+
+async fn run_chromium(targeting: bool) {
     let Some(binary) = std::env::var_os("BIFROST_TEST_CHROMIUM") else {
         return;
     };
@@ -108,6 +118,110 @@ Connection: close
     };
     action("navigate", json!({"url":url})).await.unwrap();
     action("claim_tab", json!({})).await.unwrap();
+    if targeting {
+        read(r#"(() => {
+          document.body.innerHTML = '<div id="host"></div><textarea id="editor"></textarea><div style="height:2000px"></div>';
+          const outer = host.attachShadow({mode:'closed'});
+          outer.innerHTML = '<div></div>';
+          const root = outer.firstChild.attachShadow({mode:'open'});
+          root.innerHTML = '<button id="target">target</button><button id="other">other</button><button id="cover" style="position:absolute;inset:0;width:300px;height:70px">cover</button>';
+          window.uncover = () => root.lastChild.remove();
+          window.hits = [];
+          for(const event of ['click','mousemove','drop']) root.addEventListener(event,e=>hits.push(event+':'+e.target.id));
+        })()"#).await;
+        let covered = action(
+            "click",
+            json!({"selector":"#target","action_timeout_ms":100}),
+        )
+        .await;
+        let err = covered.unwrap_err();
+        assert_eq!(err.error_code(), "ELEMENT_OCCLUDED", "{err}");
+        assert_eq!(read("hits").await, json!([]));
+        read("uncover()").await;
+        action("click", json!({"selector":"#target"}))
+            .await
+            .unwrap();
+        assert_eq!(read("hits.at(-1)").await, "click:target");
+        let tmp = run("open_tab", json!({"url":url})).await.unwrap();
+        run("activate_tab", json!({"tab_id":tmp["id"]}))
+            .await
+            .unwrap();
+        read("hits.length=0").await;
+        action("hover", json!({"selector":"#target"}))
+            .await
+            .unwrap();
+        assert_eq!(read("hits.at(-1)").await, "mousemove:target");
+        action(
+            "drag",
+            json!({"from_selector":"#target","to_selector":"#other"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(read("hits.includes('drop:other')").await, true);
+        action("activate_tab", json!({})).await.unwrap();
+        read("setTimeout(()=>{const h=document.body.appendChild(document.createElement('div'));h.attachShadow({mode:'closed'}).innerHTML='<button id=late>late</button>'},120)").await;
+        action(
+            "wait_for",
+            json!({"selector":"#late","timeout_ms":1500,"interval_ms":25}),
+        )
+        .await
+        .unwrap();
+        // A large list must not silently lose components beyond an ordinal limit.
+        read("for(let i=0;i<260;i++){let h=document.body.appendChild(document.createElement('div'));h.attachShadow({mode:'closed'}).innerHTML='<span id=row'+i+'>row</span>'}").await;
+        action("wait_for", json!({"selector":"#row259","timeout_ms":3000}))
+            .await
+            .unwrap();
+        let text = action(
+            "type_text",
+            json!({"selector":"#editor","text":"A@你👋\r\n","dispatch_key_events":true}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(text["dispatched_events"], 5);
+        assert_eq!(read("editor.value").await, "A@你👋\n");
+        read("editor.onkeydown=()=>alert('stop')").await;
+        let partial = action(
+            "type_text",
+            json!({"text":"abc","dispatch_key_events":true}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(partial["status"], "partial");
+        assert_eq!(partial["pending_dialog"]["message"], "stop");
+        assert!(partial["typed_chars"].as_u64().unwrap() < 3);
+        action("handle_dialog", json!({"accept":true}))
+            .await
+            .unwrap();
+        for dpr in [1, 2] {
+            action(
+                "set_viewport",
+                json!({"width":800,"height":600,"device_scale_factor":dpr}),
+            )
+            .await
+            .unwrap();
+            read("document.body.innerHTML='<div style=height:2200px></div><button id=aim style=position:absolute;left:40px;top:480px;width:80px;height:40px>aim</button>';aim.onclick=()=>aim.textContent='hit';scrollTo(0,400)").await;
+            for full in [false, true] {
+                let shot=action("screenshot",json!({"full_page":full,"region":{"x":40,"y":if full {480}else{80},"width":80,"height":40}})).await.unwrap();
+                assert_eq!(
+                    shot["coordinate_space"],
+                    if full { "css_document" } else { "css_viewport" }
+                );
+                assert_eq!(shot["scroll_y"], 400.0);
+                assert_eq!(shot["width"], 80 * dpr);
+                let shot: ScreenshotOutput = serde_json::from_value(shot).unwrap();
+                let frame = ScreenshotFrame::from_output(&shot).unwrap();
+                let (x, y) = frame.map_image_point(
+                    frame.image_width as f64 / 2.,
+                    frame.image_height as f64 / 2.,
+                );
+                assert_eq!((x, y), (80., 100.));
+                read("aim.textContent='aim'").await;
+                action("click", json!({"x":x,"y":y})).await.unwrap();
+                assert_eq!(read("aim.textContent").await, "hit");
+            }
+        }
+        return;
+    }
     for selector in ["#locked", "#count"] {
         assert!(
             action("set_value", json!({"selector":selector,"value":"bad"}))

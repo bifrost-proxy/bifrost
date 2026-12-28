@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 
 use crate::ax::truncate_inline;
 use crate::browser::cdp::CdpSession;
-use crate::browser::cdp_dom::{DEEP_QUERY_SELECTOR_JS, WAIT_FOR_SELECTOR_VISIBLE_JS};
+use crate::browser::cdp_dom::{DEEP_QUERY_SELECTOR_JS, ELEMENT_VISIBLE_FN_JS};
 use crate::browser::BrowserStatusReport;
 use crate::config::{AutomationError, Result};
 
@@ -298,6 +298,7 @@ impl CdpSession {
         let mut idle_since: Option<Instant> = None;
         let mut last_sel_found = false;
         let mut last_sel_visible = false;
+        let mut shadow = super::cdp_shadow::ShadowSearch::waiting();
         let mut last_ready_state: Option<String> = None;
 
         let outcome: Result<Value> = loop {
@@ -305,7 +306,7 @@ impl CdpSession {
             if let Some(selector_str) = sel {
                 let sel_json = serde_json::to_string(selector_str)?;
                 let expr = format!(
-                    "(() => {{ {DEEP_QUERY_SELECTOR_JS} return ({WAIT_FOR_SELECTOR_VISIBLE_JS})({sel_json}); }})()"
+                    "(() => {{ {DEEP_QUERY_SELECTOR_JS} const el=querySelectorDeep(document, {sel_json}); if (!el) return {{found:false, visible:false}}; return ({ELEMENT_VISIBLE_FN_JS}).call(el); }})()"
                 );
                 let val = match self.eval_js(&expr).await {
                     Ok(v) => v,
@@ -320,7 +321,7 @@ impl CdpSession {
                     last_sel_visible = val.get("visible").and_then(Value::as_bool).unwrap_or(false);
                     if !last_sel_found {
                         match self
-                            .resolve_closed_shadow_selector_object_id(selector_str)
+                            .poll_shadow_selector(selector_str, &mut shadow, deadline)
                             .await
                         {
                             Ok(Some(object_id)) => {

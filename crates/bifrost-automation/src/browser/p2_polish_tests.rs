@@ -435,6 +435,29 @@ async fn closed_shadow_dom_fallback_covers_click_hover_set_value_wait_for_extrac
     assert_eq!(xerr.error_code(), "ELEMENT_NOT_FOUND");
     assert!(xerr.to_string().contains("cross-origin iframe"));
 
+    // A missing selector should not request the document on every animation poll.
+    log.lock().clear();
+    let timeout = svc
+        .execute_command(
+            "wait_for",
+            &json!({"selector":"#absent","timeout_ms":350,"interval_ms":20}),
+            AutomationScope::Control,
+            &cfg,
+            dir.path(),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(timeout.to_string().contains("timed out"), "{timeout}");
+    {
+        let entries = log.lock();
+        let scans = entries
+            .iter()
+            .filter(|(m, _)| m == "DOM.getDocument")
+            .count();
+        assert!((1..=2).contains(&scans), "{scans} full scans");
+    }
+
     // 5. Missing selector in closed shadow returns NotFound
     let miss = svc
         .execute_command(
@@ -861,6 +884,9 @@ async fn closed_shadow_and_key_event_error_branches_are_handled_cleanly() {
                 let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
                 let cur = mode_srv.lock().clone();
                 let resp = match method {
+                    "Runtime.evaluate" if cur == "call_exc" => {
+                        json!({"id":id,"result":{"result":{"objectId":"obj-1"}}})
+                    }
                     "DOM.getDocument" => match cur.as_str() {
                         "doc_err" => {
                             json!({ "id": id, "error": { "code": -32000, "message": "DOM unavailable" } })
@@ -952,6 +978,14 @@ async fn closed_shadow_and_key_event_error_branches_are_handled_cleanly() {
 
     // callFunctionOn exceptionDetails & non-found branches across all closed-shadow helpers
     *mode.lock() = "call_exc".to_string();
+    assert!(sess
+        .run_pointer_fallback(Some("#a"), None, "throw new Error()")
+        .await
+        .is_err());
+    assert!(sess
+        .run_pointer_fallback(None, Some("#b"), "throw new Error()")
+        .await
+        .is_err());
     assert!(sess.probe_object_actionability("obj-1").await.is_err());
     assert!(sess.resolve_object_viewport_center("obj-1").await.is_err());
     assert!(sess.probe_object_visibility("obj-1").await.is_err());
