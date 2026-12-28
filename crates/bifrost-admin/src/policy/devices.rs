@@ -114,6 +114,7 @@ pub struct Account {
     pub secret: String,
     pub address: Option<IpAddr>,
     pub rules_only: bool,
+    private_only: bool,
     revoked: watch::Sender<bool>,
     traffic: Arc<Traffic>,
     wireguard: Arc<Mutex<WireguardStatus>>,
@@ -125,10 +126,27 @@ impl Account {
             secret,
             address,
             rules_only: false,
+            private_only: false,
             revoked: watch::channel(false).0,
             traffic: Default::default(),
             wireguard: Default::default(),
         }
+    }
+    fn from_record(id: String, row: &Record) -> Option<Self> {
+        let key = if row.private_only {
+            row.private_only_key()?.to_owned()
+        } else {
+            if row.secret.starts_with(PRIVATE_ONLY_KEY_PREFIX) {
+                return None;
+            }
+            row.secret.clone()
+        };
+        let mut account = Self::new(id, key, row.address);
+        account.private_only = row.private_only;
+        Some(account)
+    }
+    pub fn private_only(&self) -> bool {
+        self.private_only
     }
     pub fn connect(&self, peer: SocketAddr) -> Connection {
         *self.traffic.last.lock() = Some((peer.ip(), now()));
@@ -275,6 +293,37 @@ struct Record {
     secret: String,
     feed_secret: Option<String>,
     address: Option<IpAddr>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    private_only: bool,
+}
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+const PRIVATE_ONLY_KEY_PREFIX: &str = "private-only:";
+impl Record {
+    fn private_only_key(&self) -> Option<&str> {
+        if !self.private_only || self.protocol != "wireguard" || self.feed_secret.is_some() {
+            return None;
+        }
+        let key = self.secret.strip_prefix(PRIVATE_ONLY_KEY_PREFIX)?;
+        let bytes = STANDARD.decode(key).ok()?;
+        (bytes.len() == 32 && bytes != [0; 32] && STANDARD.encode(bytes) == key).then_some(key)
+    }
+    fn wireguard_public_identity(&self) -> Option<[u8; 32]> {
+        if self.protocol != "wireguard" {
+            return None;
+        }
+        let key = if self.private_only {
+            self.private_only_key()?
+        } else {
+            &self.secret
+        };
+        let bytes: [u8; 32] = STANDARD.decode(key).ok()?.try_into().ok()?;
+        Some(x25519_dalek::x25519(
+            bytes,
+            x25519_dalek::X25519_BASEPOINT_BYTES,
+        ))
+    }
 }
 #[derive(Clone, Default, Deserialize, Serialize)]
 struct Store {
@@ -292,6 +341,38 @@ struct Store {
     private_namespace_reserved: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     private_network_policy: Option<PrivateNetworkPolicy>,
+}
+impl Store {
+    fn valid_private_only(&self) -> bool {
+        self.rows.iter().all(|(id, row)| {
+            if !row.private_only {
+                return !row.secret.starts_with(PRIVATE_ONLY_KEY_PREFIX);
+            }
+            let Some(IpAddr::V4(ip)) = row.address else {
+                return false;
+            };
+            self.private_namespace_reserved
+                && row.target == "auto"
+                && uuid::Uuid::parse_str(id).is_ok_and(|u| !u.is_nil() && u.to_string() == *id)
+                && ip.octets()[..3] == [10, 77, 0]
+                && (2..=254).contains(&ip.octets()[3])
+                && row.wireguard_public_identity().is_some_and(|key| {
+                    self.rows
+                        .values()
+                        .filter(|r| r.wireguard_public_identity() == Some(key))
+                        .count()
+                        == 1
+                })
+                && self
+                    .rows
+                    .values()
+                    .filter(|r| r.address == row.address)
+                    .count()
+                    == 1
+                && !self.private_bindings.contains_key(id)
+                && !self.private_bindings.values().any(|x| x == id)
+        })
+    }
 }
 #[derive(Default)]
 struct State {
@@ -324,6 +405,7 @@ impl Devices {
             {
                 Some(store)
                     if store.valid_pairs()
+                        && store.valid_private_only()
                         && store
                             .private_network_policy
                             .as_ref()
@@ -343,10 +425,13 @@ impl Devices {
                         devices.private_policy_changes.send_replace(policy.revision);
                     }
                     for (id, r) in &store.rows {
-                        state.accounts.insert(
-                            id.clone(),
-                            Account::new(id.clone(), r.secret.clone(), r.address),
-                        );
+                        if let Some(account) = Account::from_record(id.clone(), r) {
+                            state.accounts.insert(id.clone(), account);
+                        } else {
+                            state.broken = true;
+                            devices.reserve_private_network();
+                            break;
+                        }
                     }
                     state.store = store;
                 }
@@ -436,8 +521,19 @@ impl Devices {
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.changes.subscribe()
     }
+    pub fn private_only_wireguard_identity_exists(&self, identity: &[u8; 32]) -> bool {
+        self.state
+            .read()
+            .store
+            .rows
+            .values()
+            .any(|r| r.private_only && r.wireguard_public_identity().as_ref() == Some(identity))
+    }
     pub fn accounts(&self, protocol: &str) -> Vec<Account> {
         let state = self.state.read();
+        if state.broken {
+            return vec![];
+        }
         let Some(l) = state.listeners.get(protocol) else {
             return vec![];
         };
@@ -448,6 +544,7 @@ impl Devices {
             }
             if protocol == "tuic"
                 && row.protocol == "wireguard"
+                && !row.private_only
                 && state
                     .listeners
                     .get("wireguard")
@@ -553,6 +650,9 @@ enum Command {
         target: String,
         network: Option<managed::Network>,
     },
+    CreatePrivateWireguard {
+        name: String,
+    },
     Edit {
         id: String,
         name: String,
@@ -578,6 +678,10 @@ enum Command {
     },
     ExportStartup {
         protocol: String,
+        id: String,
+        host: String,
+    },
+    ExportPrivateWireguard {
         id: String,
         host: String,
     },
@@ -667,7 +771,7 @@ impl State {
                     (ip, last, t.active.load(Relaxed) > 0)
                 }
             };
-            rows.push(json!({"id":a.id,"protocol":protocol,"name":name,"managed":managed,"target":target,"enabled":enabled,"available":available,"private_endpoint_available":private_endpoint_available,"export_blocked":export_blocked,"ip":ip,"last":last,"online":online,"up":t.up.load(Relaxed),"down":t.down.load(Relaxed),"private_ip":a.address,"wireguard_status":wg,"private_device_id":if managed { self.store.private_bindings.get(&a.id) } else { None }}));
+            rows.push(json!({"id":a.id,"protocol":protocol,"name":name,"managed":managed,"private_only":a.private_only(),"target":target,"enabled":enabled,"available":available,"private_endpoint_available":private_endpoint_available,"export_blocked":export_blocked,"ip":ip,"last":last,"online":online,"up":t.up.load(Relaxed),"down":t.down.load(Relaxed),"private_ip":a.address,"wireguard_status":wg,"private_device_id":if managed { self.store.private_bindings.get(&a.id) } else { None }}));
         };
         for (p, l) in &self.listeners {
             listeners.push(
@@ -694,7 +798,7 @@ impl State {
         }
         for (id, r) in &self.store.rows {
             let listener = self.listener(&r.protocol).ok();
-            let available = listener.is_some_and(|l| l.accepts(r));
+            let available = !r.private_only && listener.is_some_and(|l| l.accepts(r));
             let account_listener = self.account_listener(&r.protocol).ok();
             let conflict = account_listener.is_some_and(|l| l.has_startup(id));
             let private_endpoint_available = self.private_endpoint(id, r).is_some();
@@ -707,7 +811,11 @@ impl State {
                 true,
                 available,
                 private_endpoint_available,
-                conflict.then_some("conflict"),
+                if r.private_only {
+                    Some("private_only_export")
+                } else {
+                    conflict.then_some("conflict")
+                },
             );
         }
         self.store.present(&mut rows, &self.accounts);
@@ -862,6 +970,48 @@ impl Center {
                         secret: l.generate(),
                         feed_secret: address.map(|_| l.generate()),
                         address,
+                        private_only: false,
+                    },
+                );
+                id
+            }
+            Command::CreatePrivateWireguard { name } => {
+                if self.devices.private_ha_mode()
+                    || !self.devices.private_policy_runtime()
+                    || !state.private_policy_snapshot.enabled
+                    || !state.store.private_namespace_reserved
+                {
+                    return Err("Private network unavailable or not initialized".into());
+                }
+                let (name, target) = checked(name, "auto".into(), doc)?;
+                let l = state.account_listener("wireguard")?;
+                let Endpoint::Wireguard {
+                    reserved,
+                    private_network: true,
+                    ..
+                } = &l.endpoint
+                else {
+                    return Err("Private WireGuard listener unavailable".into());
+                };
+                let address = (2..=254)
+                    .map(|i| IpAddr::from([10, 77, 0, i]))
+                    .find(|ip| {
+                        !reserved.contains(ip)
+                            && !next.rows.values().any(|r| r.address == Some(*ip))
+                    })
+                    .ok_or("WireGuard address pool full")?;
+                let id = uuid::Uuid::new_v4().to_string();
+                next.rows.insert(
+                    id.clone(),
+                    Record {
+                        protocol: "wireguard".into(),
+                        name,
+                        target,
+                        enabled: true,
+                        secret: format!("{PRIVATE_ONLY_KEY_PREFIX}{}", l.generate()),
+                        feed_secret: None,
+                        address: Some(address),
+                        private_only: true,
                     },
                 );
                 id
@@ -870,6 +1020,9 @@ impl Center {
                 id, name, target, ..
             } => {
                 let row = next.rows.get_mut(&id).ok_or("Unknown device")?;
+                if row.private_only && target != "auto" {
+                    return Err("Private-only scope is immutable".into());
+                }
                 let was_denied = row.target == "deny";
                 (row.name, row.target) = checked(name, target, doc)?;
                 refresh = was_denied != (row.target == "deny");
@@ -882,8 +1035,13 @@ impl Center {
             Command::Rotate { id } => {
                 let row = next.rows.get_mut(&id).ok_or("Unknown device")?;
                 let l = state.account_listener(&row.protocol)?;
-                row.secret = l.generate();
-                row.feed_secret = row.address.map(|_| l.generate());
+                if row.private_only {
+                    row.secret = format!("{PRIVATE_ONLY_KEY_PREFIX}{}", l.generate());
+                    row.feed_secret = None;
+                } else {
+                    row.secret = l.generate();
+                    row.feed_secret = row.address.map(|_| l.generate());
+                }
                 id
             }
             Command::Delete { id } => {
@@ -902,6 +1060,12 @@ impl Center {
                 }
                 if self.devices.private_ha_mode() {
                     return Err("Private proxy-only binding is unavailable in HA mode; export a mixed WireGuard profile".into());
+                }
+                if [&id, &private_id]
+                    .iter()
+                    .any(|id| next.rows.get(*id).is_some_and(|r| r.private_only))
+                {
+                    return Err("Scoped credential cannot bind to another protocol".into());
                 }
                 state.check_private_binding(&id, &private_id)?;
                 refresh = next.private_bindings.get(&id) != Some(&private_id);
@@ -936,6 +1100,7 @@ impl Center {
                     secret: a.secret.clone(),
                     address: None,
                     feed_secret: None,
+                    private_only: false,
                 };
                 if !l.accepts(&record) {
                     return Err("Device unavailable".into());
@@ -952,6 +1117,9 @@ impl Center {
                 }
                 let r = next.rows.get(&id).ok_or("Unknown proxy device")?;
                 let device = next.rows.get(&private_id).ok_or("Unknown private device")?;
+                if r.private_only || device.private_only {
+                    return Err("Private-only credential cannot export mixed profile".into());
+                }
                 let l = state.listener(&r.protocol)?;
                 // The private endpoint does not need a separate TUIC rules-only
                 // listener: the existing authenticated proxy handles rule fetch.
@@ -970,8 +1138,28 @@ impl Center {
                     Some((&private_id, device, private_listener, None)),
                 );
             }
+            Command::ExportPrivateWireguard { id, host } => {
+                if self.devices.private_ha_mode()
+                    || !self.devices.private_policy_runtime()
+                    || !state.private_policy_snapshot.enabled
+                    || !state.store.private_namespace_reserved
+                {
+                    return Err("Private network unavailable".into());
+                }
+                let r = next.rows.get(&id).ok_or("Unknown device")?;
+                if r.private_only_key().is_none() || !next.valid_private_only() {
+                    return Err("Private-only credential unavailable".into());
+                }
+                let l = state
+                    .private_endpoint(&id, r)
+                    .ok_or("Private device unavailable")?;
+                return export::private_only_profile(r, l, &host);
+            }
             Command::Export { id, host } => {
                 let r = next.rows.get(&id).ok_or("Unknown device")?;
+                if r.private_only {
+                    return Err("Use private-only export".into());
+                }
                 let l = state.listener(&r.protocol)?;
                 if !r.enabled || l.has_startup(&id) || !l.accepts(r) {
                     return Err("Device unavailable".into());
@@ -1056,6 +1244,22 @@ impl Center {
                 peer.feed_secret = Some(listener.generate());
             }
         }
+        if !next.valid_private_only() || !next.valid_pairs() {
+            return Err("Invalid private credential scope".into());
+        }
+        let mut replacements = Vec::new();
+        if refresh {
+            for key in std::iter::once(id.clone()).chain(peer_id) {
+                let replacement = next
+                    .rows
+                    .get(&key)
+                    .map(|r| {
+                        Account::from_record(key.clone(), r).ok_or("Invalid private credential")
+                    })
+                    .transpose()?;
+                replacements.push((key, replacement));
+            }
+        }
         next.revision = next.revision.checked_add(1).ok_or("Revision overflow")?;
         let path = self.path.with_file_name("devices.json");
         let mut renamed = false;
@@ -1084,19 +1288,16 @@ impl Center {
             }
             return Err("Cannot persist accounts".into());
         }
-        if refresh {
-            for id in std::iter::once(id.clone()).chain(peer_id) {
-                let old = state.accounts.remove(&id);
-                if let Some(r) = next.rows.get(&id) {
-                    let mut a = Account::new(id.clone(), r.secret.clone(), r.address);
-                    if let Some(previous) = &old {
-                        a.traffic = previous.traffic.clone();
-                    }
-                    state.accounts.insert(id.clone(), a);
+        for (key, replacement) in replacements {
+            let old = state.accounts.remove(&key);
+            if let Some(mut account) = replacement {
+                if let Some(previous) = &old {
+                    account.traffic = previous.traffic.clone();
                 }
-                if let Some(a) = old {
-                    a.revoked.send_replace(true);
-                }
+                state.accounts.insert(key, account);
+            }
+            if let Some(previous) = old {
+                previous.revoked.send_replace(true);
             }
         }
         if next.private_network_policy != state.store.private_network_policy {

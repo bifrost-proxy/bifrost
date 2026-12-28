@@ -489,6 +489,7 @@ dependencies = [
  "url",
  "urlencoding",
  "uuid",
+ "x25519-dalek",
  "zip",
  "zstd",
 ]

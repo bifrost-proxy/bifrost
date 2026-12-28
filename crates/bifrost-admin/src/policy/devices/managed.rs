@@ -37,6 +37,7 @@ impl Store {
             ids.insert(&pair.id)
                 && proxy.protocol != "wireguard"
                 && peer.protocol == "wireguard"
+                && !peer.private_only
                 && proxy.enabled == peer.enabled
                 && peer.address.is_some()
                 && peer.address == pair.network.ip
@@ -138,6 +139,7 @@ impl Store {
                 secret: listener.generate(),
                 feed_secret: Some(listener.generate()),
                 address: network.ip,
+                private_only: false,
             },
         );
         self.pairs.insert(id.into(), Pair { id: peer, network });

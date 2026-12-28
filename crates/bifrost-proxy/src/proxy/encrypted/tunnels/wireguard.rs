@@ -203,6 +203,16 @@ impl Listener {
         };
         use std::collections::HashMap;
         let public = PublicKey::from(&self.private);
+        if routes
+            .policies
+            .devices
+            .private_only_wireguard_identity_exists(self.peer.as_bytes())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "WireGuard bootstrap identity conflicts with private-only scope",
+            ));
+        }
         if let Some(network) = &self.private_network {
             // Idempotent when serve_bound already seeded before every ingress;
             // direct listener tests/startup use the same durable entry point.
@@ -288,6 +298,14 @@ impl Listener {
                         continue;
                     };
                     let peer = PublicKey::from(init.peer_static_public);
+                    if peer == self.peer
+                        && routes
+                            .policies
+                            .devices
+                            .private_only_wireguard_identity_exists(peer.as_bytes())
+                    {
+                        continue;
+                    }
                     if let Some(id) = peers
                         .get(&peer)
                         .filter(|id| senders.get(*id).is_some_and(|tx| !tx.is_closed()))
@@ -528,7 +546,7 @@ impl Peer {
                             network.consume_member(&self.account, pkt, policies, &self.ha_member)
                         },
                     );
-                    if !outcome.is_consumed() {
+                    if !outcome.is_consumed() && !self.account.private_only() {
                         if let Some(network) =
                             self.private_network.as_ref().filter(|n| n.ha_enabled())
                         {
@@ -549,11 +567,13 @@ impl Peer {
                     *peer = Some(addr);
                     self.presence.authenticated(addr);
                     self.received(addr, pkt.len());
-                    if !self.private_network.as_ref().is_some_and(|network| {
-                        network
-                            .consume_member(&self.account, pkt, policies, &self.ha_member)
-                            .is_consumed()
-                    }) {
+                    if !self.account.private_only()
+                        && !self.private_network.as_ref().is_some_and(|network| {
+                            network
+                                .consume_member(&self.account, pkt, policies, &self.ha_member)
+                                .is_consumed()
+                        })
+                    {
                         if let Some(network) =
                             self.private_network.as_ref().filter(|n| n.ha_enabled())
                         {
@@ -611,6 +631,7 @@ impl Peer {
                 }
                 Some(frame) = stack.next() => {
                     let frame = frame?;
+                    if self.account.private_only(){continue;}
                     if let Some(addr) = peer {
                         if let Some((_,stats))=&self.connected{stats.record(0,frame.len() as u64);}
                         if let Some(network)=self.private_network.as_ref().filter(|n|n.ha_enabled()){
@@ -1015,6 +1036,96 @@ mod udp_tunnel_tests {
             assert!(a.recv().await.ends_with(b"normal-reply"));
             task.abort();
         }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn private_only_authenticated_wireguard_never_enters_ordinary_stack() {
+        timeout(Duration::from_secs(10),async {
+            let dir=tempfile::tempdir().unwrap();
+            let rows=serde_json::json!({
+                (MESH_A):{"protocol":"wireguard","name":"scoped","target":"auto","enabled":true,"secret":format!("private-only:{}",STANDARD.encode([41;32])),"feed_secret":null,"address":"10.77.0.11","private_only":true},
+                (MESH_B):{"protocol":"wireguard","name":"ordinary","target":"auto","enabled":true,"secret":STANDARD.encode([42;32]),"feed_secret":null,"address":"10.77.0.12"}
+            });
+            std::fs::write(dir.path().join("devices.json"),serde_json::to_vec(&serde_json::json!({"revision":1,"private_namespace_reserved":true,"rows":rows})).unwrap()).unwrap();
+            let policies=Arc::new(bifrost_admin::policy::Center::open(dir.path()));
+            let acl=serde_json::json!({"rules":[{"from":MESH_A,"to":MESH_B,"tcp":[7455],"udp":[7455]}]}).to_string();
+            let read=|k:&str|if k=="BIFROST_WIREGUARD_PRIVATE_NETWORK_ACL"{Some(acl.clone())}else{creds(k)};
+            let server=Listener::bind("127.0.0.1:0".parse().unwrap(),&read).await.unwrap();
+            let addr=server.local_addr().unwrap();
+            let routes=Routes{inspection:None,rules:Arc::new(NoOpRulesResolver),dns:Arc::default(),policies:policies.clone(),private_network:private_network::NetworkSlot::default()};
+            let task=tokio::spawn(server.serve(routes));
+            let mut a=Client::pair(addr,[41;32],3).await;
+            let mut b=Client::pair(addr,[42;32],4).await;
+            let account=policies.devices.accounts("wireguard").into_iter().find(|x|x.id==MESH_A).unwrap();
+            assert!(account.private_only());
+            let tcp=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let udp=UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let mut syn=Vec::new();
+            PacketBuilder::ipv4(A,[127,0,0,1],64).tcp(32000,tcp.local_addr().unwrap().port(),7,8192).syn().write(&mut syn,&[]).unwrap();
+            a.send(&syn).await;
+            a.send(&udp_packet(A,[127,0,0,1],32001,udp.local_addr().unwrap().port(),b"denied")).await;
+            assert!(timeout(Duration::from_millis(250),tcp.accept()).await.is_err());
+            assert!(timeout(Duration::from_millis(250),a.recv()).await.is_err());
+            let mut data=[0;64];
+            assert!(timeout(Duration::from_millis(250),udp.recv_from(&mut data)).await.is_err());
+            b.send(&udp_packet(B,[127,0,0,1],32002,udp.local_addr().unwrap().port(),b"ordinary-control")).await;
+            let (n,sender)=udp.recv_from(&mut data).await.unwrap();
+            assert_eq!(&data[..n],b"ordinary-control");
+            udp.send_to(b"ordinary-reply",sender).await.unwrap();
+            assert!(b.recv().await.ends_with(b"ordinary-reply"));
+            a.send(&udp_packet(A,B,32100,7455,b"private")).await;
+            assert!(b.recv().await.ends_with(b"private"));
+            b.send(&udp_packet(B,A,7455,32100,b"private-reply")).await;
+            assert!(a.recv().await.ends_with(b"private-reply"));
+            a.send(&udp_packet(A,B,32101,7456,b"wrong-port")).await;
+            assert!(timeout(Duration::from_millis(250),b.recv()).await.is_err());
+            let mut syn=Vec::new();
+            PacketBuilder::ipv4(B,[127,0,0,1],64).tcp(32003,tcp.local_addr().unwrap().port(),17,8192).syn().write(&mut syn,&[]).unwrap();
+            b.send(&syn).await;
+            let synack=b.recv().await;
+            assert!(synack.len()>=40);
+            assert_eq!(synack[33]&0x12,0x12);
+            assert!(!task.is_finished());
+            task.abort();
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn private_only_bootstrap_identity_conflict_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let rows = serde_json::json!({
+            (MESH_A): {
+                "protocol": "wireguard",
+                "name": "scoped-conflict",
+                "target": "auto",
+                "enabled": true,
+                "secret": format!("private-only:{}", STANDARD.encode([22; 32])),
+                "feed_secret": null,
+                "address": "10.77.0.11",
+                "private_only": true
+            }
+        });
+        std::fs::write(
+            dir.path().join("devices.json"),
+            serde_json::to_vec(
+                &serde_json::json!({"revision": 1, "private_namespace_reserved": true, "rows": rows}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let policies = Arc::new(bifrost_admin::policy::Center::open(dir.path()));
+        let server = Listener::bind("127.0.0.1:0".parse().unwrap(), &creds)
+            .await
+            .unwrap();
+        let routes = Routes {
+            inspection: None,
+            rules: Arc::new(NoOpRulesResolver),
+            dns: Arc::default(),
+            policies,
+            private_network: private_network::NetworkSlot::default(),
+        };
+        let err = server.serve(routes).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[tokio::test]

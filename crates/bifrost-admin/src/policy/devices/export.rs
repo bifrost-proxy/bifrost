@@ -136,6 +136,9 @@ fn profile_inner(
     private: Option<PrivateEndpoint<'_>>,
     proxy_private: bool,
 ) -> Result<Value, String> {
+    if r.private_only || private.is_some_and(|(_, d, ..)| d.private_only) {
+        return Err("Private-only scope cannot use general profile".into());
+    }
     let host = host.trim();
     if !host_valid(host) && host.parse::<IpAddr>().is_err()
         || host
@@ -240,6 +243,52 @@ fn profile_inner(
         "type":"remote","tag":format!("account-{role}"),"format":"source","http_client":"rules-gateway","update_interval":"15m",
         "url":format!("http://rules.bifrost.invalid/v1/rules?client=sing-box&format=source&policy={role}")
     })));
+    let bytes = encode(&r.name, &config)?;
+    Ok(json!({"config":config,"bpf":STANDARD.encode(&bytes),"frames":frames(&bytes)}))
+}
+
+/// Scope-limited local static export; never derived from a general profile.
+pub(super) fn private_only_profile(r: &Record, l: &Listener, host: &str) -> Result<Value, String> {
+    let key = r
+        .private_only_key()
+        .ok_or("Private-only credential unavailable")?;
+    let host: IpAddr = host
+        .trim()
+        .parse()
+        .map_err(|_| "Numeric server address required")?;
+    // This static profile is for an owner-managed local LAN or loopback
+    // listener only. Do not broaden it to public/CGNAT/link-local addresses
+    // or resolve hostnames whose address or ownership can change later.
+    let local = match host {
+        IpAddr::V4(ip) => (ip.is_private() || ip.is_loopback()) && ip.octets()[..3] != [10, 77, 0],
+        IpAddr::V6(ip) => ip.is_unique_local() || ip.is_loopback(),
+    };
+    if !local {
+        return Err("Private server must use a local LAN or loopback address".into());
+    }
+    let Endpoint::Wireguard {
+        public_key,
+        private_network: true,
+        ..
+    } = &l.endpoint
+    else {
+        return Err("Private listener unavailable".into());
+    };
+    let decoded = STANDARD
+        .decode(public_key)
+        .map_err(|_| "Invalid gateway identity")?;
+    if decoded.len() != 32 || decoded == [0; 32] || STANDARD.encode(decoded) != *public_key {
+        return Err("Invalid gateway identity".into());
+    }
+    let address = r.address.ok_or("Missing address")?;
+    let config = json!({
+        "log":{"level":"warn"},
+        "dns":{"servers":[{"type":"udp","tag":"private-dns","server":"10.77.0.1","server_port":53,"detour":"private-network"}],"final":"private-dns","strategy":"ipv4_only"},
+        "inbounds":[{"type":"tun","tag":"private-tun","address":["172.19.0.1/30"],"mtu":1280,"auto_route":true,"route_address":["10.77.0.0/24"]}],
+        "endpoints":[{"type":"wireguard","tag":"private-network","system":false,"mtu":1280,"address":[format!("{address}/32")],"private_key":key,
+            "peers":[{"address":host.to_string(),"port":l.port,"public_key":public_key,"allowed_ips":["10.77.0.0/24"],"persistent_keepalive_interval":25}]}],
+        "route":{"rules":[{"protocol":"dns","action":"hijack-dns"},{"domain_suffix":["bifrost.internal"],"action":"resolve","server":"private-dns"},{"ip_cidr":["10.77.0.0/24"],"action":"route","outbound":"private-network"},{"action":"reject"}],"final":"private-network"}
+    });
     let bytes = encode(&r.name, &config)?;
     Ok(json!({"config":config,"bpf":STANDARD.encode(&bytes),"frames":frames(&bytes)}))
 }
