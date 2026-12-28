@@ -12,11 +12,18 @@ const LIMIT: usize = 1024 * 1024;
 
 #[derive(Deserialize)]
 struct Envelope {
+    #[serde(default)]
     endpoints: Vec<Endpoint>,
+    #[serde(default)]
+    outbounds: Vec<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Endpoint {
+    #[serde(default)]
+    system: bool,
+    mtu: Option<u16>,
     #[serde(rename = "type")]
     kind: String,
     tag: String,
@@ -26,7 +33,9 @@ struct Endpoint {
     detour: Option<String>,
 }
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Peer {
+    persistent_keepalive_interval: Option<u16>,
     address: String,
     port: u16,
     public_key: String,
@@ -35,11 +44,18 @@ struct Peer {
 }
 
 pub(crate) struct Profile {
+    pub keepalive: Option<u16>,
+    pub plan: std::sync::Arc<policy::Plan>,
     pub ip: Ipv4Addr,
     pub host: String,
+    pub uplink: Option<u32>,
+    pub gateway: Option<crate::gateway::Gateway>,
     pub port: u16,
-    pub private: boringtun::x25519::StaticSecret,
-    pub public: boringtun::x25519::PublicKey,
+    pub keys: Option<(
+        boringtun::x25519::StaticSecret,
+        boringtun::x25519::PublicKey,
+    )>,
+    pub detour: bool,
 }
 
 fn key(s: &str) -> io::Result<[u8; 32]> {
@@ -65,22 +81,61 @@ fn field<'a>(bytes: &mut &'a [u8]) -> io::Result<&'a [u8]> {
     Err(bad())
 }
 fn bad() -> io::Error {
-    invalid("Expected a Bifrost .bpf with one direct private WireGuard endpoint")
+    invalid("Expected sing-box JSON or BPF with a managed WireGuard endpoint or one verified encrypted outbound")
 }
 
 pub fn parse(bytes: &[u8]) -> io::Result<Profile> {
-    let compressed = bytes.strip_prefix(&[3, 1]).ok_or_else(bad)?;
-    let raw = bounded(GzDecoder::new(compressed)).map_err(|_| bad())?;
-    let mut body = raw.as_slice();
-    let _name = field(&mut body)?;
-    body = body.strip_prefix(&[0; 4]).ok_or_else(bad)?;
-    let config: Envelope = serde_json::from_slice(field(&mut body)?).map_err(|_| bad())?;
-    let [ep]: [Endpoint; 1] = config.endpoints.try_into().map_err(|_| bad())?;
-    if !body.is_empty() || ep.kind != "wireguard" || ep.tag != "private-network" {
+    if bytes.len() > LIMIT {
         return Err(bad());
     }
-    if ep.detour.is_some() {
-        return Err(invalid("Proxy detours require a proxy client. Export a direct private profile without --via-proxy."));
+    let value: serde_json::Value = if let Some(compressed) = bytes.strip_prefix(&[3, 1]) {
+        let raw = bounded(GzDecoder::new(compressed)).map_err(|_| bad())?;
+        let mut body = raw.as_slice();
+        field(&mut body)?;
+        body = body.strip_prefix(&[0; 4]).ok_or_else(bad)?;
+        let config = serde_json::from_slice(field(&mut body)?).map_err(|_| bad())?;
+        if !body.is_empty() {
+            return Err(bad());
+        }
+        config
+    } else {
+        serde_json::from_slice(bytes).map_err(|_| bad())?
+    };
+    let plan = std::sync::Arc::new(policy::Plan::parse(&value)?);
+    let config: Envelope = serde_json::from_value(value).map_err(|_| bad())?;
+    let proxy = crate::gateway::Gateway::extract(&config.outbounds);
+    if proxy.is_none() && config.outbounds.iter().any(|o| o["type"] != "direct") {
+        return Err(invalid(
+            "Unsupported outbound, transport, TLS or plugin settings",
+        ));
+    }
+    if config.endpoints.is_empty() {
+        let gateway = proxy.ok_or_else(bad)?;
+        return Ok(Profile {
+            keepalive: None,
+            plan,
+            ip: Ipv4Addr::new(198, 18, 0, 1),
+            host: gateway.host.clone(),
+            port: 0,
+            gateway: Some(gateway),
+            uplink: None,
+            keys: None,
+            detour: false,
+        });
+    }
+    let [ep]: [Endpoint; 1] = config.endpoints.try_into().map_err(|_| bad())?;
+    if ep.kind != "wireguard" || ep.tag.is_empty() {
+        return Err(bad());
+    }
+    let detour = ep.detour.is_some();
+    if detour
+        && !proxy
+            .as_ref()
+            .is_some_and(|g| Some(&g.tag) == ep.detour.as_ref())
+    {
+        return Err(invalid(
+            "WireGuard detour must reference a single encrypted outbound",
+        ));
     }
     let [address]: [String; 1] = ep.address.try_into().map_err(|_| bad())?;
     let ip = address
@@ -88,20 +143,33 @@ pub fn parse(bytes: &[u8]) -> io::Result<Profile> {
         .and_then(|ip| ip.parse().ok())
         .filter(|ip| device(*ip))
         .ok_or_else(bad)?;
+    if ep.system || ep.mtu.is_some_and(|m| m != 1280) {
+        return Err(invalid(
+            "Managed WireGuard requires userspace mode and MTU 1280",
+        ));
+    }
     let [peer]: [Peer; 1] = ep.peers.try_into().map_err(|_| bad())?;
     if peer.port == 0
         || peer.allowed_ips != ["10.77.0.0/24"]
         || peer.pre_shared_key.is_some()
         || !valid_host(&peer.address)
+        || (detour && peer.address != "127.0.0.1")
     {
         return Err(bad());
     }
     Ok(Profile {
+        keepalive: peer
+            .persistent_keepalive_interval
+            .or(Some(25))
+            .filter(|v| *v != 0),
+        plan,
         ip,
+        gateway: proxy,
+        detour,
+        uplink: None,
         host: peer.address,
         port: peer.port,
-        private: key(&ep.private_key)?.into(),
-        public: key(&peer.public_key)?.into(),
+        keys: Some((key(&ep.private_key)?.into(), key(&peer.public_key)?.into())),
     })
 }
 pub fn valid_gateway(ip: IpAddr) -> bool {
@@ -110,7 +178,7 @@ pub fn valid_gateway(ip: IpAddr) -> bool {
         && !ip.is_multicast()
         && !matches!(ip,IpAddr::V4(addr) if addr.is_broadcast() || in_net(addr))
 }
-fn valid_host(host: &str) -> bool {
+pub(super) fn valid_host(host: &str) -> bool {
     if let Ok(addr) = host.parse::<IpAddr>() {
         return valid_gateway(addr);
     }
@@ -132,7 +200,7 @@ fn bounded(r: impl Read) -> io::Result<Vec<u8>> {
     }
     Ok(bytes)
 }
-fn path(dir: &Path, name: &str) -> io::Result<PathBuf> {
+pub(super) fn path(dir: &Path, name: &str) -> io::Result<PathBuf> {
     if !(1..=64).contains(&name.len())
         || !name
             .bytes()

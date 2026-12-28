@@ -41,19 +41,30 @@ def main():
         with bifrost(root, binary, admin, *args, BIFROST_WIREGUARD_PRIVATE_NETWORK_ACL='{"rules":[]}'):
             wait_for_listeners(admin)
             run("device", "add", "detour", "--private", "--via-proxy", "--host", HOST, "--export", "detour.bpf")
-            run("vpn", "import", "detour.bpf", fail=True)
+            run("vpn", "import", "detour.bpf")
+            assert json.loads(run("vpn", "probe", "detour"))["private_dns"]
+            for protocol in ("tuic","trojan","ss"):
+                profile = "native-" + protocol
+                run("device", "add", profile, "--protocol", protocol, "--private", "--via-proxy", "--host", HOST, "--export", profile + ".bpf")
+                run("vpn", "import", profile + ".bpf")
+                assert json.loads(run("vpn", "probe", profile))["private_dns"]
+                print("PASS WireGuard through",protocol)
             run("device", "add", "laptop", "--private", "--host", HOST, "--export", "laptop.bpf")
             run("vpn", "check", "laptop.bpf")
             run("vpn", "import", "laptop.bpf")
             run("vpn", "import", "laptop.bpf", fail=True)
             run("vpn", "status", fail=True)
+            for name in ("laptop", "native-tuic", "native-trojan", "native-ss"):
+                preview = json.loads(run("vpn", "preview", name, "192.0.2.1:443", "--domain", "sample.example"))
+                assert preview["rule_sets"] == 15, preview
+                print("PASS authenticated policy feeds",name)
             studio = json.loads(run("device", "add", "studio", "--private", "--system-interface"))
             run("device", "export", "studio", "--host", HOST, "--output", "studio.bpf")
             run("device", "advertise", "studio", "sill:tcp:7455")
             first = probe()
             assert first["private_dns"] and first["state"] == "connected"
             assert not first["services"] and not first["resolved"]
-            print("PASS native import, duplicate and detour rejection, handshake, empty private directory")
+            print("PASS native import, duplicate rejection and HY2 detour, handshake, empty private directory")
             run("device", "allow", "laptop", "studio", "--tcp", "7455")
             linked = probe()
             assert linked["resolved"] == [studio["private_ip"]], linked

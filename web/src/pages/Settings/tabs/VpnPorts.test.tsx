@@ -30,6 +30,9 @@ it.each(["vpn", "https"] as const)("exposes the canonical private-network entry 
       root.render(<MemoryRouter><VpnPorts onApplied={() => {}} /></MemoryRouter>);
       await Promise.resolve();
     });
+    const client = node.querySelector('[data-testid="vpn-client"]');
+    expect(client?.textContent).toContain("bifrost vpn manage");
+    expect(client?.textContent).toContain("bifrost vpn service dashboard");
     const link = node.querySelector<HTMLAnchorElement>('[data-testid="vpn-private-network-link"]');
     if (mode === "vpn") expect(link?.getAttribute("href")).toBe("/policy?view=private-network");
     else expect(link).toBeNull();

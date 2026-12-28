@@ -1,4 +1,4 @@
-//! Native private-only VPN. The local client never runs gateway admin commands.
+//! Native private and HY2 VPN. The local client never runs gateway admin commands.
 use clap::{Args, Subcommand};
 use serde::Serialize;
 use std::{
@@ -10,8 +10,13 @@ use std::{
 use tokio::sync::watch;
 mod control;
 mod directory;
+mod gateway;
+mod internet;
 mod packets;
+mod policy;
 mod profile;
+mod routes;
+mod startup;
 #[cfg(test)]
 mod tests;
 mod tunnel;
@@ -29,7 +34,14 @@ fn invalid(s: &'static str) -> io::Error {
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// Check a direct Bifrost WireGuard profile without connecting
+    /// Start the loopback VPN client WebUI. Run elevated for TUN access.
+    Manage,
+    /// Install, locate or remove the machine's boot-time VPN manager
+    Service {
+        #[arg(value_parser=["install","remove","dashboard","run"])]
+        action: String,
+    },
+    /// Check a sing-box JSON or BPF profile without connecting
     Check { file: PathBuf },
     /// Save an independent .bpf under a local name (never overwrites)
     Import {
@@ -43,11 +55,17 @@ pub enum Command {
         #[command(flatten)]
         options: Options,
     },
-    /// Route 10.77.0.0/24 in the foreground. Trust only full-access peers by default.
+    /// Route the private network and optionally public TCP/UDP in the foreground. Trust only full-access peers by default.
     Connect {
         profile: String,
         #[command(flatten)]
         options: Options,
+        /// Private only, profile policy, global proxy or smart routing
+        #[arg(long,default_value="private",value_parser=["private","global","smart","profile"])]
+        mode: String,
+        /// Additional direct networks in smart mode
+        #[arg(long, value_delimiter = ',')]
+        direct: Vec<ipnet::IpNet>,
         /// Reject new inbound requests even from full-access peers
         #[arg(long, conflicts_with_all=["listen_tcp","listen_udp"])]
         outbound_only: bool,
@@ -56,6 +74,15 @@ pub enum Command {
         listen_tcp: Vec<u16>,
         #[arg(long,value_delimiter=',',value_parser=clap::value_parser!(u16).range(1..))]
         listen_udp: Vec<u16>,
+    },
+    /// Load gateway policy and explain a decision without changing routes
+    Preview {
+        profile: String,
+        destination: std::net::SocketAddr,
+        #[arg(long, default_value = "")]
+        domain: String,
+        #[arg(long,default_value="tcp",value_parser=["udp","tcp"])]
+        network: String,
     },
     /// Print local tunnel state
     Status,
@@ -73,9 +100,6 @@ pub enum Command {
 
 #[derive(Args, Default)]
 pub struct Options {
-    /// Only private networking is supported
-    #[arg(long,default_value="private",value_parser=["private"])]
-    mode: String,
     /// Service types to discover on this network
     #[arg(long,value_delimiter=',',default_value="http:tcp,https:tcp,sill:tcp,ssh:tcp",value_parser=directory::validate_type)]
     service: Vec<String>,
@@ -120,11 +144,17 @@ pub fn run(cmd: Command, root: PathBuf) -> io::Result<()> {
 async fn execute(cmd: Command, dir: &Path) -> io::Result<String> {
     use Command::*;
     match cmd {
+        Manage => control::manager::run(dir, false).await,
+        Service { action } => startup::service(&action).await,
+        Dashboard if dir.join("manager.json").is_file() => control::manager::url(dir),
         Check { file } => {
             let conf = profile::parse(&profile::bytes(&file)?)?;
             Ok(format!(
-                "Valid direct private profile · {} · MTU {MTU}",
-                conf.ip
+                "Valid profile · {} · WireGuard={} · gateway={} · detour={} · MTU {MTU}",
+                conf.ip,
+                conf.keys.is_some(),
+                conf.gateway.as_ref().map_or("none", |g| g.protocol.name()),
+                conf.detour
             ))
         }
         Import { file, name } => {
@@ -135,6 +165,15 @@ async fn execute(cmd: Command, dir: &Path) -> io::Result<String> {
                 .ok_or_else(|| invalid("Provide --name"))?;
             let conf = profile::store(dir, &file, name)?;
             Ok(format!("Imported {name} · {}", conf.ip))
+        }
+        Preview {
+            profile,
+            destination,
+            domain,
+            network,
+        } => {
+            let mut p = profile::load(dir, &profile)?;
+            internet::preview(&mut p, destination, &domain, &network).await
         }
         Probe { profile, options } => {
             options.validate()?;
@@ -158,6 +197,8 @@ async fn execute(cmd: Command, dir: &Path) -> io::Result<String> {
         Connect {
             profile,
             mut options,
+            mode,
+            direct,
             outbound_only,
             listen_tcp,
             listen_udp,
@@ -168,6 +209,15 @@ async fn execute(cmd: Command, dir: &Path) -> io::Result<String> {
             options.validate()?;
             let _lock = control::lock(dir)?;
             let conf = profile::load(dir, &profile)?;
+            if mode != "private" {
+                return internet::connect(dir, conf, &options, &mode, direct).await;
+            }
+            if !direct.is_empty() {
+                return Err(invalid("--direct requires smart mode"));
+            }
+            if conf.keys.is_none() {
+                return Err(invalid("Proxy-only profile requires global or smart mode"));
+            }
             let tun = tunnel::adapter(conf.ip).await?;
             let name = tun.name()?;
             eprintln!("Private VPN · {name} · {}/24 · Ctrl+C to stop", conf.ip);

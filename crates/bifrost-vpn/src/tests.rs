@@ -83,6 +83,33 @@ fn tcp(src: Ipv4Addr, dst: Ipv4Addr, from: u16, to: u16, syn: bool) -> Vec<u8> {
 
 #[test]
 fn strict_profiles_and_nonsecret_errors() {
+    for (path, key, val) in [
+        ("/endpoints/0", "script", json!("ignored")),
+        ("/endpoints/0", "system", json!(true)),
+        ("/endpoints/0", "mtu", json!(9000)),
+        ("/endpoints/0/peers/0", "extension", json!({})),
+        (
+            "/endpoints/0/peers/0",
+            "persistent_keepalive_interval",
+            json!(65536),
+        ),
+    ] {
+        let mut cfg = conf(1024);
+        cfg.pointer_mut(path).unwrap()[key] = val;
+        assert!(profile::parse(&bpf(&cfg)).is_err(), "{key}");
+    }
+    for (seconds, expected) in [(0, None), (20, Some(20)), (50, Some(50))] {
+        let mut cfg = conf(1024);
+        cfg["endpoints"][0]["peers"][0]["persistent_keepalive_interval"] = json!(seconds);
+        assert_eq!(profile::parse(&bpf(&cfg)).unwrap().keepalive, expected);
+    }
+    let mut direct_cfg = conf(1024);
+    direct_cfg["route"] = json!({"default_domain_resolver":"default"});
+    direct_cfg["dns"] = json!({"servers":[{"type":"local","tag":"local"},{"type":"local","tag":"default"}],"final":"default"});
+    direct_cfg["outbounds"] = json!([{"type":"direct","tag":"direct","domain_resolver":"local"}]);
+    profile::parse(&bpf(&direct_cfg)).unwrap();
+    direct_cfg["outbounds"][0]["domain_resolver"] = json!("other");
+    assert!(profile::parse(&bpf(&direct_cfg)).is_err());
     let cfg = conf(1024);
     let p = profile::parse(&bpf(&cfg)).unwrap();
     assert_eq!((p.ip, p.port), (LOCAL, 1024));
@@ -135,7 +162,7 @@ fn strict_profiles_and_nonsecret_errors() {
     assert!(profile::parse(&bpf(&direct)).is_err());
     for line in [
         "connect n --listen-tcp 0",
-        "connect n --mode global",
+        "connect n --mode invalid",
         "probe n --service bad",
         "probe n --service a:ftp",
         "probe n --service a.b:udp",
@@ -405,7 +432,20 @@ async fn live_control_and_data_path() {
     profile::prepare(dir).unwrap();
     let (mem, app) = memory().await;
     let scenario = async {
-        let status = wait_state(dir, "connected").await;
+        // The handshake can finish before the directory response arrives.
+        let status = timeout(WAIT, async {
+            loop {
+                let status = wait_state(dir, "connected").await;
+                if status["full_access"] == json!([OTHER])
+                    && status["services"].as_array().is_some_and(|s| !s.is_empty())
+                {
+                    break status;
+                }
+                sleep(Duration::from_millis(40)).await;
+            }
+        })
+        .await
+        .unwrap();
         assert_eq!(status["interface"], "fixture");
         assert_eq!(status["full_access"], json!([OTHER]));
         assert!(execute(Command::Peers, dir)

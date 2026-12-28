@@ -409,6 +409,12 @@ jobs:
         with:
           shared-key: rust-${{ matrix.target }}
 
+      - name: Verify and embed Windows VPN driver
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./scripts/ci/prepare-wintun.ps1 -Target "${{ matrix.target }}"
+
       - name: Build (native)
         if: ${{ !matrix.cross }}
         env:
@@ -437,6 +443,7 @@ jobs:
           Copy-Item "target/${{ matrix.target }}/release/bifrost.exe" "dist/${ARCHIVE_NAME}/"
           Copy-Item "README.md" "dist/${ARCHIVE_NAME}/" -ErrorAction SilentlyContinue
           Copy-Item "LICENSE" "dist/${ARCHIVE_NAME}/" -ErrorAction SilentlyContinue
+          Copy-Item "$env:RUNNER_TEMP/bifrost-driver/wintun/LICENSE.txt" "dist/${ARCHIVE_NAME}/WINTUN-LICENSE.txt"
           Compress-Archive -Path "dist/${ARCHIVE_NAME}" -DestinationPath "dist/${ARCHIVE_NAME}.zip"
 
       - name: Generate checksum

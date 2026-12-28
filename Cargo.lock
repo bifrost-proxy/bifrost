@@ -936,22 +936,31 @@ name = "bifrost-vpn"
 version = "0.0.228"
 dependencies = [
  "base64 0.22.1",
+ "bifrost-proxy",
  "boringtun",
  "clap",
  "etherparse",
  "flate2",
+ "futures-util",
  "getifaddrs",
  "hickory-proto",
  "http-body-util",
  "hyper",
  "hyper-util",
+ "ipnet",
+ "netstack-smoltcp",
  "rand 0.8.7",
+ "regex",
  "serde",
  "serde_json",
+ "socket2 0.6.5",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tun-rs",
  "uuid",
+ "webpki-roots 1.0.9",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

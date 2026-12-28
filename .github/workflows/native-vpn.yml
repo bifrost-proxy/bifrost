@@ -15,7 +15,7 @@ jobs:
       matrix:
         os: [macos-15, windows-2025, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 45
     env:
       CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
@@ -23,15 +23,16 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - name: Test the portable client
-        run: cargo test --locked -p bifrost-vpn
-      - name: Verify the official signed Wintun distribution
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Verify and embed the official Wintun distribution
         if: runner.os == 'Windows'
         shell: pwsh
-        run: |
-          Invoke-WebRequest https://www.wintun.net/builds/wintun-0.14.1.zip -OutFile wintun.zip
-          if ((Get-FileHash wintun.zip -Algorithm SHA256).Hash -ne '07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51') { throw 'Wrong Wintun digest' }
-          Expand-Archive wintun.zip -DestinationPath driver
+        run: ./scripts/ci/prepare-wintun.ps1 -Target x86_64-pc-windows-msvc
+      - name: Test the portable client
+        run: cargo test --locked -p bifrost-vpn
       - name: Verify adapter creation, route, encrypted UDP echo and cleanup
         shell: bash
         run: |
@@ -40,13 +41,11 @@ jobs:
           python_bin=python3
           if [[ "$RUNNER_OS" == Windows ]]; then python_bin=python; fi
           "$python_bin" - <<'PY'
-          import json, os, shutil, subprocess
+          import json, os, subprocess
           from pathlib import Path
           with open('test-binary.json') as source:
               [binary] = [entry['executable'] for entry in map(json.loads, source)
                           if entry.get('executable') and entry['target']['name'] == 'bifrost_vpn']
-          if os.name == 'nt':
-              shutil.copyfile('driver/wintun/bin/amd64/wintun.dll', Path(binary).with_name('wintun.dll'))
           elevate = [] if os.name == 'nt' else ['sudo', '-n']
           cmd = elevate + [binary, '--ignored', '--exact', 'tests::platform_adapter_round_trip', '--nocapture']
           out = subprocess.check_output(cmd, text=True, timeout=60)

@@ -1,0 +1,275 @@
+//! One adapter, two independent data paths. WireGuard retries must not stall HY2.
+mod dispatch;
+use super::*;
+use bifrost_proxy::vpn_egress::{Client, Uplink};
+use futures_util::{SinkExt, StreamExt};
+use std::{
+    collections::HashMap,
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+};
+use tokio::{
+    net::{TcpSocket, TcpStream, UdpSocket},
+    sync::{mpsc, Mutex},
+    task::JoinSet,
+    time::timeout,
+};
+use tunnel::Link;
+
+pub async fn detour(p: &profile::Profile, bridge: UdpSocket) -> io::Result<()> {
+    let g = p
+        .gateway
+        .clone()
+        .ok_or_else(|| invalid("Missing gateway detour"))?;
+    let server = timeout(
+        Duration::from_secs(8),
+        tokio::net::lookup_host((&*g.host, g.port)),
+    )
+    .await??
+    .find(|s| profile::valid_gateway(s.ip()))
+    .ok_or_else(|| invalid("No gateway address"))?;
+    let index = match p.uplink {
+        Some(i) => i,
+        None => routes::uplink(server)?,
+    };
+    let hy = Client::new(
+        server,
+        g.name,
+        g.password,
+        g.ca,
+        g.protocol,
+        Uplink {
+            index,
+            bind: routes::pin_udp,
+            tcp: |s, i, v| routes::bind(&socket2::SockRef::from(s), i, v),
+        },
+    );
+    let (tx, rx) = mpsc::channel(64);
+    let (back, mut replies) = mpsc::channel(64);
+    let worker = hy.udp(SocketAddr::from((Ipv4Addr::LOCALHOST, p.port)), rx, back);
+    tokio::pin!(worker);
+    let mut data = vec![0; 65536];
+    loop {
+        tokio::select! {
+            r=&mut worker=>return r,
+            n=bridge.recv(&mut data)=>{let _=tx.try_send(data[..n?].to_vec());},
+            reply=replies.recv()=>if let Some(b)=reply{bridge.send(&b).await?;}else{return Err(io::ErrorKind::BrokenPipe.into())}
+        }
+    }
+}
+struct Exit {
+    gateway: Client,
+    plan: Arc<policy::Plan>,
+    snapshot: std::sync::RwLock<policy::Snapshot>,
+    mode: String,
+    has_private: bool,
+    names: policy::dns::Cache,
+    index: u32,
+    policy: routes::Split,
+}
+impl Exit {
+    async fn open(p: &mut profile::Profile, policy: routes::Split, mode: &str) -> io::Result<Self> {
+        let g = p
+            .gateway
+            .clone()
+            .ok_or_else(|| invalid("A supported gateway is required"))?;
+        let server = timeout(
+            Duration::from_secs(8),
+            tokio::net::lookup_host((&*g.host, g.port)),
+        )
+        .await??
+        .find(|s| profile::valid_gateway(s.ip()))
+        .ok_or_else(|| invalid("No gateway address"))?;
+        let index = routes::uplink(server)?;
+        if !p.detour && p.keys.is_some() {
+            if p.host != g.host {
+                return Err(invalid("Combined profiles require a shared gateway host"));
+            }
+            p.host = server.ip().to_string();
+        }
+        p.gateway.as_mut().unwrap().host = server.ip().to_string();
+        p.uplink = Some(index);
+        let hy = Client::new(
+            server,
+            g.name,
+            g.password,
+            g.ca,
+            g.protocol,
+            Uplink {
+                index,
+                bind: routes::pin_udp,
+                tcp: |s, i, v| routes::bind(&socket2::SockRef::from(s), i, v),
+            },
+        );
+        hy.ready()
+            .await
+            .map_err(|_| invalid("Gateway preflight failed before route installation"))?;
+        Ok(Self {
+            snapshot: std::sync::RwLock::new(p.plan.load(&hy).await?),
+            plan: p.plan.clone(),
+            has_private: p.keys.is_some(),
+            names: Default::default(),
+            mode: mode.into(),
+            gateway: hy,
+            index,
+            policy,
+        })
+    }
+    async fn direct_tcp(&self, dst: SocketAddr) -> io::Result<TcpStream> {
+        let sock = if dst.is_ipv4() {
+            TcpSocket::new_v4()?
+        } else {
+            TcpSocket::new_v6()?
+        };
+        routes::bind(&socket2::SockRef::from(&sock), self.index, dst.is_ipv6())?;
+        sock.connect(dst).await
+    }
+}
+
+struct Private<'a, L> {
+    dev: &'a L,
+    rx: Mutex<mpsc::Receiver<Vec<u8>>>,
+}
+impl<L: Link> Link for Private<'_, L> {
+    async fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        let mut rx = self.rx.lock().await;
+        let data = rx.recv().await.ok_or(io::ErrorKind::BrokenPipe)?;
+        buf[..data.len()].copy_from_slice(&data);
+        Ok(data.len())
+    }
+    async fn write(&self, buf: &[u8]) -> io::Result<()> {
+        self.dev.write(buf).await
+    }
+}
+type Datagram = (Vec<u8>, SocketAddr, SocketAddr);
+async fn relay(
+    exit: Arc<Exit>,
+    src: SocketAddr,
+    dst: SocketAddr,
+    mut flow: mpsc::Receiver<Vec<u8>>,
+    out: mpsc::Sender<Datagram>,
+) -> io::Result<()> {
+    let (tx, rx) = mpsc::channel(32);
+    let (back, mut replies) = mpsc::channel(32);
+    let worker = exit.udp(dst, rx, back);
+    tokio::pin!(worker);
+    loop {
+        tokio::select! {
+            r=&mut worker=>return r,
+            data=flow.recv()=>if let Some(b)=data{let _=tx.try_send(b);}else{return Ok(())},
+            data=replies.recv()=>if let Some(b)=data{let _=out.try_send((b,dst,src));}else{return Ok(())},
+            _=tokio::time::sleep(Duration::from_secs(60))=>return Ok(())
+        }
+    }
+}
+fn public(ip: IpAddr) -> bool {
+    !ip.is_multicast()
+        && !ip.is_unspecified()
+        && !ip.is_loopback()
+        && !matches!(ip,IpAddr::V4(v) if in_net(v)||v.is_broadcast())
+}
+async fn forward(
+    dev: &impl Link,
+    exit: Arc<Exit>,
+    private: mpsc::Sender<Vec<u8>>,
+) -> io::Result<()> {
+    let (stack, runner, udp, tcp) = netstack_smoltcp::StackBuilder::default()
+        .enable_tcp(true)
+        .enable_udp(true)
+        .mtu(MTU as usize)
+        .build()?;
+    let (mut feed, mut frames) = stack.split();
+    let mut runner = runner.unwrap();
+    let mut tcp = tcp.unwrap();
+    let (mut udp_rx, mut udp_tx) = udp.unwrap().split();
+    let (out, mut incoming) = mpsc::channel(256);
+    let mut tasks = JoinSet::new();
+    let mut flows = HashMap::<(SocketAddr, SocketAddr), mpsc::Sender<Vec<u8>>>::new();
+    let mut frame = vec![0; 65536];
+    let mut clean = tokio::time::interval(Duration::from_secs(5));
+    loop {
+        tokio::select! {
+            r=&mut runner=>return r,
+            n=dev.read(&mut frame)=>{
+                let b=&frame[..n?];
+                if b.is_empty(){return Err(io::ErrorKind::UnexpectedEof.into())}
+                if b[0]>>4==4 && b.get(16..19)==Some(&[10,77,0]){
+                    let _=private.try_send(b.to_vec());
+                }else if matches!(b[0]>>4,4|6){
+                    feed.send(b.to_vec()).await?;
+                }
+            }
+            Some(packet)=frames.next()=>dev.write(&packet?).await?,
+            Some((io,_,dst))=tcp.next()=>{
+                if tasks.len()<1024&&public(dst.ip()){
+                    let exit=exit.clone();
+                    tasks.spawn(async move{exit.tcp(io,dst).await});
+                }
+            }
+            Some((data,src,dst))=udp_rx.next()=>{
+                if !public(dst.ip()){continue}
+                let key=(src,dst);
+                if flows.get(&key).is_none_or(|tx|tx.is_closed()) {
+                    if tasks.len()>=1024||flows.len()>=2048{continue}
+                    let (tx,rx)=mpsc::channel(32);
+                    tasks.spawn(relay(exit.clone(),src,dst,rx,out.clone()));
+                    flows.insert(key,tx);
+                }
+                let _=flows[&key].try_send(data);
+            }
+            Some(reply)=incoming.recv()=>udp_tx.send(reply).await?,
+            _=clean.tick()=>flows.retain(|_,tx| !tx.is_closed()),
+            Some(_)=tasks.join_next()=>{}
+        }
+    }
+}
+pub async fn preview(
+    p: &mut profile::Profile,
+    dst: SocketAddr,
+    domain: &str,
+    network: &str,
+) -> io::Result<String> {
+    let exit = Exit::open(p, routes::Split::new(false, vec![])?, "profile").await?;
+    let s = exit.snapshot.read().unwrap();
+    let decision = exit
+        .plan
+        .decide(
+            &s,
+            &policy::Target {
+                name: domain,
+                addr: dst,
+                network,
+                query: "",
+            },
+        )
+        .unwrap_or(policy::Decision::Gateway);
+    Ok(serde_json::json!({"rule_sets":s.len(),"route":format!("{decision:?}"),"dns":format!("{:?}",exit.plan.dns.select(&s,domain,"A"))}).to_string())
+}
+pub async fn connect(
+    dir: &Path,
+    mut p: profile::Profile,
+    opts: &Options,
+    mode: &str,
+    direct: Vec<ipnet::IpNet>,
+) -> io::Result<String> {
+    let mut networks = direct;
+    if mode == "smart" {
+        networks.extend(&p.plan.exclude)
+    }
+    let exit =
+        Arc::new(Exit::open(&mut p, routes::Split::new(mode == "smart", networks)?, mode).await?);
+    let dev = tunnel::adapter_for(p.ip, true).await?;
+    let name = dev.name()?;
+    let _guard = routes::Routes::install(name.clone())?;
+    let (tx, rx) = mpsc::channel(256);
+    let link = Private {
+        dev: &dev,
+        rx: Mutex::new(rx),
+    };
+    tokio::select! {
+        r=control::serve(dir,&p,opts,&link,&name)=>r?,
+        r=forward(&dev,exit.clone(),tx)=>r?,
+        _=exit.refresh()=>unreachable!(),
+    }
+    Ok(String::new())
+}

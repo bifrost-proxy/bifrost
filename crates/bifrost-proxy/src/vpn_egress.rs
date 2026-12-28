@@ -1,0 +1,216 @@
+//! Adapter from native VPN flows to the existing encrypted client implementations.
+pub use crate::proxy::encrypted::sniff::tcp_hint;
+use crate::proxy::encrypted::{ss, trojan, tunnels::quic_client as quic, Downstream, UdpFlow};
+use rustls::pki_types::{pem::PemObject, CertificateDer, ServerName};
+use std::{io, net::SocketAddr, sync::Arc};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::{TcpSocket, TcpStream},
+    sync::mpsc,
+    time::{timeout, Duration},
+};
+use uuid::Uuid;
+
+#[derive(Clone, Copy)]
+pub struct Uplink {
+    pub index: u32,
+    pub bind: fn(&std::net::UdpSocket, u32) -> io::Result<()>,
+    pub tcp: fn(&TcpSocket, u32, bool) -> io::Result<()>,
+}
+tokio::task_local! { pub(crate) static UPLINK: Uplink; }
+
+#[derive(Clone)]
+pub enum Transport {
+    Hysteria2,
+    Tuic { uuid: Uuid, reliable: bool },
+    Trojan,
+    Shadowsocks { method: String },
+}
+impl Transport {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Hysteria2 => "hysteria2",
+            Self::Tuic { .. } => "tuic",
+            Self::Trojan => "trojan",
+            Self::Shadowsocks { .. } => "shadowsocks",
+        }
+    }
+}
+pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<S: AsyncRead + AsyncWrite + Unpin + Send> Stream for S {}
+pub type Connection = Box<dyn Stream>;
+pub struct Client {
+    server: SocketAddr,
+    password: String,
+    transport: Transport,
+    uplink: Uplink,
+    name: String,
+    ca: Option<String>,
+}
+impl Client {
+    pub fn new(
+        server: SocketAddr,
+        name: String,
+        password: String,
+        ca: Option<String>,
+        transport: Transport,
+        uplink: Uplink,
+    ) -> Self {
+        Self {
+            server,
+            name,
+            password,
+            ca,
+            transport,
+            uplink,
+        }
+    }
+    fn quic(&self) -> quic::QuicUpstreamSpec {
+        let (protocol, uuid, reliable) = match self.transport {
+            Transport::Tuic { uuid, reliable } => {
+                (quic::QuicUpstreamProtocol::Tuic, Some(uuid), reliable)
+            }
+            _ => (quic::QuicUpstreamProtocol::Hysteria2, None, false),
+        };
+        quic::QuicUpstreamSpec {
+            protocol,
+            host: self.server.ip().to_string(),
+            port: self.server.port(),
+            server_name: self.name.clone(),
+            uuid,
+            password: self.password.clone(),
+            ca_pem: self.ca.clone(),
+            udp_relay_mode: if reliable {
+                quic::TuicUdpRelayMode::Quic
+            } else {
+                quic::TuicUdpRelayMode::Native
+            },
+            tuning: Default::default(),
+        }
+    }
+    async fn dial(&self) -> io::Result<TcpStream> {
+        let s = if self.server.is_ipv4() {
+            TcpSocket::new_v4()?
+        } else {
+            TcpSocket::new_v6()?
+        };
+        (self.uplink.tcp)(&s, self.uplink.index, self.server.is_ipv6())?;
+        timeout(Duration::from_secs(10), s.connect(self.server)).await?
+    }
+    async fn tls(&self) -> io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
+        crate::ensure_crypto_provider();
+        let mut roots = rustls::RootCertStore::empty();
+        if let Some(pem) = &self.ca {
+            for cert in CertificateDer::pem_slice_iter(pem.as_bytes()) {
+                roots
+                    .add(cert.map_err(io::Error::other)?)
+                    .map_err(io::Error::other)?;
+            }
+        } else {
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned())
+        }
+        let cfg = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let name = ServerName::try_from(self.name.clone()).map_err(io::Error::other)?;
+        let tls = tokio_rustls::TlsConnector::from(Arc::new(cfg));
+        timeout(
+            Duration::from_secs(10),
+            tls.connect(name, self.dial().await?),
+        )
+        .await?
+    }
+    pub async fn ready(&self) -> io::Result<()> {
+        match &self.transport {
+            Transport::Trojan => self.tls().await.map(drop),
+            Transport::Shadowsocks { method } => {
+                ss::config(self.server, method, &self.password)?;
+                self.dial().await.map(drop)
+            }
+            _ => UPLINK
+                .scope(self.uplink, quic::authenticate(&self.quic()))
+                .await
+                .map_err(io::Error::other),
+        }
+    }
+    pub async fn tcp(&self, host: &str, port: u16) -> io::Result<Connection> {
+        match &self.transport {
+            Transport::Trojan => {
+                let mut s = self.tls().await?;
+                trojan::handshake(&mut s, &self.password, host, port, false).await?;
+                Ok(Box::new(s))
+            }
+            Transport::Shadowsocks { method } => Ok(Box::new(
+                ss::client(self.dial().await?, method, &self.password, host, port).await?,
+            )),
+            _ => Ok(Box::new(
+                UPLINK
+                    .scope(self.uplink, quic::open_tcp(&self.quic(), host, port, None))
+                    .await
+                    .map_err(io::Error::other)?,
+            )),
+        }
+    }
+    async fn associate(&self, ip: &str, port: u16, flow: UdpFlow) -> io::Result<()> {
+        match &self.transport {
+            Transport::Trojan => {
+                trojan::associate(self.tls().await?, &self.password, ip, port, flow).await
+            }
+            Transport::Shadowsocks { method } => {
+                ss::associate(
+                    &self.server.to_string(),
+                    method,
+                    &self.password,
+                    ip,
+                    port,
+                    flow,
+                )
+                .await
+            }
+            _ => quic::associate_udp(&self.quic(), ip, port, flow, None)
+                .await
+                .map_err(io::Error::other),
+        }
+    }
+    pub async fn udp(
+        &self,
+        dst: SocketAddr,
+        rx: mpsc::Receiver<Vec<u8>>,
+        tx: mpsc::Sender<Vec<u8>>,
+    ) -> io::Result<()> {
+        self.udp_target(dst, None, rx, tx).await
+    }
+    pub async fn udp_target(
+        &self,
+        dst: SocketAddr,
+        domain: Option<&str>,
+        rx: mpsc::Receiver<Vec<u8>>,
+        tx: mpsc::Sender<Vec<u8>>,
+    ) -> io::Result<()> {
+        let (reply, mut responses) = mpsc::channel(32);
+        let flow = UdpFlow {
+            rx,
+            downstream: Downstream::Encrypted(reply, None),
+        };
+        let ip = domain
+            .map(str::to_owned)
+            .unwrap_or_else(|| dst.ip().to_string());
+        let run = UPLINK.scope(self.uplink, self.associate(&ip, dst.port(), flow));
+        tokio::pin!(run);
+        loop {
+            tokio::select! {
+                result=&mut run=>return result,
+                item=responses.recv()=>match item {
+                    Some((shadowsocks::relay::socks5::Address::SocketAddress(addr),data)) if addr==dst||domain.is_some()&&addr.port()==dst.port()=>{
+                        if tx.send(data).await.is_err(){return Ok(())}
+                    }
+                    Some((shadowsocks::relay::socks5::Address::DomainNameAddress(name,port),data)) if Some(name.as_str())==domain && port==dst.port()=>{
+                        if tx.send(data).await.is_err(){return Ok(())}
+                    }
+                    None=>return Ok(()),
+                    _=>continue,
+                }
+            }
+        }
+    }
+}

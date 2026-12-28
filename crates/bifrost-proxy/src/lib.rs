@@ -45,3 +45,4 @@ static CRYPTO_PROVIDER_INIT: Once = Once::new();
 pub(crate) fn ensure_crypto_provider() {
     CRYPTO_PROVIDER_INIT.call_once(bifrost_tls::init_crypto_provider);
 }
+pub mod vpn_egress;
