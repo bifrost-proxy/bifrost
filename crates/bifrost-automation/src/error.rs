@@ -124,7 +124,7 @@ impl StructuredAutomationError {
             | "NOT_FOUND" => 404,
             "WAIT_TIMEOUT" | "RESPONSE_TIMEOUT" | "REPL_TIMEOUT" | "NAVIGATION_TIMEOUT"
             | "CDP_TIMEOUT" => 408,
-            "ABORTED" | "STALE_ELEMENT_REF" | "DIALOG_BLOCKED" => 409,
+            "ABORTED" | "STALE_ELEMENT_REF" | "DIALOG_BLOCKED" | "OWNERSHIP_CONFLICT" => 409,
             "ELEMENT_OCCLUDED"
             | "ELEMENT_DISABLED"
             | "ELEMENT_NOT_ACTIONABLE"
@@ -132,7 +132,7 @@ impl StructuredAutomationError {
             | "JS_EVAL_ERROR" => 422,
             "RATE_LIMITED" => 429,
             "UNSUPPORTED_PLATFORM" | "UNSUPPORTED_IN_BRIDGE_MODE" => 501,
-            "CDP_TRANSPORT_ERROR" | "BRIDGE_DISCONNECTED" => 502,
+            "CDP_TRANSPORT_ERROR" | "BRIDGE_DISCONNECTED" | "TARGET_CRASHED" => 502,
             _ => match self.kind.as_str() {
                 "invalid_argument" => 400,
                 "permission_denied" | "policy_denied" | "screen_locked" => 403,
@@ -331,7 +331,11 @@ pub fn classify_automation_error(err: &AutomationError) -> StructuredAutomationE
                 (
                     "RATE_LIMITED",
                     true,
-                    "Wait briefly or batch actions to stay within computer_use.max_actions_per_minute.",
+                    if lower.contains("browser_use") {
+                        "Wait briefly or batch actions to stay within browser_use.max_actions_per_minute."
+                    } else {
+                        "Wait briefly or batch actions to stay within computer_use.max_actions_per_minute."
+                    },
                 )
             } else if lower.contains("origin") {
                 (
@@ -482,6 +486,37 @@ pub fn classify_automation_error(err: &AutomationError) -> StructuredAutomationE
 }
 
 fn classify_browser_cdp_message(msg: String, lower: &str) -> StructuredAutomationError {
+    if lower.contains("ownership_conflict") || lower.contains("ownership conflict") {
+        return StructuredAutomationError::new(
+            "OWNERSHIP_CONFLICT",
+            "conflict",
+            false,
+            msg,
+            Some(
+                "Tab is already claimed by another session; call `browser release-tab` in the owning session or open a new tab."
+                    .to_string(),
+            ),
+            None,
+        );
+    }
+    if lower.contains("target crashed")
+        || lower.contains("target_crashed")
+        || lower.contains("tab crashed")
+        || lower.contains("renderer crashed")
+        || lower.contains("inspector.targetcrashed")
+    {
+        return StructuredAutomationError::new(
+            "TARGET_CRASHED",
+            "browser_cdp",
+            false,
+            msg,
+            Some(
+                "The browser tab renderer crashed. Reload the tab (`browser reload`), navigate to another URL, or close and open a new tab."
+                    .to_string(),
+            ),
+            None,
+        );
+    }
     if lower.contains("occluded") {
         return StructuredAutomationError::new(
             "ELEMENT_OCCLUDED",

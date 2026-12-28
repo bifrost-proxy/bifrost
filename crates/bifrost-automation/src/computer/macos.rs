@@ -520,7 +520,7 @@ const K_CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
 const K_CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
 const K_CG_EVENT_RIGHT_MOUSE_DOWN: u32 = 3;
 const K_CG_EVENT_RIGHT_MOUSE_UP: u32 = 4;
-const K_CG_EVENT_MOUSE_MOVED: u32 = 5;
+pub(crate) const K_CG_EVENT_MOUSE_MOVED: u32 = 5;
 const K_CG_EVENT_LEFT_MOUSE_DRAGGED: u32 = 6;
 const K_CG_EVENT_OTHER_MOUSE_DOWN: u32 = 25;
 const K_CG_EVENT_OTHER_MOUSE_UP: u32 = 26;
@@ -546,7 +546,7 @@ extern "C" {
     fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
     fn CGWarpMouseCursorPosition(new_cursor_position: CGPoint) -> i32;
     fn CGAssociateMouseAndMouseCursorPosition(connected: bool) -> i32;
-    fn CGEventCreateMouseEvent(
+    pub(crate) fn CGEventCreateMouseEvent(
         source: CGEventSourceRef,
         mouse_type: u32,
         mouse_cursor_position: CGPoint,
@@ -650,7 +650,7 @@ pub(crate) fn ax_string_attr(element: AXUIElementRef, attr: &str) -> Option<Stri
     None
 }
 
-fn ax_bool_attr(element: AXUIElementRef, attr: &str) -> Option<bool> {
+pub(crate) fn ax_bool_attr(element: AXUIElementRef, attr: &str) -> Option<bool> {
     let raw = ax_copy_attr(element, attr)?;
     // SAFETY: Ownership transferred from AXUIElementCopyAttributeValue (Create rule).
     let cf = unsafe { CFType::wrap_under_create_rule(raw) };
@@ -1031,7 +1031,7 @@ impl ComputerBackend for MacOsComputerBackend {
     }
 
     fn list_windows(&self) -> Result<Vec<WindowSummary>> {
-        let mut windows = macos_capture::list_on_screen_windows_checked()?;
+        let mut windows = macos_capture::list_windows_including_minimized_checked()?;
         // Window-scoped markers are normal-level, click-through windows.
         windows.retain(|w| w.pid != std::process::id());
         Ok(windows)

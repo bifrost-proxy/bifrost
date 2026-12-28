@@ -1,7 +1,7 @@
 mod approval_channel;
 mod ax_scope;
 #[cfg(test)]
-mod coverage_tests;
+pub(crate) mod coverage_tests;
 pub(crate) mod helper_install;
 #[cfg(any(target_os = "macos", test))]
 mod helper_lifetime;
@@ -11,18 +11,18 @@ mod helper_recovery;
 mod image_meta;
 pub(crate) use image_meta::parse_region_value;
 #[cfg(target_os = "macos")]
-mod macos;
+pub(crate) mod macos;
 pub(crate) mod macos_capture;
 #[cfg(target_os = "macos")]
 pub mod macos_helper_app;
 #[cfg(target_os = "macos")]
-mod macos_objc;
+pub(crate) mod macos_objc;
 #[cfg(target_os = "macos")]
 mod macos_overlay;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos_sck;
 #[cfg(target_os = "macos")]
-mod macos_window;
+pub(crate) mod macos_window;
 mod service_ops;
 mod session;
 #[cfg(any(not(target_os = "macos"), test))]
@@ -33,7 +33,7 @@ mod window_ops;
 #[cfg(any(target_os = "macos", test))]
 mod window_target;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -406,6 +406,7 @@ pub struct ComputerService {
     cursors: Arc<parking_lot::Mutex<session::BackgroundCursors>>,
     pub(crate) approvals: AppApprovalStore,
     pub(crate) data_dir: Option<PathBuf>,
+    pub(crate) rate_limit_dir: Option<PathBuf>,
 }
 
 impl ComputerService {
@@ -435,6 +436,7 @@ impl ComputerService {
             #[cfg(any(target_os = "macos", test))]
             helper_owner: Default::default(),
             data_dir: None,
+            rate_limit_dir: None,
         }
     }
 
@@ -461,6 +463,15 @@ impl ComputerService {
                 Err(err) => tracing::warn!(%err, "Cannot retain the CUA helper"),
             }
         }
+    }
+
+    pub fn with_rate_limit_dir(mut self, dir: PathBuf) -> Self {
+        self.rate_limit_dir = Some(dir);
+        self
+    }
+
+    pub(crate) fn effective_rate_limit_dir(&self) -> Option<&Path> {
+        self.rate_limit_dir.as_deref().or(self.data_dir.as_deref())
     }
 
     pub fn with_data_dir(mut self, data_dir: PathBuf) -> Self {
@@ -599,15 +610,27 @@ impl ComputerService {
             requires_desktop_mutation_lock(op).then(|| self.desktop_mutation_lock.lock());
         self.abort_switch.check()?;
         #[cfg(target_os = "macos")]
-        let _mouse_takeover_guard = (tier == ActionTier::Control).then(|| {
-            macos_objc::ForegroundMouseTakeoverGuard::enter(
-                cfg.abort_on_mouse_takeover,
-                window_target::destination().is_some(),
-            )
-        });
+        let _mouse_takeover_guard = {
+            macos_objc::sync_mouse_takeover_policy(cfg.abort_on_mouse_takeover);
+            if tier == ActionTier::Control {
+                let is_bg = window_target::destination().is_some();
+                if cfg.abort_on_mouse_takeover && !is_bg {
+                    macos_objc::arm_foreground_mouse_takeover_window(15_000);
+                }
+                Some(macos_objc::ForegroundMouseTakeoverGuard::enter(
+                    cfg.abort_on_mouse_takeover,
+                    is_bg,
+                ))
+            } else {
+                None
+            }
+        };
         if tier == ActionTier::Control {
-            self.rate_limiter
-                .check_and_record(cfg.max_actions_per_minute)?;
+            self.rate_limiter.check_and_record_for(
+                "computer_use",
+                cfg.max_actions_per_minute,
+                self.effective_rate_limit_dir(),
+            )?;
             if cfg.enable_escape_abort {
                 self.backend.ensure_escape_listener(&self.abort_switch);
             }
@@ -1317,6 +1340,9 @@ impl ComputerService {
                     any_resolved_approved = true;
                 }
             }
+            if cfg.block_private_browser_windows {
+                self.enforce_target_window_privacy(op, args, cfg, t)?;
+            }
             if any_resolved_approved && !self.approvals.is_denied(t.app, t.bundle) {
                 return Ok(());
             }
@@ -1326,6 +1352,12 @@ impl ComputerService {
             return enforce_app_policy(cfg, None, None);
         }
         if let Some(w) = self.find_scoped_window(op, args) {
+            crate::policy::enforce_window_privacy_policy(
+                cfg,
+                Some(&w.app),
+                w.bundle_id.as_deref(),
+                Some(&w.title),
+            )?;
             return self.enforce_app_and_approval(
                 cfg,
                 Some(&w.app),
@@ -1335,10 +1367,59 @@ impl ComputerService {
         }
         if computer_action_tier(op) == ActionTier::Control || matches!(op, "state" | "screenshot") {
             if let Some(fm) = self.backend.frontmost_app()? {
+                if cfg.block_private_browser_windows {
+                    if let Ok(windows) = self.backend.list_windows() {
+                        if let Some(w) = windows
+                            .iter()
+                            .find(|w| w.minimized != Some(true) && w.pid == fm.pid)
+                        {
+                            crate::policy::enforce_window_privacy_policy(
+                                cfg,
+                                Some(&w.app),
+                                w.bundle_id.as_deref(),
+                                Some(&w.title),
+                            )?;
+                        }
+                    }
+                }
                 return self.enforce_app_and_approval(cfg, Some(&fm.name), Some(&fm.id), wait_ms);
             }
         }
         enforce_app_policy(cfg, None, None)
+    }
+
+    fn enforce_target_window_privacy(
+        &self,
+        op: &str,
+        args: &Value,
+        cfg: &ComputerUseConfig,
+        t: Target<'_>,
+    ) -> Result<()> {
+        if matches!(op, "apps" | "windows") {
+            return Ok(());
+        }
+        let Ok(windows) = self.backend.list_windows() else {
+            return Ok(());
+        };
+        if let Some(wid) = opt_u64(args, "window_id") {
+            if let Some(w) = windows.iter().find(|w| w.id == wid) {
+                return crate::policy::enforce_window_privacy_policy(
+                    cfg,
+                    Some(&w.app),
+                    w.bundle_id.as_deref(),
+                    Some(&w.title),
+                );
+            }
+        }
+        if let Some(w) = resolve_app_primary_window(&windows, t.app, t.bundle) {
+            crate::policy::enforce_window_privacy_policy(
+                cfg,
+                Some(&w.app),
+                w.bundle_id.as_deref(),
+                Some(&w.title),
+            )?;
+        }
+        Ok(())
     }
 
     fn find_scoped_window(&self, op: &str, args: &Value) -> Option<WindowSummary> {
@@ -1364,6 +1445,7 @@ impl ComputerService {
                         y: 0.0,
                         width: 0.0,
                         height: 0.0,
+                        minimized: None,
                     });
                 }
             }
@@ -1422,10 +1504,19 @@ impl ComputerService {
     ) -> Result<()> {
         let wait_ms = Self::approval_wait_ms(args, cfg);
         let windows = self.backend.list_windows()?;
-        if let Some(w) = windows
-            .iter()
-            .find(|w| x >= w.x && x <= w.x + w.width && y >= w.y && y <= w.y + w.height)
-        {
+        if let Some(w) = windows.iter().find(|w| {
+            w.minimized != Some(true)
+                && x >= w.x
+                && x <= w.x + w.width
+                && y >= w.y
+                && y <= w.y + w.height
+        }) {
+            crate::policy::enforce_window_privacy_policy(
+                cfg,
+                Some(&w.app),
+                w.bundle_id.as_deref(),
+                Some(&w.title),
+            )?;
             self.enforce_app_and_approval(cfg, Some(&w.app), w.bundle_id.as_deref(), wait_ms)?;
         }
         Ok(())

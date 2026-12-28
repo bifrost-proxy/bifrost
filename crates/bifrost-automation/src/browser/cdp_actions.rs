@@ -321,7 +321,7 @@ pub(crate) async fn dispatch_tab_command(
                 maybe_wait_actionable(session, indices.element.as_ref(), selector, args).await?;
             }
             if let Some(target) = indices.element.as_ref() {
-                let (oopif_sid, _) = session.oopif_context(Some(target));
+                let (oopif_sid, _) = session.ensure_oopif_context(Some(target)).await?;
                 session
                     .focus_backend_node_in_session(target.backend_node_id, oopif_sid.as_deref())
                     .await?;
@@ -358,7 +358,9 @@ pub(crate) async fn dispatch_tab_command(
                     "select_text requires one selector or element_index, nonempty text and selection_type select, cursor_before or cursor_after".into()));
             }
             maybe_wait_actionable(session, indices.element.as_ref(), selector, args).await?;
-            let (sid, _) = session.oopif_context(indices.element.as_ref());
+            let (sid, _) = session
+                .ensure_oopif_context(indices.element.as_ref())
+                .await?;
             let options = json!({"text":text,"mode":mode,"prefix":args["prefix"].as_str().unwrap_or_default(),
                 "suffix":args["suffix"].as_str().unwrap_or_default()});
             let detail = session
@@ -379,7 +381,9 @@ pub(crate) async fn dispatch_tab_command(
                 ));
             }
             maybe_wait_actionable(session, indices.element.as_ref(), selector, args).await?;
-            let (oopif_sid, _) = session.oopif_context(indices.element.as_ref());
+            let (oopif_sid, _) = session
+                .ensure_oopif_context(indices.element.as_ref())
+                .await?;
             let detail = session
                 .set_element_value_in_session(
                     indices.element.as_ref().map(|t| t.backend_node_id),
@@ -455,7 +459,9 @@ pub(crate) async fn dispatch_tab_command(
             }
             let _ =
                 maybe_wait_actionable(session, indices.element.as_ref(), selector, args).await?;
-            let (oopif_sid, _) = session.oopif_context(indices.element.as_ref());
+            let (oopif_sid, _) = session
+                .ensure_oopif_context(indices.element.as_ref())
+                .await?;
             let res = session
                 .select_options_in_session(
                     indices.element.as_ref().map(|t| t.backend_node_id),
@@ -494,7 +500,9 @@ pub(crate) async fn dispatch_tab_command(
             } else {
                 Vec::new()
             };
-            let (oopif_sid, _) = session.oopif_context(indices.element.as_ref());
+            let (oopif_sid, _) = session
+                .ensure_oopif_context(indices.element.as_ref())
+                .await?;
             let res = session
                 .upload_files_in_session(
                     indices.element.as_ref().map(|t| t.backend_node_id),
@@ -517,7 +525,7 @@ pub(crate) async fn dispatch_tab_command(
             let key = require_str(args, "press_key", "key")?;
             let chord = parse_key_chord(key)?;
             if let Some(target) = indices.element.as_ref() {
-                let (oopif_sid, _) = session.oopif_context(Some(target));
+                let (oopif_sid, _) = session.ensure_oopif_context(Some(target)).await?;
                 session
                     .focus_backend_node_in_session(target.backend_node_id, oopif_sid.as_deref())
                     .await?;
@@ -729,9 +737,9 @@ async fn maybe_wait_actionable(
     }
     let timeout_ms = opt_u64(args, "action_timeout_ms", DEFAULT_ACTION_TIMEOUT_MS);
     let force = opt_bool(args, "force", false);
-    let (oopif_sid, offset) = session.oopif_context(target);
+    let (oopif_sid, offset) = session.ensure_oopif_context(target).await?;
     let probed = session
-        .ensure_actionable_point_with_options(
+        .ensure_actionable_point_with_frame_info(
             target.map(|t| t.backend_node_id),
             selector,
             timeout_ms,
@@ -739,17 +747,32 @@ async fn maybe_wait_actionable(
             oopif_sid.as_deref(),
         )
         .await?;
-    let Some((cx, cy)) = probed else {
+    let Some(probed) = probed else {
         return Ok(None);
     };
-    let final_offset = match (
+    if let (Some(_), Some(tid)) = (
         oopif_sid.as_deref(),
-        target.and_then(|t| t.oopif_target_id()),
+        target.and_then(ResolvedElementRef::oopif_target_id),
     ) {
-        (Some(_), Some(tid)) => session.refresh_oopif_offset(tid, false).await?,
-        _ => offset,
-    };
-    Ok(Some((cx + final_offset.0, cy + final_offset.1)))
+        let final_offset = session.refresh_oopif_offset(tid, false).await?;
+        return Ok(Some((
+            probed.click_point.0 + final_offset.0,
+            probed.click_point.1 + final_offset.1,
+        )));
+    }
+    if probed.reached_top == Some(false) {
+        if let Some(fid) = target.and_then(|t| t.frame_id.as_deref()) {
+            let final_offset = session
+                .resolve_child_frame_viewport_offset(fid, false)
+                .await?;
+            let (bx, by) = probed.local_point.unwrap_or(probed.click_point);
+            return Ok(Some((bx + final_offset.0, by + final_offset.1)));
+        }
+    }
+    Ok(Some((
+        probed.click_point.0 + offset.0,
+        probed.click_point.1 + offset.1,
+    )))
 }
 
 async fn resolve_point_from_args(
@@ -761,12 +784,12 @@ async fn resolve_point_from_args(
     y_key: &str,
 ) -> Result<(f64, f64)> {
     if let Some(t) = target {
-        let (oopif_sid, offset) = session.oopif_context(Some(t));
+        let (oopif_sid, offset) = session.ensure_oopif_context(Some(t)).await?;
         return session
             .resolve_backend_node_center_in_session(
                 t.backend_node_id,
                 oopif_sid.as_deref(),
-                t.oopif_target_id(),
+                t.frame_id.as_deref(),
                 offset,
             )
             .await;
@@ -805,9 +828,7 @@ impl CdpSession {
         let depth = opts.max_depth.clamp(1, 32);
         let max_nodes = opts.max_nodes.clamp(10, 5000);
 
-        let main_res = self
-            .send_command("Accessibility.getFullAXTree", json!({ "depth": depth }))
-            .await?;
+        let main_res = self.fetch_ax_tree_with_fallback(None, depth).await?;
         let main_nodes = main_res
             .get("nodes")
             .and_then(Value::as_array)
@@ -933,6 +954,45 @@ impl CdpSession {
             bounds_omitted: (bounds_omitted > 0).then_some(bounds_omitted),
             skipped_frames,
         })
+    }
+
+    pub(crate) async fn fetch_ax_tree_with_fallback(
+        &mut self,
+        frame_id: Option<&str>,
+        depth: usize,
+    ) -> Result<Value> {
+        let mut params = json!({ "depth": depth });
+        if let Some(fid) = frame_id {
+            params["frameId"] = json!(fid);
+        }
+        match self
+            .send_command("Accessibility.getFullAXTree", params)
+            .await
+        {
+            Ok(val) => Ok(val),
+            Err(err) if !self.is_broken() && depth > 1 && is_oversized_ax_error(&err) => {
+                for fallback_depth in [depth.min(4), 2, 1] {
+                    if fallback_depth >= depth {
+                        continue;
+                    }
+                    let mut retry_params = json!({ "depth": fallback_depth });
+                    if let Some(fid) = frame_id {
+                        retry_params["frameId"] = json!(fid);
+                    }
+                    if let Ok(val) = self
+                        .send_command("Accessibility.getFullAXTree", retry_params)
+                        .await
+                    {
+                        return Ok(val);
+                    }
+                    if self.is_broken() {
+                        break;
+                    }
+                }
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     async fn capture_dom_snapshot_bounds(&mut self) -> Result<Option<DomSnapshotBounds>> {
@@ -1218,9 +1278,32 @@ impl CdpSession {
             }
         }
 
-        self.dispatch_dom_click_at_point(x, y, button, click_count)
-            .await?;
-        Ok("dom_fallback")
+        match self
+            .dispatch_dom_click_at_point(x, y, button, click_count)
+            .await
+        {
+            Ok(_) => Ok("dom_fallback"),
+            Err(err)
+                if !self.is_broken()
+                    && err
+                        .to_string()
+                        .to_ascii_lowercase()
+                        .contains("cross-origin iframe") =>
+            {
+                if self
+                    .send_command("Page.bringToFront", json!({}))
+                    .await
+                    .is_ok()
+                    && !self.is_document_hidden().await?
+                {
+                    self.dispatch_cdp_mouse_click(x, y, button, click_count)
+                        .await?;
+                    return Ok("cdp_input");
+                }
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Returns `Ok(None)` when the target element was clicked, or `Ok(Some(reason))` if not found.
@@ -1234,7 +1317,16 @@ impl CdpSession {
         count: u32,
     ) -> Result<Option<String>> {
         if let Some(el_ref) = target {
-            let (oopif_sid, offset) = self.oopif_context(Some(el_ref));
+            let (oopif_sid, mut offset) = self.ensure_oopif_context(Some(el_ref)).await?;
+            if oopif_sid.is_none() {
+                if let Some(fid) = el_ref.frame_id.as_deref() {
+                    if let Ok(frame_off) =
+                        self.resolve_child_frame_viewport_offset(fid, false).await
+                    {
+                        offset = frame_off;
+                    }
+                }
+            }
             let local_x = x - offset.0;
             let local_y = y - offset.1;
             let object_id = self
@@ -1482,4 +1574,12 @@ impl CdpSession {
         let handled = self.take_pending_dialog().or(pending);
         Ok(json!({ "accepted": accept, "prompt_text": prompt_text, "dialog": handled }))
     }
+}
+
+pub(crate) fn is_oversized_ax_error(err: &AutomationError) -> bool {
+    let lower = err.to_string().to_ascii_lowercase();
+    lower.contains("message too long")
+        || lower.contains("space limit exceeded")
+        || lower.contains("frame too large")
+        || lower.contains("too large")
 }

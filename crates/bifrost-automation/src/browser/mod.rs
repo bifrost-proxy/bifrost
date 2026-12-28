@@ -15,6 +15,7 @@ pub mod discovery;
 pub(crate) mod download_state;
 pub mod extension;
 pub(crate) mod extension_host;
+pub mod extension_launcher;
 pub(crate) mod proxy_trust;
 
 #[cfg(test)]
@@ -67,7 +68,8 @@ use crate::browser::extension::{
 use crate::config::{AutomationConfig, AutomationError, Result};
 use crate::policy::{
     browser_action_tier, enforce_browser_operation_origin_policy, enforce_origin_capability,
-    enforce_origin_policy, enforce_scope, AbortSwitch, AutomationScope,
+    enforce_origin_policy, enforce_scope, AbortSwitch, ActionRateLimiter, ActionTier,
+    AutomationScope,
 };
 
 pub(crate) const EXTENSION_ENDPOINT_PREFIX: &str = "extension://";
@@ -107,18 +109,51 @@ use crate::browser::download_state::{
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum TabOrigin {
+pub(crate) enum TabOrigin {
     User,
     Temporary,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct TabLease {
+    pub(crate) origin: TabOrigin,
+    pub(crate) session_id: String,
+}
+
+pub(crate) fn extract_caller_session_id(args: &Value) -> &str {
+    args.get("_session_id")
+        .or_else(|| args.get("session_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default")
+}
+
+fn ownership_conflict_error(tab_id: &str, owner: &str, caller: &str) -> AutomationError {
+    AutomationError::coded(
+        "OWNERSHIP_CONFLICT",
+        "conflict",
+        format!(
+            "ownership_conflict: tab '{tab_id}' is already claimed by session '{owner}'"
+        ),
+        "Release the tab from the owning session via `browser release-tab` / `browser.releaseTab()` or open a new tab.",
+        false,
+        Some(json!({
+            "tab_id": tab_id,
+            "owner_session_id": owner,
+            "caller_session_id": caller,
+        })),
+    )
 }
 
 pub struct BrowserService {
     pub(crate) http: CdpHttpClient,
     pub(crate) abort_switch: AbortSwitch,
+    pub(crate) rate_limiter: Arc<ActionRateLimiter>,
     pub(crate) managed_child: Mutex<Option<Child>>,
     pub(crate) tab_snapshots: RwLock<HashMap<String, AxSnapshot>>,
     // A claim grants control, not permission to discard an existing page.
-    claimed_tabs: RwLock<HashMap<(String, String), TabOrigin>>,
+    pub(crate) claimed_tabs: RwLock<HashMap<(String, String), TabLease>>,
     pub(crate) configured_download_dirs: RwLock<HashMap<String, String>>,
     pub(crate) sessions: tokio::sync::Mutex<HashMap<String, PooledSession>>,
     /// Per-tab async locks keyed by `session_pool_key(endpoint, tab_id)`.
@@ -136,6 +171,7 @@ impl BrowserService {
         Self {
             http: CdpHttpClient::new(),
             abort_switch,
+            rate_limiter: Arc::default(),
             managed_child: Mutex::new(None),
             tab_snapshots: RwLock::new(HashMap::new()),
             claimed_tabs: RwLock::new(HashMap::new()),
@@ -603,6 +639,15 @@ impl BrowserService {
         #[cfg(not(any(target_os = "macos", test)))]
         self.abort_switch.check()?;
 
+        if tier == ActionTier::Control && op != "batch" {
+            self.rate_limiter.check_and_record_for(
+                "browser_use",
+                config.browser_use.max_actions_per_minute,
+                Some(data_dir),
+            )?;
+        }
+        let caller_sid = extract_caller_session_id(args).to_string();
+
         match op {
             "profiles" => return Ok(json!({ "profiles": discover_browser_profiles() })),
             "history" if parse_history_scope(args)? == "browser" => {
@@ -637,21 +682,63 @@ impl BrowserService {
                     })?;
                 // A CLI client may release a tab by ID without repeating the
                 // endpoint used to claim it. Never guess between two browsers.
-                let mut claims = self.claimed_tabs.write();
-                let endpoint = args["endpoint"]
-                    .as_str()
-                    .map(|s| s.trim().trim_end_matches('/'))
-                    .filter(|s| !s.is_empty());
-                let mut matching = claims
-                    .keys()
-                    .filter(|(ep, id)| id == tab_id && endpoint.is_none_or(|e| e == ep));
-                let key = matching.next().cloned();
-                if matching.next().is_some() {
-                    return Err(AutomationError::InvalidArgument(
-                        "tab claimed in multiple browsers; specify endpoint".into(),
-                    ));
+                let (was_claimed, released_ep) = {
+                    let mut claims = self.claimed_tabs.write();
+                    let endpoint = args["endpoint"]
+                        .as_str()
+                        .map(|s| s.trim().trim_end_matches('/'))
+                        .filter(|s| !s.is_empty());
+                    let mut matching = claims
+                        .keys()
+                        .filter(|(ep, id)| id == tab_id && endpoint.is_none_or(|e| e == ep));
+                    let key = matching.next().cloned();
+                    if matching.next().is_some() {
+                        return Err(AutomationError::InvalidArgument(
+                            "tab claimed in multiple browsers; specify endpoint".into(),
+                        ));
+                    }
+                    if let Some(ref k) = key {
+                        if let Some(lease) = claims.get(k) {
+                            if lease.session_id != caller_sid {
+                                return Err(ownership_conflict_error(
+                                    tab_id,
+                                    &lease.session_id,
+                                    &caller_sid,
+                                ));
+                            }
+                        }
+                    }
+                    let ep_owned = key.as_ref().map(|(ep, _)| ep.clone());
+                    let removed = key.is_some_and(|k| claims.remove(&k).is_some());
+                    (removed, ep_owned)
+                };
+                if released_ep
+                    .as_deref()
+                    .is_some_and(|ep| ep.starts_with(EXTENSION_ENDPOINT_PREFIX))
+                    || args["endpoint"]
+                        .as_str()
+                        .is_some_and(|ep| ep.starts_with(EXTENSION_ENDPOINT_PREFIX))
+                {
+                    if let (Some(client), Ok(numeric_id)) = (
+                        ExtensionBridgeClient::load_from(data_dir),
+                        tab_id.parse::<i64>(),
+                    ) {
+                        if let Err(err) = client
+                            .call(
+                                "releaseTab",
+                                json!({ "tabId": numeric_id, "callerSessionId": caller_sid }),
+                            )
+                            .await
+                        {
+                            let lower = err.to_string().to_ascii_lowercase();
+                            if lower.contains("ownership_conflict")
+                                || lower.contains("ownership conflict")
+                            {
+                                return Err(err);
+                            }
+                        }
+                    }
                 }
-                let was_claimed = key.is_some_and(|k| claims.remove(&k).is_some());
                 return Ok(json!({
                     "tab_id": tab_id,
                     "claimed": false,
@@ -683,24 +770,64 @@ impl BrowserService {
                 let matched_tab = tabs.into_iter().find(|t| t.id == tab_id).ok_or_else(|| {
                     AutomationError::NotFound(format!("tab '{tab_id}' not found"))
                 })?;
+                if let Some(existing) = self
+                    .claimed_tabs
+                    .read()
+                    .get(&(endpoint.clone(), tab_id.into()))
+                {
+                    if existing.session_id != caller_sid {
+                        return Err(ownership_conflict_error(
+                            tab_id,
+                            &existing.session_id,
+                            &caller_sid,
+                        ));
+                    }
+                }
                 if endpoint.starts_with(EXTENSION_ENDPOINT_PREFIX) {
                     if let Some(client) = ExtensionBridgeClient::load_from(data_dir) {
-                        if client.mode == BridgeProtocolMode::CodexCompat && client.ping().await {
-                            let numeric_id: i64 = tab_id.parse().map_err(|_| {
-                                AutomationError::InvalidArgument(format!(
-                                    "invalid extension tab_id '{tab_id}'"
-                                ))
-                            })?;
-                            client
-                                .call("claimUserTab", json!({ "tabId": numeric_id }))
-                                .await?;
+                        if client.ping().await {
+                            let numeric_id_opt = match (client.mode, tab_id.parse::<i64>()) {
+                                (_, Ok(n)) => Some(n),
+                                (BridgeProtocolMode::CodexCompat, Err(_)) => {
+                                    return Err(AutomationError::InvalidArgument(format!(
+                                        "invalid extension tab_id '{tab_id}'"
+                                    )));
+                                }
+                                (BridgeProtocolMode::Bifrost, Err(_)) => None,
+                            };
+                            if let Some(numeric_id) = numeric_id_opt {
+                                let host_op = if client.mode == BridgeProtocolMode::CodexCompat {
+                                    "claimUserTab"
+                                } else {
+                                    "claimTab"
+                                };
+                                if let Err(err) = client
+                                    .call(
+                                        host_op,
+                                        json!({ "tabId": numeric_id, "callerSessionId": caller_sid }),
+                                    )
+                                    .await
+                                {
+                                    let lower = err.to_string().to_ascii_lowercase();
+                                    let legacy_unknown = client.mode != BridgeProtocolMode::CodexCompat
+                                        && (lower.contains("unknown")
+                                            || lower.contains("unsupported")
+                                            || lower.contains("not implemented"));
+                                    if !legacy_unknown {
+                                        return Err(err);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
                 self.claimed_tabs
                     .write()
                     .entry((endpoint, tab_id.into()))
-                    .or_insert(TabOrigin::User);
+                    .or_insert_with(|| TabLease {
+                        origin: TabOrigin::User,
+                        session_id: caller_sid.clone(),
+                    });
                 Ok(json!({
                     "tab_id": tab_id,
                     "url": matched_tab.url,
@@ -754,12 +881,23 @@ impl BrowserService {
                 let active = args.get("active").and_then(Value::as_bool);
                 enforce_origin_policy(&config.browser_use, url)?;
                 let tab = self
-                    .open_tab_any_with_active(&endpoint, data_dir, url, active)
+                    .open_tab_any_with_active(
+                        &endpoint,
+                        data_dir,
+                        url,
+                        active,
+                        Some(&caller_sid),
+                        claim,
+                    )
                     .await?;
                 if claim && !tab.id.is_empty() {
-                    self.claimed_tabs
-                        .write()
-                        .insert((endpoint, tab.id.clone()), TabOrigin::Temporary);
+                    self.claimed_tabs.write().insert(
+                        (endpoint, tab.id.clone()),
+                        TabLease {
+                            origin: TabOrigin::Temporary,
+                            session_id: caller_sid.clone(),
+                        },
+                    );
                 }
                 let tab_id = tab.id.clone();
                 let mut val = serde_json::to_value(tab)?;
@@ -782,7 +920,9 @@ impl BrowserService {
                 self.remove_tab_sessions(&endpoint, tab_id).await;
                 Ok(closed)
             }
-            "finalize_tabs" => Box::pin(self.exec_finalize_tabs(&endpoint, data_dir)).await,
+            "finalize_tabs" => {
+                Box::pin(self.exec_finalize_tabs(&endpoint, data_dir, &caller_sid)).await
+            }
             "state" => Box::pin(self.exec_state(&endpoint, data_dir, args, config)).await,
             "navigate" | "back" | "forward" | "reload" | "activate_tab" | "screenshot"
             | "extract_content" | "click" | "hover" | "drag" | "type_text" | "select_text"
@@ -906,6 +1046,23 @@ impl BrowserService {
                     },
                 ))
                 .await;
+                if op == "navigate" {
+                    if let Ok(ref val) = res {
+                        if let Some(final_url) = val.get("url").and_then(Value::as_str) {
+                            let requested_url =
+                                args.get("url").and_then(Value::as_str).unwrap_or("");
+                            if enforce_origin_policy(&config.browser_use, final_url).is_err() {
+                                let msg = if final_url != requested_url {
+                                    "navigation redirected to a disallowed origin not permitted by browser_use.allowed_origins".to_string()
+                                } else {
+                                    "navigation target origin is not permitted by browser_use.allowed_origins".to_string()
+                                };
+                                return Err(AutomationError::PolicyDenied(msg));
+                            }
+                            enforce_origin_capability(&config.browser_use, final_url, op)?;
+                        }
+                    }
+                }
                 if op == "handle_dialog" {
                     res.map_err(|err| annotate_codex_dialog_error("handle_dialog", err))
                 } else {
@@ -1096,6 +1253,8 @@ impl BrowserService {
         data_dir: &Path,
         url: &str,
         active: Option<bool>,
+        caller_session_id: Option<&str>,
+        claim: bool,
     ) -> Result<CdpTargetInfo> {
         if endpoint.starts_with(EXTENSION_ENDPOINT_PREFIX) {
             let client = ExtensionBridgeClient::load_from(data_dir).ok_or_else(|| {
@@ -1104,7 +1263,10 @@ impl BrowserService {
                         .to_string(),
                 )
             })?;
-            let mut create_params = json!({ "url": url });
+            let mut create_params = json!({ "url": url, "claim": claim });
+            if let Some(csid) = caller_session_id {
+                create_params["callerSessionId"] = json!(csid);
+            }
             if let Some(flag) = active {
                 create_params["active"] = json!(flag);
             }

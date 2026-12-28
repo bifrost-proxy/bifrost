@@ -603,9 +603,13 @@ async fn oopif_interactive_loop_actionability_network_viewport_pdf_history_tabs_
     assert!(closed_targets.lock().contains(&"tab-11".to_string()));
     // Repeated IDs across browser endpoints must never release a different tab.
     for ep in ["http://one", "http://two"] {
-        svc.claimed_tabs
-            .write()
-            .insert((ep.into(), "same".into()), crate::browser::TabOrigin::User);
+        svc.claimed_tabs.write().insert(
+            (ep.into(), "same".into()),
+            crate::browser::TabLease {
+                origin: crate::browser::TabOrigin::User,
+                session_id: "default".into(),
+            },
+        );
     }
     assert!(ctl("release_tab", json!({"tab_id":"same"})).await.is_err());
     assert_eq!(

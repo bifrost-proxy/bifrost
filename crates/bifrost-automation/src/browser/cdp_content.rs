@@ -510,6 +510,26 @@ impl CdpSession {
         force: bool,
         oopif_session_id: Option<&str>,
     ) -> Result<Option<(f64, f64)>> {
+        Ok(self
+            .ensure_actionable_point_with_frame_info(
+                backend_node_id,
+                selector,
+                timeout_ms,
+                force,
+                oopif_session_id,
+            )
+            .await?
+            .map(|p| p.click_point))
+    }
+
+    pub(crate) async fn ensure_actionable_point_with_frame_info(
+        &mut self,
+        backend_node_id: Option<i64>,
+        selector: Option<&str>,
+        timeout_ms: u64,
+        force: bool,
+        oopif_session_id: Option<&str>,
+    ) -> Result<Option<ProbedActionPoint>> {
         let sel = selector.map(str::trim).filter(|s| !s.is_empty());
         if backend_node_id.is_none() && sel.is_none() {
             return Ok(None);
@@ -597,15 +617,22 @@ impl CdpSession {
             };
 
             if effective_ready {
+                let to_probed = || {
+                    parsed.click_point.map(|click_point| ProbedActionPoint {
+                        click_point,
+                        local_point: parsed.local_point,
+                        reached_top: parsed.reached_top,
+                    })
+                };
                 if force {
-                    return Ok(parsed.click_point);
+                    return Ok(to_probed());
                 }
                 match (prev_pos, parsed.pos) {
-                    (_, None) => return Ok(parsed.click_point),
+                    (_, None) => return Ok(to_probed()),
                     (None, Some(pos)) => {
                         prev_pos = Some(pos);
                         if Instant::now() >= deadline {
-                            return Ok(parsed.click_point);
+                            return Ok(to_probed());
                         }
                         // Quick consecutive sample (0ms extra sleep when already stationary).
                         continue;
@@ -614,7 +641,7 @@ impl CdpSession {
                         if (x - px).abs() < ANIMATION_SETTLE_THRESHOLD_PX
                             && (y - py).abs() < ANIMATION_SETTLE_THRESHOLD_PX
                         {
-                            return Ok(parsed.click_point);
+                            return Ok(to_probed());
                         }
                         prev_pos = Some((x, y));
                         let now = Instant::now();
@@ -1248,6 +1275,15 @@ pub(crate) struct ActionabilityProbe {
     pub reason: String,
     pub pos: Option<(f64, f64)>,
     pub click_point: Option<(f64, f64)>,
+    pub local_point: Option<(f64, f64)>,
+    pub reached_top: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ProbedActionPoint {
+    pub click_point: (f64, f64),
+    pub local_point: Option<(f64, f64)>,
+    pub reached_top: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1268,6 +1304,8 @@ fn parse_actionability_probe(probe: &Value) -> ActionabilityProbe {
             reason: "element not found".to_string(),
             pos: None,
             click_point: None,
+            local_point: None,
+            reached_top: None,
         };
     }
     let Some(obj) = probe.as_object() else {
@@ -1280,6 +1318,8 @@ fn parse_actionability_probe(probe: &Value) -> ActionabilityProbe {
             reason: String::new(),
             pos: None,
             click_point: None,
+            local_point: None,
+            reached_top: None,
         };
     };
     let occluded = obj
@@ -1310,6 +1350,14 @@ fn parse_actionability_probe(probe: &Value) -> ActionabilityProbe {
         (Some(cx), Some(cy)) if cx.is_finite() && cy.is_finite() => Some((cx, cy)),
         _ => None,
     };
+    let local_point = match (
+        obj.get("cx").and_then(Value::as_f64),
+        obj.get("cy").and_then(Value::as_f64),
+    ) {
+        (Some(cx), Some(cy)) if cx.is_finite() && cy.is_finite() => Some((cx, cy)),
+        _ => None,
+    };
+    let reached_top = obj.get("reached_top").and_then(Value::as_bool);
     let Some(ready) = obj
         .get("ok")
         .and_then(Value::as_bool)
@@ -1328,6 +1376,8 @@ fn parse_actionability_probe(probe: &Value) -> ActionabilityProbe {
             },
             pos,
             click_point,
+            local_point,
+            reached_top,
         };
     };
     let found = obj.get("found").and_then(Value::as_bool).unwrap_or(true);
@@ -1351,6 +1401,8 @@ fn parse_actionability_probe(probe: &Value) -> ActionabilityProbe {
         reason,
         pos,
         click_point,
+        local_point,
+        reached_top,
     }
 }
 

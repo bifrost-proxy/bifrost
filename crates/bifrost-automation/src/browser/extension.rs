@@ -463,7 +463,12 @@ pub fn write_host_launcher_script(
     std::fs::create_dir_all(&bin_dir)?;
 
     let script_path = host_launcher_script_path(data_dir, codex_compat);
-    let content = render_host_launcher_script(data_dir, bifrost_exe, codex_compat);
+    let existing = std::fs::read_to_string(&script_path).ok();
+    let verified_exe = crate::browser::extension_launcher::resolve_verified_host_launcher_binary(
+        bifrost_exe,
+        existing.as_deref(),
+    )?;
+    let content = render_host_launcher_script(data_dir, &verified_exe, codex_compat);
 
     std::fs::write(&script_path, content)?;
     #[cfg(unix)]
@@ -476,7 +481,8 @@ pub fn write_host_launcher_script(
 
 /// Refreshes any already-existing Bifrost-managed native host launcher scripts under
 /// `data_dir/bin` (`bifrost-browser-host.{sh,cmd}` and `bifrost-codex-browser-host.{sh,cmd}`)
-/// so they point to `bifrost_exe`. Never creates launcher scripts that do not already exist.
+/// so they point to a verified canonical `bifrost_exe`. Never creates launcher scripts that
+/// do not already exist, and refuses to overwrite a working launcher with an unverified binary.
 pub fn refresh_existing_host_launcher_scripts(
     data_dir: &Path,
     bifrost_exe: &Path,
@@ -491,9 +497,19 @@ pub fn refresh_existing_host_launcher_scripts(
         if !existing.contains("browser-host") {
             continue;
         }
-        let expected = render_host_launcher_script(data_dir, bifrost_exe, codex_compat);
+        let verified_exe =
+            crate::browser::extension_launcher::resolve_verified_host_launcher_binary(
+                bifrost_exe,
+                Some(&existing),
+            )?;
+        let expected = render_host_launcher_script(data_dir, &verified_exe, codex_compat);
         if existing != expected {
-            write_host_launcher_script(data_dir, bifrost_exe, codex_compat)?;
+            std::fs::write(&script_path, &expected)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))?;
+            }
             refreshed.push(script_path);
         }
     }

@@ -369,6 +369,7 @@ mod cua_regression_tests {
             y: 0.0,
             width: 500.0,
             height: 400.0,
+            minimized: None,
         });
         backend.windows.lock().push(WindowSummary {
             id: 778,
@@ -380,6 +381,7 @@ mod cua_regression_tests {
             y: 0.0,
             width: 240.0,
             height: 400.0,
+            minimized: None,
         });
 
         let svc = ComputerService::new(backend, AbortSwitch::new());
@@ -750,6 +752,7 @@ mod cua_regression_tests {
                 y: 0.0,
                 width: 600.0,
                 height: 400.0,
+                minimized: None,
             },
             WindowSummary {
                 id: 5002,
@@ -761,6 +764,7 @@ mod cua_regression_tests {
                 y: 100.0,
                 width: 500.0,
                 height: 400.0,
+                minimized: None,
             },
         ];
         let svc = ComputerService::new(backend.clone(), AbortSwitch::new());
@@ -806,6 +810,7 @@ mod cua_regression_tests {
                 y: 0.0,
                 width: 300.0,
                 height: 400.0,
+                minimized: None,
             },
             WindowSummary {
                 id: 2,
@@ -817,6 +822,7 @@ mod cua_regression_tests {
                 y: 0.0,
                 width: 500.0,
                 height: 400.0,
+                minimized: None,
             },
         ];
 

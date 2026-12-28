@@ -372,7 +372,7 @@ struct ClickRipple {
 }
 
 #[derive(Debug)]
-struct HelperRuntimeState {
+pub(crate) struct HelperRuntimeState {
     revision: u64,
     target: Option<DisplayBounds>,
     visible: bool,
@@ -387,7 +387,7 @@ struct HelperRuntimeState {
 }
 
 impl HelperRuntimeState {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             revision: 0,
             target: None,
@@ -431,7 +431,7 @@ static MAIN_OVERLAY_CONTROLLER: Mutex<Option<OverlayController>> = Mutex::new(No
 
 mod badge;
 mod cursor;
-mod rpc;
+pub(crate) mod rpc;
 use rpc::handle_helper_rpc_request;
 #[cfg(test)]
 use rpc::reset_missing_permission;
@@ -1046,10 +1046,10 @@ pub fn run_macos_cua_helper_app(data_dir: &Path) -> Result<()> {
 
     let approvals = AppApprovalStore::with_storage(data_dir.join("automation-approvals.json"));
     // Helper ComputerService intentionally omits data_dir so it never recursively delegates to itself.
-    let computer = Arc::new(ComputerService::with_default_backend_and_approvals(
-        abort_switch.clone(),
-        approvals,
-    ));
+    let computer = Arc::new(
+        ComputerService::with_default_backend_and_approvals(abort_switch.clone(), approvals)
+            .with_rate_limit_dir(data_dir.to_path_buf()),
+    );
     let state = Arc::new(Mutex::new(HelperRuntimeState::new()));
     let stop_server = Arc::new(AtomicBool::new(false));
 

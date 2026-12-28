@@ -31,6 +31,8 @@ pub fn is_interactive_ax_role(role: &str) -> bool {
     )
 }
 
+pub const PASSWORD_FIELD_REDACTED: &str = "[REDACTED]";
+
 pub fn collect_child_frame_ids(frame_tree_response: &Value) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -38,6 +40,83 @@ pub fn collect_child_frame_ids(frame_tree_response: &Value) -> Vec<String> {
         collect_child_frames_recursive(root, true, &mut seen, &mut out);
     }
     out
+}
+
+/// Extracts `(root_frame_id, child_to_parent_map)` from a CDP `Page.getFrameTree` response.
+pub fn collect_frame_parent_map(
+    frame_tree_response: &Value,
+) -> (Option<String>, HashMap<String, String>) {
+    let mut parents = HashMap::new();
+    let Some(root) = frame_tree_response.get("frameTree") else {
+        return (None, parents);
+    };
+    let root_id = root
+        .pointer("/frame/id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    collect_frame_parents_recursive(root, root_id.as_deref(), &mut parents);
+    (root_id, parents)
+}
+
+fn collect_frame_parents_recursive(
+    node: &Value,
+    current_id: Option<&str>,
+    parents: &mut HashMap<String, String>,
+) {
+    let Some(children) = node.get("childFrames").and_then(Value::as_array) else {
+        return;
+    };
+    for child in children {
+        let child_id = child
+            .pointer("/frame/id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        if let (Some(pid), Some(cid)) = (current_id, child_id) {
+            parents
+                .entry(cid.to_string())
+                .or_insert_with(|| pid.to_string());
+        }
+        collect_frame_parents_recursive(child, child_id, parents);
+    }
+}
+
+/// Returns `true` when a CDP AX node represents a password / protected input field
+/// whose value and bullet-mask length must be redacted to a fixed `[REDACTED]` marker.
+pub fn is_password_ax_node(node: &Value, role: &str, subrole: Option<&str>) -> bool {
+    if ax_prop_bool(node, "protected") {
+        return true;
+    }
+    if ax_prop_str(node, "inputType")
+        .as_deref()
+        .is_some_and(|t| t.eq_ignore_ascii_case("password"))
+    {
+        return true;
+    }
+    role.eq_ignore_ascii_case("password")
+        || role.eq_ignore_ascii_case("AXSecureTextField")
+        || subrole.is_some_and(|s| s.eq_ignore_ascii_case("AXSecureTextField"))
+}
+
+fn has_password_ancestor(
+    node_id: &str,
+    parent_by_id: &HashMap<&str, &str>,
+    password_node_ids: &HashSet<&str>,
+) -> bool {
+    if password_node_ids.is_empty() {
+        return false;
+    }
+    let mut cur = node_id;
+    for _ in 0..8 {
+        let Some(&pid) = parent_by_id.get(cur) else {
+            break;
+        };
+        if password_node_ids.contains(pid) {
+            return true;
+        }
+        cur = pid;
+    }
+    false
 }
 
 fn collect_child_frames_recursive(
@@ -223,6 +302,7 @@ pub fn parse_cdp_ax_nodes_with_stats(
     let mut depth_by_id: HashMap<String, usize> = HashMap::new();
     let mut parent_by_id: HashMap<&str, &str> = HashMap::new();
     let mut node_by_id: HashMap<&str, &Value> = HashMap::with_capacity(nodes.len());
+    let mut password_node_ids: HashSet<&str> = HashSet::new();
     let mut seen: HashSet<String> = HashSet::new();
     if let Some(first_id) = nodes
         .first()
@@ -235,6 +315,12 @@ pub fn parse_cdp_ax_nodes_with_stats(
             continue;
         };
         node_by_id.entry(node_id).or_insert(node);
+        let pre_role = ax_value_str(node, "role").unwrap_or_else(|| "generic".to_string());
+        let pre_subrole =
+            ax_prop_str(node, "roledescription").or_else(|| ax_value_str(node, "subrole"));
+        if is_password_ax_node(node, &pre_role, pre_subrole.as_deref()) {
+            password_node_ids.insert(node_id);
+        }
         if let Some(pid) = node.get("parentId").and_then(Value::as_str) {
             parent_by_id.entry(node_id).or_insert(pid);
         }
@@ -269,8 +355,23 @@ pub fn parse_cdp_ax_nodes_with_stats(
         if role == "InlineTextBox" {
             continue;
         }
+        let subrole =
+            ax_prop_str(node, "roledescription").or_else(|| ax_value_str(node, "subrole"));
+        let is_password = password_node_ids.contains(node_id)
+            || is_password_ax_node(node, &role, subrole.as_deref());
+        // Suppress bullet-mask StaticText children inside password inputs so masked character
+        // counts (e.g. "••••••••") never leak alongside the redacted parent textbox.
+        if role == "StaticText" && has_password_ancestor(node_id, &parent_by_id, &password_node_ids)
+        {
+            continue;
+        }
         let name = ax_value_str(node, "name");
-        let value = ax_value_str(node, "value");
+        let raw_value = ax_value_str(node, "value");
+        let value = if is_password {
+            raw_value.map(|_| PASSWORD_FIELD_REDACTED.to_string())
+        } else {
+            raw_value
+        };
         let placeholder =
             ax_prop_str(node, "placeholder").or_else(|| ax_value_str(node, "placeholder"));
         let is_noise = matches!(role.as_str(), "none" | "generic" | "LineBreak")
@@ -304,11 +405,16 @@ pub fn parse_cdp_ax_nodes_with_stats(
             omitted = omitted.saturating_add(1);
             continue;
         }
+        let selected_text = if is_password {
+            None
+        } else {
+            ax_prop_str(node, "selectedText")
+        };
         elements.push(AxElement {
             index: start_index + elements.len(),
             depth: *depth_by_id.get(node_id).unwrap_or(&0),
             role,
-            subrole: ax_prop_str(node, "roledescription").or_else(|| ax_value_str(node, "subrole")),
+            subrole,
             name,
             value,
             placeholder,
@@ -317,7 +423,7 @@ pub fn parse_cdp_ax_nodes_with_stats(
             disabled,
             selected,
             expanded,
-            selected_text: ax_prop_str(node, "selectedText"),
+            selected_text,
             actions: Vec::new(),
             bounds: None,
             backend_id: node
@@ -336,6 +442,7 @@ pub struct DomSnapshotBounds {
     pub root_frame_id: Option<String>,
     pub child_frame_ids: Vec<String>,
     pub bounds_by_backend_id: HashMap<i64, AxRect>,
+    pub frame_origins_by_id: HashMap<String, (f64, f64)>,
 }
 
 fn resolve_snapshot_string<'a>(strings: &'a [Value], value: Option<&'a Value>) -> Option<&'a str> {
@@ -462,13 +569,16 @@ pub fn parse_dom_snapshot_bounds(snapshot: &Value) -> Option<DomSnapshotBounds> 
         seen_frames.insert(root_id.clone());
     }
     let mut bounds_by_backend_id = HashMap::new();
+    let mut frame_origins_by_id = HashMap::new();
 
     for (doc_idx, doc) in documents.iter().enumerate() {
-        if doc_idx > 0 {
-            if let Some(fid) = resolve_snapshot_string(strings, doc.get("frameId")) {
-                if seen_frames.insert(fid.to_string()) {
-                    child_frame_ids.push(fid.to_string());
-                }
+        if let Some(fid) = resolve_snapshot_string(strings, doc.get("frameId")) {
+            let (ox, oy) = doc_origins[doc_idx];
+            frame_origins_by_id
+                .entry(fid.to_string())
+                .or_insert((ox, oy));
+            if doc_idx > 0 && seen_frames.insert(fid.to_string()) {
+                child_frame_ids.push(fid.to_string());
             }
         }
         let Some(backend_ids) = doc
@@ -511,6 +621,7 @@ pub fn parse_dom_snapshot_bounds(snapshot: &Value) -> Option<DomSnapshotBounds> 
         root_frame_id,
         child_frame_ids,
         bounds_by_backend_id,
+        frame_origins_by_id,
     })
 }
 

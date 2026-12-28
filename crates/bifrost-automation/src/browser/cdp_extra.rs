@@ -160,9 +160,10 @@ impl CdpSession {
         &mut self,
         backend_node_id: i64,
         oopif_session_id: Option<&str>,
-        oopif_target_id: Option<&str>,
+        frame_id: Option<&str>,
         offset: (f64, f64),
     ) -> Result<(f64, f64)> {
+        let oopif_target_id = frame_id.and_then(|f| f.strip_prefix("oopif:"));
         self.enable_default_domains().await?;
         if let Ok(resolved) = self
             .send_scoped_command(
@@ -174,7 +175,7 @@ impl CdpSession {
         {
             if let Some(obj_id) = resolved.pointer("/object/objectId").and_then(Value::as_str) {
                 let fn_decl = format!(
-                    "function() {{ {VIEWPORT_RECT_DEEP_JS} const el = (this && this.nodeType === 3) ? this.parentElement : this; if (!el) return null; scrollElementIntoViewDeep(el); const r = getViewportRectDeep(el); if (!(r.width > 0 || r.height > 0)) return null; return {{ center_x: r.left + r.width / 2, center_y: r.top + r.height / 2 }}; }}"
+                    "function() {{ {VIEWPORT_RECT_DEEP_JS} const el = (this && this.nodeType === 3) ? this.parentElement : this; if (!el) return null; scrollElementIntoViewDeep(el); const lr = el.getBoundingClientRect(); const r = getViewportRectDeep(el); if (!(r.width > 0 || r.height > 0)) return null; let w = (el.ownerDocument && el.ownerDocument.defaultView) || window; let reachedTop = true; let d = 0; while (w && w.parent && w !== w.parent && d < 16) {{ let f = null; try {{ f = w.frameElement; }} catch (_) {{ reachedTop = false; break; }} if (!f) {{ reachedTop = false; break; }} w = w.parent; d++; }} if (w && w.parent && w !== w.parent) reachedTop = false; return {{ center_x: r.left + r.width / 2, center_y: r.top + r.height / 2, local_x: lr.left + lr.width / 2, local_y: lr.top + lr.height / 2, reached_top: reachedTop }}; }}"
                 );
                 if let Ok(call_res) = self
                     .send_scoped_command(
@@ -197,20 +198,40 @@ impl CdpSession {
                             .and_then(Value::as_f64),
                     ) {
                         if cx.is_finite() && cy.is_finite() {
-                            let final_offset = match (oopif_session_id, oopif_target_id) {
-                                (Some(_), Some(tid)) => {
-                                    self.refresh_oopif_offset(tid, false).await?
+                            if let (Some(_), Some(tid)) = (oopif_session_id, oopif_target_id) {
+                                let final_offset = self.refresh_oopif_offset(tid, false).await?;
+                                return Ok((cx + final_offset.0, cy + final_offset.1));
+                            }
+                            let reached_top = call_res
+                                .pointer("/result/value/reached_top")
+                                .and_then(Value::as_bool);
+                            if reached_top == Some(false) {
+                                if let Some(fid) = frame_id {
+                                    let final_offset = self
+                                        .resolve_child_frame_viewport_offset(fid, false)
+                                        .await?;
+                                    let lx = call_res
+                                        .pointer("/result/value/local_x")
+                                        .and_then(Value::as_f64)
+                                        .filter(|v| v.is_finite())
+                                        .unwrap_or(cx);
+                                    let ly = call_res
+                                        .pointer("/result/value/local_y")
+                                        .and_then(Value::as_f64)
+                                        .filter(|v| v.is_finite())
+                                        .unwrap_or(cy);
+                                    return Ok((lx + final_offset.0, ly + final_offset.1));
                                 }
-                                _ => offset,
-                            };
-                            return Ok((cx + final_offset.0, cy + final_offset.1));
+                            }
+                            return Ok((cx + offset.0, cy + offset.1));
                         }
                     }
                 }
             }
         }
-        let final_offset = match (oopif_session_id, oopif_target_id) {
-            (Some(_), Some(tid)) => self.refresh_oopif_offset(tid, true).await?,
+        let final_offset = match (oopif_session_id, oopif_target_id, frame_id) {
+            (Some(_), Some(tid), _) => self.refresh_oopif_offset(tid, true).await?,
+            (None, None, Some(fid)) => self.resolve_child_frame_viewport_offset(fid, true).await?,
             _ => offset,
         };
         let res = self
@@ -733,6 +754,12 @@ impl BrowserService {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let inherited_session_id = args
+            .get("_session_id")
+            .or_else(|| args.get("session_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let total = steps.len();
         let mut results = Vec::with_capacity(total);
         let mut completed = 0usize;
@@ -759,6 +786,17 @@ impl BrowserService {
                         .is_some_and(|s| !s.is_empty());
                     if !has_tid {
                         obj.insert("tab_id".to_string(), json!(tid));
+                    }
+                }
+                if let Some(sid) = inherited_session_id {
+                    let has_sid = obj
+                        .get("_session_id")
+                        .or_else(|| obj.get("session_id"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .is_some_and(|s| !s.is_empty());
+                    if !has_sid {
+                        obj.insert("_session_id".to_string(), json!(sid));
                     }
                 }
             }
@@ -827,17 +865,25 @@ impl BrowserService {
         &self,
         endpoint: &str,
         data_dir: &Path,
+        caller_session_id: &str,
     ) -> Result<Value> {
         let mut claimed = Vec::new();
         let mut released = Vec::new();
-        for ((_, id), origin) in self
-            .claimed_tabs
-            .write()
-            .extract_if(|(ep, _), _| ep == endpoint)
+        let mut other_session_tabs = Vec::new();
         {
-            match origin {
-                super::TabOrigin::User => released.push(id),
-                super::TabOrigin::Temporary => claimed.push(id),
+            let mut leases = self.claimed_tabs.write();
+            for ((_, id), lease) in
+                leases.extract_if(|(ep, _), l| ep == endpoint && l.session_id == caller_session_id)
+            {
+                match lease.origin {
+                    super::TabOrigin::User => released.push(id),
+                    super::TabOrigin::Temporary => claimed.push(id),
+                }
+            }
+            for (ep, id) in leases.keys() {
+                if ep == endpoint {
+                    other_session_tabs.push(id.clone());
+                }
             }
         }
         claimed.sort();
@@ -850,7 +896,15 @@ impl BrowserService {
             return Ok(json!({ "closed": [], "released": [], "errors": [], "count": 0 }));
         }
         if endpoint.starts_with(EXTENSION_ENDPOINT_PREFIX) {
-            match Self::finalize_extension_tabs(data_dir, &claimed, &released).await {
+            match Self::finalize_extension_tabs(
+                data_dir,
+                caller_session_id,
+                &claimed,
+                &released,
+                &other_session_tabs,
+            )
+            .await
+            {
                 Ok(res) => {
                     let closed = res.get("closed").cloned().unwrap_or_else(|| json!(claimed));
                     let errors = res.get("errors").cloned().unwrap_or_else(|| json!([]));
@@ -868,7 +922,12 @@ impl BrowserService {
                         (released, super::TabOrigin::User),
                     ] {
                         for id in ids {
-                            tabs.entry((endpoint.to_owned(), id)).or_insert(origin);
+                            tabs.entry((endpoint.to_owned(), id)).or_insert_with(|| {
+                                super::TabLease {
+                                    origin,
+                                    session_id: caller_session_id.to_string(),
+                                }
+                            });
                         }
                     }
                     return Err(err);
@@ -883,18 +942,25 @@ impl BrowserService {
 
     async fn finalize_extension_tabs(
         data_dir: &Path,
+        caller_session_id: &str,
         claimed: &[String],
         released: &[String],
+        other_session_tabs: &[String],
     ) -> Result<Value> {
         let client = ExtensionBridgeClient::load_from(data_dir).ok_or_else(|| {
             AutomationError::BrowserCdp("extension bridge is not running".to_string())
         })?;
         if client.mode == BridgeProtocolMode::CodexCompat {
             // Handoff retains leases. Omit borrowed tabs to release them without
-            // closing their pages, and temporary tabs to close them.
+            // closing their pages, and temporary tabs to close them. Always keep
+            // tabs still owned by other active sessions.
             let finished: HashSet<i64> = claimed
                 .iter()
                 .chain(released)
+                .filter_map(|id| id.parse().ok())
+                .collect();
+            let other_ids: HashSet<i64> = other_session_tabs
+                .iter()
                 .filter_map(|id| id.parse().ok())
                 .collect();
             let session = client.call("listSessionTabs", json!({})).await?;
@@ -917,10 +983,15 @@ impl BrowserService {
             }
             let keep: Vec<Value> = ids
                 .into_iter()
-                .filter(|id| !finished.contains(id))
+                .filter(|id| other_ids.contains(id) || !finished.contains(id))
                 .map(|id| json!({ "tabId": id, "status": "handoff" }))
                 .collect();
-            return client.call("finalizeTabs", json!({ "keep": keep })).await;
+            return client
+                .call(
+                    "finalizeTabs",
+                    json!({ "keep": keep, "callerSessionId": caller_session_id }),
+                )
+                .await;
         }
         // Bifrost finalizeTabs closes every supplied ID. Detach borrowed
         // tabs separately, even when there are no temporary tabs to close.
@@ -928,13 +999,24 @@ impl BrowserService {
             let tab_id = id.parse::<i64>().map_err(|_| {
                 AutomationError::BrowserCdp(format!("invalid extension tab_id '{id}'"))
             })?;
+            let _ = client
+                .call(
+                    "releaseTab",
+                    json!({ "tabId": tab_id, "callerSessionId": caller_session_id }),
+                )
+                .await;
             client.call("detach", json!({"tabId": tab_id})).await?;
         }
         if claimed.is_empty() {
             return Ok(json!({}));
         }
         let ids: Vec<i64> = claimed.iter().filter_map(|id| id.parse().ok()).collect();
-        client.call("finalizeTabs", json!({ "tabIds": ids })).await
+        client
+            .call(
+                "finalizeTabs",
+                json!({ "tabIds": ids, "callerSessionId": caller_session_id }),
+            )
+            .await
     }
 
     async fn close_temporary_tabs(

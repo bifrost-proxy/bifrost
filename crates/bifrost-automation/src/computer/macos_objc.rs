@@ -819,18 +819,66 @@ impl MouseTakeoverTracker {
 static MOUSE_TAKEOVER_TRACKER: Mutex<MouseTakeoverTracker> =
     Mutex::new(MouseTakeoverTracker::new());
 static FOREGROUND_MOUSE_TAKEOVER_DEPTH: AtomicUsize = AtomicUsize::new(0);
+static MOUSE_TAKEOVER_POLICY_ENABLED: AtomicBool = AtomicBool::new(false);
+static MOUSE_TAKEOVER_WINDOW_UNTIL_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn mouse_takeover_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 pub(crate) fn reset_mouse_takeover_tracker() {
     MOUSE_TAKEOVER_TRACKER.lock().reset();
 }
 
+/// Hot-syncs `computer_use.abort_on_mouse_takeover` into the running CUA Helper process
+/// without requiring a Helper restart. Turning the policy off immediately disarms any
+/// active foreground mouse takeover window.
+pub(crate) fn sync_mouse_takeover_policy(enabled: bool) {
+    let prev = MOUSE_TAKEOVER_POLICY_ENABLED.swap(enabled, Ordering::SeqCst);
+    if !enabled {
+        MOUSE_TAKEOVER_WINDOW_UNTIL_MS.store(0, Ordering::SeqCst);
+        reset_mouse_takeover_tracker();
+    } else if !prev {
+        reset_mouse_takeover_tracker();
+    }
+}
+
+pub(crate) fn mouse_takeover_policy_enabled() -> bool {
+    MOUSE_TAKEOVER_POLICY_ENABLED.load(Ordering::SeqCst)
+}
+
+/// Arms foreground physical mouse takeover detection for `ttl_ms` so external unmarked
+/// mouse moves arriving between consecutive actions in a foreground loop also abort cleanly.
+pub(crate) fn arm_foreground_mouse_takeover_window(ttl_ms: u64) {
+    if !MOUSE_TAKEOVER_POLICY_ENABLED.load(Ordering::SeqCst) {
+        return;
+    }
+    let until = mouse_takeover_now_ms().saturating_add(ttl_ms);
+    MOUSE_TAKEOVER_WINDOW_UNTIL_MS.store(until, Ordering::SeqCst);
+}
+
+pub(crate) fn disarm_foreground_mouse_takeover_window() {
+    MOUSE_TAKEOVER_WINDOW_UNTIL_MS.store(0, Ordering::SeqCst);
+    reset_mouse_takeover_tracker();
+}
+
 pub(crate) fn is_foreground_mouse_takeover_armed() -> bool {
-    FOREGROUND_MOUSE_TAKEOVER_DEPTH.load(Ordering::SeqCst) > 0
+    if FOREGROUND_MOUSE_TAKEOVER_DEPTH.load(Ordering::SeqCst) > 0 {
+        return true;
+    }
+    if !MOUSE_TAKEOVER_POLICY_ENABLED.load(Ordering::SeqCst) {
+        return false;
+    }
+    MOUSE_TAKEOVER_WINDOW_UNTIL_MS.load(Ordering::SeqCst) > mouse_takeover_now_ms()
 }
 
 /// RAII scope arming physical mouse takeover abort strictly while an opted-in
 /// foreground Computer Use action is executing (never during background `--app`
-/// actions or the post-action 15-second overlay tail window).
+/// actions).
 pub(crate) struct ForegroundMouseTakeoverGuard {
     active: bool,
 }
@@ -839,8 +887,12 @@ impl ForegroundMouseTakeoverGuard {
     pub(crate) fn enter(enabled: bool, is_background_targeted: bool) -> Self {
         let active = enabled && !is_background_targeted;
         if active {
-            reset_mouse_takeover_tracker();
-            FOREGROUND_MOUSE_TAKEOVER_DEPTH.fetch_add(1, Ordering::SeqCst);
+            let prev = FOREGROUND_MOUSE_TAKEOVER_DEPTH.fetch_add(1, Ordering::SeqCst);
+            if prev == 0
+                && MOUSE_TAKEOVER_WINDOW_UNTIL_MS.load(Ordering::SeqCst) <= mouse_takeover_now_ms()
+            {
+                reset_mouse_takeover_tracker();
+            }
         }
         Self { active }
     }
@@ -849,8 +901,14 @@ impl ForegroundMouseTakeoverGuard {
 impl Drop for ForegroundMouseTakeoverGuard {
     fn drop(&mut self) {
         if self.active {
-            FOREGROUND_MOUSE_TAKEOVER_DEPTH.fetch_sub(1, Ordering::SeqCst);
-            reset_mouse_takeover_tracker();
+            let prev = FOREGROUND_MOUSE_TAKEOVER_DEPTH.fetch_sub(1, Ordering::SeqCst);
+            if prev == 1
+                && (!MOUSE_TAKEOVER_POLICY_ENABLED.load(Ordering::SeqCst)
+                    || MOUSE_TAKEOVER_WINDOW_UNTIL_MS.load(Ordering::SeqCst)
+                        <= mouse_takeover_now_ms())
+            {
+                reset_mouse_takeover_tracker();
+            }
         }
     }
 }
@@ -1452,7 +1510,7 @@ pub fn begin_takeover_session(abort: &AbortSwitch) {
 /// Immediately releases any active keep-awake assertion and clears takeover indicator state.
 pub fn end_takeover_session() {
     crate::computer::macos::ime::restore_pending_ime_now();
-    reset_mouse_takeover_tracker();
+    disarm_foreground_mouse_takeover_window();
     *ACTIVE_KEEP_AWAKE.lock() = None;
     show_takeover_indicator(false);
 }

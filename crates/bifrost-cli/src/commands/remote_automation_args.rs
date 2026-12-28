@@ -364,7 +364,7 @@ pub struct ComputerApproveAppArgs {
 pub struct ComputerSetValueArgs {
     #[arg(long)]
     pub element_index: usize,
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub value: String,
     #[arg(long)]
     pub app: Option<String>,
@@ -394,11 +394,11 @@ pub struct ComputerSecondaryActionArgs {
 pub struct ComputerSelectTextArgs {
     #[arg(long)]
     pub element_index: usize,
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub text: Option<String>,
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub prefix: Option<String>,
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub suffix: Option<String>,
     #[arg(long)]
     pub start: Option<usize>,
@@ -745,11 +745,11 @@ pub struct BrowserSelectTextArgs {
     pub element_index: Option<usize>,
     #[arg(long)]
     pub selector: Option<String>,
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub text: String,
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub prefix: Option<String>,
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub suffix: Option<String>,
     #[arg(long, value_parser=["select","cursor_before","cursor_after"])]
     pub selection_type: Option<String>,
@@ -763,7 +763,7 @@ pub struct BrowserSetValueArgs {
     pub element_index: Option<usize>,
     #[arg(long)]
     pub selector: Option<String>,
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub value: String,
     #[arg(long)]
     pub tab_id: Option<String>,
@@ -821,9 +821,9 @@ pub struct BrowserSelectOptionArgs {
     pub element_index: Option<usize>,
     #[arg(long)]
     pub selector: Option<String>,
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub value: Option<String>,
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub label: Option<String>,
     #[arg(long)]
     pub index: Option<usize>,
@@ -851,7 +851,7 @@ pub struct BrowserHandleDialogArgs {
     /// Dismiss the dialog instead of accepting it
     #[arg(long)]
     pub dismiss: bool,
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub prompt_text: Option<String>,
     #[arg(long)]
     pub tab_id: Option<String>,
@@ -861,7 +861,7 @@ pub struct BrowserHandleDialogArgs {
 pub struct BrowserWaitForArgs {
     #[arg(long)]
     pub selector: Option<String>,
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub text: Option<String>,
     #[arg(long)]
     pub network_idle: bool,
@@ -1021,9 +1021,9 @@ pub struct BrowserDownloadsArgs {
 pub struct BrowserCookiesArgs {
     #[arg(long, default_value = "get", value_parser = ["get", "set", "clear"])]
     pub action: String,
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub name: Option<String>,
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub value: Option<String>,
     #[arg(long)]
     pub url: Option<String>,
@@ -1042,9 +1042,9 @@ pub struct BrowserStorageArgs {
     pub kind: String,
     #[arg(long, default_value = "get", value_parser = ["get", "set", "remove", "clear"])]
     pub action: String,
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub key: Option<String>,
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub value: Option<String>,
     #[arg(long)]
     pub tab_id: Option<String>,
@@ -1164,4 +1164,132 @@ pub enum RemoteBrowserAction {
     Batch(Box<AutomationBatchArgs>),
     /// Send a raw Chrome DevTools Protocol command to a tab
     Cdp(Box<BrowserCdpArgs>),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct BrowserHarness {
+        #[command(subcommand)]
+        action: RemoteBrowserAction,
+    }
+
+    #[derive(Parser)]
+    struct ComputerHarness {
+        #[command(subcommand)]
+        action: RemoteComputerAction,
+    }
+
+    #[test]
+    fn browser_select_option_and_free_value_flags_accept_hyphen_prefixed_values() {
+        let sel = BrowserHarness::try_parse_from([
+            "browser",
+            "select-option",
+            "--selector",
+            "#sort",
+            "--value",
+            "-submitted_date",
+        ])
+        .expect("select-option --value -submitted_date must parse");
+        match sel.action {
+            RemoteBrowserAction::SelectOption(args) => {
+                assert_eq!(args.selector.as_deref(), Some("#sort"));
+                assert_eq!(args.value.as_deref(), Some("-submitted_date"));
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        let sel_label = BrowserHarness::try_parse_from([
+            "browser",
+            "select-option",
+            "--element-index",
+            "7",
+            "--label",
+            "-newest-first",
+        ])
+        .expect("select-option --label -newest-first must parse");
+        match sel_label.action {
+            RemoteBrowserAction::SelectOption(args) => {
+                assert_eq!(args.element_index, Some(7));
+                assert_eq!(args.label.as_deref(), Some("-newest-first"));
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        let set_val = BrowserHarness::try_parse_from([
+            "browser",
+            "set-value",
+            "--selector",
+            "#amount",
+            "--value",
+            "-42.5",
+        ])
+        .expect("browser set-value --value -42.5 must parse");
+        match set_val.action {
+            RemoteBrowserAction::SetValue(args) => {
+                assert_eq!(args.value, "-42.5");
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        let sel_text = BrowserHarness::try_parse_from([
+            "browser",
+            "select-text",
+            "--selector",
+            "#editor",
+            "--text",
+            "-flag",
+            "--prefix",
+            "-a",
+            "--suffix",
+            "-b",
+        ])
+        .expect("browser select-text hyphen values must parse");
+        match sel_text.action {
+            RemoteBrowserAction::SelectText(args) => {
+                assert_eq!(args.text, "-flag");
+                assert_eq!(args.prefix.as_deref(), Some("-a"));
+                assert_eq!(args.suffix.as_deref(), Some("-b"));
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        let storage = BrowserHarness::try_parse_from([
+            "browser",
+            "storage",
+            "--action",
+            "set",
+            "--key",
+            "-pref",
+            "--value",
+            "-descending",
+        ])
+        .expect("browser storage hyphen key/value must parse");
+        match storage.action {
+            RemoteBrowserAction::Storage(args) => {
+                assert_eq!(args.key.as_deref(), Some("-pref"));
+                assert_eq!(args.value.as_deref(), Some("-descending"));
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        let comp_val = ComputerHarness::try_parse_from([
+            "computer",
+            "set-value",
+            "--element-index",
+            "3",
+            "--value",
+            "-100",
+        ])
+        .expect("computer set-value --value -100 must parse");
+        match comp_val.action {
+            RemoteComputerAction::SetValue(args) => {
+                assert_eq!(args.value, "-100");
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
 }

@@ -34,6 +34,7 @@ impl ComputerService {
             approvals,
             helper_owner: Default::default(),
             data_dir: None,
+            rate_limit_dir: self.rate_limit_dir.clone(),
         }
     }
 

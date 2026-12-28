@@ -10,7 +10,10 @@ pub mod local_host;
 mod observability_tests;
 pub mod permissions;
 pub mod policy;
+pub mod rate_limit;
 pub mod repl;
+#[cfg(test)]
+mod v226_fixes_tests;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

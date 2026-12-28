@@ -2035,6 +2035,7 @@ mod tests {
                 y: 100.0,
                 width: 400.0,
                 height: 300.0,
+                minimized: None,
             },
             WindowSummary {
                 id: 202,
@@ -2046,6 +2047,7 @@ mod tests {
                 y: 100.0,
                 width: 200.0,
                 height: 200.0,
+                minimized: None,
             },
         ];
         assert_eq!(
