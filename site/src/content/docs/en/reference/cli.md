@@ -31,6 +31,7 @@ The top-level help intentionally stays short. Exact flag parsing is defined by e
 | `rule` | Add, update, enable, disable, reorder, and inspect local rules. |
 | `group` | Manage remote or shared groups and group rules. |
 | `port` | Bind temporary proxy ports to explicit rule sets. |
+| `device` | Manage devices, export profiles and grant directional access. See [Device management](#device-management). |
 | `policy` | Manage Policy Center revisions, device routing bindings, validation, and rollback. See [Policy Center](./rules/policy-center). |
 | `ca` | Generate, install, export, and inspect the Bifrost CA. |
 | `whitelist` | Manage local access control, pending approvals, and temporary allow rules. |
@@ -55,6 +56,28 @@ The top-level help intentionally stays short. Exact flag parsing is defined by e
 | `metrics`, `completions` | View real-time/historical metrics and generate shell completion scripts. |
 | `agent` | Manage local agent sessions and runner workflows (`bifrost agent --help`). |
 | `ai` | Manage AI workflows, ASR tasks, and voice capabilities where supported. |
+
+## Device management
+
+Run these commands on a running gateway. Put `--port PORT` before `device` to select a different admin port. In Policy Center, open Devices & Accounts, choose New account and include a private WireGuard identity. Check the server address before scanning or downloading the combined profile. Grant access under Private Network.
+
+This example assumes active proxy listeners and private networking. Replace the hostname with a reachable address. Use `--via-proxy` when the proxy can reach the gateway's loopback WireGuard UDP listener. Omit it for direct WireGuard.
+
+```bash
+bifrost device add phone --protocol hysteria2 --private --via-proxy --host vpn.example.com --export phone.bpf
+bifrost device add studio --protocol tuic --private --via-proxy --listen-tcp 7455,8080
+bifrost device export studio --host vpn.example.com -o studio.bpf
+bifrost device allow phone studio --tcp 7455,8080
+bifrost device list
+bifrost device show studio
+bifrost device acl list
+bifrost device revoke phone studio --tcp 8080
+```
+
+- Select devices by UUID or unique name. The default protocol is Hysteria 2. Pair with `--private` to allocate a free IP or request one with `--ip` at pairing time. Use `device update NAME --private` to pair an existing unbound proxy account.
+- `device update studio --name desk --listen-tcp 7455 --listen-udp none` replaces receiver ports. Use `--direct` to restore direct WireGuard. Export and import again after changing these settings. Empty lists deny inbound traffic.
+- `allow` and `revoke` update directional gateway rules live. Omitting ports on revoke removes all explicit grants in that direction. Adjust overlapping mutual groups first. Changing receiver settings leaves gateway grants in place.
+- Use `disable`, `enable`, `rotate` or `delete` with a device name or UUID. Rotation invalidates old profiles. Deleting a paired device removes both identities and their grants. Keep exported credentials private. Existing files are never overwritten. If export fails after creation, retry the export using the returned UUID.
 
 ## Global Options and Environment Variables
 

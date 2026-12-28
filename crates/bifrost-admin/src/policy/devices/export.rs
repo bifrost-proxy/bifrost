@@ -110,13 +110,19 @@ pub(super) fn profile_bound_private(
 
 /// A single sing-box TUN with independent internet and private-plane credentials.
 /// The private endpoint has no default route and never replaces the rule feed.
+type PrivateEndpoint<'a> = (
+    &'a str,
+    &'a Record,
+    &'a Listener,
+    Option<&'a managed::Network>,
+);
 pub(super) fn profile_with_private(
     id: &str,
     r: &Record,
     l: &Listener,
     host: &str,
     tuic: Option<&Listener>,
-    private: Option<(&str, &Record, &Listener)>,
+    private: Option<PrivateEndpoint<'_>>,
 ) -> Result<Value, String> {
     profile_inner(id, r, l, host, tuic, private, false)
 }
@@ -127,10 +133,10 @@ fn profile_inner(
     l: &Listener,
     host: &str,
     tuic: Option<&Listener>,
-    private: Option<(&str, &Record, &Listener)>,
+    private: Option<PrivateEndpoint<'_>>,
     proxy_private: bool,
 ) -> Result<Value, String> {
-    if r.private_only || private.is_some_and(|(_, d, _)| d.private_only) {
+    if r.private_only || private.is_some_and(|(_, d, ..)| d.private_only) {
         return Err("Private-only scope cannot use general profile".into());
     }
     let host = host.trim();
@@ -194,7 +200,7 @@ fn profile_inner(
         }
         Endpoint::ReadOnly => return Err("Unsupported listener".into()),
     }
-    if let Some((private_id, device, listener)) = private {
+    if let Some((private_id, device, listener, network)) = private {
         if r.protocol == "wireguard" || device.protocol != "wireguard" || !device.enabled {
             return Err(
                 "A mixed profile needs a proxy account and an enabled WireGuard account".into(),
@@ -218,6 +224,9 @@ fn profile_inner(
                 "allowed_ips":["10.77.0.0/24"],"persistent_keepalive_interval":25}]
         }]);
         private_routes(&mut config, "private-network");
+        if let Some(network) = network {
+            network.routes(&mut config);
+        }
     }
     if proxy_private {
         if !matches!(r.protocol.as_str(), "tuic" | "hysteria2" | "trojan" | "ss") {

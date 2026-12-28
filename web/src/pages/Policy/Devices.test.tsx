@@ -139,6 +139,82 @@ describe.each(["light", "dark"] as const)("Policy Devices (%s)", (appearance) =>
     await flush();
   }
 
+  it.each([undefined, false, true])(
+    "only offers quick export when private networking is active (%s)",
+    async (enabled) => {
+      devicesMock.mockResolvedValue({
+        ...baseAccounts,
+        private_enabled: enabled,
+        listeners: [
+          {
+            protocol: "hysteria2",
+            supported: true,
+            host: "vpn.example.org",
+            port: 8445,
+          },
+          {
+            protocol: "wireguard",
+            supported: true,
+            host: "127.0.0.1",
+            port: 51820,
+            private_network: true,
+          },
+        ],
+      });
+      await renderDevices();
+      const button = Array.from(document.querySelectorAll("button")).find(
+        (b) => b.textContent?.includes("New device"),
+      );
+      expect(!!button).toBe(!!enabled);
+      if (!button) return;
+      await act(async () => button.click());
+      expect(
+        document.querySelector<HTMLInputElement>("#quick_host")?.value,
+      ).toBe("vpn.example.org");
+      expect(document.body.textContent).toContain("Create and download .bpf");
+    },
+  );
+
+  it("shows private-only export hint and keeps private-only scope immutable on edit", async () => {
+    devicesMock.mockResolvedValue({
+      ...baseAccounts,
+      rows: [
+        {
+          id: "priv-wg-1",
+          protocol: "wireguard",
+          name: "LAN peer",
+          target: "auto",
+          managed: true,
+          private_only: true,
+          export_blocked: "private_only_export",
+          enabled: true,
+          available: false,
+          private_endpoint_available: true,
+          online: false,
+          last: null,
+          ip: null,
+          up: 0,
+          down: 0,
+          private_ip: "10.77.0.4",
+        },
+      ],
+    });
+    await renderDevices();
+    const qrButton = Array.from(document.querySelectorAll("button")).find(
+      (b) => b.textContent?.includes("QR & files"),
+    );
+    expect(qrButton?.disabled).toBe(true);
+    expect(qrButton?.getAttribute("title")).toContain("Private-only");
+    const editButton = Array.from(document.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Edit",
+    );
+    expect(editButton).toBeTruthy();
+    await act(async () => editButton!.click());
+    expect(
+      document.querySelector<HTMLInputElement>("#target")?.disabled,
+    ).toBe(true);
+  });
+
   it("auto-generates QR profile with default LAN IP and switches candidate IPs", async () => {
     devicesMock.mockResolvedValue(baseAccounts);
     exportDeviceMock.mockResolvedValue(sampleProfile);

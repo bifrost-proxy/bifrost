@@ -94,6 +94,7 @@
 
 | 文件 | 功能模块 | 测试用例数 | 说明 |
 |------|---------|-----------|------|
+| [device-quick-export.md](./device-quick-export.md) | 网页快速签发 | 3 | 一键下载、失败重试与真实私网通信 |
 | [node-security-frontend.md](./node-security-frontend.md) | Node.js 安全依赖修复 | 5 | Dependabot npm 告警和本地 audit 清零，Web 前端 lint/build/unit/UI E2E、UI 修改点逐项覆盖、Docs site 构建、Sync Server 构建测试、Puppeteer 脚本 audit 回归 |
 | [breakpoint-hook.md](./breakpoint-hook.md) | Breakpoint Rule Gating | 25 | Toolbar 单一全局开关、首命中自动展开与并发独立草稿、仅看暂停组合筛选、UTF-8/Base64 与未知编码原始字节编辑、规则驱动 request/response 暂停、pending 查询与刷新恢复、Network 暂停行浅色/深色主题警示背景和倒计时、request method/URL/query/重复 headers/body 编辑、response status/重复 headers/body 编辑、严格 phase 冲突、关闭与 timeout 清理、未知长度与 oversized body 防护、HTTPS 目标范围自动 TLS 解密、Web/Desktop Origin CORS 与 CSRF、规则编辑器提示、OpenAPI 与协议 registry 同步 |
 | [remote-access-web-ui.md](./remote-access-web-ui.md) | 远程访问管理 Web UI | 18 | 远程访问配置、登录、会话管理、登录记录展示，以及 LAN 登录后的 REST、SSE、WebSocket 和 Network 实时更新鉴权 |
@@ -210,6 +211,7 @@
 | [protocol-rules-parity.md](./protocol-rules-parity.md) | 全接入协议规则对齐测试 | 6 | 8 种接入协议（HTTP/SOCKS5/HTTPS/SS/Trojan/Hysteria2/TUIC/WireGuard）转发/改写/解码(H1/H2/H3)/伪造(statusCode/resBody/file/tpl/rawfile)/重定向/透传与 Traffic 抓包全矩阵回归 |
 | [unified-protocol-listeners.md](./unified-protocol-listeners.md) | 统一协议监听管理、设备账号与观测全协议 | 5 | 普通/桌面启动下统一协议监听热启停与主端口合并编辑、主端口热重绑零中断、策略中心设备账号桌面端 CORS/Origin 修复与空监听引导、观测页全 13 种代理/VPN 协议统计防双算及亮暗双主题验收 |
 | [udp-endpoints.md](./udp-endpoints.md) | Hysteria 2, TUIC v5 and WireGuard | 6 | Listener opt-in, certificate export, sing-box TCP/UDP routing, source filtering and device bindings |
+| [managed-devices.md](./managed-devices.md) | 设备管理与私网配置导出 | 4 | 新建、增删改、配置下载、私网授权与撤销 |
 | [wireguard-private-network.md](./wireguard-private-network.md) | WireGuard private network | 7 | Per-device ACL, peer routing, revocation, client and isolated gateway acceptance |
 | [encrypted-proxy-interop.md](./encrypted-proxy-interop.md) | Shadowsocks and Trojan | 13 | Multi-process TCP and UDP routing, account certificates, Bifrost pairs and sing-box interoperability, absolute HTTPS, UDP recording, multi-user authentication, large transfers and reconnects |
 | [proxy-client-nodelay.md](./proxy-client-nodelay.md) | TCP_NODELAY on accepted sockets | 1 | Check the socket option and compare small replies over HTTP, SSE, CONNECT and both SOCKS5 listeners. |

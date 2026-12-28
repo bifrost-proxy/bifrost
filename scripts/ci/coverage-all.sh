@@ -467,6 +467,9 @@ main() {
       if ! python3 e2e-tests/tests/test_policy_devices.py; then
         e2e_status=1
       fi
+      if ! python3 e2e-tests/tests/test_managed_devices.py; then
+        e2e_status=1
+      fi
       if ! python3 e2e-tests/tests/test_private_cross_protocol.py; then
         e2e_status=1
       fi

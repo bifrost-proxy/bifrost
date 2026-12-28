@@ -47,6 +47,7 @@ bifrost <command> <subcommand> --help
 | `rule` | 管理本地规则：新增、更新、启停、排序、查看运行时 active 视图 | [规则管理](#规则管理) |
 | `group` | 管理远端/共享 Group 与 Group 规则 | [Group 管理](#group-管理) |
 | `port` | 绑定临时代理端口到显式规则集 | [临时端口规则绑定](#临时端口规则绑定) |
+| `device` | 管理设备、导出配置、按方向授权私网端口 | [设备管理](#设备管理) |
 | `policy` | 管理加密入口的策略中心版本、设备账号绑定、校验与回滚 | [策略中心](./rules/policy-center) |
 | `ca` | 生成、安装、导出、查看 Bifrost CA | [CA 证书管理](#ca-证书管理) |
 | `whitelist` | 管理本机代理访问控制、待审批请求和临时放行 | [白名单管理](#白名单管理) |
@@ -72,6 +73,28 @@ bifrost <command> <subcommand> --help
 | `keep-awake` | 管理本机 macOS 防睡眠 | [macOS 防睡眠](#macos-防睡眠keep-awake) |
 | `im` | 管理 IM Gateway provider、target、route、schedule、消息历史 | [IM Gateway](#im-gatewayim) |
 | `agent` | 管理本地 Agent 会话与运行器能力 | `bifrost agent --help` |
+
+## 设备管理
+
+在运行 Bifrost 的网关上执行命令。使用非默认管理端口时，在 `device` 前加 `--port 端口号`。管理页面位于「策略中心 → 设备与账号」。启用私网和对应的协议监听后，点击「新建账号」，勾选「同时分配 WireGuard 私网身份」，保存后核对服务器地址，扫码或下载一份 `.bpf`。在私网管理中按设备授予访问权限。
+
+以下示例假设两种代理都能通过 UDP 访问网关回环地址上的 WireGuard 监听。请将域名替换成客户端可达的地址。若客户端能直接访问 WireGuard 端口，省略 `--via-proxy`。
+
+```bash
+bifrost device add phone --protocol hysteria2 --private --via-proxy --host vpn.example.com --export phone.bpf
+bifrost device add studio --protocol tuic --private --via-proxy --listen-tcp 7455,8080
+bifrost device export studio --host vpn.example.com -o studio.bpf
+bifrost device allow phone studio --tcp 7455,8080
+bifrost device list
+bifrost device show studio
+bifrost device acl list
+bifrost device revoke phone studio --tcp 8080
+```
+
+- 使用唯一的设备名或 UUID。默认协议为 Hysteria 2。加 `--private` 自动分配私网 IP，首次分配也可用 `--ip` 指定池内的空闲地址。已有独立代理账号可用 `device update 名称 --private` 增加新身份。
+- `device update studio --name desk --listen-tcp 7455 --listen-udp none` 替换接收端口。用 `--direct` 切回 WireGuard 直连。客户端需重新导出并导入。私网端口留空时不接受入站连接。
+- `allow` 和 `revoke` 按来源、目标和 TCP/UDP 端口热更新网关规则。`revoke` 省略端口时删除该方向所有单独授权。若互通组仍授权相同端口，先调整组策略。修改本机接收端口不会撤销网关授权。
+- `disable`、`enable`、`rotate`、`delete` 后接设备名或 UUID。轮换会使旧配置失效，删除会清理配对身份及其关联授权。文件含密钥，请私下交付。命令不会覆盖已有文件。创建成功但导出失败时，按返回的 UUID 重试导出。
 
 ## 全局参数
 

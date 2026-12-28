@@ -630,6 +630,11 @@ pub enum Commands {
         #[command(subcommand)]
         action: PortCommands,
     },
+    /// Manage devices, private access and sing-box profiles on a running gateway
+    Device {
+        #[command(subcommand)]
+        action: crate::commands::device::DeviceCommand,
+    },
     /// Manage versioned routing policies for encrypted listeners
     Policy {
         #[command(subcommand)]

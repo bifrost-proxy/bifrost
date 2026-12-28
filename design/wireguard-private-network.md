@@ -176,3 +176,43 @@ mutation is not offered in that mode until the shared authority can publish
 and fence revisions. Read-only status must not be presented as successful hot
 application. This boundary does not remove the existing offline HA operator
 procedure or relax its authorization checks.
+
+## Paired devices
+
+A managed proxy device can own one WireGuard endpoint. The proxy UUID is the
+stable management handle. The private UUID is the canonical ACL member.
+`devices.json` stores an optional `pairs` map from the former to the latter,
+plus the assigned address, transport choice and local receiver ports. Legacy
+accounts and explicit proxy-only bindings retain their behavior. Pairing never
+implicitly authorizes a proxy credential to impersonate a WireGuard peer.
+
+The revision-checked devices endpoint accepts an optional `network` object on
+create or edit. Omitting it preserves existing pairing. A supplied object
+replaces the receiver settings. An IP is optional at initial allocation and
+immutable thereafter. The listener's reserved addresses and every occupied
+address are excluded. Device list responses include `pair` and `private_ip`
+on the owner and `owner_id` on the WireGuard row. The private policy editor
+continues to select that row by UUID. Creating a device returns `created_id`
+so callers can export safely even when names repeat.
+
+The writer serializes both credentials in one atomic file replacement.
+Disable, enable, rotate and delete publish both account generations together.
+Deleting a pair removes its directional rules and group membership, turns off
+mutual access for undersized groups and advances the policy revision if needed.
+An HA authority that forbids policy edits rejects such deletions. The
+existing private-policy API remains the authority for live ACL changes.
+
+Export reuses the mixed sing-box profile. The peer accepts only
+`10.77.0.0/24`. Optional proxy transport addresses the gateway's loopback
+WireGuard listener via the existing encrypted outbound. Incoming traffic on
+the private endpoint is restricted to the selected protocol and ports on
+loopback, with all other private inbound traffic rejected before LAN shortcuts.
+Changing a downloaded profile requires reimporting it. Enforce revocation
+at the gateway even if a client retains an older file. No device grants
+access by default.
+
+The loopback integration test in
+`e2e-tests/tests/test_managed_devices.py` checks both native files before
+replacing only OS-dependent inputs/cache for unprivileged traffic checks.
+The WebUI regression in `web/tests/ui/managed-devices.spec.ts` uses an
+isolated VPN backend.

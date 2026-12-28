@@ -14,6 +14,7 @@ mod cli_proxy;
 pub mod client;
 mod completions;
 pub(crate) mod config;
+pub mod device;
 mod group;
 mod im;
 mod install_skill;

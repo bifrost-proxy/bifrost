@@ -44,6 +44,18 @@ def api(port, action=None, **args):
         return json.load(r)
 
 
+def wait_for_listeners(admin):
+    """The admin socket can accept requests before VPN listeners register."""
+    deadline = time.monotonic() + 10
+    while True:
+        active = sorted(row["protocol"] for row in api(admin)["listeners"])
+        if active == sorted(PROTOCOLS):
+            return
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"Expected all five listeners, got {active}")
+        time.sleep(0.05)
+
+
 def verify_file(bundle):
     raw = base64.b64decode(bundle["bpf"])
     assert raw[:2] == bytes([3, 1])
@@ -288,7 +300,7 @@ def run(folder, binary, sb):
     rules = ROOT / "e2e-tests/rules/udp_tunnels/loopback.txt"
     flags = ["--super-performance-mode"] if os.environ.get("BIFROST_TEST_SUPER_PERFORMANCE") == "1" else []
     with lifecycle_diagnostics("policy devices gateway", bifrost(folder, binary, admin, "--rules-file", str(rules), *flags, log_level="debug", **listeners(sb))):
-        assert len(api(admin)["listeners"]) == 5
+        wait_for_listeners(admin)
         test_existing(folder, sb, admin)
         for protocol in PROTOCOLS:
             test_protocol(folder, sb, admin, protocol)
@@ -297,6 +309,7 @@ def run(folder, binary, sb):
     env = listeners(sb)
     env["BIFROST_WIREGUARD_PRIVATE_NETWORK_ACL"] = '{"rules":[]}'
     with bifrost(mesh, binary, admin, "--rules-file", str(rules), *flags, **env):
+        wait_for_listeners(admin)
         test_mixed_profile(mesh, sb, admin)
 
 
