@@ -18,4 +18,4 @@ The client also validates IPv4 Echo checksums and matches replies against outsta
 
 ### DNS loss recovery
 
-During each four-second lookup, retry only outstanding DNS questions after intervals of 500, 1000 and 1500 ms. This includes SRV targets and follow-up A lookups. Reuse the serialized packet inside a fresh WireGuard frame. The first matching valid response (including a negative answer) consumes the transaction. End retries at round replacement or disconnect. No cached services or grant deadlines are extended by a retry.
+During each four-second lookup, retry only outstanding DNS questions after intervals of 500, 1000 and 1500 ms. This includes SRV targets and follow-up A lookups. Reuse the serialized packet inside a fresh WireGuard frame. The first matching valid response (including a negative answer) consumes the transaction. End retries at round replacement or disconnect. Each round permits 17 service/address retries and independently reserves 3 retries for the single peer question. Measure peer grant expiry from the first request, so a delayed response cannot prolong the grant. A retry never extends cached service lifetime.
