@@ -309,8 +309,10 @@ async fn start_upgrade(
     }
 
     // Confirm there is actually a newer version to upgrade to.
+    // Always bypass the cached version check on explicit upgrade triggers so a
+    // recently released version is never hidden behind a fresh cache entry.
     let target_version = match resolve_upgrade_target(
-        check_unified_version_for_channel(state, false, channel),
+        check_unified_version_for_channel(state, true, channel),
         UPGRADE_VERSION_CHECK_TIMEOUT,
     )
     .await

@@ -12,7 +12,7 @@ use tracing::{debug, info, warn};
 
 use crate::computer::helper_protocol::{
     encode_helper_error, remove_cua_helper_endpoint, write_cua_helper_endpoint, CuaHelperEndpoint,
-    HelperRpcRequest, HelperRpcResponse, CUA_HELPER_BUNDLE_ID,
+    HelperRpcRequest, HelperRpcResponse, CUA_HELPER_BUNDLE_ID, CUA_HELPER_PROTOCOL_VERSION,
 };
 use crate::computer::macos_capture::{active_displays, set_running_in_cua_helper, DisplayBounds};
 use crate::computer::macos_overlay::HUD_TEXT;
@@ -1034,6 +1034,7 @@ pub fn run_macos_cua_helper_app(data_dir: &Path) -> Result<()> {
         token: token.clone(),
         pid: std::process::id(),
         bundle_id: CUA_HELPER_BUNDLE_ID.to_string(),
+        protocol_version: CUA_HELPER_PROTOCOL_VERSION,
         accessibility_trusted: macos_is_accessibility_trusted(),
         screen_recording_granted: macos_has_screen_recording_permission(),
         automation_permission: macos_probe_automation_permission(false),
@@ -1365,6 +1366,7 @@ mod tests {
         assert!(ping.ok);
         let ping_body = ping.result.unwrap();
         assert_eq!(ping_body["bundle_id"], CUA_HELPER_BUNDLE_ID);
+        assert_eq!(ping_body["protocol_version"], CUA_HELPER_PROTOCOL_VERSION);
         assert!(ping_body["automation_permission"].is_string());
         assert!(ping_body["screencapturekit_available"].is_boolean());
         assert_eq!(ping_body["capture_rpc_supported"], true);

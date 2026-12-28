@@ -158,13 +158,16 @@ pub(super) fn handle_helper_rpc_request(
                 )
             };
             let sck = macos_sck::probe_sck_capabilities();
+            let frontmost_app = computer.backend.frontmost_app().ok().flatten();
             HelperRpcResponse::ok(json!({
                 "bundle_id": CUA_HELPER_BUNDLE_ID,
                 "version": env!("CARGO_PKG_VERSION"),
+                "protocol_version": CUA_HELPER_PROTOCOL_VERSION,
                 "pid": std::process::id(),
                 "accessibility_trusted": macos_is_accessibility_trusted(),
                 "screen_recording_granted": macos_has_screen_recording_permission(),
                 "automation_permission": macos_probe_automation_permission(false),
+                "frontmost_app": frontmost_app,
                 "overlay_visible": visible,
                 "overlay_window_id": window_id,
                 "overlay_cursor_visible": cursor_visible,
@@ -597,6 +600,7 @@ mod approval_tests {
                     token: "test".into(),
                     pid: std::process::id(),
                     bundle_id: CUA_HELPER_BUNDLE_ID.into(),
+                    protocol_version: CUA_HELPER_PROTOCOL_VERSION,
                     accessibility_trusted: true,
                     screen_recording_granted: true,
                     automation_permission: crate::permissions::PermissionState::Unknown,

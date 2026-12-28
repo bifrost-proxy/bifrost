@@ -319,7 +319,13 @@ async fn admin_upgrade_claims_once_and_pins_the_cached_target() {
         .to_string(),
     )
     .expect("write fresh version cache");
-    let state = Arc::new(crate::state::AdminState::new(19990));
+    let state = Arc::new(
+        crate::state::AdminState::new(19990).with_version_checker(Arc::new(
+            crate::version_check::VersionChecker::with_fetcher(|_| async {
+                Some(("999.0.0".to_string(), vec!["test release".to_string()]))
+            }),
+        )),
+    );
 
     let version = check_version(state.clone(), Some("channel=desktop")).await;
     assert_eq!(version.status(), StatusCode::OK);
@@ -769,7 +775,16 @@ async fn admin_upgrade_avoids_409_deadlock_on_leaked_desktop_env_and_enforces_de
 
     let pid = std::process::id();
     let port = 19991;
-    let state = Arc::new(crate::state::AdminState::new(port));
+    let state = Arc::new(
+        crate::state::AdminState::new(port).with_version_checker(Arc::new(
+            crate::version_check::VersionChecker::with_fetcher(|_| async {
+                Some((
+                    "999.0.0".to_string(),
+                    vec!["ownership consistency test".to_string()],
+                ))
+            }),
+        )),
+    );
 
     // 1. Daemon runtime with leaked BIFROST_DESKTOP_CORE=1 must be treated as CLI-owned.
     std::fs::write(
@@ -843,4 +858,81 @@ async fn admin_upgrade_avoids_409_deadlock_on_leaked_desktop_env_and_enforces_de
     assert_eq!(accepted_desktop.status(), StatusCode::ACCEPTED);
     let progress = bifrost_core::upgrade_progress::read_progress(dir.path());
     assert_eq!(progress.source.as_deref(), Some("desktop"));
+}
+
+#[tokio::test]
+async fn start_upgrade_bypasses_fresh_up_to_date_version_cache_while_check_version_keeps_cache() {
+    use http_body_util::BodyExt;
+    const CHILD_ENV: &str = "BIFROST_TEST_ADMIN_UPGRADE_FORCE_REFRESH_CHILD";
+    const TEST_NAME: &str =
+        "handlers::system::tests::start_upgrade_bypasses_fresh_up_to_date_version_cache_while_check_version_keeps_cache";
+    if std::env::var(CHILD_ENV).ok().as_deref() != Some("1") {
+        let status =
+            std::process::Command::new(std::env::current_exe().expect("current test executable"))
+                .args(["--exact", TEST_NAME, "--nocapture"])
+                .env(CHILD_ENV, "1")
+                .env_remove(super::DESKTOP_CORE_ENV)
+                .env_remove(super::DETACHED_DAEMON_CHILD_ENV)
+                .env_remove("BIFROST_APP_INSTALL_DIR")
+                .status()
+                .expect("spawn isolated force-refresh upgrade test");
+        assert!(
+            status.success(),
+            "isolated force-refresh upgrade test failed"
+        );
+        return;
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::env::set_var("BIFROST_DATA_DIR", dir.path());
+    std::env::set_var("BIFROST_APP_INSTALL_DIR", dir.path().join("missing-app"));
+    // Seed a fresh version_cache.json claiming current version is already latest.
+    std::fs::write(
+        dir.path().join("version_cache.json"),
+        serde_json::json!({
+            "latest_version": env!("CARGO_PKG_VERSION"),
+            "release_highlights": ["stale cached release"],
+            "checked_at": Utc::now(),
+        })
+        .to_string(),
+    )
+    .expect("write fresh up-to-date version cache");
+
+    let fetch_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fetch_count_cb = fetch_count.clone();
+    let state = Arc::new(
+        crate::state::AdminState::new(19992).with_version_checker(Arc::new(
+            crate::version_check::VersionChecker::with_fetcher(move |_| {
+                let counter = fetch_count_cb.clone();
+                async move {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Some((
+                        "999.0.1".to_string(),
+                        vec!["fresh remote release".to_string()],
+                    ))
+                }
+            }),
+        )),
+    );
+
+    // Background / default check_version (refresh=false) still honors the fresh cache.
+    let cached_resp = check_version(state.clone(), None).await;
+    assert_eq!(cached_resp.status(), StatusCode::OK);
+    let cached_bytes = cached_resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect cached check_version")
+        .to_bytes();
+    let cached_json: serde_json::Value =
+        serde_json::from_slice(&cached_bytes).expect("parse cached check_version");
+    assert_eq!(cached_json["has_update"], false);
+    assert_eq!(fetch_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // Explicit POST /api/system/upgrade must force_refresh=true and discover 999.0.1.
+    let accepted = start_upgrade(state, Some("channel=cli"), None).await;
+    assert_eq!(accepted.status(), StatusCode::ACCEPTED);
+    assert_eq!(fetch_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let progress = bifrost_core::upgrade_progress::read_progress(dir.path());
+    assert_eq!(progress.target_version.as_deref(), Some("999.0.1"));
 }

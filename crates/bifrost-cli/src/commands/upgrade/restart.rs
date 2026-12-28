@@ -85,19 +85,35 @@ pub(super) fn prepare_running_proxy_marker_with(
 #[cfg(any(target_os = "macos", test))]
 pub(super) fn format_cua_helper_upgrade_notice(
     outcome: bifrost_automation::config::Result<
-        Option<bifrost_automation::computer::CuaHelperStatus>,
+        Option<bifrost_automation::computer::CuaHelperUpgradeAction>,
     >,
 ) -> Option<String> {
+    use bifrost_automation::computer::{CuaHelperUpgradeAction, CUA_HELPER_PROTOCOL_VERSION};
     match outcome {
-        Ok(Some(status)) => {
+        Ok(Some(CuaHelperUpgradeAction::Reused(status))) => {
+            let proto = status
+                .protocol_version
+                .unwrap_or(CUA_HELPER_PROTOCOL_VERSION);
+            Some(format!(
+                "✓ Reusing existing Bifrost Computer Use helper (protocol v{proto}) to preserve macOS permissions."
+            ))
+        }
+        Ok(Some(CuaHelperUpgradeAction::Refreshed(status))) => {
             let state = if status.running {
                 "restarted"
             } else {
                 "refreshed"
             };
-            Some(format!(
-                "✓ Bifrost Computer Use helper {state} with the new version."
-            ))
+            let proto = status.required_protocol_version;
+            if status.running && status.accessibility_trusted && status.screen_recording_granted {
+                Some(format!(
+                    "✓ Bifrost Computer Use helper {state} for protocol v{proto} (macOS permissions intact)."
+                ))
+            } else {
+                Some(format!(
+                    "✓ Bifrost Computer Use helper {state} for protocol v{proto}. If macOS reset Accessibility or Screen Recording permissions, run `bifrost remote setup --launch-helper --open` to re-authorize."
+                ))
+            }
         }
         Ok(None) => None,
         Err(err) => Some(format!(

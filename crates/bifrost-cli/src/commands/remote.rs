@@ -5265,10 +5265,15 @@ fn print_remote_result(command: &BuiltRemoteCommand, result: &CallResult) {
                 RemoteRenderMode::Capture => {}
                 RemoteRenderMode::File { op, json } => {
                     if *json {
-                        print!("{stdout}");
-                        if !stdout.ends_with('\n') {
-                            println!();
-                        }
+                        let _ = if stdout.ends_with('\n') {
+                            crate::commands::remote_automation::write_stdout_ignoring_broken_pipe(
+                                stdout,
+                            )
+                        } else {
+                            crate::commands::remote_automation::write_stdout_line_ignoring_broken_pipe(
+                                stdout,
+                            )
+                        };
                     } else {
                         render_remote_file_human(*op, stdout);
                     }
@@ -14909,5 +14914,31 @@ mod coverage_boost_v3 {
         };
         print_remote_result(&comp_cmd, &bad_call);
         print_remote_result(&comp_raw, &bad_call);
+
+        let mut file_json_cmd = comp_raw;
+        file_json_cmd.render = RemoteRenderMode::File {
+            op: RemoteFileOp::Read,
+            json: true,
+        };
+        print_remote_result(
+            &file_json_cmd,
+            &CallResult {
+                exit_code: 0,
+                stdout: Some("{\"ok\":true}\n".to_string()),
+                stderr: None,
+                duration_ms: Some(0),
+                cancelled: false,
+            },
+        );
+        print_remote_result(
+            &file_json_cmd,
+            &CallResult {
+                exit_code: 0,
+                stdout: Some("{\"ok\":true}".to_string()),
+                stderr: None,
+                duration_ms: Some(0),
+                cancelled: false,
+            },
+        );
     }
 }

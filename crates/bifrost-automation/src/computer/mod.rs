@@ -38,7 +38,8 @@ use serde_json::{json, Value};
 use tracing::{debug, info};
 
 pub use helper_protocol::{
-    CuaHelperClient, CuaHelperEndpoint, CuaHelperStatus, HelperCaptureRequest,
+    CuaHelperClient, CuaHelperEndpoint, CuaHelperStatus, CuaHelperUpgradeAction,
+    HelperCaptureRequest, CUA_HELPER_LEGACY_PROTOCOL_VERSION, CUA_HELPER_PROTOCOL_VERSION,
 };
 
 pub use macos_capture::{
@@ -1295,9 +1296,10 @@ impl ComputerService {
 
     fn find_scoped_window(&self, op: &str, args: &Value) -> Option<WindowSummary> {
         let windows = self.backend.list_windows().ok()?;
-        if matches!(op, "screenshot" | "window_manage") {
-            let wid = opt_u64(args, "window_id")?;
-            return windows.into_iter().find(|w| w.id == wid);
+        if matches!(op, "screenshot" | "window_manage" | "state") {
+            if let Some(wid) = opt_u64(args, "window_id") {
+                return windows.into_iter().find(|w| w.id == wid);
+            }
         }
         if let Some(pid) = opt_u64(args, "pid").map(|v| v as u32) {
             if let Some(w) = windows.into_iter().find(|w| w.pid == pid) {
@@ -1539,17 +1541,21 @@ impl ComputerService {
         if let Some(explicit) = opt_str(args, "coordinate_space") {
             return explicit;
         }
-        let req_session = opt_str(args, "_session_id")
+        // Only auto-map against a cached screenshot frame when the caller belongs to an
+        // explicit session (e.g. a REPL `_session_id`). Standalone anonymous CLI invocations
+        // without `_session_id` stay in `"logical"` space unless `--coordinate-space image`
+        // is requested explicitly, preventing cross-command coordinate contamination within TTL.
+        let Some(req_session) = opt_str(args, "_session_id")
             .map(str::trim)
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty())
+        else {
+            return "logical";
+        };
         let guard = self.last_screenshot_frame.read();
         if let Some(cached) = guard.as_ref() {
-            let same_session = match (req_session, cached.session_id.as_deref()) {
-                (Some(a), Some(b)) => a == b,
-                (None, None) => true,
-                _ => false,
-            };
-            if same_session && cached.captured_at.elapsed() <= SCREENSHOT_FRAME_AUTO_TTL {
+            if cached.session_id.as_deref() == Some(req_session)
+                && cached.captured_at.elapsed() <= SCREENSHOT_FRAME_AUTO_TTL
+            {
                 return "image";
             }
         }

@@ -80,6 +80,7 @@ fn focused_field(app: &OwnedAxRef, pid: i32) -> Option<OwnedAxRef> {
                 max_nodes: 300,
                 auto_launch: false,
                 include_menu_bar: false,
+                window_id: None,
             },
         )
         .ok()?;

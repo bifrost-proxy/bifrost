@@ -18,7 +18,7 @@ pub(super) struct CovMockBackend {
     pub(super) calls: Mutex<Vec<String>>,
     pub(super) windows: RwLock<Vec<WindowSummary>>,
     displays: RwLock<Vec<DisplayBounds>>,
-    frontmost: RwLock<Option<AppSummary>>,
+    pub(crate) frontmost: RwLock<Option<AppSummary>>,
     ax_flags: RwLock<[bool; 4]>,
     include_bounds: RwLock<bool>,
     snapshot_counter: Mutex<usize>,
@@ -1054,7 +1054,8 @@ fn p0_p1_launch_window_manage_displays_smart_coords_scroll_move_approvals_and_ad
     ));
     mock.windows.write().pop();
 
-    // Smart coordinate_space default: before screenshot -> logical; after screenshot -> image; explicit logical -> logical.
+    // Coordinate space defaults: anonymous CLI calls stay in logical space unless explicit
+    // `coordinate_space: "image"` is passed; session-scoped REPL calls auto-map within TTL.
     let c_before = ctrl(&svc, "click", json!({"x": 100, "y": 80}), &cfg).unwrap();
     assert_eq!(
         (
@@ -1067,11 +1068,45 @@ fn p0_p1_launch_window_manage_displays_smart_coords_scroll_move_approvals_and_ad
     let shot = obs(&svc, "screenshot", json!({"display_index": 2}), &cfg).unwrap();
     assert_eq!(shot["display_index"], 2);
 
-    // After screenshot (origin=(10,20), scale=(2,2)), omitted coordinate_space defaults to "image": (100,80) -> (60,60).
+    // Anonymous click without `_session_id` and without `coordinate_space` stays logical.
+    let c_anon = ctrl(&svc, "click", json!({"x": 100, "y": 80}), &cfg).unwrap();
+    assert_eq!(
+        (
+            c_anon["clicked"]["x"].as_f64(),
+            c_anon["clicked"]["y"].as_f64()
+        ),
+        (Some(100.0), Some(80.0))
+    );
+    assert_eq!(c_anon["clicked"]["coordinate_space"], "logical");
+
+    // Anonymous click with explicit `coordinate_space: "image"` maps (100,80) -> (60,60).
+    let c_explicit_img = ctrl(
+        &svc,
+        "click",
+        json!({"x": 100, "y": 80, "coordinate_space": "image"}),
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            c_explicit_img["clicked"]["x"].as_f64(),
+            c_explicit_img["clicked"]["y"].as_f64()
+        ),
+        (Some(60.0), Some(60.0))
+    );
+
+    // Session-scoped screenshot + click with matching `_session_id` auto-maps to "image".
+    let _ = obs(
+        &svc,
+        "screenshot",
+        json!({"display_index": 2, "_session_id": "repl-1"}),
+        &cfg,
+    )
+    .unwrap();
     let c_smart = ctrl(
         &svc,
         "click",
-        json!({"x": 100, "y": 80, "modifiers": ["Super"], "duration_ms": 25}),
+        json!({"x": 100, "y": 80, "modifiers": ["Super"], "duration_ms": 25, "_session_id": "repl-1"}),
         &cfg,
     )
     .unwrap();
@@ -1084,11 +1119,11 @@ fn p0_p1_launch_window_manage_displays_smart_coords_scroll_move_approvals_and_ad
     );
     assert_eq!(c_smart["clicked"]["duration_ms"], 25);
 
-    // Explicit logical overrides smart default.
+    // Explicit logical overrides session smart default.
     let c_logical = ctrl(
         &svc,
         "click",
-        json!({"x": 100, "y": 80, "coordinate_space": "logical"}),
+        json!({"x": 100, "y": 80, "coordinate_space": "logical", "_session_id": "repl-1"}),
         &cfg,
     )
     .unwrap();

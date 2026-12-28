@@ -1,12 +1,12 @@
 use super::{
-    apply_remote_relay_headers, direct_blocking_reqwest_client_builder,
-    direct_reqwest_client_builder, direct_ureq_agent, direct_ureq_agent_builder,
-    github_blocking_reqwest_client_builder, github_ca_file_paths_from_env,
-    github_reqwest_client_builder, github_unsafe_ssl_from_env, is_unknown_ca_error_message,
-    is_unknown_ca_tls_error, load_reqwest_certificate, load_reqwest_certificate_bundle,
-    outbound_blocking_reqwest_client_builder, outbound_ca_file_paths_from_env,
-    outbound_reqwest_client_builder, outbound_unsafe_ssl_from_env, parse_native_root_certificates,
-    parse_remote_relay_headers, proxied_reqwest_client_builder,
+    apply_remote_relay_headers, direct_blocking_plaintext_reqwest_client_builder,
+    direct_blocking_reqwest_client_builder, direct_reqwest_client_builder, direct_ureq_agent,
+    direct_ureq_agent_builder, github_blocking_reqwest_client_builder,
+    github_ca_file_paths_from_env, github_reqwest_client_builder, github_unsafe_ssl_from_env,
+    is_unknown_ca_error_message, is_unknown_ca_tls_error, load_reqwest_certificate,
+    load_reqwest_certificate_bundle, outbound_blocking_reqwest_client_builder,
+    outbound_ca_file_paths_from_env, outbound_reqwest_client_builder, outbound_unsafe_ssl_from_env,
+    parse_native_root_certificates, parse_remote_relay_headers, proxied_reqwest_client_builder,
     remote_relay_ca_file_paths_from_env, remote_relay_reqwest_client_builder,
     remote_relay_reqwest_client_builder_with_native_certs,
     remote_relay_sse_reqwest_client_builder_with_native_certs, remote_relay_unsafe_ssl_from_env,
@@ -662,4 +662,36 @@ fn unknown_ca_tls_error_classifier_matches_cert_errors_only() {
         .send()
         .unwrap_err();
     assert!(!is_unknown_ca_tls_error(&builder_err));
+}
+
+#[test]
+fn direct_blocking_plaintext_client_handles_loopback_http_without_native_roots() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut buf = [0u8; 1024];
+        let _ = stream.read(&mut buf);
+        let body = r#"{"ok":true}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream
+            .write_all(response.as_bytes())
+            .expect("write response");
+    });
+
+    let client = direct_blocking_plaintext_reqwest_client_builder()
+        .http1_only()
+        .build()
+        .expect("build plaintext client");
+    let resp = client
+        .get(format!("http://{addr}/health"))
+        .send()
+        .expect("send loopback request");
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.text().expect("body"), r#"{"ok":true}"#);
+    server.join().expect("server thread");
 }

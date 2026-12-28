@@ -1100,8 +1100,14 @@ mod tests {
         let svc = ComputerService::new(mock.clone(), AbortSwitch::new());
         let cfg = fast_cfg();
 
-        // Take a screenshot first (origin=(100,50), scale=(2,2)) to verify smart coordinate mapping on staged drag.
-        obs(&svc, "screenshot", json!({"all_displays": true}), &cfg).unwrap();
+        // Take a session-scoped screenshot first (origin=(100,50), scale=(2,2)) to verify smart coordinate mapping on staged drag.
+        obs(
+            &svc,
+            "screenshot",
+            json!({"all_displays": true, "_session_id": "drag-session"}),
+            &cfg,
+        )
+        .unwrap();
         assert!(*mock.last_all_displays.lock());
 
         // drag_move without prior drag_start fails cleanly.
@@ -1110,13 +1116,19 @@ mod tests {
             Err(AutomationError::InvalidArgument(_))
         ));
 
-        // Happy path: drag_start -> drag_move -> drag_end (smart image coords: (20,40) -> (110,70)).
-        let ds = ctrl(&svc, "drag_start", json!({"x": 20, "y": 40}), &cfg).unwrap();
+        // Happy path: drag_start -> drag_move -> drag_end (session smart image coords: (20,40) -> (110,70)).
+        let ds = ctrl(
+            &svc,
+            "drag_start",
+            json!({"x": 20, "y": 40, "_session_id": "drag-session"}),
+            &cfg,
+        )
+        .unwrap();
         assert_eq!(ds["drag_started"], json!({"x": 110.0, "y": 70.0}));
         let dm = ctrl(
             &svc,
             "drag_move",
-            json!({"x": 100, "y": 120, "steps": 6, "duration_ms": 50}),
+            json!({"x": 100, "y": 120, "steps": 6, "duration_ms": 50, "_session_id": "drag-session"}),
             &cfg,
         )
         .unwrap();

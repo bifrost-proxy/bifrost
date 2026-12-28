@@ -2257,3 +2257,40 @@ fn im_subcommand_help_outputs_reply_flags_and_local_vs_remote_distinction() {
     let scopes_help = run_im_help(&["im", "provider", "scopes", "--help"]);
     assert!(scopes_help.contains("/application/v6/scopes"));
 }
+
+#[test]
+fn repl_large_output_exits_cleanly_when_stdout_pipe_closes_early() {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    let data_dir = tempfile::tempdir().expect("temp data dir");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_bifrost"))
+        .env("BIFROST_DATA_DIR", data_dir.path())
+        .env("BIFROST_AUTOMATION_IN_PROCESS", "1")
+        .args(["repl", "--code", r#"({ big: "x".repeat(250000) })"#])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn bifrost repl");
+
+    let mut stdout = child.stdout.take().expect("stdout pipe");
+    let mut prefix = [0u8; 80];
+    stdout
+        .read_exact(&mut prefix)
+        .expect("read truncated prefix from repl output");
+    // Drop stdout reader immediately to trigger BrokenPipe on the child's remaining write.
+    drop(stdout);
+
+    let output = child.wait_with_output().expect("wait for bifrost repl");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "expected exit code 0 on truncated pipe, got {:?}, stderr: {stderr}",
+        output.status.code()
+    );
+    assert!(
+        stderr.trim().is_empty(),
+        "expected empty stderr on truncated pipe, got: {stderr}"
+    );
+}

@@ -65,7 +65,17 @@ impl ComputerService {
         cfg: &ComputerUseConfig,
         app: Option<&str>,
     ) -> Result<Value> {
-        let pid = opt_u64(args, "pid").map(|v| v as u32);
+        let window_id = opt_u64(args, "window_id");
+        let pid = opt_u64(args, "pid").map(|v| v as u32).or_else(|| {
+            window_id.and_then(|wid| {
+                self.backend
+                    .list_windows()
+                    .ok()?
+                    .into_iter()
+                    .find(|w| w.id == wid)
+                    .map(|w| w.pid)
+            })
+        });
         let opts = AxQueryOptions {
             max_depth: opt_u64(args, "max_depth")
                 .map(|v| (v as usize).clamp(1, 32))
@@ -75,6 +85,7 @@ impl ComputerService {
                 .unwrap_or(1200),
             auto_launch: opt_bool(args, "auto_launch").unwrap_or(app.is_some()),
             include_menu_bar: opt_bool(args, "include_menu_bar").unwrap_or(false),
+            window_id,
         };
         let query = opt_str(args, "query")
             .map(str::trim)
@@ -89,7 +100,7 @@ impl ComputerService {
             full.omitted_nodes,
         );
 
-        let cache_key = snapshot_cache_key(app, pid, full.app.as_deref());
+        let cache_key = snapshot_cache_key_for_window(app, pid, window_id, full.app.as_deref());
         let (returned, ax_text, is_diff) = {
             let mut baselines = self.snapshot_baselines.write();
             let mut last_guard = self.last_snapshot.write();
@@ -159,6 +170,18 @@ impl ComputerService {
 }
 
 pub(super) const SNAPSHOT_BASELINE_CAPACITY: usize = 16;
+
+pub(super) fn snapshot_cache_key_for_window(
+    requested_app: Option<&str>,
+    pid: Option<u32>,
+    window_id: Option<u64>,
+    snapshot_app: Option<&str>,
+) -> String {
+    if let Some(wid) = window_id {
+        return format!("win:{wid}");
+    }
+    snapshot_cache_key(requested_app, pid, snapshot_app)
+}
 
 pub(super) fn snapshot_cache_key(
     requested_app: Option<&str>,
@@ -257,6 +280,7 @@ mod cua_regression_tests {
         apps: Mutex<Vec<AppSummary>>,
         windows: Mutex<Vec<WindowSummary>>,
         snapshot: Mutex<AxSnapshot>,
+        last_ax_query: Mutex<Option<(Option<u32>, Option<u64>)>>,
     }
 
     impl TestComputerBackend {
@@ -265,6 +289,7 @@ mod cua_regression_tests {
                 apps: Mutex::new(Vec::new()),
                 windows: Mutex::new(Vec::new()),
                 snapshot: Mutex::new(AxSnapshot::default()),
+                last_ax_query: Mutex::new(None),
             }
         }
     }
@@ -282,9 +307,10 @@ mod cua_regression_tests {
         fn get_ax_tree(
             &self,
             _app: Option<&str>,
-            _pid: Option<u32>,
-            _opts: AxQueryOptions,
+            pid: Option<u32>,
+            opts: AxQueryOptions,
         ) -> Result<AxSnapshot> {
+            *self.last_ax_query.lock() = Some((pid, opts.window_id));
             Ok(self.snapshot.lock().clone())
         }
         fn screenshot(
@@ -591,7 +617,56 @@ mod cua_regression_tests {
         svc.clear_session_screenshot_frame("session-a");
         assert!(svc.last_screenshot_frame.read().is_none());
 
-        // Expired frame (older than SCREENSHOT_FRAME_AUTO_TTL) falls back to logical space.
+        // Fresh anonymous frame (within 60s TTL, session_id=None) must NOT hijack a subsequent
+        // anonymous CLI scroll/click unless `coordinate_space: "image"` is explicitly requested.
+        *svc.last_screenshot_frame.write() = Some(CachedScreenshotFrame {
+            frame: ScreenshotFrame {
+                origin_x: 0.0,
+                origin_y: 0.0,
+                logical_width: 3840.0,
+                logical_height: 1080.0,
+                image_width: 1920,
+                image_height: 540,
+                scale_x: 0.5,
+                scale_y: 0.5,
+                window_id: None,
+                app: None,
+            },
+            captured_at: std::time::Instant::now(),
+            session_id: None,
+        });
+        let res_anon = svc
+            .execute_command(
+                "scroll",
+                &json!({ "x": 466.0, "y": 316.0, "direction": "down", "settle": false }),
+                AutomationScope::Control,
+                &cfg,
+            )
+            .unwrap();
+        assert_eq!(res_anon["scrolled"]["coordinate_space"], "logical");
+        assert_eq!(res_anon["scrolled"]["x"], 466.0);
+        assert_eq!(res_anon["scrolled"]["y"], 316.0);
+
+        // Explicit `coordinate_space: "image"` still maps through the cached frame.
+        let res_anon_img = svc
+            .execute_command(
+                "scroll",
+                &json!({
+                    "x": 466.0,
+                    "y": 316.0,
+                    "direction": "down",
+                    "coordinate_space": "image",
+                    "settle": false,
+                }),
+                AutomationScope::Control,
+                &cfg,
+            )
+            .unwrap();
+        assert_eq!(res_anon_img["scrolled"]["coordinate_space"], "image");
+        assert_eq!(res_anon_img["scrolled"]["x"], 932.0);
+        assert_eq!(res_anon_img["scrolled"]["y"], 632.0);
+
+        // Expired session frame (older than SCREENSHOT_FRAME_AUTO_TTL) falls back to logical space.
         *svc.last_screenshot_frame.write() = Some(CachedScreenshotFrame {
             frame: ScreenshotFrame {
                 origin_x: -906.0,
@@ -606,17 +681,33 @@ mod cua_regression_tests {
                 app: None,
             },
             captured_at: std::time::Instant::now() - Duration::from_secs(120),
-            session_id: None,
+            session_id: Some("session-a".to_string()),
         });
         let res_stale = svc
             .execute_command(
                 "scroll",
-                &json!({ "x": 300.0, "y": 200.0, "direction": "down", "settle": false }),
+                &json!({
+                    "x": 300.0,
+                    "y": 200.0,
+                    "direction": "down",
+                    "settle": false,
+                    "_session_id": "session-a",
+                }),
                 AutomationScope::Control,
                 &cfg,
             )
             .unwrap();
         assert_eq!(res_stale["scrolled"]["coordinate_space"], "logical");
+
+        // snapshot_cache_key_for_window isolates per-window AX diff baselines.
+        assert_eq!(
+            snapshot_cache_key_for_window(Some("Finder"), Some(1257), Some(4201), Some("Finder")),
+            "win:4201"
+        );
+        assert_eq!(
+            snapshot_cache_key_for_window(Some("Finder"), Some(1257), None, Some("Finder")),
+            "pid:1257"
+        );
 
         // Evict oldest baseline when snapshot_baselines exceeds SNAPSHOT_BASELINE_CAPACITY.
         for i in 0..=SNAPSHOT_BASELINE_CAPACITY {
@@ -634,5 +725,61 @@ mod cua_regression_tests {
 
         // Policy empty-candidate is_approved returns false safely.
         assert!(!svc.approvals.is_approved(None, None));
+    }
+
+    #[test]
+    fn state_window_id_forwards_target_window_resolves_pid_and_enforces_policy() {
+        let backend = Arc::new(TestComputerBackend::new());
+        *backend.windows.lock() = vec![
+            WindowSummary {
+                id: 5001,
+                app: "Finder".into(),
+                bundle_id: Some("com.apple.finder".into()),
+                pid: 1257,
+                title: "small_dir".into(),
+                x: 0.0,
+                y: 0.0,
+                width: 600.0,
+                height: 400.0,
+            },
+            WindowSummary {
+                id: 5002,
+                app: "密码".into(),
+                bundle_id: Some("com.apple.Passwords".into()),
+                pid: 2222,
+                title: "Passwords".into(),
+                x: 100.0,
+                y: 100.0,
+                width: 500.0,
+                height: 400.0,
+            },
+        ];
+        let svc = ComputerService::new(backend.clone(), AbortSwitch::new());
+        let cfg = AutomationConfig::default();
+
+        // Passing only --window-id resolves pid from list_windows and forwards opts.window_id.
+        let _ = svc
+            .execute_command(
+                "state",
+                &json!({ "window_id": 5001 }),
+                AutomationScope::Observe,
+                &cfg,
+            )
+            .unwrap();
+        assert_eq!(
+            *backend.last_ax_query.lock(),
+            Some((Some(1257), Some(5001)))
+        );
+
+        // Passing --window-id pointing to a blocked app window is denied by policy.
+        let err = svc
+            .execute_command(
+                "state",
+                &json!({ "window_id": 5002 }),
+                AutomationScope::Observe,
+                &cfg,
+            )
+            .unwrap_err();
+        assert!(matches!(err, AutomationError::PolicyDenied(_)));
     }
 }

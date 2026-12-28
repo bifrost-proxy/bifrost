@@ -79,11 +79,29 @@ fn read_configured_relay_url(data_dir_path: &Path) -> Option<String> {
         .and_then(|config| normalize_relay_url(Some(config.sync.remote_base_url)))
 }
 
+fn resolve_remote_relay_url_with(
+    explicit: Option<String>,
+    read_runtime: impl FnOnce() -> Option<String>,
+    read_configured: impl FnOnce() -> Option<String>,
+) -> String {
+    if let Some(explicit) = normalize_relay_url(explicit) {
+        return explicit;
+    }
+    if let Some(runtime) = normalize_relay_url(read_runtime()) {
+        return runtime;
+    }
+    select_remote_relay_url(None, None, read_configured())
+}
+
 fn resolve_remote_relay_url(explicit: Option<String>, cli_port: u16) -> String {
-    let effective_port = get_effective_port(cli_port);
-    let runtime = read_runtime_relay_url(effective_port);
-    let configured = read_configured_relay_url(&data_dir());
-    select_remote_relay_url(explicit, runtime, configured)
+    resolve_remote_relay_url_with(
+        explicit,
+        || {
+            let effective_port = get_effective_port(cli_port);
+            read_runtime_relay_url(effective_port)
+        },
+        || read_configured_relay_url(&data_dir()),
+    )
 }
 
 fn resolve_local_first_relay_url() -> String {
@@ -1386,5 +1404,55 @@ mod tests {
     fn sync_admin_runtime_version_propagates_cli_package_version() {
         super::sync_admin_runtime_version();
         assert_eq!(bifrost_admin::runtime_version(), env!("CARGO_PKG_VERSION"));
+    }
+
+    #[test]
+    fn resolve_remote_relay_url_short_circuits_runtime_and_config_reads() {
+        let mut runtime_calls = 0usize;
+        let mut config_calls = 0usize;
+        let explicit = super::resolve_remote_relay_url_with(
+            Some("  https://relay.explicit.example  ".to_string()),
+            || {
+                runtime_calls += 1;
+                Some("https://relay.runtime.example".to_string())
+            },
+            || {
+                config_calls += 1;
+                Some("https://relay.config.example".to_string())
+            },
+        );
+        assert_eq!(explicit, "https://relay.explicit.example");
+        assert_eq!(runtime_calls, 0);
+        assert_eq!(config_calls, 0);
+
+        let from_runtime = super::resolve_remote_relay_url_with(
+            None,
+            || {
+                runtime_calls += 1;
+                Some("https://relay.runtime.example".to_string())
+            },
+            || {
+                config_calls += 1;
+                Some("https://relay.config.example".to_string())
+            },
+        );
+        assert_eq!(from_runtime, "https://relay.runtime.example");
+        assert_eq!(runtime_calls, 1);
+        assert_eq!(config_calls, 0);
+
+        let from_config = super::resolve_remote_relay_url_with(
+            Some("   ".to_string()),
+            || {
+                runtime_calls += 1;
+                None
+            },
+            || {
+                config_calls += 1;
+                Some("https://relay.config.example".to_string())
+            },
+        );
+        assert_eq!(from_config, "https://relay.config.example");
+        assert_eq!(runtime_calls, 2);
+        assert_eq!(config_calls, 1);
     }
 }

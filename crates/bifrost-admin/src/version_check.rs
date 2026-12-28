@@ -21,8 +21,45 @@ pub struct VersionCheckResponse {
     pub checked_at: Option<String>,
 }
 
+#[cfg(test)]
+type ReleaseFetcher = Arc<
+    dyn Fn(
+            String,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Option<(String, Vec<String>)>> + Send>,
+        > + Send
+        + Sync,
+>;
+
+fn parse_upgrade_test_latest_version_override(
+    debug_build: bool,
+    allow_release_overrides: Option<&str>,
+    latest_version: Option<&str>,
+) -> Option<(String, Vec<String>)> {
+    if !(debug_build || allow_release_overrides == Some("1")) {
+        return None;
+    }
+    let version = latest_version?.trim().trim_start_matches('v').to_string();
+    if version.is_empty() {
+        return None;
+    }
+    Some((version, vec!["local upgrade e2e override".to_string()]))
+}
+
+fn upgrade_test_latest_version_override() -> Option<(String, Vec<String>)> {
+    let allow = std::env::var("BIFROST_UPGRADE_TEST_ALLOW_RELEASE_OVERRIDES").ok();
+    let latest = std::env::var("BIFROST_UPGRADE_TEST_LATEST_VERSION").ok();
+    parse_upgrade_test_latest_version_override(
+        cfg!(debug_assertions),
+        allow.as_deref(),
+        latest.as_deref(),
+    )
+}
+
 pub struct VersionChecker {
     cache: RwLock<Option<VersionCache>>,
+    #[cfg(test)]
+    fetcher: Option<ReleaseFetcher>,
 }
 
 pub type SharedVersionChecker = Arc<VersionChecker>;
@@ -32,6 +69,21 @@ impl VersionChecker {
         let cache = read_cache();
         Self {
             cache: RwLock::new(cache),
+            #[cfg(test)]
+            fetcher: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_fetcher<F, Fut>(fetcher: F) -> Self
+    where
+        F: Fn(String) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Option<(String, Vec<String>)>> + Send + 'static,
+    {
+        let cache = read_cache();
+        Self {
+            cache: RwLock::new(cache),
+            fetcher: Some(Arc::new(move |current| Box::pin(fetcher(current)))),
         }
     }
 
@@ -56,7 +108,24 @@ impl VersionChecker {
             }
         }
 
-        match version_check::fetch_latest_release_async_for_current(&current_version).await {
+        let fetched = if let Some(overridden) = upgrade_test_latest_version_override() {
+            Some(overridden)
+        } else {
+            #[cfg(test)]
+            {
+                if let Some(ref fetcher) = self.fetcher {
+                    fetcher(current_version.clone()).await
+                } else {
+                    version_check::fetch_latest_release_async_for_current(&current_version).await
+                }
+            }
+            #[cfg(not(test))]
+            {
+                version_check::fetch_latest_release_async_for_current(&current_version).await
+            }
+        };
+
+        match fetched {
             Some((latest, highlights)) => {
                 let cache = VersionCache {
                     latest_version: latest,
@@ -199,6 +268,8 @@ mod tests {
         };
         let checker = VersionChecker {
             cache: RwLock::new(Some(cached)),
+            #[cfg(test)]
+            fetcher: None,
         };
 
         let response = checker
@@ -208,6 +279,36 @@ mod tests {
         assert!(response.has_update);
         assert_eq!(response.latest_version.as_deref(), Some("0.0.181-alpha.11"));
         assert_eq!(response.release_highlights, vec!["cached alpha"]);
+    }
+
+    #[test]
+    fn upgrade_test_latest_version_override_honors_release_gate_and_normalizes_prefix() {
+        assert_eq!(
+            parse_upgrade_test_latest_version_override(false, None, Some("0.0.225")),
+            None
+        );
+        assert_eq!(
+            parse_upgrade_test_latest_version_override(false, Some("1"), Some("  v0.0.225  ")),
+            Some((
+                "0.0.225".to_string(),
+                vec!["local upgrade e2e override".to_string()]
+            ))
+        );
+        assert_eq!(
+            parse_upgrade_test_latest_version_override(true, None, Some("0.0.226")),
+            Some((
+                "0.0.226".to_string(),
+                vec!["local upgrade e2e override".to_string()]
+            ))
+        );
+        assert_eq!(
+            parse_upgrade_test_latest_version_override(true, Some("1"), Some("  v  ")),
+            None
+        );
+        assert_eq!(
+            parse_upgrade_test_latest_version_override(true, Some("1"), None),
+            None
+        );
     }
 
     #[test]
