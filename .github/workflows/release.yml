@@ -617,12 +617,8 @@ jobs:
             exit 1
           fi
 
-          SIDECAR_BIN="${APP_PATH}/Contents/Resources/resources/bin/bifrost"
-          if [[ ! -f "${SIDECAR_BIN}" ]]; then
-            SIDECAR_BIN="target/${{ matrix.target }}/release/bifrost"
-          fi
-          mkdir -p "${APP_PATH}/Contents/Helpers"
-          bash scripts/package-cua-helper-app.sh "${SIDECAR_BIN}" "${APP_PATH}/Contents/Helpers"
+          cargo build --locked --release --target ${{ matrix.target }} -p bifrost-automation --bin bifrost-cua-helper
+          bash scripts/package-cua-helper-app.sh "target/${{ matrix.target }}/release/bifrost-cua-helper" "${APP_PATH}/Contents/Helpers"
 
       - name: Re-sign macOS app bundle
         if: runner.os == 'macOS'
