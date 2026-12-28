@@ -689,10 +689,10 @@ pub struct BrowserScreenshotArgs {
     pub tab_id: Option<String>,
     #[arg(long)]
     pub full_page: bool,
-    /// Crop captured screenshot to a CSS viewport region: x,y,width,height
+    /// Crop x,y,width,height in CSS viewport coordinates (document coordinates with --full-page)
     #[arg(long, allow_hyphen_values = true)]
     pub region: Option<String>,
-    /// Override maximum output image width in pixels (e.g. 1920 for coarse high-DPI overview; 0 = native)
+    /// Limit output width in pixels after cropping (0 = native, otherwise 320..7680)
     #[arg(long)]
     pub max_width: Option<u32>,
     /// Write decoded PNG bytes to file path and omit raw data_base64 from stdout JSON
@@ -730,7 +730,7 @@ pub struct BrowserTypeTextArgs {
     pub element_index: Option<usize>,
     #[arg(long)]
     pub selector: Option<String>,
-    /// Dispatch per-character CDP keyDown/keyUp events instead of Input.insertText (for xterm/Canvas/keydown controls)
+    /// Dispatch CDP key events using US key positions for ASCII. Unicode text does not simulate IME composition
     #[arg(long)]
     pub dispatch_key_events: bool,
 }

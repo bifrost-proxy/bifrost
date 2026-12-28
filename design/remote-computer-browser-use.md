@@ -162,6 +162,9 @@ crates/bifrost-automation/src/
      - **后台拖动**。隐藏页仅派发 DOM 事件，返回 `status: "partial"`、`dragged.native_drag: "unsupported"` 和提示。网页可能已处理事件，禁止自动重放。需要原生滑块或文字选择时，先检查结果，再显式激活标签页操作。
      - **局部编辑**。`browser select-text --selector '#field' --text CUA --prefix '乙 ' --suffix ' 丙'` 在可编辑表单或富文本中要求唯一匹配，支持用 `--element-index` 替代选择器。默认选中匹配片段，`--selection-type cursor_before` 或 `cursor_after` 移动插入点。返回 UTF-16 偏移，随后用无目标的 `type-text` 在当前选区输入。REPL 对应 `browser.selectText`，MCP 对应 `browser_select_text`，均要求控制权限和来源写入许可。密码框不开放选区查询。只读、禁用和非编辑控件拒绝填值。
    - **历史导航、导航历史查看与标签页切换**：支持 `back`、`forward`、`history`（`--limit`）、`reload`（`--ignore-cache`、`--wait-until`）与 `activate_tab`，完善多 Tab 切换与页面生命周期控制。
+   - **封闭组件定位**。普通 DOM、开放 Shadow Root 和同源 iframe 保留 JS 快路径。未命中时通过 CDP 查找非浏览器内部的封闭子树。单次等待复用根节点列表，定期和页面加载后重新发现，命中时逐层检查遮挡。超出遍历预算时报告搜索不完整。后台悬停和拖拽把解析后的元素传给事件函数。
+   - **截图与点击**。`region` 使用视口 CSS 坐标，`full_page` 时使用文档 CSS 坐标。按轴将图片像素换算为 `origin + pixel / scale`，`css_document` 再减去对应滚动偏移。页面滚动后重新定位。macOS 在原始分辨率完成遮盖和裁剪，再应用输出尺寸上限，依据编码后尺寸计算比例。
+   - **键盘输入**。`type_text` 默认保留 `Input.insertText`。启用 `dispatch_key_events` 时以美式键位发送 ASCII，包含独立 Shift 事件，Unicode 文本不模拟 IME。中途弹窗返回 `partial` 和 `pending_dialog`，`typed_chars` 统计已完成按键对对应的源字符数，`dispatched_events` 统计字符按下次数，两者都不保证页面已写入字符。
    - **Shadow DOM 穿透与跨进程 iframe（OOPIF）完整交互闭环**：选择器定位、AX 树拼接与 `click`/`hover`/`set_value`/`select_option`/`type_text` 完整穿透开放 Shadow Root 与跨进程 OOPIF（Out-of-Process iframe），并将子树坐标映射至主视口完成真实交互。
    - **Playwright 级可操作性检查（遮挡检测 + 动画稳定 + `--force` 旁路）**：`click`、`hover`、`set_value`、`select_option` 在派发输入前自动校验元素挂载、可见、非禁用、布局/动画稳定及命中测试无遮挡（Hit-Test Occlusion）；特殊浮层或自定义控件场景可通过 `--force` 显式跳过遮挡校验。
    - **Readability 正文提取与 Markdown 表格渲染（`extract_content`）**：默认启用 Readability `main_only` 正文提纯并完整转换 HTML `<table>` 为标准 Markdown 表格，支持 `--full-page`（`main_only: false`）回退整页提取以及 `--selector` / `--max-chars` 精确控制输出。

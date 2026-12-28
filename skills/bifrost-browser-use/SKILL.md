@@ -34,8 +34,8 @@ bifrost install-mcp
    - 随时按需查阅 API：`bifrost repl --docs browser` 或 MCP `automation_docs({ topic: "browser" })`。
 3. **优先用结构化 AX 树与正文提取，减少盲目坐标点击**
    - 用 `bifrost browser state --query "<关键词>"` 定位 `element_index`，或使用 `--selector "<css>"`（快路径穿透 Open Shadow DOM 与同源 iframe，未命中时自动通过 CDP 穿透 Closed Shadow DOM；AX 状态同时穿透跨进程 OOPIF iframe，自带可操作性与遮挡校验）。
-   - 遇到只监听 `keydown`/`keyup` 的网页终端（如 xterm）、Canvas 编辑器或键盘触发自动补全控件时，在 `type-text` 传入 `--dispatch-key-events`（REPL/MCP 传 `dispatch_key_events: true`）逐字符派发真实键事件。
-   - **高分屏微目标两阶段定位**：在 Retina/高分屏网页中需要视觉定位极小目标时，先用 `screenshot --max-width 1920`（REPL/MCP 传 `max_width: 1920`）粗定位并读取 `image_width`/`image_height`/`viewport_width`/`viewport_height`/`scale_x`/`scale_y`，再用 `--region x,y,width,height`（或 `region`/`clip`）做 1:1 精裁剪，按 `origin_x + ix / scale_x`、`origin_y + iy / scale_y` 换算回 CSS 视口坐标后点击。
+   - 普通文本沿用默认输入。控件依赖键盘事件时才传 `--dispatch-key-events`（REPL/MCP 用 `dispatch_key_events: true`）。ASCII 按美式键位发送，Unicode 字符不模拟输入法组合。收到 `status: partial` 和 `pending_dialog` 时先处理弹窗并检查输入框，避免重输。
+   - 需要放大局部细节时，先按需用 `--max-width` 限制预览大小，再用 `--region x,y,width,height` 裁剪。各轴用 `origin + pixel / scale` 换算。`css_viewport` 可直接用于点击，`--full-page` 的 `css_document` 坐标还要减去 `scroll_x`、`scroll_y`。若目标在视口外或页面已滚动，滚动到目标后重新定位。
    - 阅读文章/文档页优先用 `bifrost browser extract-content`（默认 Readability 正文提纯 + Markdown 表格），需要整页再加 `--full-page`。
 4. **破坏性或不可逆操作必须先向用户确认**
    - 涉及提交支付/下单、删除数据、发布内容、发送消息/邮件、修改账号安全配置或清理 Cookie/Storage（`cookies --action clear`、`storage --action clear`）前，先说明目标页面与动作并征得用户确认。

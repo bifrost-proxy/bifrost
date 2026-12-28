@@ -50,7 +50,7 @@ fn computer_section(scope: AutomationScope) -> String {
         return out;
     }
     out.push_str(
-        "Observe: `status()`, `apps(opts?)`, `windows(appOrOpts?)`, `state(appOrOpts?)` (`{app,query,max_depth,max_nodes,disable_diff,include_snapshot,include_screenshot,include_menu_bar}`), `screenshot(opts?)` (`{window_id,display_index,all_displays,format,max_width,region}`; HiDPI tiny targets: `max_width:1920` overview then `region` 1:1 crop).\n",
+        "Observe: `status()`, `apps(opts?)`, `windows(appOrOpts?)`, `state(appOrOpts?)` (`{app,query,max_depth,max_nodes,disable_diff,include_snapshot,include_screenshot,include_menu_bar}`), `screenshot(opts?)` (`{window_id,display_index,all_displays,format,max_width,region}`; crop before resizing).\n",
     );
     if scope.allows_control() {
         out.push_str(
@@ -73,11 +73,11 @@ fn browser_section(scope: AutomationScope) -> String {
         return out;
     }
     out.push_str(
-        "Observe: `status(opts?)`, `tabs(opts?)`, `state(opts?)` (`{tab_id,query,disable_diff,include_snapshot,include_screenshot}`), `screenshot(opts?)` (`{tab_id,full_page,max_width,region,clip}`; returns `image/viewport/scale/origin` metadata; HiDPI: `max_width:1920` + `region` 1:1 crop), `console(opts?)`, `extractContent(opts?)`, `profiles()`, `history(opts?)`, `printPdf(opts?)`, `waitForResponse(opts?)`.\n",
+        "Observe: `status(opts?)`, `tabs(opts?)`, `state(opts?)` (`{tab_id,query,disable_diff,include_snapshot,include_screenshot}`), `screenshot(opts?)` (`{tab_id,full_page,max_width,region,clip}`; origin + pixel/scale per axis, minus scroll_x/scroll_y for full_page), `console(opts?)`, `extractContent(opts?)`, `profiles()`, `history(opts?)`, `printPdf(opts?)`, `waitForResponse(opts?)`.\n",
     );
     if scope.allows_control() {
         out.push_str(
-            "Control: `launch(opts?)`, `openTab(url,opts?)` (returns `{id,tab_id,...}`), `closeTab(tabId)`, `activateTab(tabId)`, `navigate(url,opts?)`, `back/forward/reload(opts?)`, `click(opts)` (`{element_index}` or `{selector}` or `{x,y}`), `hover(opts)`, `drag({from_element_index|from_selector|from_x,from_y,to_element_index|to_selector|to_x,to_y,steps?,duration_ms?})`, `typeText(text,opts?)` (`{dispatch_key_events?}`), `setValue(opts)`, `selectText({selector|element_index,text,prefix?,suffix?,selection_type?})`, `selectOption({element_index|selector,value|label|index|values|labels|indices,additive?})`, `uploadFile(opts)`, `pressKey(key,opts?)`, `scroll(opts)`, `handleDialog(opts)`, `waitFor(opts)`, `downloads(opts?)`, `cookies({action:\"get\"|\"set\"|\"clear\",url?,name?,value?,domain?,path?,all?})`, `storage({storage_type|kind:\"local\"|\"session\",action:\"get\"|\"set\"|\"remove\"|\"clear\",key?,value?})`, `setViewport(opts)`, `claimTab/releaseTab(tabId)`, `finalizeTabs()`, `eval(expr,opts?)`, `cdp(method,params?,opts?)`, `batch(steps,opts?)`, `call(op,args)`.\n",
+            "Control: `launch(opts?)`, `openTab(url,opts?)` (returns `{id,tab_id,...}`), `closeTab(tabId)`, `activateTab(tabId)`, `navigate(url,opts?)`, `back/forward/reload(opts?)`, `click(opts)` (`{element_index}` or `{selector}` or `{x,y}`), `hover(opts)`, `drag({from_element_index|from_selector|from_x,from_y,to_element_index|to_selector|to_x,to_y,steps?,duration_ms?})`, `typeText(text,opts?)` (`{dispatch_key_events?}`, US keys, no IME. Check pending_dialog), `setValue(opts)`, `selectText({selector|element_index,text,prefix?,suffix?,selection_type?})`, `selectOption({element_index|selector,value|label|index|values|labels|indices,additive?})`, `uploadFile(opts)`, `pressKey(key,opts?)`, `scroll(opts)`, `handleDialog(opts)`, `waitFor(opts)`, `downloads(opts?)`, `cookies({action:\"get\"|\"set\"|\"clear\",url?,name?,value?,domain?,path?,all?})`, `storage({storage_type|kind:\"local\"|\"session\",action:\"get\"|\"set\"|\"remove\"|\"clear\",key?,value?})`, `setViewport(opts)`, `claimTab/releaseTab(tabId)`, `finalizeTabs()`, `eval(expr,opts?)`, `cdp(method,params?,opts?)`, `batch(steps,opts?)`, `call(op,args)`.\n",
         );
     } else {
         out.push_str("Control methods require `browser_use=control`.\n");
