@@ -115,6 +115,11 @@ export interface Observed {
 export const stats = () => get<Observed>("/policy/stats");
 
 export interface Device {
+  owner_id?: string;
+  pair?: {
+    id: string;
+    network: { ip: string; via_proxy: boolean; tcp: number[]; udp: number[] };
+  };
   id: string;
   protocol: string;
   name: string;
@@ -141,6 +146,8 @@ export interface Device {
   } | null;
 }
 export interface Accounts {
+  created_id?: string;
+  private_enabled?: boolean;
   revision: number;
   private_ha_mode?: boolean;
   local_ips?: string[];
@@ -197,9 +204,14 @@ export const exportMixedDevice = (
   id: string,
   privateId: string,
   host: string,
-) => post<Profile>(devicesPath, {
-  action: "export_mixed", revision, id, private_id: privateId, host,
-});
+) =>
+  post<Profile>(devicesPath, {
+    action: "export_mixed",
+    revision,
+    id,
+    private_id: privateId,
+    host,
+  });
 export function profileFile(profile: Profile, format: "bpf" | "json") {
   return format === "json"
     ? new Blob([JSON.stringify(profile.config, null, 2)], {

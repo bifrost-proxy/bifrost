@@ -9,6 +9,7 @@ use std::{
 };
 use tokio::sync::watch;
 mod export;
+mod managed;
 mod private_ha;
 mod private_identity;
 mod private_policy;
@@ -279,6 +280,8 @@ struct Record {
 struct Store {
     revision: u64,
     rows: BTreeMap<String, Record>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pairs: BTreeMap<String, managed::Pair>,
     // Explicit administrator-owned credential UUID -> canonical WireGuard
     // device UUID. An existing device database has no cross-protocol grants.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -320,10 +323,11 @@ impl Devices {
                 .and_then(|b| serde_json::from_slice::<Store>(&b).ok())
             {
                 Some(store)
-                    if store
-                        .private_network_policy
-                        .as_ref()
-                        .is_none_or(|p| p.valid_persisted()) =>
+                    if store.valid_pairs()
+                        && store
+                            .private_network_policy
+                            .as_ref()
+                            .is_none_or(|p| p.valid_persisted()) =>
                 {
                     if store.private_namespace_reserved
                         || !store.private_bindings.is_empty()
@@ -547,11 +551,13 @@ enum Command {
         protocol: String,
         name: String,
         target: String,
+        network: Option<managed::Network>,
     },
     Edit {
         id: String,
         name: String,
         target: String,
+        network: Option<managed::Network>,
     },
     Enable {
         id: String,
@@ -704,7 +710,8 @@ impl State {
                 conflict.then_some("conflict"),
             );
         }
-        json!({"revision":self.store.revision,"local_ips":local_ips,"listeners":listeners,"rows":rows})
+        self.store.present(&mut rows, &self.accounts);
+        json!({"private_enabled":self.private_policy_snapshot.enabled,"revision":self.store.revision,"local_ips":local_ips,"listeners":listeners,"rows":rows})
     }
     // Mixed profiles use their authenticated proxy to fetch rules; the
     // WireGuard device endpoint does not require a separate TUIC listener.
@@ -814,12 +821,20 @@ impl Center {
             return Err("Revision conflict. Reload accounts.".into());
         }
         let mut next = state.store.clone();
+        next.check_action(&change.command)?;
         let mut refresh = true;
+        let configure = match &change.command {
+            Command::Create { network, .. } | Command::Edit { network, .. } => network.clone(),
+            _ => None,
+        };
+        let rotate = matches!(change.command, Command::Rotate { .. });
+        let creating = matches!(change.command, Command::Create { .. });
         let id = match change.command {
             Command::Create {
                 protocol,
                 name,
                 target,
+                ..
             } => {
                 let (name, target) = checked(name, target, doc)?;
                 let l = state.account_listener(&protocol)?;
@@ -851,7 +866,9 @@ impl Center {
                 );
                 id
             }
-            Command::Edit { id, name, target } => {
+            Command::Edit {
+                id, name, target, ..
+            } => {
                 let row = next.rows.get_mut(&id).ok_or("Unknown device")?;
                 let was_denied = row.target == "deny";
                 (row.name, row.target) = checked(name, target, doc)?;
@@ -871,6 +888,7 @@ impl Center {
             }
             Command::Delete { id } => {
                 next.rows.remove(&id).ok_or("Unknown device")?;
+                next.remove_pair(&id, self.devices.private_ha_mode())?;
                 // Never transfer a stale grant to a replacement at the same
                 // address or with the same display name.
                 next.private_bindings.remove(&id);
@@ -949,7 +967,7 @@ impl Center {
                     l,
                     &host,
                     None,
-                    Some((&private_id, device, private_listener)),
+                    Some((&private_id, device, private_listener, None)),
                 );
             }
             Command::Export { id, host } => {
@@ -957,6 +975,25 @@ impl Center {
                 let l = state.listener(&r.protocol)?;
                 if !r.enabled || l.has_startup(&id) || !l.accepts(r) {
                     return Err("Device unavailable".into());
+                }
+                if let Some(pair) = next.pairs.get(&id) {
+                    if !state.private_policy_snapshot.enabled
+                        || !self.devices.private_policy_runtime()
+                    {
+                        return Err("Private network policy is disabled".into());
+                    }
+                    let peer = &next.rows[&pair.id];
+                    let wg = state
+                        .private_endpoint(&pair.id, peer)
+                        .ok_or("Private device unavailable")?;
+                    return export::profile_with_private(
+                        &id,
+                        r,
+                        l,
+                        &host,
+                        None,
+                        Some((&pair.id, peer, wg, Some(&pair.network))),
+                    );
                 }
                 if let Some(private_id) = state.store.private_bindings.get(&id) {
                     if self.devices.private_ha_mode() {
@@ -995,6 +1032,30 @@ impl Center {
                 return export::profile(&id, r, l, &host, state.listeners.get("tuic"));
             }
         };
+        if let Some(network) = configure {
+            if !state.private_policy_snapshot.enabled || !self.devices.private_policy_runtime() {
+                return Err("Enable private networking before pairing devices".into());
+            }
+            refresh |= !next.pairs.contains_key(&id);
+            next.configure(&state, &id, network)?;
+        }
+        let peer_id = next
+            .pairs
+            .get(&id)
+            .or_else(|| state.store.pairs.get(&id))
+            .map(|pair| pair.id.clone());
+        if let Some(pair) = next.pairs.get(&id) {
+            let owner = &next.rows[&id];
+            let (name, enabled) = (owner.name.clone(), owner.enabled);
+            let peer = next.rows.get_mut(&pair.id).unwrap();
+            peer.name = name;
+            peer.enabled = enabled;
+            if rotate {
+                let listener = state.account_listener("wireguard")?;
+                peer.secret = listener.generate();
+                peer.feed_secret = Some(listener.generate());
+            }
+        }
         next.revision = next.revision.checked_add(1).ok_or("Revision overflow")?;
         let path = self.path.with_file_name("devices.json");
         let mut renamed = false;
@@ -1024,17 +1085,26 @@ impl Center {
             return Err("Cannot persist accounts".into());
         }
         if refresh {
-            let old = state.accounts.remove(&id);
-            if let Some(r) = next.rows.get(&id) {
-                let mut a = Account::new(id.clone(), r.secret.clone(), r.address);
-                if let Some(previous) = &old {
-                    a.traffic = previous.traffic.clone();
+            for id in std::iter::once(id.clone()).chain(peer_id) {
+                let old = state.accounts.remove(&id);
+                if let Some(r) = next.rows.get(&id) {
+                    let mut a = Account::new(id.clone(), r.secret.clone(), r.address);
+                    if let Some(previous) = &old {
+                        a.traffic = previous.traffic.clone();
+                    }
+                    state.accounts.insert(id.clone(), a);
                 }
-                state.accounts.insert(id.clone(), a);
+                if let Some(a) = old {
+                    a.revoked.send_replace(true);
+                }
             }
-            if let Some(a) = old {
-                a.revoked.send_replace(true);
-            }
+        }
+        if next.private_network_policy != state.store.private_network_policy {
+            let policy = next.private_network_policy.clone().unwrap();
+            self.devices
+                .private_policy_changes
+                .send_replace(policy.revision);
+            state.private_policy_snapshot = Arc::new(policy);
         }
         if next.private_namespace_reserved {
             self.devices.reserve_private_network();
@@ -1043,6 +1113,9 @@ impl Center {
         self.devices.changes.send_replace(state.store.revision);
         let mut result = state.list(doc);
         result["private_ha_mode"] = json!(self.devices.private_ha_mode());
+        if creating {
+            result["created_id"] = json!(id);
+        }
         Ok(result)
     }
 }

@@ -530,6 +530,7 @@ fn validate_client_command(command: &Commands) -> Result<()> {
         | Commands::Rule { .. }
         | Commands::Group { .. }
         | Commands::Port { .. }
+        | Commands::Device { .. }
         | Commands::Policy { .. }
         | Commands::Whitelist { .. }
         | Commands::Account { .. }

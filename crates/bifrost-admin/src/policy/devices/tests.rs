@@ -1338,3 +1338,120 @@ fn pure_wireguard_namespace_reservation_persists_without_binding() {
         .reserve_private_network_namespace()
         .is_err());
 }
+
+#[test]
+fn managed_device_lifecycle() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || {
+        let c = setup(dir.path());
+        c.seed_private_network_policy(
+            Some(PrivateNetworkPolicySpec {
+                enabled: true,
+                ..Default::default()
+            }),
+            false,
+        )
+        .unwrap();
+        c.devices.set_private_policy_runtime(true);
+        c.devices.attach(
+            "wireguard",
+            8001,
+            Endpoint::Wireguard {
+                public_key: "wg".into(),
+                reserved: vec![[10, 77, 0, 2].into()],
+                private_network: true,
+            },
+            vec![],
+        );
+        c
+    };
+    let c = open();
+    let create = |network: Value| json!({"action":"create","name":"mac","protocol":"hysteria2","target":"auto","network":network});
+    for bad in [
+        json!({"ip":"10.77.0.2"}),
+        json!({"ip":"192.0.2.1"}),
+        json!({"tcp":[1,1]}),
+        json!({"udp":[0]}),
+    ] {
+        assert!(apply(&c, create(bad)).is_err());
+    }
+    assert!(c.devices.state.read().store.rows.is_empty());
+    let result = apply(
+        &c,
+        create(json!({"ip":"10.77.0.9","tcp":[7455,8080],"udp":[55],"via_proxy":true})),
+    )
+    .unwrap();
+    let id = &result["created_id"];
+    let rows = result["rows"].as_array().unwrap();
+    let row = rows.iter().find(|r| r["id"] == *id).unwrap();
+    let peer = &row["pair"]["id"];
+    assert_eq!(row["private_ip"], "10.77.0.9");
+    assert!(rows
+        .iter()
+        .any(|r| r["owner_id"] == *id && r["id"] == *peer));
+    assert!(apply(&c, create(json!({"ip":"10.77.0.9"}))).is_err());
+    for bad in [
+        json!({"action":"delete","id":peer}),
+        json!({"action":"export_mixed","id":id,"private_id":peer,"host":"vpn.test"}),
+        json!({"action":"bind_private","id":id,"private_id":peer}),
+    ] {
+        assert!(apply(&c, bad).is_err());
+    }
+    let export = json!({"action":"export","id":id,"host":"vpn.test"});
+    let before = apply(&c, export.clone()).unwrap();
+    let cfg = &before["config"];
+    assert_eq!(cfg["endpoints"][0]["detour"], "gateway");
+    assert_eq!(cfg["endpoints"][0]["peers"][0]["address"], "127.0.0.1");
+    assert_eq!(cfg["route"]["rules"][0]["port"], json!([7455, 8080]));
+    assert_eq!(cfg["route"]["rules"][1]["network"], "udp");
+    assert_eq!(cfg["route"]["rules"][2]["action"], "reject");
+    drop(c);
+    let c = open();
+    assert_eq!(apply(&c, export.clone()).unwrap()["config"], *cfg);
+    for enabled in [false, true] {
+        let state = apply(&c, json!({"action":"enable","id":id,"enabled":enabled})).unwrap();
+        assert!(state["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["managed"] == true)
+            .all(|r| r["enabled"] == enabled));
+        assert_eq!(apply(&c, export.clone()).is_ok(), enabled);
+    }
+    let edit = |network: Value| json!({"action":"edit","id":id,"name":"studio","target":"direct","network":network});
+    assert!(apply(&c, edit(json!({"ip":"10.77.0.8"}))).is_err());
+    apply(&c, edit(json!({}))).unwrap();
+    apply(&c, json!({"action":"rotate","id":id})).unwrap();
+    let after = apply(&c, export.clone()).unwrap();
+    let after = &after["config"];
+    assert!(after["endpoints"][0]["detour"].is_null());
+    assert_eq!(after["route"]["rules"][0]["action"], "reject");
+    assert_ne!(
+        after["endpoints"][0]["private_key"],
+        cfg["endpoints"][0]["private_key"]
+    );
+    assert_ne!(
+        after["outbounds"].as_array().unwrap().last().unwrap()["password"],
+        cfg["outbounds"].as_array().unwrap().last().unwrap()["password"]
+    );
+    let other = apply(&c, create(json!({}))).unwrap();
+    let second = other["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == other["created_id"])
+        .unwrap();
+    assert_eq!(second["private_ip"], "10.77.0.3");
+    let other = &second["pair"]["id"];
+    let spec=serde_json::from_value(json!({"enabled":true,"rules":[{"from":other,"to":peer,"tcp":[80]}],"groups":[{"id":"test","members":[other,peer],"mutual":true,"udp":[53]}]})).unwrap();
+    c.set_private_network_policy(1, spec).unwrap();
+    let watcher = c.subscribe_private_network_policy();
+    apply(&c, json!({"action":"delete","id":id})).unwrap();
+    assert_eq!(*watcher.borrow(), 3);
+    let policy = c.private_network_policy();
+    assert!(policy.rules.is_empty());
+    assert!(!policy.groups[0].mutual);
+    assert_eq!(policy.groups[0].members.len(), 1);
+    assert!(apply(&c, export).is_err());
+    assert_eq!(open().devices.state.read().store.rows.len(), 2);
+}

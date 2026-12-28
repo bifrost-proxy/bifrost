@@ -59,7 +59,7 @@ fn canonical_uuid(value: &str) -> bool {
     uuid::Uuid::parse_str(value).is_ok_and(|uuid| !uuid.is_nil() && uuid.to_string() == value)
 }
 
-fn valid_ports(tcp: &[u16], udp: &[u16], required: bool) -> bool {
+pub(super) fn valid_ports(tcp: &[u16], udp: &[u16], required: bool) -> bool {
     tcp.len().saturating_add(udp.len()) <= MAX_PORTS
         && (!required || !tcp.is_empty() || !udp.is_empty())
         && !tcp.contains(&0)

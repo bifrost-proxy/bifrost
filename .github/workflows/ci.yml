@@ -752,6 +752,7 @@ jobs:
           SING_BOX_BIN: ${{ github.workspace }}/target/interop/sing-box-1.14.11-linux-amd64/sing-box
         run: |
           python3 e2e-tests/tests/test_policy_devices.py
+          python3 e2e-tests/tests/test_managed_devices.py
           python3 e2e-tests/tests/test_private_cross_protocol.py
       - name: Two real private network gateways and persistent etcd
         shell: bash

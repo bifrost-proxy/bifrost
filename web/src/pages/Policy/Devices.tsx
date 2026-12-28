@@ -13,6 +13,7 @@ import {
   QRCode,
   Select,
   Space,
+  Switch,
   Table,
   Tag,
   Typography,
@@ -171,33 +172,43 @@ function ImportProfile({
           )}
         </Typography.Text>
       )}
-      {row.managed && row.protocol !== "wireguard" && privateDevices.length > 0 && (
-        <Flex vertical gap={6}>
-          <Typography.Text strong>{l("Private network (optional)", "私有网络（可选）")}</Typography.Text>
-          <Select
-            aria-label={l("Private network account", "私有网络账号")}
-            allowClear
-            value={privateId}
-            placeholder={row.private_device_id
-              ? l("Use server-side private identity", "使用服务端私网身份")
-              : l("Internet proxy only", "仅互联网代理")}
-            options={privateDevices.map((device) => ({
-              value: device.id,
-              label: `${device.name} · ${device.private_ip ?? device.id.slice(0, 8)}`,
-            }))}
-            onChange={(value) => {
-              exportSeq.current++;
-              setPrivateId(value);
-              setProfile(undefined);
-              setError("");
-              setLoading(false);
-            }}
-          />
-          <Typography.Text type="secondary">
-            {l("Select only the WireGuard credentials assigned to this same device. Generate again to export both credentials; the private path does not replace the internet exit.", "仅选择分配给同一台设备的 WireGuard 账号。重新生成后配置包含两套凭据，私网不会替换互联网出口。")}
-          </Typography.Text>
-        </Flex>
-      )}
+      {!row.pair &&
+        row.managed &&
+        row.protocol !== "wireguard" &&
+        privateDevices.length > 0 && (
+          <Flex vertical gap={6}>
+            <Typography.Text strong>
+              {l("Private network (optional)", "私有网络（可选）")}
+            </Typography.Text>
+            <Select
+              aria-label={l("Private network account", "私有网络账号")}
+              allowClear
+              value={privateId}
+              placeholder={
+                row.private_device_id
+                  ? l("Use server-side private identity", "使用服务端私网身份")
+                  : l("Internet proxy only", "仅互联网代理")
+              }
+              options={privateDevices.map((device) => ({
+                value: device.id,
+                label: `${device.name} · ${device.private_ip ?? device.id.slice(0, 8)}`,
+              }))}
+              onChange={(value) => {
+                exportSeq.current++;
+                setPrivateId(value);
+                setProfile(undefined);
+                setError("");
+                setLoading(false);
+              }}
+            />
+            <Typography.Text type="secondary">
+              {l(
+                "Select only the WireGuard credentials assigned to this same device. Generate again to export both credentials; the private path does not replace the internet exit.",
+                "仅选择分配给同一台设备的 WireGuard 账号。重新生成后配置包含两套凭据，私网不会替换互联网出口。",
+              )}
+            </Typography.Text>
+          </Flex>
+        )}
       <Space.Compact block>
         <Input
           aria-label={l("Server address", "服务器地址")}
@@ -225,11 +236,7 @@ function ImportProfile({
         </Button>
       </Space.Compact>
       {candidates.length > 0 ? (
-        <Flex
-          vertical
-          gap={6}
-          data-testid="device-export-host-options"
-        >
+        <Flex vertical gap={6} data-testid="device-export-host-options">
           <Flex wrap gap={6} align="center">
             <Typography.Text type="secondary" style={{ fontSize: 12 }}>
               {l("Detected addresses:", "可选地址：")}
@@ -341,6 +348,9 @@ export default function Devices({ nodes }: { nodes: string[] }) {
   const [bindingId, setBindingId] = useState<string>();
   const seq = useRef(0);
   const [form] = Form.useForm();
+  const protocol = Form.useWatch("protocol", form);
+  const paired = Form.useWatch("paired", form);
+  const visibleRows = data?.rows.filter((row) => !row.owner_id);
   async function refresh() {
     const request = ++seq.current;
     try {
@@ -366,11 +376,18 @@ export default function Devices({ nodes }: { nodes: string[] }) {
     };
   }, [busy, error]);
   const listeners = data?.listeners ?? [];
-  const privateEnabled = listeners.some((listener) => listener.protocol === "wireguard" && listener.private_network);
+  const privateEnabled = listeners.some(
+    (listener) => listener.protocol === "wireguard" && listener.private_network,
+  );
   const privateMembers = privateEnabled
-    ? (data?.rows ?? []).filter((row) =>
-        row.managed && row.protocol === "wireguard" && row.enabled &&
-        (row.private_endpoint_available ?? row.available) && !row.export_blocked,
+    ? (data?.rows ?? []).filter(
+        (row) =>
+          !row.owner_id &&
+          row.managed &&
+          row.protocol === "wireguard" &&
+          row.enabled &&
+          (row.private_endpoint_available ?? row.available) &&
+          !row.export_blocked,
       )
     : [];
   const options = listeners
@@ -391,7 +408,10 @@ export default function Devices({ nodes }: { nodes: string[] }) {
     seq.current++;
     setBusy(true);
     try {
-      setData(await changeDevice(revision, change));
+      const next = await changeDevice(revision, change);
+      setData(next);
+      const created = next.rows.find((r) => r.id === next.created_id && r.pair);
+      if (created) setShare({ row: created, revision: next.revision });
       setEdit(undefined);
       setBinding(undefined);
       message.success(l("Account updated", "账号已更新"));
@@ -405,6 +425,11 @@ export default function Devices({ nodes }: { nodes: string[] }) {
   function open(row?: Device) {
     form.setFieldsValue({
       name: row?.name ?? "",
+      paired: !!row?.pair,
+      ip: row?.private_ip ?? "",
+      via_proxy: row?.pair?.network.via_proxy ?? false,
+      tcp: row?.pair?.network.tcp.join(", ") ?? "",
+      udp: row?.pair?.network.udp.join(", ") ?? "",
       protocol: row?.protocol ?? options[0]?.value,
       target: row?.target ?? "auto",
     });
@@ -421,6 +446,13 @@ export default function Devices({ nodes }: { nodes: string[] }) {
     }
     return l("Startup · read only", "启动配置 · 只读");
   }
+  const canPair =
+    privateEnabled &&
+    !!data?.private_enabled &&
+    protocol !== "wireguard" &&
+    !edit?.row?.private_device_id;
+  const ports = (text?: string) =>
+    text?.trim() ? text.split(",").map(Number) : [];
   const needsTUIC =
     listeners.some((x) => x.protocol === "wireguard") &&
     !listeners.some((x) => x.protocol === "tuic");
@@ -443,14 +475,20 @@ export default function Devices({ nodes }: { nodes: string[] }) {
     current && listeners.find((x) => x.protocol === current.row.protocol);
   return (
     <Flex vertical gap={14}>
-      {data?.private_ha_mode && <Alert type="info" showIcon title={l(
-        "HA mode: use a WireGuard private endpoint or a mixed profile; proxy-only private bridging is disabled.",
-        "高可用模式：使用 WireGuard 私网端点或混合配置；仅代理协议的私网桥接已禁用。",
-      )} />}
+      {data?.private_ha_mode && (
+        <Alert
+          type="info"
+          showIcon
+          title={l(
+            "HA mode: use a WireGuard private endpoint or a mixed profile; proxy-only private bridging is disabled.",
+            "高可用模式：使用 WireGuard 私网端点或混合配置；仅代理协议的私网桥接已禁用。",
+          )}
+        />
+      )}
       <Flex justify="space-between" align="center" wrap gap={12}>
         <div>
           <Typography.Title level={5} style={{ margin: "0 0 3px" }}>
-            {l("Device accounts", "设备账号")} · {data?.rows.length ?? 0}
+            {l("Device accounts", "设备账号")} · {visibleRows?.length ?? 0}
           </Typography.Title>
           <Typography.Text type="secondary">
             {l(
@@ -505,7 +543,7 @@ export default function Devices({ nodes }: { nodes: string[] }) {
         size="middle"
         loading={!data && !error}
         rowKey={(r) => [r.managed, r.protocol, r.id].join("/")}
-        dataSource={data?.rows}
+        dataSource={visibleRows}
         scroll={{ x: 990 }}
         pagination={{ hideOnSinglePage: true, pageSize: 12 }}
         columns={[
@@ -521,9 +559,23 @@ export default function Devices({ nodes }: { nodes: string[] }) {
                 >
                   {r.name || l("Startup account", "启动账号")}
                 </Typography.Text>
+                {r.pair && (
+                  <Tag color="cyan">
+                    WireGuard ·{" "}
+                    {r.pair.network.via_proxy
+                      ? l("via proxy", "经代理")
+                      : l("direct", "直连")}
+                  </Tag>
+                )}
                 {r.private_device_id && (
                   <Tag color="blue">
-                    {l("Private identity", "私网身份")}: {data?.rows.find((device) => device.managed && device.protocol === "wireguard" && device.id === r.private_device_id)?.name || r.private_device_id.slice(0, 8)}
+                    {l("Private identity", "私网身份")}:{" "}
+                    {data?.rows.find(
+                      (device) =>
+                        device.managed &&
+                        device.protocol === "wireguard" &&
+                        device.id === r.private_device_id,
+                    )?.name || r.private_device_id.slice(0, 8)}
                   </Tag>
                 )}
                 {r.id && (
@@ -569,7 +621,11 @@ export default function Devices({ nodes }: { nodes: string[] }) {
               <Flex vertical>
                 <Badge
                   status={
-                    r.enabled && (r.available || r.private_endpoint_available) && r.online ? "success" : "default"
+                    r.enabled &&
+                    (r.available || r.private_endpoint_available) &&
+                    r.online
+                      ? "success"
+                      : "default"
                   }
                   text={
                     !r.enabled
@@ -588,11 +644,25 @@ export default function Devices({ nodes }: { nodes: string[] }) {
                 >
                   {r.ip || "—"}
                 </Typography.Text>
-                {r.private_ip && <Typography.Text copyable type="secondary">{l("Private IP", "私网 IP")}: {r.private_ip}</Typography.Text>}
-                {r.wireguard_status && <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                  {l("Handshake RTT", "握手延迟")}: {r.wireguard_status.handshake_rtt_ms == null ? l("Unknown", "未知") : `${r.wireguard_status.handshake_rtt_ms} ms`}
-                  {" · "}{l("Reconnects", "重连")}: {r.wireguard_status.reconnects}
-                </Typography.Text>}
+                {r.private_ip && (
+                  <Typography.Text copyable type="secondary">
+                    {l("Private IP", "私网 IP")}: {r.private_ip}
+                  </Typography.Text>
+                )}
+                {r.wireguard_status && (
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                    {r.pair &&
+                      (r.wireguard_status.online
+                        ? l("Private online · ", "私网在线 · ")
+                        : l("Private offline · ", "私网离线 · "))}
+                    {l("Handshake RTT", "握手延迟")}:{" "}
+                    {r.wireguard_status.handshake_rtt_ms == null
+                      ? l("Unknown", "未知")
+                      : `${r.wireguard_status.handshake_rtt_ms} ms`}
+                    {" · "}
+                    {l("Reconnects", "重连")}: {r.wireguard_status.reconnects}
+                  </Typography.Text>
+                )}
               </Flex>
             ),
           },
@@ -625,7 +695,10 @@ export default function Devices({ nodes }: { nodes: string[] }) {
                     r.export_blocked === "conflict"
                       ? l("Duplicate account ID", "账号 ID 冲突")
                       : r.private_endpoint_available && !r.available
-                        ? l("Use a mixed profile from a proxy account", "请从代理账号导出混合配置")
+                        ? l(
+                            "Use a mixed profile from a proxy account",
+                            "请从代理账号导出混合配置",
+                          )
                         : undefined
                   }
                   icon={<QrcodeOutlined />}
@@ -652,19 +725,25 @@ export default function Devices({ nodes }: { nodes: string[] }) {
                     >
                       {l("Edit", "编辑")}
                     </Button>
-                    {r.protocol !== "wireguard" && (privateEnabled || r.private_device_id) && (
-                      <Button
-                        type="link"
-                        size="small"
-                        disabled={busy || !!error || (!!data?.private_ha_mode && !r.private_device_id)}
-                        onClick={() => {
-                          setBindingId(r.private_device_id ?? undefined);
-                          setBinding({ row: r, revision: data!.revision });
-                        }}
-                      >
-                        {l("Private identity", "私网身份")}
-                      </Button>
-                    )}
+                    {!r.pair &&
+                      r.protocol !== "wireguard" &&
+                      (privateEnabled || r.private_device_id) && (
+                        <Button
+                          type="link"
+                          size="small"
+                          disabled={
+                            busy ||
+                            !!error ||
+                            (!!data?.private_ha_mode && !r.private_device_id)
+                          }
+                          onClick={() => {
+                            setBindingId(r.private_device_id ?? undefined);
+                            setBinding({ row: r, revision: data!.revision });
+                          }}
+                        >
+                          {l("Private identity", "私网身份")}
+                        </Button>
+                      )}
                     {(["enable", "rotate", "delete"] as const).map((action) => {
                       const label =
                         action === "enable"
@@ -701,7 +780,10 @@ export default function Devices({ nodes }: { nodes: string[] }) {
                             type="link"
                             danger={action === "delete"}
                             disabled={
-                              busy || (action === "rotate" && !r.available && !r.private_endpoint_available)
+                              busy ||
+                              (action === "rotate" &&
+                                !r.available &&
+                                !r.private_endpoint_available)
                             }
                           >
                             {label}
@@ -732,18 +814,27 @@ export default function Devices({ nodes }: { nodes: string[] }) {
           form={form}
           layout="vertical"
           onFinish={(values) => {
-            if (edit)
-              void mutate(
-                edit.row
-                  ? {
-                      action: "edit",
-                      id: edit.row.id,
-                      name: values.name,
-                      target: values.target,
-                    }
-                  : { action: "create", ...values },
-                edit.revision,
-              );
+            if (!edit) return;
+            const network =
+              canPair && values.paired
+                ? {
+                    ip: values.ip?.trim() || undefined,
+                    via_proxy: !!values.via_proxy,
+                    tcp: ports(values.tcp),
+                    udp: ports(values.udp),
+                  }
+                : undefined;
+            void mutate(
+              {
+                ...(edit.row
+                  ? { action: "edit", id: edit.row.id }
+                  : { action: "create", protocol: values.protocol }),
+                name: values.name,
+                target: values.target,
+                network,
+              },
+              edit.revision,
+            );
           }}
         >
           <Form.Item
@@ -767,6 +858,107 @@ export default function Devices({ nodes }: { nodes: string[] }) {
           >
             <Select options={exits} />
           </Form.Item>
+          {protocol !== "wireguard" &&
+            privateEnabled &&
+            !data?.private_enabled && (
+              <Alert
+                type="info"
+                showIcon
+                title={l(
+                  "Enable Private Network to add a WireGuard identity.",
+                  "请先在私网管理中启用私网，再为设备分配 WireGuard 身份。",
+                )}
+              />
+            )}
+          {canPair && (
+            <Form.Item
+              name="paired"
+              valuePropName="checked"
+              label={l(
+                "Include a private WireGuard identity",
+                "同时分配 WireGuard 私网身份",
+              )}
+            >
+              <Switch
+                disabled={!!edit?.row?.pair}
+                data-testid="device-private"
+              />
+            </Form.Item>
+          )}
+          {canPair && paired && (
+            <>
+              <Form.Item name="ip" label={l("Private IP", "私网 IP")}>
+                <Input
+                  disabled={!!edit?.row?.pair}
+                  placeholder={l(
+                    "Automatic · 10.77.0.2–254",
+                    "自动分配 · 10.77.0.2–254",
+                  )}
+                />
+              </Form.Item>
+              <Form.Item
+                name="via_proxy"
+                valuePropName="checked"
+                label={l(
+                  "Reach gateway loopback through the proxy",
+                  "经代理连接网关回环地址",
+                )}
+              >
+                <Switch />
+              </Form.Item>
+              <Flex gap={12}>
+                {["tcp", "udp"].map((key) => (
+                  <Form.Item
+                    key={key}
+                    name={key}
+                    style={{ flex: 1 }}
+                    label={
+                      l("Local service ports", "本机服务端口") +
+                      " · " +
+                      key.toUpperCase()
+                    }
+                    rules={[
+                      {
+                        validator: async (_, value) => {
+                          const list = ports(value);
+                          if (
+                            (value?.trim() &&
+                              !/^\s*\d+\s*(,\s*\d+\s*)*$/.test(value)) ||
+                            list.some(
+                              (port) =>
+                                !Number.isInteger(port) ||
+                                port < 1 ||
+                                port > 65535,
+                            ) ||
+                            list.length !== new Set(list).size
+                          ) {
+                            throw new Error(
+                              l(
+                                "Enter unique ports from 1 to 65535",
+                                "请输入不重复的 1 到 65535 端口号",
+                              ),
+                            );
+                          }
+                        },
+                      },
+                    ]}
+                  >
+                    <Input
+                      placeholder={key === "tcp" ? "7455, 8080" : "5353"}
+                    />
+                  </Form.Item>
+                ))}
+              </Flex>
+              <Alert
+                showIcon
+                type="info"
+                title={l(
+                  "Leave ports blank for a client-only device. Grant access separately in Private Network. Reimport the profile after changing these ports.",
+                  "只访问其他设备时，端口留空。在私网管理中另行授权。修改本机端口后需重新导入配置。",
+                )}
+              />
+            </>
+          )}
           <Typography.Text type="secondary">
             {l(
               "Only active listeners are available. Your phone connects directly by default and uses this exit for matching sites.",
@@ -782,17 +974,30 @@ export default function Devices({ nodes }: { nodes: string[] }) {
         onCancel={() => setBinding(undefined)}
         onOk={() => {
           if (!binding) return;
-          void mutate(bindingId
-            ? { action: "bind_private", id: binding.row.id, private_id: bindingId }
-            : { action: "unbind_private", id: binding.row.id }, binding.revision);
+          void mutate(
+            bindingId
+              ? {
+                  action: "bind_private",
+                  id: binding.row.id,
+                  private_id: bindingId,
+                }
+              : { action: "unbind_private", id: binding.row.id },
+            binding.revision,
+          );
         }}
-        okButtonProps={{ disabled: bindingId === (binding?.row.private_device_id ?? undefined) }}
+        okButtonProps={{
+          disabled: bindingId === (binding?.row.private_device_id ?? undefined),
+        }}
       >
         <Flex vertical gap={12}>
-          <Alert showIcon type="info" title={l(
-            "This links an authenticated proxy credential to a private device. It does not grant any port permission; the private network ACL and gateway still govern access. Changing it disconnects existing authenticated sessions.",
-            "这会显式关联代理账号和私有设备身份，不会授予任何端口权限；实际访问由私网 ACL 和网关决定。变更会断开当前认证会话。"
-          )} />
+          <Alert
+            showIcon
+            type="info"
+            title={l(
+              "This links an authenticated proxy credential to a private device. It does not grant any port permission; the private network ACL and gateway still govern access. Changing it disconnects existing authenticated sessions.",
+              "这会显式关联代理账号和私有设备身份，不会授予任何端口权限；实际访问由私网 ACL 和网关决定。变更会断开当前认证会话。",
+            )}
+          />
           <Select
             aria-label={l("Canonical private device", "私网设备")}
             allowClear

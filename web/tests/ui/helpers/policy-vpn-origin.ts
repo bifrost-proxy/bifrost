@@ -12,11 +12,14 @@ export async function closeActiveDrawer(page: Page) {
   await expect(page.locator(".ant-drawer-body:visible")).toHaveCount(0);
 }
 
-export async function openBuiltFrontendVpnOrigin(page: Page): Promise<{
+export async function openBuiltFrontendVpnOrigin(
+  page: Page,
+  privateNetwork = false,
+): Promise<{
   origin: string;
   close: () => Promise<void>;
 }> {
-  if (process.env.BIFROST_UI_TEST_VPN === "1") {
+  if (!privateNetwork && process.env.BIFROST_UI_TEST_VPN === "1") {
     return { origin: "", close: async () => {} };
   }
 
@@ -86,6 +89,13 @@ export async function openBuiltFrontendVpnOrigin(page: Page): Promise<{
       cwd: repoRoot,
       env: {
         ...process.env,
+        ...(privateNetwork
+          ? {
+              BIFROST_WIREGUARD_PRIVATE_NETWORK_ACL: JSON.stringify({
+                rules: [],
+              }),
+            }
+          : {}),
         BIFROST_DATA_DIR: dataDir,
         BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT: "1",
         BIFROST_DISABLE_TRAY: "1",

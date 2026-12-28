@@ -21,7 +21,7 @@ import uuid
 import urllib.error
 import urllib.request
 
-from test_policy_devices import api, listeners, verify_file
+from test_policy_devices import api, listeners, verify_file, wait_for_listeners
 from test_sing_box_encrypted import (
     ROOT, HOST, bifrost, free_port, probe, read_exact, running, running_profile,
 )
@@ -535,7 +535,7 @@ def run(folder, binary, sb):
                          + f"\n{B_IP} host://{HOST}\n{A_IP} host://{HOST}\n")
         gateway = stack.enter_context(ExitStack())
         gateway.enter_context(diagnosed("Bifrost gateway", bifrost(folder, binary, admin, "--rules-file", str(rules), log_level="debug", **env)))
-        assert len(api(admin)["listeners"]) == 5
+        wait_for_listeners(admin)
         target = {
             "inbounds": [dict(type="socks", listen=HOST, listen_port=socks)],
             "endpoints": [receiver],
