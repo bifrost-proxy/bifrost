@@ -125,7 +125,13 @@ export interface Device {
   name: string;
   target: string;
   managed: boolean;
-  export_blocked: "requires_auto" | "missing_credentials" | "conflict" | null;
+  private_only?: boolean;
+  export_blocked:
+    | "requires_auto"
+    | "missing_credentials"
+    | "conflict"
+    | "private_only_export"
+    | null;
   enabled: boolean;
   available: boolean;
   private_endpoint_available?: boolean;

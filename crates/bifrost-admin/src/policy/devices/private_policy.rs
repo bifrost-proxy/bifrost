@@ -435,6 +435,7 @@ impl Center {
             // legacy seed, including an explicitly disabled strategy.
             if (seed.is_some()
                 || state.private_policy_snapshot.enabled
+                || !state.store.pairs.is_empty()
                 || !state.store.private_bindings.is_empty())
                 && !state.store.private_namespace_reserved
             {
@@ -448,7 +449,9 @@ impl Center {
             // Older account stores could have private bindings but no durable
             // marker. Persist the reservation before any listener starts:
             // deleting the last old binding must not reopen the host LAN.
-            if !state.store.private_namespace_reserved && !state.store.private_bindings.is_empty() {
+            if !state.store.private_namespace_reserved
+                && (!state.store.pairs.is_empty() || !state.store.private_bindings.is_empty())
+            {
                 let mut next = state.store.clone();
                 next.private_namespace_reserved = true;
                 return self.commit_private_policy(&mut state, next);

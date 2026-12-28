@@ -13,10 +13,11 @@ fn parse(args: &str) -> DeviceCommand {
 }
 
 fn snapshot() -> Value {
-    json!({"revision":7,"created_id":"a","listeners":[{"protocol":"tuic","host":"gateway.test"}],"rows":[
+    json!({"revision":7,"created_id":"a","listeners":[{"protocol":"tuic","host":"gateway.test"},{"protocol":"wireguard","host":"192.168.1.5"}],"rows":[
         {"managed":true,"id":"a","name":"phone","protocol":"tuic","target":"auto","pair":{"id":"aa","network":{"tcp":[22]}}},
         {"managed":true,"id":"aa","protocol":"wireguard","name":"phone","owner_id":"a"},
         {"managed":true,"id":"b","name":"studio","protocol":"wireguard"},
+        {"managed":true,"id":"c","name":"lan","protocol":"wireguard","private_only":true},
         {"managed":false,"name":"startup"}
     ]})
 }
@@ -24,9 +25,10 @@ fn snapshot() -> Value {
 #[test]
 fn device_selector_and_options() {
     let mut data = snapshot();
-    assert_eq!(devices(&data).unwrap().len(), 2);
+    assert_eq!(devices(&data).unwrap().len(), 3);
     assert!(resolve(&data, "startup").is_err());
     assert_eq!(identity(&data, "phone").unwrap(), "aa");
+    assert_eq!(identity(&data, "aa").unwrap(), "aa");
     data["rows"][2]["name"] = json!("phone");
     assert!(resolve(&data, "phone").is_err());
     assert_eq!(identity(&data, "b").unwrap(), "b");
@@ -87,7 +89,7 @@ fn device_client_round_trip() {
                     response = body.clone();
                 } else {
                     assert_eq!(body["revision"], 7);
-                    if body["action"] == "export" {
+                    if body["action"] == "export" || body["action"] == "export_private_wireguard" {
                         response = json!({"bpf":"AwEA"})
                     }
                 }
@@ -153,8 +155,40 @@ fn device_client_round_trip() {
     };
     assert!(run(export(), port).is_err());
     assert_eq!(std::fs::read(&path).unwrap(), [3, 1, 0]);
+    // Missing parent directory is rejected before creating a device.
+    let missing_dir_out = dir.path().join("missing-dir").join("phone.bpf");
+    assert!(run(
+        DeviceCommand::Add {
+            name: "phone".into(),
+            protocol: "hysteria2".into(),
+            target: "auto".into(),
+            network: NetworkArgs {
+                private: false,
+                ip: None,
+                via_proxy: false,
+                direct: false,
+                listen_tcp: None,
+                listen_udp: None,
+            },
+            host: None,
+            export: Some(missing_dir_out),
+        },
+        port,
+    )
+    .is_err());
     std::fs::remove_file(&path).unwrap();
     run(export(), port).unwrap();
+    let private_out = dir.path().join("lan.bpf");
+    run(
+        DeviceCommand::Export {
+            device: "lan".into(),
+            output: private_out.clone(),
+            host: None,
+        },
+        port,
+    )
+    .unwrap();
+    assert_eq!(std::fs::read(&private_out).unwrap(), [3, 1, 0]);
     drop(std::net::TcpStream::connect(("127.0.0.1", port)).unwrap());
     let writes = server.join().unwrap();
     assert_eq!(
@@ -169,5 +203,7 @@ fn device_client_round_trip() {
     assert_eq!(writes[7]["rules"].as_array().unwrap().len(), 1);
     assert_eq!(writes[8]["action"], "delete");
     assert_eq!(writes[10]["host"], "gateway.test");
-    assert_eq!(writes.last().unwrap()["host"], "custom.test");
+    assert_eq!(writes[11]["host"], "custom.test");
+    assert_eq!(writes[12]["action"], "export_private_wireguard");
+    assert_eq!(writes[12]["host"], "192.168.1.5");
 }

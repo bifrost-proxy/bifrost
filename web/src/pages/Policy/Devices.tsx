@@ -767,12 +767,17 @@ export default function Devices({ nodes }: { nodes: string[] }) {
                   title={
                     r.export_blocked === "conflict"
                       ? l("Duplicate account ID", "账号 ID 冲突")
-                      : r.private_endpoint_available && !r.available
+                      : r.export_blocked === "private_only_export"
                         ? l(
-                            "Use a mixed profile from a proxy account",
-                            "请从代理账号导出混合配置",
+                            "Private-only static WireGuard credential; use private-only export",
+                            "仅私网静态 WireGuard 凭据，请使用仅私网导出",
                           )
-                        : undefined
+                        : r.private_endpoint_available && !r.available
+                          ? l(
+                              "Use a mixed profile from a proxy account",
+                              "请从代理账号导出混合配置",
+                            )
+                          : undefined
                   }
                   icon={<QrcodeOutlined />}
                   onClick={() => setShare({ row: r, revision: data!.revision })}
@@ -949,7 +954,7 @@ export default function Devices({ nodes }: { nodes: string[] }) {
             label={l("Server exit", "服务器出口")}
             rules={[{ required: true }]}
           >
-            <Select options={exits} />
+            <Select disabled={!!edit?.row?.private_only} options={exits} />
           </Form.Item>
           {protocol !== "wireguard" &&
             privateEnabled &&

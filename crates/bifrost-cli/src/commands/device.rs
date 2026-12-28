@@ -173,6 +173,17 @@ fn resolve<'a>(data: &'a Value, selector: &str) -> Result<&'a Value> {
 }
 
 fn identity(data: &Value, selector: &str) -> Result<String> {
+    if let Some(peer) = data["rows"]
+        .as_array()
+        .and_then(|rows| {
+            rows.iter().find(|r| {
+                r["managed"] == true && r["protocol"] == "wireguard" && r["id"] == selector
+            })
+        })
+        .and_then(|r| r["id"].as_str())
+    {
+        return Ok(peer.to_owned());
+    }
     let row = resolve(data, selector)?;
     let id = if row["protocol"] == "wireguard" {
         &row["id"]
@@ -241,6 +252,20 @@ fn grant(client: &PortApiClient, data: &Value, g: Grant, allow: bool) -> Result<
     client.post_json(POLICY,&json!({"revision":current["revision"],"enabled":current["enabled"],"rules":rules,"groups":groups}))
 }
 
+fn check_output_path(path: &Path) -> Result<&Path> {
+    if path.symlink_metadata().is_ok() {
+        return Err(Config("Output already exists".into()));
+    }
+    let parent = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if !parent.is_dir() {
+        return Err(Config("Output directory does not exist".into()));
+    }
+    Ok(parent)
+}
+
 fn export(
     client: &PortApiClient,
     data: &Value,
@@ -248,6 +273,7 @@ fn export(
     host: Option<String>,
     path: &Path,
 ) -> Result<Value> {
+    let parent = check_output_path(path)?;
     let host = host
         .or_else(|| {
             data["listeners"]
@@ -259,16 +285,21 @@ fn export(
         })
         .filter(|h| !h.is_empty())
         .ok_or_else(|| Config("Specify the gateway with --host".into()))?;
+    let action = if row["private_only"] == true {
+        "export_private_wireguard"
+    } else {
+        "export"
+    };
     let response: Value = client.post_json(
         DEVICES,
-        &json!({"revision":data["revision"],"action":"export","id":row["id"],"host":host}),
+        &json!({"revision":data["revision"],"action":action,"id":row["id"],"host":host}),
     )?;
     let bytes = STANDARD
         .decode(response["bpf"].as_str().unwrap_or_default())
         .ok()
         .filter(|b| b.starts_with(&[3, 1]))
         .ok_or_else(|| Config("Invalid BPF response".into()))?;
-    let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
     file.write_all(&bytes)?;
     file.as_file().sync_all()?;
     file.persist_noclobber(path).map_err(|e| e.error)?;
@@ -296,8 +327,8 @@ fn execute(action: DeviceCommand, client: &PortApiClient) -> Result<Value> {
             export: path,
             host,
         } => {
-            if path.as_ref().is_some_and(|p| p.exists()) {
-                return Err(Config("Output already exists".into()));
+            if let Some(p) = path.as_ref() {
+                check_output_path(p)?;
             }
             let next = post(
                 json!({"action":"create","name":name,"protocol":protocol,"target":target,"network":network.settings(&Value::Null)?}),

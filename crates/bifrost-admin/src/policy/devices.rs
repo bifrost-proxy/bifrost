@@ -412,6 +412,7 @@ impl Devices {
                             .is_none_or(|p| p.valid_persisted()) =>
                 {
                     if store.private_namespace_reserved
+                        || !store.pairs.is_empty()
                         || !store.private_bindings.is_empty()
                         || store
                             .private_network_policy
@@ -472,6 +473,7 @@ impl Devices {
             && (!self.private_policy_runtime()
                 || state.store.private_namespace_reserved
                 || state.private_policy_snapshot.enabled
+                || !state.store.pairs.is_empty()
                 || !state.store.private_bindings.is_empty())
         {
             self.reserve_private_network();
@@ -545,6 +547,7 @@ impl Devices {
             if protocol == "tuic"
                 && row.protocol == "wireguard"
                 && !row.private_only
+                && !state.store.is_paired_peer(id)
                 && state
                     .listeners
                     .get("wireguard")
@@ -1167,8 +1170,12 @@ impl Center {
                 if let Some(pair) = next.pairs.get(&id) {
                     if !state.private_policy_snapshot.enabled
                         || !self.devices.private_policy_runtime()
+                        || !state.store.private_namespace_reserved
                     {
                         return Err("Private network policy is disabled".into());
+                    }
+                    if r.target == "deny" {
+                        return Err("Device unavailable".into());
                     }
                     let peer = &next.rows[&pair.id];
                     let wg = state
@@ -1221,7 +1228,10 @@ impl Center {
             }
         };
         if let Some(network) = configure {
-            if !state.private_policy_snapshot.enabled || !self.devices.private_policy_runtime() {
+            if !state.private_policy_snapshot.enabled
+                || !self.devices.private_policy_runtime()
+                || !state.store.private_namespace_reserved
+            {
                 return Err("Enable private networking before pairing devices".into());
             }
             refresh |= !next.pairs.contains_key(&id);
@@ -1241,7 +1251,7 @@ impl Center {
             if rotate {
                 let listener = state.account_listener("wireguard")?;
                 peer.secret = listener.generate();
-                peer.feed_secret = Some(listener.generate());
+                peer.feed_secret = None;
             }
         }
         if !next.valid_private_only() || !next.valid_pairs() {
@@ -1300,18 +1310,21 @@ impl Center {
                 previous.revoked.send_replace(true);
             }
         }
-        if next.private_network_policy != state.store.private_network_policy {
-            let policy = next.private_network_policy.clone().unwrap();
-            self.devices
-                .private_policy_changes
-                .send_replace(policy.revision);
-            state.private_policy_snapshot = Arc::new(policy);
-        }
+        let next_policy_revision =
+            (next.private_network_policy != state.store.private_network_policy).then(|| {
+                let policy = next.private_network_policy.clone().unwrap();
+                let revision = policy.revision;
+                state.private_policy_snapshot = Arc::new(policy);
+                revision
+            });
         if next.private_namespace_reserved {
             self.devices.reserve_private_network();
         }
         state.store = next;
         self.devices.changes.send_replace(state.store.revision);
+        if let Some(revision) = next_policy_revision {
+            self.devices.private_policy_changes.send_replace(revision);
+        }
         let mut result = state.list(doc);
         result["private_ha_mode"] = json!(self.devices.private_ha_mode());
         if creating {

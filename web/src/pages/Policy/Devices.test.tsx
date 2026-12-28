@@ -175,6 +175,46 @@ describe.each(["light", "dark"] as const)("Policy Devices (%s)", (appearance) =>
     },
   );
 
+  it("shows private-only export hint and keeps private-only scope immutable on edit", async () => {
+    devicesMock.mockResolvedValue({
+      ...baseAccounts,
+      rows: [
+        {
+          id: "priv-wg-1",
+          protocol: "wireguard",
+          name: "LAN peer",
+          target: "auto",
+          managed: true,
+          private_only: true,
+          export_blocked: "private_only_export",
+          enabled: true,
+          available: false,
+          private_endpoint_available: true,
+          online: false,
+          last: null,
+          ip: null,
+          up: 0,
+          down: 0,
+          private_ip: "10.77.0.4",
+        },
+      ],
+    });
+    await renderDevices();
+    const qrButton = Array.from(document.querySelectorAll("button")).find(
+      (b) => b.textContent?.includes("QR & files"),
+    );
+    expect(qrButton?.disabled).toBe(true);
+    expect(qrButton?.getAttribute("title")).toContain("Private-only");
+    const editButton = Array.from(document.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Edit",
+    );
+    expect(editButton).toBeTruthy();
+    await act(async () => editButton!.click());
+    expect(
+      document.querySelector<HTMLInputElement>("#target")?.disabled,
+    ).toBe(true);
+  });
+
   it("auto-generates QR profile with default LAN IP and switches candidate IPs", async () => {
     devicesMock.mockResolvedValue(baseAccounts);
     exportDeviceMock.mockResolvedValue(sampleProfile);

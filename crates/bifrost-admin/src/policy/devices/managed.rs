@@ -28,19 +28,34 @@ impl Store {
             .map(|(owner, _)| owner)
     }
 
+    pub(super) fn is_paired_peer(&self, id: &str) -> bool {
+        self.owner(id).is_some()
+    }
+
     pub(super) fn valid_pairs(&self) -> bool {
         let mut ids = std::collections::HashSet::new();
         self.pairs.iter().all(|(id, pair)| {
             let (Some(proxy), Some(peer)) = (self.rows.get(id), self.rows.get(&pair.id)) else {
                 return false;
             };
+            let Some(IpAddr::V4(ip)) = peer.address else {
+                return false;
+            };
             ids.insert(&pair.id)
                 && proxy.protocol != "wireguard"
+                && !proxy.private_only
                 && peer.protocol == "wireguard"
                 && !peer.private_only
                 && proxy.enabled == peer.enabled
-                && peer.address.is_some()
+                && ip.octets()[..3] == [10, 77, 0]
+                && (2..=254).contains(&ip.octets()[3])
                 && peer.address == pair.network.ip
+                && self
+                    .rows
+                    .values()
+                    .filter(|r| r.address == peer.address)
+                    .count()
+                    == 1
                 && private_policy::valid_ports(&pair.network.tcp, &pair.network.udp, false)
                 && !self.private_bindings.contains_key(id)
                 && !self.private_bindings.values().any(|v| v == &pair.id)
@@ -61,7 +76,9 @@ impl Store {
             if let Some(pair) = self.pairs.get(id) {
                 row["pair"] = json!(pair);
                 row["private_ip"] = json!(pair.network.ip);
-                row["wireguard_status"] = json!(accounts[&pair.id].wireguard_status());
+                if let Some(account) = accounts.get(&pair.id) {
+                    row["wireguard_status"] = json!(account.wireguard_status());
+                }
             } else if let Some(owner) = owners.get(id) {
                 row["owner_id"] = json!(owner);
             }
@@ -137,7 +154,7 @@ impl Store {
                 target: "auto".into(),
                 enabled: proxy.enabled,
                 secret: listener.generate(),
-                feed_secret: Some(listener.generate()),
+                feed_secret: None,
                 address: network.ip,
                 private_only: false,
             },

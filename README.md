@@ -114,6 +114,7 @@ ASR Daily Agent 支持把日报拆成独立研究问题，由明确配置的 Cod
 - 高性能代理内核：基于 Tokio + Hyper，支持高并发与连接复用
 - 多协议支持：HTTP/1.1、HTTP/2、HTTP/3、HTTPS、SOCKS5、Shadowsocks（TCP/UDP）、Trojan（TCP/UDP）、[Hysteria 2、TUIC v5、WireGuard 入口](docs/rules/proxy-setup.md)（TCP/UDP）、WebSocket、SSE、gRPC
 - Hysteria 2 可选[同端口 HTTP/3 静态页面](docs/rules/proxy-setup.md#hy2-http3)。在[协议监听](docs/rules/policy-center.md)中按需检查 Hysteria 2 和 TUIC 的本机握手、认证与 TCP/UDP 回包。
+- 设备与私网管理：通过 [`bifrost device`](docs/cli.md#设备管理) CLI 或[策略中心「设备与账号」](docs/rules/policy-center.md)统一管理代理与 WireGuard 配对设备、一键导出原生 sing-box `.bpf` 配置，并按方向热更新私网端口 ACL。
 - [分流与恢复](docs/rules/routing.md)支持订阅离线重启、热更新保留自动出口及 WebSocket 分流。
 - TLS 拦截能力：支持 CA 证书生成、按域名动态签发证书、按规则选择拦截/透传，并可对单条上游 HTTPS 规则显式允许不安全证书
 - 规则引擎：支持路由、请求/响应改写、注入、延迟、限速、Mock、脚本处理

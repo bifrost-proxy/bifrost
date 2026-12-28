@@ -1843,9 +1843,110 @@ fn managed_device_lifecycle() {
     )
     .is_err());
     assert!(apply(&c, create(json!({"ip":"10.77.0.4"}))).is_err());
+    // Paired WireGuard peers never mint or expose rules-only TUIC credentials.
+    c.devices.attach(
+        "tuic",
+        8444,
+        Endpoint::Tls {
+            name: "vpn.test".into(),
+            ca: "certificate".into(),
+        },
+        vec![],
+    );
+    assert!(c.devices.accounts("tuic").is_empty());
     let reopened = open();
     let state = reopened.devices.state.read();
     assert!(state.accounts[static_id.as_str().unwrap()].private_only());
     assert!(!state.accounts[other.as_str().unwrap()].private_only());
+    assert!(state.store.rows[other.as_str().unwrap()]
+        .feed_secret
+        .is_none());
     assert!(state.store.valid_pairs());
+    drop(state);
+
+    // Paired export rejects a denied proxy target and unreserved namespace.
+    let other_owner = second["id"].as_str().unwrap().to_owned();
+    {
+        let mut s = reopened.devices.state.write();
+        s.store.rows.get_mut(&other_owner).unwrap().target = "deny".into();
+    }
+    assert_eq!(
+        apply(
+            &reopened,
+            json!({"action":"export","id":other_owner,"host":"vpn.test"})
+        )
+        .unwrap_err(),
+        "Device unavailable"
+    );
+    {
+        let mut s = reopened.devices.state.write();
+        s.store.rows.get_mut(&other_owner).unwrap().target = "auto".into();
+        s.store.private_namespace_reserved = false;
+    }
+    assert_eq!(
+        apply(
+            &reopened,
+            json!({"action":"export","id":other_owner,"host":"vpn.test"})
+        )
+        .unwrap_err(),
+        "Private network policy is disabled"
+    );
+    assert_eq!(
+        apply(&reopened, create(json!({}))).unwrap_err(),
+        "Enable private networking before pairing devices"
+    );
+    assert!(reopened.devices.private_network_reserved());
+}
+
+#[test]
+fn valid_pairs_rejects_out_of_pool_or_duplicate_addresses_and_reserves_namespace() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = "00000000-0000-0000-0000-000000000011";
+    let peer = "00000000-0000-0000-0000-000000000012";
+    let extra = "00000000-0000-0000-0000-000000000013";
+    for (peer_ip, duplicate) in [
+        (None, false),
+        (Some("192.0.2.10"), false),
+        (Some("10.77.0.9"), true),
+    ] {
+        let mut rows = json!({
+            (owner): {"protocol":"hysteria2","name":"A","target":"auto","enabled":true,"secret":"s1","feed_secret":null,"address":null},
+            (peer): {"protocol":"wireguard","name":"A","target":"auto","enabled":true,"secret":"s2","feed_secret":null,"address":peer_ip},
+        });
+        if duplicate {
+            rows[extra] = json!({"protocol":"wireguard","name":"B","target":"auto","enabled":true,"secret":"s3","feed_secret":null,"address":peer_ip});
+        }
+        let store = json!({
+            "revision": 1,
+            "rows": rows,
+            "pairs": {(owner): {"id": peer, "network": {"ip": peer_ip, "via_proxy": false, "tcp": [], "udp": []}}}
+        });
+        std::fs::write(
+            dir.path().join("devices.json"),
+            serde_json::to_vec(&store).unwrap(),
+        )
+        .unwrap();
+        let center = Center::open(dir.path());
+        assert!(center.devices.state.read().broken);
+    }
+
+    // Valid persisted pair without durable marker still reserves on open and migrates on seed.
+    let valid = json!({
+        "revision": 1,
+        "rows": {
+            (owner): {"protocol":"hysteria2","name":"A","target":"auto","enabled":true,"secret":"s1","feed_secret":null,"address":null},
+            (peer): {"protocol":"wireguard","name":"A","target":"auto","enabled":true,"secret":"s2","feed_secret":null,"address":"10.77.0.9"},
+        },
+        "pairs": {(owner): {"id": peer, "network": {"ip": "10.77.0.9", "via_proxy": false, "tcp": [], "udp": []}}}
+    });
+    std::fs::write(
+        dir.path().join("devices.json"),
+        serde_json::to_vec(&valid).unwrap(),
+    )
+    .unwrap();
+    let center = Center::open(dir.path());
+    assert!(!center.devices.state.read().broken);
+    assert!(center.devices.private_network_reserved());
+    center.seed_private_network_policy(None, false).unwrap();
+    assert!(center.devices.state.read().store.private_namespace_reserved);
 }
