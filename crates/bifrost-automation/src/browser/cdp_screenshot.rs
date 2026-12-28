@@ -23,41 +23,6 @@ pub(crate) struct BrowserScreenshotOptions {
     pub clip_scale: Option<f64>,
 }
 
-fn parse_region_value(raw: &Value) -> Result<Option<CaptureRegion>> {
-    if raw.is_null() {
-        return Ok(None);
-    }
-    if let Some(s) = raw.as_str() {
-        let trimmed = s.trim();
-        if trimmed.is_empty() {
-            return Ok(None);
-        }
-        return Ok(Some(CaptureRegion::parse_csv(trimmed)?));
-    }
-    if let Some(obj) = raw.as_object() {
-        let get = |k: &str| {
-            obj.get(k).and_then(Value::as_f64).ok_or_else(|| {
-                AutomationError::InvalidArgument(format!(
-                    "screenshot 'region.{k}' must be a finite number"
-                ))
-            })
-        };
-        return Ok(Some(
-            CaptureRegion {
-                x: get("x")?,
-                y: get("y")?,
-                width: get("width")?,
-                height: get("height")?,
-            }
-            .validate()?,
-        ));
-    }
-    Err(AutomationError::InvalidArgument(
-        "screenshot 'region'/'clip' must be an object {x, y, width, height} or 'x,y,width,height' string"
-            .to_string(),
-    ))
-}
-
 pub(crate) fn parse_browser_screenshot_options(args: &Value) -> Result<BrowserScreenshotOptions> {
     let full_page = args
         .get("full_page")
@@ -69,10 +34,7 @@ pub(crate) fn parse_browser_screenshot_options(args: &Value) -> Result<BrowserSc
         .get("region")
         .or_else(|| args.get("clip"))
         .or_else(|| args.get("crop"));
-    let region = match region_raw {
-        Some(raw) => parse_region_value(raw)?,
-        None => None,
-    };
+    let region = crate::computer::parse_region_value(region_raw)?;
 
     let clip_scale = match args
         .get("clip")
@@ -136,16 +98,10 @@ pub(crate) fn build_capture_screenshot_params(
         } else {
             scroll_y + reg.y
         };
-        let scale = if let Some(mw) = opts.max_width {
-            let raw_w = reg.width * dpr;
-            if raw_w > mw as f64 {
-                (mw as f64) / raw_w
-            } else {
-                1.0
-            }
-        } else {
-            opts.clip_scale.unwrap_or(1.0)
-        };
+        let mut scale = opts.clip_scale.unwrap_or(1.0);
+        if let Some(mw) = opts.max_width {
+            scale = scale.min(mw as f64 / (reg.width * dpr));
+        }
         let mut params = json!({
             "format": "png",
             "clip": {
@@ -318,7 +274,16 @@ pub(crate) fn build_browser_screenshot_output(
         region: opts.region,
         clip: opts.region,
         max_width: opts.max_width,
-        coordinate_space: Some("css_viewport".to_string()),
+        scroll_x: viewport.map(|v| v.scroll_x),
+        scroll_y: viewport.map(|v| v.scroll_y),
+        coordinate_space: Some(
+            if opts.full_page {
+                "css_document"
+            } else {
+                "css_viewport"
+            }
+            .to_string(),
+        ),
         ..Default::default()
     }
 }
@@ -329,6 +294,13 @@ impl CdpSession {
         opts: &BrowserScreenshotOptions,
     ) -> Result<ScreenshotOutput> {
         let viewport = self.read_viewport_metrics_full().await;
+        if viewport.is_none()
+            && ((!opts.full_page && opts.region.is_some()) || opts.max_width.is_some())
+        {
+            return Err(AutomationError::BrowserCdp(
+                "viewport metrics required to position or scale screenshot".into(),
+            ));
+        }
         let (params, applied_scale, full_page_doc_dims) =
             build_capture_screenshot_params(opts, viewport);
         let res = self.send_command("Page.captureScreenshot", params).await?;
@@ -525,6 +497,17 @@ mod tests {
         assert_eq!(p1["clip"]["y"], 100.0);
         assert!((s1 - 0.6).abs() < 1e-6);
         assert_eq!(p1["captureBeyondViewport"], true);
+        let out = build_browser_screenshot_output(
+            "",
+            Some((600, 480)),
+            Some(vp),
+            &opts_reg_scaled,
+            s1,
+            d1,
+        );
+        let frame = crate::computer::ScreenshotFrame::from_output(&out).unwrap();
+        assert_eq!(frame.map_image_point(60., 120.), (90., 180.));
+        assert_eq!(out.coordinate_space.as_deref(), Some("css_document"));
         // When PNG dims are missing, scale falls back to dpr * applied_scale
         let out_no_dims =
             build_browser_screenshot_output("bad", None, Some(vp), &opts_reg_scaled, s1, d1);
@@ -544,6 +527,11 @@ mod tests {
         };
         let (p2, s2, _) = build_capture_screenshot_params(&opts_clip_scale, Some(vp));
         assert_eq!(s2, 0.5);
+        let limited = BrowserScreenshotOptions {
+            max_width: Some(600),
+            ..opts_clip_scale.clone()
+        };
+        assert_eq!(build_capture_screenshot_params(&limited, Some(vp)).1, 0.5);
         assert_eq!(p2["captureBeyondViewport"], true);
 
         // Viewport and full_page without PNG dims or without viewport metrics

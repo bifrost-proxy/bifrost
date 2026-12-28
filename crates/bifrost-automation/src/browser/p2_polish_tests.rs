@@ -750,6 +750,8 @@ async fn browser_screenshot_aligns_scaling_and_cropping_metadata_across_cdp_and_
         )
         .await
         .unwrap();
+    assert_eq!(full_scaled["coordinate_space"], "css_document");
+    assert_eq!(full_scaled["scroll_y"], 120.0);
     assert_eq!(full_scaled["image_width"], 1920);
     assert_eq!(full_scaled["image_height"], 4800);
     assert_eq!(full_scaled["logical_width"], 1440.0);

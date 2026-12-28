@@ -9,6 +9,7 @@ pub mod helper_protocol;
 #[cfg(any(target_os = "macos", test))]
 mod helper_recovery;
 mod image_meta;
+pub(crate) use image_meta::parse_region_value;
 #[cfg(target_os = "macos")]
 mod macos;
 pub(crate) mod macos_capture;
@@ -1441,12 +1442,19 @@ impl ComputerService {
         let all_displays = opt_bool(args, "all_displays").unwrap_or(false);
         let format = ScreenshotFormat::parse(opt_str(args, "format"))?;
         let region = parse_capture_region(args)?;
-        let requested_max_width = opt_u64(args, "max_width").map(|v| v as u32);
+        let requested_max_width = opt_u64(args, "max_width").map(|v| v.min(u32::MAX as u64) as u32);
         let max_width = effective_screenshot_max_width(
             requested_max_width,
             cfg.max_screenshot_width,
             all_displays,
         );
+        // Apply the output budget only once, after cropping the redacted native frame.
+        let capture_width = if region.is_some() { 0 } else { max_width };
+        let capture_format = if region.is_some() {
+            ScreenshotFormat::Png
+        } else {
+            format
+        };
         let app_target = opt_str(args, "app")
             .map(str::trim)
             .filter(|s| !s.is_empty());
@@ -1501,8 +1509,8 @@ impl ComputerService {
                     bundle_id: bundle_target.map(str::to_string),
                     display_index,
                     all_displays,
-                    format,
-                    max_width: Some(max_width),
+                    format: capture_format,
+                    max_width: Some(capture_width),
                     blocked_window_ids: blocked.clone(),
                     blocked_apps: cfg.blocked_apps.clone(),
                     strict_app_window,
@@ -1526,8 +1534,8 @@ impl ComputerService {
                 wid,
                 display_index,
                 all_displays,
-                format,
-                max_width,
+                capture_format,
+                capture_width,
                 &blocked,
                 &cfg.blocked_apps,
             )?,
@@ -1538,8 +1546,11 @@ impl ComputerService {
         if shot.app.is_none() {
             shot.app = resolved_window.map(|w| w.app.clone());
         }
+        shot.max_width = Some(max_width);
+        shot.viewport_width = shot.logical_width;
+        shot.viewport_height = shot.logical_height;
         if let Some(reg) = region {
-            shot = crop_screenshot_output(shot, reg, format)?;
+            shot = crop_screenshot_output(shot, reg, format, max_width)?;
         }
         if shot.image_width.is_none() {
             shot.image_width = shot.width;
