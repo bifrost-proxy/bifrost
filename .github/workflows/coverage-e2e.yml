@@ -45,8 +45,7 @@ jobs:
       - name: Install full E2E dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends ffmpeg ripgrep
-          ffmpeg -version
+          sudo apt-get install --yes --no-install-recommends ripgrep
           rg --version
       - uses: dtolnay/rust-toolchain@stable
         with:

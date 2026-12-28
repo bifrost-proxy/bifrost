@@ -2,7 +2,7 @@
 
 ## 背景
 
-Bifrost 是一个多 crate workspace（bifrost-core / bifrost-proxy / bifrost-admin / bifrost-cli / bifrost-tls / bifrost-storage / bifrost-sync / bifrost-e2e / bifrost-asr / bifrost-script / bifrost-power / bifrost-device / bifrost-command / skills / agent 等）。为持续把测试覆盖率驱动到 90%，需要一套跨平台、可门禁、可 ratchet 的覆盖率体系：单元测试和集成测试合并统计；E2E 覆盖 被测二进制而非测试框架；CI 每次 push/PR 强制阈值，防止回退；本地一条命令跑同一路径便于开发者补齐 gap。
+Bifrost 是一个多 crate workspace（bifrost-core / bifrost-proxy / bifrost-admin / bifrost-cli / bifrost-tls / bifrost-storage / bifrost-sync / bifrost-e2e / bifrost-script / bifrost-power / bifrost-device / bifrost-command / skills / agent 等）。为持续把测试覆盖率驱动到 90%，需要一套跨平台、可门禁、可 ratchet 的覆盖率体系：单元测试和集成测试合并统计；E2E 覆盖 被测二进制而非测试框架；CI 每次 push/PR 强制阈值，防止回退；本地一条命令跑同一路径便于开发者补齐 gap。
 
 ## 用户目标验证清单
 
@@ -17,7 +17,7 @@ Bifrost 是一个多 crate workspace（bifrost-core / bifrost-proxy / bifrost-ad
 - CI `.github/workflows/ci.yml` `coverage` job：`taiki-e/install-action@cargo-llvm-cov` 装工具 → 跑 `coverage-all.sh --json --lcov --gate --gaps` → `coverage-gate.py … --markdown --no-gate` 写 `$GITHUB_STEP_SUMMARY` → 上传 `coverage-report-linux` artifact（`coverage.json` + `lcov.info`，7 天）。
 - `scripts/ci/local-ci.sh --coverage` 已落地：`RUN_COVERAGE=1`；`--coverage-gate` 走 `coverage-all.sh --text --fail-under $COVERAGE_FAIL_UNDER`，`--coverage-html` 走 `coverage.sh --html --open`。
 - 忽略规则：`.cargo/registry`、`rustc/`、`crates/bifrost-e2e/`（E2E 覆盖率中只关注被测代码，测试框架自身不算）。
-- Ratchet 支持 `macos_min` 覆盖平台差异（bifrost-tls / bifrost-core / bifrost-power / bifrost-asr 均已配置），Linux CI 用 `min`，macOS 本地用 `macos_min`。
+- Ratchet 支持 `macos_min` 覆盖平台差异（bifrost-tls / bifrost-core / bifrost-power 均已配置），Linux CI 用 `min`，macOS 本地用 `macos_min`。
 
 ### 必须不破坏
 
@@ -90,7 +90,6 @@ Bifrost 是一个多 crate workspace（bifrost-core / bifrost-proxy / bifrost-ad
 | bifrost-sync | 90.0 | — | reached 94.0% |
 | bifrost-power | 84.0 | 74.0 | Linux 84.5%；macOS IOKit acquire |
 | bifrost-device | 90.0 | — | reached 92.4%，ioreg / Configurator 走 macOS |
-| bifrost-asr | 94.0 | 91.0 | baseline 94.52% |
 | bifrost-script | 91.0 | — | baseline 91.42% |
 | skills | 90.0 | — | reached 95.4% |
 | bifrost-e2e | exempt | — | 测试框架不做自覆盖率；由 Rules/Shell/Runner 可执行契约门禁 |
@@ -192,7 +191,7 @@ bash scripts/ci/local-ci.sh --skip-e2e --coverage-html
 
 - 历史 wave 3-5 曾把 bifrost-proxy 59→64；当前阶段已通过 production metric 将其
   提升到 90%，其余未达标 crate 继续按 wave 上调；`workspace_min` 已从 55→65。
-- macOS 与 Linux 分线：新增 `macos_min`（bifrost-tls / bifrost-core / bifrost-power / bifrost-asr），承认 IOKit / keychain / system_proxy 平台差。
+- macOS 与 Linux 分线：新增 `macos_min`（bifrost-tls / bifrost-core / bifrost-power），承认 IOKit / keychain / system_proxy 平台差。
 - `enforce_ratchet_up` + `ratchet_slack = 5.0` 保留为未来"强制上调 floor"开关，默认关闭。
 
 ## 测试方案

@@ -22,7 +22,6 @@ editLink: false
 │   ├── bifrost-script/
 │   ├── bifrost-admin/
 │   ├── bifrost-cli/
-│   ├── bifrost-asr/
 │   ├── bifrost-device/
 │   ├── bifrost-power/
 │   ├── bifrost-e2e/
@@ -72,10 +71,6 @@ TLS 证书管理模块，负责 CA 证书生成、动态签发与缓存。
 ### `bifrost-cli`
 
 命令行工具，提供服务启动、规则管理、流量查询、配置维护等命令。
-
-### `bifrost-asr`
-
-本地语音识别与音频任务流水线，用于音频转写、任务进度管理与语音输入工作流。
 
 ### `bifrost-device`
 

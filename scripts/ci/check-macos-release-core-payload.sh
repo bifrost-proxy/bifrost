@@ -57,9 +57,9 @@ if ((payload_bytes > MAX_BYTES)); then
   exit 1
 fi
 
-forbidden_pattern='(^|/)(moss_joint_mlx|moss-joint-runtime)(/|$)|(^|/)model\.safetensors$|\.safetensors$|(^|/)moss_mlx_runner\.py$|(^|/)site-packages(/|$)|(^|/)MLX-AUDIO-LICENSE$|(^|/)MOSS-MLX-MODEL-NOTICE\.txt$'
+forbidden_pattern='\.safetensors$|(^|/)site-packages(/|$)'
 if grep -Ei "$forbidden_pattern" <<<"$payload_listing"; then
-  echo "macOS core payload contains an ASR asset that must be downloaded on demand" >&2
+  echo "macOS core payload contains bundled model weights or Python packages" >&2
   exit 1
 fi
 

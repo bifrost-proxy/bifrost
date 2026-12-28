@@ -682,25 +682,6 @@ SKIP_IN_CI_TESTS=(
   "test_desktop_open_requests_contract.sh"
   "test_desktop_sidecar_launchd_env_contract.sh"
   "test_desktop_service_ownership_lifecycle.sh"
-  # ASR/voice runtime tests may initialize local models, native audio stacks, or
-  # external model downloads. Keep all ASR capability validation local-only so
-  # CI never fails because a runtime dependency or model host is unavailable.
-  "test_asr_admin_csrf.sh"
-  "test_asr_daily_agent_template.sh"
-  "test_asr_diarization_cli.sh"
-  "test_asr_model_autonomy.sh"
-  "test_asr_platform_gating.sh"
-  "test_asr_speech_pipeline_orchestrator_real_service.sh"
-  "test_asr_task_append_during_run.sh"
-  "test_asr_task_cli.sh"
-  "test_asr_task_pause_resume.sh"
-  "test_asr_task_startup_recovery.sh"
-  "test_asr_task_tui.sh"
-  "test_asr_voiceprint_enroll_cli.sh"
-  "test_qwen3_asr_local_server.sh"
-  "test_qwen3_asr_runtime_guards.sh"
-  "test_voice_input_runtime.sh"
-  "test_voice_wake_actions.sh"
 )
 
 is_skipped_in_ci() {
@@ -797,17 +778,12 @@ shell_test_runs_serial_in_parallel_shell_job() {
     test_super_performance_mode.sh|\
     test_startup_listener_readiness_e2e.sh|\
     test_upgrade_tls_trust_e2e.sh|\
-    test_asr_model_autonomy.sh|\
-    test_asr_task_pause_resume.sh|\
     test_http3_e2e.sh|\
     test_im_gateway_long_reply_delivery_regression.sh|\
-    test_qwen3_asr_local_server.sh|\
-    test_qwen3_asr_runtime_guards.sh|\
     test_skill_creator_flow.sh|\
     test_sync_login_direct_e2e.sh|\
     test_sync_partial_rule_failure_e2e.sh|\
-    test_utf8_safe_preview_e2e.sh|\
-    test_voice_input_runtime.sh)
+    test_utf8_safe_preview_e2e.sh)
       return 0
       ;;
     *)
@@ -1322,18 +1298,13 @@ run_shell_tests_parallel() {
   # Cargo's shared target artifact lock while sibling tests compile. Keep them
   # serial so the timeout measures test work instead of lock contention.
   local CARGO_HEAVY_TESTS=(
-    "test_asr_model_autonomy.sh"
-    "test_asr_task_pause_resume.sh"
     "test_client_process_transport_attribution.sh"
     "test_http3_e2e.sh"
     "test_im_gateway_long_reply_delivery_regression.sh"
-    "test_qwen3_asr_local_server.sh"
-    "test_qwen3_asr_runtime_guards.sh"
     "test_skill_creator_flow.sh"
     "test_sync_login_direct_e2e.sh"
     "test_sync_partial_rule_failure_e2e.sh"
     "test_utf8_safe_preview_e2e.sh"
-    "test_voice_input_runtime.sh"
   )
 
   for script_name in "${shell_tests[@]}"; do

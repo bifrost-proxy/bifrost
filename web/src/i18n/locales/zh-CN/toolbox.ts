@@ -8,7 +8,7 @@ const zhCN: Record<keyof typeof en, string> = {
   "group.proxyDebug.title": "代理与调试",
   "group.proxyDebug.subtitle": "变量、脚本、请求重放、页面调试与 VPN 路由策略。",
   "group.remoteAi.title": "远程与 AI 自动化",
-  "group.remoteAi.subtitle": "跨设备调用、本机自动化、Agent 管家与 IM 通道、语音转写。",
+  "group.remoteAi.subtitle": "跨设备调用、本机自动化、Agent 管家与 IM 通道。",
   "tool.values.title": "Values 变量",
   "tool.values.description": "管理规则引用的变量片段与复用响应模板。",
   "tool.scripts.title": "Scripts 脚本",
@@ -25,8 +25,6 @@ const zhCN: Record<keyof typeof en, string> = {
   "tool.automation.description": "配置 Computer Use 与 Browser Use 的权限、连接及安全策略。",
   "tool.ai.title": "Agent 管家 & IM",
   "tool.ai.description": "统一编排 Agent Manager、飞书/微信 IM 通道与外部 Runner。",
-  "tool.asr.title": "语音转写 ASR",
-  "tool.asr.description": "本地语音识别、目录批量转写任务与声纹工作台。",
 };
 
 export default zhCN;

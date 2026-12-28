@@ -1,6 +1,6 @@
 ---
 name: "bifrost"
-description: "用 Bifrost CLI 管理本机代理、TLS、规则脚本、VPN 监听与路由策略、抓包重放、飞书/微信 IM Gateway、Agent 与语音工具，通过 Client 直连远端 Admin API，以及经 Relay 远程操作设备（Shell/文件/大文件传输/桌面 Computer Use/浏览器 Browser Use/持久化 JS REPL/MCP）。"
+description: "用 Bifrost CLI 管理本机代理、TLS、规则脚本、VPN 监听与路由策略、抓包重放、飞书/微信 IM Gateway、Agent，通过 Client 直连远端 Admin API，以及经 Relay 远程操作设备（Shell/文件/大文件传输/桌面 Computer Use/浏览器 Browser Use/持久化 JS REPL/MCP）。"
 ---
 
 # Bifrost
@@ -20,6 +20,6 @@ description: "用 Bifrost CLI 管理本机代理、TLS、规则脚本、VPN 监�
 | --- | --- |
 | [skills/bifrost/references/proxy-and-rules.md](skills/bifrost/references/proxy-and-rules.md) | 本机代理启动、Client 直连 Admin API、TLS/CA/VPN、规则/组规则/变量/脚本、`port bind`、`policy` 路由策略、白名单、同步与升级 |
 | [skills/bifrost/references/traffic-and-replay.md](skills/bifrost/references/traffic-and-replay.md) | `traffic list/get/export/replay/auth-status`、`search`、`capture wait`、超高性能模式与脱敏 |
-| [skills/bifrost/references/im-agent-voice.md](skills/bifrost/references/im-agent-voice.md) | 飞书/微信 IM Gateway（`im provider/target/route/send/schedule`）、`agent run/guide`、`ai asr`、`ai voice` |
+| [skills/bifrost/references/im-agent.md](skills/bifrost/references/im-agent.md) | 飞书/微信 IM Gateway（`im provider/target/route/send/schedule`）、`agent run/guide` |
 | [skills/bifrost/references/remote-invoke.md](skills/bifrost/references/remote-invoke.md) | 经 Relay 远端配对连接（`remote conn`）、`remote exec`/`run`/`job`、`remote file`（读写/编辑/补丁/上传下载）、`remote traffic`/`search`、`remote keep-awake` |
 | [skills/bifrost/references/remote-automation.md](skills/bifrost/references/remote-automation.md) | 远端/本机桌面与浏览器自动化：`remote doctor`/`setup`（独立签名 `Bifrost Computer Use.app` 载体与扩展桥接）、`remote repl`（持久化 QuickJS REPL，多步首选）、`remote mcp --mode repl\|full --target`、`remote computer`（CUA）与 `remote browser`（BUA） |

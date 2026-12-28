@@ -1331,7 +1331,6 @@ fn normalize_session_summary_source(source: &str) -> &str {
         "feishu" | "lark" => "feishu",
         "weixin" | "wechat" => "weixin",
         "schedule" | "scheduled" => "schedule",
-        "asr" => "asr",
         _ => "api",
     }
 }
@@ -2422,11 +2421,11 @@ mod tests {
                 43_000,
             ),
             test_worker_job(
-                "unrelated-asr",
-                Some("asr-session"),
-                "asr.transcribe",
+                "unrelated-remote_invoke",
+                Some("remote_invoke-session"),
+                "remote_invoke.invoke",
                 crate::worker_runtime::WorkerJobStatus::Running,
-                crate::worker_runtime::WorkerKind::Asr,
+                crate::worker_runtime::WorkerKind::RemoteInvoke,
                 44_000,
             ),
             test_worker_job(

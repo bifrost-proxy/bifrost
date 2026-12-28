@@ -123,13 +123,6 @@ macos_min = 74.0
 # which is gated behind cfg!(target_os = "macos") runtime checks.
 min = 90.0
 
-[crates.bifrost-asr]
-# Current baseline 94.52%; the merge gate is intentionally standardized at 90%.
-min = 90.0
-# macOS local coverage includes platform/runtime branches that do not appear in
-# the Linux CI baseline; use the same 90% merge standard on both platforms.
-macos_min = 90.0
-
 [crates.bifrost-script]
 # Current baseline 91.42%; the merge gate is intentionally standardized at 90%.
 min = 90.0

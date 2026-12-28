@@ -32,8 +32,8 @@ class ReleaseTagTests(unittest.TestCase):
     def test_runtime_tag_does_not_change_version_or_changelog_baseline(self):
         self.git("tag", "v0.0.201")
         self.commit("fix: feature from merged PR")
-        self.git("tag", "moss-runtime-v1.0.1")
-        self.assertEqual(self.git("describe", "--tags", "--abbrev=0"), "moss-runtime-v1.0.1")
+        self.git("tag", "resource-pack-v1.0.1")
+        self.assertEqual(self.git("describe", "--tags", "--abbrev=0"), "resource-pack-v1.0.1")
         self.assertEqual(self.select(), "v0.0.201")
         self.commit("chore: bump version")
         self.git("tag", "v0.0.202")
@@ -43,7 +43,7 @@ class ReleaseTagTests(unittest.TestCase):
     def test_rejects_malformed_and_unreachable_tags(self):
         self.git("tag", "v1.2.3")
         self.commit("later")
-        for tag in ("v999.2.3junk", "v01.2.3", "v1.2", "vmoss-runtime-v1.0.2"):
+        for tag in ("v999.2.3junk", "v01.2.3", "v1.2", "vresource-pack-v1.0.2"):
             self.git("tag", tag)
         self.assertEqual(self.select(), "v1.2.3")
         self.git("checkout", "-qb", "unmerged")
@@ -53,7 +53,7 @@ class ReleaseTagTests(unittest.TestCase):
         self.assertEqual(self.select(), "v1.2.3")
 
     def test_prerelease_and_no_bifrost_tag(self):
-        self.git("tag", "moss-runtime-v1.0.1")
+        self.git("tag", "resource-pack-v1.0.1")
         self.assertEqual(self.select(), "")
         self.git("tag", "v1.2.3-rc.1+build.2")
         self.assertEqual(self.select(), "v1.2.3-rc.1+build.2")

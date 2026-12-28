@@ -56,7 +56,6 @@ async fn handle_workers_with_supervisor<B>(
         }
         let modes = [
             WorkerKind::ExternalCli,
-            WorkerKind::Asr,
             WorkerKind::ImGateway,
             WorkerKind::RemoteInvoke,
             WorkerKind::RemoteExecution,
@@ -221,7 +220,7 @@ mod tests {
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
         let modes = value.as_array().unwrap();
-        assert_eq!(modes.len(), 5);
+        assert_eq!(modes.len(), 4);
         assert!(modes.iter().all(|mode| mode["workerKind"] != "browser"));
         assert!(modes.iter().all(|mode| {
             mode["executionMode"] == "worker"
@@ -268,27 +267,31 @@ mod tests {
             StatusCode::METHOD_NOT_ALLOWED
         );
         assert_eq!(
-            request(Method::GET, "/api/workers/asr").await.status(),
+            request(Method::GET, "/api/workers/remote_invoke")
+                .await
+                .status(),
             StatusCode::OK
         );
         assert_eq!(
-            request(Method::GET, "/api/workers/asr/extra/path")
+            request(Method::GET, "/api/workers/remote_invoke/extra/path")
                 .await
                 .status(),
             StatusCode::NOT_FOUND
         );
         assert_eq!(
-            request(Method::POST, "/api/workers/asr").await.status(),
-            StatusCode::METHOD_NOT_ALLOWED
-        );
-        assert_eq!(
-            request(Method::GET, "/api/workers/asr/start")
+            request(Method::POST, "/api/workers/remote_invoke")
                 .await
                 .status(),
             StatusCode::METHOD_NOT_ALLOWED
         );
         assert_eq!(
-            request(Method::DELETE, "/api/workers/asr/reset-circuit")
+            request(Method::GET, "/api/workers/remote_invoke/start")
+                .await
+                .status(),
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+        assert_eq!(
+            request(Method::DELETE, "/api/workers/remote_invoke/reset-circuit")
                 .await
                 .status(),
             StatusCode::METHOD_NOT_ALLOWED
@@ -298,9 +301,9 @@ mod tests {
     #[tokio::test]
     async fn action_response_reports_success_partial_and_total_failure() {
         let success = action_response(
-            WorkerKind::Asr,
+            WorkerKind::RemoteInvoke,
             "start",
-            vec![("asr:test".to_string(), Ok(()))],
+            vec![("remote_invoke:test".to_string(), Ok(()))],
         );
         assert_eq!(success.status(), StatusCode::OK);
 
@@ -360,30 +363,43 @@ mod tests {
         assert!(value["errors"].as_array().unwrap().is_empty());
 
         assert_eq!(
-            local_request(&supervisor, Method::POST, "/api/workers/asr/start")
-                .await
-                .status(),
+            local_request(
+                &supervisor,
+                Method::POST,
+                "/api/workers/remote_invoke/start"
+            )
+            .await
+            .status(),
             StatusCode::CONFLICT
         );
         assert_eq!(
-            local_request(&supervisor, Method::POST, "/api/workers/asr/restart",)
-                .await
-                .status(),
+            local_request(
+                &supervisor,
+                Method::POST,
+                "/api/workers/remote_invoke/restart",
+            )
+            .await
+            .status(),
             StatusCode::CONFLICT
         );
 
-        let reset =
-            local_request(&supervisor, Method::POST, "/api/workers/asr/reset-circuit").await;
+        let reset = local_request(
+            &supervisor,
+            Method::POST,
+            "/api/workers/remote_invoke/reset-circuit",
+        )
+        .await;
         assert_eq!(reset.status(), StatusCode::OK);
         let body = reset.into_body().collect().await.unwrap().to_bytes();
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(value["action"], "reset_circuit");
         assert_eq!(value["affected"], 0);
 
-        let stop = local_request(&supervisor, Method::POST, "/api/workers/asr/stop").await;
+        let stop =
+            local_request(&supervisor, Method::POST, "/api/workers/remote_invoke/stop").await;
         assert_eq!(stop.status(), StatusCode::OK);
-        assert!(supervisor.is_kind_suspended(WorkerKind::Asr));
-        supervisor.resume_kind(WorkerKind::Asr);
+        assert!(supervisor.is_kind_suspended(WorkerKind::RemoteInvoke));
+        supervisor.resume_kind(WorkerKind::RemoteInvoke);
 
         let external_stop =
             local_request(&supervisor, Method::POST, "/api/workers/external-cli/stop").await;
@@ -408,7 +424,7 @@ mod tests {
         }
 
         let supervisor = WorkerSupervisor::new();
-        let key = "asr:operator-actions";
+        let key = "remote_invoke:operator-actions";
         let tail = r#"
 while IFS= read -r line; do
   case "$line" in
@@ -419,12 +435,13 @@ while IFS= read -r line; do
   esac
 done
 "#;
-        let mut spec = crate::worker_runtime::test_shell_worker_spec(key, WorkerKind::Asr, tail);
+        let mut spec =
+            crate::worker_runtime::test_shell_worker_spec(key, WorkerKind::RemoteInvoke, tail);
         spec.heartbeat_timeout = Duration::from_secs(5);
         supervisor.get_or_start(spec).await.unwrap();
 
         for action in ["stop", "start", "restart"] {
-            let path = format!("/api/workers/asr/{action}");
+            let path = format!("/api/workers/remote_invoke/{action}");
             assert_eq!(
                 local_request(&supervisor, &path).await.status(),
                 StatusCode::OK,

@@ -8,7 +8,7 @@ Bifrost 的 shell E2E 通过 `scripts/ci/run-e2e-shell.sh` 调用 `scripts/run_a
 - macOS `macos-15`，三个分片依次为 `proxy-core`、`remote`、`agent-extensions`，`BIFROST_E2E_SHELL_JOBS: "2"`，`timeout-minutes: 60`。
 - Windows `E2E Shell (x86_64-pc-windows-msvc)`：`windows-latest`，`timeout-minutes: 30`，只跑 `test_upgrade_local_restart_e2e.sh`（Windows self-update replacement 专项）。
 
-Linux x86_64 的 workspace release 构建向 Rules 和 Shell 提供同一份 CLI。四个 Linux 交叉编译任务在锁文件、格式及脚本检查通过后启动。PR 的 MOSS 路径检测也由这次检查输出。
+Linux x86_64 的 workspace release 构建向 Rules 和 Shell 提供同一份 CLI。四个 Linux 交叉编译任务在锁文件、格式及脚本检查通过后启动。
 
 macOS 在 release-contract 中提前执行 IM 长回复和 TLS 升级脚本，复用同一 Cargo 测试目录。只有对应 Shell 任务设置 `BIFROST_MACOS_CARGO_TESTS_SEPARATE=1`。Linux 仍执行这两个脚本。Skill Creator 单用例包装脚本保留供本地执行，CI 中由完整 Runner 执行同名用例。
 
@@ -18,7 +18,7 @@ macOS 在 release-contract 中提前执行 IM 长回复和 TLS 升级脚本，�
 
 ## 历史背景
 
-历史红灯来源覆盖多类问题：系统代理设置在 hosted runner 上不稳定；ASR / voice runtime 用例依赖本地模型；`echo | grep -q` 在 `pipefail` 下 Broken pipe；unsafe_ssl 用例复用错误 HTTPS mock 端口；`test_temporary_port_bindings.sh` 端口抢占；shell shard 内部并发过高触发 OOM kill；Cargo artifact lock 竞争让 heavy 用例超时；`heartbeat` 每秒 fork 让 Windows MSYS 出现 `fork: Resource temporarily unavailable`；HTTP3/Replay 用例依赖公网 `httpbin.org` 偶发 503。
+历史红灯来源覆盖多类问题：系统代理设置在 hosted runner 上不稳定；`echo | grep -q` 在 `pipefail` 下 Broken pipe；unsafe_ssl 用例复用错误 HTTPS mock 端口；`test_temporary_port_bindings.sh` 端口抢占；shell shard 内部并发过高触发 OOM kill；Cargo artifact lock 竞争让 heavy 用例超时；`heartbeat` 每秒 fork 让 Windows MSYS 出现 `fork: Resource temporarily unavailable`；HTTP3/Replay 用例依赖公网 `httpbin.org` 偶发 503。
 
 本设计把这些点整体收敛为一套稳定化规则：CI-only skip list、串行 heavy 用例、隐藏日志目录 artifact 上传、失败原因抓取、并行度分层、Windows rules 内层预算。
 
@@ -49,10 +49,9 @@ macOS 在 release-contract 中提前执行 IM 长回复和 TLS 升级脚本，�
 - `scripts/run_all_e2e.sh` 维护 `SKIP_IN_CI_TESTS`，`collect_shell_tests` 在 `MODE=ci` 时先过滤再分片，避免被跳过用例占用 shard 槽位。
 - `SKIP_IN_CI_TESTS` 至少包含：
   - `test_system_proxy_e2e.sh`（修改宿主机代理，hosted runner 不稳）。
-  - ASR/voice runtime 类：`test_asr_*.sh`、`test_qwen3_asr_*.sh`、`test_voice_input_runtime.sh`、`test_voice_wake_actions.sh`。
   - 纯 Rust 包装器：`test_im_online_notification_runner_context.sh`。其中的 focused `bifrost-admin` tests 已由 Unit/Integration 的 `cargo test --workspace --all-features` 与 Coverage job 覆盖，因此只留在本地 full-shell/release-gate。
 - `test_desktop_traffic_detail_window_contract.sh` 仍在 CI shell capability shard 执行静态检查、Web unit tests 与 desktop frontend build；workflow 注入 `SKIP_CARGO_TEST=true` 时不在 600 秒 shell suite 内冷编译 Tauri。focused `traffic_detail` Rust test 迁到 aarch64 macOS Desktop bundle job，在 30 分钟 job 预算内执行并复用 desktop cache。
-- 本地 `bash scripts/run_all_e2e.sh --full-shell ...`（`MODE=local`）不应用 skip 列表，可手动跑系统代理与 ASR 用例。
+- 本地 `bash scripts/run_all_e2e.sh --full-shell ...`（`MODE=local`）不应用 skip 列表，可手动跑系统代理用例。
 - `--list-shell-tests` 只打印当前 mode/shard 下会被收集的 shell 脚本并退出，不启动 Bifrost。
 
 **日志与失败诊断**
@@ -128,7 +127,7 @@ macOS 在 release-contract 中提前执行 IM 长回复和 TLS 升级脚本，�
 
 ### 必须不破坏
 
-- 本地 `--full-shell` 仍能收集 `test_system_proxy_e2e.sh`、ASR / voice runtime、安全聚合 wrapper 等全部脚本。
+- 本地 `--full-shell` 仍能收集 `test_system_proxy_e2e.sh`、安全聚合 wrapper 等全部脚本。
 - rules / runner / ui / build 的调度不受本设计影响；`--skip-rules --skip-runner --skip-ui --skip-build` 只在 CI shell 入口使用。
 - 单脚本本地默认端口（如 `18897/18898`）仍可用，调度器只在存在 `ADMIN_PORT` / `MOCK_HTTP_PORT` / `PROXY_PORT` 环境时注入。
 - 已有 shell test 依赖的 `e2e-tests/test_utils/*.sh`（`admin_client.sh`、`process.sh`、`sync_server.sh` 等）接口保持向后兼容。
@@ -198,7 +197,7 @@ bash scripts/run_all_e2e.sh --ci --full-shell --skip-rules --skip-runner --skip-
 
 ### Phase 1 — Skip 列表与 CI 模式
 
-- `SKIP_IN_CI_TESTS` 加入 system_proxy / ASR / voice / 重型低频 wrapper。
+- `SKIP_IN_CI_TESTS` 加入 system_proxy / 重型低频 wrapper。
 - `collect_shell_tests` 先过滤再分片。
 - `--list-shell-tests` 只列不跑。
 
@@ -261,7 +260,7 @@ Bash 调度逻辑，无 Rust 公共函数变更。
 ### human_tests
 
 - 更新 `human_tests/ci-shell-e2e-sharding.md` / `human_tests/rules-e2e-fixtures.md`，覆盖：
-  1. CI 不跑系统代理 / ASR / voice / 重型 wrapper。
+  1. CI 不跑系统代理 / 重型 wrapper。
   2. 隐藏日志 artifact 上传。
   3. 失败摘要抽取。
   4. CLI offline help alternation + Broken pipe 回归。
@@ -292,7 +291,7 @@ Bash 调度逻辑，无 Rust 公共函数变更。
 
 ## 风险与决策
 
-- 决策：把 ASR / voice runtime 与安全聚合 wrapper 从默认 PR CI 移出，保留 release-gate 与本地 full-shell 验证——PR CI 优先"每次都跑得完"。
+- 决策：把 安全聚合 wrapper 从默认 PR CI 移出，保留 release-gate 与本地 full-shell 验证——PR CI 优先"每次都跑得完"。
 - 决策：Linux 不再横向分 shard，改为单 shard 内部 4 并发；`CI run 25469654203` / `25470391707` 的 shard 2/3 显示 shard 数越多反而放大 OOM。
 - 决策：Windows shell 只跑 upgrade restart，其它 Windows shell 用例交给 rules matrix；Windows MSYS 上完整 shell 集合稳定性低。
 - 风险：新加 shell 用例若忘记登记 `CARGO_HEAVY_TESTS` / `SKIP_IN_CI_TESTS`，会把 shard 拖到 900s per-test timeout。缓解：`--list-shell-tests` 可在合入前 dry-run 分片。

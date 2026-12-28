@@ -22,7 +22,6 @@ Bifrost is organized as a Rust workspace plus Web, desktop, documentation, and t
 │   ├── bifrost-script/
 │   ├── bifrost-admin/
 │   ├── bifrost-cli/
-│   ├── bifrost-asr/
 │   ├── bifrost-device/
 │   ├── bifrost-power/
 │   ├── bifrost-e2e/
@@ -49,7 +48,6 @@ Bifrost is organized as a Rust workspace plus Web, desktop, documentation, and t
 - `bifrost-script`: QuickJS script engine and sandbox runtime.
 - `bifrost-admin`: Admin API and static Web UI serving.
 - `bifrost-cli`: command-line service lifecycle, rules, traffic, and config management.
-- `bifrost-asr`: local speech-recognition and audio task pipeline for transcription and voice workflows.
 - `bifrost-device`: connected mobile device detection and CA installation helpers.
 - `bifrost-power`: macOS keep-awake integration.
 - `bifrost-e2e` and `bifrost-tests`: test runners and helpers.

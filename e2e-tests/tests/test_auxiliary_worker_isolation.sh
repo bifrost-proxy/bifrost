@@ -174,9 +174,9 @@ curl -fsS --noproxy '*' \
 "$PYTHON_BIN" - "$TEST_ROOT/modes.json" <<'PY'
 import json, sys
 modes = json.load(open(sys.argv[1], encoding="utf-8"))
-assert len(modes) == 5, modes
+assert len(modes) == 4, modes
 assert {item["workerKind"] for item in modes} == {
-    "external_cli", "asr", "im_gateway", "remote_invoke", "remote_execution"
+    "external_cli", "im_gateway", "remote_invoke", "remote_execution"
 }, modes
 assert all(item["executionMode"] == "worker" for item in modes), modes
 assert all(item["environmentVariable"].startswith("BIFROST_") for item in modes), modes
@@ -352,27 +352,11 @@ def clean_roundtrip(kind):
             proc.wait(timeout=5)
         stderr.close()
 
-clean_roundtrip("asr")
 clean_roundtrip("remote_execution")
 
 # Exercise one real operation for each reusable worker family. These requests
 # stay inside the worker process and make protocol/dispatch regressions visible
-# without requiring a real model, browser account, IM account, or relay.
-proc, stderr, _ = start_worker("asr", "asr-operation.stderr.log")
-response = request(
-    proc,
-    "asr-missing-task",
-    "asr.run_directory_task",
-    {"taskId": "awi-missing-task", "recordingDate": None},
-    "task:awi-missing-task",
-)
-assert response["ok"] is False and "not found" in response["error"].lower(), response
-send(proc, {"type": "shutdown", "request_id": "asr-shutdown"})
-assert wait_response(proc, "asr-shutdown")["ok"] is True
-proc.stdin.close()
-assert proc.wait(timeout=10) == 0
-stderr.close()
-
+# without requiring a browser account, IM account, or relay.
 proc, stderr, _ = start_worker("im_gateway", "im-operation.stderr.log")
 response = request(proc, "im-status", "im.runtime_status", {})
 assert response["ok"] is True and isinstance(response["payload"]["providers"], list), response
@@ -464,7 +448,7 @@ assert proc.wait(timeout=10) == 0
 stderr.close()
 
 # A frame larger than 1 MiB must terminate only that worker protocol session.
-proc, stderr, stderr_path = start_worker("asr", "oversized.stderr.log")
+proc, stderr, stderr_path = start_worker("im_gateway", "oversized.stderr.log")
 try:
     oversized = '{"type":"ping","request_id":"' + ('x' * (1024 * 1024 + 128)) + '"}\n'
     proc.stdin.write(oversized)
@@ -501,7 +485,6 @@ def proxy_probe(phase):
 
 chaos_workers = []
 for kind, env in [
-    ("asr", {}),
     ("im_gateway", {}),
     ("remote_invoke", remote_env),
     ("remote_execution", {}),
@@ -530,13 +513,13 @@ jobs = json.load(open(sys.argv[1], encoding="utf-8"))
 assert isinstance(jobs, list), jobs
 PY
 
-HTTP_CODE="$(curl -sS --noproxy '*' -o "$TEST_ROOT/start-asr.json" -w '%{http_code}' \
-  -X POST "http://127.0.0.1:$ADMIN_PORT/_bifrost/api/workers/asr/start")"
+HTTP_CODE="$(curl -sS --noproxy '*' -o "$TEST_ROOT/start-remote-execution.json" -w '%{http_code}' \
+  -X POST "http://127.0.0.1:$ADMIN_PORT/_bifrost/api/workers/remote_execution/start")"
 [[ "$HTTP_CODE" == "409" ]] || fail "manual start without registered spawn spec should return 409, got $HTTP_CODE"
 
 curl -fsS --noproxy '*' -X POST \
-  "http://127.0.0.1:$ADMIN_PORT/_bifrost/api/workers/asr/reset-circuit" \
-  >"$TEST_ROOT/reset-asr.json"
+  "http://127.0.0.1:$ADMIN_PORT/_bifrost/api/workers/remote_execution/reset-circuit" \
+  >"$TEST_ROOT/reset-remote-execution.json"
 
 # Execute a real per-job External CLI worker through the Admin API. Verify the
 # job registry, bounded artifact reads, containment, and cancellation path.
@@ -707,4 +690,4 @@ PY
 kill -0 "$BIFROST_PID" 2>/dev/null || fail "main process exited after External CLI cancellation"
 proxy_smoke after-external-cli
 
-echo "[auxiliary-worker-isolation] CORE PASS (full human-test PASS also requires the documented ASR, Weixin, and Remote Invoke companion scripts)"
+echo "[auxiliary-worker-isolation] CORE PASS (full human-test PASS also requires the documented Weixin and Remote Invoke companion scripts)"

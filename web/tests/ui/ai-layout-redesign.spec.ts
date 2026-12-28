@@ -31,56 +31,6 @@ async function routeAiHubApis(page: Page, requestedPaths: string[]) {
       requestedPaths.push(new URL(request.url()).pathname);
     }
   });
-  await page.route("**/_bifrost/api/asr/capabilities", async (route) => {
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify({
-        platform: "macos",
-        arch: "aarch64",
-        supported_target: "macos-aarch64",
-        qwen3_asr: { enabled: true, hidden: false, platform_supported: true },
-        local_transcription: {
-          enabled: true,
-          hidden: false,
-          platform_supported: true,
-        },
-        speech_workbench: {
-          enabled: true,
-          hidden: false,
-          platform_supported: true,
-        },
-        directory_tasks: {
-          enabled: true,
-          hidden: false,
-          platform_supported: true,
-        },
-        speaker_diarization: {
-          enabled: true,
-          hidden: false,
-          platform_supported: true,
-        },
-        voiceprint: { enabled: true, hidden: false, platform_supported: true },
-        voice_wake_asr: {
-          enabled: true,
-          hidden: false,
-          platform_supported: true,
-        },
-      }),
-    });
-  });
-  await page.route("**/_bifrost/api/asr/tasks", async (route) => {
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify({
-        tasks: [
-          { id: "task-1", name: "会议录音", summary: { running: true } },
-          { id: "task-2", name: "访谈", summary: { running: false } },
-        ],
-      }),
-    });
-  });
   await page.route(
     "**/_bifrost/api/im-gateway/providers/*/status",
     async (route) => {
@@ -188,8 +138,6 @@ test("AI home presents four stable module cards with operational summaries", asy
 
   const hub = page.getByTestId("ai-module-hub");
   await expect(hub).toBeVisible();
-  await expect(page.getByTestId("ai-module-card-asr")).toContainText("2");
-  await expect(page.getByTestId("ai-module-card-asr")).toContainText("1");
   await expect(page.getByTestId("ai-module-card-channels")).toContainText(
     "Connected",
   );
@@ -203,11 +151,9 @@ test("AI home presents four stable module cards with operational summaries", asy
   await expect(page.getByText("New Chat", { exact: true })).toHaveCount(0);
   await expect(page.getByText("Threads", { exact: true })).toHaveCount(0);
 
-  const first = await page.getByTestId("ai-module-card-asr").boundingBox();
-  const second = await page
-    .getByTestId("ai-module-card-channels")
-    .boundingBox();
-  const third = await page.getByTestId("ai-module-card-agents").boundingBox();
+  const first = await page.getByTestId("ai-module-card-channels").boundingBox();
+  const second = await page.getByTestId("ai-module-card-agents").boundingBox();
+  const third = await page.getByTestId("ai-module-card-manager").boundingBox();
   expect(first).not.toBeNull();
   expect(second).not.toBeNull();
   expect(third).not.toBeNull();
@@ -219,7 +165,6 @@ test("module details use dedicated routes and always return to AI home", async (
   page,
 }) => {
   for (const [card, path, title] of [
-    ["ai-module-card-asr", "asr", "ASR"],
     ["ai-module-card-channels", "channels", "IM Channels"],
     ["ai-module-card-agents", "agents", "Agent Configuration"],
     ["ai-module-card-runs", "runs", "Agent Runs"],
@@ -351,7 +296,6 @@ test("mobile layout is single-column and uses non-interactive summary cards", as
   await page.setViewportSize({ width: 390, height: 844 });
   await openPage(page, "ai");
   const cards = [
-    page.getByTestId("ai-module-card-asr"),
     page.getByTestId("ai-module-card-channels"),
     page.getByTestId("ai-module-card-agents"),
     page.getByTestId("ai-module-card-runs"),
@@ -399,7 +343,7 @@ test("AI hub follows both light and dark system themes", async ({ page }) => {
     }, mode);
     await openPage(page, "ai");
     await expect(page.locator("html")).toHaveAttribute("data-theme", mode);
-    const card = page.getByTestId("ai-module-card-asr");
+    const card = page.getByTestId("ai-module-card-channels");
     backgrounds.push(
       await card.evaluate(
         (element) => getComputedStyle(element).backgroundColor,

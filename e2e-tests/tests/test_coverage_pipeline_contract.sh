@@ -127,12 +127,6 @@ coverage_job="$(
 grep -Fq -- '- name: Install sync-server dependencies' <<<"$coverage_job"
 grep -Fq 'working-directory: packages/bifrost-sync-server' <<<"$coverage_job"
 grep -Fq -- '- name: Build sync-server (TypeScript -> dist/cli.js)' <<<"$coverage_job"
-grep -Fq -- '- name: Install FFmpeg for ASR source compression E2E' <<<"$coverage_job"
-# The fake-argv FFmpeg tests above verify sudo/apt-get, bounded acquisition
-# options, and failure handling. Keep this source guard independent of options
-# between apt-get and install while requiring the package and install flags.
-grep -Fq 'install --yes --no-install-recommends ffmpeg' <<<"$coverage_job"
-
 grep -Fq 'cargo llvm-cov show-env --sh' "$coverage_all"
 grep -Fq 'unit-integration.json' "$coverage_all"
 grep -Fq 'e2e.json' "$coverage_all"
@@ -230,7 +224,7 @@ assert match.group(1).strip().splitlines() == [
     '      - ".github/workflows/coverage-e2e.yml"',
 ], "full layered coverage must not run for every pull request"
 PY_SCOPE
-grep -Fq 'sudo apt-get install --yes --no-install-recommends ffmpeg ripgrep' "$layered_workflow"
+grep -Fq 'sudo apt-get install --yes --no-install-recommends ripgrep' "$layered_workflow"
 grep -Fq 'group: layered-e2e-coverage-${{ github.ref }}' "$layered_workflow"
 grep -Fq 'cron: "30 18 * * 0"' "$layered_workflow"
 grep -Fq 'workflow_dispatch:' "$layered_workflow"
@@ -284,7 +278,7 @@ grep -Fq 'shell_test_capability_group()' "$runner"
 grep -Fq 'BIFROST_E2E_SHELL_TESTS' "$runner"
 grep -Fq 'PROXY_COVERAGE_SHELL_MANIFEST' "$coverage_all"
 grep -Fq 'rules | shell | runner | proxy' "$coverage_all"
-expected_proxy_coverage_shell_tests=23
+expected_proxy_coverage_shell_tests=21
 actual_proxy_coverage_shell_tests="$(wc -l <"$proxy_coverage_shell_manifest" | tr -d ' ')"
 if [[ "$actual_proxy_coverage_shell_tests" -ne "$expected_proxy_coverage_shell_tests" ]]; then
   echo "proxy coverage shell manifest count mismatch: expected $expected_proxy_coverage_shell_tests, got $actual_proxy_coverage_shell_tests" >&2

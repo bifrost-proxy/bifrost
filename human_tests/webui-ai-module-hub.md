@@ -15,7 +15,7 @@
 ### TC-AIH-01 四卡首页与基础摘要
 
 1. 打开 `/_bifrost/ai`。
-2. 确认首页固定展示 ASR、IM 通道、Agent 配置、Agent 运行记录四张卡片。
+2. 确认首页固定展示 IM 通道、Agent 配置、Agent 管家、Agent 运行记录四张卡片。
 3. 确认桌面宽度为两列布局，卡片展示对应任务数、连接数、Runner 数与运行计数。
 4. 确认页面不存在 New Chat、Threads 或旧会话详情入口。
 5. 确认模块标题、说明、指标与操作默认使用英文，不出现本模块写死的中文 UI 文案。
@@ -25,7 +25,7 @@
 ### TC-AIH-02 详情路由与返回导航
 
 1. 分别点击四张模块卡片。
-2. 确认进入 `/ai/asr`、`/ai/channels`、`/ai/agents`、`/ai/runs`。
+2. 确认进入 `/ai/manager`、`/ai/channels`、`/ai/agents`、`/ai/runs`。
 3. 确认详情页页头和内容区与首页卡片内容区同为 1120px 最大宽度，并水平居中对齐。
 4. 在 IM Channels 准备至少三个 Provider，确认桌面宽度下一排仅展示两个 Provider 卡片，第三张换到下一行；正文首个工具栏与页头分隔线之间保留 24px 顶部留白。
 5. 在 Agent Configuration 确认 Runners 位于顶部，其后仅保留 General；页面没有 `Enable Agent` 开关，也没有 Skills 管理区。
@@ -75,18 +75,9 @@
 
 预期：即使 Agent Session 位于隔离 IM Worker，AI Runs 仍使用主进程权威 Worker Job 运行态显示任务；任务结束后不再误报 Running，且数据最小化边界不变。
 
-### TC-AIH-08 回归：旧 ASR 深链保留模块内部状态
+### TC-AIH-08 旧入口回退
 
-前置条件：使用隔离前端和固定 ASR API 数据，能力响应启用 ASR；准备一个目录任务与其 Markdown 日报。不得使用正式数据目录或 9900 端口。
-
-1. 打开 `/_bifrost/ai?aiSection=tools-asr&asrTab=management`，确认迁移到 `/ai/asr?asrTab=management` 后选中 ASR Management，显示 Model Management。
-2. 打开 `/_bifrost/ai?view=asr&asrTab=voice`，确认迁移后保留 `asrTab=voice` 并选中 Voiceprint & Wake。刷新页面后仍保持该 Tab。
-3. 打开 `/_bifrost/ai?aiSection=tools-asr&asrTask=<task-id>&asrTaskTab=daily-agent-records`，确认保留任务和 Tab，显示 Daily Agent Records。
-4. 打开旧链接 `/_bifrost/ai?aiSection=tools-asr&asrTask=<task-id>&asrDailyReport=<report-date>&asrDailyAgent=<agent-id>&historyPath=ignored`，确认日报正文与 Agent 选择正确，URL 保留日报/Agent 参数并移除 `historyPath`。刷新仍停留在同一日报；返回日报列表并用浏览器后退/前进检查列表与正文状态。
-5. 分别打开包含 `asrTask=<task-id>&asrFile=<file-key>`、`asrTask=<task-id>&asrDay=<report-date>`、`asrTask=<task-id>&asrTaskTab=daily-agent&asrDailyAgentEdit=<agent-id>` 的旧 `aiSection=tools-asr` 链接，确认文件时间线、每日文档和 Agent 编辑页保持对应选择。
-6. 切换暗色主题，重复旧管理页深链和旧声纹页深链检查；确认正文与选中 Tab 仍可见。
-
-预期：只迁移一级模块入口，ASR 内部任务、Tab、文件、日期、日报与 Agent 标识保持原值；旧入口参数不再出现在迁移后的 URL，且不带入聊天历史路径。亮暗主题均可正常导航。
+使用隔离服务打开旧语音模块的路径和查询参数入口，按 [TC-SLIM-03](mac-slim.md) 验证四卡首页和请求列表。
 
 ## 执行记录
 

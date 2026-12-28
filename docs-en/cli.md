@@ -49,7 +49,6 @@ The top-level help intentionally stays short. Exact flag parsing is defined by e
 | `import`, `export` | Import or export `.bifrost` rule, value, and script bundles. |
 | `metrics`, `completions` | View real-time/historical metrics and generate shell completion scripts. |
 | `agent` | Manage local agent sessions and runner workflows (`bifrost agent --help`). |
-| `ai` | Manage AI workflows, ASR tasks, and voice capabilities where supported. |
 
 ## Device management
 

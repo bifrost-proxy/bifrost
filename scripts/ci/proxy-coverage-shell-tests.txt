@@ -15,9 +15,7 @@ test_req_res_script_e2e.sh
 test_response_stream_script.sh
 test_websocket_frames.sh
 test_trustworthy_traffic_metrics.sh
-test_asr_assisted_voiceprint_api.sh
 test_auxiliary_worker_isolation.sh
-test_asr_source_compression.sh
 test_retired_web_runner.sh
 test_weixin_provider_e2e.sh
 test_remote_invoke_ssh_e2e.sh

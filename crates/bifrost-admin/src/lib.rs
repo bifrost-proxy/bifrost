@@ -9,7 +9,6 @@ pub mod admin_audit;
 mod admin_auth;
 pub mod admin_auth_db;
 mod app_icon;
-pub mod asr_runtime;
 mod async_traffic;
 pub mod auth_inspect;
 mod body_store;
@@ -93,25 +92,6 @@ pub use handlers::im_gateway::{ImGatewayService, SharedImGatewayService};
 pub use handlers::scripts::ScriptManager;
 pub use handlers::sync::handle_sync_login_callback;
 pub use handlers::traffic::IncrementalContentDecoder;
-pub mod asr_streaming {
-    pub use crate::handlers::asr_streaming::{
-        append_transcript_delta, call_asr_whole_file_endpoint, dedupe_increment,
-        WholeFileTranscription,
-    };
-}
-pub mod asr_cli_invoke {
-    pub use crate::handlers::asr_cli_invoke::{parse_asr_cli_text, run_asr_cli};
-}
-pub use handlers::asr::shutdown_managed_asr_service;
-pub use handlers::asr_jobs::run_asr_diarization_worker_stdio;
-pub mod voice {
-    pub use crate::handlers::voice::{
-        apply_voice_vocabulary, discover_voice_sources, load_voice_vocabulary,
-        save_voice_vocabulary, VoiceSource, VoiceSourceStatus, VoiceVocabulary,
-        VoiceVocabularyTerm,
-    };
-    pub use crate::handlers::voice_stateful::{run_stateful_worker_stdio, StatefulVoiceConfig};
-}
 pub mod vpn;
 pub use handlers::cert::ProxyCertificate;
 pub use ip_tls_pending::{IpTlsPendingManager, PendingIpTls, PendingIpTlsEvent};

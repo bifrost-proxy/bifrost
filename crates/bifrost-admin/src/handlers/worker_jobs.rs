@@ -119,16 +119,6 @@ async fn cancel_worker_job(job_id: &str) -> Response<BoxBody> {
         );
     };
 
-    if job.worker_kind == WorkerKind::Asr {
-        if let Some(task_id) = logical_job_id.strip_prefix("task:") {
-            if let Err(error) = crate::handlers::asr_jobs::pause_task_for_worker_job_cancel(task_id)
-            {
-                worker_job_cancel_rejected(job_id, error.clone());
-                return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error);
-            }
-        }
-    }
-
     if job.worker_kind == WorkerKind::RemoteExecution {
         match crate::worker_runtime::remote_execution::cancel_registered_execution(
             &worker_key,
@@ -554,17 +544,17 @@ mod tests {
         let _guard = crate::worker_runtime::worker_jobs_test_guard_async().await;
         crate::worker_runtime::clear_worker_jobs_for_tests();
         crate::worker_runtime::begin_worker_job(
-            "asr:offline-jobs",
-            WorkerKind::Asr,
+            "remote_invoke:offline-jobs",
+            WorkerKind::RemoteInvoke,
             "list-request",
             Some("task-list"),
-            "asr.run_directory_task",
+            "remote_invoke.invoke",
         );
         crate::worker_runtime::mark_worker_job_running("list-request");
         let response = handle_worker_jobs(
             Request::builder()
                 .method(Method::GET)
-                .uri("/_bifrost/api/worker-jobs?kind=asr&status=running")
+                .uri("/_bifrost/api/worker-jobs?kind=remote_invoke&status=running")
                 .body(())
                 .unwrap(),
             "/api/worker-jobs",
@@ -639,11 +629,11 @@ mod tests {
         let _guard = crate::worker_runtime::worker_jobs_test_guard_async().await;
         crate::worker_runtime::clear_worker_jobs_for_tests();
         crate::worker_runtime::begin_worker_job(
-            "asr:artifact-test",
-            WorkerKind::Asr,
+            "remote_invoke:artifact-test",
+            WorkerKind::RemoteInvoke,
             "artifact-test",
             Some("artifact-test"),
-            "asr.test",
+            "remote_invoke.test",
         );
         let response = read_worker_artifact("artifact-test", "../../etc/passwd", None).await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
@@ -758,7 +748,7 @@ mod tests {
             StatusCode::NOT_FOUND
         );
 
-        begin_job("terminal", WorkerKind::Asr);
+        begin_job("terminal", WorkerKind::RemoteInvoke);
         crate::worker_runtime::mark_worker_job_succeeded("terminal");
         assert_eq!(
             request(
@@ -771,13 +761,13 @@ mod tests {
             StatusCode::CONFLICT
         );
 
-        begin_job("inactive-asr", WorkerKind::Asr);
-        crate::worker_runtime::mark_worker_job_running("inactive-asr");
+        begin_job("inactive-remote_invoke", WorkerKind::RemoteInvoke);
+        crate::worker_runtime::mark_worker_job_running("inactive-remote_invoke");
         assert_eq!(
             request(
                 Method::POST,
-                "/worker-jobs/inactive-asr/cancel",
-                "/api/worker-jobs/inactive-asr/cancel",
+                "/worker-jobs/inactive-remote_invoke/cancel",
+                "/api/worker-jobs/inactive-remote_invoke/cancel",
             )
             .await
             .status(),
@@ -803,7 +793,7 @@ mod tests {
     async fn active_worker_cancellation_reports_acknowledged_and_stale_requests() {
         let _guard = crate::worker_runtime::worker_jobs_test_guard_async().await;
         crate::worker_runtime::clear_worker_jobs_for_tests();
-        let key = format!("asr:cancel-handler-{}", uuid::Uuid::new_v4());
+        let key = format!("remote_invoke:cancel-handler-{}", uuid::Uuid::new_v4());
         let tail = r#"
 wait_id=''
 while IFS= read -r line; do
@@ -822,11 +812,12 @@ while IFS= read -r line; do
   esac
 done
 "#;
-        let mut spec = crate::worker_runtime::test_shell_worker_spec(&key, WorkerKind::Asr, tail);
+        let mut spec =
+            crate::worker_runtime::test_shell_worker_spec(&key, WorkerKind::RemoteInvoke, tail);
         spec.request_timeout = std::time::Duration::from_secs(2);
         spec.heartbeat_timeout = std::time::Duration::from_secs(3);
         let supervisor = global_worker_supervisor();
-        supervisor.resume_kind(WorkerKind::Asr);
+        supervisor.resume_kind(WorkerKind::RemoteInvoke);
         let worker = supervisor.get_or_start(spec).await.unwrap();
         let request_id = format!("cancel-request-{}", uuid::Uuid::new_v4());
         let request_job_id = request_id.clone();
@@ -862,7 +853,7 @@ done
         let stale_id = format!("stale-request-{}", uuid::Uuid::new_v4());
         crate::worker_runtime::begin_worker_job(
             &key,
-            WorkerKind::Asr,
+            WorkerKind::RemoteInvoke,
             &stale_id,
             Some(&stale_id),
             "operation.wait",

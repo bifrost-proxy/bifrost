@@ -14,7 +14,7 @@ feat/agent review fixpass 已经把多个 review 结论沉到代码：executor e
 ### 必须实现
 
 - **install-skill CLI**：
-  - 仓库根目录 `skills/` 采用 OpenAI Agent Skills 多文件目录布局：当前为 `skills/bifrost/`（精简入口路由 `SKILL.md` + `references/proxy-and-rules.md`、`references/traffic-and-replay.md`、`references/im-agent-voice.md`、`references/remote-invoke.md`、`references/remote-automation.md`）；仓库根 `SKILL.md` 保持精简同步路由，`skill_remote.md` 作为薄兼容入口指向 `skills/bifrost/`。
+  - 仓库根目录 `skills/` 采用 OpenAI Agent Skills 多文件目录布局：当前为 `skills/bifrost/`（精简入口路由 `SKILL.md` + `references/proxy-and-rules.md`、`references/traffic-and-replay.md`、`references/im-agent.md`、`references/remote-invoke.md`、`references/remote-automation.md`）；仓库根 `SKILL.md` 保持精简同步路由，`skill_remote.md` 作为薄兼容入口指向 `skills/bifrost/`。
   - `crates/bifrost-cli/build.rs` 编译期自动递归扫描 `skills/`，为每个目录/文件输出 `cargo:rerun-if-changed`，校验每个一级技能子目录均包含 `SKILL.md`，并生成 `OUT_DIR/embedded_skills.rs`（`EmbeddedSkillFile` + `EMBEDDED_SKILL_FILES`），后续新增参考文档或新技能子目录无需修改 Rust 代码。
   - `bifrost install-skill [OPTIONS]` 在线优先查询 GitHub Git Trees API 发现 `skills/<skill>/<rel_path>`（拒绝 `..`、前导 `/`、反斜杠等路径遍历项）并逐个拉取；网络失败、返回截断/不完整或 >45s 超时回退到 `EMBEDDED_SKILL_FILES` 完整副本；`BIFROST_INSTALL_SKILL_SOURCE=embedded` 强制走嵌入。
   - 支持 `--tool/-t`（`universal`/`claude-code`/`all`，默认 `all`）；历史 vendor target 返回 `Unknown tool`。

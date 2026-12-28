@@ -17,7 +17,6 @@ bifrost-device = { path = "../bifrost-device" }
 bifrost-script = { path = "../bifrost-script" }
 bifrost-power = { path = "../bifrost-power" }
 bifrost-automation = { path = "../bifrost-automation" }
-bifrost-asr = { path = "../bifrost-asr", default-features = false, features = ["core"] }
 
 tokio = { version = "1", features = ["full", "sync"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
@@ -110,11 +109,6 @@ objc2-app-kit = { version = "0.3", features = [
   "NSWorkspace",
   "NSImage",
   "NSBitmapImageRep",
-] }
-
-[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
-bifrost-asr = { path = "../bifrost-asr", default-features = false, features = [
-  "full-local-asr",
 ] }
 
 [target.'cfg(target_os = "windows")'.dependencies]

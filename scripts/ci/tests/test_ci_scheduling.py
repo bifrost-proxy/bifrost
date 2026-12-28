@@ -214,22 +214,7 @@ class SchedulingTests(unittest.TestCase):
                     )
                     seen[lower] = key
 
-    def test_regular_ci_skips_moss_runtime_build_and_packaging(self):
-        self.assertNotIn("moss-runtime-build", JOBS)
-        self.assertNotIn("moss-published-initialization", JOBS)
-        for forbidden in (
-            "moss_changed",
-            "build-moss-release-runtime.sh",
-            "verify-moss-release-runtime.sh",
-            "test-package-moss-release-runtime.sh",
-            "test_moss_published_initializer.py",
-            "test_asr_moss_release_contract.sh",
-            "scripts/asr/*",
-            "moss-runtime-release.yml",
-        ):
-            with self.subTest(forbidden=forbidden):
-                self.assertNotIn(forbidden, WORKFLOW)
-
+    def test_release_contract_is_lightweight_and_macos_build_requires_full_matrix(self):
         self.assertIn(
             "    if: needs.classify.outputs.full_matrix == 'true'\n",
             JOBS["build-cli-macos-aarch64"],
@@ -237,7 +222,6 @@ class SchedulingTests(unittest.TestCase):
 
         self.assertIn("release-contract", JOBS)
         release_contract = JOBS["release-contract"]
-        self.assertNotIn("MOSS Runtime", release_contract)
         self.assertNotIn("dtolnay/rust-toolchain", release_contract)
         self.assertNotIn("Swatinem/rust-cache", release_contract)
         for retained in (
@@ -247,11 +231,6 @@ class SchedulingTests(unittest.TestCase):
             with self.subTest(retained=retained):
                 self.assertIn(retained, release_contract)
 
-        moss_release_workflow = (ROOT / ".github/workflows/moss-runtime-release.yml").read_text()
-        self.assertIn("moss-runtime-v*", moss_release_workflow)
-        self.assertIn("workflow_dispatch:", moss_release_workflow)
-        self.assertIn("bash scripts/ci/build-moss-release-runtime.sh", moss_release_workflow)
-        self.assertIn("bash scripts/ci/verify-moss-release-runtime.sh", moss_release_workflow)
 
     def test_cache_storm_governance_and_single_windows_nextest_invocation(self):
         self.assertIn(

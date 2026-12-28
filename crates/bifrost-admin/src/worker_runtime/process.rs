@@ -1295,7 +1295,7 @@ mod tests {
 
     #[cfg(unix)]
     fn shell_worker_spec(key: &str, tail: &str) -> WorkerSpawnSpec {
-        test_shell_worker_spec(key, WorkerKind::Asr, tail)
+        test_shell_worker_spec(key, WorkerKind::RemoteInvoke, tail)
     }
 
     #[test]
@@ -1401,10 +1401,10 @@ mod tests {
 
     #[test]
     fn worker_hello_validation_rejects_each_identity_mismatch() {
-        let spec = WorkerSpawnSpec::new("key", WorkerKind::Asr, "worker", Vec::new());
+        let spec = WorkerSpawnSpec::new("key", WorkerKind::RemoteInvoke, "worker", Vec::new());
         let hello = WorkerHello {
             protocol_version: WORKER_PROTOCOL_VERSION,
-            worker_kind: WorkerKind::Asr,
+            worker_kind: WorkerKind::RemoteInvoke,
             worker_instance_id: "instance".to_string(),
             pid: 42,
             build_version: "test".to_string(),
@@ -1520,7 +1520,7 @@ mod tests {
     async fn worker_spawn_rejects_process_and_handshake_failures() {
         let missing = WorkerSpawnSpec::new(
             "missing",
-            WorkerKind::Asr,
+            WorkerKind::RemoteInvoke,
             "/definitely/missing/bifrost-worker",
             Vec::new(),
         );
@@ -1528,11 +1528,11 @@ mod tests {
             .await
             .err()
             .unwrap()
-            .contains("spawn asr worker"));
+            .contains("spawn remote_invoke worker"));
 
         let mut exited = WorkerSpawnSpec::new(
             "exited",
-            WorkerKind::Asr,
+            WorkerKind::RemoteInvoke,
             "/bin/sh",
             vec!["-c".to_string(), "exit 0".to_string()],
         );
@@ -1545,7 +1545,7 @@ mod tests {
 
         let mut wrong_first = WorkerSpawnSpec::new(
             "wrong-first",
-            WorkerKind::Asr,
+            WorkerKind::RemoteInvoke,
             "/bin/sh",
             vec![
                 "-c".to_string(),
@@ -1666,7 +1666,7 @@ mod tests {
 
         let duplicate = ManagedWorker::spawn(shell_worker_spec(
             "duplicate",
-            r#"printf '{"type":"hello","hello":{"protocolVersion":1,"workerKind":"asr","workerInstanceId":"duplicate","pid":1,"buildVersion":"test","startupToken":"duplicate","capabilities":[]}}\n'; sleep 1"#,
+            r#"printf '{"type":"hello","hello":{"protocolVersion":1,"workerKind":"remote_invoke","workerInstanceId":"duplicate","pid":1,"buildVersion":"test","startupToken":"duplicate","capabilities":[]}}\n'; sleep 1"#,
         ))
         .await
         .unwrap();
@@ -1816,7 +1816,7 @@ done
         worker.remove_request_event_sink("request-ok");
         assert!(worker.is_healthy().await);
         assert_eq!(worker.key(), "responsive");
-        assert_eq!(worker.kind(), WorkerKind::Asr);
+        assert_eq!(worker.kind(), WorkerKind::RemoteInvoke);
         assert_eq!(worker.instance_id(), "fake-instance");
         let snapshot = worker.snapshot(3, Some(4), Some(5));
         assert_eq!(snapshot.restart_count, 3);

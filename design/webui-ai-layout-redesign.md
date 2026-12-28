@@ -1,5 +1,7 @@
 # WebUI AI Layout Redesign
 
+> 本文记录历史设计。当前支持范围以 [macOS 安装包与语音功能下线说明](macos-package-size.md) 为准。
+
 ## 背景
 
 当前 WebUI AI 页面把 Agent、ASR 和 IM Gateway 的多个配置 section 平铺在一级左侧导航中。用户进入 `/ai` 后默认落在 Agent General 配置，而不是开始一次 AI 任务；真正的 Agent Chat 又在内部维护一套独立的对话区、右侧线程 rail、`New Chat` 弹窗和 `Status` 弹窗。

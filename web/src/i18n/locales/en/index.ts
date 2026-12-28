@@ -15,8 +15,6 @@ import settings from "./settings";
 import imGateway from "./imGateway";
 import remoteInvoke from "./remoteInvoke";
 import shared from "./shared";
-import asr from "./asr";
-import asrTasks from "./asrTasks";
 import policy from "./policy";
 import toolbox from "./toolbox";
 
@@ -38,8 +36,6 @@ const messages = {
   imGateway,
   remoteInvoke,
   shared,
-  asr,
-  asrTasks,
   policy,
   toolbox,
 };

@@ -664,8 +664,8 @@ mod tests {
 
     #[tokio::test]
     async fn context_delivers_success_cancel_and_bounded_events() {
-        let (context, mut output_rx) = WorkerStdioContext::test_context(WorkerKind::Asr);
-        assert_eq!(context.kind, WorkerKind::Asr);
+        let (context, mut output_rx) = WorkerStdioContext::test_context(WorkerKind::RemoteInvoke);
+        assert_eq!(context.kind, WorkerKind::RemoteInvoke);
         assert_eq!(context.instance_id, "test-worker-instance");
 
         context
@@ -937,7 +937,7 @@ mod tests {
 
     #[tokio::test]
     async fn input_loop_treats_channel_close_as_implicit_shutdown() {
-        let (context, _output) = WorkerStdioContext::test_context(WorkerKind::Asr);
+        let (context, _output) = WorkerStdioContext::test_context(WorkerKind::RemoteInvoke);
         let (input_tx, input_rx) = mpsc::channel(1);
         let shutdown_seen = Arc::new(AtomicBool::new(false));
         let seen = shutdown_seen.clone();

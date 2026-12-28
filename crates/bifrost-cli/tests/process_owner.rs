@@ -15,7 +15,7 @@ async fn stdio_processes_exit_on_lost_reader_even_with_inherited_stdin() {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_bifrost"));
         if worker {
             cmd.env("BIFROST_WORKER_STARTUP_TOKEN", "owner-test")
-                .args(["auxiliary-worker", "--kind", "asr", "--data-dir"])
+                .args(["auxiliary-worker", "--kind", "im_gateway", "--data-dir"])
                 .arg(dir)
                 .args(["--admin-host", "127.0.0.1", "--admin-port", "0"]);
         } else {
@@ -64,7 +64,7 @@ async fn stdio_processes_exit_on_lost_reader_even_with_inherited_stdin() {
             };
             assert!(len > 0);
             let expected = if worker {
-                "Bifrost Worker asr"
+                "Bifrost Worker im_gateway"
             } else {
                 "Bifrost MCP"
             };

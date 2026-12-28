@@ -1,9 +1,4 @@
-export type AiModulePath =
-  | "/ai"
-  | "/ai/asr"
-  | "/ai/channels"
-  | "/ai/agents"
-  | "/ai/runs";
+export type AiModulePath = "/ai" | "/ai/channels" | "/ai/agents" | "/ai/runs";
 
 export function resolveLegacyAiDestination(
   params: URLSearchParams,
@@ -12,7 +7,6 @@ export function resolveLegacyAiDestination(
   const section = params.get("aiSection");
   const settings = params.get("settings");
 
-  if (view === "asr" || section === "tools-asr") return "/ai/asr";
   if (
     view === "im" ||
     settings === "im" ||
@@ -38,17 +32,6 @@ export function resolveLegacyAiDestination(
   return null;
 }
 
-const ASR_ROUTE_PARAMS = [
-  "asrTab",
-  "asrTask",
-  "asrTaskTab",
-  "asrFile",
-  "asrDay",
-  "asrDailyReport",
-  "asrDailyAgent",
-  "asrDailyAgentEdit",
-] as const;
-
 export function resolveLegacyAiRedirect(
   params: URLSearchParams,
 ): string | null {
@@ -56,12 +39,7 @@ export function resolveLegacyAiRedirect(
   if (!destination) return null;
 
   const next = new URLSearchParams();
-  if (destination === "/ai/asr") {
-    for (const key of ASR_ROUTE_PARAMS) {
-      const value = params.get(key);
-      if (value !== null) next.set(key, value);
-    }
-  } else if (destination === "/ai/runs") {
+  if (destination === "/ai/runs") {
     const session = params.get("session");
     if (session) next.set("q", session);
   }

@@ -6,7 +6,7 @@ const en = {
   "group.proxyDebug.title": "Proxy & Debugging",
   "group.proxyDebug.subtitle": "Inspect, script, replay, and route traffic with precision.",
   "group.remoteAi.title": "Remote & AI Automation",
-  "group.remoteAi.subtitle": "Remote access, local automation, IM agents, and speech transcription.",
+  "group.remoteAi.subtitle": "Remote access, local automation, and IM agents.",
   "tool.values.title": "Values",
   "tool.values.description": "Reusable variables and payload templates referenced by rules.",
   "tool.scripts.title": "Scripts",
@@ -23,8 +23,6 @@ const en = {
   "tool.automation.description": "App permissions, browser connections, and automation policies.",
   "tool.ai.title": "Agent Manager & IM",
   "tool.ai.description": "Feishu & Weixin channels, Agent Manager workspaces, and runners.",
-  "tool.asr.title": "Speech Transcription (ASR)",
-  "tool.asr.description": "Local speech recognition, directory tasks, and voiceprint workbench.",
 };
 
 export default en;

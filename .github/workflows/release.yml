@@ -598,7 +598,7 @@ jobs:
       - run: node scripts/sync-tauri-version.mjs
 
       # Both builds use the same runner and sidecar destination. Finish Intel
-      # before staging ARM-only sherpa libraries in GITHUB_ENV.
+      # before replacing the sidecar with the Apple Silicon binary.
       - name: Build and package macOS Intel
         shell: bash
         env:
@@ -648,16 +648,6 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
-      - name: Cache sherpa-onnx archive
-        uses: actions/cache@v4
-        with:
-          path: .ci-cache/sherpa-onnx
-          key: sherpa-onnx-${{ hashFiles('Cargo.lock') }}-aarch64-apple-darwin
-          restore-keys: |
-            sherpa-onnx-${{ hashFiles('Cargo.lock') }}-
-            sherpa-onnx-
-      - name: Prepare sherpa-onnx archive
-        run: bash scripts/ci/prepare-sherpa-onnx-archive.sh aarch64-apple-darwin static --stage-link-dir
       - name: Build and package macOS Apple Silicon
         shell: bash
         env:

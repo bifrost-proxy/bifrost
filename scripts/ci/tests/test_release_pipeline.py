@@ -91,7 +91,7 @@ class Assets(unittest.TestCase):
         self.assertIn("needs: [prepare, build, build-macos]", WORKFLOW)
         self.assertEqual(re.findall(r"^ +TARGET: (\S+)$", MAC_JOB, re.M), list(assets.MAC))
         self.assertIn('target="x86_64-apple-darwin,aarch64-apple-darwin"', MAC_JOB)
-        intel, arm = MAC_JOB.split("bash scripts/ci/prepare-sherpa-onnx-archive.sh")
+        intel, arm = MAC_JOB.split("- name: Build and package macOS Apple Silicon")
         self.assertIn("TARGET: x86_64-apple-darwin\n        run: &build-macos-target |", intel)
         self.assertIn("TARGET: aarch64-apple-darwin\n        run: *build-macos-target", arm)
         self.assertIn('node scripts/prepare-tauri-sidecar.mjs release "${TARGET}"', intel)
@@ -217,13 +217,9 @@ class Assets(unittest.TestCase):
         self.assertIn('"build:vite":', web_pkg)
         self.assertIn('"build:desktop:vite":', web_pkg)
 
-        # 4) Cache hygiene: explicit CARGO_INCREMENTAL=0, single root rust-cache target, staged sherpa link dir, 4 GiB pruning.
+        # 4) Cache hygiene: explicit CARGO_INCREMENTAL=0, single root rust-cache target, 4 GiB pruning.
         self.assertIn('CARGO_INCREMENTAL: "0"', WORKFLOW)
         self.assertNotIn("desktop/src-tauri ->", WORKFLOW)
-        self.assertIn(
-            "bash scripts/ci/prepare-sherpa-onnx-archive.sh aarch64-apple-darwin static --stage-link-dir",
-            WORKFLOW,
-        )
         prepare_section = WORKFLOW.split("\n  frontends:\n")[0]
         self.assertIn("target_bytes = 4 * 1024 * 1024 * 1024", prepare_section)
         self.assertIn("for page in range(1, 6):", prepare_section)

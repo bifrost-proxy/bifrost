@@ -1,4 +1,4 @@
-# IM Gateway、Agent 与语音工具
+# IM Gateway、Agent
 
 ## 飞书 / Lark 与微信 IM Gateway
 
@@ -27,7 +27,6 @@
 - 先执行 `im schedule preview <ID> ... --format json-pretty`，向用户展示任务内容、时区、Runner、目标和未来三次运行时间。
 - 用户明确确认后，再使用相同参数执行 `im schedule add`，并携带稳定的 `--idempotency-key` 防止重复创建。
 
-## Agent 与 AI 语音
+## Agent
 
 - `agent run` 启动任务，`agent guide` 引导进行中的任务。
-- 音频转写、字幕生成、说话人区分查 `ai asr`；语音输入、词表与唤醒词配置查 `ai voice`。

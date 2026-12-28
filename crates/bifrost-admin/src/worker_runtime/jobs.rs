@@ -465,11 +465,11 @@ mod tests {
         let _guard = test_guard();
         clear_for_tests();
         begin_request(
-            "asr:offline-jobs",
-            WorkerKind::Asr,
+            "remote_invoke:offline-jobs",
+            WorkerKind::RemoteInvoke,
             "request-1",
             Some("task-1"),
-            "asr.run_directory_task",
+            "remote_invoke.invoke",
         );
         mark_running("request-1");
         record_event(&WorkerEvent {
@@ -573,11 +573,11 @@ mod tests {
         let _guard = test_guard();
         clear_for_tests();
         begin_request(
-            "asr:offline-jobs",
-            WorkerKind::Asr,
+            "remote_invoke:offline-jobs",
+            WorkerKind::RemoteInvoke,
             "request-queued",
             Some("task-queued"),
-            "asr.run_directory_task",
+            "remote_invoke.invoke",
         );
         assert!(cancel_target("request-queued").is_some());
         assert!(cancel_rejected("request-queued", "worker unavailable"));
@@ -620,11 +620,11 @@ mod tests {
         for index in 0..=MAX_JOB_HISTORY {
             let request_id = format!("active-{index}");
             begin_request(
-                "asr:history-test",
-                WorkerKind::Asr,
+                "remote_invoke:history-test",
+                WorkerKind::RemoteInvoke,
                 &request_id,
                 Some(&request_id),
-                "asr.test",
+                "remote_invoke.test",
             );
             mark_running(&request_id);
         }
@@ -769,10 +769,10 @@ mod tests {
             let request_id = format!("terminal-{index}");
             begin_request(
                 "worker:history",
-                WorkerKind::Asr,
+                WorkerKind::RemoteInvoke,
                 &request_id,
                 None,
-                "asr.history",
+                "remote_invoke.history",
             );
             mark_failed(&request_id, "expected failure");
         }

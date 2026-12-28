@@ -464,7 +464,6 @@ for unsupported_args in \
     "ca info" \
     "system-proxy status" \
     "setting grant list" \
-    "ai voice sources" \
     "im provider list" \
     "agent run test"
 do
