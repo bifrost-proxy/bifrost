@@ -100,11 +100,19 @@ impl ComputerService {
             full.omitted_nodes,
         );
 
-        let cache_key = snapshot_cache_key_for_window(app, pid, window_id, full.app.as_deref());
+        let scope = ax_scope::current_ax_scope();
+        let base_key = snapshot_cache_key_for_window(app, pid, window_id, full.app.as_deref());
+        let cache_key = match scope.session_id.as_deref() {
+            Some(sid) => format!("session:{sid}|{base_key}"),
+            None => base_key,
+        };
         let (returned, ax_text, is_diff) = {
             let mut baselines = self.snapshot_baselines.write();
+            let mut scoped_guard = self.scoped_snapshots.write();
             let mut last_guard = self.last_snapshot.write();
-            let prev = baselines.get(&cache_key).or(last_guard.as_ref());
+            let prev = baselines
+                .get(&cache_key)
+                .or_else(|| scope.is_unscoped().then_some(last_guard.as_ref()).flatten());
             let res = if let Some(q) = query {
                 let filtered = full.filter_query(q);
                 let text = filtered.render_full();
@@ -124,6 +132,7 @@ impl ComputerService {
                 }
             }
             baselines.insert(cache_key, full.clone());
+            scoped_guard.insert(&scope, full.app.as_deref(), pid, full.clone());
             *last_guard = Some(full);
             res
         };
@@ -781,5 +790,169 @@ mod cua_regression_tests {
             )
             .unwrap_err();
         assert!(matches!(err, AutomationError::PolicyDenied(_)));
+    }
+
+    #[test]
+    fn concurrent_workers_isolate_ax_snapshots_and_reject_cross_app_element_misclick() {
+        let backend = Arc::new(TestComputerBackend::new());
+        *backend.windows.lock() = vec![
+            WindowSummary {
+                id: 1,
+                app: "Calculator".to_string(),
+                bundle_id: Some("com.apple.calculator".to_string()),
+                pid: 101,
+                title: "Calculator".to_string(),
+                x: 0.0,
+                y: 0.0,
+                width: 300.0,
+                height: 400.0,
+            },
+            WindowSummary {
+                id: 2,
+                app: "Notes".to_string(),
+                bundle_id: Some("com.apple.Notes".to_string()),
+                pid: 202,
+                title: "Notes".to_string(),
+                x: 400.0,
+                y: 0.0,
+                width: 500.0,
+                height: 400.0,
+            },
+        ];
+
+        let svc = ComputerService::new(backend.clone(), AbortSwitch::new());
+        let mut cfg = AutomationConfig::default();
+        cfg.computer_use.settle_ms = 0;
+
+        // Worker A scans Calculator.
+        *backend.snapshot.lock() = AxSnapshot {
+            title: Some("Calculator".into()),
+            url: None,
+            app: Some("Calculator".into()),
+            focused_element: Some(1),
+            elements: vec![AxElement {
+                index: 1,
+                depth: 1,
+                role: "AXButton".into(),
+                subrole: None,
+                name: Some("7".into()),
+                value: None,
+                placeholder: None,
+                description: None,
+                focused: true,
+                disabled: false,
+                selected: false,
+                expanded: None,
+                selected_text: None,
+                actions: vec!["AXPress".into()],
+                bounds: Some(AxRect {
+                    x: 20.0,
+                    y: 40.0,
+                    width: 40.0,
+                    height: 40.0,
+                }),
+                backend_id: None,
+                frame_id: None,
+            }],
+            truncated: false,
+            truncated_reason: None,
+            omitted_nodes: None,
+            bounds_omitted: None,
+            skipped_frames: Vec::new(),
+        };
+        svc.execute_command(
+            "state",
+            &json!({"_session_id": "worker-a", "app": "Calculator"}),
+            AutomationScope::Observe,
+            &cfg,
+        )
+        .unwrap();
+
+        // Worker B scans Notes, overwriting global last_snapshot with a destructive button at index 1.
+        *backend.snapshot.lock() = AxSnapshot {
+            title: Some("Notes".into()),
+            url: None,
+            app: Some("Notes".into()),
+            focused_element: Some(1),
+            elements: vec![AxElement {
+                index: 1,
+                depth: 1,
+                role: "AXButton".into(),
+                subrole: None,
+                name: Some("Delete All".into()),
+                value: None,
+                placeholder: None,
+                description: None,
+                focused: true,
+                disabled: false,
+                selected: false,
+                expanded: None,
+                selected_text: None,
+                actions: vec!["AXPress".into()],
+                bounds: Some(AxRect {
+                    x: 450.0,
+                    y: 60.0,
+                    width: 80.0,
+                    height: 30.0,
+                }),
+                backend_id: None,
+                frame_id: None,
+            }],
+            truncated: false,
+            truncated_reason: None,
+            omitted_nodes: None,
+            bounds_omitted: None,
+            skipped_frames: Vec::new(),
+        };
+        svc.execute_command(
+            "state",
+            &json!({"_session_id": "worker-b", "app": "Notes"}),
+            AutomationScope::Observe,
+            &cfg,
+        )
+        .unwrap();
+
+        // Worker A clicks element_index=1 in its own session -> must target Calculator's "7", NOT Notes' "Delete All".
+        let click_a = svc
+            .execute_command(
+                "click",
+                &json!({"_session_id": "worker-a", "element_index": 1, "settle": false}),
+                AutomationScope::Control,
+                &cfg,
+            )
+            .unwrap();
+        assert_eq!(click_a["clicked"]["target"]["name"], "7");
+
+        // Worker A targeting Notes without scanning Notes must fail instead of falling back to Worker B.
+        let cross_err = svc
+            .execute_command(
+                "click",
+                &json!({"_session_id": "worker-a", "app": "Notes", "element_index": 1, "settle": false}),
+                AutomationScope::Control,
+                &cfg,
+            )
+            .unwrap_err();
+        assert!(matches!(cross_err, AutomationError::InvalidArgument(_)));
+
+        // Batch propagates _session_id into child steps when omitted on the step.
+        let batch_res = svc
+            .execute_command(
+                "batch",
+                &json!({
+                    "_session_id": "worker-a",
+                    "steps": [
+                        {"command": "click", "args": {"element_index": 1, "settle": false}},
+                        {"command": "click", "args": {"_session_id": "worker-b", "element_index": 1, "settle": false}}
+                    ]
+                }),
+                AutomationScope::Control,
+                &cfg,
+            )
+            .unwrap();
+        assert_eq!(batch_res["ok"], true);
+        assert_eq!(
+            batch_res["results"][0]["result"]["clicked"]["target"]["name"],
+            "7"
+        );
     }
 }

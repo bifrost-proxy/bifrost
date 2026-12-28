@@ -2,6 +2,21 @@
 //! drops them. Replace the focused plain text selection through AX instead.
 use super::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaretRestore {
+    Restored,
+    Unsupported,
+    Failed,
+}
+
+fn classify_caret_restore_rc(rc: i32) -> CaretRestore {
+    match rc {
+        0 => CaretRestore::Restored,
+        -25205 | -25208 => CaretRestore::Unsupported,
+        _ => CaretRestore::Failed,
+    }
+}
+
 fn failure(message: &str) -> AutomationError {
     AutomationError::ComputerUse(message.to_owned())
 }
@@ -10,6 +25,8 @@ fn application(pid: i32, window: u32) -> Result<OwnedAxRef> {
     // SAFETY: Both Create and Copy return owned references, released by Drop.
     let app = OwnedAxRef(unsafe { AXUIElementCreateApplication(pid) });
     if !app.0.is_null() {
+        // Ensure Electron and Chromium renderers expose their AX tree before querying focus.
+        let _ = enable_ax_accessibility_for_app(app.0);
         if let Some(raw) = ax_copy_attr(app.0, "AXFocusedWindow") {
             let focused = OwnedAxRef(raw as AXUIElementRef);
             let mut id = 0;
@@ -70,6 +87,11 @@ fn focused_field(app: &OwnedAxRef, pid: i32) -> Option<OwnedAxRef> {
     }
     // Newly opened background tabs can report focus only on the field.
     // Keep this bounded lookup separate from the caller's element indices.
+    let _scope =
+        super::super::ax_scope::AxScopeGuard::enter(super::super::ax_scope::AxScopeContext {
+            pid: Some(pid as u32),
+            ..Default::default()
+        });
     let probe = MacOsComputerBackend::default();
     let tree = probe
         .get_ax_tree(
@@ -161,10 +183,11 @@ pub(super) fn insert(pid: i32, window: u32, text: &str) -> Result<bool> {
                     return Ok(true);
                 }
                 if !restoring {
-                    if ax_set_range(el, caret) != 0 {
-                        break;
+                    match classify_caret_restore_rc(ax_set_range(el, caret)) {
+                        CaretRestore::Restored => restoring = true,
+                        CaretRestore::Unsupported => return Ok(true),
+                        CaretRestore::Failed => break,
                     }
-                    restoring = true;
                 }
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -297,5 +320,13 @@ mod tests {
         ] {
             assert!(edit(start, len).is_none());
         }
+    }
+
+    #[test]
+    fn caret_restore_rc_distinguishes_success_unsupported_and_failure() {
+        assert_eq!(classify_caret_restore_rc(0), CaretRestore::Restored);
+        assert_eq!(classify_caret_restore_rc(-25205), CaretRestore::Unsupported);
+        assert_eq!(classify_caret_restore_rc(-25208), CaretRestore::Unsupported);
+        assert_eq!(classify_caret_restore_rc(-25204), CaretRestore::Failed);
     }
 }

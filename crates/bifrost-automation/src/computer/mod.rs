@@ -1,14 +1,17 @@
 mod approval_channel;
+mod ax_scope;
 #[cfg(test)]
 mod coverage_tests;
 pub(crate) mod helper_install;
 #[cfg(any(target_os = "macos", test))]
 mod helper_lifetime;
 pub mod helper_protocol;
+#[cfg(any(target_os = "macos", test))]
+mod helper_recovery;
 mod image_meta;
 #[cfg(target_os = "macos")]
 mod macos;
-mod macos_capture;
+pub(crate) mod macos_capture;
 #[cfg(target_os = "macos")]
 pub mod macos_helper_app;
 #[cfg(target_os = "macos")]
@@ -374,6 +377,17 @@ pub(crate) struct CachedScreenshotFrame {
     pub(crate) session_id: Option<String>,
 }
 
+/// Desktop-mutating Control operations serialize after policy and approval checks so
+/// concurrent workers never interleave keystrokes, clicks, drags, or clipboard writes,
+/// while interactive approval waits, read-only queries, and emergency aborts never block.
+pub(crate) fn requires_desktop_mutation_lock(op: &str) -> bool {
+    computer_action_tier(op) == ActionTier::Control
+        && !matches!(
+            op,
+            "abort" | "approve_app" | "deny_app" | "clear_app_approval" | "batch"
+        )
+}
+
 pub struct ComputerService {
     #[cfg(any(target_os = "macos", test))]
     helper_owner: std::sync::OnceLock<std::fs::File>,
@@ -382,9 +396,11 @@ pub struct ComputerService {
     pub(crate) backend: Arc<dyn ComputerBackend>,
     pub(crate) abort_switch: AbortSwitch,
     last_snapshot: Arc<RwLock<Option<AxSnapshot>>>,
+    scoped_snapshots: Arc<RwLock<ax_scope::ScopedAxStore<AxSnapshot>>>,
     snapshot_baselines: Arc<RwLock<std::collections::HashMap<String, AxSnapshot>>>,
     last_screenshot_frame: Arc<RwLock<Option<CachedScreenshotFrame>>>,
     rate_limiter: Arc<ActionRateLimiter>,
+    pub(crate) desktop_mutation_lock: Arc<parking_lot::Mutex<()>>,
     #[cfg(any(target_os = "macos", test))]
     cursors: Arc<parking_lot::Mutex<session::BackgroundCursors>>,
     pub(crate) approvals: AppApprovalStore,
@@ -407,9 +423,11 @@ impl ComputerService {
             backend,
             abort_switch,
             last_snapshot: Arc::default(),
+            scoped_snapshots: Arc::default(),
             snapshot_baselines: Arc::default(),
             last_screenshot_frame: Arc::default(),
             rate_limiter: Arc::default(),
+            desktop_mutation_lock: Arc::default(),
             #[cfg(any(target_os = "macos", test))]
             cursors: Arc::default(),
             approvals,
@@ -519,6 +537,19 @@ impl ComputerService {
         scope: AutomationScope,
         config: &AutomationConfig,
     ) -> Result<Value> {
+        let ax_scope = ax_scope::AxScopeContext::from_args(args);
+        ax_scope::with_ax_scope(ax_scope, || {
+            self.execute_command_scoped(op, args, scope, config)
+        })
+    }
+
+    fn execute_command_scoped(
+        &self,
+        op: &str,
+        args: &Value,
+        scope: AutomationScope,
+        config: &AutomationConfig,
+    ) -> Result<Value> {
         let tier = computer_action_tier(op);
         enforce_scope(scope, tier, "computer_use", op)?;
         let cfg = &config.computer_use;
@@ -558,6 +589,21 @@ impl ComputerService {
         if let Some(dir) = self.data_dir.as_deref() {
             return helper_protocol::execute_on_helper(dir, op, args, config, self);
         }
+        // Complete any untargeted point approval BEFORE acquiring desktop_mutation_lock so
+        // a 60s interactive approval wait never stalls other workers targeting approved apps.
+        if requires_desktop_mutation_lock(op) {
+            self.enforce_pre_lock_point_policy(op, args, cfg, target)?;
+        }
+        let _desktop_mutation_guard =
+            requires_desktop_mutation_lock(op).then(|| self.desktop_mutation_lock.lock());
+        self.abort_switch.check()?;
+        #[cfg(target_os = "macos")]
+        let _mouse_takeover_guard = (tier == ActionTier::Control).then(|| {
+            macos_objc::ForegroundMouseTakeoverGuard::enter(
+                cfg.abort_on_mouse_takeover,
+                window_target::destination().is_some(),
+            )
+        });
         if tier == ActionTier::Control {
             self.rate_limiter
                 .check_and_record(cfg.max_actions_per_minute)?;
@@ -1324,6 +1370,48 @@ impl ComputerService {
         None
     }
 
+    fn enforce_pre_lock_point_policy(
+        &self,
+        op: &str,
+        args: &Value,
+        cfg: &ComputerUseConfig,
+        t: Target<'_>,
+    ) -> Result<()> {
+        if !t.is_omitted() {
+            return Ok(());
+        }
+        if op == "drag" {
+            let space = self.effective_coordinate_space(args);
+            if let Ok(raw_pts) = parse_drag_points(args) {
+                for (rx, ry) in raw_pts {
+                    if let Ok((px, py)) = self.map_coord(rx, ry, space) {
+                        self.enforce_point_policy(args, cfg, px, py)?;
+                    }
+                }
+            }
+            return Ok(());
+        }
+        if matches!(
+            op,
+            "click"
+                | "mouse_move"
+                | "hover"
+                | "scroll"
+                | "drag_start"
+                | "drag_move"
+                | "drag_end"
+                | "set_value"
+                | "perform_action"
+                | "perform_secondary_action"
+                | "select_text"
+        ) {
+            if let Ok((x, y)) = self.resolve_coordinates(args) {
+                self.enforce_point_policy(args, cfg, x, y)?;
+            }
+        }
+        Ok(())
+    }
+
     fn enforce_point_policy(
         &self,
         args: &Value,
@@ -1563,6 +1651,22 @@ impl ComputerService {
     }
 
     fn lookup_element(&self, idx: usize) -> Result<AxElement> {
+        let scope = ax_scope::current_ax_scope();
+        {
+            let scoped = self.scoped_snapshots.read();
+            if let Some(snap) = scoped.get(&scope) {
+                return snap.find_by_index(idx).cloned().ok_or_else(|| {
+                    AutomationError::NotFound(format!(
+                        "element_index {idx} not found in scoped AX snapshot"
+                    ))
+                });
+            }
+        }
+        if !scope.is_unscoped() {
+            return Err(invalid_arg(
+                "no cached AX state for the requested session/app; call 'state' for that target before targeting by element_index",
+            ));
+        }
         let guard = self.last_snapshot.read();
         let snap = guard.as_ref().ok_or_else(|| {
             invalid_arg("no cached AX state; call 'state' before targeting by element_index")

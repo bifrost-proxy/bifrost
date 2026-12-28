@@ -1,11 +1,13 @@
 mod ax_tree;
 use ax_tree::{ax_element_doc_text, find_document_text_in_tree, find_target_ax_window, walk_ax};
 mod chromium;
+mod ime;
 mod scroll;
 
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 use std::time::Duration;
 
 use core_foundation::array::CFArray;
@@ -110,8 +112,155 @@ impl Drop for OwnedAxRef {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TypedKeyStep {
+    Return,
+    Tab,
+    Unicode([u16; 2], usize),
+}
+
+pub(crate) fn plan_typed_key_steps(text: &str) -> Vec<TypedKeyStep> {
+    let mut out = Vec::new();
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push(TypedKeyStep::Return);
+            }
+            '\n' => out.push(TypedKeyStep::Return),
+            '\t' => out.push(TypedKeyStep::Tab),
+            other => {
+                let mut buf = [0u16; 2];
+                let len = other.encode_utf16(&mut buf).len();
+                out.push(TypedKeyStep::Unicode(buf, len));
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn dispatch_typed_key_steps(
+    steps: &[TypedKeyStep],
+    mut post: impl FnMut(u16, bool, u64, Option<&[u16]>) -> Result<()>,
+) -> Result<()> {
+    for &step in steps {
+        match step {
+            TypedKeyStep::Return => {
+                post(36, true, 0, None)?;
+                post(36, false, 0, None)?;
+            }
+            TypedKeyStep::Tab => {
+                post(48, true, 0, None)?;
+                post(48, false, 0, None)?;
+            }
+            TypedKeyStep::Unicode(buf, len) => {
+                post(0, true, 0, Some(&buf[..len]))?;
+                post(0, false, 0, Some(&buf[..len]))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn build_ax_snapshot(app_title: Option<String>, walk_state: AxWalkState) -> AxSnapshot {
+    let truncated = walk_state.truncated_by_nodes || walk_state.truncated_by_depth;
+    let truncated_reason = if walk_state.truncated_by_nodes {
+        Some("max_nodes".to_string())
+    } else if walk_state.truncated_by_depth {
+        Some("max_depth".to_string())
+    } else {
+        None
+    };
+    let omitted_nodes = (walk_state.omitted_nodes > 0).then_some(walk_state.omitted_nodes);
+    AxSnapshot {
+        title: app_title.clone(),
+        url: None,
+        app: app_title,
+        focused_element: walk_state.focused_index,
+        elements: walk_state.elements,
+        truncated,
+        truncated_reason,
+        omitted_nodes,
+        bounds_omitted: None,
+        skipped_frames: Vec::new(),
+    }
+}
+
+fn walk_ax_once(root: AXUIElementRef, opts: AxQueryOptions) -> AxWalkState {
+    let focused_ref = ax_copy_attr(root, "AXFocusedUIElement");
+    let target_window = opts
+        .window_id
+        .and_then(|wid| find_target_ax_window(root, wid));
+    let walk_root = target_window.as_ref().map_or(root, |w| w.0);
+    let mut walk_state = AxWalkState {
+        max_depth: opts.max_depth.clamp(1, 32),
+        max_nodes: opts.max_nodes.clamp(10, 3000),
+        include_menu_bar: opts.include_menu_bar,
+        focused_ref,
+        focused_index: None,
+        elements: Vec::new(),
+        handles: Vec::new(),
+        visited: HashSet::new(),
+        truncated_by_nodes: false,
+        truncated_by_depth: false,
+        omitted_nodes: 0,
+    };
+    walk_ax(walk_root, 0, &mut walk_state);
+    drop(target_window);
+    if let Some(f) = focused_ref {
+        unsafe { CFRelease(f) };
+    }
+    walk_state
+}
+
+pub(crate) fn should_retry_ax_walk(
+    first_activation: bool,
+    element_count: usize,
+    attempt: usize,
+) -> bool {
+    const MAX_RETRIES: usize = 2;
+    const HOLLOW_TREE_THRESHOLD: usize = 3;
+    first_activation && attempt < MAX_RETRIES && element_count <= HOLLOW_TREE_THRESHOLD
+}
+
+pub(crate) fn run_ax_walk_with_retries<T>(
+    first_activation: bool,
+    retry_delays_ms: &[u64],
+    mut walk_once: impl FnMut() -> T,
+    element_count: impl Fn(&T) -> usize,
+    mut on_sleep: impl FnMut(u64),
+) -> T {
+    let mut attempt = 0usize;
+    loop {
+        let state = walk_once();
+        if should_retry_ax_walk(first_activation, element_count(&state), attempt) {
+            let delay = retry_delays_ms[attempt.min(retry_delays_ms.len().saturating_sub(1))];
+            attempt += 1;
+            on_sleep(delay);
+            continue;
+        }
+        return state;
+    }
+}
+
+/// Enables both `AXEnhancedUserInterface` and `AXManualAccessibility` on an AXApplication root.
+/// Returns `true` when `AXManualAccessibility` was not previously enabled and was accepted.
+pub(crate) fn enable_ax_accessibility_for_app(root: AXUIElementRef) -> bool {
+    if root.is_null() {
+        return false;
+    }
+    let was_manual = ax_bool_attr(root, "AXManualAccessibility") == Some(true);
+    ax_set_bool_attr(root, "AXEnhancedUserInterface", true);
+    let rc = ax_set_bool_attr_rc(root, "AXManualAccessibility", true);
+    !was_manual && rc == 0
+}
+
 pub struct MacOsComputerBackend {
-    ax_handles: Mutex<Vec<OwnedAxRef>>,
+    ax_handles: Mutex<super::ax_scope::ScopedAxStore<Arc<Vec<OwnedAxRef>>>>,
+    ax_manual_activated_pids: Mutex<HashSet<u32>>,
     active_drag: Mutex<Option<(f64, f64)>>,
     held_keys: Mutex<Vec<(u16, u64)>>,
 }
@@ -119,7 +268,8 @@ pub struct MacOsComputerBackend {
 impl MacOsComputerBackend {
     pub fn new() -> Self {
         Self {
-            ax_handles: Mutex::new(Vec::new()),
+            ax_handles: Mutex::new(super::ax_scope::ScopedAxStore::default()),
+            ax_manual_activated_pids: Mutex::new(HashSet::new()),
             active_drag: Mutex::new(None),
             held_keys: Mutex::new(Vec::new()),
         }
@@ -241,13 +391,86 @@ impl MacOsComputerBackend {
         Ok(root)
     }
 
+    pub(crate) fn resolve_target_pid_and_bundle(
+        &self,
+        app: Option<&str>,
+        pid: Option<u32>,
+    ) -> (Option<u32>, Option<String>) {
+        let resolved_pid = pid
+            .or_else(|| app.and_then(|a| self.resolve_app_pid(a)))
+            .or_else(|| macos_objc::frontmost_application().map(|fm| fm.pid));
+        let bundle = resolved_pid.and_then(|p| {
+            macos_objc::running_applications()
+                .get(&p)
+                .and_then(|info| info.bundle_id.clone())
+        });
+        (resolved_pid, bundle)
+    }
+
+    fn store_scoped_ax_handles(
+        &self,
+        mut scope: super::ax_scope::AxScopeContext,
+        resolved_app: Option<&str>,
+        resolved_pid: Option<u32>,
+        resolved_bundle: Option<String>,
+        handles: Vec<OwnedAxRef>,
+    ) {
+        if scope.bundle_id.is_none() {
+            scope.bundle_id = resolved_bundle.map(|b| b.to_ascii_lowercase());
+        }
+        self.ax_handles
+            .lock()
+            .insert(&scope, resolved_app, resolved_pid, Arc::new(handles));
+    }
+
+    pub(crate) fn collect_ax_tree_for_root(
+        &self,
+        root: AXUIElementRef,
+        app: Option<&str>,
+        pid: Option<u32>,
+        opts: AxQueryOptions,
+        scope: super::ax_scope::AxScopeContext,
+    ) -> AxSnapshot {
+        let manual_newly_enabled = enable_ax_accessibility_for_app(root);
+        let app_title = ax_string_attr(root, "AXTitle").or_else(|| app.map(str::to_string));
+        let (resolved_pid, resolved_bundle) = self.resolve_target_pid_and_bundle(app, pid);
+        let is_chromium_or_electron = super::window_target::is_chromium_or_electron_process(
+            resolved_pid,
+            resolved_bundle.as_deref(),
+        );
+        let first_activation = manual_newly_enabled
+            || resolved_pid.is_some_and(|p| {
+                is_chromium_or_electron && self.ax_manual_activated_pids.lock().insert(p)
+            });
+
+        let mut walk_state = run_ax_walk_with_retries(
+            first_activation,
+            &[100, 150],
+            || walk_ax_once(root, opts),
+            |s| s.elements.len(),
+            |delay| std::thread::sleep(Duration::from_millis(delay)),
+        );
+
+        let handles = std::mem::take(&mut walk_state.handles);
+        self.store_scoped_ax_handles(
+            scope,
+            app_title.as_deref(),
+            resolved_pid,
+            resolved_bundle,
+            handles,
+        );
+        build_ax_snapshot(app_title, walk_state)
+    }
+
     pub(crate) fn resolve_app_pid_pub(&self, app: &str) -> Option<u32> {
         self.resolve_app_pid(app)
     }
 
     fn get_retained_handle(&self, element_index: usize) -> Option<OwnedAxRef> {
+        let scope = super::ax_scope::current_ax_scope();
         let guard = self.ax_handles.lock();
-        let entry = guard.get(element_index.checked_sub(1)?)?;
+        let handles = guard.get(&scope)?;
+        let entry = handles.get(element_index.checked_sub(1)?)?;
         (!entry.0.is_null()).then(|| unsafe { OwnedAxRef::retain(entry.0) })
     }
 
@@ -983,68 +1206,17 @@ impl ComputerBackend for MacOsComputerBackend {
     ) -> Result<AxSnapshot> {
         require_accessibility()?;
 
+        let scope = super::ax_scope::current_ax_scope();
         let root = match self.resolve_ax_root(app, pid, opts.auto_launch) {
             Ok(r) => r,
             Err(e) => {
-                self.ax_handles.lock().clear();
+                self.ax_handles.lock().clear_scope(&scope);
                 return Err(e);
             }
         };
-
-        // Best-effort enable full accessibility tree for Chromium/Electron/Feishu/VSCode/Slack.
-        ax_set_bool_attr(root, "AXEnhancedUserInterface", true);
-
-        let focused_ref = ax_copy_attr(root, "AXFocusedUIElement");
-        let app_title = ax_string_attr(root, "AXTitle").or_else(|| app.map(str::to_string));
-        let target_window = opts
-            .window_id
-            .and_then(|wid| find_target_ax_window(root, wid));
-        let walk_root = target_window.as_ref().map_or(root, |w| w.0);
-
-        let mut walk_state = AxWalkState {
-            max_depth: opts.max_depth.clamp(1, 32),
-            max_nodes: opts.max_nodes.clamp(10, 3000),
-            include_menu_bar: opts.include_menu_bar,
-            focused_ref,
-            focused_index: None,
-            elements: Vec::new(),
-            handles: Vec::new(),
-            visited: HashSet::new(),
-            truncated_by_nodes: false,
-            truncated_by_depth: false,
-            omitted_nodes: 0,
-        };
-        walk_ax(walk_root, 0, &mut walk_state);
-        drop(target_window);
-
-        if let Some(f) = focused_ref {
-            unsafe { CFRelease(f) };
-        }
+        let snap = self.collect_ax_tree_for_root(root, app, pid, opts, scope);
         unsafe { CFRelease(root.cast()) };
-
-        let truncated = walk_state.truncated_by_nodes || walk_state.truncated_by_depth;
-        let truncated_reason = if walk_state.truncated_by_nodes {
-            Some("max_nodes".to_string())
-        } else if walk_state.truncated_by_depth {
-            Some("max_depth".to_string())
-        } else {
-            None
-        };
-        let omitted_nodes = (walk_state.omitted_nodes > 0).then_some(walk_state.omitted_nodes);
-
-        *self.ax_handles.lock() = walk_state.handles;
-        Ok(AxSnapshot {
-            title: app_title.clone(),
-            url: None,
-            app: app_title,
-            focused_element: walk_state.focused_index,
-            elements: walk_state.elements,
-            truncated,
-            truncated_reason,
-            omitted_nodes,
-            bounds_omitted: None,
-            skipped_frames: Vec::new(),
-        })
+        Ok(snap)
     }
 
     // A plain coordinate click can often be delivered directly to an AX control.
@@ -1360,13 +1532,7 @@ impl ComputerBackend for MacOsComputerBackend {
             }
             chromium::ensure_foreground(pid, window)?;
         }
-        for ch in text.chars() {
-            let mut buf = [0u16; 2];
-            let units = ch.encode_utf16(&mut buf);
-            post_key_event(0, true, 0, Some(units))?;
-            post_key_event(0, false, 0, Some(units))?;
-        }
-        Ok(())
+        dispatch_typed_key_steps(&plan_typed_key_steps(text), post_key_event)
     }
 
     fn press_key(&self, chord: &KeyChord) -> Result<()> {
@@ -1389,6 +1555,8 @@ impl ComputerBackend for MacOsComputerBackend {
         if let Some((pid, window)) = super::window_target::chromium_target() {
             chromium::ensure_foreground(pid, window)?;
         }
+        let _ime_guard =
+            ime::should_guard_ime_for_key_chord(chord).then(ime::AsciiInputGuard::acquire);
         let (down_ev, up_evs) = plan_key_events(keycode, chord.modifiers, action);
         if let Some((kc, is_down, fl)) = down_ev {
             post_key_event(kc, is_down, fl, None)?;

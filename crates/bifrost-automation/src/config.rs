@@ -9,12 +9,40 @@ use crate::error::{classify_automation_error, StructuredAutomationError};
 const AUTOMATION_CONFIG_FILE: &str = "automation.json";
 pub const DEFAULT_MANAGED_CDP_PORT: u16 = 9222;
 pub const DEFAULT_SENSITIVE_BLOCKED_APPS: &[&str] = &[
+    // Apple built-in credential stores
     "Keychain Access",
+    "钥匙串访问",
     "com.apple.keychainaccess",
-    "1Password",
-    "com.1password.1password",
     "Passwords",
+    "密码",
     "com.apple.Passwords",
+    // 1Password (v7, v8, App Store, Mini)
+    "1Password",
+    "1Password 7",
+    "1Password 8",
+    "com.1password.1password",
+    "com.1password.*",
+    "com.agilebits.onepassword*",
+    // Bitwarden
+    "Bitwarden",
+    "com.bitwarden.desktop",
+    "com.bitwarden.*",
+    // KeePassXC
+    "KeePassXC",
+    "org.keepassxc.keepassxc",
+    "org.keepassxc.*",
+    // Dashlane
+    "Dashlane",
+    "com.dashlane.Dashlane",
+    "com.dashlane.*",
+    // LastPass
+    "LastPass",
+    "com.lastpass.LastPass",
+    "com.lastpass.*",
+    // Enpass
+    "Enpass",
+    "in.sinew.Enpass-Desktop",
+    "in.sinew.Enpass*",
 ];
 
 #[derive(Debug, Error)]
@@ -119,6 +147,8 @@ pub struct ComputerUseConfig {
     pub approval_wait_timeout_ms: u64,
     /// Listen for physical Escape key during active Computer Use takeover to abort immediately.
     pub enable_escape_abort: bool,
+    /// Abort active foreground takeover when sustained physical mouse movement is detected (opt-in; default false).
+    pub abort_on_mouse_takeover: bool,
 }
 
 impl Default for ComputerUseConfig {
@@ -137,6 +167,7 @@ impl Default for ComputerUseConfig {
             require_app_approval: false,
             approval_wait_timeout_ms: 0,
             enable_escape_abort: true,
+            abort_on_mouse_takeover: false,
         }
     }
 }
@@ -311,5 +342,48 @@ mod tests {
         std::fs::write(AutomationConfig::file_path(dir.path()), "{not json").expect("write");
         let err = AutomationConfig::load(dir.path()).expect_err("should fail");
         assert!(matches!(err, AutomationError::Json(_)));
+    }
+
+    #[test]
+    fn default_sensitive_blocked_apps_cover_major_password_managers_and_localized_names() {
+        let cfg = ComputerUseConfig::default();
+        assert!(!cfg.abort_on_mouse_takeover);
+        for (app, bundle) in [
+            (Some("Keychain Access"), Some("com.apple.keychainaccess")),
+            (Some("钥匙串访问"), None),
+            (Some("Passwords"), Some("com.apple.Passwords")),
+            (Some("密码"), None),
+            (Some("1Password"), Some("com.1password.1password")),
+            (Some("1Password 8"), Some("com.1password.browser-helper")),
+            (Some("1Password 7"), Some("com.agilebits.onepassword7")),
+            (Some("Bitwarden"), Some("com.bitwarden.desktop")),
+            (Some("KeePassXC"), Some("org.keepassxc.keepassxc")),
+            (Some("Dashlane"), Some("com.dashlane.Dashlane")),
+            (Some("LastPass"), Some("com.lastpass.LastPass")),
+            (Some("Enpass"), Some("in.sinew.Enpass-Desktop")),
+        ] {
+            assert!(
+                crate::policy::enforce_app_policy(&cfg, app, bundle).is_err(),
+                "expected sensitive app {app:?} / {bundle:?} to be blocked by default"
+            );
+            let win = crate::computer::WindowSummary {
+                id: 1,
+                app: app.unwrap_or("App").to_string(),
+                bundle_id: bundle.map(str::to_string),
+                pid: 100,
+                title: String::new(),
+                x: 0.0,
+                y: 0.0,
+                width: 400.0,
+                height: 300.0,
+            };
+            assert!(
+                crate::computer::macos_capture::is_window_blocked(&cfg, &win),
+                "expected screenshot redaction to block {app:?} / {bundle:?}"
+            );
+        }
+        assert!(
+            crate::policy::enforce_app_policy(&cfg, Some("Notes"), Some("com.apple.Notes")).is_ok()
+        );
     }
 }

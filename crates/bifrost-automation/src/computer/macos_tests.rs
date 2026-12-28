@@ -350,3 +350,307 @@ fn select_ax_window_index_matches_requested_window_id_and_handles_missing_entrie
     assert!(ax_tree::find_target_ax_window(self_app, u64::MAX).is_none());
     unsafe { CFRelease(self_app.cast()) };
 }
+
+#[test]
+fn electron_ax_retry_and_scoped_ax_handles_behave_safely() {
+    // Readiness retry runs ONLY on first_activation, up to 2 times for hollow shells.
+    assert!(should_retry_ax_walk(true, 1, 0));
+    assert!(should_retry_ax_walk(true, 3, 1));
+    assert!(!should_retry_ax_walk(true, 4, 0));
+    assert!(!should_retry_ax_walk(true, 1, 2));
+    assert!(!should_retry_ax_walk(false, 1, 0));
+    assert!(!should_retry_ax_walk(false, 2, 1));
+
+    // Null element safely returns false; valid process AXUIElementRef does not panic.
+    assert!(!enable_ax_accessibility_for_app(std::ptr::null_mut()));
+    let pid = std::process::id() as i32;
+    let raw_app = unsafe { AXUIElementCreateApplication(pid) };
+    let owned_app = OwnedAxRef(raw_app);
+    let walked = walk_ax_once(
+        owned_app.0,
+        AxQueryOptions {
+            max_depth: 2,
+            max_nodes: 20,
+            auto_launch: false,
+            include_menu_bar: false,
+            window_id: None,
+        },
+    );
+    assert!(!walked.elements.is_empty());
+    let _ = enable_ax_accessibility_for_app(owned_app.0);
+
+    // Scoped ax_handles prevent Worker B from overwriting Worker A's retained AXUIElementRefs.
+    let backend = MacOsComputerBackend::new();
+    let sys_ref = OwnedAxRef(unsafe { AXUIElementCreateSystemWide() });
+    let scope_a = crate::computer::ax_scope::AxScopeContext::from_args(&json!({
+        "_session_id": "worker-a",
+        "app": "Calculator"
+    }));
+    let scope_b = crate::computer::ax_scope::AxScopeContext::from_args(&json!({
+        "_session_id": "worker-b",
+        "app": "Notes"
+    }));
+    backend.ax_handles.lock().insert(
+        &scope_a,
+        Some("Calculator"),
+        Some(pid as u32),
+        Arc::new(vec![unsafe { OwnedAxRef::retain(owned_app.0) }]),
+    );
+    backend.ax_handles.lock().insert(
+        &scope_b,
+        Some("Notes"),
+        Some(999_999),
+        Arc::new(vec![unsafe { OwnedAxRef::retain(sys_ref.0) }]),
+    );
+
+    let got_a = crate::computer::ax_scope::with_ax_scope(scope_a.clone(), || {
+        backend.get_retained_handle(1)
+    })
+    .expect("worker A handle preserved");
+    let got_b = crate::computer::ax_scope::with_ax_scope(scope_b.clone(), || {
+        backend.get_retained_handle(1)
+    })
+    .expect("worker B handle preserved");
+    assert_eq!(got_a, owned_app);
+    assert_eq!(got_b, sys_ref);
+    assert_ne!(got_a, got_b);
+}
+
+#[test]
+fn typed_key_steps_and_ax_walk_retry_driver_cover_all_branches() {
+    let steps = plan_typed_key_steps("a\r\nb\nc\rd\t你🌱");
+    assert_eq!(steps.len(), 10);
+    assert_eq!(steps[1], TypedKeyStep::Return);
+    assert_eq!(steps[3], TypedKeyStep::Return);
+    assert_eq!(steps[5], TypedKeyStep::Return);
+    assert_eq!(steps[7], TypedKeyStep::Tab);
+    assert!(matches!(steps[8], TypedKeyStep::Unicode(_, 1)));
+    assert!(matches!(steps[9], TypedKeyStep::Unicode(_, 2)));
+    let mut posted = Vec::new();
+    dispatch_typed_key_steps(&steps, |kc, down, flags, uni| {
+        posted.push((kc, down, flags, uni.map(|u| u.to_vec())));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(posted.len(), steps.len() * 2);
+    assert_eq!(posted[2], (36, true, 0, None));
+    assert_eq!(posted[3], (36, false, 0, None));
+    assert_eq!(posted[14], (48, true, 0, None));
+    assert_eq!(posted[15], (48, false, 0, None));
+    assert_eq!(posted[18].3.as_deref().map(<[u16]>::len), Some(2));
+
+    // Retry driver retries hollow tree on first_activation and stops as soon as elements materialize.
+    let mut walks = 0usize;
+    let mut delays = Vec::new();
+    let result = run_ax_walk_with_retries(
+        true,
+        &[100, 150],
+        || {
+            walks += 1;
+            if walks < 3 {
+                1usize
+            } else {
+                12usize
+            }
+        },
+        |count| *count,
+        |d| delays.push(d),
+    );
+    assert_eq!(result, 12);
+    assert_eq!(walks, 3);
+    assert_eq!(delays, vec![100, 150]);
+
+    // Caps at 2 retries on first_activation when tree stays hollow; zero retries after first activation.
+    let mut hollow_walks = 0usize;
+    let mut hollow_delays = Vec::new();
+    let hollow = run_ax_walk_with_retries(
+        true,
+        &[100, 150],
+        || {
+            hollow_walks += 1;
+            2usize
+        },
+        |count| *count,
+        |d| hollow_delays.push(d),
+    );
+    assert_eq!(hollow, 2);
+    assert_eq!(hollow_walks, 3);
+    assert_eq!(hollow_delays, vec![100, 150]);
+
+    let mut repeat_walks = 0usize;
+    let mut repeat_delays = Vec::new();
+    let repeat = run_ax_walk_with_retries(
+        false,
+        &[100, 150],
+        || {
+            repeat_walks += 1;
+            1usize
+        },
+        |count| *count,
+        |d| repeat_delays.push(d),
+    );
+    assert_eq!(repeat, 1);
+    assert_eq!(repeat_walks, 1);
+    assert!(repeat_delays.is_empty());
+
+    let backend = MacOsComputerBackend::new();
+    let (pid_opt, _) = backend.resolve_target_pid_and_bundle(None, Some(std::process::id()));
+    assert_eq!(pid_opt, Some(std::process::id()));
+    let _ = backend.resolve_target_pid_and_bundle(None, None);
+
+    let pid = std::process::id() as i32;
+    let raw_app = unsafe { AXUIElementCreateApplication(pid) };
+    let owned_app = OwnedAxRef(raw_app);
+    let scope =
+        crate::computer::ax_scope::AxScopeContext::from_args(&json!({"_session_id": "s-meta"}));
+    backend.store_scoped_ax_handles(
+        scope.clone(),
+        Some("TestApp"),
+        Some(pid as u32),
+        Some("com.example.TestApp".into()),
+        vec![unsafe { OwnedAxRef::retain(owned_app.0) }],
+    );
+    let got = crate::computer::ax_scope::with_ax_scope(
+        crate::computer::ax_scope::AxScopeContext::from_args(&json!({
+            "_session_id": "s-meta",
+            "bundle_id": "com.example.TestApp"
+        })),
+        || backend.get_retained_handle(1),
+    );
+    assert_eq!(got, Some(owned_app));
+}
+
+#[test]
+fn collect_ax_tree_and_ime_strategy_and_synthetic_mouse_tap_callback_execute_cleanly() {
+    let backend = MacOsComputerBackend::new();
+    let pid = std::process::id() as i32;
+    let raw_app = unsafe { AXUIElementCreateApplication(pid) };
+    let owned_app = OwnedAxRef(raw_app);
+    let scope = crate::computer::ax_scope::AxScopeContext::from_args(&json!({
+        "_session_id": "worker-collect",
+        "app": "TestRunner"
+    }));
+    let snap = backend.collect_ax_tree_for_root(
+        owned_app.0,
+        Some("TestRunner"),
+        Some(pid as u32),
+        AxQueryOptions {
+            max_depth: 2,
+            max_nodes: 20,
+            auto_launch: false,
+            include_menu_bar: false,
+            window_id: None,
+        },
+        scope.clone(),
+    );
+    assert!(!snap.elements.is_empty());
+    let retained =
+        crate::computer::ax_scope::with_ax_scope(scope, || backend.get_retained_handle(1));
+    assert!(retained.is_some());
+
+    let snap_nodes = build_ax_snapshot(
+        Some("VSCode".into()),
+        AxWalkState {
+            max_depth: 1,
+            max_nodes: 1,
+            include_menu_bar: false,
+            focused_ref: None,
+            focused_index: None,
+            elements: Vec::new(),
+            handles: Vec::new(),
+            visited: HashSet::new(),
+            truncated_by_nodes: true,
+            truncated_by_depth: false,
+            omitted_nodes: 5,
+        },
+    );
+    assert_eq!(snap_nodes.truncated_reason.as_deref(), Some("max_nodes"));
+    assert_eq!(snap_nodes.omitted_nodes, Some(5));
+
+    let snap_depth = build_ax_snapshot(
+        Some("VSCode".into()),
+        AxWalkState {
+            max_depth: 1,
+            max_nodes: 10,
+            include_menu_bar: false,
+            focused_ref: None,
+            focused_index: None,
+            elements: Vec::new(),
+            handles: Vec::new(),
+            visited: HashSet::new(),
+            truncated_by_nodes: false,
+            truncated_by_depth: true,
+            omitted_nodes: 2,
+        },
+    );
+    assert_eq!(snap_depth.truncated_reason.as_deref(), Some("max_depth"));
+
+    // Electron target triggers readiness retry path safely on hollow tree.
+    let _electron_snap = backend.collect_ax_tree_for_root(
+        owned_app.0,
+        Some("Visual Studio Code"),
+        Some(pid as u32),
+        AxQueryOptions {
+            max_depth: 1,
+            max_nodes: 10,
+            auto_launch: false,
+            include_menu_bar: false,
+            window_id: None,
+        },
+        crate::computer::ax_scope::AxScopeContext::from_args(&json!({"_session_id": "electron"})),
+    );
+
+    // Exercise macos_objc::escape_tap_callback directly with real in-memory CGEvents (never posted to OS).
+    let sw = AbortSwitch::new();
+    sw.mark_takeover_active(15_000);
+    macos_objc::ensure_escape_listener(&sw);
+    macos_objc::reset_mouse_takeover_tracker();
+    unsafe {
+        // Without ForegroundMouseTakeoverGuard armed (default), physical mouse motion never aborts.
+        for x in [100.0, 200.0, 320.0] {
+            let phys = CGEventCreateMouseEvent(
+                std::ptr::null_mut(),
+                K_CG_EVENT_MOUSE_MOVED,
+                CGPoint { x, y: 100.0 },
+                0,
+            );
+            assert_eq!(
+                macos_objc::invoke_escape_tap_for_test(K_CG_EVENT_MOUSE_MOVED, phys),
+                phys
+            );
+            CFRelease(phys.cast());
+        }
+        assert!(!sw.is_aborted());
+
+        // When opted-in foreground takeover is armed, synthetic events are ignored while sustained physical motion aborts.
+        let _armed = macos_objc::ForegroundMouseTakeoverGuard::enter(true, false);
+        let syn_ev = build_mouse_event(
+            K_CG_EVENT_MOUSE_MOVED,
+            CGPoint { x: 400.0, y: 400.0 },
+            0,
+            0,
+            None,
+        );
+        assert_eq!(
+            macos_objc::invoke_escape_tap_for_test(K_CG_EVENT_MOUSE_MOVED, syn_ev),
+            syn_ev
+        );
+        CFRelease(syn_ev.cast());
+        assert!(!sw.is_aborted());
+
+        for x in [100.0, 170.0, 240.0] {
+            let phys = CGEventCreateMouseEvent(
+                std::ptr::null_mut(),
+                K_CG_EVENT_MOUSE_MOVED,
+                CGPoint { x, y: 100.0 },
+                0,
+            );
+            assert_eq!(
+                macos_objc::invoke_escape_tap_for_test(K_CG_EVENT_MOUSE_MOVED, phys),
+                phys
+            );
+            CFRelease(phys.cast());
+        }
+        assert!(sw.is_aborted());
+    }
+}

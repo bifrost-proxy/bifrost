@@ -313,6 +313,10 @@ impl ComputerService {
         }
 
         let stop_on_error = opt_bool(args, "stop_on_error").unwrap_or(true);
+        let batch_session_id = opt_str(args, "_session_id")
+            .or_else(|| opt_str(args, "session_id"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let empty_args = json!({});
         let total = parsed_steps.len();
         let mut completed = 0usize;
@@ -322,7 +326,24 @@ impl ComputerService {
         let mut had_held_state_op = false;
         let mut results = Vec::with_capacity(total);
         for (index, (cmd, step)) in parsed_steps.iter().copied().enumerate() {
-            let step_args = step.get("args").unwrap_or(&empty_args);
+            let raw_step_args = step.get("args").unwrap_or(&empty_args);
+            let owned_step_args;
+            let step_args = if let Some(sid) = batch_session_id {
+                if opt_str(raw_step_args, "_session_id").is_none()
+                    && opt_str(raw_step_args, "session_id").is_none()
+                {
+                    let mut cloned = raw_step_args.clone();
+                    if let Some(obj) = cloned.as_object_mut() {
+                        obj.insert("_session_id".to_string(), json!(sid));
+                    }
+                    owned_step_args = cloned;
+                    &owned_step_args
+                } else {
+                    raw_step_args
+                }
+            } else {
+                raw_step_args
+            };
             if matches!(cmd, "key_down" | "drag_start") {
                 had_held_state_op = true;
             }

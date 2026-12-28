@@ -1,10 +1,11 @@
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::io::Write;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use std::sync::Once;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use core_foundation::base::{CFType, CFTypeRef, TCFType};
 use core_foundation::boolean::CFBoolean;
@@ -44,7 +45,21 @@ const K_CG_HID_EVENT_TAP: u32 = 0;
 const K_CG_HEAD_INSERT_EVENT_TAP: u32 = 0;
 const K_CG_EVENT_TAP_OPTION_DEFAULT: u32 = 0;
 const K_CG_EVENT_TAP_OPTION_LISTEN_ONLY: u32 = 1;
+const K_CG_EVENT_MOUSE_MOVED: u32 = 5;
+const K_CG_EVENT_LEFT_MOUSE_DRAGGED: u32 = 6;
+const K_CG_EVENT_RIGHT_MOUSE_DRAGGED: u32 = 7;
 const K_CG_EVENT_KEY_DOWN: u32 = 10;
+const K_CG_EVENT_OTHER_MOUSE_DRAGGED: u32 = 27;
+pub(crate) const MOUSE_TAKEOVER_DISTANCE_THRESHOLD_PT: f64 = 120.0;
+pub(crate) const MOUSE_TAKEOVER_MIN_EVENTS: u32 = 3;
+pub(crate) const MOUSE_TAKEOVER_WINDOW: Duration = Duration::from_millis(1_500);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CGPointC {
+    x: f64,
+    y: f64,
+}
 const K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
 const K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFF_FFFF;
 const K_CG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
@@ -93,6 +108,7 @@ extern "C" {
     fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
     fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
     fn CGEventGetFlags(event: CGEventRef) -> u64;
+    fn CGEventGetLocation(event: CGEventRef) -> CGPointC;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -337,6 +353,40 @@ pub fn frontmost_application() -> Option<RunningAppInfo> {
         }
         let app_obj = msg_send_id0(ws, get_sel("frontmostApplication"));
         extract_running_app(app_obj)
+    }
+}
+
+unsafe fn msg_send_id_i32(obj: ObjcId, sel: ObjcSel, arg: i32) -> ObjcId {
+    let f: unsafe extern "C" fn(ObjcId, ObjcSel, i32) -> ObjcId =
+        std::mem::transmute(objc_msgSend as *const ());
+    f(obj, sel, arg)
+}
+
+/// Resolves the `.app` bundle path on disk for a running process ID, if it is a bundled macOS app.
+pub fn running_application_bundle_path(pid: u32) -> Option<PathBuf> {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return None;
+    }
+    let _pool = AutoreleasePool::new();
+    let cls = get_class("NSRunningApplication");
+    if cls.is_null() {
+        return None;
+    }
+    // SAFETY: Standard AppKit +[NSRunningApplication runningApplicationWithProcessIdentifier:].
+    unsafe {
+        let app = msg_send_id_i32(
+            cls,
+            get_sel("runningApplicationWithProcessIdentifier:"),
+            pid as i32,
+        );
+        if app.is_null() {
+            return None;
+        }
+        let url = msg_send_id0(app, get_sel("bundleURL"));
+        if url.is_null() {
+            return None;
+        }
+        nsstring_to_rust(msg_send_id0(url, get_sel("path"))).map(PathBuf::from)
     }
 }
 
@@ -690,6 +740,143 @@ static ESCAPE_TAP_SWALLOWS: AtomicBool = AtomicBool::new(false);
 static ESCAPE_TAP_PORT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ACTIVE_ABORT: RwLock<Option<AbortSwitch>> = RwLock::new(None);
 
+#[derive(Debug, Default)]
+pub(crate) struct MouseTakeoverTracker {
+    last_point: Option<(f64, f64)>,
+    last_at: Option<Instant>,
+    travel_distance: f64,
+    event_count: u32,
+}
+
+impl MouseTakeoverTracker {
+    pub(crate) const fn new() -> Self {
+        Self {
+            last_point: None,
+            last_at: None,
+            travel_distance: 0.0,
+            event_count: 0,
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.last_point = None;
+        self.last_at = None;
+        self.travel_distance = 0.0;
+        self.event_count = 0;
+    }
+
+    /// Evaluates one mouse movement event and returns `true` when sustained physical
+    /// movement during active automation indicates user takeover.
+    /// Synthetic events stamped with `BIFROST_SYNTHETIC_EVENT_USER_DATA` reset the anchor
+    /// so pointer warps or injected clicks never contribute to physical travel distance.
+    pub(crate) fn record_event(
+        &mut self,
+        x: f64,
+        y: f64,
+        user_data: i64,
+        takeover_active: bool,
+        now: Instant,
+    ) -> bool {
+        if !takeover_active
+            || user_data == BIFROST_SYNTHETIC_EVENT_USER_DATA
+            || !x.is_finite()
+            || !y.is_finite()
+        {
+            self.reset();
+            return false;
+        }
+        if let Some(prev_at) = self.last_at {
+            if now.saturating_duration_since(prev_at) > MOUSE_TAKEOVER_WINDOW {
+                self.reset();
+            }
+        }
+        match self.last_point {
+            None => {
+                self.last_point = Some((x, y));
+                self.last_at = Some(now);
+                self.event_count = 1;
+                self.travel_distance = 0.0;
+                false
+            }
+            Some((px, py)) => {
+                self.travel_distance += (x - px).hypot(y - py);
+                self.last_point = Some((x, y));
+                self.last_at = Some(now);
+                self.event_count = self.event_count.saturating_add(1);
+                if self.event_count >= MOUSE_TAKEOVER_MIN_EVENTS
+                    && self.travel_distance >= MOUSE_TAKEOVER_DISTANCE_THRESHOLD_PT
+                {
+                    self.reset();
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+}
+
+static MOUSE_TAKEOVER_TRACKER: Mutex<MouseTakeoverTracker> =
+    Mutex::new(MouseTakeoverTracker::new());
+static FOREGROUND_MOUSE_TAKEOVER_DEPTH: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn reset_mouse_takeover_tracker() {
+    MOUSE_TAKEOVER_TRACKER.lock().reset();
+}
+
+pub(crate) fn is_foreground_mouse_takeover_armed() -> bool {
+    FOREGROUND_MOUSE_TAKEOVER_DEPTH.load(Ordering::SeqCst) > 0
+}
+
+/// RAII scope arming physical mouse takeover abort strictly while an opted-in
+/// foreground Computer Use action is executing (never during background `--app`
+/// actions or the post-action 15-second overlay tail window).
+pub(crate) struct ForegroundMouseTakeoverGuard {
+    active: bool,
+}
+
+impl ForegroundMouseTakeoverGuard {
+    pub(crate) fn enter(enabled: bool, is_background_targeted: bool) -> Self {
+        let active = enabled && !is_background_targeted;
+        if active {
+            reset_mouse_takeover_tracker();
+            FOREGROUND_MOUSE_TAKEOVER_DEPTH.fetch_add(1, Ordering::SeqCst);
+        }
+        Self { active }
+    }
+}
+
+impl Drop for ForegroundMouseTakeoverGuard {
+    fn drop(&mut self) {
+        if self.active {
+            FOREGROUND_MOUSE_TAKEOVER_DEPTH.fetch_sub(1, Ordering::SeqCst);
+            reset_mouse_takeover_tracker();
+        }
+    }
+}
+
+pub(crate) fn is_mouse_move_event_type(event_type: u32) -> bool {
+    matches!(
+        event_type,
+        K_CG_EVENT_MOUSE_MOVED
+            | K_CG_EVENT_LEFT_MOUSE_DRAGGED
+            | K_CG_EVENT_RIGHT_MOUSE_DRAGGED
+            | K_CG_EVENT_OTHER_MOUSE_DRAGGED
+    )
+}
+
+pub(crate) fn event_tap_mask(enable_mouse_takeover: bool) -> u64 {
+    let base = 1u64 << K_CG_EVENT_KEY_DOWN;
+    if enable_mouse_takeover {
+        base | (1u64 << K_CG_EVENT_MOUSE_MOVED)
+            | (1u64 << K_CG_EVENT_LEFT_MOUSE_DRAGGED)
+            | (1u64 << K_CG_EVENT_RIGHT_MOUSE_DRAGGED)
+            | (1u64 << K_CG_EVENT_OTHER_MOUSE_DRAGGED)
+    } else {
+        base
+    }
+}
+
 pub(crate) fn should_trigger_escape_abort(
     keycode: i64,
     flags: u64,
@@ -701,6 +888,32 @@ pub(crate) fn should_trigger_escape_abort(
     }
     keycode == MAC_KEYCODE_ESCAPE
         && (takeover_active || (flags & CTRL_OPT_CMD_MASK) == CTRL_OPT_CMD_MASK)
+}
+
+pub(crate) fn handle_mouse_takeover_event(
+    x: f64,
+    y: f64,
+    user_data: i64,
+    abort: Option<&AbortSwitch>,
+    foreground_mouse_armed: bool,
+    tracker: &mut MouseTakeoverTracker,
+    now: Instant,
+) -> bool {
+    if !foreground_mouse_armed || user_data == BIFROST_SYNTHETIC_EVENT_USER_DATA {
+        tracker.reset();
+        return false;
+    }
+    let Some(abort) = abort else {
+        return false;
+    };
+    if !abort.is_aborted() && tracker.record_event(x, y, user_data, abort.is_takeover_active(), now)
+    {
+        abort.trigger(
+            "physical mouse takeover detected (user moved mouse during active automation)",
+        );
+        return true;
+    }
+    false
 }
 
 extern "C" fn escape_tap_callback(
@@ -716,6 +929,33 @@ extern "C" fn escape_tap_callback(
         if !port.is_null() {
             // SAFETY: Re-enabling our active CGEventTap mach port.
             unsafe { CGEventTapEnable(port, true) };
+        }
+        return event;
+    }
+
+    if is_mouse_move_event_type(event_type) && !event.is_null() {
+        // SAFETY: Valid CGEventRef supplied by CoreGraphics event tap callback.
+        let (user_data, loc) = unsafe {
+            (
+                CGEventGetIntegerValueField(event, K_CG_EVENT_SOURCE_USER_DATA),
+                CGEventGetLocation(event),
+            )
+        };
+        let abort = ACTIVE_ABORT.read().clone();
+        let triggered = {
+            let mut tracker = MOUSE_TAKEOVER_TRACKER.lock();
+            handle_mouse_takeover_event(
+                loc.x,
+                loc.y,
+                user_data,
+                abort.as_ref(),
+                is_foreground_mouse_takeover_armed(),
+                &mut tracker,
+                Instant::now(),
+            )
+        };
+        if triggered {
+            end_takeover_session();
         }
         return event;
     }
@@ -749,6 +989,16 @@ extern "C" fn escape_tap_callback(
     event
 }
 
+#[cfg(test)]
+pub(crate) fn invoke_escape_tap_for_test(event_type: u32, event: CGEventRef) -> CGEventRef {
+    escape_tap_callback(
+        std::ptr::null_mut(),
+        event_type,
+        event,
+        std::ptr::null_mut(),
+    )
+}
+
 pub fn ensure_escape_listener(abort: &AbortSwitch) {
     *ACTIVE_ABORT.write() = Some(abort.clone());
     if cfg!(test) || std::env::var("BIFROST_DISABLE_ESC_TAP").is_ok() {
@@ -767,7 +1017,9 @@ pub fn ensure_escape_listener(abort: &AbortSwitch) {
                 // SAFETY: First tries active HID event tap (OptionDefault) to swallow Esc during
                 // takeover so foreground dialogs aren't closed; falls back to ListenOnly if restricted.
                 unsafe {
-                    let mask = 1u64 << K_CG_EVENT_KEY_DOWN;
+                    let mouse_takeover =
+                        std::env::var("BIFROST_DISABLE_MOUSE_TAKEOVER_ABORT").as_deref() != Ok("1");
+                    let mask = event_tap_mask(mouse_takeover);
                     let mut swallows = true;
                     let mut port = CGEventTapCreate(
                         K_CG_HID_EVENT_TAP,
@@ -1066,6 +1318,7 @@ pub fn show_takeover_indicator(active: bool) {
 /// Acquires keep-awake and shows the takeover banner while `abort.is_takeover_active()` remains true.
 /// Automatically releases both when takeover expires or abort is triggered.
 pub fn begin_takeover_session(abort: &AbortSwitch) {
+    reset_mouse_takeover_tracker();
     if cfg!(test) {
         return;
     }
@@ -1098,6 +1351,7 @@ pub fn begin_takeover_session(abort: &AbortSwitch) {
 
 /// Immediately releases any active keep-awake assertion and clears takeover indicator state.
 pub fn end_takeover_session() {
+    reset_mouse_takeover_tracker();
     *ACTIVE_KEEP_AWAKE.lock() = None;
     show_takeover_indicator(false);
 }
@@ -1184,5 +1438,145 @@ mod tests {
 
         // write_pasteboard_with_fallback is strictly a no-op under #[cfg(test)].
         write_pasteboard_with_fallback("never mutated", None, None).unwrap();
+    }
+
+    #[test]
+    fn mouse_takeover_tracker_distinguishes_synthetic_jitter_and_real_takeover() {
+        let mut tracker = MouseTakeoverTracker::new();
+        let t0 = Instant::now();
+
+        // Inactive takeover ignores physical movement completely.
+        assert!(!tracker.record_event(0.0, 0.0, 0, false, t0));
+        assert!(!tracker.record_event(500.0, 500.0, 0, false, t0 + Duration::from_millis(20)));
+
+        // Micro-jitter below distance threshold does not trigger false aborts.
+        assert!(!tracker.record_event(100.0, 100.0, 0, true, t0));
+        assert!(!tracker.record_event(108.0, 105.0, 0, true, t0 + Duration::from_millis(20)));
+        assert!(!tracker.record_event(115.0, 110.0, 0, true, t0 + Duration::from_millis(40)));
+        assert!(!tracker.record_event(118.0, 112.0, 0, true, t0 + Duration::from_millis(60)));
+
+        // Bifrost synthetic mouse movement resets the anchor so a subsequent 1px bump never triggers.
+        assert!(!tracker.record_event(
+            900.0,
+            700.0,
+            BIFROST_SYNTHETIC_EVENT_USER_DATA,
+            true,
+            t0 + Duration::from_millis(80)
+        ));
+        assert!(!tracker.record_event(901.0, 700.0, 0, true, t0 + Duration::from_millis(90)));
+        assert!(!tracker.record_event(902.0, 700.0, 0, true, t0 + Duration::from_millis(100)));
+
+        // Stale movement beyond rolling window resets cleanly.
+        assert!(!tracker.record_event(10.0, 10.0, 0, true, t0 + Duration::from_secs(5)));
+        assert!(!tracker.record_event(
+            90.0,
+            10.0,
+            0,
+            true,
+            t0 + Duration::from_secs(5) + Duration::from_millis(20)
+        ));
+        assert!(!tracker.record_event(150.0, 10.0, 0, true, t0 + Duration::from_secs(8)));
+
+        // Sustained deliberate physical mouse movement triggers takeover abort.
+        let t1 = t0 + Duration::from_secs(10);
+        assert!(!tracker.record_event(100.0, 100.0, 0, true, t1));
+        assert!(!tracker.record_event(170.0, 100.0, 0, true, t1 + Duration::from_millis(30)));
+        assert!(tracker.record_event(240.0, 100.0, 0, true, t1 + Duration::from_millis(60)));
+
+        // Non-finite coordinates reset safely without triggering.
+        assert!(!tracker.record_event(f64::NAN, 100.0, 0, true, t1 + Duration::from_millis(80)));
+
+        // Event type helpers and mask cover mouse move + drag events.
+        assert!(is_mouse_move_event_type(K_CG_EVENT_MOUSE_MOVED));
+        assert!(is_mouse_move_event_type(K_CG_EVENT_LEFT_MOUSE_DRAGGED));
+        assert!(is_mouse_move_event_type(K_CG_EVENT_RIGHT_MOUSE_DRAGGED));
+        assert!(is_mouse_move_event_type(K_CG_EVENT_OTHER_MOUSE_DRAGGED));
+        assert!(!is_mouse_move_event_type(K_CG_EVENT_KEY_DOWN));
+        assert_eq!(event_tap_mask(false), 1u64 << K_CG_EVENT_KEY_DOWN);
+        assert_ne!(event_tap_mask(true), event_tap_mask(false));
+
+        // Disarmed state (default opt-out, background --app, or post-action 15s tail window)
+        // never triggers abort even during sustained physical mouse movement.
+        let sw = AbortSwitch::new();
+        sw.mark_takeover_active(15_000);
+        let mut cb_tracker = MouseTakeoverTracker::new();
+        let t2 = Instant::now();
+        for (i, x) in [10.0, 120.0, 260.0].into_iter().enumerate() {
+            assert!(!handle_mouse_takeover_event(
+                x,
+                10.0,
+                0,
+                Some(&sw),
+                false,
+                &mut cb_tracker,
+                t2 + Duration::from_millis(i as u64 * 20),
+            ));
+        }
+        assert!(!sw.is_aborted());
+
+        // ForegroundMouseTakeoverGuard arms only when opted-in AND not background-targeted.
+        assert!(!is_foreground_mouse_takeover_armed());
+        {
+            let _disabled = ForegroundMouseTakeoverGuard::enter(false, false);
+            assert!(!is_foreground_mouse_takeover_armed());
+            let _background = ForegroundMouseTakeoverGuard::enter(true, true);
+            assert!(!is_foreground_mouse_takeover_armed());
+            let _armed = ForegroundMouseTakeoverGuard::enter(true, false);
+            assert!(is_foreground_mouse_takeover_armed());
+            assert!(!handle_mouse_takeover_event(
+                10.0,
+                10.0,
+                0,
+                None,
+                true,
+                &mut cb_tracker,
+                t2,
+            ));
+            assert!(!handle_mouse_takeover_event(
+                10.0,
+                10.0,
+                BIFROST_SYNTHETIC_EVENT_USER_DATA,
+                Some(&sw),
+                true,
+                &mut cb_tracker,
+                t2,
+            ));
+            assert!(!handle_mouse_takeover_event(
+                10.0,
+                10.0,
+                0,
+                Some(&sw),
+                true,
+                &mut cb_tracker,
+                t2,
+            ));
+            assert!(!handle_mouse_takeover_event(
+                80.0,
+                10.0,
+                0,
+                Some(&sw),
+                true,
+                &mut cb_tracker,
+                t2 + Duration::from_millis(20),
+            ));
+            assert!(handle_mouse_takeover_event(
+                150.0,
+                10.0,
+                0,
+                Some(&sw),
+                true,
+                &mut cb_tracker,
+                t2 + Duration::from_millis(40),
+            ));
+            assert!(sw.is_aborted());
+            assert!(sw
+                .status()
+                .reason
+                .unwrap_or_default()
+                .contains("physical mouse takeover"));
+        }
+        assert!(!is_foreground_mouse_takeover_armed());
+        assert!(running_application_bundle_path(0).is_none());
+        let _ = running_application_bundle_path(std::process::id());
     }
 }
