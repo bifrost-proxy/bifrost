@@ -23,6 +23,9 @@ RELAY_URL=""
 RELAY_DATA_DIR=""
 TARGET_DATA_DIR=""
 LOCAL_DATA_DIR=""
+CONTROLLER_DIR=""
+PEER_DATA_DIR=""
+unset BIFROST_REMOTE_DIR
 LOCAL_ADMIN_PORT=""
 LOCAL_ADMIN_LOG=""
 LOCAL_ADMIN_PID=""
@@ -242,7 +245,7 @@ pair_and_approve() {
     assert_not_empty "$pair_code" "pair code should not be empty" || return 1
 
     CALLER_CONNECT_LOG="$(mktemp)"
-    BIFROST_DATA_DIR="$LOCAL_DATA_DIR" "$BIFROST_BIN" remote conn up "$pair_code" --relay-url "$RELAY_URL" \
+    BIFROST_REMOTE_DIR="$CONTROLLER_DIR" BIFROST_DATA_DIR="$LOCAL_DATA_DIR" "$BIFROST_BIN" remote conn up "$pair_code" --relay-url "$RELAY_URL" \
         >"$CALLER_CONNECT_LOG" 2>&1 &
     CALLER_CONNECT_PID=$!
 
@@ -278,7 +281,7 @@ run_remote_shell_text() {
     local label="$3"
     local out_file exit_code output
     out_file="$(mktemp)"
-    if BIFROST_DATA_DIR="$LOCAL_DATA_DIR" "$BIFROST_BIN" remote exec \
+    if BIFROST_REMOTE_DIR="$CONTROLLER_DIR" BIFROST_DATA_DIR="$LOCAL_DATA_DIR" "$BIFROST_BIN" remote exec \
         --relay-url "$RELAY_URL" \
         --client-id "$CLIENT_INSTANCE_SHORT" \
         --shell-text "$shell_text" >"$out_file" 2>&1; then
@@ -297,7 +300,7 @@ run_remote_shell_text() {
 
 expire_grant_session_tokens() {
     log "Forcing relay and local grant_session_token expiry..."
-    python3 - "$RELAY_DATA_DIR/bifrost-sync.db" "$LOCAL_DATA_DIR/remote-connections.json" <<'PY'
+    python3 - "$RELAY_DATA_DIR/bifrost-sync.db" "$CONTROLLER_DIR/remote-connections.json" <<'PY'
 import json
 import sqlite3
 import sys
@@ -340,6 +343,8 @@ cleanup() {
     [[ -n "${CALLER_CONNECT_LOG:-}" ]] && rm -f "$CALLER_CONNECT_LOG" 2>/dev/null || true
     [[ -n "${RELAY_DATA_DIR:-}" ]] && rm -rf "$RELAY_DATA_DIR" 2>/dev/null || true
     [[ -n "${TARGET_DATA_DIR:-}" ]] && rm -rf "$TARGET_DATA_DIR" 2>/dev/null || true
+    [[ -z "$CONTROLLER_DIR" ]] || rm -rf "$CONTROLLER_DIR"
+    [[ -z "$PEER_DATA_DIR" ]] || rm -rf "$PEER_DATA_DIR"
     [[ -n "${LOCAL_DATA_DIR:-}" ]] && rm -rf "$LOCAL_DATA_DIR" 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -354,6 +359,8 @@ main() {
     TARGET_DATA_DIR="$(mktemp -d "${TMPDIR:-/tmp}/bifrost-v5-target-XXXXXX")"
     LOCAL_DATA_DIR="$(mktemp -d "${TMPDIR:-/tmp}/bifrost-v5-local-XXXXXX")"
 
+    CONTROLLER_DIR="$(mktemp -d)"
+    PEER_DATA_DIR="$(mktemp -d)"
     export ADMIN_HOST="127.0.0.1"
     export ADMIN_PORT="${ADMIN_PORT:-$(pick_free_port)}"
     export ADMIN_PATH_PREFIX="/_bifrost"
@@ -376,6 +383,9 @@ EOF
     configure_target_shell_policy
     pair_and_approve
     run_remote_shell_text 'printf FIRST_OK' 'FIRST_OK' 'initial remote exec'
+    BIFROST_REMOTE_DIR="$CONTROLLER_DIR" BIFROST_DATA_DIR="$PEER_DATA_DIR" "$BIFROST_BIN" remote conn status \
+        --relay-url "$RELAY_URL" --client-id "$CLIENT_INSTANCE_SHORT" | jq -e '.version and .device_name' >/dev/null
+    _log_pass "empty local data directory can query the paired target"
     expire_grant_session_tokens
 
     local decomposed_shell_text
@@ -383,8 +393,18 @@ EOF
 print('printf "Cafe\u0301_REFRESH_OK"')
 PY
 )"
-    run_remote_shell_text "$decomposed_shell_text" '_REFRESH_OK' 'refreshed remote exec with decomposed Unicode PoP body'
+    LOCAL_DATA_DIR="$PEER_DATA_DIR" run_remote_shell_text "$decomposed_shell_text" '_REFRESH_OK' 'refreshed remote exec with decomposed Unicode PoP body'
 
+    local file
+    for file in remote-connections.json remote-connections.key remote-device.key remote-caller-identity.json; do
+        [[ -f "$CONTROLLER_DIR/$file" && ! -e "$LOCAL_DATA_DIR/$file" && ! -e "$PEER_DATA_DIR/$file" ]]
+    done
+    [[ ! -e "$CONTROLLER_DIR/remote_invoke_client.json" && ! -e "$CONTROLLER_DIR/config.toml" ]]
+    [[ ! -e "$CONTROLLER_DIR/sync-state.json" && ! -e "$PEER_DATA_DIR/sync-state.json" ]]
+    _log_pass "fresh controller reused the pairing without a sync login"
+    BIFROST_DATA_DIR="$PEER_DATA_DIR" BIFROST_REMOTE_DIR="$CONTROLLER_DIR" "$BIFROST_BIN" remote conn down --all --relay-url "$RELAY_URL"
+    jq -e '.connections == []' "$CONTROLLER_DIR/remote-connections.json" >/dev/null
+    _log_pass "disconnect removed the shared pairing"
     print_test_summary
 }
 

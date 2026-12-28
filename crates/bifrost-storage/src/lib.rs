@@ -5,6 +5,7 @@ pub use attribution::{AttributionSettings, AttributionSource, ProcessAttribution
 mod config_manager;
 mod data_dir;
 mod local_secrets;
+pub mod remote_dir;
 mod remote_shell;
 mod rules;
 mod state;

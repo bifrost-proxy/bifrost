@@ -174,6 +174,12 @@ bifrost browser type-text --tab-id "$TAB_ID" 'Bifrost'
 
 The match must be unique. To insert beside it, use `--selection-type cursor_before` or `cursor_after`. The REPL method `browser.selectText` and MCP tool `browser_select_text` require control access and write permission for the target origin. See the [automation design](design/remote-computer-browser-use.md) for background actions and tab cleanup.
 
+### Reuse a remote pairing across cloud machines
+
+Set `BIFROST_REMOTE_DIR` on each trusted caller to the same existing private NAS directory, for example `export BIFROST_REMOTE_DIR="$HOME/nas/bifrost-controller"`. Pair once with `bifrost remote conn up <pair-code>` and approve on the target. Other callers can then run `bifrost remote conn status` without a sync login. For a custom relay, pass the same `--relay-url` on both machines.
+
+Use matching user mappings, private permissions (recommended `0700`), cross-host file locking and atomic renames. All callers share one identity and revocations apply to all of them. Account sessions, target identities and job history stay local. Unset the variable to use the original location. Existing pairings are never migrated automatically.
+
 ## Documentation Index
 
 - Documentation overview: [`docs-en/README.md`](docs-en/README.md)

@@ -47,6 +47,8 @@ use crate::cli::{
     RemoteJobCommands, RemoteRunArgs, RemoteSearchArgs, RemoteTrafficCommands,
 };
 
+mod connection_store;
+use connection_store::*;
 mod pop;
 mod transfer;
 
@@ -405,18 +407,6 @@ struct RemoteJobsFile {
     jobs: Vec<RemoteJobRecord>,
 }
 
-fn connections_path() -> PathBuf {
-    bifrost_storage::data_dir().join(CONNECTIONS_FILE)
-}
-
-fn connections_key_path() -> PathBuf {
-    bifrost_storage::data_dir().join(CONNECTIONS_KEY_FILE)
-}
-
-fn caller_identity_path() -> PathBuf {
-    bifrost_storage::data_dir().join(CALLER_IDENTITY_FILE)
-}
-
 fn remote_jobs_path() -> PathBuf {
     bifrost_storage::data_dir().join(REMOTE_JOBS_FILE)
 }
@@ -434,20 +424,12 @@ struct CallerPopIdentity {
     key_pair: Ed25519KeyPair,
 }
 
-fn default_remote_device_key_path() -> PathBuf {
-    bifrost_storage::data_dir().join("remote-device.key")
-}
-
-fn load_or_create_caller_identity() -> bifrost_core::Result<CallerPopIdentity> {
-    load_or_create_caller_identity_at(&caller_identity_path(), &default_remote_device_key_path())
-}
-
 #[cfg(test)]
 fn load_or_create_caller_fingerprint_at(path: &Path) -> bifrost_core::Result<String> {
     let key_path = path
         .parent()
         .map(|parent| parent.join("remote-device.key"))
-        .unwrap_or_else(default_remote_device_key_path);
+        .unwrap_or_else(|| bifrost_storage::data_dir().join("remote-device.key"));
     Ok(load_or_create_caller_identity_at(path, &key_path)?.caller_fingerprint)
 }
 
@@ -457,9 +439,8 @@ fn load_or_create_caller_identity_at(
 ) -> bifrost_core::Result<CallerPopIdentity> {
     let key_pair = load_or_create_caller_pop_key(key_path)?;
     let caller_pubkey_b64 = pop::caller_pubkey_b64(&key_pair);
-    let caller_fingerprint = load_or_create_caller_fingerprint_value(identity_path)?;
-
-    write_caller_identity_file(identity_path, &caller_fingerprint, Some(&caller_pubkey_b64))?;
+    let caller_fingerprint =
+        load_or_create_caller_fingerprint_value(identity_path, &caller_pubkey_b64)?;
     Ok(CallerPopIdentity {
         caller_fingerprint,
         key_pair,
@@ -473,8 +454,11 @@ fn caller_pubkey_fingerprint(caller_pubkey_b64: &str) -> bifrost_core::Result<St
     Ok(sha256_hex(&der))
 }
 
-fn load_or_create_caller_fingerprint_value(path: &Path) -> bifrost_core::Result<String> {
-    if path.exists() {
+fn load_or_create_caller_fingerprint_value(
+    path: &Path,
+    public_key: &str,
+) -> bifrost_core::Result<String> {
+    if path.try_exists()? {
         let content = std::fs::read_to_string(path).map_err(|e| {
             BifrostError::Io(std::io::Error::other(format!(
                 "read {}: {e}",
@@ -484,6 +468,9 @@ fn load_or_create_caller_fingerprint_value(path: &Path) -> bifrost_core::Result<
         let file: CallerIdentityFile = serde_json::from_str(&content)
             .map_err(|e| BifrostError::Config(format!("parse {}: {e}", path.display())))?;
         if is_valid_caller_fingerprint(&file.caller_fingerprint) {
+            if file.caller_pubkey_b64.as_deref() != Some(public_key) {
+                write_caller_identity_file(path, &file.caller_fingerprint, Some(public_key))?;
+            }
             return Ok(file.caller_fingerprint);
         }
         warn!(
@@ -493,7 +480,7 @@ fn load_or_create_caller_fingerprint_value(path: &Path) -> bifrost_core::Result<
     }
 
     let caller_fingerprint = generate_random_caller_fingerprint()?;
-    write_caller_identity_file(path, &caller_fingerprint, None)?;
+    write_caller_identity_file(path, &caller_fingerprint, Some(public_key))?;
     Ok(caller_fingerprint)
 }
 
@@ -512,7 +499,7 @@ fn write_caller_identity_file(
 }
 
 fn load_or_create_caller_pop_key(path: &Path) -> bifrost_core::Result<Ed25519KeyPair> {
-    if path.exists() {
+    if path.try_exists()? {
         return Ok(load_ssh_key(path.to_string_lossy().as_ref(), None)?.key_pair);
     }
 
@@ -546,51 +533,6 @@ fn is_valid_caller_fingerprint(value: &str) -> bool {
     value
         .strip_prefix("caller-")
         .is_some_and(|rest| rest.len() == 32 && rest.bytes().all(|b| b.is_ascii_hexdigit()))
-}
-
-fn load_connections() -> bifrost_core::Result<Vec<LocalConnection>> {
-    let path = connections_path();
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    let content = std::fs::read_to_string(&path).map_err(|e| {
-        BifrostError::Io(std::io::Error::other(format!(
-            "read {}: {e}",
-            path.display()
-        )))
-    })?;
-    let file: ConnectionsFile = serde_json::from_str(&content)
-        .map_err(|e| BifrostError::Config(format!("parse {}: {e}", path.display())))?;
-    Ok(file.connections)
-}
-
-fn save_connections(connections: &[LocalConnection]) -> bifrost_core::Result<()> {
-    let path = connections_path();
-    let file = ConnectionsFile {
-        version: 2,
-        connections: connections.to_vec(),
-    };
-    let content = serde_json::to_string_pretty(&file)
-        .map_err(|e| BifrostError::Config(format!("serialize connections: {e}")))?;
-    write_private_file_atomic(&path, content.as_bytes())
-}
-
-fn persist_connection_if_changed(
-    connections: &mut [LocalConnection],
-    conn: &LocalConnection,
-) -> bifrost_core::Result<bool> {
-    let Some(existing) = connections.iter_mut().find(|existing| {
-        existing.client_instance_id == conn.client_instance_id
-            && existing.relay_url == conn.relay_url
-    }) else {
-        return Ok(false);
-    };
-    if *existing == *conn {
-        return Ok(false);
-    }
-    *existing = conn.clone();
-    save_connections(connections)?;
-    Ok(true)
 }
 
 fn load_remote_jobs() -> bifrost_core::Result<Vec<RemoteJobRecord>> {
@@ -1032,8 +974,12 @@ struct LocalSecretEnvelope {
 }
 
 fn load_or_create_connections_key() -> bifrost_core::Result<[u8; 32]> {
-    let path = connections_key_path();
-    if path.exists() {
+    let shared = bifrost_storage::remote_dir::RemoteDir::from_env()?;
+    let path = shared
+        .as_ref()
+        .map_or_else(bifrost_storage::data_dir, |dir| dir.path().to_owned())
+        .join(CONNECTIONS_KEY_FILE);
+    if path.try_exists()? {
         let encoded = std::fs::read_to_string(&path).map_err(|e| {
             BifrostError::Io(std::io::Error::other(format!(
                 "read {}: {e}",
@@ -1049,7 +995,7 @@ fn load_or_create_connections_key() -> bifrost_core::Result<[u8; 32]> {
         return Ok(key);
     }
 
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent().filter(|_| shared.is_none()) {
         std::fs::create_dir_all(parent).map_err(|e| {
             BifrostError::Io(std::io::Error::other(format!(
                 "mkdir {}: {e}",
@@ -1389,10 +1335,8 @@ fn remove_stale_local_connection(
     connections: &mut Vec<LocalConnection>,
     stale: &LocalConnection,
 ) -> bifrost_core::Result<bool> {
-    let removed = remove_matching_local_connection(connections, stale);
-    if removed {
-        save_connections(connections)?;
-    }
+    let removed = remove_saved_connections(&[stale])?;
+    remove_matching_local_connection(connections, stale);
     Ok(removed)
 }
 
@@ -1828,11 +1772,7 @@ async fn async_handle_remote_command(opts: RemoteOptions) -> bifrost_core::Resul
                     )
                     .bright_red()
                 );
-                connections.retain(|c| {
-                    !(c.client_instance_id == conn.client_instance_id
-                        && c.relay_url == conn.relay_url)
-                });
-                if let Err(error) = save_connections(&connections) {
+                if let Err(error) = remove_saved_connections(&[&conn]) {
                     warn!(error = %error, "failed to remove stale connection");
                 } else {
                     eprintln!(
@@ -2197,10 +2137,7 @@ async fn async_handle_remote_command(opts: RemoteOptions) -> bifrost_core::Resul
                 )
                 .bright_red()
             );
-            connections.retain(|c| {
-                !(c.client_instance_id == conn.client_instance_id && c.relay_url == conn.relay_url)
-            });
-            if let Err(error) = save_connections(&connections) {
+            if let Err(error) = remove_saved_connections(&[&conn]) {
                 warn!(error = %error, "failed to remove stale connection");
             } else {
                 eprintln!(
@@ -2243,10 +2180,7 @@ async fn async_handle_remote_command(opts: RemoteOptions) -> bifrost_core::Resul
             )
             .bright_red()
         );
-        connections.retain(|c| {
-            !(c.client_instance_id == conn.client_instance_id && c.relay_url == conn.relay_url)
-        });
-        if let Err(error) = save_connections(&connections) {
+        if let Err(error) = remove_saved_connections(&[&conn]) {
             warn!(error = %error, "failed to remove stale connection");
         } else {
             eprintln!(
@@ -2403,7 +2337,8 @@ async fn handle_connect(
                     caller_identity,
                 )
                 .await?;
-            let mut connections = load_connections().unwrap_or_default();
+            let _guard = lock_controller()?;
+            let mut connections = load_connections()?;
             let client_eph_for_verify = grant.client_ephemeral_pub.as_deref().unwrap_or_default();
             let pinned_client_fp = verify_and_pin_target_identity(
                 &pairing_result.client_instance_id,
@@ -2683,7 +2618,8 @@ async fn handle_connect_with_ssh(
                     )
                 };
 
-            let mut connections = load_connections().unwrap_or_default();
+            let _guard = lock_controller()?;
+            let mut connections = load_connections()?;
             let pinned_client_fp = verify_and_pin_target_identity(
                 &client_instance_id,
                 relay_url,
@@ -2826,9 +2762,7 @@ async fn handle_disconnect(
             .find(|conn| conn.grant_id == gid)
             .ok_or_else(|| BifrostError::Config(format!("no saved connection for grant {gid}")))?;
         let outcome = caller.delete_grant(conn, caller_identity).await?;
-        let mut conns = connections.to_vec();
-        conns.retain(|c| c.grant_id != gid);
-        save_connections(&conns)?;
+        remove_saved_connections(&[conn])?;
         let short_id = &gid[..gid.len().min(8)];
         match outcome {
             DeleteGrantOutcome::Deleted => {
@@ -2854,17 +2788,16 @@ async fn handle_disconnect(
             format!("Revoking {} connection(s)…", connections.len()).bright_yellow()
         );
 
-        let mut remaining = connections.to_vec();
         let mut deleted = 0usize;
-        let total = remaining.len();
+        let total = connections.len();
         let mut to_remove = Vec::new();
 
-        for (i, conn) in connections.iter().enumerate() {
+        for conn in connections {
             let short_id = &conn.grant_id[..conn.grant_id.len().min(12)];
             match revoke_saved_connection(caller, conn, caller_identity).await {
                 Ok(_revoked) => {
                     deleted += 1;
-                    to_remove.push(i);
+                    to_remove.push(conn);
                     println!(
                         "  {} {} ({})",
                         "✓".bright_green(),
@@ -2884,10 +2817,7 @@ async fn handle_disconnect(
             }
         }
 
-        for i in to_remove.into_iter().rev() {
-            remaining.remove(i);
-        }
-        save_connections(&remaining)?;
+        remove_saved_connections(&to_remove)?;
 
         println!(
             "{}",
@@ -2901,11 +2831,7 @@ async fn handle_disconnect(
 
     revoke_saved_connection(caller, &conn, caller_identity).await?;
 
-    let mut conns = connections.to_vec();
-    conns.retain(|c| {
-        !(c.client_instance_id == conn.client_instance_id && c.relay_url == conn.relay_url)
-    });
-    save_connections(&conns)?;
+    remove_saved_connections(&[&conn])?;
 
     println!(
         "{}",
@@ -3299,11 +3225,7 @@ pub(crate) async fn execute_remote_automation_json(
                 } else {
                     conn.device_name.clone()
                 };
-                connections.retain(|c| {
-                    !(c.client_instance_id == conn.client_instance_id
-                        && c.relay_url == conn.relay_url)
-                });
-                let _ = save_connections(&connections);
+                let _ = remove_saved_connections(&[&conn]);
                 return Err(BifrostError::Config(format!(
                     "authorization for '{conn_label}' expired or revoked on the relay; run `bifrost remote conn up <pair-code>` to re-authorize"
                 )));
@@ -8096,6 +8018,66 @@ mod tests {
         result
     }
 
+    #[test]
+    fn shared_controller_preserves_concurrent_changes() {
+        // Keep the process-wide environment isolated from unrelated tests.
+        if std::env::var_os("BIFROST_TEST_SHARED_CHILD").is_none() {
+            let tmp = tempfile::tempdir().unwrap();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("shared_controller_preserves_concurrent_changes")
+                .env("BIFROST_TEST_SHARED_CHILD", "1")
+                .env("BIFROST_REMOTE_DIR", tmp.path())
+                .env("BIFROST_DATA_DIR", tmp.path().join("local"))
+                .status()
+                .unwrap();
+            assert!(result.success());
+            assert!(tmp.path().join(CALLER_IDENTITY_FILE).exists());
+            assert!(tmp.path().join("remote-device.key").exists());
+            assert!(tmp.path().join(CONNECTIONS_KEY_FILE).exists());
+            assert!(!tmp.path().join("local").exists());
+            return;
+        }
+        let ids = (0..4)
+            .map(|_| {
+                std::thread::spawn(|| load_or_create_caller_identity().unwrap().caller_fingerprint)
+            })
+            .collect::<Vec<_>>();
+        let fingerprints = ids
+            .into_iter()
+            .map(|id| id.join().unwrap())
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(fingerprints.len(), 1);
+        assert_eq!(
+            load_or_create_connections_key().unwrap(),
+            load_or_create_connections_key().unwrap()
+        );
+        assert!(remote_jobs_path().ends_with(Path::new("local").join(REMOTE_JOBS_FILE)));
+        let old = sample_local_connection("a", "https://relay-a");
+        let mut snapshot = vec![old.clone()];
+        let other = sample_local_connection("b", "https://relay-a");
+        save_connections(&[old.clone(), other.clone()]).unwrap();
+        let mut changed = old.clone();
+        changed.connected_at += 1;
+        assert!(persist_connection_if_changed(&mut snapshot, &changed).unwrap());
+        assert_eq!(
+            load_connections().unwrap(),
+            [changed.clone(), other.clone()]
+        );
+        assert!(!remove_saved_connections(&[&old]).unwrap());
+        let mut stale = vec![old];
+        assert!(!persist_connection_if_changed(&mut stale, &changed).unwrap());
+        assert!(remove_saved_connections(&[&changed]).unwrap());
+        assert_eq!(load_connections().unwrap(), [other]);
+        std::fs::write(connections_path().unwrap(), "bad-json").unwrap();
+        assert!(load_connections().is_err());
+        let key = controller_dir().unwrap().join("remote-device.key");
+        let backup = key.with_extension("bak");
+        std::fs::rename(&key, &backup).unwrap();
+        assert!(load_or_create_caller_identity().is_err());
+        assert!(!key.exists());
+        std::fs::rename(backup, key).unwrap();
+    }
+
     fn sample_local_connection(client_id: &str, relay_url: &str) -> LocalConnection {
         LocalConnection {
             client_instance_id: client_id.to_string(),
@@ -8136,7 +8118,11 @@ mod tests {
         let path = tempdir.path().join(CALLER_IDENTITY_FILE);
 
         let first = load_or_create_caller_fingerprint_at(&path).expect("create caller id");
+        write_caller_identity_file(&path, &first, None).unwrap();
         let second = load_or_create_caller_fingerprint_at(&path).expect("reload caller id");
+        let updated: CallerIdentityFile =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert!(updated.caller_pubkey_b64.is_some());
 
         assert_eq!(first, second);
         assert!(is_valid_caller_fingerprint(&first));
@@ -10728,7 +10714,7 @@ mod coverage_boost {
     fn load_connections_missing_file_returns_empty_vec() {
         with_connections_lock(|| {
             init_test_data_dir();
-            let path = connections_path();
+            let path = connections_path().unwrap();
             let _ = std::fs::remove_file(&path);
             let loaded = load_connections().expect("load should succeed");
             assert!(loaded.is_empty());
@@ -11266,6 +11252,31 @@ mod coverage_boost {
     }
 
     #[tokio::test]
+    async fn shared_controller_disconnect_preserves_pairings_added_after_request() {
+        let _guard = REMOTE_TEST_DATA_DIR_ASYNC_LOCK.lock().await;
+        let relay = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v5/remote-invoke/grants/revoke"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(3)
+            .mount(&relay)
+            .await;
+        let caller = CallerRelayClient::new(&relay.uri());
+        init_test_data_dir();
+        let identity = test_caller_identity();
+        let first = sample_authorized_connection("one", &relay.uri());
+        let second = sample_authorized_connection("two", &relay.uri());
+        for (all, grant) in [(false, Some("grant-one")), (true, None), (false, None)] {
+            let snapshot = std::slice::from_ref(&first);
+            save_connections(&[first.clone(), second.clone()]).unwrap();
+            handle_disconnect(&caller, snapshot, &identity, None, all, grant)
+                .await
+                .unwrap();
+            assert_eq!(load_connections().unwrap(), std::slice::from_ref(&second));
+        }
+    }
+
+    #[tokio::test]
     async fn caller_delete_grant_treats_2xx_as_deleted() {
         let _guard = REMOTE_TEST_DATA_DIR_ASYNC_LOCK.lock().await;
         let mock_server = MockServer::start().await;
@@ -11758,7 +11769,7 @@ mod coverage_boost {
     fn phase1_persist_connection_if_changed_skips_redundant_writes() {
         with_connections_lock(|| {
             init_test_data_dir();
-            let path = connections_path();
+            let path = connections_path().unwrap();
             let _ = std::fs::remove_file(&path);
 
             let conn = sample_local_connection("client-persist-1", "https://relay.example.com");

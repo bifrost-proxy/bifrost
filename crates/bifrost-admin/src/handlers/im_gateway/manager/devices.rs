@@ -130,7 +130,14 @@ pub(crate) fn list_managed_devices(data_dir: &Path) -> Vec<ManagedDeviceInfo> {
         expired: false,
     }];
 
-    let connections_path = data_dir.join(REMOTE_CONNECTIONS_FILE);
+    let connections_path = match bifrost_storage::remote_dir::RemoteDir::from_env() {
+        Ok(Some(dir)) => dir.path().join(REMOTE_CONNECTIONS_FILE),
+        Ok(None) => data_dir.join(REMOTE_CONNECTIONS_FILE),
+        Err(error) => {
+            tracing::warn!(%error, "shared controller unavailable");
+            return devices;
+        }
+    };
     let Ok(raw) = std::fs::read_to_string(&connections_path) else {
         return devices;
     };
@@ -278,6 +285,37 @@ pub(crate) fn build_remote_worker_exec_args(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_controller_device_picker_never_falls_back_to_local_pairings() {
+        // Only the subprocess sees the profile override.
+        if let Some(root) = std::env::var_os("BIFROST_TEST_PICKER_ROOT") {
+            let root = PathBuf::from(root);
+            let devices = list_managed_devices(&root);
+            assert_eq!(devices.len(), 2);
+            assert_eq!(devices[1].id, "shared");
+            std::fs::rename(root.join("nas"), root.join("offline")).unwrap();
+            assert_eq!(list_managed_devices(&root).len(), 1);
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let shared = temp.path().join("nas");
+        std::fs::create_dir(&shared).unwrap();
+        for (dir, id) in [(temp.path(), "private"), (shared.as_path(), "shared")] {
+            std::fs::write(
+                dir.join(REMOTE_CONNECTIONS_FILE),
+                serde_json::json!({"connections": [{"client_instance_id": id}]}).to_string(),
+            )
+            .unwrap();
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("shared_controller_device_picker_never_falls_back_to_local_pairings")
+            .env("BIFROST_TEST_PICKER_ROOT", temp.path())
+            .env("BIFROST_REMOTE_DIR", shared)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
 
     #[test]
     fn list_and_resolve_devices_sanitizes_secrets_and_checks_expiry() {
