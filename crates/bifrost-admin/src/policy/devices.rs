@@ -12,12 +12,15 @@ mod export;
 mod private_ha;
 mod private_identity;
 mod private_policy;
+mod private_services;
 pub use private_ha::{PrivateHaGuard, PrivateHaProjection, PrivateHaRow};
 pub use private_identity::PrivateIdentity;
 pub(crate) use private_policy::handle_private_network_policy;
 pub use private_policy::{
     PrivateGroup, PrivateNetworkPolicy, PrivateNetworkPolicySpec, PrivateRule,
 };
+pub(crate) use private_services::handle_private_services;
+pub use private_services::{PrivateServiceRecord, PrivateServiceTransport};
 
 #[derive(Default)]
 struct Traffic {
@@ -378,6 +381,7 @@ struct State {
     listeners: BTreeMap<String, Listener>,
     accounts: BTreeMap<String, Account>,
     private_policy_snapshot: Arc<PrivateNetworkPolicy>,
+    private_services: BTreeMap<private_services::ServiceKey, private_services::ServiceLease>,
 }
 #[derive(Default)]
 pub struct Devices {

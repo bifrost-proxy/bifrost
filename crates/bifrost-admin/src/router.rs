@@ -75,7 +75,10 @@ fn query_token(query: Option<&str>) -> Option<String> {
 }
 
 fn restricted_device_policy_path(path: &str) -> bool {
-    matches!(path, "/api/policy/devices" | "/api/policy/private-network")
+    matches!(
+        path,
+        "/api/policy/devices" | "/api/policy/private-network" | "/api/policy/private-services"
+    )
 }
 
 fn should_apply_cors(admin_path: &str) -> bool {
@@ -390,7 +393,9 @@ impl AdminRouter {
             if !allowed {
                 return error_response(StatusCode::FORBIDDEN, "Forbidden device account request");
             }
-            if path == "/api/policy/private-network" {
+            if path == "/api/policy/private-services" {
+                crate::policy::devices::handle_private_services(req, state.policies.clone()).await
+            } else if path == "/api/policy/private-network" {
                 crate::policy::devices::handle_private_network_policy(req, state.policies.clone())
                     .await
             } else {

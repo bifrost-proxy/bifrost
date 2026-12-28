@@ -183,7 +183,7 @@ impl PrivateNetworkPolicy {
 }
 
 impl State {
-    fn private_listener_available(&self) -> bool {
+    pub(super) fn private_listener_available(&self) -> bool {
         self.listeners.get("wireguard").is_some_and(|listener| {
             !*listener.epoch.borrow()
                 && matches!(
@@ -227,7 +227,7 @@ impl State {
         Ok(())
     }
 
-    fn enabled_policy_revision(&self, revision: u64) -> bool {
+    pub(super) fn enabled_policy_revision(&self, revision: u64) -> bool {
         !self.broken
             && self.store.private_namespace_reserved
             && self.private_policy_snapshot.enabled
@@ -344,6 +344,7 @@ impl Center {
     pub(super) fn invalidate_private_policy_storage(&self, state: &mut State) {
         self.devices.reserve_private_network();
         state.broken = true;
+        state.private_services.clear();
         self.devices.private_policy_changes.send_replace(0);
     }
 
@@ -376,6 +377,9 @@ impl Center {
         }
         state.store = next;
         state.private_policy_snapshot = policy.clone();
+        if !policy.enabled {
+            state.private_services.clear();
+        }
         self.devices.changes.send_replace(state.store.revision);
         self.devices
             .private_policy_changes
