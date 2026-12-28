@@ -47,6 +47,7 @@ const PRESERVED_RUNTIME_ENV_PREFIXES: &[&str] = &[
 
 const PRESERVED_RUNTIME_ENV_EXACT_KEYS: &[&str] = &[
     "BIFROST_DATA_DIR",
+    "BIFROST_REMOTE_DIR",
     "BIFROST_DISABLE_TRAY",
     "BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT",
     "BIFROST_PROCESS_ATTRIBUTION",
@@ -960,6 +961,7 @@ mod tests {
             ("BIFROST_TUIC_LISTEN", "0.0.0.0:8446"),
             ("BIFROST_PROXY_SG_ENDPOINT", "trojan://1.2.3.4:8443"),
             ("BIFROST_DATA_DIR", "/var/lib/bifrost"),
+            ("BIFROST_REMOTE_DIR", "/mnt/controller"),
             ("BIFROST_DISABLE_TRAY", "1"),
             ("BIFROST_DETACHED_DAEMON_CHILD", "1"),
             ("BIFROST_DESKTOP_CORE", "1"),
@@ -969,7 +971,8 @@ mod tests {
         ];
 
         let preserved = collect_preserved_runtime_env_from(sample);
-        assert_eq!(preserved.len(), 7);
+        assert_eq!(preserved.len(), 8);
+        assert_eq!(preserved["BIFROST_REMOTE_DIR"], "/mnt/controller");
         assert_eq!(
             preserved.get("BIFROST_HYSTERIA2_USERS").map(String::as_str),
             Some(r#"{"u":"secret"}"#)

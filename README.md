@@ -239,6 +239,16 @@ internal-api.example.test https://10.37.102.138:8080 upstreamUnsafeSsl://true
 
 `Default` 是 Bifrost 自动创建的全局默认规则，始终启用且列表置顶。它不能删除、停用、重命名或同步到远端，但内容可以编辑；适合放统一 DNS、通用 header、TLS 兜底等所有端口都需要共享的配置。详见 [`docs/rule.md`](docs/rule.md#10-全局默认规则-default)。
 
+### 多台云设备复用远程配对
+
+在同一用户的各台控制端上，将 `BIFROST_REMOTE_DIR` 指向 NAS 上同一个已存在的私有目录。先在一台设备执行一次 `bifrost remote conn up <配对码>` 并在被控端批准，其他设备设置同一变量后就能执行 `bifrost remote conn status`。无需在控制端执行 `bifrost login`。使用自建 Relay 时，两台设备都传入相同的 `--relay-url`。
+
+```bash
+export BIFROST_REMOTE_DIR="$HOME/nas/bifrost-controller"
+```
+
+目录需要支持跨机文件锁和原子替换，建议使用权限 `0700`，各设备使用相同的用户映射。所有可访问该目录的设备共用控制端身份，断开授权会影响所有设备。账号、被控端身份和本地任务记录不共享。未设置时沿用原路径，不自动迁移既有配对。详见[控制端共享目录](design/remote-controller-directory.md)。
+
 ## 文档索引
 
 - 文档总览：[`docs/README.md`](docs/README.md)
