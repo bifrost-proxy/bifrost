@@ -448,6 +448,7 @@ impl Peer {
         if !self.member_valid() {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
+        let reply_capacity = out.len();
         loop {
             match self.tunnel.decapsulate(Some(addr.ip()), input, out) {
                 TunnResult::WriteToNetwork(bytes) => {
@@ -505,8 +506,11 @@ impl Peer {
                     if self.private_network.as_ref().is_some_and(|network| {
                         network.service_dns_reply(&self.account, pkt, policies, |reply| {
                             if self.tunnel.time_since_last_handshake().is_some() {
+                                // The decrypted packet borrows out until lookup returns.
+                                // Allocate only for an actual directory reply.
+                                let mut reply_buf = vec![0; reply_capacity];
                                 if let TunnResult::WriteToNetwork(bytes) =
-                                    self.tunnel.encapsulate(reply, out)
+                                    self.tunnel.encapsulate(reply, &mut reply_buf)
                                 {
                                     let _ = self.socket.try_send_to(bytes, addr);
                                 }

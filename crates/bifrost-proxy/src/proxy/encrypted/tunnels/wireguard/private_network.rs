@@ -1447,7 +1447,7 @@ mod tests {
             .unwrap();
         let answer = resolve(a, &query).unwrap();
         assert_eq!(answer.answers.len(), 1);
-        assert!(matches!(&answer.answers[0].data,RData::SRV(srv) if srv.port()==7455));
+        assert!(matches!(&answer.answers[0].data,RData::SRV(srv) if srv.port==7455));
         let wrong = make_query("_sill._udp.services.bifrost.internal", 33, A);
         assert_eq!(
             resolve(a, &wrong).unwrap().metadata.response_code,
