@@ -1,6 +1,6 @@
 [package]
 name = "bifrost-e2e"
-version = "0.0.227"
+version = "0.0.228"
 edition = "2021"
 license-file.workspace = true
 description = "End-to-end testing framework for Bifrost proxy"
