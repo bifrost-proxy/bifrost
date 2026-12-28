@@ -541,3 +541,65 @@ fn build_computer_remote_args_forwards_region_max_width_menu_bar_and_scroll_spac
     assert_eq!(scroll_payload["coordinate_space"], "logical");
     assert_eq!(scroll_payload["app"], "TextEdit");
 }
+
+#[test]
+fn build_browser_remote_args_forwards_dispatch_key_events_and_screenshot_region_max_width() {
+    use crate::cli::Cli;
+    use clap::Parser;
+
+    // 1. Default browser type-text omits dispatch_key_events
+    let cli_default = Cli::try_parse_from([
+        "bifrost",
+        "browser",
+        "type-text",
+        "hello",
+        "--selector",
+        "#q",
+    ])
+    .expect("parse default type-text");
+    let Some(crate::cli::Commands::Browser(b_default)) = cli_default.command else {
+        panic!("expected Browser command");
+    };
+    let (op, payload) = build_browser_remote_args(&b_default.action, None).unwrap();
+    assert_eq!(op, "type_text");
+    assert_eq!(payload["text"], "hello");
+    assert!(payload.get("dispatch_key_events").is_none());
+
+    // 2. Explicit --dispatch-key-events forwards dispatch_key_events: true
+    let cli_keys = Cli::try_parse_from([
+        "bifrost",
+        "browser",
+        "type-text",
+        "ls -la",
+        "--selector",
+        "#term",
+        "--dispatch-key-events",
+    ])
+    .expect("parse dispatch-key-events");
+    let Some(crate::cli::Commands::Browser(b_keys)) = cli_keys.command else {
+        panic!("expected Browser command");
+    };
+    let (op, payload) = build_browser_remote_args(&b_keys.action, None).unwrap();
+    assert_eq!(op, "type_text");
+    assert_eq!(payload["dispatch_key_events"], true);
+    assert_eq!(payload["selector"], "#term");
+
+    // 3. Browser screenshot forwards --max-width and --region
+    let cli_shot = Cli::try_parse_from([
+        "bifrost",
+        "browser",
+        "screenshot",
+        "--max-width",
+        "1920",
+        "--region",
+        "100,200,320,240",
+    ])
+    .expect("parse browser screenshot");
+    let Some(crate::cli::Commands::Browser(b_shot)) = cli_shot.command else {
+        panic!("expected Browser command");
+    };
+    let (op, payload) = build_browser_remote_args(&b_shot.action, None).unwrap();
+    assert_eq!(op, "screenshot");
+    assert_eq!(payload["max_width"], 1920);
+    assert_eq!(payload["region"], "100,200,320,240");
+}

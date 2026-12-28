@@ -69,7 +69,7 @@ bifrost mcp --mode full --target <client-id前缀或设备名>
 
 ## 单步桌面自动化（`remote computer`）
 
-- **观察（`observe`）**：`status`、`apps [--include-installed]`、`windows [--app]`、`state [--app --pid --window-id --query --max-depth --max-nodes --include-screenshot --include-document-text --disable-diff]`、`screenshot [--app --window-id --display-index 1 --all-displays --format jpeg|png --output]`、`clipboard-get`。
+- **观察（`observe`）**：`status`、`apps [--include-installed]`、`windows [--app]`、`state [--app --pid --window-id --query --max-depth --max-nodes --include-screenshot --include-document-text --disable-diff]`、`screenshot [--app --window-id --display-index 1 --all-displays --max-width 1920 --region x,y,width,height --format jpeg|png --output]`（高分屏微目标建议先 `--max-width 1920` 粗定位，再 `--region` 做 1:1 精裁剪）、`clipboard-get`。
 - **控制（`control`）**：
   - 应用与窗口：`activate <app>`、`launch-app <app>`、`window-manage [--window-id --app --focus --x --y --width --height --action minimize|fullscreen|close]`。
   - 元素与指针：优先通过 `state` 的 `--element-index` 操作，再考虑屏幕坐标（支持 `--coordinate-space logical|image`）：`click [--element-index|--x --y --button --click-count --no-ax-press --modifiers --duration-ms]`、`set-value`、`perform-action`、`perform-secondary-action`、`select-text`、`mouse-move`、`scroll`、`drag`、`drag-start`/`drag-move`/`drag-end`。
@@ -81,9 +81,9 @@ bifrost mcp --mode full --target <client-id前缀或设备名>
 
 支持 `--endpoint <cdp-url>` 显式指定 CDP 地址，大多数子命令支持 `--tab-id <id>`。
 
-- **观察（`observe`）**：`status`、`tabs [--claimed-only]`、`profiles`、`state [--query --max-depth --max-nodes --include-screenshot --disable-diff]`、`extract-content [--selector --max-chars --full-page]`、`screenshot [--full-page --output]`、`history --scope tab|browser|all [--query --limit]`、`console [--level --clear]`、`downloads`。
+- **观察（`observe`）**：`status`、`tabs [--claimed-only]`、`profiles`、`state [--query --max-depth --max-nodes --include-screenshot --disable-diff]`、`extract-content [--selector --max-chars --full-page]`、`screenshot [--full-page --max-width 1920 --region x,y,width,height --output]`（返回 `image_width`/`image_height`/`viewport_width`/`viewport_height`/`scale_x`/`scale_y`/`origin_x`/`origin_y`/`region`/`clip`，高分屏微目标同样支持 `max_width=1920` 粗定位 + `--region` 1:1 精裁剪）、`history --scope tab|browser|all [--query --limit]`、`console [--level --clear]`、`downloads`。
 - **标签管理**：`launch [--url]`、`open-tab [url]`、`activate-tab <id>`、`close-tab <id>`、`claim-tab <id>`、`release-tab <id>`、`finalize-tabs`。
 - **交互与高级能力（`control`）**：
   - 导航：`navigate <url> [--wait-until load|domcontentloaded|none --timeout-ms]`、`back`、`forward`、`reload [--ignore-cache]`。
-  - 元素交互：支持 `--element-index` 或 `--selector`（必要时 `--force` 跳过遮挡检测）：`click`、`hover`、`type-text`、`set-value`、`select-option`、`drag`、`upload-file --files ...`、`press-key`、`scroll`。
+  - 元素交互：支持 `--element-index` 或 `--selector`（必要时 `--force` 跳过遮挡检测）：`click`、`hover`、`type-text [--dispatch-key-events]`、`set-value`、`select-option`、`drag`、`upload-file --files ...`、`press-key`、`scroll`。
   - 等待与调试：`wait-for [--selector --text --network-idle --timeout-ms]`、`wait-for-response --url-pattern <串> [--status --include-body]`、`handle-dialog [--dismiss --prompt-text]`、`set-viewport`、`print-pdf [--output]`、`cookies`、`storage`、`eval <js>`、`batch --steps '<json数组>'`、`cdp <method> --params '<json>'`。

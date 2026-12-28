@@ -1215,6 +1215,7 @@ mod tests {
                                                     .blocked_window_ids
                                                     .is_empty())
                                                 .then_some(cap_req.blocked_window_ids.len()),
+                                                ..Default::default()
                                             };
                                             HelperRpcResponse::ok(
                                                 serde_json::to_value(shot).unwrap(),

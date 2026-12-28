@@ -1325,6 +1325,8 @@ pub fn capture_screenshot_with_context(
         data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
         width: dims.map(|d| d.0),
         height: dims.map(|d| d.1),
+        image_width: dims.map(|d| d.0),
+        image_height: dims.map(|d| d.1),
         logical_width: Some(logical_width),
         logical_height: Some(logical_height),
         scale_x,
@@ -1338,6 +1340,7 @@ pub fn capture_screenshot_with_context(
         coordinate_space: Some("image".to_string()),
         capture_method: reported_method,
         redacted_window_count,
+        ..Default::default()
     })
 }
 
@@ -1458,27 +1461,45 @@ pub fn crop_screenshot_output(
         })?;
         shot.data_base64 = base64::engine::general_purpose::STANDARD.encode(&cropped_bytes);
         shot.mime_type = format.mime_type().to_string();
+        let cropped_region = CaptureRegion {
+            x: crop.origin_x,
+            y: crop.origin_y,
+            width: crop.logical_width,
+            height: crop.logical_height,
+        };
         shot.width = Some(crop.pw);
         shot.height = Some(crop.ph);
+        shot.image_width = Some(crop.pw);
+        shot.image_height = Some(crop.ph);
         shot.origin_x = Some(crop.origin_x);
         shot.origin_y = Some(crop.origin_y);
         shot.logical_width = Some(crop.logical_width);
         shot.logical_height = Some(crop.logical_height);
         shot.scale_x = Some(crop.pw as f64 / crop.logical_width.max(1.0));
         shot.scale_y = Some(crop.ph as f64 / crop.logical_height.max(1.0));
+        shot.region = Some(cropped_region);
         Ok(shot)
     }
     #[cfg(not(target_os = "macos"))]
     {
         let _ = format;
+        let cropped_region = CaptureRegion {
+            x: crop.origin_x,
+            y: crop.origin_y,
+            width: crop.logical_width,
+            height: crop.logical_height,
+        };
         shot.width = Some(crop.pw);
         shot.height = Some(crop.ph);
+        shot.image_width = Some(crop.pw);
+        shot.image_height = Some(crop.ph);
         shot.origin_x = Some(crop.origin_x);
         shot.origin_y = Some(crop.origin_y);
         shot.logical_width = Some(crop.logical_width);
         shot.logical_height = Some(crop.logical_height);
         shot.scale_x = Some(crop.pw as f64 / crop.logical_width.max(1.0));
         shot.scale_y = Some(crop.ph as f64 / crop.logical_height.max(1.0));
+        shot.region = Some(cropped_region);
         Ok(shot)
     }
 }

@@ -138,11 +138,12 @@ pub(crate) async fn dispatch_tab_command(
             res["tab_id"] = json!(tab_id);
             Ok(res)
         }
-        "screenshot" => Ok(serde_json::to_value(
-            session
-                .capture_screenshot(opt_bool(args, "full_page", false))
-                .await?,
-        )?),
+        "screenshot" => {
+            let opts = crate::browser::cdp_screenshot::parse_browser_screenshot_options(args)?;
+            Ok(serde_json::to_value(
+                session.capture_screenshot_with_options(&opts).await?,
+            )?)
+        }
         "click" => {
             let button = match args
                 .get("button")
@@ -310,6 +311,11 @@ pub(crate) async fn dispatch_tab_command(
         }
         "type_text" => {
             let text = require_str(args, "type_text", "text")?;
+            let dispatch_key_events = args
+                .get("dispatch_key_events")
+                .or_else(|| args.get("dispatchKeyEvents"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             if indices.element.is_some() || selector.is_some() {
                 maybe_wait_actionable(session, indices.element.as_ref(), selector, args).await?;
             }
@@ -321,8 +327,14 @@ pub(crate) async fn dispatch_tab_command(
             } else if let Some(sel) = selector {
                 session.focus_selector(sel).await?;
             }
-            session.insert_text(text).await?;
             let mut out = json!({ "tab_id": tab_id, "typed_chars": text.chars().count() });
+            if dispatch_key_events {
+                let dispatched = session.type_text_key_events(text).await?;
+                out["dispatch_key_events"] = json!(true);
+                out["dispatched_events"] = json!(dispatched);
+            } else {
+                session.insert_text(text).await?;
+            }
             if let Some(focused) = session.read_focused_element_preview().await {
                 out["focused"] = focused;
             }
@@ -957,6 +969,12 @@ impl CdpSession {
         if res.pointer("/result/subtype").and_then(Value::as_str) == Some("null")
             || res.pointer("/result/type").and_then(Value::as_str) == Some("undefined")
         {
+            if let Some(object_id) = self
+                .resolve_closed_shadow_selector_object_id(selector)
+                .await?
+            {
+                return Ok(object_id);
+            }
             return Err(AutomationError::NotFound(format!(
                 "no element matched CSS selector '{selector}'"
             )));
@@ -1014,6 +1032,17 @@ impl CdpSession {
         );
         let val = self.eval_js(&expr).await?;
         if val.is_null() {
+            if let Some(object_id) = self
+                .resolve_closed_shadow_selector_object_id(selector)
+                .await?
+            {
+                if let Some(pt) = self.resolve_object_viewport_center(&object_id).await? {
+                    return Ok(pt);
+                }
+                return Err(AutomationError::BrowserCdp(format!(
+                    "failed to compute bounding rect center for selector '{selector}'"
+                )));
+            }
             return Err(AutomationError::NotFound(format!(
                 "no element matched CSS selector '{selector}'"
             )));
@@ -1178,6 +1207,13 @@ impl CdpSession {
                 .and_then(Value::as_str)
                 .unwrap_or("selector not found")
                 .to_string();
+            if reason == "selector not found" {
+                if let Some(object_id) = self.resolve_closed_shadow_selector_object_id(sel).await? {
+                    return self
+                        .click_object_dom(&object_id, sx, sy, btn_code, count)
+                        .await;
+                }
+            }
             return Ok(Some(reason));
         }
         Ok(Some("target element not found".to_string()))

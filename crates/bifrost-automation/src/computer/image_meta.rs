@@ -85,6 +85,14 @@ pub struct ScreenshotOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewport_width: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewport_height: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logical_width: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logical_height: Option<f64>,
@@ -98,6 +106,12 @@ pub struct ScreenshotOutput {
     pub origin_x: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_y: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<CaptureRegion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip: Option<CaptureRegion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_width: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

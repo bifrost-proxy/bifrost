@@ -17,15 +17,17 @@ const ANIMATION_SETTLE_POLL_MS: u64 = 50;
 const ANIMATION_SETTLE_THRESHOLD_PX: f64 = 1.5;
 
 pub(crate) const EXTRACT_CONTENT_BODY_JS: &str = r#"
-let root = null;
-if (rootSelector) {
-  root = querySelectorDeep(document, rootSelector);
-} else if (mainOnly) {
-  const candidate = document.querySelector('main, article, [role="main"]');
-  const candidateText = candidate ? ((candidate.innerText || candidate.textContent || '').trim()) : '';
-  root = candidateText.length >= 40 ? candidate : (document.body || document.documentElement);
-} else {
-  root = document.body || document.documentElement;
+let root = (typeof __bifrostRootOverride !== 'undefined' && __bifrostRootOverride) ? __bifrostRootOverride : null;
+if (!root) {
+  if (rootSelector) {
+    root = querySelectorDeep(document, rootSelector);
+  } else if (mainOnly) {
+    const candidate = document.querySelector('main, article, [role="main"]');
+    const candidateText = candidate ? ((candidate.innerText || candidate.textContent || '').trim()) : '';
+    root = candidateText.length >= 40 ? candidate : (document.body || document.documentElement);
+  } else {
+    root = document.body || document.documentElement;
+  }
 }
 if (!root) return { found: false };
 const SKIP = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'SVG', 'TEMPLATE', 'IFRAME']);
@@ -394,7 +396,16 @@ impl CdpSession {
         let expr = format!(
             "(() => {{ {DEEP_QUERY_SELECTOR_JS} const rootSelector = {root_sel_json}; const mainOnly = {main_only}; const maxChars = {clamped_max}; {EXTRACT_CONTENT_BODY_JS} }})()"
         );
-        let val = self.eval_js(&expr).await?;
+        let mut val = self.eval_js(&expr).await?;
+        if val.get("found").and_then(Value::as_bool) == Some(false) {
+            if let Some(sel) = trimmed_sel {
+                if let Some(object_id) = self.resolve_closed_shadow_selector_object_id(sel).await? {
+                    val = self
+                        .extract_content_from_object(&object_id, clamped_max)
+                        .await?;
+                }
+            }
+        }
         if val.get("found").and_then(Value::as_bool) == Some(false) {
             return Err(AutomationError::NotFound(format!(
                 "extract_content root selector '{}' not found",
@@ -555,7 +566,8 @@ impl CdpSession {
                     Err(e) => return Err(e),
                 }
             } else {
-                let sel_json = serde_json::to_string(sel.unwrap_or_default())?;
+                let sel_str = sel.unwrap_or_default();
+                let sel_json = serde_json::to_string(sel_str)?;
                 let expr = format!(
                     "(() => {{\
                         {DEEP_QUERY_SELECTOR_JS}\
@@ -564,7 +576,16 @@ impl CdpSession {
                         return ({ACTIONABILITY_FN_JS}).call(el);\
                     }})()"
                 );
-                self.eval_js(&expr).await?
+                let mut probe_val = self.eval_js(&expr).await?;
+                if probe_val.get("found").and_then(Value::as_bool) == Some(false) {
+                    if let Some(object_id) = self
+                        .resolve_closed_shadow_selector_object_id(sel_str)
+                        .await?
+                    {
+                        probe_val = self.probe_object_actionability(&object_id).await?;
+                    }
+                }
+                probe_val
             };
 
             let parsed = parse_actionability_probe(&probe);

@@ -33,7 +33,9 @@ bifrost install-mcp
    - 需要连续执行“查标签 → 读状态 → 点击/输入 → 等待响应 → 截图”或“设置下载目录 → 点击下载链接 → 等待下载完成（`browser.downloads({ download_dir, wait_ms })`）”时，优先使用 `bifrost repl --session <name> --code '...'` 或 MCP `automation_repl`，在单个长连接 CDP 会话内完成编排与 `try/catch` 重试，避免跨 CLI 短连接进程切换时浏览器重置 CDP 下载行为或丢失下载进度事件。
    - 随时按需查阅 API：`bifrost repl --docs browser` 或 MCP `automation_docs({ topic: "browser" })`。
 3. **优先用结构化 AX 树与正文提取，减少盲目坐标点击**
-   - 用 `bifrost browser state --query "<关键词>"` 定位 `element_index`，或使用 `--selector "<css>"`（原生穿透 Shadow DOM 与同源 iframe，AX 状态同时穿透跨进程 OOPIF iframe，自带可操作性与遮挡校验）。
+   - 用 `bifrost browser state --query "<关键词>"` 定位 `element_index`，或使用 `--selector "<css>"`（快路径穿透 Open Shadow DOM 与同源 iframe，未命中时自动通过 CDP 穿透 Closed Shadow DOM；AX 状态同时穿透跨进程 OOPIF iframe，自带可操作性与遮挡校验）。
+   - 遇到只监听 `keydown`/`keyup` 的网页终端（如 xterm）、Canvas 编辑器或键盘触发自动补全控件时，在 `type-text` 传入 `--dispatch-key-events`（REPL/MCP 传 `dispatch_key_events: true`）逐字符派发真实键事件。
+   - **高分屏微目标两阶段定位**：在 Retina/高分屏网页中需要视觉定位极小目标时，先用 `screenshot --max-width 1920`（REPL/MCP 传 `max_width: 1920`）粗定位并读取 `image_width`/`image_height`/`viewport_width`/`viewport_height`/`scale_x`/`scale_y`，再用 `--region x,y,width,height`（或 `region`/`clip`）做 1:1 精裁剪，按 `origin_x + ix / scale_x`、`origin_y + iy / scale_y` 换算回 CSS 视口坐标后点击。
    - 阅读文章/文档页优先用 `bifrost browser extract-content`（默认 Readability 正文提纯 + Markdown 表格），需要整页再加 `--full-page`。
 4. **破坏性或不可逆操作必须先向用户确认**
    - 涉及提交支付/下单、删除数据、发布内容、发送消息/邮件、修改账号安全配置或清理 Cookie/Storage（`cookies --action clear`、`storage --action clear`）前，先说明目标页面与动作并征得用户确认。
@@ -49,7 +51,7 @@ bifrost browser status [--verbose]
 bifrost browser tabs [--claimed-only]
 bifrost browser state [--tab-id <id>] [--query <text>] [--include-screenshot] [--include-snapshot]
 bifrost browser extract-content [--tab-id <id>] [--selector <css>] [--max-chars 8000] [--full-page] [--format markdown|text|both]
-bifrost browser screenshot [--tab-id <id>] [--full-page] [--output page.png]  # 输出 PNG + DPR/logical 视口元数据；传 --output 时写文件并省略 stdout 中的 raw data_base64
+bifrost browser screenshot [--tab-id <id>] [--full-page] [--max-width 1920] [--region x,y,width,height] [--output page.png]  # 输出 PNG + image/viewport/logical/scale/origin/region 元数据；传 --output 时写文件并省略 stdout 中的 raw data_base64
 bifrost browser console [--tab-id <id>] [--level error] [--clear]
 bifrost browser history --scope tab|browser|all [--query <text>] [--limit 20]
 
@@ -66,7 +68,7 @@ bifrost browser release-tab <tab_id>
 # 交互、等待与高级能力
 bifrost browser click --tab-id <tab_id> --element-index 12   # 或 --selector "#submit" [--force]
 bifrost browser set-value --tab-id <tab_id> --selector "#q" --value "bifrost"
-bifrost browser type-text "hello" --tab-id <tab_id> --selector "#q"
+bifrost browser type-text "hello" --tab-id <tab_id> --selector "#q" [--dispatch-key-events]
 bifrost browser select-option --tab-id <tab_id> --selector "#env" --value "prod"
 bifrost browser upload-file --tab-id <tab_id> --selector "input[type=file]" --files ./demo.png
 bifrost browser downloads --tab-id <tab_id> --download-dir ./downloads --wait-ms 5000  # 跨 CLI 进程会自动持久化并重放浏览器级下载目录；多步触发+监听下载完成推荐改用 `bifrost repl`

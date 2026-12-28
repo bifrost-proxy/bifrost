@@ -14777,6 +14777,8 @@ mod coverage_boost_v3 {
                         Box::new(crate::commands::remote_automation::BrowserScreenshotArgs {
                             tab_id: None,
                             full_page: false,
+                            region: None,
+                            max_width: None,
                             output: Some(shot_path_str.clone()),
                         }),
                     ),
@@ -14856,6 +14858,8 @@ mod coverage_boost_v3 {
                         Box::new(crate::commands::remote_automation::BrowserScreenshotArgs {
                             tab_id: None,
                             full_page: false,
+                            region: None,
+                            max_width: None,
                             output: None,
                         }),
                     ),

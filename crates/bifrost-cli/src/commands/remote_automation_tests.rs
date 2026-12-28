@@ -243,6 +243,8 @@ fn write_screenshot_if_present_handles_missing_valid_and_invalid_base64() {
         &RemoteBrowserAction::Screenshot(Box::new(BrowserScreenshotArgs {
             tab_id: None,
             full_page: false,
+            region: None,
+            max_width: None,
             output: Some(browser_shot_path.to_str().unwrap().to_string()),
         })),
         &mut browser_shot_val,
@@ -297,6 +299,8 @@ fn write_screenshot_if_present_handles_missing_valid_and_invalid_base64() {
         &RemoteBrowserAction::Screenshot(Box::new(BrowserScreenshotArgs {
             tab_id: None,
             full_page: false,
+            region: None,
+            max_width: None,
             output: None,
         })),
         &mut inline_shot,

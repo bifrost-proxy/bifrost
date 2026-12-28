@@ -1647,3 +1647,48 @@ fn prepare_remote_browser_args_strips_print_pdf_output_only() {
         "integer"
     );
 }
+
+#[test]
+fn mcp_schemas_expose_browser_dispatch_key_events_and_screenshot_scaling_and_crop_fields() {
+    let tools = mcp_tools_schema();
+    let find = |name: &str| {
+        tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap_or_else(|| panic!("missing MCP tool {name}"))
+    };
+
+    let b_type = find("browser_type_text");
+    assert_eq!(
+        b_type["inputSchema"]["properties"]["dispatch_key_events"]["type"],
+        "boolean"
+    );
+
+    let b_shot = find("browser_screenshot");
+    assert_eq!(
+        b_shot["inputSchema"]["properties"]["max_width"]["type"],
+        "integer"
+    );
+    assert!(b_shot["inputSchema"]["properties"]["region"]["anyOf"].is_array());
+    assert_eq!(
+        b_shot["inputSchema"]["properties"]["clip"]["type"],
+        "object"
+    );
+    assert_eq!(
+        b_shot["inputSchema"]["properties"]["clip"]["properties"]["scale"]["type"],
+        "number"
+    );
+
+    let c_shot = find("computer_screenshot");
+    assert_eq!(
+        c_shot["inputSchema"]["properties"]["max_width"]["type"],
+        "integer"
+    );
+    assert!(c_shot["inputSchema"]["properties"]["region"]["anyOf"].is_array());
+    assert_eq!(
+        c_shot["inputSchema"]["properties"]["format"]["type"],
+        "string"
+    );
+}

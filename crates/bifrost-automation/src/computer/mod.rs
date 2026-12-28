@@ -49,8 +49,8 @@ pub use macos_capture::{
     compute_redaction_rects, compute_sck_target_pixel_size, find_unexcluded_blocked_window_ids,
     format_capture_method, is_helper_capture_fallback_allowed, merge_blocked_apps,
     read_image_dimensions, resolve_app_primary_window, scan_installed_apps_in,
-    union_display_bounds, AppSummary, AxQueryOptions, DisplayBounds, KeyAction, MouseButton,
-    ScreenshotFormat, ScreenshotFrame, ScreenshotOutput, ScrollDirection, ScrollUnit,
+    union_display_bounds, AppSummary, AxQueryOptions, CaptureRegion, DisplayBounds, KeyAction,
+    MouseButton, ScreenshotFormat, ScreenshotFrame, ScreenshotOutput, ScrollDirection, ScrollUnit,
     WindowSummary,
 };
 use macos_capture::{
@@ -1540,6 +1540,12 @@ impl ComputerService {
         }
         if let Some(reg) = region {
             shot = crop_screenshot_output(shot, reg, format)?;
+        }
+        if shot.image_width.is_none() {
+            shot.image_width = shot.width;
+        }
+        if shot.image_height.is_none() {
+            shot.image_height = shot.height;
         }
         if let Some(frame) = ScreenshotFrame::from_output(&shot) {
             let session_id = opt_str(args, "_session_id")

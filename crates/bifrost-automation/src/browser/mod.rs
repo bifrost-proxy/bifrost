@@ -6,8 +6,11 @@ pub(crate) mod cdp_dom;
 pub(crate) mod cdp_events;
 pub mod cdp_extra;
 pub(crate) mod cdp_forms;
+pub(crate) mod cdp_input;
 pub(crate) mod cdp_observability;
 pub(crate) mod cdp_oopif;
+pub(crate) mod cdp_screenshot;
+pub(crate) mod cdp_shadow;
 pub mod discovery;
 pub(crate) mod download_state;
 pub mod extension;
@@ -26,6 +29,8 @@ mod coverage_tests;
 mod extension_tests;
 #[cfg(test)]
 mod hardening_tests;
+#[cfg(test)]
+mod p2_polish_tests;
 #[cfg(test)]
 mod service_tests;
 
