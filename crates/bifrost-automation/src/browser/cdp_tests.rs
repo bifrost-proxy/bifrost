@@ -521,6 +521,10 @@ fn headless_signature_detects_new_headless_user_agent_and_legacy_browser_string(
             codex_backup_exists: false,
             bridge_connected: false,
             bridge_mode: None,
+            host_version: None,
+            expected_host_version: None,
+            host_version_mismatch: false,
+            host_version_warning: None,
             recommended_action: String::new(),
             chrome_store_codex_url: String::new(),
             edge_addons_codex_url: String::new(),
@@ -603,4 +607,345 @@ fn ax_pruning_preserves_non_leaf_non_matching_and_orphan_static_text() {
     assert!(kept_st.contains(&"Different text"));
     assert!(kept_st.contains(&"Outer"));
     assert!(kept_st.contains(&"Deep"));
+}
+
+#[test]
+fn parse_dom_snapshot_bounds_handles_scroll_nested_iframes_cycles_and_invalid_entries() {
+    use crate::browser::cdp_ax::{ax_nodes_contain_iframe, parse_dom_snapshot_bounds};
+
+    assert!(parse_dom_snapshot_bounds(&json!({})).is_none());
+    let empty = parse_dom_snapshot_bounds(&json!({ "documents": [] })).unwrap();
+    assert!(empty.root_frame_id.is_none());
+    assert!(empty.child_frame_ids.is_empty());
+    assert!(empty.bounds_by_backend_id.is_empty());
+
+    let snapshot = json!({
+        "strings": ["root-frame", "child-frame-1", "child-frame-2"],
+        "documents": [
+            {
+                "frameId": 0,
+                "scrollOffsetX": 10.0,
+                "scrollOffsetY": 25.0,
+                "nodes": {
+                    "backendNodeId": [0, 101, 102, 103, -5],
+                    "contentDocumentIndex": {
+                        "index": [2, 3, 99],
+                        "value": [1, 2, 0]
+                    }
+                },
+                "layout": {
+                    "nodeIndex": [1, 2, 4, 1],
+                    "bounds": [
+                        [50.0, 100.0, 120.0, 30.0],
+                        [200.0, 300.0, 400.0, 200.0],
+                        [10.0, 10.0, 0.0, 0.0],
+                        [999.0, 999.0, 10.0, 10.0]
+                    ]
+                }
+            },
+            {
+                "frameId": 1,
+                "scrollOffsetX": 5.0,
+                "scrollOffsetY": 15.0,
+                "nodes": {
+                    "backendNodeId": [201],
+                    "contentDocumentIndex": { "index": [0], "value": [0] }
+                },
+                "layout": {
+                    "nodeIndex": [0],
+                    "bounds": [[20.0, 40.0, 80.0, 24.0]]
+                }
+            },
+            {
+                "frameId": "direct-string-frame",
+                "scrollOffsetX": 0.0,
+                "scrollOffsetY": 0.0,
+                "nodes": { "backendNodeId": [301] },
+                "layout": {
+                    "nodeIndex": [0],
+                    "bounds": [[5.0, 6.0, 50.0, 20.0]]
+                }
+            }
+        ]
+    });
+
+    let parsed = parse_dom_snapshot_bounds(&snapshot).unwrap();
+    assert_eq!(parsed.root_frame_id.as_deref(), Some("root-frame"));
+    assert_eq!(
+        parsed.child_frame_ids,
+        vec![
+            "child-frame-1".to_string(),
+            "direct-string-frame".to_string()
+        ]
+    );
+    // Node 101 in root: (50 - 10, 100 - 25) = (40, 75); duplicate layout entry ignored
+    let r101 = parsed.bounds_by_backend_id.get(&101).unwrap();
+    assert_eq!(
+        (r101.x, r101.y, r101.width, r101.height),
+        (40.0, 75.0, 120.0, 30.0)
+    );
+    // Child doc 1 origin = (0 + 200 - 10, 0 + 300 - 25) = (190, 275)
+    // Node 201 in child doc 1: (190 + 20 - 5, 275 + 40 - 15) = (205, 300)
+    let r201 = parsed.bounds_by_backend_id.get(&201).unwrap();
+    assert_eq!(
+        (r201.x, r201.y, r201.width, r201.height),
+        (205.0, 300.0, 80.0, 24.0)
+    );
+    // Child doc 2 owner node 3 had no rect -> origin = (-10, -25), node 301 -> (-5, -19)
+    let r301 = parsed.bounds_by_backend_id.get(&301).unwrap();
+    assert_eq!(
+        (r301.x, r301.y, r301.width, r301.height),
+        (-5.0, -19.0, 50.0, 20.0)
+    );
+    assert!(!parsed.bounds_by_backend_id.contains_key(&-5));
+
+    assert!(!ax_nodes_contain_iframe(&[
+        json!({"role": {"value": "button"}}),
+        json!({"role": {"value": "RootWebArea"}}),
+    ]));
+    assert!(ax_nodes_contain_iframe(&[
+        json!({"role": {"value": "Iframe"}}),
+    ]));
+    assert!(ax_nodes_contain_iframe(&[
+        json!({"role": {"value": "IframePresentational"}}),
+    ]));
+}
+
+#[test]
+fn domain_not_enabled_retry_budget_and_compact_host_version_helpers_cover_all_branches() {
+    use crate::browser::cdp::is_domain_not_enabled_error;
+    use crate::browser::cdp_observability::{
+        build_compact_browser_status, is_timeout_error, should_retry_broken_session,
+        tab_op_timeout_for, DEFAULT_TAB_OP_TIMEOUT,
+    };
+    use crate::browser::extension::{BridgeProtocolMode, ExtensionBridgeStatus};
+    use crate::browser::BrowserStatusReport;
+    use crate::config::AutomationError;
+
+    assert!(is_domain_not_enabled_error(&AutomationError::BrowserCdp(
+        "Accessibility agent is not enabled".into()
+    )));
+    assert!(is_domain_not_enabled_error(&AutomationError::BrowserCdp(
+        "DOM domain has not been enabled".into()
+    )));
+    assert!(!is_domain_not_enabled_error(&AutomationError::BrowserCdp(
+        "Debugger unattached".into()
+    )));
+
+    assert!(is_timeout_error(&AutomationError::BrowserCdp(
+        "extension bridge 'executeCdp' timed out".into()
+    )));
+    assert!(is_timeout_error(&AutomationError::BrowserCdp(
+        "CDP connect timeout".into()
+    )));
+    assert!(!is_timeout_error(&AutomationError::BrowserCdp(
+        "Debugger unattached".into()
+    )));
+
+    assert_eq!(
+        tab_op_timeout_for("state", &json!({})),
+        DEFAULT_TAB_OP_TIMEOUT
+    );
+    assert_eq!(
+        tab_op_timeout_for("state", &json!({ "timeout_ms": 2000 })),
+        Duration::from_millis(2000)
+    );
+    assert_eq!(
+        tab_op_timeout_for("state", &json!({ "timeout_ms": 50 })),
+        Duration::from_millis(500)
+    );
+    assert_eq!(
+        tab_op_timeout_for("click", &json!({ "timeout_ms": 100 })),
+        Duration::from_millis(15_100)
+    );
+    assert_eq!(
+        tab_op_timeout_for("downloads", &json!({ "wait_ms": 2000 })),
+        Duration::from_millis(17_000)
+    );
+
+    let detached = AutomationError::BrowserCdp("Debugger unattached".into());
+    let timed_out = AutomationError::BrowserCdp("timed out".into());
+    let budget = Duration::from_secs(30);
+    // Timeout error never retries
+    assert!(!should_retry_broken_session(
+        true,
+        true,
+        false,
+        &timed_out,
+        Duration::from_millis(100),
+        Duration::from_secs(29),
+        budget
+    ));
+    // Already freshly attached on uncached extension session -> do not double-attach
+    assert!(!should_retry_broken_session(
+        false,
+        true,
+        true,
+        &detached,
+        Duration::from_millis(100),
+        Duration::from_secs(29),
+        budget
+    ));
+    // Already spent >= 10s -> do not amplify
+    assert!(!should_retry_broken_session(
+        true,
+        true,
+        false,
+        &detached,
+        Duration::from_secs(12),
+        Duration::from_secs(18),
+        budget
+    ));
+    // Insufficient remaining budget -> do not retry
+    assert!(!should_retry_broken_session(
+        true,
+        true,
+        false,
+        &detached,
+        Duration::from_secs(1),
+        Duration::from_secs(2),
+        budget
+    ));
+    // Fast stale-session detach with ample remaining budget -> retry once
+    assert!(should_retry_broken_session(
+        true,
+        true,
+        false,
+        &detached,
+        Duration::from_millis(200),
+        Duration::from_secs(25),
+        budget
+    ));
+
+    let report = BrowserStatusReport {
+        enabled: true,
+        endpoint: "extension://codex_extension".into(),
+        connected: true,
+        connection_mode: "codex_extension".into(),
+        browser_version: Some("Browser Extension (codex_extension)".into()),
+        user_agent: None,
+        open_tabs: 2,
+        installed_browsers: vec![],
+        devtools_active_ports: vec![],
+        codex_extension_detected: true,
+        extension: ExtensionBridgeStatus {
+            bifrost_extension_id: String::new(),
+            bifrost_extension_dir: String::new(),
+            bifrost_extension_extracted: false,
+            bifrost_native_host_registered: false,
+            codex_extension_installed: true,
+            codex_compat_enabled: true,
+            codex_backup_exists: true,
+            bridge_connected: true,
+            bridge_mode: Some(BridgeProtocolMode::CodexCompat),
+            host_version: Some("0.0.215".into()),
+            expected_host_version: Some("0.0.225".into()),
+            host_version_mismatch: true,
+            host_version_warning: Some("Running browser-host v0.0.215 differs".into()),
+            recommended_action: "refresh".into(),
+            chrome_store_codex_url: String::new(),
+            edge_addons_codex_url: String::new(),
+        },
+        setup_guidance: "Connected via codex_extension. Warning: stale host".into(),
+        managed_profile_dir: String::new(),
+    };
+    let compact = build_compact_browser_status(&report, &[], false, false).unwrap();
+    assert_eq!(compact["host_version"], "0.0.215");
+    assert_eq!(compact["host_version_mismatch"], true);
+    assert_eq!(compact["expected_host_version"], "0.0.225");
+    assert!(compact["host_version_warning"]
+        .as_str()
+        .unwrap()
+        .contains("0.0.215"));
+}
+
+#[tokio::test]
+async fn oopif_collect_ax_elements_uses_dom_snapshot_o1_bounds_with_iframe_offset() {
+    use futures_util::{SinkExt, StreamExt};
+    use std::collections::HashSet;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::accept_async;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let box_model_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let box_model_calls_srv = box_model_calls.clone();
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        while let Some(Ok(Message::Text(txt))) = ws.next().await {
+            let req: Value = serde_json::from_str(&txt).unwrap();
+            let id = req["id"].as_u64().unwrap();
+            let method = req["method"].as_str().unwrap_or("");
+            let result = match method {
+                "Target.getTargets" => json!({
+                    "targetInfos": [
+                        { "targetId": "oopif-frame-1", "type": "iframe", "url": "https://pay.example.com" }
+                    ]
+                }),
+                "DOM.getFrameOwner" => json!({ "backendNodeId": 900 }),
+                "DOM.resolveNode" => json!({ "object": { "objectId": "iframe-obj-900" } }),
+                "Runtime.callFunctionOn" => json!({
+                    "result": { "value": { "oopif_x": 50.0, "oopif_y": 80.0 } }
+                }),
+                "Target.attachToTarget" => json!({ "sessionId": "sid-oopif-1" }),
+                "Accessibility.getFullAXTree" => json!({
+                    "nodes": [
+                        { "nodeId": "1", "role": { "value": "RootWebArea" }, "childIds": ["2"] },
+                        { "nodeId": "2", "backendDOMNodeId": 701, "role": { "value": "button" }, "name": { "value": "Pay Now" } }
+                    ]
+                }),
+                "DOMSnapshot.captureSnapshot" => json!({
+                    "strings": ["oopif-frame-1"],
+                    "documents": [{
+                        "frameId": 0,
+                        "scrollOffsetX": 2.0,
+                        "scrollOffsetY": 4.0,
+                        "nodes": { "backendNodeId": [700, 701] },
+                        "layout": {
+                            "nodeIndex": [1],
+                            "bounds": [[12.0, 24.0, 110.0, 32.0]]
+                        }
+                    }]
+                }),
+                "DOM.getBoxModel" => {
+                    box_model_calls_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    json!({})
+                }
+                _ => json!({}),
+            };
+            let reply = json!({ "id": id, "result": result });
+            ws.send(Message::Text(reply.to_string().into()))
+                .await
+                .unwrap();
+        }
+    });
+
+    let mut session = CdpSession::connect(&format!("ws://127.0.0.1:{port}/devtools/page/1"))
+        .await
+        .unwrap();
+    let known = HashSet::new();
+    let els = session
+        .collect_oopif_ax_elements(&known, 8, 50, 1, true)
+        .await
+        .unwrap();
+    assert_eq!(els.len(), 2);
+    let btn = els
+        .iter()
+        .find(|e| e.role == "button")
+        .expect("OOPIF button");
+    let bounds = btn.bounds.as_ref().expect("OOPIF button bounds");
+    // (12 - 2 + 50, 24 - 4 + 80) = (60, 100)
+    assert_eq!(
+        (bounds.x, bounds.y, bounds.width, bounds.height),
+        (60.0, 100.0, 110.0, 32.0)
+    );
+    assert_eq!(
+        box_model_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "OOPIF DOMSnapshot must avoid DOM.getBoxModel fallback"
+    );
+    server.abort();
 }

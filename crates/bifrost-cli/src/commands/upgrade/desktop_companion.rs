@@ -873,6 +873,13 @@ pub(super) fn finish_already_latest_upgrade(
     behavior: UpgradeBehavior,
 ) -> Result<(), BifrostError> {
     if !behavior.restart_if_already_latest && !behavior.update_desktop_app {
+        let install_method = detect_install_method();
+        if let (Ok(data_dir), Ok(executable)) = (
+            get_bifrost_dir(),
+            restart_executable_for_install_method(&install_method),
+        ) {
+            refresh_browser_host_launchers_after_upgrade_best_effort(&data_dir, &executable);
+        }
         return Ok(());
     }
     let install_method = detect_install_method();
@@ -889,6 +896,9 @@ pub(super) fn finish_already_latest_upgrade_for_method(
         Err(error) if behavior.require_desktop_app_update => return Err(error),
         Err(_) => return Ok(()),
     };
+    if let Ok(data_dir) = get_bifrost_dir() {
+        refresh_browser_host_launchers_after_upgrade_best_effort(&data_dir, &restart_executable);
+    }
     let should_restart_proxy = behavior.restart_if_already_latest && behavior.restart_proxy;
     if should_restart_proxy {
         println!(
@@ -973,6 +983,9 @@ pub(super) fn finalize_installed_cli_upgrade_with_desktop_check(
         verify_installed_cli_target_version_or_restore(restart_executable, target_version)?;
     }
     install_skills_after_upgrade_best_effort(restart_executable);
+    if let Ok(data_dir) = get_bifrost_dir() {
+        refresh_browser_host_launchers_after_upgrade_best_effort(&data_dir, restart_executable);
+    }
     let finish_result = finish();
     if preserve_cli_rollback {
         // Only roll back the CLI binary when Desktop did not already reach the

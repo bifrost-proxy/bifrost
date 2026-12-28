@@ -600,6 +600,36 @@ fn install_skills_after_upgrade_best_effort(executable: &Path) {
     }
 }
 
+pub(crate) fn refresh_browser_host_launchers_after_upgrade_best_effort(
+    data_dir: &Path,
+    executable: &Path,
+) {
+    match bifrost_automation::browser::extension::refresh_existing_host_launcher_scripts(
+        data_dir, executable,
+    ) {
+        Ok(refreshed) if !refreshed.is_empty() => {
+            let names: Vec<String> = refreshed
+                .iter()
+                .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .collect();
+            println!(
+                "{} {} -> {}",
+                "✓ Refreshed browser-host launcher(s):".bright_green(),
+                names.join(", "),
+                executable.display()
+            );
+        }
+        Ok(_) => {}
+        Err(error) => {
+            eprintln!(
+                "{} {}",
+                "⚠ Could not refresh browser-host launcher scripts after upgrade:".bright_yellow(),
+                error.to_string().dimmed()
+            );
+        }
+    }
+}
+
 fn summarize_command_output(output: &TimedCommandOutput) -> String {
     let reason = if output.status == TimedCommandStatus::TimedOut {
         "command timed out".to_string()
@@ -1115,6 +1145,9 @@ fn verify_and_defer_app_managed_cli_upgrade(
         verify_installed_cli_target_version_or_restore(&restart_executable, target_version)?;
     }
     install_skills_after_upgrade_best_effort(&restart_executable);
+    if let Ok(data_dir) = get_bifrost_dir() {
+        refresh_browser_host_launchers_after_upgrade_best_effort(&data_dir, &restart_executable);
+    }
     Ok(DeferredAppManagedCliRestart {
         restart_executable,
         has_backup: keep_backup,
@@ -1229,6 +1262,12 @@ fn handle_upgrade_inner(
                 Ok(executable) => executable,
                 Err(_) => return Ok(None),
             };
+            if let Ok(data_dir) = get_bifrost_dir() {
+                refresh_browser_host_launchers_after_upgrade_best_effort(
+                    &data_dir,
+                    &restart_executable,
+                );
+            }
             return Ok(Some(DeferredAppManagedCliRestart {
                 restart_executable,
                 has_backup: false,
@@ -1350,6 +1389,12 @@ fn handle_upgrade_inner(
         }
         #[cfg(windows)]
         UpgradeInstallOutcome::DeferredWindows(deferred_install) => {
+            if let Ok(data_dir) = get_bifrost_dir() {
+                refresh_browser_host_launchers_after_upgrade_best_effort(
+                    &data_dir,
+                    &deferred_install.target_path,
+                );
+            }
             if behavior.restart_proxy && behavior.update_desktop_app {
                 // Windows replacement waits for this updater to exit. Continue
                 // the Desktop companion from the helper only after CLI readiness.

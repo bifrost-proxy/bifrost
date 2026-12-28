@@ -8,8 +8,8 @@ use crate::browser::cdp::{
     mouse_button_dom_code, normalize_console_level, quad_rect, CdpSession, DOM_CLICK_ELEMENT_JS,
 };
 pub use crate::browser::cdp_ax::{
-    collect_child_frame_ids, is_interactive_ax_role, parse_cdp_ax_nodes,
-    parse_cdp_ax_nodes_with_stats, parse_cdp_ax_tree,
+    ax_nodes_contain_iframe, collect_child_frame_ids, is_interactive_ax_role, parse_cdp_ax_nodes,
+    parse_cdp_ax_nodes_with_stats, parse_cdp_ax_tree, parse_dom_snapshot_bounds, DomSnapshotBounds,
 };
 use crate::browser::cdp_content::{
     query_selector_deep_expr, DEEP_QUERY_SELECTOR_JS, DEFAULT_ACTION_TIMEOUT_MS,
@@ -27,6 +27,7 @@ use crate::keymap::parse_key_chord;
 pub const DEFAULT_AX_MAX_DEPTH: usize = 16;
 pub const DEFAULT_AX_MAX_NODES: usize = 1200;
 pub const MAX_BOUNDS_ELEMENTS: usize = 500;
+const MAX_CODEX_CHILD_FRAMES: usize = 8;
 
 #[derive(Debug, Clone)]
 pub struct AxCaptureOptions {
@@ -817,61 +818,85 @@ impl CdpSession {
             parse_cdp_ax_nodes_with_stats(main_nodes, None, max_nodes, 1);
         let mut skipped_frames: Vec<String> = Vec::new();
 
+        // Capture a single O(1) DOMSnapshot upfront when bounds are requested. It supplies
+        // both viewport bounds for all in-process elements and the same-process frame list
+        // (eliminating both the N+1 DOM.getBoxModel loop and redundant Page.getFrameTree in CodexCompat).
+        let dom_snapshot = if opts.include_bounds {
+            self.capture_dom_snapshot_bounds().await?
+        } else {
+            None
+        };
+
         if elements.len() < max_nodes {
             let mut known_frame_ids = HashSet::new();
-            if let Ok(frame_tree) = self.send_command("Page.getFrameTree", json!({})).await {
-                if let Some(root_id) = frame_tree
-                    .pointer("/frameTree/frame/id")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
+            let (root_frame_id, child_fids) = if !self.supports_oopif_sessions() {
+                if let Some(ref snap) = dom_snapshot {
+                    (snap.root_frame_id.clone(), snap.child_frame_ids.clone())
+                } else if !self.event_stream_supported
+                    && omitted_nodes == 0
+                    && !ax_nodes_contain_iframe(main_nodes)
                 {
-                    known_frame_ids.insert(root_id.to_string());
+                    (None, Vec::new())
+                } else {
+                    self.fetch_frame_tree_ids().await?
                 }
-                let child_fids = collect_child_frame_ids(&frame_tree);
-                for fid in child_fids {
-                    if elements.len() >= max_nodes {
+            } else {
+                self.fetch_frame_tree_ids().await?
+            };
+            if let Some(root_id) = root_frame_id {
+                known_frame_ids.insert(root_id);
+            }
+            let max_child_frames = if self.event_stream_supported {
+                usize::MAX
+            } else {
+                MAX_CODEX_CHILD_FRAMES
+            };
+            for (frame_idx, fid) in child_fids.into_iter().enumerate() {
+                if frame_idx >= max_child_frames {
+                    known_frame_ids.insert(fid.clone());
+                    if skipped_frames.len() < 5 {
+                        skipped_frames.push(format!("{fid}:frame_limit"));
+                    }
+                    continue;
+                }
+                if elements.len() >= max_nodes {
+                    known_frame_ids.insert(fid.clone());
+                    if skipped_frames.len() < 5 {
+                        skipped_frames.push(format!("{fid}:max_nodes"));
+                    }
+                    break;
+                }
+                let remaining = max_nodes - elements.len();
+                let next_idx = elements.len() + 1;
+                match self
+                    .send_command(
+                        "Accessibility.getFullAXTree",
+                        json!({ "depth": depth, "frameId": fid }),
+                    )
+                    .await
+                {
+                    Ok(res) => {
                         known_frame_ids.insert(fid.clone());
+                        let nodes = res
+                            .get("nodes")
+                            .and_then(Value::as_array)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        let (parsed, om) =
+                            parse_cdp_ax_nodes_with_stats(nodes, Some(&fid), remaining, next_idx);
+                        omitted_nodes = omitted_nodes.saturating_add(om);
+                        elements.extend(parsed);
+                    }
+                    Err(_) if !self.is_broken() => {
                         if skipped_frames.len() < 5 {
-                            skipped_frames.push(format!("{fid}:max_nodes"));
+                            skipped_frames.push(format!("{fid}:ax_unavailable"));
                         }
-                        break;
+                        continue;
                     }
-                    let remaining = max_nodes - elements.len();
-                    let next_idx = elements.len() + 1;
-                    match self
-                        .send_command(
-                            "Accessibility.getFullAXTree",
-                            json!({ "depth": depth, "frameId": fid }),
-                        )
-                        .await
-                    {
-                        Ok(res) => {
-                            known_frame_ids.insert(fid.clone());
-                            let nodes = res
-                                .get("nodes")
-                                .and_then(Value::as_array)
-                                .map(Vec::as_slice)
-                                .unwrap_or(&[]);
-                            let (parsed, om) = parse_cdp_ax_nodes_with_stats(
-                                nodes,
-                                Some(&fid),
-                                remaining,
-                                next_idx,
-                            );
-                            omitted_nodes = omitted_nodes.saturating_add(om);
-                            elements.extend(parsed);
-                        }
-                        Err(_) if !self.is_broken() => {
-                            if skipped_frames.len() < 5 {
-                                skipped_frames.push(format!("{fid}:ax_unavailable"));
-                            }
-                            continue;
-                        }
-                        Err(e) => return Err(e),
-                    }
+                    Err(e) => return Err(e),
                 }
             }
-            if elements.len() < max_nodes {
+            if elements.len() < max_nodes && self.supports_oopif_sessions() {
                 let remaining = max_nodes - elements.len();
                 let next_idx = elements.len() + 1;
                 let oopif_nodes = self
@@ -887,52 +912,12 @@ impl CdpSession {
             }
         }
 
-        let mut bounds_omitted = 0usize;
-        if opts.include_bounds {
-            let mut fetched = 0usize;
-            for el in &mut elements {
-                if el.bounds.is_some()
-                    || el
-                        .frame_id
-                        .as_deref()
-                        .is_some_and(|f| f.starts_with("oopif:"))
-                {
-                    continue;
-                }
-                if !is_interactive_ax_role(&el.role) {
-                    continue;
-                }
-                let Some(node_id) = el.backend_id.as_deref().and_then(|s| s.parse::<i64>().ok())
-                else {
-                    continue;
-                };
-                if fetched >= MAX_BOUNDS_ELEMENTS {
-                    bounds_omitted = bounds_omitted.saturating_add(1);
-                    continue;
-                }
-                fetched += 1;
-                match self
-                    .send_command("DOM.getBoxModel", json!({ "backendNodeId": node_id }))
-                    .await
-                {
-                    Ok(res) => {
-                        if let Some(quad) = res
-                            .pointer("/model/border")
-                            .or_else(|| res.pointer("/model/content"))
-                            .and_then(Value::as_array)
-                        {
-                            if let Ok(rect) = quad_rect(quad) {
-                                if rect.width > 0.0 || rect.height > 0.0 {
-                                    el.bounds = Some(rect);
-                                }
-                            }
-                        }
-                    }
-                    Err(_) if !self.is_broken() => continue,
-                    Err(e) => return Err(e),
-                }
-            }
-        }
+        let bounds_omitted = if opts.include_bounds {
+            self.populate_ax_element_bounds(&mut elements, dom_snapshot.as_ref())
+                .await?
+        } else {
+            0
+        };
 
         let focused_element = elements.iter().find(|e| e.focused).map(|e| e.index);
         let truncated = omitted_nodes > 0;
@@ -948,6 +933,105 @@ impl CdpSession {
             bounds_omitted: (bounds_omitted > 0).then_some(bounds_omitted),
             skipped_frames,
         })
+    }
+
+    async fn capture_dom_snapshot_bounds(&mut self) -> Result<Option<DomSnapshotBounds>> {
+        match self
+            .send_command(
+                "DOMSnapshot.captureSnapshot",
+                json!({
+                    "computedStyles": [],
+                    "includePaintOrder": false,
+                    "includeDOMRects": false
+                }),
+            )
+            .await
+        {
+            Ok(val) => Ok(parse_dom_snapshot_bounds(&val)),
+            Err(_) if !self.is_broken() => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn fetch_frame_tree_ids(&mut self) -> Result<(Option<String>, Vec<String>)> {
+        match self.send_command("Page.getFrameTree", json!({})).await {
+            Ok(frame_tree) => {
+                let root_id = frame_tree
+                    .pointer("/frameTree/frame/id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let child_fids = collect_child_frame_ids(&frame_tree);
+                Ok((root_id, child_fids))
+            }
+            Err(_) if !self.is_broken() => Ok((None, Vec::new())),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn populate_ax_element_bounds(
+        &mut self,
+        elements: &mut [crate::ax::AxElement],
+        dom_snapshot: Option<&DomSnapshotBounds>,
+    ) -> Result<usize> {
+        let mut bounds_omitted = 0usize;
+        let mut fetched = 0usize;
+        for el in elements {
+            if el.bounds.is_some()
+                || el
+                    .frame_id
+                    .as_deref()
+                    .is_some_and(|f| f.starts_with("oopif:"))
+            {
+                continue;
+            }
+            if !is_interactive_ax_role(&el.role) {
+                continue;
+            }
+            let Some(node_id) = el.backend_id.as_deref().and_then(|s| s.parse::<i64>().ok()) else {
+                continue;
+            };
+            if fetched >= MAX_BOUNDS_ELEMENTS {
+                bounds_omitted = bounds_omitted.saturating_add(1);
+                continue;
+            }
+            if let Some(snap) = dom_snapshot {
+                fetched += 1;
+                if let Some(rect) = snap.bounds_by_backend_id.get(&node_id) {
+                    el.bounds = Some(rect.clone());
+                }
+                continue;
+            }
+            // Fallback when DOMSnapshot.captureSnapshot is unsupported:
+            // under CodexCompat (!event_stream_supported), avoid serial N+1 DOM.getBoxModel
+            // storms (~3s/call when throttled) and degrade gracefully by omitting bounds.
+            if !self.event_stream_supported {
+                bounds_omitted = bounds_omitted.saturating_add(1);
+                continue;
+            }
+            fetched += 1;
+            match self
+                .send_command("DOM.getBoxModel", json!({ "backendNodeId": node_id }))
+                .await
+            {
+                Ok(res) => {
+                    if let Some(quad) = res
+                        .pointer("/model/border")
+                        .or_else(|| res.pointer("/model/content"))
+                        .and_then(Value::as_array)
+                    {
+                        if let Ok(rect) = quad_rect(quad) {
+                            if rect.width > 0.0 || rect.height > 0.0 {
+                                el.bounds = Some(rect);
+                            }
+                        }
+                    }
+                }
+                Err(_) if !self.is_broken() => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(bounds_omitted)
     }
 
     pub async fn resolve_backend_node_object_id(&mut self, backend_node_id: i64) -> Result<String> {

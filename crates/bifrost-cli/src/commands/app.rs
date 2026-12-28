@@ -136,6 +136,22 @@ fn shutdown_running_desktop_before_install(
     Ok(should_shutdown)
 }
 
+fn refresh_launchers_after_app_upgrade_if_needed(
+    data_dir: &Path,
+    deferred_cli_handled: bool,
+    fallback_exe: Option<PathBuf>,
+) {
+    if deferred_cli_handled {
+        return;
+    }
+    if let Some(launcher_exe) = fallback_exe {
+        super::upgrade::refresh_browser_host_launchers_after_upgrade_best_effort(
+            data_dir,
+            &launcher_exe,
+        );
+    }
+}
+
 fn restore_desktop_on_install_failure(
     install_path: &Path,
     desktop_was_shut_down: bool,
@@ -428,7 +444,14 @@ fn install_or_upgrade_app(request: AppInstallRequest) -> Result<(), BifrostError
     )?;
     println!("{}", "✓ Desktop app installed successfully.".bright_green());
 
-    if let Some(deferred) = deferred_cli_guard.take() {
+    let deferred = deferred_cli_guard.take();
+    refresh_launchers_after_app_upgrade_if_needed(
+        &data_dir,
+        deferred.is_some(),
+        find_standalone_cli_install().or_else(|| env::current_exe().ok()),
+    );
+
+    if let Some(deferred) = deferred {
         deferred.commit_and_restart_proxy().inspect_err(|error| {
             if let Some(payload) = owned_relaunch_marker.as_deref() {
                 super::upgrade::cleanup_relaunch_marker_if_unchanged(&data_dir, payload);

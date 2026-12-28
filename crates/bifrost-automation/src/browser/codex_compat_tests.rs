@@ -751,3 +751,415 @@ async fn strict_codex_compat_exercises_every_bua_tool_zero_errors() {
     drop(in_tx);
     host_task.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn codex_compat_on_demand_domains_single_dom_snapshot_and_lazy_enable_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = AutomationConfig {
+        browser_use: crate::config::BrowserUseConfig {
+            enabled: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let svc = BrowserService::new(AbortSwitch::new());
+    let (state, in_tx, stop, host_task, ext_thread) = spawn_strict_codex_host(dir.path()).await;
+
+    // Warm up and claim user tab 101 via eval; must NOT emit any *.enable calls.
+    let eval_res = svc
+        .execute_command(
+            "eval",
+            &json!({"tab_id": "101", "expression": "document.title"}),
+            AutomationScope::Control,
+            &cfg,
+            dir.path(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(eval_res["result"], "eval:document.title");
+
+    let _ = svc
+        .execute_command(
+            "extract_content",
+            &json!({"tab_id": "101"}),
+            AutomationScope::Observe,
+            &cfg,
+            dir.path(),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let _ = svc
+        .execute_command(
+            "screenshot",
+            &json!({"tab_id": "101"}),
+            AutomationScope::Observe,
+            &cfg,
+            dir.path(),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let _ = svc
+        .execute_command(
+            "navigate",
+            &json!({"tab_id": "101", "url": "https://www.google.com", "wait_until": "load"}),
+            AutomationScope::Control,
+            &cfg,
+            dir.path(),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let _ = svc
+        .execute_command(
+            "wait_for",
+            &json!({"tab_id": "101", "selector": "#search", "network_idle": true, "timeout_ms": 1500, "interval_ms": 20}),
+            AutomationScope::Control,
+            &cfg,
+            dir.path(),
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Clear log and inspect exact CDP calls emitted by `state` (include_bounds=true).
+    state.lock().cdp_log.clear();
+    let st = svc
+        .execute_command(
+            "state",
+            &json!({"tab_id": "101", "include_bounds": true, "disable_diff": true}),
+            AutomationScope::Observe,
+            &cfg,
+            dir.path(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(st["element_count"], 4);
+
+    {
+        let methods: Vec<String> = state
+            .lock()
+            .cdp_log
+            .iter()
+            .map(|(_, m, _)| m.clone())
+            .collect();
+        assert!(
+            !methods.iter().any(|m| m.ends_with(".enable")),
+            "CodexCompat state must not send serial *.enable burst: {methods:?}"
+        );
+        assert_eq!(
+            methods
+                .iter()
+                .filter(|m| m.as_str() == "DOMSnapshot.captureSnapshot")
+                .count(),
+            1,
+            "state must fetch bounds with a single DOMSnapshot.captureSnapshot call: {methods:?}"
+        );
+        assert!(
+            !methods.iter().any(|m| m == "DOM.getBoxModel"),
+            "state must not trigger serial N+1 DOM.getBoxModel calls: {methods:?}"
+        );
+        assert!(
+            !methods.iter().any(|m| m == "Page.getFrameTree"),
+            "CodexCompat state should reuse DOMSnapshot frame list instead of calling Page.getFrameTree: {methods:?}"
+        );
+    }
+
+    // Verify bounds were actually populated from DOMSnapshot for interactive elements.
+    let cached = svc.tab_snapshots.read().get("101").cloned().unwrap();
+    let el2 = cached.find_by_index(2).unwrap();
+    let b2 = el2
+        .bounds
+        .as_ref()
+        .expect("element 2 bounds from DOMSnapshot");
+    assert_eq!(b2.x, 100.0);
+    assert_eq!(b2.y, 200.0);
+    assert_eq!(b2.width, 200.0);
+    assert_eq!(b2.height, 40.0);
+
+    // include_bounds=false with no iframe nodes should issue ONLY Accessibility.getFullAXTree.
+    state.lock().cdp_log.clear();
+    let _ = svc
+        .execute_command(
+            "state",
+            &json!({"tab_id": "101", "include_bounds": false, "disable_diff": true}),
+            AutomationScope::Observe,
+            &cfg,
+            dir.path(),
+            None,
+        )
+        .await
+        .unwrap();
+    {
+        let methods: Vec<String> = state
+            .lock()
+            .cdp_log
+            .iter()
+            .map(|(_, m, _)| m.clone())
+            .collect();
+        assert_eq!(methods, vec!["Accessibility.getFullAXTree"]);
+    }
+
+    // Child frame cap under CodexCompat (>8 child iframes are capped with :frame_limit).
+    state.lock().mock_child_frames = (1..=10).map(|i| format!("child-frame-{i}")).collect();
+    state.lock().cdp_log.clear();
+    let _ = svc
+        .execute_command(
+            "state",
+            &json!({"tab_id": "101", "include_bounds": true, "disable_diff": true}),
+            AutomationScope::Observe,
+            &cfg,
+            dir.path(),
+            None,
+        )
+        .await
+        .unwrap();
+    {
+        let ax_calls = state
+            .lock()
+            .cdp_log
+            .iter()
+            .filter(|(_, m, _)| m == "Accessibility.getFullAXTree")
+            .count();
+        assert_eq!(ax_calls, 1 + 8, "1 main frame + capped 8 child frames");
+    }
+    let cached_capped = svc.tab_snapshots.read().get("101").cloned().unwrap();
+    assert!(
+        cached_capped
+            .skipped_frames
+            .iter()
+            .any(|s| s.ends_with(":frame_limit")),
+        "expected :frame_limit in skipped_frames: {:?}",
+        cached_capped.skipped_frames
+    );
+    state.lock().mock_child_frames.clear();
+
+    // Graceful degradation when DOMSnapshot.captureSnapshot is unsupported in CodexCompat:
+    // must NOT fall back to N+1 DOM.getBoxModel calls.
+    state.lock().disable_dom_snapshot = true;
+    state.lock().cdp_log.clear();
+    let _ = svc
+        .execute_command(
+            "state",
+            &json!({"tab_id": "101", "include_bounds": true, "disable_diff": true}),
+            AutomationScope::Observe,
+            &cfg,
+            dir.path(),
+            None,
+        )
+        .await
+        .unwrap();
+    {
+        let methods: Vec<String> = state
+            .lock()
+            .cdp_log
+            .iter()
+            .map(|(_, m, _)| m.clone())
+            .collect();
+        assert!(
+            !methods.iter().any(|m| m == "DOM.getBoxModel"),
+            "CodexCompat must degrade gracefully instead of N+1 DOM.getBoxModel: {methods:?}"
+        );
+    }
+    let cached_degraded = svc.tab_snapshots.read().get("101").cloned().unwrap();
+    assert_eq!(cached_degraded.bounds_omitted, Some(3));
+    state.lock().disable_dom_snapshot = false;
+
+    // Lazy on-demand domain enable: if a target ever requires Accessibility.enable,
+    // CdpSession enables ONLY Accessibility once and retries.
+    state.lock().require_accessibility_enable = true;
+    state.lock().accessibility_enabled = false;
+    state.lock().cdp_log.clear();
+    let _ = svc
+        .execute_command(
+            "state",
+            &json!({"tab_id": "101", "include_bounds": false, "disable_diff": true}),
+            AutomationScope::Observe,
+            &cfg,
+            dir.path(),
+            None,
+        )
+        .await
+        .unwrap();
+    {
+        let methods: Vec<String> = state
+            .lock()
+            .cdp_log
+            .iter()
+            .map(|(_, m, _)| m.clone())
+            .collect();
+        assert_eq!(
+            methods,
+            vec![
+                "Accessibility.getFullAXTree",
+                "Accessibility.enable",
+                "Accessibility.getFullAXTree"
+            ]
+        );
+    }
+    // Second call must NOT resend Accessibility.enable.
+    state.lock().cdp_log.clear();
+    let _ = svc
+        .execute_command(
+            "state",
+            &json!({"tab_id": "101", "include_bounds": false, "disable_diff": true}),
+            AutomationScope::Observe,
+            &cfg,
+            dir.path(),
+            None,
+        )
+        .await
+        .unwrap();
+    {
+        let methods: Vec<String> = state
+            .lock()
+            .cdp_log
+            .iter()
+            .map(|(_, m, _)| m.clone())
+            .collect();
+        assert_eq!(methods, vec!["Accessibility.getFullAXTree"]);
+    }
+
+    stop.store(true, Ordering::SeqCst);
+    ext_thread.join().unwrap();
+    drop(in_tx);
+    host_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn codex_compat_prevents_slow_retry_amplification_and_frees_tab_lock_on_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = AutomationConfig {
+        browser_use: crate::config::BrowserUseConfig {
+            enabled: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let svc = std::sync::Arc::new(BrowserService::new(AbortSwitch::new()));
+    let (state, in_tx, stop, host_task, ext_thread) = spawn_strict_codex_host(dir.path()).await;
+
+    // Warm up session for tab 101 so it is cached.
+    svc.execute_command(
+        "eval",
+        &json!({"tab_id": "101", "expression": "1+1"}),
+        AutomationScope::Control,
+        &cfg,
+        dir.path(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    // 1. Slow op that fails with "Debugger unattached" after burning >= half of timeout budget
+    //    must NOT trigger force_attach + full op replay.
+    state.lock().cdp_log.clear();
+    state.lock().rpc_log.clear();
+    state.lock().cdp_delay_ms = 350;
+    state.lock().detach_next_cdp_error = Some("Debugger unattached".to_string());
+    let slow_err = svc
+        .execute_command(
+            "eval",
+            &json!({"tab_id": "101", "expression": "slow-fail", "timeout_ms": 600}),
+            AutomationScope::Control,
+            &cfg,
+            dir.path(),
+            None,
+        )
+        .await
+        .expect_err("slow broken op should fail without retry amplification");
+    assert!(slow_err.to_string().contains("Debugger unattached"));
+    {
+        let st = state.lock();
+        let eval_attempts = st
+            .cdp_log
+            .iter()
+            .filter(|(_, m, _)| m == "Runtime.evaluate")
+            .count();
+        assert_eq!(eval_attempts, 1, "must not replay slow broken op");
+        let reattaches = st.rpc_log.iter().filter(|(m, _)| m == "attach").count();
+        assert_eq!(reattaches, 0, "must not force-attach after slow failure");
+    }
+
+    // Re-attach cleanly with zero delay.
+    state.lock().cdp_delay_ms = 0;
+    svc.execute_command(
+        "eval",
+        &json!({"tab_id": "101", "expression": "ok"}),
+        AutomationScope::Control,
+        &cfg,
+        dir.path(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    // 2. When a slow op times out, tab_lock is released immediately and subsequent requests
+    //    on the same tab_id succeed without piling up behind a dead request.
+    // 2a. Deterministically verify bounded tab_lock acquisition timeout when tab is busy.
+    {
+        let lock_key = BrowserService::session_pool_key("extension://codex_extension", "101");
+        let lock = svc.tab_lock_for(&lock_key);
+        let _held = lock.lock().await;
+        let lock_wait_err = svc
+            .execute_command(
+                "eval",
+                &json!({"tab_id": "101", "expression": "waiter", "timeout_ms": 500}),
+                AutomationScope::Control,
+                &cfg,
+                dir.path(),
+                None,
+            )
+            .await
+            .expect_err("waiter must hit tab_lock timeout while tab lock is held");
+        assert!(
+            lock_wait_err.to_string().contains("waiting for tab lock"),
+            "expected tab_lock timeout, got: {lock_wait_err}"
+        );
+    }
+
+    // 2b. When a slow op times out, tab_lock is released immediately and subsequent requests
+    //     on the same tab_id succeed without piling up behind a dead request.
+    state.lock().cdp_delay_ms = 900;
+    let first_err = svc
+        .execute_command(
+            "eval",
+            &json!({"tab_id": "101", "expression": "hang", "timeout_ms": 500}),
+            AutomationScope::Control,
+            &cfg,
+            dir.path(),
+            None,
+        )
+        .await
+        .expect_err("slow op must hit operation timeout");
+    assert!(
+        first_err.to_string().contains("timed out"),
+        "expected timeout error, got: {first_err}"
+    );
+    // Wait for mock thread's in-flight sleep to finish, then verify tab_lock is free.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    state.lock().cdp_delay_ms = 0;
+    let recovered = svc
+        .execute_command(
+            "eval",
+            &json!({"tab_id": "101", "expression": "after-timeout", "timeout_ms": 5000}),
+            AutomationScope::Control,
+            &cfg,
+            dir.path(),
+            None,
+        )
+        .await
+        .expect("tab_lock must be free after previous op timed out");
+    assert_eq!(recovered["result"], "eval:after-timeout");
+
+    stop.store(true, Ordering::SeqCst);
+    ext_thread.join().unwrap();
+    drop(in_tx);
+    host_task.await.unwrap().unwrap();
+}

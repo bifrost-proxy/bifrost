@@ -659,6 +659,46 @@ impl RemoteInvokeExecutor {
             .map_err(|e| BifrostError::Config(format!("serialize computer_use response: {e}")))
     }
 
+    fn resolve_browser_op_timeout(command: &RemoteCommand, args: &serde_json::Value) -> Duration {
+        if let Some(ms) = command.timeout_ms.filter(|ms| *ms > 0) {
+            return Duration::from_millis(ms.clamp(500, 600_000));
+        }
+        if command.command == "repl" {
+            let ms = args
+                .get("timeout_ms")
+                .or_else(|| args.get("timeoutMs"))
+                .and_then(serde_json::Value::as_u64)
+                .filter(|ms| *ms > 0)
+                .unwrap_or(120_000);
+            return Duration::from_millis(ms.clamp(1_000, 600_000));
+        }
+        let arg_ms = args
+            .get("timeout_ms")
+            .or_else(|| args.get("timeoutMs"))
+            .or_else(|| {
+                (command.command == "downloads")
+                    .then(|| args.get("wait_ms"))
+                    .flatten()
+            })
+            .and_then(serde_json::Value::as_u64)
+            .filter(|ms| *ms > 0);
+        match arg_ms {
+            Some(ms) => Duration::from_millis(ms.saturating_add(15_000).clamp(5_000, 120_000)),
+            None => Duration::from_secs(45),
+        }
+    }
+
+    fn browser_op_timeout_error(command_name: &str, timeout: Duration) -> BifrostError {
+        BifrostError::Config(
+            bifrost_automation::config::AutomationError::BrowserCdp(format!(
+                "browser '{command_name}' timed out after {}ms",
+                timeout.as_millis()
+            ))
+            .to_structured()
+            .to_compact_json(),
+        )
+    }
+
     async fn execute_browser_op(&self, command: &RemoteCommand) -> Result<String> {
         let args: serde_json::Value = match command.args_json.as_deref().map(str::trim) {
             Some(raw) if !raw.is_empty() => serde_json::from_str(raw)
@@ -667,20 +707,27 @@ impl RemoteInvokeExecutor {
         };
         let manager =
             crate::handlers::remote_automation::shared_automation_manager(Some(self.admin_port));
+        let op_timeout = Self::resolve_browser_op_timeout(command, &args);
         let value = match command.command.as_str() {
-            "repl" => manager
-                .execute_repl(&args, command.computer_use, command.browser_use)
-                .await
-                .map_err(|e| BifrostError::Config(e.to_structured().to_compact_json()))?,
             "repl_docs" => manager.repl_docs(
                 args.get("topic").and_then(serde_json::Value::as_str),
                 command.computer_use,
                 command.browser_use,
             ),
-            _ => manager
-                .execute_browser(&command.command, &args, command.browser_use)
-                .await
-                .map_err(|e| BifrostError::Config(e.to_structured().to_compact_json()))?,
+            "repl" => tokio::time::timeout(
+                op_timeout,
+                manager.execute_repl(&args, command.computer_use, command.browser_use),
+            )
+            .await
+            .map_err(|_| Self::browser_op_timeout_error("repl", op_timeout))?
+            .map_err(|e| BifrostError::Config(e.to_structured().to_compact_json()))?,
+            _ => tokio::time::timeout(
+                op_timeout,
+                manager.execute_browser(&command.command, &args, command.browser_use),
+            )
+            .await
+            .map_err(|_| Self::browser_op_timeout_error(&command.command, op_timeout))?
+            .map_err(|e| BifrostError::Config(e.to_structured().to_compact_json()))?,
         };
         serde_json::to_string(&value)
             .map_err(|e| BifrostError::Config(format!("serialize browser_use response: {e}")))
@@ -6965,5 +7012,75 @@ mod coverage_boost {
         assert_eq!(emitted.len(), 2);
         assert_eq!(emitted[0].len(), MAX_STDOUT_CHUNK_BYTES);
         assert_eq!(emitted[1].len(), 512 * 1024);
+    }
+
+    #[test]
+    fn resolve_browser_op_timeout_respects_command_args_and_bounds() {
+        let mut cmd = RemoteCommand {
+            kind: super::super::types::CommandKind::BrowserUse,
+            command: "state".to_string(),
+            args_json: None,
+            query: None,
+            policy_id: None,
+            exec_mode: None,
+            argv: None,
+            shell: None,
+            command_text: None,
+            cwd: None,
+            env: None,
+            stdin_mode: None,
+            timeout_ms: Some(12_000),
+            login: false,
+            pty: None,
+            output_mode: None,
+            stream_mode: None,
+            grant_id: None,
+            caller_fingerprint: None,
+            ssh_fingerprint: None,
+            file_access: Default::default(),
+            computer_use: Default::default(),
+            browser_use: super::super::types::AutomationScope::Observe,
+        };
+        assert_eq!(
+            RemoteInvokeExecutor::resolve_browser_op_timeout(&cmd, &serde_json::json!({})),
+            Duration::from_millis(12_000)
+        );
+        cmd.timeout_ms = None;
+        assert_eq!(
+            RemoteInvokeExecutor::resolve_browser_op_timeout(&cmd, &serde_json::json!({})),
+            Duration::from_secs(45)
+        );
+        assert_eq!(
+            RemoteInvokeExecutor::resolve_browser_op_timeout(
+                &cmd,
+                &serde_json::json!({ "timeout_ms": 5_000 })
+            ),
+            Duration::from_millis(20_000)
+        );
+        cmd.command = "downloads".to_string();
+        assert_eq!(
+            RemoteInvokeExecutor::resolve_browser_op_timeout(
+                &cmd,
+                &serde_json::json!({ "wait_ms": 2_000 })
+            ),
+            Duration::from_millis(17_000)
+        );
+        cmd.command = "repl".to_string();
+        assert_eq!(
+            RemoteInvokeExecutor::resolve_browser_op_timeout(&cmd, &serde_json::json!({})),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            RemoteInvokeExecutor::resolve_browser_op_timeout(
+                &cmd,
+                &serde_json::json!({ "timeout_ms": 30_000 })
+            ),
+            Duration::from_secs(30)
+        );
+        let timeout_err =
+            RemoteInvokeExecutor::browser_op_timeout_error("state", Duration::from_secs(30));
+        assert!(timeout_err
+            .to_string()
+            .contains("browser 'state' timed out after 30000ms"));
     }
 }

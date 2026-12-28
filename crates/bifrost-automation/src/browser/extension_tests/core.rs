@@ -149,6 +149,7 @@ async fn extension_bridge_client_talks_to_mock_tcp_bridge() {
             token: token.clone(),
             mode: BridgeProtocolMode::Bifrost,
             pid: std::process::id(),
+            host_version: Some(env!("CARGO_PKG_VERSION").to_string()),
         })
         .unwrap(),
     )
@@ -183,4 +184,192 @@ async fn extension_bridge_client_talks_to_mock_tcp_bridge() {
     let status = probe_extension_bridge_status(dir.path()).await;
     assert!(status.bridge_connected);
     assert_eq!(status.bridge_mode, Some(BridgeProtocolMode::Bifrost));
+}
+
+#[test]
+fn bridge_endpoint_file_backward_compat_and_host_version_drift_classifier() {
+    // Legacy browser-host.json without `host_version` must deserialize cleanly.
+    let legacy_json = r#"{"port":12345,"token":"tok","mode":"codex_compat","pid":42}"#;
+    let parsed: BridgeEndpointFile = serde_json::from_str(legacy_json).expect("legacy parse");
+    assert_eq!(parsed.host_version, None);
+
+    // Matching version -> no drift.
+    assert_eq!(
+        evaluate_host_version_drift(Some("0.0.225"), "0.0.225"),
+        (false, None)
+    );
+
+    // Mismatched version -> drift + actionable warning.
+    let (mismatch, warning) = evaluate_host_version_drift(Some("0.0.215"), "0.0.225");
+    assert!(mismatch);
+    let warn_str = warning.expect("warning for mismatch");
+    assert!(warn_str.contains("0.0.215") && warn_str.contains("0.0.225"));
+    assert!(warn_str.contains("bifrost remote setup"));
+
+    // Missing / blank host_version -> drift + legacy host warning.
+    let (legacy_mismatch, legacy_warning) = evaluate_host_version_drift(None, "0.0.225");
+    assert!(legacy_mismatch);
+    assert!(legacy_warning.unwrap().contains("legacy host"));
+    let (blank_mismatch, _) = evaluate_host_version_drift(Some("   "), "0.0.225");
+    assert!(blank_mismatch);
+}
+
+#[test]
+fn refresh_existing_host_launcher_scripts_updates_only_existing_managed_launchers() {
+    let dir = tempfile::tempdir().unwrap();
+    let old_exe = dir.path().join("old-0.0.215").join("bifrost");
+    let new_exe = dir.path().join("new-0.0.225").join("bifrost");
+
+    // 1. No existing launchers -> nothing created, empty result.
+    let none_refreshed = refresh_existing_host_launcher_scripts(dir.path(), &new_exe).unwrap();
+    assert!(none_refreshed.is_empty());
+    assert!(!host_launcher_script_path(dir.path(), false).exists());
+    assert!(!host_launcher_script_path(dir.path(), true).exists());
+
+    // 2. Only codex launcher exists pointing to old binary -> only codex launcher is refreshed.
+    let codex_path = write_host_launcher_script(dir.path(), &old_exe, true).unwrap();
+    let refreshed = refresh_existing_host_launcher_scripts(dir.path(), &new_exe).unwrap();
+    assert_eq!(refreshed, vec![codex_path.clone()]);
+    let updated_content = std::fs::read_to_string(&codex_path).unwrap();
+    assert!(updated_content.contains(&new_exe.display().to_string()));
+    assert!(updated_content.contains("--codex-compat"));
+    assert!(!host_launcher_script_path(dir.path(), false).exists());
+
+    // 3. Re-running with the same binary is a no-op.
+    let second = refresh_existing_host_launcher_scripts(dir.path(), &new_exe).unwrap();
+    assert!(second.is_empty());
+
+    // 4. Unrelated file without `browser-host` marker is left untouched.
+    let native_path = host_launcher_script_path(dir.path(), false);
+    std::fs::write(
+        &native_path,
+        "#!/bin/sh
+echo custom
+",
+    )
+    .unwrap();
+    let untouched = refresh_existing_host_launcher_scripts(dir.path(), &new_exe).unwrap();
+    assert!(untouched.is_empty());
+    assert_eq!(
+        std::fs::read_to_string(&native_path).unwrap(),
+        "#!/bin/sh
+echo custom
+"
+    );
+
+    // 5. Both managed launchers present -> both refreshed.
+    write_host_launcher_script(dir.path(), &old_exe, false).unwrap();
+    write_host_launcher_script(dir.path(), &old_exe, true).unwrap();
+    let both = refresh_existing_host_launcher_scripts(dir.path(), &new_exe).unwrap();
+    assert_eq!(both.len(), 2);
+}
+
+#[tokio::test]
+async fn probe_extension_bridge_status_detects_stale_and_legacy_host_version_and_writes_current() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let token = "tok-ver".to_string();
+    let ep_path = bridge_endpoint_file_path(dir.path());
+    std::fs::create_dir_all(ep_path.parent().unwrap()).unwrap();
+
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let (r, mut w) = stream.into_split();
+                let mut reader = BufReader::new(r);
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line).await;
+                let resp = json!({"jsonrpc": "2.0", "id": "1", "result": {"ok": true, "tabs": []}});
+                let _ = w
+                    .write_all(
+                        format!(
+                            "{resp}
+"
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    // Case 1: stale host_version = "0.0.1"
+    std::fs::write(
+        &ep_path,
+        serde_json::to_string(&BridgeEndpointFile {
+            port,
+            token: token.clone(),
+            mode: BridgeProtocolMode::CodexCompat,
+            pid: std::process::id(),
+            host_version: Some("0.0.1".to_string()),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let stale_status = probe_extension_bridge_status_with_dirs(dir.path(), &[]).await;
+    assert!(stale_status.bridge_connected);
+    assert_eq!(stale_status.host_version.as_deref(), Some("0.0.1"));
+    assert_eq!(
+        stale_status.expected_host_version.as_deref(),
+        Some(env!("CARGO_PKG_VERSION"))
+    );
+    assert!(stale_status.host_version_mismatch);
+    assert!(stale_status
+        .host_version_warning
+        .as_deref()
+        .unwrap()
+        .contains("0.0.1"));
+    assert!(stale_status.recommended_action.contains("0.0.1"));
+
+    // Verify BrowserService::status surfaces the warning in setup_guidance.
+    let svc = crate::browser::BrowserService::new(crate::policy::AbortSwitch::new());
+    let cfg = crate::config::AutomationConfig::default();
+    let report = svc
+        .status_with_active_ports(&cfg, dir.path(), None, vec![])
+        .await;
+    assert!(report.connected);
+    assert!(report.setup_guidance.contains("Warning:"));
+    assert!(report.setup_guidance.contains("0.0.1"));
+
+    // Case 2: legacy missing host_version
+    std::fs::write(
+        &ep_path,
+        format!(r#"{{"port":{port},"token":"{token}","mode":"codex_compat","pid":1}}"#),
+    )
+    .unwrap();
+    let legacy_status = probe_extension_bridge_status_with_dirs(dir.path(), &[]).await;
+    assert!(legacy_status.bridge_connected);
+    assert_eq!(legacy_status.host_version, None);
+    assert!(legacy_status.host_version_mismatch);
+    assert!(legacy_status
+        .host_version_warning
+        .as_deref()
+        .unwrap()
+        .contains("legacy host"));
+
+    // Case 3: matching current version
+    std::fs::write(
+        &ep_path,
+        serde_json::to_string(&BridgeEndpointFile {
+            port,
+            token,
+            mode: BridgeProtocolMode::CodexCompat,
+            pid: std::process::id(),
+            host_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let ok_status = probe_extension_bridge_status_with_dirs(dir.path(), &[]).await;
+    assert!(ok_status.bridge_connected);
+    assert!(!ok_status.host_version_mismatch);
+    assert_eq!(ok_status.host_version_warning, None);
+    assert_eq!(
+        ok_status.recommended_action,
+        "Extension bridge is connected and ready."
+    );
 }

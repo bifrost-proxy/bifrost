@@ -228,6 +228,7 @@ where
         token: token.clone(),
         mode,
         pid: std::process::id(),
+        host_version: Some(env!("CARGO_PKG_VERSION").to_string()),
     };
     write_bridge_endpoint_atomic(&ep_path, &ep_info)?;
 

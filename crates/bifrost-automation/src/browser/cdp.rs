@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -63,6 +63,7 @@ pub struct CdpSession {
     next_id: u64,
     session_id: Option<String>,
     domains_enabled: bool,
+    enabled_domains: HashSet<String>,
     transport_broken: bool,
     pub(crate) event_stream_supported: bool,
     pub(crate) disabled_domains: Vec<String>,
@@ -86,6 +87,7 @@ impl CdpSession {
             next_id: 1,
             session_id: None,
             domains_enabled: false,
+            enabled_domains: HashSet::new(),
             transport_broken: false,
             event_stream_supported: true,
             disabled_domains: Vec::new(),
@@ -107,6 +109,7 @@ impl CdpSession {
             next_id: 1,
             session_id: None,
             domains_enabled: false,
+            enabled_domains: HashSet::new(),
             transport_broken: false,
             event_stream_supported,
             disabled_domains: Vec::new(),
@@ -133,6 +136,10 @@ impl CdpSession {
 
     pub fn domains_enabled(&self) -> bool {
         self.domains_enabled
+    }
+
+    pub fn is_domain_enabled(&self, domain: &str) -> bool {
+        self.enabled_domains.contains(domain)
     }
 
     pub(crate) fn extension_bridge(&self) -> Option<(&ExtensionBridgeClient, i64)> {
@@ -206,29 +213,44 @@ impl CdpSession {
         self.events.console_error_count()
     }
 
-    /// Enables the default CDP domains (`Page`, `Runtime`, `DOM`, `Accessibility`, `Log`, `Network`)
-    /// once per persistent session so event streams and DOM/AX calls are ready.
-    pub async fn enable_default_domains(&mut self) -> Result<()> {
-        if self.domains_enabled {
+    /// Enables a single CDP domain once per persistent session (idempotent).
+    /// Non-fatal CDP errors are recorded in `disabled_domains` without breaking the session.
+    pub async fn ensure_domain_enabled(&mut self, domain: &str) -> Result<()> {
+        if self.enabled_domains.contains(domain)
+            || self.disabled_domains.iter().any(|d| d == domain)
+        {
             return Ok(());
         }
-        for method in [
-            "Page.enable",
-            "Runtime.enable",
-            "DOM.enable",
-            "Accessibility.enable",
-            "Log.enable",
-            "Network.enable",
-        ] {
-            if let Err(err) = self.send_command(method, json!({})).await {
+        let method = format!("{domain}.enable");
+        let sid = self.session_id.clone();
+        match self
+            .send_raw_once(&method, json!({}), sid.as_deref(), Duration::from_secs(15))
+            .await
+        {
+            Ok(_) => {
+                self.enabled_domains.insert(domain.to_string());
+                Ok(())
+            }
+            Err(err) => {
                 if self.transport_broken {
                     return Err(err);
                 }
-                let domain = method.split('.').next().unwrap_or(method).to_string();
-                if !self.disabled_domains.contains(&domain) {
-                    self.disabled_domains.push(domain);
-                }
+                self.disabled_domains.push(domain.to_string());
+                Ok(())
             }
+        }
+    }
+
+    /// Enables the default CDP domains (`Page`, `Runtime`, `DOM`, `Accessibility`, `Log`, `Network`)
+    /// once per persistent session when live event streams are supported (Direct CDP / Bifrost
+    /// native extension). In `CodexCompat` mode (`event_stream_supported == false`), avoids the
+    /// 6-call serial `*.enable` burst and relies on direct on-demand CDP execution.
+    pub async fn enable_default_domains(&mut self) -> Result<()> {
+        if self.domains_enabled || !self.event_stream_supported {
+            return Ok(());
+        }
+        for domain in ["Page", "Runtime", "DOM", "Accessibility", "Log", "Network"] {
+            self.ensure_domain_enabled(domain).await?;
         }
         self.domains_enabled = true;
         Ok(())
@@ -372,6 +394,43 @@ impl CdpSession {
     }
 
     async fn send_raw_with_timeout(
+        &mut self,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Value> {
+        let first = self
+            .send_raw_once(method, params.clone(), session_id, timeout)
+            .await;
+        match first {
+            Ok(val) => Ok(val),
+            Err(err)
+                if !self.transport_broken
+                    && !self.event_stream_supported
+                    && session_id.is_none()
+                    && !method.ends_with(".enable")
+                    && is_domain_not_enabled_error(&err) =>
+            {
+                if let Some(domain) = method.split('.').next().filter(|d| !d.is_empty()) {
+                    if !self.enabled_domains.contains(domain)
+                        && !self.disabled_domains.iter().any(|d| d == domain)
+                    {
+                        self.ensure_domain_enabled(domain).await?;
+                        if self.enabled_domains.contains(domain) {
+                            return self
+                                .send_raw_once(method, params, session_id, timeout)
+                                .await;
+                        }
+                    }
+                }
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn send_raw_once(
         &mut self,
         method: &str,
         params: Value,
@@ -1136,6 +1195,12 @@ pub(crate) fn is_extension_session_broken_error_msg(raw: &str) -> bool {
         || msg.contains("extension bridge unreachable")
         || msg.contains("extension bridge connect timeout")
         || msg.contains("extension bridge closed without response")
+}
+
+pub(crate) fn is_domain_not_enabled_error(err: &AutomationError) -> bool {
+    let msg = err.to_string().to_ascii_lowercase();
+    (msg.contains("not enabled") || msg.contains("not been enabled"))
+        && (msg.contains("agent") || msg.contains("domain"))
 }
 
 pub(crate) fn is_extension_session_broken_error(err: &AutomationError) -> bool {

@@ -1319,6 +1319,18 @@ pub fn format_doctor_report(report: &bifrost_automation::AutomationStatusReport)
         report.browser.connected,
         report.browser.open_tabs
     ));
+    if report.browser.extension.bridge_connected {
+        let host_ver = report
+            .browser
+            .extension
+            .host_version
+            .as_deref()
+            .unwrap_or("unknown (legacy)");
+        lines.push(format!("    Extension Host Version: {host_ver}"));
+        if let Some(warning) = report.browser.extension.host_version_warning.as_deref() {
+            lines.push(format!("    Warning: {warning}"));
+        }
+    }
     if !report.browser.connected {
         lines.push(format!("    Guidance: {}", report.browser.setup_guidance));
     }

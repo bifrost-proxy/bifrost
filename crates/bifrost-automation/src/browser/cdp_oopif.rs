@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use crate::ax::AxElement;
 use crate::browser::cdp::{quad_rect, CdpSession, OopifSessionInfo};
 use crate::browser::cdp_actions::{
-    is_interactive_ax_role, parse_cdp_ax_nodes, MAX_BOUNDS_ELEMENTS,
+    is_interactive_ax_role, parse_cdp_ax_nodes, parse_dom_snapshot_bounds, MAX_BOUNDS_ELEMENTS,
 };
 use crate::browser::cdp_extra::ResolvedElementRef;
 use crate::config::{AutomationError, Result};
@@ -239,6 +239,22 @@ impl CdpSession {
                     let next_idx = start_index + stitched.len();
                     let mut parsed = parse_cdp_ax_nodes(nodes, Some(&frame_tag), budget, next_idx);
                     if include_bounds {
+                        let oopif_snap = match self
+                            .send_session_command(
+                                &sid,
+                                "DOMSnapshot.captureSnapshot",
+                                json!({
+                                    "computedStyles": [],
+                                    "includePaintOrder": false,
+                                    "includeDOMRects": false
+                                }),
+                            )
+                            .await
+                        {
+                            Ok(val) => parse_dom_snapshot_bounds(&val),
+                            Err(_) if !self.is_broken() => None,
+                            Err(e) => return Err(e),
+                        };
                         for el in &mut parsed {
                             if bounds_fetched >= MAX_BOUNDS_ELEMENTS {
                                 break;
@@ -252,6 +268,16 @@ impl CdpSession {
                                 continue;
                             };
                             bounds_fetched += 1;
+                            if let Some(ref snap) = oopif_snap {
+                                if let Some(mut rect) =
+                                    snap.bounds_by_backend_id.get(&node_id).cloned()
+                                {
+                                    rect.x += offset_x;
+                                    rect.y += offset_y;
+                                    el.bounds = Some(rect);
+                                }
+                                continue;
+                            }
                             match self
                                 .send_session_command(
                                     &sid,

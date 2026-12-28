@@ -1457,3 +1457,20 @@ fn write_to_ignoring_broken_pipe_swallows_broken_pipe_and_propagates_other_io_er
     write_to_ignoring_broken_pipe(&mut raw_buf, "hello", false).expect("normal raw ok");
     assert_eq!(raw_buf, b"hello");
 }
+
+#[tokio::test]
+async fn format_doctor_report_displays_extension_host_version_and_drift_warning() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mgr = bifrost_automation::AutomationManager::new(dir.path().to_path_buf(), None);
+    let mut report = mgr.status_report().await;
+    report.browser.connected = true;
+    report.browser.connection_mode = "codex_extension".to_string();
+    report.browser.extension.bridge_connected = true;
+    report.browser.extension.host_version = Some("0.0.215".to_string());
+    report.browser.extension.host_version_mismatch = true;
+    report.browser.extension.host_version_warning =
+        Some("Running browser-host v0.0.215 differs from current Bifrost".to_string());
+    let rendered = format_doctor_report(&report);
+    assert!(rendered.contains("Extension Host Version: 0.0.215"));
+    assert!(rendered.contains("Warning: Running browser-host v0.0.215 differs"));
+}

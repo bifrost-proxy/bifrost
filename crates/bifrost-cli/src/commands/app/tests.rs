@@ -1462,3 +1462,28 @@ fn app_owned_upgrade_runs_the_full_verified_package_transaction() {
     assert_eq!(progress.target_version.as_deref(), Some("0.0.156"));
     assert_eq!(progress.source.as_deref(), Some("desktop"));
 }
+
+#[test]
+fn app_upgrade_launcher_refresh_skips_when_deferred_cli_already_handled() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let old_bin = dir.path().join("old").join("bifrost");
+    let new_bin = dir.path().join("new").join("bifrost");
+    let launcher = bifrost_automation::browser::extension::write_host_launcher_script(
+        dir.path(),
+        &old_bin,
+        true,
+    )
+    .expect("write launcher");
+
+    // When deferred CLI already refreshed the launcher, app upgrade must not overwrite it.
+    refresh_launchers_after_app_upgrade_if_needed(dir.path(), true, Some(new_bin.clone()));
+    assert!(std::fs::read_to_string(&launcher)
+        .unwrap()
+        .contains(&old_bin.display().to_string()));
+
+    // When no deferred CLI existed, app upgrade refreshes the launcher to the resolved binary.
+    refresh_launchers_after_app_upgrade_if_needed(dir.path(), false, Some(new_bin.clone()));
+    assert!(std::fs::read_to_string(&launcher)
+        .unwrap()
+        .contains(&new_bin.display().to_string()));
+}
