@@ -521,7 +521,19 @@ async fn type_text_dispatch_key_events_default_vs_enabled_and_repl_aliases() {
             .filter(|(m, _)| m == "Input.dispatchKeyEvent")
             .map(|(_, p)| p)
             .collect();
-        assert_eq!(key_events.len(), 20); // 10 keyDown + 10 keyUp
+        assert_eq!(key_events.len(), 24);
+        assert_eq!(key_res["typed_chars"], 11);
+        for start in [14, 18] {
+            assert_eq!(key_events[start]["key"], "Shift");
+            assert_eq!(key_events[start]["type"], "rawKeyDown");
+            assert_eq!(key_events[start + 3]["key"], "Shift");
+            assert_eq!(key_events[start + 3]["type"], "keyUp");
+        }
+        let key_events: Vec<_> = key_events
+            .into_iter()
+            .filter(|e| e["key"] != "Shift")
+            .collect();
+        assert_eq!(key_events.len(), 20);
 
         // Check '-' (index 3 -> keyDown at 6)
         assert_eq!(key_events[6]["type"], "keyDown");
@@ -807,9 +819,22 @@ async fn browser_screenshot_aligns_scaling_and_cropping_metadata_across_cdp_and_
         }
     });
     let mut sess = CdpSession::connect(&ws_url).await.unwrap();
-    let dispatched = sess.type_text_key_events("abc").await.unwrap();
+    let interrupted = super::cdp_actions::dispatch_tab_command(
+        &mut sess,
+        "type_text",
+        "dlg-stop",
+        &json!({"dispatch_key_events":true,"text":"abc"}),
+        &Default::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(interrupted["status"], "partial");
+    assert_eq!(interrupted["requested_chars"], 3);
+    assert_eq!(interrupted["typed_chars"], 0);
+    assert_eq!(interrupted["pending_dialog"]["message"], "boom");
+    assert_eq!(sess.type_text_key_events("abc").await.unwrap(), 0);
     assert_eq!(
-        dispatched, 1,
+        interrupted["dispatched_events"], 1,
         "must stop dispatching keys once dialog opens"
     );
 }

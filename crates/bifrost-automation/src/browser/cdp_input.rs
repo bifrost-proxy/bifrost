@@ -15,7 +15,7 @@ pub(crate) struct CharKeyEvent {
     pub text: Option<String>,
 }
 
-/// Converts a single character into its canonical W3C/CDP key event descriptor.
+/// Converts a single character into its US-layout CDP descriptor (Unicode text does not synthesize an IME).
 pub(crate) fn char_to_key_event(ch: char) -> CharKeyEvent {
     match ch {
         '\n' | '\r' => CharKeyEvent {
@@ -135,30 +135,53 @@ pub(crate) fn char_to_key_event(ch: char) -> CharKeyEvent {
     }
 }
 
-/// Tokenizes `text` into per-character key events, collapsing `\r\n` pairs into a single `Enter`.
-pub(crate) fn tokenize_text_for_key_events(text: &str) -> Vec<CharKeyEvent> {
-    let mut events = Vec::with_capacity(text.chars().count());
+/// Each event consumes one source character except CRLF, which consumes two.
+fn key_events(text: &str) -> impl Iterator<Item = (CharKeyEvent, usize)> + '_ {
     let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\r' && chars.peek() == Some(&'\n') {
-            chars.next();
-        }
-        events.push(char_to_key_event(ch));
-    }
-    events
+    std::iter::from_fn(move || {
+        let ch = chars.next()?;
+        let crlf = ch == '\r' && chars.next_if_eq(&'\n').is_some();
+        Some((char_to_key_event(ch), 1 + usize::from(crlf)))
+    })
+}
+
+#[derive(Default)]
+pub(crate) struct InputProgress {
+    pub dispatched: usize,
+    pub completed_chars: usize,
 }
 
 impl CdpSession {
-    /// Types `text` by dispatching real CDP `Input.dispatchKeyEvent` (`keyDown` + `keyUp`) per
-    /// character, including `\r\n`/`\n`/`\t` control keys. This accommodates terminal emulators
-    /// (xterm.js), Canvas editors, and keydown-driven autocomplete controls that ignore
-    /// `Input.insertText`.
+    async fn dispatch_shift(&mut self, pressed: bool) -> Result<()> {
+        self.send_command(
+            "Input.dispatchKeyEvent",
+            json!({
+                "type": if pressed {"rawKeyDown" } else { "keyUp"},
+                "modifiers": if pressed { CDP_MODIFIER_SHIFT } else { 0 },
+                "key":"Shift", "code":"ShiftLeft", "windowsVirtualKeyCode":16,"location":1
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Number of character key-downs, excluding modifier events.
     pub async fn type_text_key_events(&mut self, text: &str) -> Result<usize> {
-        let events = tokenize_text_for_key_events(text);
-        let mut dispatched = 0usize;
-        for ev in events {
+        Ok(self.dispatch_text(text).await?.dispatched)
+    }
+
+    pub(crate) async fn dispatch_text(&mut self, text: &str) -> Result<InputProgress> {
+        let mut progress = InputProgress::default();
+        for (ev, consumed) in key_events(text) {
             if self.pending_dialog().is_some() {
                 break;
+            }
+            let shifted = ev.modifiers & CDP_MODIFIER_SHIFT != 0;
+            if shifted {
+                self.dispatch_shift(true).await?;
+                if self.pending_dialog().is_some() {
+                    break;
+                }
             }
             let mut down_params = json!({
                 "type": "keyDown",
@@ -166,7 +189,6 @@ impl CdpSession {
                 "key": ev.key,
                 "code": ev.code,
                 "windowsVirtualKeyCode": ev.virtual_key_code,
-                "nativeVirtualKeyCode": ev.virtual_key_code,
             });
             if let Some(ref txt) = ev.text {
                 down_params["text"] = json!(txt);
@@ -174,7 +196,7 @@ impl CdpSession {
             }
             self.send_command("Input.dispatchKeyEvent", down_params)
                 .await?;
-            dispatched += 1;
+            progress.dispatched += 1;
             if self.pending_dialog().is_some() {
                 break;
             }
@@ -186,12 +208,18 @@ impl CdpSession {
                     "key": ev.key,
                     "code": ev.code,
                     "windowsVirtualKeyCode": ev.virtual_key_code,
-                    "nativeVirtualKeyCode": ev.virtual_key_code,
                 }),
             )
             .await?;
+            if self.pending_dialog().is_some() {
+                break;
+            }
+            progress.completed_chars += consumed;
+            if shifted {
+                self.dispatch_shift(false).await?;
+            }
         }
-        Ok(dispatched)
+        Ok(progress)
     }
 }
 
@@ -201,7 +229,9 @@ mod tests {
 
     #[test]
     fn maps_control_ascii_shifted_and_unicode_characters() {
-        let tokens = tokenize_text_for_key_events("aB9!\t-\r\n\n你");
+        let tokens: Vec<_> = key_events("aB9!\t-\r\n\n你")
+            .map(|(event, _)| event)
+            .collect();
         assert_eq!(tokens.len(), 9);
 
         assert_eq!(tokens[0].key, "a");

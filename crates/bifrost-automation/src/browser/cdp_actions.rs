@@ -329,9 +329,15 @@ pub(crate) async fn dispatch_tab_command(
             }
             let mut out = json!({ "tab_id": tab_id, "typed_chars": text.chars().count() });
             if dispatch_key_events {
-                let dispatched = session.type_text_key_events(text).await?;
+                let progress = session.dispatch_text(text).await?;
                 out["dispatch_key_events"] = json!(true);
-                out["dispatched_events"] = json!(dispatched);
+                out["dispatched_events"] = json!(progress.dispatched);
+                out["typed_chars"] = json!(progress.completed_chars);
+                if let Some(dialog) = session.pending_dialog() {
+                    out["pending_dialog"] = json!(dialog);
+                    out["status"] = json!("partial");
+                    out["requested_chars"] = json!(text.chars().count());
+                }
             } else {
                 session.insert_text(text).await?;
             }
