@@ -130,7 +130,7 @@ jobs:
                 ;;
             esac
             case "$path" in
-              desktop/*|crates/bifrost-asr/*|crates/bifrost-automation/*|crates/bifrost-cli/src/commands/upgrade*|crates/bifrost-cli/src/commands/app*|crates/bifrost-cli/src/commands/restart/macos*|crates/bifrost-cli/src/commands/tray*|crates/bifrost-core/src/upgrade*|scripts/ci/*macos*|.github/workflows/release.yml)
+              desktop/*|crates/bifrost-asr/*|crates/bifrost-automation/*|crates/bifrost-cli/src/commands/upgrade*|crates/bifrost-cli/src/commands/app*|crates/bifrost-cli/src/commands/restart/macos*|crates/bifrost-cli/src/commands/tray*|crates/bifrost-core/src/upgrade*|scripts/ci/*macos*|scripts/package-cua-helper-app.sh|scripts/validate-macos-desktop-architectures.sh|e2e-tests/tests/test_macos_desktop_architecture_gate.sh|.github/workflows/release.yml)
                 macos_changed=true
                 ;;
             esac
@@ -371,6 +371,8 @@ jobs:
       - name: Verify macOS core release payload stays lightweight
         shell: bash
         run: bash scripts/ci/test-macos-release-core-payload.sh
+      - name: Verify macOS desktop and helper architecture and size gates
+        run: bash e2e-tests/tests/test_macos_desktop_architecture_gate.sh
 
   clippy:
     name: Rust Clippy Check
@@ -1676,7 +1678,7 @@ jobs:
           APPLE_SIGNING_IDENTITY: ${{ env.APPLE_SIGNING_IDENTITY }}
         run: |
           pnpm exec tauri build --config desktop/src-tauri/tauri.conf.json --target ${{ matrix.target }} --bundles app
-      - name: Re-sign macOS app bundle
+      - name: Package Computer Use helper and re-sign macOS app bundle
         shell: bash
         run: |
           APP_PATH=$(find "desktop/src-tauri/target/${{ matrix.target }}/release/bundle/macos" -maxdepth 1 -type d -name "*.app" | head -n 1)
@@ -1685,6 +1687,8 @@ jobs:
             exit 1
           fi
 
+          cargo build --locked --release --target ${{ matrix.target }} -p bifrost-automation --bin bifrost-cua-helper
+          bash scripts/package-cua-helper-app.sh "target/${{ matrix.target }}/release/bifrost-cua-helper" "${APP_PATH}/Contents/Helpers"
           bash scripts/resign-macos-app.sh "${APP_PATH}"
           bash scripts/validate-macos-desktop-architectures.sh "${APP_PATH}" "${{ matrix.target }}"
       - name: Package macOS desktop dmg

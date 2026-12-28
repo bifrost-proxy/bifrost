@@ -34,7 +34,9 @@ app_executable_name="$($plist_buddy -c 'Print :CFBundleExecutable' "$info_plist"
 app_executable="$app_path/Contents/MacOS/$app_executable_name"
 sidecar="$app_path/Contents/Resources/resources/bin/bifrost"
 
-for executable in "$app_executable" "$sidecar"; do
+helper="$app_path/Contents/Helpers/Bifrost Computer Use.app/Contents/MacOS/BifrostComputerUse"
+
+for executable in "$app_executable" "$sidecar" "$helper"; do
   if [[ ! -f "$executable" ]]; then
     echo "Missing bundled executable: $executable" >&2
     exit 1
@@ -47,3 +49,10 @@ for executable in "$app_executable" "$sidecar"; do
   fi
   echo "Validated macOS architecture: executable=$executable arch=$architectures target=$target"
 done
+
+# The dedicated helper is a few MiB. Catch accidentally embedding the entire CLI again.
+helper_bytes=$(stat -f '%z' "$helper")
+if (( helper_bytes > 16 * 1024 * 1024 )); then
+  echo "Computer Use helper exceeds 16 MiB ($helper_bytes bytes). Check for a bundled CLI copy." >&2
+  exit 1
+fi

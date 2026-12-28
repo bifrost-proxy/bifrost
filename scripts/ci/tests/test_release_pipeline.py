@@ -80,6 +80,17 @@ class Assets(unittest.TestCase):
         self.assertLess(WORKFLOW.index("release_assets.py"), WORKFLOW.index("action-gh-release"))
         self.assertNotIn("Download checksums", WORKFLOW)
 
+    def test_macos_bundles_package_dedicated_helper_before_signing(self):
+        ci = (HERE.parents[1] / ".github/workflows/ci.yml").read_text()
+        for workflow in (WORKFLOW, ci):
+            build = workflow.index("-p bifrost-automation --bin bifrost-cua-helper")
+            package = workflow.index('bash scripts/package-cua-helper-app.sh "target/${{ matrix.target }}/release/bifrost-cua-helper"')
+            sign = workflow.index("bash scripts/resign-macos-app.sh")
+            validate = workflow.index("bash scripts/validate-macos-desktop-architectures.sh")
+            self.assertLess(build, package)
+            self.assertLess(package, sign)
+            self.assertLess(sign, validate)
+
     def test_release_phase1_speedup_contracts(self):
         # 1) x86_64-apple-darwin cross-compiles on Apple Silicon macos-15 (no slow macos-15-intel).
         self.assertNotIn("macos-15-intel", WORKFLOW)

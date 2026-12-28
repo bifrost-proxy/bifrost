@@ -2,15 +2,15 @@
 set -euo pipefail
 
 if [[ $# -lt 2 ]]; then
-  echo "Usage: $0 <bifrost-binary-path> <output-dir>" >&2
+  echo "Usage: $0 <bifrost-cua-helper-path> <output-dir>" >&2
   exit 1
 fi
 
-BIFROST_BIN="$1"
+HELPER_BIN="$1"
 OUTPUT_DIR="$2"
 
-if [[ ! -f "${BIFROST_BIN}" ]]; then
-  echo "Bifrost binary not found: ${BIFROST_BIN}" >&2
+if [[ ! -f "${HELPER_BIN}" || "${HELPER_BIN##*/}" != bifrost-cua-helper ]]; then
+  echo "Expected the dedicated bifrost-cua-helper binary: ${HELPER_BIN}" >&2
   exit 1
 fi
 
@@ -32,7 +32,7 @@ HELPER_APP_PATH="${OUTPUT_DIR}/${HELPER_APP_NAME}"
 mkdir -p "${HELPER_APP_PATH}/Contents/MacOS" "${HELPER_APP_PATH}/Contents/Resources"
 
 cp -f "${REPO_ROOT}/assets/bifrost.icns" "${HELPER_APP_PATH}/Contents/Resources/bifrost.icns"
-cp -f "${BIFROST_BIN}" "${HELPER_APP_PATH}/Contents/MacOS/${HELPER_EXECUTABLE_NAME}"
+cp -f "${HELPER_BIN}" "${HELPER_APP_PATH}/Contents/MacOS/${HELPER_EXECUTABLE_NAME}"
 chmod 755 "${HELPER_APP_PATH}/Contents/MacOS/${HELPER_EXECUTABLE_NAME}"
 
 cat > "${HELPER_APP_PATH}/Contents/Info.plist" <<EOF

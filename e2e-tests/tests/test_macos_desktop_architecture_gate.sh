@@ -15,7 +15,8 @@ trap 'rm -rf "$TEST_DIR"' EXIT
 APP_PATH="$TEST_DIR/Bifrost.app"
 MAIN_BIN="$APP_PATH/Contents/MacOS/Bifrost"
 SIDECAR_BIN="$APP_PATH/Contents/Resources/resources/bin/bifrost"
-mkdir -p "$(dirname "$MAIN_BIN")" "$(dirname "$SIDECAR_BIN")"
+HELPER_BIN="$APP_PATH/Contents/Helpers/Bifrost Computer Use.app/Contents/MacOS/BifrostComputerUse"
+mkdir -p "$(dirname "$HELPER_BIN")" "$(dirname "$MAIN_BIN")" "$(dirname "$SIDECAR_BIN")"
 
 printf '%s\n' \
   '<?xml version="1.0" encoding="UTF-8"?>' \
@@ -25,12 +26,14 @@ printf '%s\n' \
 printf '%s\n' 'arm64' >"$MAIN_BIN"
 printf '%s\n' 'arm64' >"$SIDECAR_BIN"
 
+printf '%s\n' 'arm64' >"$HELPER_BIN"
+
 FAKE_LIPO="$TEST_DIR/lipo"
-printf '%s\n' \
-  '#!/bin/sh' \
-  'if [ "$1" != "-archs" ]; then exit 2; fi' \
-  'tr -d "\n" <"$2"' \
-  >"$FAKE_LIPO"
+cat > "$FAKE_LIPO" <<'SCRIPT'
+#!/bin/sh
+if [ "$1" != "-archs" ]; then exit 2; fi
+head -n 1 "$2"
+SCRIPT
 chmod +x "$FAKE_LIPO"
 
 LIPO_BIN="$FAKE_LIPO" bash scripts/validate-macos-desktop-architectures.sh \
@@ -56,4 +59,21 @@ if ! grep -Fq "Architecture mismatch" "$TEST_DIR/mismatch.log"; then
   exit 1
 fi
 
-echo "PASS: macOS desktop architecture gate accepts thin/universal matching binaries and rejects a missing target architecture"
+printf '%s\n' 'arm64' >"$SIDECAR_BIN"
+expect_helper_failure() {
+  if LIPO_BIN="$FAKE_LIPO" bash scripts/validate-macos-desktop-architectures.sh \
+    "$APP_PATH" aarch64-apple-darwin >"$TEST_DIR/helper.log" 2>&1; then
+    echo "FAIL: helper gate accepted $1"
+    exit 1
+  fi
+  grep -Fq "$1" "$TEST_DIR/helper.log"
+}
+printf '%s\n' 'x86_64' >"$HELPER_BIN"
+expect_helper_failure "Architecture mismatch"
+mv "$HELPER_BIN" "$TEST_DIR/wrong-arch"
+expect_helper_failure "Missing bundled executable"
+printf '%s\n' 'arm64' >"$HELPER_BIN"
+mkfile -n 17m "$TEST_DIR/oversized"
+cat "$TEST_DIR/oversized" >>"$HELPER_BIN"
+expect_helper_failure "exceeds 16 MiB"
+echo "PASS: desktop, CLI and helper architectures and helper size validated"

@@ -397,6 +397,20 @@ fn codesign_helper_bundle(app_path: &Path) -> Result<()> {
     Ok(())
 }
 
+// Reinstall only from the sidecar's own desktop bundle. Never copy a candidate
+// from a user-wide search path into a newly signed managed app.
+fn helper_install_source(exe: &Path) -> PathBuf {
+    if exe.ends_with("Contents/Resources/resources/bin/bifrost") {
+        if let Some(app) = bundled_helper_from_exe(exe) {
+            if read_helper_bundle_protocol_version(&app) == Some(CUA_HELPER_PROTOCOL_VERSION) {
+                return app.join("Contents/MacOS").join(CUA_HELPER_EXECUTABLE_NAME);
+            }
+        }
+    }
+    // Standalone CLI distributions still implement the __cua-helper entry point.
+    exe.to_owned()
+}
+
 pub fn install_cua_helper_app_in(
     data_dir: &Path,
     bifrost_exe: &Path,
@@ -425,7 +439,7 @@ pub fn install_cua_helper_app_in(
     )?;
 
     let exe_dst = macos_dir.join(CUA_HELPER_EXECUTABLE_NAME);
-    std::fs::copy(bifrost_exe, &exe_dst)?;
+    std::fs::copy(helper_install_source(bifrost_exe), &exe_dst)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1330,6 +1344,34 @@ mod tests {
             consent
         });
         (port, stop, handle)
+    }
+
+    #[test]
+    fn managed_install_uses_only_a_matching_sibling_helper() {
+        let dir = tempdir().unwrap();
+        let contents = dir.path().join("Bifrost.app/Contents");
+        let sidecar = contents.join("Resources/resources/bin/bifrost");
+        std::fs::create_dir_all(sidecar.parent().unwrap()).unwrap();
+        std::fs::write(&sidecar, b"full cli").unwrap();
+        assert_eq!(helper_install_source(&sidecar), sidecar);
+
+        let app = contents.join("Helpers").join(CUA_HELPER_APP_NAME);
+        let binary = app.join("Contents/MacOS").join(CUA_HELPER_EXECUTABLE_NAME);
+        std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        std::fs::write(&binary, b"lightweight").unwrap();
+        let plist = app.join("Contents/Info.plist");
+        std::fs::write(&plist, "<plist/>").unwrap();
+        assert_eq!(helper_install_source(&sidecar), sidecar);
+        std::fs::write(&plist, render_helper_info_plist("1.0")).unwrap();
+        let other = contents.join("MacOS/bifrost");
+        assert_eq!(helper_install_source(&other), other);
+
+        let status = install_cua_helper_app_in(dir.path(), &sidecar, None, true).unwrap();
+        let installed = Path::new(&status.app_path)
+            .join("Contents/MacOS")
+            .join(CUA_HELPER_EXECUTABLE_NAME);
+        assert_eq!(std::fs::read(installed).unwrap(), b"lightweight");
+        assert_eq!(std::fs::read(sidecar).unwrap(), b"full cli");
     }
 
     #[test]
