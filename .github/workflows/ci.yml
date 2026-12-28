@@ -130,7 +130,7 @@ jobs:
                 ;;
             esac
             case "$path" in
-              desktop/*|crates/bifrost-asr/*|crates/bifrost-automation/*|crates/bifrost-cli/src/commands/upgrade*|crates/bifrost-cli/src/commands/app*|crates/bifrost-cli/src/commands/restart/macos*|crates/bifrost-cli/src/commands/tray*|crates/bifrost-core/src/upgrade*|scripts/ci/*macos*|scripts/package-cua-helper-app.sh|scripts/validate-macos-desktop-architectures.sh|e2e-tests/tests/test_macos_desktop_architecture_gate.sh|.github/workflows/release.yml)
+              desktop/*|scripts/package-macos-dmg.sh|scripts/resign-macos-app.sh|crates/bifrost-automation/*|crates/bifrost-cli/src/commands/upgrade*|crates/bifrost-cli/src/commands/app*|crates/bifrost-cli/src/commands/restart/macos*|crates/bifrost-cli/src/commands/tray*|crates/bifrost-core/src/upgrade*|scripts/ci/*macos*|scripts/package-cua-helper-app.sh|scripts/validate-macos-desktop-architectures.sh|e2e-tests/tests/test_macos_desktop_architecture_gate.sh|.github/workflows/release.yml)
                 macos_changed=true
                 ;;
             esac
@@ -572,17 +572,6 @@ jobs:
       - name: Build sync-server (TypeScript -> dist/cli.js)
         run: pnpm run build
         working-directory: packages/bifrost-sync-server
-      - name: Install FFmpeg for ASR source compression E2E
-        timeout-minutes: 15
-        run: |
-          if ! command -v ffmpeg >/dev/null 2>&1; then
-            sudo apt-get -o Acquire::Retries=3 \
-              -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
-            sudo apt-get -o Acquire::Retries=3 \
-              -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 \
-              install --yes --no-install-recommends ffmpeg
-          fi
-          ffmpeg -version
       - name: Install lld linker
         run: |
           if ! command -v ld.lld >/dev/null 2>&1; then
@@ -887,17 +876,6 @@ jobs:
           path: target/release
       - name: Make binary executable
         run: chmod +x target/release/bifrost
-      - name: Install FFmpeg for ASR source compression E2E
-        timeout-minutes: 15
-        run: |
-          if ! command -v ffmpeg >/dev/null 2>&1; then
-            sudo apt-get -o Acquire::Retries=3 \
-              -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
-            sudo apt-get -o Acquire::Retries=3 \
-              -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 \
-              install --yes --no-install-recommends ffmpeg
-          fi
-          ffmpeg -version
       - name: E2E shell tests
         shell: bash
         run: bash scripts/ci/run-e2e-shell.sh
@@ -1249,20 +1227,6 @@ jobs:
         with:
           key: cli-build-ci-release-aarch64-apple-darwin
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Cache sherpa-onnx archive
-        # ASR native runtime assets are supported only on Apple Silicon macOS.
-        # Windows/Linux CI must not fetch or bundle sherpa/qwen ASR artifacts.
-        uses: actions/cache@v4
-        with:
-          path: .ci-cache/sherpa-onnx
-          key: sherpa-onnx-${{ hashFiles('Cargo.lock') }}-aarch64-apple-darwin
-          restore-keys: |
-            sherpa-onnx-${{ hashFiles('Cargo.lock') }}-
-            sherpa-onnx-
-      - name: Prepare sherpa-onnx archive
-        # Keep ASR runtime preparation target-gated to aarch64-apple-darwin.
-        shell: bash
-        run: bash scripts/ci/prepare-sherpa-onnx-archive.sh aarch64-apple-darwin
       - name: Build CLI
         run: cargo build -p bifrost-cli --profile ci-release --target aarch64-apple-darwin
       - name: Verify macOS CLI binary stays lightweight
@@ -1431,13 +1395,6 @@ jobs:
         run: |
           chmod +x target/proxy-test-io/bifrost
           echo "BIFROST_PROXY_TEST_BIN=$GITHUB_WORKSPACE/target/proxy-test-io/bifrost" >> "$GITHUB_ENV"
-      - name: Ensure FFmpeg for ASR source compression E2E
-        if: matrix.shard == 3
-        run: |
-          if ! command -v ffmpeg >/dev/null 2>&1; then
-            brew install ffmpeg
-          fi
-          ffmpeg -version
       - name: E2E shell tests
         shell: bash
         run: bash scripts/ci/run-e2e-shell.sh
@@ -1514,20 +1471,6 @@ jobs:
         with:
           key: e2e-aarch64-apple-darwin
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Cache sherpa-onnx archive
-        # Tray smoke tests on macOS arm64 can coexist with ASR assets, but the
-        # ASR runtime remains unsupported and unprepared on Windows/Linux jobs.
-        uses: actions/cache@v4
-        with:
-          path: .ci-cache/sherpa-onnx
-          key: sherpa-onnx-${{ hashFiles('Cargo.lock') }}-aarch64-apple-darwin
-          restore-keys: |
-            sherpa-onnx-${{ hashFiles('Cargo.lock') }}-
-            sherpa-onnx-
-      - name: Prepare sherpa-onnx archive
-        # Keep ASR runtime preparation target-gated to aarch64-apple-darwin.
-        shell: bash
-        run: bash scripts/ci/prepare-sherpa-onnx-archive.sh aarch64-apple-darwin static --stage-link-dir
       - name: Download release binary
         uses: actions/download-artifact@v4
         with:
@@ -2291,9 +2234,6 @@ jobs:
           key: test-windows-lld-v1
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run Windows unit tests
-        # This intentionally verifies Windows can compile/test the workspace
-        # without ASR native runtime assets; bifrost-asr full local engines are
-        # target-gated to macOS aarch64 and must stay unavailable here.
         # Exclusive execution of the Windows HTTPS/WebSocket header-rule test is
         # configured in .config/nextest.toml so a single workspace invocation
         # keeps feature unification intact without a second cascade rebuild.

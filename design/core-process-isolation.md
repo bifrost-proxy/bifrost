@@ -1,5 +1,7 @@
 # Bifrost 附加能力独立进程隔离与按需调度技术方案
 
+> 本文记录历史设计。当前支持范围以 [macOS 安装包与语音功能下线说明](macos-package-size.md) 为准。
+
 > 状态：Draft for Review（第二版）
 > 设计基线：`bifrost-proxy/bifrost` `main@08b094de7708c2a5165c8cc6bdebad3bbe6a567f`
 > 基线日期：2026-08-12

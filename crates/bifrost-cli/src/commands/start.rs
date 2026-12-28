@@ -2724,8 +2724,6 @@ pub fn run_foreground(
             // Stop auxiliary workers before legacy cleanup so each worker can
             // release its own process tree and runtime resources gracefully.
             bifrost_admin::worker_runtime::shutdown_all_workers().await;
-            // Kill managed ASR service to prevent orphan processes.
-            bifrost_admin::shutdown_managed_asr_service().await;
             // Kill all managed browser processes to prevent orphans.
             Ok(())
         }
@@ -3751,8 +3749,6 @@ pub fn run_daemon(
                 // Stop auxiliary workers before legacy cleanup so each worker can
                 // release its own process tree and runtime resources gracefully.
                 bifrost_admin::worker_runtime::shutdown_all_workers().await;
-                // Kill managed ASR service to prevent orphan processes.
-                bifrost_admin::shutdown_managed_asr_service().await;
                 // Kill all managed browser processes to prevent orphans.
                 // Stop isolated workers through their native transport before
                 // the service runtime is dropped; hard kill remains bounded.

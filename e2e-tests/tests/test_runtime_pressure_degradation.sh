@@ -189,68 +189,6 @@ AI_CHANNELS_STATUS="$(env NO_PROXY="*" no_proxy="*" curl -sS -o /dev/null -w '%{
 assert_equals "200" "$AI_CHANNELS_STATUS" \
     "AI channel configuration remains available under pressure"
 
-ASR_CAPABILITIES_STATUS="$(env NO_PROXY="*" no_proxy="*" curl -sS -o /dev/null -w '%{http_code}' \
-    "http://127.0.0.1:${PROXY_PORT}/_bifrost/api/asr/capabilities")"
-assert_equals "200" "$ASR_CAPABILITIES_STATUS" \
-    "AI hub ASR capabilities remain available under pressure"
-
-ASR_TASKS_STATUS="$(env NO_PROXY="*" no_proxy="*" curl -sS -o /dev/null -w '%{http_code}' \
-    "http://127.0.0.1:${PROXY_PORT}/_bifrost/api/asr/tasks")"
-assert_equals "200" "$ASR_TASKS_STATUS" \
-    "AI hub ASR task summary remains available under pressure"
-
-ASR_STATUS_STATUS="$(env NO_PROXY="*" no_proxy="*" curl -sS -o /dev/null -w '%{http_code}' \
-    "http://127.0.0.1:${PROXY_PORT}/_bifrost/api/asr/status")"
-assert_equals "200" "$ASR_STATUS_STATUS" \
-    "ASR status remains available under pressure"
-
-ASR_AUDIO_DIR="${TEST_DATA_DIR}/asr-pressure-audio"
-mkdir -p "$ASR_AUDIO_DIR"
-ASR_TASK_BODY="$(jq -nc --arg audio_dir "$ASR_AUDIO_DIR" \
-    '{name:"Pressure route audit",audio_dir:$audio_dir,enabled:false,recursive:false}')"
-ASR_TASK_CREATE_STATUS="$(request_admin_status POST "/api/asr/tasks" "$ASR_TASK_BODY")"
-assert_equals "201" "$ASR_TASK_CREATE_STATUS" \
-    "ASR task configuration can be created under pressure"
-ASR_TASK_ID="$(jq -r '.id' "${TEST_DATA_DIR}/last-admin-response.json")"
-[[ -n "$ASR_TASK_ID" && "$ASR_TASK_ID" != "null" ]]
-
-for route in \
-    "/api/asr/capabilities" \
-    "/api/asr/status" \
-    "/api/asr/moss/status" \
-    "/api/asr/diarization/status" \
-    "/api/asr/tasks" \
-    "/api/asr/tasks/-/watch" \
-    "/api/asr/tasks/${ASR_TASK_ID}" \
-    "/api/asr/tasks/${ASR_TASK_ID}/watch" \
-    "/api/asr/external-volumes" \
-    "/api/asr/tasks/${ASR_TASK_ID}/external-import" \
-    "/api/asr/tasks/${ASR_TASK_ID}/daily-agent" \
-    "/api/asr/tasks/${ASR_TASK_ID}/daily-agent/agents" \
-    "/api/asr/tasks/${ASR_TASK_ID}/daily-agent/runs" \
-    "/api/asr/speaker-profiles" \
-    "/api/asr/offline-jobs/missing" \
-    "/api/speech/pipelines" \
-    "/api/speech/pipelines/status" \
-    "/api/speech/resources" \
-    "/api/speech/decision?mode=realtime" \
-    "/api/voice/sources" \
-    "/api/voice/status" \
-    "/api/voice/vocabulary" \
-    "/api/voice/wake/status" \
-    "/api/voice/wake/kws/status" \
-    "/api/voice/wake/profiles" \
-    "/api/voice/wake/bindings" \
-    "/api/voice/wake/events"; do
-    assert_pressure_allowed GET "$route"
-done
-
-assert_pressure_allowed PATCH "/api/asr/tasks/${ASR_TASK_ID}" '{"enabled":false}'
-assert_pressure_allowed PUT "/api/asr/tasks/${ASR_TASK_ID}/daily-agent" '{}'
-assert_pressure_allowed POST "/api/asr/service/stop" '{}'
-assert_pressure_allowed POST "/api/voice/wake/listener/progress" '{}'
-assert_pressure_allowed POST "/api/voice/wake/listener/stop" '{}'
-
 for route in \
     "/api/replay/groups" \
     "/api/replay/requests" \
@@ -270,19 +208,6 @@ for route in \
     "/api/worker-jobs"; do
     assert_pressure_allowed GET "$route"
 done
-
-assert_not_pressure_rejected GET "/api/asr/transcribe-ws"
-assert_not_pressure_rejected POST "/api/asr/offline-jobs" '{}'
-assert_not_pressure_rejected POST "/api/asr/transcribe-stream" '{}'
-assert_not_pressure_rejected POST "/api/asr/speaker-profiles/identify" '{}'
-assert_pressure_allowed POST "/api/voice/sessions" '{}'
-assert_not_pressure_rejected GET "/api/voice/listen-ws"
-assert_not_pressure_rejected POST "/api/voice/wake/trigger" '{}'
-
-SPEECH_STATUS="$(env NO_PROXY="*" no_proxy="*" curl -sS -o /dev/null -w '%{http_code}' \
-    "http://127.0.0.1:${PROXY_PORT}/_bifrost/api/speech/pipelines/status")"
-assert_equals "200" "$SPEECH_STATUS" \
-    "speech pipeline status remains available under pressure"
 
 REMOTE_INVOKE_STATUS="$(env NO_PROXY="*" no_proxy="*" curl -sS -o /dev/null -w '%{http_code}' \
     "http://127.0.0.1:${PROXY_PORT}/_bifrost/api/remote-invoke/status")"
@@ -322,33 +247,7 @@ assert_equals "200" "$SCRIPT_TEST_STATUS" \
     "bounded script test remains available under pressure"
 
 assert_not_pressure_rejected POST "/api/im-gateway/chat/stream" '{}'
-assert_pressure_allowed GET "/api/worker-jobs?kind=asr&limit=100"
-
-ASR_RUN_STATUS="$(request_admin_status POST "/api/asr/tasks/${ASR_TASK_ID}/run")"
-assert_equals "200" "$ASR_RUN_STATUS" \
-    "ASR worker-backed task can start under parent critical pressure"
-
-ASR_WORKER_DEADLINE=$((SECONDS + 20))
-while (( SECONDS < ASR_WORKER_DEADLINE )); do
-    ASR_WORKER_JOBS="$(env NO_PROXY="*" no_proxy="*" curl -fsS \
-        "http://127.0.0.1:${PROXY_PORT}/_bifrost/api/worker-jobs?kind=asr&limit=100")"
-    if jq -e 'length > 0' <<<"$ASR_WORKER_JOBS" >/dev/null; then
-        break
-    fi
-    sleep 0.2
-done
-if ! jq -e 'length > 0' <<<"${ASR_WORKER_JOBS:-[]}" >/dev/null; then
-    echo "[FAIL] ASR task did not create a worker job under parent pressure" >&2
-    exit 1
-fi
-if jq -e 'any(.[]; ((.error // "") | contains("resource pressure governor")))' \
-    <<<"$ASR_WORKER_JOBS" >/dev/null; then
-    echo "[FAIL] ASR worker job was rejected by parent pressure" >&2
-    jq . <<<"$ASR_WORKER_JOBS" >&2
-    exit 1
-fi
-echo "[PASS] ASR worker job was created without pressure rejection"
-assert_pressure_allowed POST "/api/asr/tasks/${ASR_TASK_ID}/pause?mode=long_term"
+assert_pressure_allowed GET "/api/worker-jobs?kind=im_gateway&limit=100"
 
 FORWARDED="$(env NO_PROXY="" no_proxy="" curl -fsS \
     --proxy "http://127.0.0.1:${PROXY_PORT}" \
@@ -372,20 +271,6 @@ REPLAY_TRAFFIC_ID="$(jq -r '.data.traffic_id' <<<"$REPLAY_RESPONSE")"
 REPLAY_TRAFFIC_STATUS="$(request_admin_status GET "/api/traffic/${REPLAY_TRAFFIC_ID}")"
 assert_equals "200" "$REPLAY_TRAFFIC_STATUS" \
     "Replay traffic detail remains readable under pressure"
-
-if [[ "$(uname -s)" == "Darwin" && "$(uname -m)" == "arm64" ]]; then
-    (
-        cd "${PROJECT_DIR}/web"
-        BIFROST_LIVE_BASE_URL="http://127.0.0.1:${PROXY_PORT}" \
-        BIFROST_ASR_PRESSURE_TASK_ID="$ASR_TASK_ID" \
-            node tests/ui/asr-pressure-live-e2e.mjs
-    )
-fi
-
-ASR_TASK_DELETE_STATUS="$(request_admin_status DELETE \
-    "/api/asr/tasks/${ASR_TASK_ID}?confirm_name=Pressure%20route%20audit")"
-assert_equals "200" "$ASR_TASK_DELETE_STATUS" \
-    "ASR task configuration can be deleted under pressure"
 
 BODY_FILE_COUNT="$(find "${TEST_DATA_DIR}/body_cache" -type f 2>/dev/null | wc -l | tr -d ' ')"
 assert_equals "0" "$BODY_FILE_COUNT" "Body payload persistence is paused"

@@ -2,20 +2,20 @@
 
 ## 决策摘要
 
-把 `/ai` 从“内置 Chat 工作台”改成“外部 Agent 能力入口”。用户进入 AI 板块后先看到四张平级卡片：`ASR`、`IM 通道`、`Agent 配置`、`运行记录`。卡片负责展示少量状态摘要并进入对应详情；所有详情页左上角都提供统一的 `AI 首页` 返回导航。
+把 `/ai` 从“内置 Chat 工作台”改成“外部 Agent 能力入口”。用户进入 AI 板块后先看到四张平级卡片：`IM 通道`、`Agent 配置`、`Agent 管家`、`运行记录`。卡片负责展示少量状态摘要并进入对应详情；所有详情页左上角都提供统一的 `AI 首页` 返回导航。
 
 运行记录只展示线程级摘要，不再提供消息正文、工具调用、运行过程、token、工作目录、历史文件或诊断产物等详情，也不允许从记录行继续下钻。这与 Bifrost 只编排外部 Agent、不持有其内部详情的新产品边界一致。
 
 > 命名假设：需求中的“AM 通道”按仓库现有模块名统一为“IM 通道”。如果产品最终确认名称确实是 AM，只需整体替换界面文案，信息架构不变。
 
-本方案取代 `design/webui-ai-layout-redesign.md` 中“`/ai` 默认进入 New Chat、左侧常驻 Threads”的入口设计；现有 ASR、IM 和外部 Runner 配置能力继续复用，不在本轮重新设计其业务表单。
+本方案取代 `design/webui-ai-layout-redesign.md` 中“`/ai` 默认进入 New Chat、左侧常驻 Threads”的入口设计；现有 IM 和外部 Runner 配置能力继续复用，不在本轮重新设计其业务表单。
 
 ## 用户目标验证清单
 
 ### 必须实现
 
 - `/ai` 默认展示四张平级入口卡片，不默认打开 Chat、线程或配置详情。
-- 四张卡片分别进入 ASR、IM 通道、Agent 配置和运行记录详情。
+- 四张卡片分别进入 IM 通道、Agent 配置、Agent 管家和运行记录详情。
 - 每个详情页左上角都有明确的 `AI 首页` 返回导航，并支持浏览器返回。
 - 运行记录卡片展示正在运行数、累计记录数、近期使用的 Runner 等基础摘要。
 - 运行记录详情按开始时间倒序展示线程摘要：标题、状态、Runner、运行时长、用户消息数、来源、开始时间。
@@ -24,7 +24,6 @@
 
 ### 必须不破坏
 
-- 保留现有 ASR 深链与详情能力。
 - 保留现有 IM Provider、Targets、Routes、Schedules、History 等配置能力。
 - 保留外部 Runner 配置、默认 Runner 和可用状态管理；Skills 由用户在外部 Agent 环境自行维护，不在 Bifrost WebUI 中管理。
 - 旧 AI URL 不出现空白页；历史 Chat 深链归一化到运行记录列表，并可用标题或 session key 定位对应摘要。
@@ -45,9 +44,9 @@
 ```text
 全局侧栏 / AI
 └── AI 首页 /ai
-    ├── ASR 卡片             -> /ai/asr
     ├── IM 通道卡片          -> /ai/channels
     ├── Agent 配置卡片       -> /ai/agents
+    ├── Agent 管家卡片       -> /ai/manager
     └── 运行记录卡片         -> /ai/runs
                                 └── 线程摘要列表（终点，不再下钻）
 ```
@@ -78,9 +77,9 @@
 
 | 卡片 | 一句话说明 | 首页摘要 | 点击后 |
 | --- | --- | --- | --- |
-| ASR | 语音识别、转写任务与语音资源 | 服务状态、处理中任务数、最近完成时间 | 复用现有 ASR 工作台 |
 | IM 通道 | 连接飞书、微信等消息来源 | 已连接/总通道、异常数、通道类型 | 复用现有 IM Gateway 管理页 |
 | Agent 配置 | 管理外部 Runner 与运行策略 | 已启用 Runner 数、默认 Runner、配置健康状态 | 聚合外部 Runner 与 Agent 运行策略配置，不提供 Skills 管理 |
+| Agent 管家 | 管理工作空间与任务 | 工作空间数、活跃任务数 | 进入管家面板 |
 | 运行记录 | 查看外部 Agent 线程的摘要 | 正在运行数、累计记录数、当前/近期 Runner | 打开只读线程摘要列表 |
 
 ### 摘要密度规则
@@ -89,7 +88,6 @@
 - 主要数字使用 24px/700，标签使用 12px；不使用营销式超大数字。
 - Runner 最多展示 3 个名称，超出显示 `+N`，避免卡片高度变化。
 - 状态同时使用图标/文字和颜色，例如 `● 正常`、`▲ 1 个异常`，不只靠颜色表达。
-- ASR 被平台能力隐藏时保留卡片位置并显示 `当前设备不可用`，而不是让 2 × 2 网格塌成三张不对称卡片。
 
 ### 卡片交互与可访问性
 
@@ -136,7 +134,7 @@ Runner     Codex · Claude Code · Trae X
 | Runner | 配置中的展示名，如 `Codex`、`Claude Code`、`Trae X` | `未知 Runner` |
 | 运行时长 | 运行中用当前时间减开始时间动态更新；结束后使用冻结值 | `—` |
 | 用户消息 | 只统计 user role 数量，不等同于全部 message/turn 数 | `—` |
-| 来源 | `Web`、`飞书`、`微信`、`API`、`定时任务`、`ASR` 等标准枚举；IM 会话按 Provider 类型归类，不把群聊/单聊误标为 API | `其他` |
+| 来源 | `Web`、`飞书`、`微信`、`API`、`定时任务` 等标准枚举；IM 会话按 Provider 类型归类，不把群聊/单聊误标为 API | `其他` |
 | 开始时间 | 当天显示 `14:32`，更早显示 `08-13 21:07`；完整时间放在 `title`/tooltip | `—` |
 
 ### 排序、筛选与分页
@@ -214,7 +212,6 @@ Runner     Codex · Claude Code · Trae X
 
 ### 空状态
 
-- ASR：`还没有转写任务`。
 - IM 通道：`还没有连接通道`。
 - Agent 配置：`还没有可用 Runner`，详情入口仍可进入配置。
 - 运行记录：`还没有运行记录`；详情页展示同样的空状态，不引导创建内置 Chat。
@@ -281,7 +278,6 @@ GET /api/im-gateway/agent/session-summaries?limit=30&cursor=...&status=...&runne
 | 旧地址 | 新行为 |
 | --- | --- |
 | `/ai` | AI 模块首页 |
-| `/ai?view=asr...` | replace 到 `/ai/asr?...` |
 | `/ai?view=im...` | replace 到 `/ai/channels?...` |
 | `/ai?view=settings&settings=agent...` | replace 到 `/ai/agents?...` |
 | `/ai?view=chat&session=...` | replace 到 `/ai/runs?q=<session>`，只展示匹配摘要 |
@@ -305,7 +301,7 @@ GET /api/im-gateway/agent/session-summaries?limit=30&cursor=...&status=...&runne
 
 - 建立 `/ai` 首页和四个 path 子路由。
 - 实现统一详情页头和旧 URL 归一化。
-- 接入现有 ASR、IM、Agent 配置页面。
+- 接入现有 IM、Agent 配置页面。
 
 ### Phase 2：运行摘要数据面
 

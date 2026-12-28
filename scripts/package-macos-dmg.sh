@@ -41,7 +41,7 @@ retry_hdiutil() {
     fi
 
     echo "hdiutil $1 failed on attempt ${attempt}/${max_attempts}; retrying after cleanup..." >&2
-    cleanup
+    # Conversion retries must preserve the read-write image.
     mkdir -p "${STAGING_DIR}" "${OUTPUT_DIR_RAW}"
     rm -rf "${STAGING_DIR:?}"/*
     ditto "${APP_PATH}" "${STAGING_DIR}/${APP_NAME}"
@@ -70,6 +70,13 @@ retry_hdiutil create \
   >/dev/null
 
 rm -f "${OUTPUT_DIR}/${OUTPUT_NAME}"
-retry_hdiutil convert "${RW_DMG}" -format UDZO -imagekey zlib-level=9 -ov -o "${OUTPUT_DIR}/${OUTPUT_NAME}" >/dev/null
+# Apple Silicon requires macOS 11 or newer. Older Intel releases cannot
+# mount LZMA (ULMO) images, so keep zlib for Intel and universal bundles.
+arch="$(lipo -archs "$APP_PATH/Contents/Resources/resources/bin/bifrost")"
+compression=(-format UDZO -imagekey zlib-level=9)
+if [[ "$arch" == arm64 ]]; then
+  compression=(-format ULMO)
+fi
+retry_hdiutil convert "${RW_DMG}" "${compression[@]}" -ov -o "${OUTPUT_DIR}/${OUTPUT_NAME}" >/dev/null
 
 echo "Packaged DMG: ${OUTPUT_DIR}/${OUTPUT_NAME}"

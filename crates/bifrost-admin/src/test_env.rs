@@ -58,17 +58,3 @@ impl Drop for BifrostDataDirGuard {
         bifrost_storage::set_data_dir(self.old_static_dir.clone());
     }
 }
-
-#[cfg(test)]
-static VOICE_ENV_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-
-/// Serializes voice tests that read or mutate process-global `BIFROST_VOICE_*`
-/// env vars (e.g. `BIFROST_VOICE_ALLOW_STATEFUL_17B`,
-/// `BIFROST_VOICE_ENABLE_FAKE_STATEFUL`). Without this, a test that only *reads*
-/// a flag can observe a value another test transiently *set*, producing a flaky
-/// failure under the parallel `--all-features` run. A `tokio::sync::Mutex` is
-/// used so async tests can hold it across `.await` without `await_holding_lock`.
-#[cfg(test)]
-pub(crate) fn voice_env_lock() -> &'static tokio::sync::Mutex<()> {
-    VOICE_ENV_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
-}

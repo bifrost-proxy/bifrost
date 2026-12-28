@@ -1497,7 +1497,7 @@ mod tests {
             "1.0.0"
         );
         assert!(extract_version_from_redirect_url(
-            "https://github.com/bifrost-proxy/bifrost/releases/tag/moss-runtime-v1.0.0"
+            "https://github.com/bifrost-proxy/bifrost/releases/tag/resource-pack-v1.0.0"
         )
         .is_err());
         assert!(extract_version_from_redirect_url("https://github.com/").is_err());
@@ -1514,8 +1514,8 @@ mod tests {
             Some("0.0.157-beta.3".to_string())
         );
         for tag in [
-            "moss-runtime-v1.0.0",
-            "vmoss-runtime-v1.0.0",
+            "resource-pack-v1.0.0",
+            "vresource-pack-v1.0.0",
             "0.0.156",
             "v0.0",
             "v0.0.156.1",
@@ -1539,7 +1539,7 @@ mod tests {
             prerelease,
         };
         let picked = pick_latest_bifrost_release(vec![
-            release("moss-runtime-v9.0.0", false, false),
+            release("resource-pack-v9.0.0", false, false),
             release("v9.0.0", true, false),
             release("v2.0.0-beta.1", false, true),
             release("v0.0.156", false, false),
@@ -2024,7 +2024,7 @@ mod tests {
             (
                 200,
                 release_page_json(&[
-                    ("moss-runtime-v9.0.0", false, false, "resource"),
+                    ("resource-pack-v9.0.0", false, false, "resource"),
                     ("v1.2.3", false, false, "## Highlights\n- first"),
                 ]),
             ),
@@ -2086,7 +2086,7 @@ mod tests {
         );
 
         for latest_body in [
-            release_json("moss-runtime-v9.0.0", false, false, "resource"),
+            release_json("resource-pack-v9.0.0", false, false, "resource"),
             "not-json".to_string(),
         ] {
             let fallback = spawn_release_page_server(vec![
@@ -2207,7 +2207,7 @@ mod tests {
         );
 
         for latest_body in [
-            release_json("moss-runtime-v9.0.0", false, false, "resource"),
+            release_json("resource-pack-v9.0.0", false, false, "resource"),
             "not-json".to_string(),
         ] {
             let fallback = spawn_release_page_server(vec![
@@ -2666,7 +2666,7 @@ without proper structure
         .is_err());
         // Independent resource releases must never become upgrade targets.
         assert!(extract_version_from_redirect_url(
-            "https://github.com/bifrost-proxy/bifrost/releases/tag/moss-runtime-v1.0.0"
+            "https://github.com/bifrost-proxy/bifrost/releases/tag/resource-pack-v1.0.0"
         )
         .is_err());
         // Empty tag -> Parse error.
@@ -2716,7 +2716,7 @@ without proper structure
                 name: "not-a-version".to_string(), // no 'v' prefix -> filtered out
             },
             GitHubTag {
-                name: "vmoss-runtime-v9.0.0".to_string(),
+                name: "vresource-pack-v9.0.0".to_string(),
             },
         ];
         assert_eq!(pick_latest_tag(tags), Some("0.2.0".to_string()));

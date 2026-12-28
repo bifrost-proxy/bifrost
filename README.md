@@ -99,10 +99,6 @@ bifrost install-skill -y --with-mcp
 bifrost install-mcp
 ```
 
-ASR Daily Agent 支持把日报拆成独立研究问题，由明确配置的 Codex、Traex、Claude Code 或自定义 CLI Runner 执行。ChatGPT Web Runner 已移除；[迁移说明](design/remove-chatgpt-web-runner.md)。
-
-完整 Agent 组合、研究 manifest 和失败边界见 [`design/asr-daily-agent-pipeline.md`](design/asr-daily-agent-pipeline.md)。
-
 ## 特性说明
 
 ![network.png](assets/network.png) <img width="1500" height="783" alt="image" src="https://github.com/user-attachments/assets/44062a96-47f3-481b-a2b6-e1bda9b3fda9" />

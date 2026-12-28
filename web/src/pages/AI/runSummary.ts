@@ -22,7 +22,6 @@ export function getRunSourceLabels(tr: TFunction = t): Record<string, string> {
     weixin: tr("ai.runs.source.weixin"),
     api: tr("ai.runs.source.api"),
     schedule: tr("ai.runs.source.schedule"),
-    asr: tr("ai.runs.source.asr"),
   };
 }
 

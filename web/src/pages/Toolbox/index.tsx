@@ -7,7 +7,6 @@ import {
   DatabaseOutlined,
   DesktopOutlined,
   RobotOutlined,
-  SoundOutlined,
   ThunderboltOutlined,
 } from "@ant-design/icons";
 import { useThemeStore } from "../../stores/useThemeStore";
@@ -34,7 +33,6 @@ const TOOL_ICONS: Record<ToolboxToolId, ReactNode> = {
   "remote-invoke": <ApiOutlined />,
   automation: <DesktopOutlined />,
   ai: <RobotOutlined />,
-  asr: <SoundOutlined />,
 };
 
 export default function Toolbox() {

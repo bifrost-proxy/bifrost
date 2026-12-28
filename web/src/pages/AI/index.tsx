@@ -6,7 +6,6 @@ import {
   MessageOutlined,
   ReloadOutlined,
   RobotOutlined,
-  SoundOutlined,
 } from "@ant-design/icons";
 import {
   Alert,
@@ -44,7 +43,6 @@ import {
   type AgentRunSummaryResponse,
   type AgentRunSummaryStatus,
 } from "../../api/agentSummaries";
-import { getAsrCapabilities, listAsrTasks } from "../../api/asr";
 import {
   getExternalCliConfig,
   getProviderStatus,
@@ -52,7 +50,6 @@ import {
   listManagerWorkspaces,
   listProviders,
 } from "../../api/imGateway";
-import ASR from "../ASR";
 import AgentTab from "../Settings/tabs/AgentTab";
 import ImGatewayTab from "../Settings/tabs/ImGatewayTab";
 import AgentManagerPanel from "../Settings/tabs/imGateway/AgentManagerPanel";
@@ -133,7 +130,10 @@ function ModuleCard({
         <div className={styles.moduleTitle}>{title}</div>
         <div className={styles.moduleDescription}>{description}</div>
       </div>
-      <div className={styles.moduleMetrics} aria-label={t("ai.hub.moduleSummary", { title })}>
+      <div
+        className={styles.moduleMetrics}
+        aria-label={t("ai.hub.moduleSummary", { title })}
+      >
         {loading ? (
           <Skeleton active paragraph={{ rows: 1 }} title={false} />
         ) : error ? (
@@ -153,12 +153,11 @@ function ModuleCard({
 
 interface HubSnapshot {
   loading: boolean;
-  asr?: { available: boolean; taskCount: number; runningCount: number };
   channels?: { enabledCount: number; connectedCount: number };
   agents?: { enabledRunnerCount: number; defaultRunner: string | null };
   runs?: AgentRunSummaryResponse["summary"];
   manager?: { workspaceCount: number; activeWorkerCount: number };
-  errors: Set<"asr" | "channels" | "agents" | "runs" | "manager">;
+  errors: Set<"channels" | "agents" | "runs" | "manager">;
 }
 
 function AIHubPage() {
@@ -173,9 +172,8 @@ function AIHubPage() {
     if (!silent) {
       setSnapshot((current) => ({ ...current, loading: true }));
     }
-    const [asrResult, channelResult, agentResult, runResult, managerResult] =
+    const [channelResult, agentResult, runResult, managerResult] =
       await Promise.allSettled([
-        Promise.all([getAsrCapabilities(), listAsrTasks()]),
         listProviders().then(async (providers) => {
           const enabled = providers.filter((provider) => provider.enabled);
           const statuses = await Promise.allSettled(
@@ -192,20 +190,20 @@ function AIHubPage() {
         }),
         getExternalCliConfig(),
         getAgentRunSummaries({ limit: 1 }),
-        Promise.all([listManagerWorkspaces(), listManagerTasks({ limit: 100 })]).then(
-          ([workspaces, tasks]) => ({
-            workspaceCount: workspaces.length,
-            activeWorkerCount: tasks.filter(
-              (item) =>
-                item.status === "running" ||
-                item.status === "queued" ||
-                item.status === "needs_input",
-            ).length,
-          }),
-        ),
+        Promise.all([
+          listManagerWorkspaces(),
+          listManagerTasks({ limit: 100 }),
+        ]).then(([workspaces, tasks]) => ({
+          workspaceCount: workspaces.length,
+          activeWorkerCount: tasks.filter(
+            (item) =>
+              item.status === "running" ||
+              item.status === "queued" ||
+              item.status === "needs_input",
+          ).length,
+        })),
       ]);
-    const errors = new Set<"asr" | "channels" | "agents" | "runs" | "manager">();
-    if (asrResult.status === "rejected") errors.add("asr");
+    const errors = new Set<"channels" | "agents" | "runs" | "manager">();
     if (channelResult.status === "rejected") errors.add("channels");
     if (agentResult.status === "rejected") errors.add("agents");
     if (runResult.status === "rejected") errors.add("runs");
@@ -213,18 +211,6 @@ function AIHubPage() {
     setSnapshot({
       loading: false,
       errors,
-      asr:
-        asrResult.status === "fulfilled"
-          ? {
-              available:
-                asrResult.value[0].qwen3_asr.enabled &&
-                !asrResult.value[0].qwen3_asr.hidden,
-              taskCount: asrResult.value[1].length,
-              runningCount: asrResult.value[1].filter(
-                (task) => task.summary.running,
-              ).length,
-            }
-          : undefined,
       channels:
         channelResult.status === "fulfilled" ? channelResult.value : undefined,
       agents:
@@ -270,156 +256,128 @@ function AIHubPage() {
         data-testid="ai-module-hub"
         style={{ flex: 1, minHeight: 0, background: token.colorBgLayout }}
       >
-      <div className={styles.hubContent} data-testid="ai-hub-content">
-        <div className={styles.hubHeading}>
-          <div>
-            <Title level={2} style={{ margin: 0 }}>
-              {t("ai.hub.title")}
-            </Title>
-            <Paragraph type="secondary" style={{ margin: "8px 0 0" }}>
-              {t("ai.hub.description")}
-            </Paragraph>
+        <div className={styles.hubContent} data-testid="ai-hub-content">
+          <div className={styles.hubHeading}>
+            <div>
+              <Title level={2} style={{ margin: 0 }}>
+                {t("ai.hub.title")}
+              </Title>
+              <Paragraph type="secondary" style={{ margin: "8px 0 0" }}>
+                {t("ai.hub.description")}
+              </Paragraph>
+            </div>
+            <Button
+              icon={<ReloadOutlined />}
+              onClick={() => void loadSnapshot()}
+              loading={snapshot.loading}
+            >
+              {t("ai.hub.refreshSummaries")}
+            </Button>
           </div>
-          <Button
-            icon={<ReloadOutlined />}
-            onClick={() => void loadSnapshot()}
-            loading={snapshot.loading}
-          >
-            {t("ai.hub.refreshSummaries")}
-          </Button>
-        </div>
 
-        <div className={styles.moduleGrid}>
-          <ModuleCard
-            to="/ai/asr"
-            testId="ai-module-card-asr"
-            icon={<SoundOutlined />}
-            title={t("ai.module.asr.title")}
-            description={t("ai.module.asr.cardDescription")}
-            loading={snapshot.loading}
-            error={snapshot.errors.has("asr")}
-            badge={
-              snapshot.asr && (
-                <Tag color={snapshot.asr.available ? "success" : "default"}>
-                  {snapshot.asr.available
-                    ? t("ai.hub.available")
-                    : t("ai.hub.unavailable")}
-                </Tag>
-              )
-            }
-            metrics={[
-              {
-                label: t("ai.hub.metric.tasks"),
-                value: snapshot.asr?.taskCount ?? 0,
-              },
-              {
-                label: t("ai.hub.metric.running"),
-                value: snapshot.asr?.runningCount ?? 0,
-              },
-            ]}
-          />
-          <ModuleCard
-            to="/ai/channels"
-            testId="ai-module-card-channels"
-            icon={<MessageOutlined />}
-            title={t("ai.module.channels.title")}
-            description={t("ai.module.channels.cardDescription")}
-            loading={snapshot.loading}
-            error={snapshot.errors.has("channels")}
-            metrics={[
-              {
-                label: t("ai.hub.metric.enabled"),
-                value: snapshot.channels?.enabledCount ?? 0,
-              },
-              {
-                label: t("ai.hub.metric.connected"),
-                value: snapshot.channels?.connectedCount ?? 0,
-              },
-            ]}
-          />
-          <ModuleCard
-            to="/ai/agents"
-            testId="ai-module-card-agents"
-            icon={<RobotOutlined />}
-            title={t("ai.module.agents.title")}
-            description={t("ai.module.agents.description")}
-            loading={snapshot.loading}
-            error={snapshot.errors.has("agents")}
-            metrics={[
-              {
-                label: t("ai.hub.metric.availableRunners"),
-                value: snapshot.agents?.enabledRunnerCount ?? 0,
-              },
-              {
-                label: t("ai.hub.metric.defaultRunner"),
-                value: snapshot.agents
-                  ? (snapshot.agents.defaultRunner ?? t("ai.hub.notSet"))
-                  : "—",
-              },
-            ]}
-          />
-          <ModuleCard
-            to="/ai/manager"
-            testId="ai-module-card-manager"
-            icon={<ClusterOutlined />}
-            title={t("ai.module.manager.title")}
-            description={t("ai.module.manager.cardDescription")}
-            loading={snapshot.loading}
-            error={snapshot.errors.has("manager")}
-            badge={
-              snapshot.manager && snapshot.manager.activeWorkerCount > 0 ? (
-                <Tag color="processing">
-                  {t("ai.hub.runningCount", {
-                    count: snapshot.manager.activeWorkerCount,
-                  })}
-                </Tag>
-              ) : undefined
-            }
-            metrics={[
-              {
-                label: t("ai.hub.metric.workspaces"),
-                value: snapshot.manager?.workspaceCount ?? 0,
-              },
-              {
-                label: t("ai.hub.metric.activeWorkers"),
-                value: snapshot.manager?.activeWorkerCount ?? 0,
-              },
-            ]}
-          />
-          <ModuleCard
-            to="/ai/runs"
-            testId="ai-module-card-runs"
-            icon={<FieldTimeOutlined />}
-            title={t("ai.module.runs.title")}
-            description={t("ai.module.runs.cardDescription")}
-            loading={snapshot.loading}
-            error={snapshot.errors.has("runs")}
-            badge={
-              snapshot.runs && snapshot.runs.running_count > 0 ? (
-                <Tag color="processing">
-                  {t("ai.hub.runningCount", {
-                    count: snapshot.runs.running_count,
-                  })}
-                </Tag>
-              ) : undefined
-            }
-            metrics={[
-              {
-                label: t("ai.hub.metric.running"),
-                value: snapshot.runs?.running_count ?? 0,
-              },
-              {
-                label: t("ai.hub.metric.totalRuns"),
-                value: snapshot.runs?.total_count ?? 0,
-              },
-              {
-                label: t("ai.hub.metric.activeRunners"),
-                value: activeRunnerText,
-              },
-            ]}
-          />
+          <div className={styles.moduleGrid}>
+            <ModuleCard
+              to="/ai/channels"
+              testId="ai-module-card-channels"
+              icon={<MessageOutlined />}
+              title={t("ai.module.channels.title")}
+              description={t("ai.module.channels.cardDescription")}
+              loading={snapshot.loading}
+              error={snapshot.errors.has("channels")}
+              metrics={[
+                {
+                  label: t("ai.hub.metric.enabled"),
+                  value: snapshot.channels?.enabledCount ?? 0,
+                },
+                {
+                  label: t("ai.hub.metric.connected"),
+                  value: snapshot.channels?.connectedCount ?? 0,
+                },
+              ]}
+            />
+            <ModuleCard
+              to="/ai/agents"
+              testId="ai-module-card-agents"
+              icon={<RobotOutlined />}
+              title={t("ai.module.agents.title")}
+              description={t("ai.module.agents.description")}
+              loading={snapshot.loading}
+              error={snapshot.errors.has("agents")}
+              metrics={[
+                {
+                  label: t("ai.hub.metric.availableRunners"),
+                  value: snapshot.agents?.enabledRunnerCount ?? 0,
+                },
+                {
+                  label: t("ai.hub.metric.defaultRunner"),
+                  value: snapshot.agents
+                    ? (snapshot.agents.defaultRunner ?? t("ai.hub.notSet"))
+                    : "—",
+                },
+              ]}
+            />
+            <ModuleCard
+              to="/ai/manager"
+              testId="ai-module-card-manager"
+              icon={<ClusterOutlined />}
+              title={t("ai.module.manager.title")}
+              description={t("ai.module.manager.cardDescription")}
+              loading={snapshot.loading}
+              error={snapshot.errors.has("manager")}
+              badge={
+                snapshot.manager && snapshot.manager.activeWorkerCount > 0 ? (
+                  <Tag color="processing">
+                    {t("ai.hub.runningCount", {
+                      count: snapshot.manager.activeWorkerCount,
+                    })}
+                  </Tag>
+                ) : undefined
+              }
+              metrics={[
+                {
+                  label: t("ai.hub.metric.workspaces"),
+                  value: snapshot.manager?.workspaceCount ?? 0,
+                },
+                {
+                  label: t("ai.hub.metric.activeWorkers"),
+                  value: snapshot.manager?.activeWorkerCount ?? 0,
+                },
+              ]}
+            />
+            <ModuleCard
+              to="/ai/runs"
+              testId="ai-module-card-runs"
+              icon={<FieldTimeOutlined />}
+              title={t("ai.module.runs.title")}
+              description={t("ai.module.runs.cardDescription")}
+              loading={snapshot.loading}
+              error={snapshot.errors.has("runs")}
+              badge={
+                snapshot.runs && snapshot.runs.running_count > 0 ? (
+                  <Tag color="processing">
+                    {t("ai.hub.runningCount", {
+                      count: snapshot.runs.running_count,
+                    })}
+                  </Tag>
+                ) : undefined
+              }
+              metrics={[
+                {
+                  label: t("ai.hub.metric.running"),
+                  value: snapshot.runs?.running_count ?? 0,
+                },
+                {
+                  label: t("ai.hub.metric.totalRuns"),
+                  value: snapshot.runs?.total_count ?? 0,
+                },
+                {
+                  label: t("ai.hub.metric.activeRunners"),
+                  value: activeRunnerText,
+                },
+              ]}
+            />
+          </div>
         </div>
-      </div>
       </main>
     </div>
   );
@@ -430,13 +388,11 @@ function AIDetailPage({
   description,
   children,
   scroll = false,
-  directFromToolbox = false,
 }: {
   title: string;
   description: string;
   children: ReactNode;
   scroll?: boolean;
-  directFromToolbox?: boolean;
 }) {
   const { token } = theme.useToken();
   const { t } = useI18n();
@@ -457,11 +413,7 @@ function AIDetailPage({
     >
       <ToolboxBreadcrumb
         title={title}
-        parentCrumb={
-          directFromToolbox
-            ? undefined
-            : { to: "/ai", label: t("toolbox.tool.ai.title") }
-        }
+        parentCrumb={{ to: "/ai", label: t("toolbox.tool.ai.title") }}
       />
       <header
         className={styles.detailHeader}
@@ -625,8 +577,7 @@ export function RunRecordsPanel() {
     {
       title: t("ai.runs.column.duration"),
       width: 132,
-      render: (_, item) =>
-        formatRunDuration(liveRunDuration(item, nowSeconds)),
+      render: (_, item) => formatRunDuration(liveRunDuration(item, nowSeconds)),
     },
     {
       title: t("ai.runs.column.userMessages"),
@@ -667,184 +618,178 @@ export function RunRecordsPanel() {
         } as CSSProperties
       }
     >
-        <section className={styles.runOverview} aria-label={t("ai.runs.overview")}>
-          <div>
-            <span className={styles.overviewValue}>
-              {response?.summary.running_count ?? "—"}
-            </span>
-            <span className={styles.overviewLabel}>
-              {t("ai.runs.runningNow")}
-            </span>
-          </div>
-          <div>
-            <span className={styles.overviewValue}>
-              {response?.summary.total_count ?? "—"}
-            </span>
-            <span className={styles.overviewLabel}>
-              {t("ai.runs.matchingRuns")}
-            </span>
-          </div>
-          <div className={styles.activeRunners}>
-            <span className={styles.overviewLabel}>
-              {t("ai.runs.activeRunners")}
-            </span>
-            <Space size={[4, 4]} wrap>
-              {response?.summary.active_runners.length ? (
-                response.summary.active_runners.map((runner) => (
-                  <Tag key={runner.runner_id}>
-                    {runner.runner_id} × {runner.count}
-                  </Tag>
-                ))
-              ) : (
-                <Text type="secondary">{t("ai.runs.noActiveThreads")}</Text>
-              )}
-            </Space>
-          </div>
-        </section>
-
-        <section className={styles.runFilters} aria-label={t("ai.runs.filters")}>
-          <Input.Search
-            allowClear
-            value={searchDraft}
-            placeholder={t("ai.runs.searchPlaceholder")}
-            onChange={(event) => setSearchDraft(event.target.value)}
-            onSearch={(value) => updateFilter("q", value.trim() || undefined)}
-            className={styles.searchInput}
-          />
-          <Select
-            allowClear
-            placeholder={t("ai.runs.allStatuses")}
-            value={searchParams.get("status") || undefined}
-            onChange={(value) => updateFilter("status", value)}
-            options={Object.entries(runStatusLabels).map(
-              ([value, label]) => ({
-                value,
-                label,
-              }),
-            )}
-          />
-          <Select
-            allowClear
-            showSearch
-            placeholder={t("ai.runs.allRunners")}
-            value={searchParams.get("runner") || undefined}
-            onChange={(value) => updateFilter("runner", value)}
-            options={runnerOptions}
-          />
-          <Select
-            allowClear
-            placeholder={t("ai.runs.allSources")}
-            value={searchParams.get("source") || undefined}
-            onChange={(value) => updateFilter("source", value)}
-            options={Object.entries(runSourceLabels).map(
-              ([value, label]) => ({
-                value,
-                label,
-              }),
-            )}
-          />
-          <Button icon={<ReloadOutlined />} onClick={() => void requestPage()}>
-            {t("common.refresh")}
-          </Button>
-        </section>
-
-        {error && (
-          <Alert
-            type="error"
-            showIcon
-            message={t("ai.runs.loadFailed")}
-            action={
-              <Button onClick={() => void requestPage()}>
-                {t("common.retry")}
-              </Button>
-            }
-          />
-        )}
-
-        {screens.md ? (
-          <Table
-            rowKey="session_key"
-            dataSource={items}
-            columns={columns}
-            loading={loading}
-            pagination={false}
-            locale={{ emptyText: t("ai.runs.empty") }}
-            data-testid="agent-run-summary-table"
-          />
-        ) : (
-          <div
-            className={styles.mobileRunList}
-            data-testid="agent-run-summary-list"
-          >
-            {loading && !items.length ? (
-              <Skeleton active paragraph={{ rows: 5 }} />
-            ) : items.length ? (
-              items.map((item) => (
-                <article
-                  className={styles.mobileRunCard}
-                  key={item.session_key}
-                >
-                  <div className={styles.mobileRunTitle}>
-                    <Text strong ellipsis>
-                      {item.title}
-                    </Text>
-                    {statusTag(item.status)}
-                  </div>
-                  <dl className={styles.mobileRunFacts}>
-                    <div>
-                      <dt>{t("ai.runs.column.runner")}</dt>
-                      <dd>{item.runner_id}</dd>
-                    </div>
-                    <div>
-                      <dt>{t("ai.runs.column.duration")}</dt>
-                      <dd>
-                        {formatRunDuration(
-                          liveRunDuration(item, nowSeconds),
-                        )}
-                      </dd>
-                    </div>
-                    <div>
-                      <dt>{t("ai.runs.column.userMessages")}</dt>
-                      <dd>{item.user_message_count}</dd>
-                    </div>
-                    <div>
-                      <dt>{t("ai.runs.column.source")}</dt>
-                      <dd>{runSourceLabel(item.source, t)}</dd>
-                    </div>
-                    <div>
-                      <dt>{t("ai.runs.column.started")}</dt>
-                      <dd>
-                        {item.start_time
-                          ? new Date(item.start_time * 1000).toLocaleString(
-                              dateLocale,
-                              {
-                                hour12: false,
-                              },
-                            )
-                          : "—"}
-                      </dd>
-                    </div>
-                  </dl>
-                </article>
+      <section
+        className={styles.runOverview}
+        aria-label={t("ai.runs.overview")}
+      >
+        <div>
+          <span className={styles.overviewValue}>
+            {response?.summary.running_count ?? "—"}
+          </span>
+          <span className={styles.overviewLabel}>
+            {t("ai.runs.runningNow")}
+          </span>
+        </div>
+        <div>
+          <span className={styles.overviewValue}>
+            {response?.summary.total_count ?? "—"}
+          </span>
+          <span className={styles.overviewLabel}>
+            {t("ai.runs.matchingRuns")}
+          </span>
+        </div>
+        <div className={styles.activeRunners}>
+          <span className={styles.overviewLabel}>
+            {t("ai.runs.activeRunners")}
+          </span>
+          <Space size={[4, 4]} wrap>
+            {response?.summary.active_runners.length ? (
+              response.summary.active_runners.map((runner) => (
+                <Tag key={runner.runner_id}>
+                  {runner.runner_id} × {runner.count}
+                </Tag>
               ))
             ) : (
-              <Text type="secondary">{t("ai.runs.empty")}</Text>
+              <Text type="secondary">{t("ai.runs.noActiveThreads")}</Text>
             )}
-          </div>
-        )}
+          </Space>
+        </div>
+      </section>
 
-        {response?.next_cursor && (
-          <div className={styles.loadMore}>
-            <Button
-              loading={loadingMore}
-              onClick={() =>
-                void requestPage(response.next_cursor || undefined, true)
-              }
-            >
-              {t("ai.runs.loadMore")}
+      <section className={styles.runFilters} aria-label={t("ai.runs.filters")}>
+        <Input.Search
+          allowClear
+          value={searchDraft}
+          placeholder={t("ai.runs.searchPlaceholder")}
+          onChange={(event) => setSearchDraft(event.target.value)}
+          onSearch={(value) => updateFilter("q", value.trim() || undefined)}
+          className={styles.searchInput}
+        />
+        <Select
+          allowClear
+          placeholder={t("ai.runs.allStatuses")}
+          value={searchParams.get("status") || undefined}
+          onChange={(value) => updateFilter("status", value)}
+          options={Object.entries(runStatusLabels).map(([value, label]) => ({
+            value,
+            label,
+          }))}
+        />
+        <Select
+          allowClear
+          showSearch
+          placeholder={t("ai.runs.allRunners")}
+          value={searchParams.get("runner") || undefined}
+          onChange={(value) => updateFilter("runner", value)}
+          options={runnerOptions}
+        />
+        <Select
+          allowClear
+          placeholder={t("ai.runs.allSources")}
+          value={searchParams.get("source") || undefined}
+          onChange={(value) => updateFilter("source", value)}
+          options={Object.entries(runSourceLabels).map(([value, label]) => ({
+            value,
+            label,
+          }))}
+        />
+        <Button icon={<ReloadOutlined />} onClick={() => void requestPage()}>
+          {t("common.refresh")}
+        </Button>
+      </section>
+
+      {error && (
+        <Alert
+          type="error"
+          showIcon
+          message={t("ai.runs.loadFailed")}
+          action={
+            <Button onClick={() => void requestPage()}>
+              {t("common.retry")}
             </Button>
-          </div>
-        )}
+          }
+        />
+      )}
+
+      {screens.md ? (
+        <Table
+          rowKey="session_key"
+          dataSource={items}
+          columns={columns}
+          loading={loading}
+          pagination={false}
+          locale={{ emptyText: t("ai.runs.empty") }}
+          data-testid="agent-run-summary-table"
+        />
+      ) : (
+        <div
+          className={styles.mobileRunList}
+          data-testid="agent-run-summary-list"
+        >
+          {loading && !items.length ? (
+            <Skeleton active paragraph={{ rows: 5 }} />
+          ) : items.length ? (
+            items.map((item) => (
+              <article className={styles.mobileRunCard} key={item.session_key}>
+                <div className={styles.mobileRunTitle}>
+                  <Text strong ellipsis>
+                    {item.title}
+                  </Text>
+                  {statusTag(item.status)}
+                </div>
+                <dl className={styles.mobileRunFacts}>
+                  <div>
+                    <dt>{t("ai.runs.column.runner")}</dt>
+                    <dd>{item.runner_id}</dd>
+                  </div>
+                  <div>
+                    <dt>{t("ai.runs.column.duration")}</dt>
+                    <dd>
+                      {formatRunDuration(liveRunDuration(item, nowSeconds))}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>{t("ai.runs.column.userMessages")}</dt>
+                    <dd>{item.user_message_count}</dd>
+                  </div>
+                  <div>
+                    <dt>{t("ai.runs.column.source")}</dt>
+                    <dd>{runSourceLabel(item.source, t)}</dd>
+                  </div>
+                  <div>
+                    <dt>{t("ai.runs.column.started")}</dt>
+                    <dd>
+                      {item.start_time
+                        ? new Date(item.start_time * 1000).toLocaleString(
+                            dateLocale,
+                            {
+                              hour12: false,
+                            },
+                          )
+                        : "—"}
+                    </dd>
+                  </div>
+                </dl>
+              </article>
+            ))
+          ) : (
+            <Text type="secondary">{t("ai.runs.empty")}</Text>
+          )}
+        </div>
+      )}
+
+      {response?.next_cursor && (
+        <div className={styles.loadMore}>
+          <Button
+            loading={loadingMore}
+            onClick={() =>
+              void requestPage(response.next_cursor || undefined, true)
+            }
+          >
+            {t("ai.runs.loadMore")}
+          </Button>
+        </div>
+      )}
     </div>
   );
 }
@@ -875,18 +820,6 @@ export default function AI() {
   return (
     <Routes location={location}>
       <Route index element={<LegacyAIEntry />} />
-      <Route
-        path="asr"
-        element={
-          <AIDetailPage
-            title={t("ai.module.asr.title")}
-            description={t("ai.module.asr.description")}
-            directFromToolbox
-          >
-            <ASR />
-          </AIDetailPage>
-        }
-      />
       <Route
         path="channels"
         element={

@@ -3,17 +3,14 @@ import type en from "../en/ai";
 const zhCN: Record<keyof typeof en, string> = {
   // AI hub
   "hub.title": "AI 中心",
-  "hub.description": "管理语音、消息渠道、外部 Agent 和运行摘要。",
+  "hub.description": "管理消息渠道、外部 Agent 和运行摘要。",
   "hub.refreshSummaries": "刷新摘要",
   "hub.openModule": "打开{title}",
   "hub.moduleSummary": "{title}摘要",
   "hub.summaryUnavailable": "摘要暂不可用，可进入模块继续管理。",
   "hub.notSet": "未设置",
   "hub.none": "无",
-  "hub.available": "可用",
-  "hub.unavailable": "不可用",
   "hub.runningCount": "{count} 个运行中",
-  "hub.metric.tasks": "任务",
   "hub.metric.running": "运行中",
   "hub.metric.enabled": "已启用",
   "hub.metric.connected": "已连接",
@@ -23,9 +20,6 @@ const zhCN: Record<keyof typeof en, string> = {
   "hub.metric.activeRunners": "活跃 Runner",
 
   // Modules
-  "module.asr.title": "语音识别",
-  "module.asr.cardDescription": "管理本地语音识别、转写任务和语音资源。",
-  "module.asr.description": "管理本地语音识别、目录转写任务和语音资源。",
   "module.channels.title": "IM 渠道",
   "module.channels.cardDescription": "配置飞书、微信、目标、路由和定时任务。",
   "module.channels.description": "配置消息入口、目标、路由和定时任务。",
@@ -73,7 +67,6 @@ const zhCN: Record<keyof typeof en, string> = {
   "runs.source.weixin": "微信",
   "runs.source.api": "API",
   "runs.source.schedule": "定时任务",
-  "runs.source.asr": "语音识别",
 
   // AI skill assistant
   "skill.trigger": "Skill",

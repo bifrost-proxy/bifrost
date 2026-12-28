@@ -8,14 +8,11 @@ use clap_complete::generate;
 use std::io::IsTerminal;
 use std::path::Path;
 
-use crate::cli::{
-    self, AiCommands, AiVoiceCommands, CaptureCommands, Cli, Commands, ImportArgs, SyncCommands,
-    TrafficCommands,
-};
+use crate::cli::{self, CaptureCommands, Cli, Commands, ImportArgs, SyncCommands, TrafficCommands};
 use crate::commands::{
     self, check_and_print_update_notice, handle_account_command, handle_admin_command,
-    handle_ai_command, handle_app_command, handle_ca_command, handle_cli_proxy_command,
-    handle_config_command, handle_export_command, handle_group_command, handle_import_command,
+    handle_app_command, handle_ca_command, handle_cli_proxy_command, handle_config_command,
+    handle_export_command, handle_group_command, handle_import_command,
     handle_install_skill_with_options, handle_metrics_command, handle_port_command,
     handle_rule_command, handle_script_command, handle_sync_command, handle_system_proxy_command,
     handle_upgrade, handle_value_command, handle_whitelist_command, remote, run_restart,
@@ -222,14 +219,9 @@ fn handle_windows_upgrade_handoff_command(command: Commands) -> Result<(), Bifro
 fn command_uses_stdout_protocol(command: Option<&Commands>) -> bool {
     matches!(
         command,
-        Some(Commands::Ai {
-            action: AiCommands::Voice {
-                action: AiVoiceCommands::Worker { .. }
-            }
-        }) | Some(Commands::Agent {
+        Some(Commands::Agent {
             action: cli::AgentCommands::ExternalRunnerWorker,
-        }) | Some(Commands::AsrDiarizationWorker { .. })
-            | Some(Commands::AuxiliaryWorker { .. })
+        }) | Some(Commands::AuxiliaryWorker { .. })
             | Some(Commands::Mcp(_))
             | Some(Commands::Remote {
                 action: cli::RemoteCommands::Automation(
@@ -378,9 +370,6 @@ pub(crate) fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
             bifrost_admin::worker_runtime::run_auxiliary_worker(&kind, &admin_host, admin_port)
                 .map_err(BifrostError::Config)
         }
-        Some(Commands::AsrDiarizationWorker { request }) => {
-            bifrost_admin::run_asr_diarization_worker_stdio(&request).map_err(BifrostError::Config)
-        }
         Some(Commands::AppIconWorker { path, output }) => {
             bifrost_admin::run_app_icon_worker(&path, &output).map_err(BifrostError::Config)
         }
@@ -521,9 +510,6 @@ pub(crate) fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
         }
         Some(Commands::Value { action }) => handle_value_command(action),
         Some(Commands::Admin { action }) => handle_admin_command(action),
-        Some(Commands::Ai { action }) => {
-            handle_ai_command(action, "127.0.0.1", get_effective_port(cli.port))
-        }
         Some(Commands::KeepAwake { action }) => {
             commands::keepawake::handle_local(action, get_effective_port(cli.port))
         }
@@ -1329,25 +1315,6 @@ mod tests {
                 std::env::remove_var("BIFROST_DATA_DIR");
             },
         }
-    }
-
-    #[test]
-    fn voice_worker_forces_logs_away_from_stdout_protocol() {
-        let cli = Cli::parse_from([
-            "bifrost",
-            "--log-output",
-            "console",
-            "ai",
-            "voice",
-            "worker",
-            "--model",
-            "Qwen3-ASR-0.6B",
-            "--model-dir",
-            "/tmp/qwen3", // windows-pitfall-ok: parser-only CLI arg fixture, no filesystem I/O
-        ]);
-
-        assert!(command_uses_stdout_protocol(cli.command.as_ref()));
-        assert_eq!(effective_log_outputs(&cli), vec![LogOutput::File]);
     }
 
     #[test]

@@ -1,17 +1,14 @@
 const en = {
   // AI hub
   "hub.title": "AI Center",
-  "hub.description": "Manage speech, messaging channels, external agents, and run summaries.",
+  "hub.description": "Manage messaging channels, external agents, and run summaries.",
   "hub.refreshSummaries": "Refresh summaries",
   "hub.openModule": "Open {title}",
   "hub.moduleSummary": "{title} summary",
   "hub.summaryUnavailable": "Summary unavailable. Open the module to continue managing it.",
   "hub.notSet": "Not set",
   "hub.none": "None",
-  "hub.available": "Available",
-  "hub.unavailable": "Unavailable",
   "hub.runningCount": "{count} running",
-  "hub.metric.tasks": "Tasks",
   "hub.metric.running": "Running",
   "hub.metric.enabled": "Enabled",
   "hub.metric.connected": "Connected",
@@ -21,9 +18,6 @@ const en = {
   "hub.metric.activeRunners": "Active runners",
 
   // Modules
-  "module.asr.title": "ASR",
-  "module.asr.cardDescription": "Manage local speech recognition, transcription tasks, and speech resources.",
-  "module.asr.description": "Manage local speech recognition, directory transcription tasks, and speech resources.",
   "module.channels.title": "IM Channels",
   "module.channels.cardDescription": "Configure Feishu, Weixin, destinations, routing, and schedules.",
   "module.channels.description": "Configure messaging entry points, destinations, routing, and schedules.",
@@ -71,7 +65,6 @@ const en = {
   "runs.source.weixin": "Weixin",
   "runs.source.api": "API",
   "runs.source.schedule": "Schedule",
-  "runs.source.asr": "ASR",
 
   // AI skill assistant
   "skill.trigger": "Skill",

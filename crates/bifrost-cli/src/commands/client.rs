@@ -573,11 +573,10 @@ fn validate_client_command(command: &Commands) -> Result<()> {
         }
         Commands::SelfUpdate { .. }
         | Commands::WindowsUpgradeHandoff { .. }
-        | Commands::AsrDiarizationWorker { .. }
         | Commands::AppIconWorker { .. }
         | Commands::AuxiliaryWorker { .. } => Some("internal worker commands are local-only"),
         Commands::Setting { .. } => Some("Remote Invoke settings are not part of Client mode"),
-        Commands::Ai { .. } | Commands::Im { .. } | Commands::Agent { .. } => {
+        Commands::Im { .. } | Commands::Agent { .. } => {
             Some("this management surface has not been migrated to Client transport yet")
         }
     };
@@ -925,7 +924,6 @@ mod tests {
 
         for argv in [
             vec!["bifrost", "status", "--tui"],
-            vec!["bifrost", "ai", "--help"],
             vec!["bifrost", "im", "--help"],
             vec!["bifrost", "agent", "--help"],
         ] {

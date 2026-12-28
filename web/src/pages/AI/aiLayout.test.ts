@@ -10,7 +10,6 @@ function params(query = "") {
 
 describe("AI module routing", () => {
   it("maps legacy feature links to module detail pages", () => {
-    expect(resolveLegacyAiDestination(params("view=asr"))).toBe("/ai/asr");
     expect(
       resolveLegacyAiDestination(params("aiSection=im-gateway-routes")),
     ).toBe("/ai/channels");
@@ -37,42 +36,11 @@ describe("AI module routing", () => {
 });
 
 describe("legacy AI redirects", () => {
-  it.each(["view=asr", "aiSection=tools-asr"])(
-    "preserves ASR deep-link state for %s",
-    (entry) => {
-      const asrState = {
-        asrTab: "voice",
-        asrTask: "meeting task/1",
-        asrTaskTab: "daily-agent-records",
-        asrFile: "meeting/audio.wav",
-        asrDay: "2026-05-14",
-        asrDailyReport: "2026-05-14",
-        asrDailyAgent: "daily_report",
-        asrDailyAgentEdit: "custom_agent_2",
-      };
-      const query = params(entry);
-      for (const [key, value] of Object.entries(asrState))
-        query.set(key, value);
-      query.set("historyPath", "/tmp/private-history.jsonl");
-      query.set("session", "unrelated-session");
-      query.set("settings", "agent");
-      const redirect = resolveLegacyAiRedirect(query);
-      expect(redirect).not.toBeNull();
-      const url = new URL(redirect!, "http://localhost");
-      expect(url.pathname).toBe("/ai/asr");
-      expect(Object.fromEntries(url.searchParams)).toEqual(asrState);
-    },
-  );
-
-  it("keeps absent ASR state absent", () => {
-    expect(resolveLegacyAiRedirect(params("view=asr"))).toBe("/ai/asr");
-  });
-
   it("keeps removed chat details out of the summary-only run URL", () => {
     expect(
       resolveLegacyAiRedirect(
         params(
-          "view=chat&session=room%2Fone&historyPath=%2Ftmp%2Fsecret.jsonl&asrTask=other",
+          "view=chat&session=room%2Fone&historyPath=%2Ftmp%2Fsecret.jsonl",
         ),
       ),
     ).toBe("/ai/runs?q=room%2Fone");
@@ -81,13 +49,13 @@ describe("legacy AI redirects", () => {
     ).toBe("/ai/runs");
   });
 
-  it("does not forward ASR state to unrelated modules", () => {
-    expect(resolveLegacyAiRedirect(params("view=im&asrTab=voice"))).toBe(
+  it("drops unrelated parameters during redirects", () => {
+    expect(resolveLegacyAiRedirect(params("view=im&filter=other"))).toBe(
       "/ai/channels",
     );
-    expect(
-      resolveLegacyAiRedirect(params("settings=agent&asrTask=task-1")),
-    ).toBe("/ai/agents");
+    expect(resolveLegacyAiRedirect(params("settings=agent&filter=other"))).toBe(
+      "/ai/agents",
+    );
     expect(resolveLegacyAiRedirect(params())).toBeNull();
   });
 });

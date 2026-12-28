@@ -40,7 +40,6 @@ pub(crate) fn truncate_utf8_bytes(value: &str, max_bytes: usize) -> String {
 pub enum WorkerKind {
     ExternalCli,
     Browser,
-    Asr,
     ImGateway,
     RemoteInvoke,
     RemoteExecution,
@@ -51,7 +50,6 @@ impl WorkerKind {
         match self {
             Self::ExternalCli => "external_cli",
             Self::Browser => "browser",
-            Self::Asr => "asr",
             Self::ImGateway => "im_gateway",
             Self::RemoteInvoke => "remote_invoke",
             Self::RemoteExecution => "remote_execution",
@@ -61,7 +59,6 @@ impl WorkerKind {
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().replace('-', "_").as_str() {
             "external_cli" => Some(Self::ExternalCli),
-            "asr" => Some(Self::Asr),
             "im_gateway" => Some(Self::ImGateway),
             "remote_invoke" => Some(Self::RemoteInvoke),
             "remote_execution" => Some(Self::RemoteExecution),
@@ -504,7 +501,6 @@ mod tests {
     fn every_worker_kind_has_a_stable_round_trip_name() {
         for kind in [
             WorkerKind::ExternalCli,
-            WorkerKind::Asr,
             WorkerKind::ImGateway,
             WorkerKind::RemoteInvoke,
             WorkerKind::RemoteExecution,

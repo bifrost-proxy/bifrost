@@ -104,9 +104,6 @@ test-windows-tray:
         key: test-windows
         save-if: ${{ false }}          # <-- 仅 restore
     - name: Run Windows unit tests
-      # This intentionally verifies Windows can compile/test the workspace
-      # without ASR native runtime assets; bifrost-asr full local engines are
-      # target-gated to macOS aarch64 and must stay unavailable here.
       shell: bash
       run: |
         cargo test --workspace --all-features --target x86_64-pc-windows-msvc -- --skip test_https_interception_websocket_applies_request_and_response_header_rules
@@ -117,7 +114,6 @@ test-windows-tray:
 
 - `save-if: ${{ false }}`：Windows 上 rust-cache 的 tar/zstd 保存阶段会因权限锁 / 时长超时红灯。仅 restore 命中缓存加速，不再落盘。
 - 两条 cargo test 命令覆盖所有 workspace crate；WebSocket header 用例强制 `--test-threads=1`。
-- 注释明确 `bifrost-asr` 的 `full-local-asr` feature 只在 macOS aarch64 启用，Windows 不构建 ASR native runtime——避免有人误增 dependency。
 
 ### 平台专用改动落点
 

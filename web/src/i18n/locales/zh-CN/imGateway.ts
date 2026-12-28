@@ -271,7 +271,7 @@ const zhCN: Record<keyof typeof en, string> = {
   "externalCli.saveRunnerFailed": "保存运行器失败",
   "externalCli.testCompleted": "运行器测试完成",
   "externalCli.testFailed": "运行器测试失败",
-  "externalCli.description": "管理 Agent 对话、IM 连接、定时任务和 ASR Daily Agent 使用的外部运行器。工作目录优先继承 IM 连接的 Agent 设置，其次为全局 Agent 设置。",
+  "externalCli.description": "管理 Agent 对话、IM 连接和定时任务使用的外部运行器。工作目录优先继承 IM 连接的 Agent 设置，其次为全局 Agent 设置。",
   "externalCli.runners": "运行器",
   "externalCli.autoSaving": "自动保存中...",
   "externalCli.saveStateFailed": "保存失败",

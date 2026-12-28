@@ -338,7 +338,6 @@ test("mobile route sweep keeps shared navigation above the safe area and standal
     "policy",
     "remote-invoke",
     "ai",
-    "ai/asr",
     "ai/channels",
     "ai/agents",
     "ai/runs",

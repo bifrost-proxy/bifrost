@@ -4,8 +4,6 @@ pub mod agent;
 mod agent_manager;
 pub(crate) mod agent_schedule;
 mod app;
-mod asr;
-mod asr_tui;
 mod bifrost_file;
 mod ca;
 mod caller_stream_frame;
@@ -46,8 +44,6 @@ mod update_check;
 mod upgrade;
 mod upgrade_background;
 mod value;
-mod voice;
-mod voice_wake_worker;
 mod whitelist;
 
 #[cfg(test)]
@@ -62,7 +58,6 @@ use tracing::debug;
 pub use account::handle_account_command;
 pub use admin::*;
 pub use app::handle_app_command;
-pub use asr::handle_ai_command;
 pub use ca::*;
 pub use capture::{parse_duration, run_capture_wait, CaptureOutputFormat, CaptureWaitOptions};
 pub use cli_proxy::handle_cli_proxy_command;

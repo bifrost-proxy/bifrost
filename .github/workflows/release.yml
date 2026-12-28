@@ -445,26 +445,6 @@ jobs:
         with:
           shared-key: rust-${{ matrix.target }}
 
-      - name: Cache sherpa-onnx archive
-        # Local ASR native assets are distributed only for the supported
-        # Apple Silicon macOS CLI target. Windows/Linux release packages must
-        # not fetch or bundle sherpa/qwen ASR runtime artifacts.
-        if: matrix.target == 'aarch64-apple-darwin'
-        uses: actions/cache@v4
-        with:
-          path: .ci-cache/sherpa-onnx
-          key: sherpa-onnx-${{ hashFiles('Cargo.lock') }}-${{ matrix.target }}
-          restore-keys: |
-            sherpa-onnx-${{ hashFiles('Cargo.lock') }}-
-            sherpa-onnx-
-
-      - name: Prepare sherpa-onnx archive
-        # Keep ASR packaging gated to macOS aarch64. Unsupported targets expose
-        # only bifrost-asr core metadata/capability code.
-        if: matrix.target == 'aarch64-apple-darwin'
-        shell: bash
-        run: bash scripts/ci/prepare-sherpa-onnx-archive.sh ${{ matrix.target }} static --stage-link-dir
-
       - name: Build (native)
         if: ${{ !matrix.cross }}
         env:

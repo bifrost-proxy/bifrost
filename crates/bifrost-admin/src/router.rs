@@ -11,7 +11,6 @@ use tracing::debug;
 use crate::cors::apply_cors_headers;
 use crate::handlers::{
     app_icon::handle_app_icon,
-    asr::handle_asr,
     audit::handle_audit,
     auth::{extract_admin_session_cookie, extract_bearer_token, handle_auth},
     bifrost_file::handle_bifrost_file,
@@ -41,7 +40,6 @@ use crate::handlers::{
     rules::{handle_rules, share_env_exit_page},
     scripts::handle_scripts_request,
     search::handle_search,
-    speech::handle_speech,
     swagger,
     sync::{handle_sync, handle_sync_public},
     syntax::handle_syntax,
@@ -50,7 +48,6 @@ use crate::handlers::{
     trust_probe::{handle_trust_probe_api, handle_trust_probe_public},
     user::handle_user,
     values::handle_values,
-    voice::handle_voice,
     websocket::handle_websocket_upgrade,
     whitelist::handle_whitelist_request,
     worker_jobs::handle_worker_jobs,
@@ -63,16 +60,6 @@ use crate::static_files::serve_static_file;
 use crate::{is_remote_access_enabled, validate_admin_jwt, ADMIN_PATH_PREFIX};
 
 const CSRF_HEADER_NAME: &str = "x-bifrost-csrf";
-
-fn parse_query(query: &str) -> std::collections::HashMap<String, String> {
-    serde_urlencoded::from_str(query).unwrap_or_default()
-}
-
-fn query_token(query: Option<&str>) -> Option<String> {
-    query
-        .and_then(|query| parse_query(query).remove("token"))
-        .filter(|token| !token.trim().is_empty())
-}
 
 fn restricted_device_policy_path(path: &str) -> bool {
     matches!(
@@ -108,20 +95,6 @@ fn apply_local_devices_cors<B>(
         headers.insert("Access-Control-Allow-Origin", value);
         headers.insert("Vary", HeaderValue::from_static("Origin"));
     }
-}
-
-fn should_activate_asr_scheduler(admin_path: &str) -> bool {
-    admin_path == "/api/asr/external-volumes"
-        || path_is_or_below(admin_path, "/api/asr/tasks")
-        || path_is_or_below(admin_path, "/api/asr/diarization")
-        || path_is_or_below(admin_path, "/api/asr/speaker-profiles")
-}
-
-fn path_is_or_below(path: &str, root: &str) -> bool {
-    path == root
-        || path
-            .strip_prefix(root)
-            .is_some_and(|suffix| suffix.starts_with('/'))
 }
 
 fn apply_share_env_exit_cors(resp: &mut Response<BoxBody>, origin: Option<&str>) {
@@ -336,14 +309,6 @@ impl AdminRouter {
             );
         }
 
-        // ASR is deliberately lazy: ordinary admin polling after a fresh
-        // install must not recover tasks, start watchers, or prepare model
-        // assets. Activation also belongs after auth/write checks so rejected
-        // requests cannot initialize the subsystem.
-        if should_activate_asr_scheduler(path) {
-            crate::handlers::asr_jobs::ensure_scheduler_started().await;
-        }
-
         if path == "/api/security/csrf" {
             return match req.method() {
                 &Method::GET => json_response(&CsrfResponse {
@@ -374,13 +339,7 @@ impl AdminRouter {
             return handle_audit(req, path).await;
         }
 
-        if path.starts_with("/api/asr") {
-            handle_asr(req, path).await
-        } else if path.starts_with("/api/speech") {
-            handle_speech(req, path).await
-        } else if path.starts_with("/api/voice") {
-            handle_voice(req, state, path).await
-        } else if path.starts_with("/api/breakpoint") {
+        if path.starts_with("/api/breakpoint") {
             handle_breakpoint(req, state, push_manager.clone(), path).await
         } else if path.starts_with("/api/capture") {
             handle_capture(req, state, push_manager.clone(), path).await
@@ -577,16 +536,7 @@ impl AdminRouter {
             return None;
         }
 
-        let query_token = if path == "/api/asr/transcribe-ws" || path == "/api/voice/listen-ws" {
-            query_token(req.uri().query())
-        } else {
-            None
-        };
-        let tokens = [
-            extract_bearer_token(req),
-            extract_admin_session_cookie(req),
-            query_token,
-        ];
+        let tokens = [extract_bearer_token(req), extract_admin_session_cookie(req)];
         if tokens.iter().all(Option::is_none) {
             return Some(error_response(
                 StatusCode::UNAUTHORIZED,

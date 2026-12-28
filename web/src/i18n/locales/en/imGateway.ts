@@ -269,7 +269,7 @@ const en = {
   "externalCli.saveRunnerFailed": "Failed to save runner",
   "externalCli.testCompleted": "Runner test completed",
   "externalCli.testFailed": "Runner test failed",
-  "externalCli.description": "Manage external runners used by Agent Chat, IM providers, schedules, and ASR Daily Agent. Working directory is inherited from IM Provider Agent settings, then global Agent settings.",
+  "externalCli.description": "Manage external runners used by Agent Chat, IM providers, and schedules. Working directory is inherited from IM Provider Agent settings, then global Agent settings.",
   "externalCli.runners": "Runners",
   "externalCli.autoSaving": "Auto-saving...",
   "externalCli.saveStateFailed": "Save failed",

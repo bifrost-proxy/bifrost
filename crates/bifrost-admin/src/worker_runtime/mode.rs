@@ -19,7 +19,6 @@ pub const fn execution_mode_env(kind: WorkerKind) -> &'static str {
     match kind {
         WorkerKind::ExternalCli => "BIFROST_EXTERNAL_CLI_EXECUTION_MODE",
         WorkerKind::Browser => "BIFROST_BROWSER_EXECUTION_MODE",
-        WorkerKind::Asr => "BIFROST_ASR_EXECUTION_MODE",
         WorkerKind::ImGateway => "BIFROST_IM_GATEWAY_EXECUTION_MODE",
         WorkerKind::RemoteInvoke => "BIFROST_REMOTE_INVOKE_EXECUTION_MODE",
         WorkerKind::RemoteExecution => "BIFROST_REMOTE_EXECUTION_MODE",
@@ -87,7 +86,6 @@ mod tests {
                 "BIFROST_EXTERNAL_CLI_EXECUTION_MODE",
             ),
             (WorkerKind::Browser, "BIFROST_BROWSER_EXECUTION_MODE"),
-            (WorkerKind::Asr, "BIFROST_ASR_EXECUTION_MODE"),
             (WorkerKind::ImGateway, "BIFROST_IM_GATEWAY_EXECUTION_MODE"),
             (
                 WorkerKind::RemoteInvoke,

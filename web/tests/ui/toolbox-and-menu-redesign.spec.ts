@@ -442,7 +442,7 @@ test("6-tab sidebar, Toolbox hub with ion hover, Observe views, and slim 5-tab S
   await expect(notifyBtn).toBeVisible();
   await expect(notifyBtn).toContainText("3");
 
-  // Toolbox groups and 9 cards
+  // Toolbox groups and 8 cards
   await expect(page.getByTestId("toolbox-group-proxy-debug")).toBeVisible();
   await expect(page.getByTestId("toolbox-group-remote-ai")).toBeVisible();
   for (const id of [
@@ -454,7 +454,6 @@ test("6-tab sidebar, Toolbox hub with ion hover, Observe views, and slim 5-tab S
     "remote-invoke",
     "automation",
     "ai",
-    "asr",
   ]) {
     await expect(page.getByTestId(`toolbox-card-${id}`)).toBeVisible();
   }

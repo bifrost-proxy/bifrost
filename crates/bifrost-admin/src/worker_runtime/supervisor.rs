@@ -410,7 +410,7 @@ mod tests {
 
     #[test]
     fn expired_failures_backoff_and_circuit_are_pruned_together() {
-        let mut record = WorkerRecord::new(WorkerKind::Asr);
+        let mut record = WorkerRecord::new(WorkerKind::RemoteInvoke);
         record.failures.push_back(1);
         record.backoff_until_ms = Some(2);
         record.circuit_open_until_ms = Some(3);
@@ -426,7 +426,7 @@ mod tests {
         let supervisor = WorkerSupervisor::new();
         let missing = WorkerSpawnSpec::new(
             "missing-worker",
-            WorkerKind::Asr,
+            WorkerKind::RemoteInvoke,
             "/definitely/missing/bifrost-worker",
             Vec::new(),
         );
@@ -434,8 +434,11 @@ mod tests {
         assert!(supervisor.reset_circuit("missing-worker").await);
 
         let tail = "sleep 5";
-        let mut spec =
-            super::super::test_shell_worker_spec("unhealthy-replacement", WorkerKind::Asr, tail);
+        let mut spec = super::super::test_shell_worker_spec(
+            "unhealthy-replacement",
+            WorkerKind::RemoteInvoke,
+            tail,
+        );
         spec.heartbeat_timeout = Duration::from_millis(20);
         let worker = supervisor.get_or_start(spec.clone()).await.unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {

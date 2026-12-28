@@ -21,63 +21,6 @@ fn resource_pressure_guard_targets_heavy_admin_surfaces_only() {
         (Method::GET, "/api/replay/groups"),
         (Method::GET, "/api/scripts"),
         (Method::POST, "/api/scripts/test"),
-        (Method::GET, "/api/asr/capabilities"),
-        (Method::GET, "/api/asr/status"),
-        (Method::GET, "/api/asr/init-stream"),
-        (Method::GET, "/api/asr/moss/init-stream"),
-        (Method::GET, "/api/asr/diarization/init-stream"),
-        (Method::POST, "/api/asr/service/start"),
-        (Method::POST, "/api/asr/offline-jobs"),
-        (Method::POST, "/api/asr/transcribe-stream"),
-        (Method::GET, "/api/asr/tasks"),
-        (Method::GET, "/api/asr/tasks/task"),
-        (Method::GET, "/api/asr/tasks/task/watch"),
-        (Method::GET, "/api/asr/tasks/task/files/file/source"),
-        (Method::GET, "/api/asr/tasks/task/daily-agent"),
-        (Method::GET, "/api/asr/tasks/task/daily-agent/runs"),
-        (Method::GET, "/api/asr/jobs"),
-        (Method::GET, "/api/asr/models"),
-        (Method::GET, "/api/asr/speaker-profiles"),
-        (Method::POST, "/api/asr/tasks"),
-        (Method::PATCH, "/api/asr/tasks/task"),
-        (Method::DELETE, "/api/asr/tasks/task"),
-        (Method::POST, "/api/asr/tasks/task/pause"),
-        (Method::POST, "/api/asr/tasks/task/cleanup-source-audio"),
-        (Method::POST, "/api/asr/tasks/task/files/file/labels"),
-        (Method::POST, "/api/asr/tasks/task/run"),
-        (Method::POST, "/api/asr/tasks/task/resume"),
-        (Method::POST, "/api/asr/tasks/task/retry-failed-chunks"),
-        (Method::POST, "/api/asr/tasks/task/retry-failed-files"),
-        (Method::POST, "/api/asr/tasks/task/compress-source-audio"),
-        (Method::POST, "/api/asr/service/stop"),
-        (Method::POST, "/api/asr/speaker-profiles"),
-        (Method::POST, "/api/asr/speaker-profiles/assisted-sessions"),
-        (
-            Method::POST,
-            "/api/asr/speaker-profiles/enrollment-sessions",
-        ),
-        (Method::GET, "/api/speech/pipelines/status"),
-        (Method::GET, "/api/speech/pipelines"),
-        (Method::GET, "/api/speech/resources"),
-        (Method::GET, "/api/speech/decision"),
-        (Method::GET, "/api/voice/sources"),
-        (Method::GET, "/api/voice/status"),
-        (Method::GET, "/api/voice/vocabulary"),
-        (Method::PUT, "/api/voice/vocabulary"),
-        (Method::GET, "/api/voice/listen-ws"),
-        (Method::POST, "/api/voice/sessions"),
-        (Method::POST, "/api/voice/wake/kws/init"),
-        (Method::POST, "/api/voice/wake/listener/start"),
-        (Method::GET, "/api/voice/wake/status"),
-        (Method::GET, "/api/voice/wake/kws/status"),
-        (Method::GET, "/api/voice/wake/profiles"),
-        (Method::POST, "/api/voice/wake/profiles"),
-        (Method::GET, "/api/voice/wake/bindings"),
-        (Method::POST, "/api/voice/wake/bindings"),
-        (Method::POST, "/api/voice/wake/trigger"),
-        (Method::POST, "/api/voice/wake/listener/progress"),
-        (Method::POST, "/api/voice/wake/listener/stop"),
-        (Method::GET, "/api/voice/wake/events"),
         (Method::PUT, "/api/scripts/request/example"),
         (Method::DELETE, "/api/scripts/request/example"),
         (Method::POST, "/api/scripts/rename/request/example"),
@@ -170,34 +113,6 @@ async fn critical_pressure_rejects_heavy_admin_route_but_preserves_replay() {
             .expect("request worker job list");
     assert_eq!(worker_jobs_response.status(), reqwest::StatusCode::OK);
     drop(worker_jobs_response);
-
-    let previous_scheduler_state =
-        crate::handlers::asr_jobs::set_scheduler_started_for_test(false).await;
-    for path in [
-        "/api/asr/capabilities",
-        "/api/asr/status",
-        "/api/asr/moss/status",
-        "/api/asr/diarization/status",
-        "/api/asr/tasks",
-        "/api/asr/external-volumes",
-        "/api/asr/speaker-profiles",
-        "/api/speech/pipelines/status",
-        "/api/voice/wake/status",
-        "/api/voice/wake/profiles",
-        "/api/voice/wake/bindings",
-        "/api/voice/wake/events",
-    ] {
-        let response = reqwest::get(format!("http://{addr}{ADMIN_PATH_PREFIX}{path}"))
-            .await
-            .expect("request lightweight AI control-plane route");
-        assert_eq!(response.status(), reqwest::StatusCode::OK, "{path}");
-    }
-    let scheduler_started = crate::handlers::asr_jobs::set_scheduler_started_for_test(false).await;
-    assert!(
-        scheduler_started,
-        "Parent pressure must not prevent the ASR scheduler from starting"
-    );
-    crate::handlers::asr_jobs::set_scheduler_started_for_test(previous_scheduler_state).await;
 
     server.abort();
     let _ = server.await;
@@ -329,82 +244,6 @@ fn test_admin_page_frame_protection_skips_non_html() {
 
     assert!(resp.headers().get("X-Frame-Options").is_none());
     assert!(resp.headers().get("Content-Security-Policy").is_none());
-}
-
-#[test]
-fn asr_scheduler_activation_requires_asr_task_workflow() {
-    for path in [
-        "/api/system/overview",
-        "/api/proxy/address",
-        "/api/asr/capabilities",
-        "/api/asr/status",
-        "/api/asr/moss/status",
-        "/api/asr/init-stream",
-        "/api/asr/service/start",
-        "/api/asr/tasksmith",
-        "/api/asr/diarization-preview",
-        "/api/asr/speaker-profiles-backup",
-    ] {
-        assert!(
-            !should_activate_asr_scheduler(path),
-            "read-only or unrelated path must not activate ASR tasks: {path}"
-        );
-    }
-
-    for path in [
-        "/api/asr/tasks",
-        "/api/asr/tasks/task-1",
-        "/api/asr/tasks/-/watch",
-        "/api/asr/external-volumes",
-        "/api/asr/diarization/status",
-        "/api/asr/speaker-profiles",
-    ] {
-        assert!(
-            should_activate_asr_scheduler(path),
-            "ASR task workflow should activate its scheduler: {path}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn authenticated_asr_task_route_reaches_lazy_scheduler_activation() {
-    use hyper::server::conn::http1;
-    use hyper::service::service_fn;
-    use hyper_util::rt::TokioIo;
-    use tokio::net::TcpListener;
-
-    let harness = TestAdminState::builder().build();
-    let state = harness.state();
-    let previous = crate::handlers::asr_jobs::set_scheduler_started_for_test(true).await;
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind router test listener");
-    let addr = listener.local_addr().expect("router test listener addr");
-
-    let server = tokio::spawn(async move {
-        let (stream, peer_addr) = listener.accept().await.expect("accept router request");
-        let io = TokioIo::new(stream);
-        let service = service_fn(move |req: Request<Incoming>| {
-            let state = state.clone();
-            async move {
-                Ok::<_, hyper::Error>(AdminRouter::handle(req, state, None, Some(peer_addr)).await)
-            }
-        });
-        http1::Builder::new()
-            .serve_connection(io, service)
-            .await
-            .expect("serve router request");
-    });
-
-    let response = reqwest::get(format!(
-        "http://{addr}{ADMIN_PATH_PREFIX}/api/asr/tasks/missing-task"
-    ))
-    .await
-    .expect("request ASR task route");
-    assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
-
-    server.abort();
-    crate::handlers::asr_jobs::set_scheduler_started_for_test(previous).await;
 }
 
 #[test]
@@ -657,29 +496,14 @@ fn test_check_api_auth_allows_loopback_when_remote_disabled() {
 }
 
 #[test]
-fn test_check_api_auth_accepts_query_token_for_browser_websocket() {
-    let (state, _tmp) = new_state_remote_enabled();
-    let (token, _) = crate::admin_auth::issue_admin_jwt(&state, "admin").expect("issue jwt");
-    let req = Request::builder()
-        .uri(format!("/_bifrost/api/asr/transcribe-ws?token={token}"))
-        .body(())
-        .unwrap();
-    let resp = AdminRouter::check_api_auth(&req, &state, "/api/asr/transcribe-ws", remote_peer());
-    assert!(
-        resp.is_none(),
-        "browser WebSocket should authenticate with query token"
-    );
-}
-
-#[test]
 fn test_check_api_auth_rejects_query_token_for_regular_api() {
     let (state, _tmp) = new_state_remote_enabled();
     let (token, _) = crate::admin_auth::issue_admin_jwt(&state, "admin").expect("issue jwt");
     let req = Request::builder()
-        .uri(format!("/_bifrost/api/asr/status?token={token}"))
+        .uri(format!("/_bifrost/api/system/status?token={token}"))
         .body(())
         .unwrap();
-    let resp = AdminRouter::check_api_auth(&req, &state, "/api/asr/status", remote_peer())
+    let resp = AdminRouter::check_api_auth(&req, &state, "/api/system/status", remote_peer())
         .expect("regular API should still require Authorization header");
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 }
@@ -701,8 +525,6 @@ fn test_check_api_auth_accepts_session_cookie_for_all_browser_connection_types()
         "/api/traffic/record-id/sse/stream",
         "/api/devtools/sessions/session-id/ws",
         "/api/replay/execute/ws",
-        "/api/asr/transcribe-ws",
-        "/api/voice/listen-ws",
     ] {
         let req = Request::builder()
             .uri(format!("/_bifrost{path}"))

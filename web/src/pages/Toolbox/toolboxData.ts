@@ -10,8 +10,7 @@ export type ToolboxToolId =
   | "policy"
   | "remote-invoke"
   | "automation"
-  | "ai"
-  | "asr";
+  | "ai";
 
 export interface ToolboxToolItem {
   id: ToolboxToolId;
@@ -125,14 +124,6 @@ export const TOOLBOX_GROUPS: ToolboxGroup[] = [
         tag: "AI",
         accent: "teal",
         subTags: ["Manager", "IM", "Agents"],
-      },
-      {
-        id: "asr",
-        to: "/ai/asr",
-        titleKey: "toolbox.tool.asr.title",
-        descriptionKey: "toolbox.tool.asr.description",
-        tag: "ASR",
-        accent: "amber",
       },
     ],
   },

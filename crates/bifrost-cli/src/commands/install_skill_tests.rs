@@ -42,7 +42,7 @@ fn embedded_skill_manifest_includes_unified_and_dedicated_automation_skills() {
         ("bifrost", "SKILL.md"),
         ("bifrost", "references/proxy-and-rules.md"),
         ("bifrost", "references/traffic-and-replay.md"),
-        ("bifrost", "references/im-agent-voice.md"),
+        ("bifrost", "references/im-agent.md"),
         ("bifrost", "references/remote-invoke.md"),
         ("bifrost", "references/remote-automation.md"),
         ("bifrost-browser-use", "SKILL.md"),
@@ -355,7 +355,7 @@ fn install_skill_releases_all_three_skills_prunes_stale_cleans_legacy_and_regist
     for rel in [
         "references/proxy-and-rules.md",
         "references/traffic-and-replay.md",
-        "references/im-agent-voice.md",
+        "references/im-agent.md",
         "references/remote-invoke.md",
         "references/remote-automation.md",
     ] {

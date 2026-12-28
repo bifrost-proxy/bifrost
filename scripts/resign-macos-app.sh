@@ -39,6 +39,23 @@ sign_executables_in_dir() {
   fi
 
   while IFS= read -r -d '' file; do
+    # Strip before the final signature. Keep scripts and other resources intact.
+    if [[ "$(file -b "$file")" == *Mach-O* ]]; then
+      strip "$file"
+      # A release binary still needs its dynamic symbols. An unstripped Rust
+      # executable can carry tens of MiB of private names in LC_SYMTAB.
+      local strings
+      strings="$(otool -l "$file" | awk '
+        $1 == "cmd" { symtab = ($2 == "LC_SYMTAB") }
+        symtab && $1 == "strsize" { if ($2 > max) max = $2; found = 1 }
+        END { if (!found) exit 1; print max + 0 }
+      ')"
+      if (( strings > 4 * 1024 * 1024 )); then
+        echo "Oversized Mach-O string table after strip ($strings bytes): $file" >&2
+        return 1
+      fi
+      echo "Stripped $file (string table: $strings bytes)"
+    fi
     codesign "${sign_args[@]}" "${file}"
   done < <(find "${dir}" -type f -perm -111 -print0)
 }

@@ -37,15 +37,15 @@ async fn auxiliary_worker_shell_e2e_runs_against_the_instrumented_binary() {
     );
 }
 
-fn asr_worker_spec(key: &str, data_dir: &std::path::Path) -> WorkerSpawnSpec {
+fn im_gateway_worker_spec(key: &str, data_dir: &std::path::Path) -> WorkerSpawnSpec {
     let mut spec = WorkerSpawnSpec::new(
         key,
-        WorkerKind::Asr,
+        WorkerKind::ImGateway,
         env!("CARGO_BIN_EXE_bifrost"),
         vec![
             "auxiliary-worker".to_string(),
             "--kind".to_string(),
-            "asr".to_string(),
+            "im_gateway".to_string(),
             "--data-dir".to_string(),
             data_dir.display().to_string(),
             "--admin-host".to_string(),
@@ -57,46 +57,46 @@ fn asr_worker_spec(key: &str, data_dir: &std::path::Path) -> WorkerSpawnSpec {
     spec.startup_timeout = Duration::from_secs(15);
     spec.request_timeout = Duration::from_secs(5);
     spec.heartbeat_timeout = Duration::from_secs(30);
-    spec.stderr_path = Some(data_dir.join("asr-worker.stderr.log"));
+    spec.stderr_path = Some(data_dir.join("im_gateway-worker.stderr.log"));
     spec
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn managed_asr_worker_starts_handles_request_and_shuts_down() {
+async fn managed_im_gateway_worker_starts_handles_request_and_shuts_down() {
     let temp = tempfile::tempdir().expect("create worker test data dir");
-    let spec = asr_worker_spec("test:asr-worker", temp.path());
+    let spec = im_gateway_worker_spec("test:im_gateway-worker", temp.path());
 
     let worker = ManagedWorker::spawn(spec)
         .await
-        .expect("start real ASR worker process");
-    assert_eq!(worker.kind(), WorkerKind::Asr);
+        .expect("start real IM Gateway worker process");
+    assert_eq!(worker.kind(), WorkerKind::ImGateway);
     assert_eq!(worker.state(), WorkerLifecycleState::Ready);
     assert!(worker.pid().is_some());
     assert!(!worker.instance_id().is_empty());
     assert!(worker.is_healthy().await);
     let snapshot = worker.snapshot(2, Some(10), Some(20));
-    assert_eq!(snapshot.key, "test:asr-worker");
+    assert_eq!(snapshot.key, "test:im_gateway-worker");
     assert_eq!(snapshot.restart_count, 2);
     assert_eq!(snapshot.backoff_until_ms, Some(10));
     assert_eq!(snapshot.circuit_open_until_ms, Some(20));
 
     let error = worker
         .request(
-            "asr.unsupported_test_operation",
+            "im_gateway.unsupported_test_operation",
             serde_json::json!({}),
             Some(Duration::from_secs(5)),
         )
         .await
         .expect_err("unsupported operation should be returned by the worker");
     assert!(
-        error.contains("unsupported ASR worker operation"),
+        error.contains("unsupported IM Gateway worker operation"),
         "{error}"
     );
 
     worker
         .shutdown(Duration::from_secs(5))
         .await
-        .expect("shutdown real ASR worker process");
+        .expect("shutdown real IM Gateway worker process");
     assert_eq!(worker.state(), WorkerLifecycleState::Stopped);
     worker
         .shutdown(Duration::ZERO)
@@ -104,7 +104,7 @@ async fn managed_asr_worker_starts_handles_request_and_shuts_down() {
         .expect("repeated shutdown is idempotent");
     assert!(worker
         .request(
-            "asr.unsupported_test_operation",
+            "im_gateway.unsupported_test_operation",
             serde_json::json!({}),
             Some(Duration::from_millis(50)),
         )
@@ -383,7 +383,7 @@ async fn managed_im_gateway_worker_owns_runtime_state_and_provider_failures() {
 async fn supervisor_manages_real_worker_lifecycle_and_rejects_bad_handshake() {
     let temp = tempfile::tempdir().expect("create supervisor test data dir");
     let supervisor = WorkerSupervisor::new();
-    let spec = asr_worker_spec("test:supervised-asr", temp.path());
+    let spec = im_gateway_worker_spec("test:supervised-im_gateway", temp.path());
 
     assert!(supervisor.get("missing").await.is_none());
     assert!(!supervisor.stop("missing", Duration::ZERO).await);
@@ -394,7 +394,7 @@ async fn supervisor_manages_real_worker_lifecycle_and_rejects_bad_handshake() {
     let first = supervisor
         .get_or_start(spec.clone())
         .await
-        .expect("start supervised ASR worker");
+        .expect("start supervised IM Gateway worker");
     let reused = supervisor
         .get_or_start(spec.clone())
         .await
@@ -402,7 +402,7 @@ async fn supervisor_manages_real_worker_lifecycle_and_rejects_bad_handshake() {
     assert!(std::sync::Arc::ptr_eq(&first, &reused));
     assert!(std::sync::Arc::ptr_eq(
         &first,
-        &supervisor.get("test:supervised-asr").await.unwrap()
+        &supervisor.get("test:supervised-im_gateway").await.unwrap()
     ));
     let snapshots = supervisor.snapshots().await;
     assert_eq!(snapshots.len(), 1);
@@ -410,51 +410,58 @@ async fn supervisor_manages_real_worker_lifecycle_and_rejects_bad_handshake() {
 
     assert!(
         supervisor
-            .stop("test:supervised-asr", Duration::from_secs(5))
+            .stop("test:supervised-im_gateway", Duration::from_secs(5))
             .await
     );
-    assert!(!supervisor.stop("test:supervised-asr", Duration::ZERO).await);
-    assert!(supervisor.get("test:supervised-asr").await.is_none());
+    assert!(
+        !supervisor
+            .stop("test:supervised-im_gateway", Duration::ZERO)
+            .await
+    );
+    assert!(supervisor.get("test:supervised-im_gateway").await.is_none());
     assert_eq!(
         supervisor.snapshots().await[0].state,
         WorkerLifecycleState::Stopped
     );
 
     let restarted = supervisor
-        .restart_key("test:supervised-asr")
+        .restart_key("test:supervised-im_gateway")
         .await
         .expect("restart registered worker");
     assert!(restarted.is_healthy().await);
-    assert_eq!(supervisor.reset_circuit_kind(WorkerKind::Asr).await, 1);
+    assert_eq!(
+        supervisor.reset_circuit_kind(WorkerKind::ImGateway).await,
+        1
+    );
     assert_eq!(
         supervisor
-            .suspend_kind(WorkerKind::Asr, Duration::from_secs(5))
+            .suspend_kind(WorkerKind::ImGateway, Duration::from_secs(5))
             .await,
         1
     );
-    assert!(supervisor.is_kind_suspended(WorkerKind::Asr));
+    assert!(supervisor.is_kind_suspended(WorkerKind::ImGateway));
     assert!(supervisor.get_or_start(spec.clone()).await.is_err());
-    let started = supervisor.start_kind(WorkerKind::Asr).await;
+    let started = supervisor.start_kind(WorkerKind::ImGateway).await;
     assert_eq!(started.len(), 1);
     assert!(started[0].1.is_ok());
-    assert!(!supervisor.is_kind_suspended(WorkerKind::Asr));
-    let restarted = supervisor.restart_kind(WorkerKind::Asr).await;
+    assert!(!supervisor.is_kind_suspended(WorkerKind::ImGateway));
+    let restarted = supervisor.restart_kind(WorkerKind::ImGateway).await;
     assert_eq!(restarted.len(), 1);
     assert!(restarted[0].1.is_ok());
     assert_eq!(
         supervisor
-            .stop_kind(WorkerKind::Asr, Duration::from_secs(5))
+            .stop_kind(WorkerKind::ImGateway, Duration::from_secs(5))
             .await,
         1
     );
     assert!(
         supervisor
-            .unregister("test:supervised-asr", Duration::ZERO)
+            .unregister("test:supervised-im_gateway", Duration::ZERO)
             .await
     );
     assert!(supervisor.snapshots().await.is_empty());
 
-    let mut bad_spec = asr_worker_spec("test:bad-handshake", temp.path());
+    let mut bad_spec = im_gateway_worker_spec("test:bad-handshake", temp.path());
     bad_spec.kind = WorkerKind::Browser;
     let error = match ManagedWorker::spawn(bad_spec).await {
         Ok(worker) => {

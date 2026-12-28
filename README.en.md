@@ -79,10 +79,6 @@ For direct browser access, configure the [dedicated HTTPS admin port](docs-en/cl
 bifrost install-skill -y
 ```
 
-ASR Daily Agent can fan out daily reports into independent questions using explicitly configured Codex, Traex, Claude Code or custom CLI Runners. ChatGPT Web Runner has been removed; see the [migration guide](design/remove-chatgpt-web-runner.md).
-
-See [`design/asr-daily-agent-pipeline.md`](design/asr-daily-agent-pipeline.md) for the complete agent graph, research manifest, and failure boundaries.
-
 ## Features
 
 ![network.png](assets/network.png)
