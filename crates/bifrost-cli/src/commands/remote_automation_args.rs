@@ -689,6 +689,12 @@ pub struct BrowserScreenshotArgs {
     pub tab_id: Option<String>,
     #[arg(long)]
     pub full_page: bool,
+    /// Crop x,y,width,height in CSS viewport coordinates (document coordinates with --full-page)
+    #[arg(long, allow_hyphen_values = true)]
+    pub region: Option<String>,
+    /// Limit output width in pixels after cropping (0 = native, otherwise 320..7680)
+    #[arg(long)]
+    pub max_width: Option<u32>,
     /// Write decoded PNG bytes to file path and omit raw data_base64 from stdout JSON
     #[arg(long)]
     pub output: Option<String>,
@@ -724,6 +730,9 @@ pub struct BrowserTypeTextArgs {
     pub element_index: Option<usize>,
     #[arg(long)]
     pub selector: Option<String>,
+    /// Dispatch CDP key events using US key positions for ASCII. Unicode text does not simulate IME composition
+    #[arg(long)]
+    pub dispatch_key_events: bool,
 }
 
 #[derive(Args, Clone, Debug)]

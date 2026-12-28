@@ -876,7 +876,7 @@ fn bug07_and_bug05_dom_js_pierces_shadow_dom_and_same_origin_iframes_and_dispatc
           const rect = getViewportRectDeep(foundIframe);
           const hitIframe = deepElementFromPoint(document, 150, 90);
           const hitShadow = deepElementFromPoint(document, 10, 10);
-          const dragRes = runDrag('#src', '#dst', 10, 20, 80, 90);
+          const dragRes = runDrag(querySelectorDeep(document,'#src'), querySelectorDeep(document,'#dst'), 10, 20, 80, 90);
 
           return JSON.stringify({{
             foundShadowId: foundShadow && foundShadow.id,

@@ -1525,3 +1525,30 @@ fn virtual_cursor_tracks_window_motion_for_scroll_and_relative_moves() {
     assert!(after_abort["scrolled"].get("x").is_none());
     assert!(after_abort["scrolled"].get("y").is_none());
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_live_region_preserves_native_sampling() {
+    if std::env::var_os("BIFROST_TEST_SCREEN_CAPTURE").is_none() {
+        return;
+    }
+    assert!(crate::permissions::macos_has_screen_recording_permission());
+    let svc = ComputerService::with_default_backend(AbortSwitch::new());
+    let mut cfg = fast_cfg();
+    cfg.computer_use.max_screenshot_width = 320;
+    let overview = obs(&svc, "screenshot", json!({"format":"png"}), &cfg).unwrap();
+    let crop = obs(
+        &svc,
+        "screenshot",
+        json!({"format":"png","region":{"x":10,"y":10,"width":60,"height":40}}),
+        &cfg,
+    )
+    .unwrap();
+    assert!(crop["scale_x"].as_f64().unwrap() > overview["scale_x"].as_f64().unwrap());
+    assert_eq!(crop["image_width"], crop["width"]);
+    assert_eq!(crop["viewport_width"], overview["logical_width"]);
+    eprintln!(
+        "overview width {} scale {}, crop width {} scale {}",
+        overview["width"], overview["scale_x"], crop["width"], crop["scale_x"]
+    );
+}

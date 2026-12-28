@@ -808,52 +808,11 @@ impl CdpSession {
     }
 
     pub async fn capture_screenshot(&mut self, full_page: bool) -> Result<ScreenshotOutput> {
-        let viewport = self.read_viewport_metrics().await;
-        let params = if full_page {
-            json!({ "format": "png", "captureBeyondViewport": true })
-        } else {
-            json!({ "format": "png" })
-        };
-        let res = self.send_command("Page.captureScreenshot", params).await?;
-        let data = res
-            .get("data")
-            .and_then(Value::as_str)
-            .ok_or_else(|| AutomationError::BrowserCdp("missing screenshot data".to_string()))?;
-        let (width, height) = decode_png_dimensions_base64(data)
-            .map(|(w, h)| (Some(w), Some(h)))
-            .unwrap_or((None, None));
-        let (logical_width, logical_height, dpr, scale_x, scale_y) = match (viewport, width, height)
-        {
-            (Some((lw, lh, dpr)), Some(pw), Some(ph)) if !full_page => (
-                Some(lw),
-                Some(lh),
-                Some(dpr),
-                Some(pw as f64 / lw),
-                Some(ph as f64 / lh),
-            ),
-            (Some((_lw, _lh, dpr)), Some(pw), Some(ph)) => (
-                Some(pw as f64 / dpr),
-                Some(ph as f64 / dpr),
-                Some(dpr),
-                Some(dpr),
-                Some(dpr),
-            ),
-            (Some((lw, lh, dpr)), _, _) => (Some(lw), Some(lh), Some(dpr), Some(dpr), Some(dpr)),
-            _ => (None, None, None, None, None),
-        };
-        Ok(ScreenshotOutput {
-            mime_type: "image/png".to_string(),
-            data_base64: data.to_string(),
-            width,
-            height,
-            logical_width,
-            logical_height,
-            scale_x,
-            scale_y,
-            device_pixel_ratio: dpr,
-            coordinate_space: Some("css_viewport".to_string()),
+        let opts = crate::browser::cdp_screenshot::BrowserScreenshotOptions {
+            full_page,
             ..Default::default()
-        })
+        };
+        self.capture_screenshot_with_options(&opts).await
     }
 
     pub async fn resolve_backend_node_center(

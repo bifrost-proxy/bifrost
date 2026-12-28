@@ -1325,6 +1325,8 @@ pub fn capture_screenshot_with_context(
         data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
         width: dims.map(|d| d.0),
         height: dims.map(|d| d.1),
+        image_width: dims.map(|d| d.0),
+        image_height: dims.map(|d| d.1),
         logical_width: Some(logical_width),
         logical_height: Some(logical_height),
         scale_x,
@@ -1338,6 +1340,7 @@ pub fn capture_screenshot_with_context(
         coordinate_space: Some("image".to_string()),
         capture_method: reported_method,
         redacted_window_count,
+        ..Default::default()
     })
 }
 
@@ -1408,10 +1411,11 @@ pub fn crop_screenshot_output(
     mut shot: ScreenshotOutput,
     region: CaptureRegion,
     format: ScreenshotFormat,
+    max_width: u32,
 ) -> Result<ScreenshotOutput> {
     let crop = compute_crop_pixel_rect(&shot, region)?;
     #[cfg(target_os = "macos")]
-    {
+    let (width, height) = {
         let raw = base64::engine::general_purpose::STANDARD
             .decode(shot.data_base64.as_bytes())
             .map_err(|e| {
@@ -1445,7 +1449,7 @@ pub fn crop_screenshot_output(
                         if sub.is_null() {
                             None
                         } else {
-                            let encoded = encode_cgimage(sub, 0, format);
+                            let encoded = encode_cgimage(sub, max_width, format);
                             CGImageRelease(sub);
                             encoded
                         }
@@ -1458,27 +1462,31 @@ pub fn crop_screenshot_output(
         })?;
         shot.data_base64 = base64::engine::general_purpose::STANDARD.encode(&cropped_bytes);
         shot.mime_type = format.mime_type().to_string();
-        shot.width = Some(crop.pw);
-        shot.height = Some(crop.ph);
-        shot.origin_x = Some(crop.origin_x);
-        shot.origin_y = Some(crop.origin_y);
-        shot.logical_width = Some(crop.logical_width);
-        shot.logical_height = Some(crop.logical_height);
-        shot.scale_x = Some(crop.pw as f64 / crop.logical_width.max(1.0));
-        shot.scale_y = Some(crop.ph as f64 / crop.logical_height.max(1.0));
-        Ok(shot)
-    }
+        read_image_dimensions(&cropped_bytes).ok_or_else(|| {
+            AutomationError::ComputerUse("missing dimensions for cropped screenshot".into())
+        })?
+    };
     #[cfg(not(target_os = "macos"))]
-    {
-        let _ = format;
-        shot.width = Some(crop.pw);
-        shot.height = Some(crop.ph);
-        shot.origin_x = Some(crop.origin_x);
-        shot.origin_y = Some(crop.origin_y);
-        shot.logical_width = Some(crop.logical_width);
-        shot.logical_height = Some(crop.logical_height);
-        shot.scale_x = Some(crop.pw as f64 / crop.logical_width.max(1.0));
-        shot.scale_y = Some(crop.ph as f64 / crop.logical_height.max(1.0));
-        Ok(shot)
-    }
+    let (width, height) = {
+        let _ = (max_width, format);
+        (crop.pw, crop.ph)
+    };
+    shot.width = Some(width);
+    shot.height = Some(height);
+    shot.image_width = shot.width;
+    shot.image_height = shot.height;
+    shot.origin_x = Some(crop.origin_x);
+    shot.origin_y = Some(crop.origin_y);
+    shot.logical_width = Some(crop.logical_width);
+    shot.logical_height = Some(crop.logical_height);
+    shot.scale_x = Some(width as f64 / crop.logical_width);
+    shot.scale_y = Some(height as f64 / crop.logical_height);
+    shot.region = Some(CaptureRegion {
+        x: crop.origin_x,
+        y: crop.origin_y,
+        width: crop.logical_width,
+        height: crop.logical_height,
+    });
+    shot.clip = shot.region;
+    Ok(shot)
 }

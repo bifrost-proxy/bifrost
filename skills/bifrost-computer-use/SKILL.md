@@ -33,6 +33,7 @@ bifrost install-mcp
 3. **优先使用 AX `element_index` 与原生动作，其次才是坐标**
    - 优先通过 `state --app <App> --query "<词>"` 获取 `element_index`，使用 `click --element-index`、`set-value`、`perform-action`、`select-text`。
    - 若必须依据截图中的像素位置点击/拖拽，务必传 `--coordinate-space image`（或 `coordinate_space: "image"`），由引擎结合 `scale_x`/`scale_y` 与 `origin_x`/`origin_y` 自动换算为逻辑坐标。
+   - 全屏预览看不清细节时，用 `--region x,y,width,height`（REPL/MCP 用 `region: { x, y, width, height }`）指定全局逻辑矩形。引擎从已遮盖敏感窗口的原图裁剪，再按输出限制缩放。点击时使用最新截图的比例和原点，缩略图与裁剪图的比例可能不同。
 4. **破坏性或高影响操作必须先向用户确认**
    - 发送消息/邮件、删除文件、关闭未保存文档、执行付款/系统级设置变更前，必须先向用户确认。
    - 内置安全护栏：默认屏蔽敏感应用（Keychain Access / 1Password / Passwords，含分屏遮挡保护）、拦截高危快捷键（如 `Cmd+Q`）、支持物理 `Esc` 键随时急停；误触发急停后可用 `bifrost computer abort --reset` 恢复。
@@ -47,7 +48,7 @@ bifrost computer status [--verbose]
 bifrost computer apps [--include-installed]
 bifrost computer windows [--app <App>]
 bifrost computer state --app <App> [--query <text>] [--max-depth 6] [--include-screenshot] [--include-snapshot] [--include-document-text]
-bifrost computer screenshot [--app <App> | --window-id <id> | --display-index 1 | --all-displays] [--format jpeg|png] [--output shot.jpg]
+bifrost computer screenshot [--app <App> | --window-id <id> | --display-index 1 | --all-displays] [--max-width 1920] [--region x,y,width,height] [--format jpeg|png] [--output shot.jpg]
 # 注：--display-index 为 1-based（主屏为 1，详见 `bifrost computer status`）；默认格式为 image/jpeg，传 `--output *.png` 或 `--format png` 输出 PNG；指定 `--output` 时自动写文件并省略 stdout 中的 raw `data_base64`。
 bifrost computer clipboard-get
 

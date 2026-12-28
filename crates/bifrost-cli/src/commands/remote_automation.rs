@@ -555,10 +555,16 @@ pub fn build_browser_remote_args(
                 "value": a.value, "tab_id": a.tab_id,
             }),
         ),
-        B::Screenshot(a) => (
-            "screenshot".into(),
-            json!({ "tab_id": a.tab_id, "full_page": a.full_page }),
-        ),
+        B::Screenshot(a) => {
+            let mut payload = json!({ "tab_id": a.tab_id, "full_page": a.full_page });
+            if let Some(reg) = a.region.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                payload["region"] = json!(reg);
+            }
+            if let Some(mw) = a.max_width {
+                payload["max_width"] = json!(mw);
+            }
+            ("screenshot".into(), payload)
+        }
         B::Click(a) => (
             "click".into(),
             json!({
@@ -567,10 +573,18 @@ pub fn build_browser_remote_args(
                 "force": a.force,
             }),
         ),
-        B::TypeText(a) => (
-            "type_text".into(),
-            json!({ "text": a.text, "tab_id": a.tab_id, "element_index": a.element_index, "selector": a.selector }),
-        ),
+        B::TypeText(a) => {
+            let mut payload = json!({
+                "text": a.text,
+                "tab_id": a.tab_id,
+                "element_index": a.element_index,
+                "selector": a.selector,
+            });
+            if a.dispatch_key_events {
+                payload["dispatch_key_events"] = json!(true);
+            }
+            ("type_text".into(), payload)
+        }
         B::SelectText(a) => (
             "select_text".into(),
             json!({"element_index":a.element_index,"selector":a.selector,"text":a.text,

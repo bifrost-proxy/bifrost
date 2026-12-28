@@ -6,13 +6,13 @@ use tempfile::tempdir;
 
 use crate::TEST_ENV_LOCK as CLI_ENV_LOCK;
 
-struct ScopedEnvVar {
+pub(super) struct ScopedEnvVar {
     key: &'static str,
     previous: Option<std::ffi::OsString>,
 }
 
 impl ScopedEnvVar {
-    fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+    pub(super) fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
         let previous = std::env::var_os(key);
         std::env::set_var(key, value);
         Self { key, previous }
@@ -243,6 +243,8 @@ fn write_screenshot_if_present_handles_missing_valid_and_invalid_base64() {
         &RemoteBrowserAction::Screenshot(Box::new(BrowserScreenshotArgs {
             tab_id: None,
             full_page: false,
+            region: None,
+            max_width: None,
             output: Some(browser_shot_path.to_str().unwrap().to_string()),
         })),
         &mut browser_shot_val,
@@ -297,6 +299,8 @@ fn write_screenshot_if_present_handles_missing_valid_and_invalid_base64() {
         &RemoteBrowserAction::Screenshot(Box::new(BrowserScreenshotArgs {
             tab_id: None,
             full_page: false,
+            region: None,
+            max_width: None,
             output: None,
         })),
         &mut inline_shot,

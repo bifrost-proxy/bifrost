@@ -425,6 +425,10 @@ fn builds_computer_and_browser_remote_args() {
 
 #[tokio::test]
 async fn format_doctor_report_and_startup_hint_work() {
+    use super::extra_tests::ScopedEnvVar;
+    // The other setup tests also override dry-run mode. Serialize their
+    // changes so this test never opens the real helper or settings.
+    let _lock = crate::TEST_ENV_LOCK.lock().await;
     let dir = tempdir().unwrap();
     let mgr = AutomationManager::new(dir.path().to_path_buf(), None);
     let report = mgr.status_report().await;
@@ -433,11 +437,11 @@ async fn format_doctor_report_and_startup_hint_work() {
     assert!(text.contains("Browser Use (CDP)"));
     assert!(text.contains("Local Coding Agents (MCP):"));
 
-    std::env::set_var(DISABLE_AUTOMATION_PROMPT_ENV, "1");
-    print_startup_automation_hint(dir.path());
-    std::env::remove_var(DISABLE_AUTOMATION_PROMPT_ENV);
-
-    std::env::set_var("BIFROST_AUTOMATION_DRY_RUN_OPEN", "1");
+    {
+        let _disable = ScopedEnvVar::set(DISABLE_AUTOMATION_PROMPT_ENV, "1");
+        print_startup_automation_hint(dir.path());
+    }
+    let _dry_open = ScopedEnvVar::set("BIFROST_AUTOMATION_DRY_RUN_OPEN", "1");
     handle_remote_setup_in(
         dir.path(),
         &RemoteSetupArgs {
@@ -459,7 +463,6 @@ async fn format_doctor_report_and_startup_hint_work() {
     )
     .await
     .expect("setup reset");
-    std::env::remove_var("BIFROST_AUTOMATION_DRY_RUN_OPEN");
 
     handle_remote_doctor_in(dir.path(), &RemoteDoctorArgs { json: true })
         .await
@@ -540,4 +543,66 @@ fn build_computer_remote_args_forwards_region_max_width_menu_bar_and_scroll_spac
     assert_eq!(op, "scroll");
     assert_eq!(scroll_payload["coordinate_space"], "logical");
     assert_eq!(scroll_payload["app"], "TextEdit");
+}
+
+#[test]
+fn build_browser_remote_args_forwards_dispatch_key_events_and_screenshot_region_max_width() {
+    use crate::cli::Cli;
+    use clap::Parser;
+
+    // 1. Default browser type-text omits dispatch_key_events
+    let cli_default = Cli::try_parse_from([
+        "bifrost",
+        "browser",
+        "type-text",
+        "hello",
+        "--selector",
+        "#q",
+    ])
+    .expect("parse default type-text");
+    let Some(crate::cli::Commands::Browser(b_default)) = cli_default.command else {
+        panic!("expected Browser command");
+    };
+    let (op, payload) = build_browser_remote_args(&b_default.action, None).unwrap();
+    assert_eq!(op, "type_text");
+    assert_eq!(payload["text"], "hello");
+    assert!(payload.get("dispatch_key_events").is_none());
+
+    // 2. Explicit --dispatch-key-events forwards dispatch_key_events: true
+    let cli_keys = Cli::try_parse_from([
+        "bifrost",
+        "browser",
+        "type-text",
+        "ls -la",
+        "--selector",
+        "#term",
+        "--dispatch-key-events",
+    ])
+    .expect("parse dispatch-key-events");
+    let Some(crate::cli::Commands::Browser(b_keys)) = cli_keys.command else {
+        panic!("expected Browser command");
+    };
+    let (op, payload) = build_browser_remote_args(&b_keys.action, None).unwrap();
+    assert_eq!(op, "type_text");
+    assert_eq!(payload["dispatch_key_events"], true);
+    assert_eq!(payload["selector"], "#term");
+
+    // 3. Browser screenshot forwards --max-width and --region
+    let cli_shot = Cli::try_parse_from([
+        "bifrost",
+        "browser",
+        "screenshot",
+        "--max-width",
+        "1920",
+        "--region",
+        "100,200,320,240",
+    ])
+    .expect("parse browser screenshot");
+    let Some(crate::cli::Commands::Browser(b_shot)) = cli_shot.command else {
+        panic!("expected Browser command");
+    };
+    let (op, payload) = build_browser_remote_args(&b_shot.action, None).unwrap();
+    assert_eq!(op, "screenshot");
+    assert_eq!(payload["max_width"], 1920);
+    assert_eq!(payload["region"], "100,200,320,240");
 }

@@ -254,9 +254,9 @@ pub(crate) const DOM_CLICK_ELEMENT_JS: &str = r#"function(x, y, buttonCode, clic
 }"#;
 
 pub(crate) const DOM_DRAG_FALLBACK_JS: &str = r#"function(fromSel, toSel, fx, fy, tx, ty) {
-  const srcHit = fromSel ? { el: querySelectorDeep(document, fromSel), x: fx, y: fy } : deepElementFromPoint(document, fx, fy);
+  const srcHit = fromSel ? { el: fromSel, x: fx, y: fy } : deepElementFromPoint(document, fx, fy);
   if (!srcHit || !srcHit.el) return { ok: false, reason: 'source element not found' };
-  const dstHit = toSel ? { el: querySelectorDeep(document, toSel), x: tx, y: ty } : deepElementFromPoint(document, tx, ty);
+  const dstHit = toSel ? { el: toSel, x: tx, y: ty } : deepElementFromPoint(document, tx, ty);
   if (toSel && (!dstHit || !dstHit.el)) return { ok: false, reason: 'target element not found' };
   const src = srcHit.el;
   const dst = (dstHit && dstHit.el) || (src.ownerDocument && src.ownerDocument.body) || document.body || src;
@@ -421,33 +421,19 @@ pub(crate) const ACTIONABILITY_FN_JS: &str = r#"function() {
   };
 
   const probePoint = (px, py) => {
-    const hit = doc.elementFromPoint(px, py);
-    if (!hit || hit === el || (el.contains && el.contains(hit)) || (hit.contains && hit.contains(el))) {
-      return { occluded: false, by: null };
-    }
-    let sameShadow = false;
-    let cur = el;
-    while (cur) {
-      const root = typeof cur.getRootNode === 'function' ? cur.getRootNode() : null;
-      if (root && root.host) {
-        const host = root.host;
-        if (hit === host || (hit.contains && hit.contains(host)) || (host.contains && host.contains(hit))) {
-          sameShadow = true;
-          break;
-        }
-        if (typeof root.elementFromPoint === 'function') {
-          const innerHit = root.elementFromPoint(px, py);
-          if (innerHit && (innerHit === el || (el.contains && el.contains(innerHit)) || (innerHit.contains && innerHit.contains(el)))) {
-            sameShadow = true;
-            break;
-          }
-        }
-        cur = host;
-      } else {
-        break;
+    // document.elementFromPoint retargets to the outer host. Check each
+    // tree on the path, including closed roots reachable from the target.
+    let expected = el;
+    while (expected) {
+      const root = (expected.getRootNode && expected.getRootNode()) || doc;
+      if (typeof root.elementFromPoint !== 'function') break;
+      const hit = root.elementFromPoint(px, py);
+      if (!hit || (hit !== expected && !(expected.contains && expected.contains(hit)))) {
+        return { occluded: true, by: hit ? describeHit(hit) : null };
       }
+      expected = root.host;
     }
-    return sameShadow ? { occluded: false, by: null } : { occluded: true, by: describeHit(hit) };
+    return { occluded: false, by: null };
   };
 
   if (doc && typeof doc.elementFromPoint === 'function') {
@@ -582,9 +568,9 @@ pub(crate) const READ_SCROLL_POS_AT_POINT_JS: &str = r#"function(px, py) {
   };
 }"#;
 
-pub(crate) const WAIT_FOR_SELECTOR_VISIBLE_JS: &str = r#"function(sel) {
-  const el = querySelectorDeep(document, sel);
-  if (!el) return { found: false, visible: false };
+pub(crate) const ELEMENT_VISIBLE_FN_JS: &str = r#"function() {
+  const el = (this && this.nodeType === 3) ? this.parentElement : this;
+  if (!el || el.isConnected === false) return { found: false, visible: false };
   const view = (el.ownerDocument && el.ownerDocument.defaultView) || window;
   const style = view && typeof view.getComputedStyle === 'function' ? view.getComputedStyle(el) : null;
   const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : { width: 1, height: 1 };

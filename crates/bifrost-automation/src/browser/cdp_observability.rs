@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 
 use crate::ax::truncate_inline;
 use crate::browser::cdp::CdpSession;
-use crate::browser::cdp_dom::{DEEP_QUERY_SELECTOR_JS, WAIT_FOR_SELECTOR_VISIBLE_JS};
+use crate::browser::cdp_dom::{DEEP_QUERY_SELECTOR_JS, ELEMENT_VISIBLE_FN_JS};
 use crate::browser::BrowserStatusReport;
 use crate::config::{AutomationError, Result};
 
@@ -156,19 +156,56 @@ impl CdpSession {
     }
 
     pub(crate) async fn read_viewport_metrics(&mut self) -> Option<(f64, f64, f64)> {
+        self.read_viewport_metrics_full()
+            .await
+            .map(|v| (v.width, v.height, v.dpr))
+    }
+
+    pub(crate) async fn read_viewport_metrics_full(
+        &mut self,
+    ) -> Option<crate::browser::cdp_screenshot::BrowserViewportMetrics> {
         if self.pending_dialog().is_some() || self.is_broken() {
             return None;
         }
         let val = self
             .eval_js(
-                "({w:window.innerWidth||0,h:window.innerHeight||0,dpr:window.devicePixelRatio||1})",
+                "({w:window.innerWidth||0,h:window.innerHeight||0,dpr:window.devicePixelRatio||1,sx:window.scrollX||window.pageXOffset||0,sy:window.scrollY||window.pageYOffset||0,docW:Math.max((document.documentElement&&document.documentElement.scrollWidth)||0,(document.body&&document.body.scrollWidth)||0,window.innerWidth||0),docH:Math.max((document.documentElement&&document.documentElement.scrollHeight)||0,(document.body&&document.body.scrollHeight)||0,window.innerHeight||0)})",
             )
             .await
             .ok()?;
-        let w = val.get("w").and_then(Value::as_f64)?;
-        let h = val.get("h").and_then(Value::as_f64)?;
+        let width = val.get("w").and_then(Value::as_f64)?;
+        let height = val.get("h").and_then(Value::as_f64)?;
         let dpr = val.get("dpr").and_then(Value::as_f64).unwrap_or(1.0);
-        (w > 0.0 && h > 0.0 && dpr > 0.0).then_some((w, h, dpr))
+        if !(width > 0.0 && height > 0.0 && dpr > 0.0) {
+            return None;
+        }
+        let scroll_x = val
+            .get("sx")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+        let scroll_y = val
+            .get("sy")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+        let doc_width = val
+            .get("docW")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let doc_height = val
+            .get("docH")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0);
+        Some(crate::browser::cdp_screenshot::BrowserViewportMetrics {
+            width,
+            height,
+            dpr,
+            scroll_x,
+            scroll_y,
+            doc_width,
+            doc_height,
+        })
     }
 
     pub(crate) async fn read_focused_element_preview(&mut self) -> Option<Value> {
@@ -261,6 +298,7 @@ impl CdpSession {
         let mut idle_since: Option<Instant> = None;
         let mut last_sel_found = false;
         let mut last_sel_visible = false;
+        let mut shadow = super::cdp_shadow::ShadowSearch::waiting();
         let mut last_ready_state: Option<String> = None;
 
         let outcome: Result<Value> = loop {
@@ -268,7 +306,7 @@ impl CdpSession {
             if let Some(selector_str) = sel {
                 let sel_json = serde_json::to_string(selector_str)?;
                 let expr = format!(
-                    "(() => {{ {DEEP_QUERY_SELECTOR_JS} return ({WAIT_FOR_SELECTOR_VISIBLE_JS})({sel_json}); }})()"
+                    "(() => {{ {DEEP_QUERY_SELECTOR_JS} const el=querySelectorDeep(document, {sel_json}); if (!el) return {{found:false, visible:false}}; return ({ELEMENT_VISIBLE_FN_JS}).call(el); }})()"
                 );
                 let val = match self.eval_js(&expr).await {
                     Ok(v) => v,
@@ -281,6 +319,24 @@ impl CdpSession {
                 } else {
                     last_sel_found = val.get("found").and_then(Value::as_bool).unwrap_or(false);
                     last_sel_visible = val.get("visible").and_then(Value::as_bool).unwrap_or(false);
+                    if !last_sel_found {
+                        match self
+                            .poll_shadow_selector(selector_str, &mut shadow, deadline)
+                            .await
+                        {
+                            Ok(Some(object_id)) => {
+                                match self.probe_object_visibility(&object_id).await {
+                                    Ok((found, visible)) => {
+                                        last_sel_found = found;
+                                        last_sel_visible = visible;
+                                    }
+                                    Err(e) => break Err(e),
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(e) => break Err(e),
+                        }
+                    }
                     sel_ok = last_sel_found && last_sel_visible;
                 }
             }

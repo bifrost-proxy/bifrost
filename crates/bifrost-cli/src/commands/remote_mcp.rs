@@ -580,6 +580,36 @@ fn build_tool_schemas(specs: &[ToolSpec<'_>]) -> Vec<Value> {
                             }
                         }
                     })
+                } else if *ty == "region" {
+                    json!({
+                        "description": "Crop region in logical/CSS coordinates: either {x, y, width, height} object or 'x,y,width,height' string.",
+                        "anyOf": [
+                            {
+                                "type": "object",
+                                "required": ["x", "y", "width", "height"],
+                                "properties": {
+                                    "x": { "type": "number" },
+                                    "y": { "type": "number" },
+                                    "width": { "type": "number" },
+                                    "height": { "type": "number" }
+                                }
+                            },
+                            { "type": "string" }
+                        ]
+                    })
+                } else if *ty == "clip" {
+                    json!({
+                        "type": "object",
+                        "description": "CDP clip rectangle {x, y, width, height, scale?} in CSS coordinates.",
+                        "required": ["x", "y", "width", "height"],
+                        "properties": {
+                            "x": { "type": "number" },
+                            "y": { "type": "number" },
+                            "width": { "type": "number" },
+                            "height": { "type": "number" },
+                            "scale": { "type": "number" }
+                        }
+                    })
                 } else if let Some(item_ty) = ty.strip_prefix("array:") {
                     json!({ "type": "array", "items": { "type": item_ty } })
                 } else {
@@ -623,7 +653,7 @@ fn computer_mcp_tools_schema() -> Vec<Value> {
         ("computer_apps", "List running desktop applications, optionally including installed applications.", &[], &[("include_installed", "boolean")], &[]),
         ("computer_windows", "List visible desktop windows, optionally filtered by app name.", &[], &[("app", "string")], &[]),
         ("computer_state", "Capture structured Accessibility tree (AX Tree with diff, optional query/depth/node limits, optional document text) and optional PNG screenshot.", &[], &[("app", "string"), ("pid", "integer"), ("disable_diff", "boolean"), ("include_screenshot", "boolean"), ("include_document_text", "boolean"), ("include_snapshot", "boolean"), ("window_id", "integer"), ("query", "string"), ("max_depth", "integer"), ("max_nodes", "integer")], &[]),
-        ("computer_screenshot", "Capture a PNG screenshot of the screen, all displays, a display_index, a specific app, or a window_id (returns coordinate mapping metadata).", &[], &[("window_id", "integer"), ("app", "string"), ("display_index", "integer"), ("all_displays", "boolean")], &[]),
+        ("computer_screenshot", "Capture a screenshot of the screen, all displays, a display_index, a specific app, or a window_id (crops region at native resolution before applying max_width; returns coordinate mapping metadata).", &[], &[("window_id", "integer"), ("app", "string"), ("display_index", "integer"), ("all_displays", "boolean"), ("format", "string"), ("max_width", "integer"), ("region", "region")], &[]),
         ("computer_activate", "Bring a desktop application to the foreground by name or bundle ID (auto-launches if installed).", &["app"], &[("app", "string")], &[]),
         ("computer_launch_app", "Launch a desktop application by name or bundle ID.", &["app"], &[("app", "string")], &[]),
         ("computer_mouse_move", "Move the mouse cursor to an AX element_index, absolute (x, y), or relative (dx, dy) offset.", &[], &[("element_index", "integer"), ("x", "number"), ("y", "number"), ("dx", "number"), ("dy", "number"), ("relative", "boolean")], &[("coordinate_space", COORD)]),
@@ -687,9 +717,9 @@ fn browser_mcp_tools_schema() -> Vec<Value> {
         ("browser_downloads", "Configure download directory and list or wait for disk-verified browser downloads.", &[], &[("download_dir", "string"), ("wait_ms", "integer"), ("tab_id", "string")], &[]),
         ("browser_cookies", "Read, set, or clear browser cookies (clear scopes by name/url/domain, or requires explicit all=true to clear all browser cookies).", &[], &[("name", "string"), ("value", "string"), ("url", "string"), ("domain", "string"), ("all", "boolean"), ("tab_id", "string")], &[("action", COOKIE_ACT)]),
         ("browser_storage", "Inspect, set, remove, or clear localStorage or sessionStorage entries in a browser tab.", &[], &[("key", "string"), ("value", "string"), ("tab_id", "string")], &[("kind", STORAGE_KIND), ("action", STORAGE_ACT)]),
-        ("browser_screenshot", "Capture a PNG screenshot of a browser tab.", &[], &[("tab_id", "string"), ("full_page", "boolean")], &[]),
+        ("browser_screenshot", "Capture a PNG screenshot of a browser tab (region/clip in CSS viewport coordinates, document coordinates for full_page. Map each axis as origin + pixel / scale, subtract scroll_x/scroll_y for css_document before clicking. Returns image_width/image_height/viewport_width/viewport_height/scale_x/scale_y/origin_x/origin_y metadata).", &[], &[("tab_id", "string"), ("full_page", "boolean"), ("max_width", "integer"), ("region", "region"), ("clip", "clip")], &[]),
         ("browser_click", "Click an AX element_index, CSS selector (with Shadow DOM/OOPIF piercing & actionability wait), or viewport (x, y) coordinate.", &[], &[("tab_id", "string"), ("element_index", "integer"), ("selector", "string"), ("x", "number"), ("y", "number"), ("click_count", "integer"), ("force", "boolean")], &[("button", BTN)]),
-        ("browser_type_text", "Insert text into the focused element or target element_index/selector.", &["text"], &[("text", "string"), ("tab_id", "string"), ("element_index", "integer"), ("selector", "string")], &[]),
+        ("browser_type_text", "Insert text into the focused element or target element_index/selector (pass dispatch_key_events=true to dispatch per-character keyDown/keyUp events using US ASCII key positions, without IME composition. Check status and pending_dialog for interruption).", &["text"], &[("text", "string"), ("tab_id", "string"), ("element_index", "integer"), ("selector", "string"), ("dispatch_key_events", "boolean")], &[]),
         ("browser_select_text", "Select unique text in an editable field. Use prefix and suffix to disambiguate, selection_type select, cursor_before or cursor_after.", &["text"], &[("tab_id","string"), ("element_index","integer"), ("selector","string"), ("text","string"), ("prefix","string"), ("suffix","string"), ("selection_type","string")], &[]),
         ("browser_set_value", "Replace the value of an editable DOM input (including React/contenteditable) by element_index or CSS selector and dispatch input/change events.", &["value"], &[("element_index", "integer"), ("selector", "string"), ("value", "string"), ("tab_id", "string"), ("force", "boolean")], &[]),
         ("browser_hover", "Move the pointer over an element_index, CSS selector, or viewport (x, y) coordinate.", &[], &[("tab_id", "string"), ("element_index", "integer"), ("selector", "string"), ("x", "number"), ("y", "number"), ("force", "boolean")], &[]),

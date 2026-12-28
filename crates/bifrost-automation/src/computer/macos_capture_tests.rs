@@ -566,3 +566,49 @@ fn sck_capabilities_and_fail_closed_capture_invariants_hold() {
         }
     }
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn native_crop_before_scaling_uses_encoded_dimensions() {
+    let png = unsafe {
+        let ctx = create_rgba_bitmap_ctx(3840, 600).unwrap();
+        let img = CGBitmapContextCreateImage(ctx);
+        CGContextRelease(ctx);
+        let bytes = encode_cgimage(img, 0, ScreenshotFormat::Png).unwrap();
+        CGImageRelease(img);
+        bytes
+    };
+    let input = ScreenshotOutput {
+        data_base64: base64::engine::general_purpose::STANDARD.encode(png),
+        width: Some(3840),
+        height: Some(600),
+        logical_width: Some(1920.0),
+        logical_height: Some(300.0),
+        origin_x: Some(-1920.0),
+        origin_y: Some(0.0),
+        ..Default::default()
+    };
+    let region = CaptureRegion {
+        x: -1800.0,
+        y: 20.0,
+        width: 320.0,
+        height: 200.0,
+    };
+    for (limit, w, h) in [(1920, 640, 400), (320, 320, 200)] {
+        let cropped =
+            crop_screenshot_output(input.clone(), region, ScreenshotFormat::Png, limit).unwrap();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&cropped.data_base64)
+            .unwrap();
+        assert_eq!(read_image_dimensions(&bytes), Some((w, h)));
+        assert_eq!(
+            (cropped.image_width, cropped.image_height),
+            (Some(w), Some(h))
+        );
+        let frame = ScreenshotFrame::from_output(&cropped).unwrap();
+        assert_eq!(
+            frame.map_image_point(w as f64 / 2., h as f64 / 2.),
+            (-1640., 120.)
+        );
+    }
+}
