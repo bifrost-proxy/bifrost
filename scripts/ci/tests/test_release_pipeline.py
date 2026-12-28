@@ -1,4 +1,7 @@
 import hashlib
+import json
+import os
+import textwrap
 from pathlib import Path
 import re
 import subprocess
@@ -18,6 +21,51 @@ SHA = "a" * 40
 WORKFLOW = (HERE.parents[1] / ".github/workflows/release.yml").read_text()
 MAC_JOB = WORKFLOW.split("\n  build-macos:\n")[1].split("\n  release:\n")[0]
 UNIX_PACKAGE = HERE / "package-release-unix.sh"
+
+
+class MacRunner(unittest.TestCase):
+    def route(self, event, ref, choice, success=True):
+        # Execute the actual prepare step, including its validation before the tag push.
+        step = WORKFLOW.split("        id: macos_runner\n", 1)[1].split("\n      - ", 1)[0]
+        script = textwrap.dedent(step.split("        run: |\n", 1)[1])
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp, "output")
+            result = subprocess.run(
+                ["bash", "-euc", script],
+                env={**os.environ, "GITHUB_EVENT_NAME": event, "GITHUB_REF": ref,
+                     "MACOS_RUNNER": choice, "GITHUB_OUTPUT": str(output),
+                     "GITHUB_STEP_SUMMARY": str(Path(tmp, "summary"))},
+                capture_output=True, text=True,
+            )
+            if not success:
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(output.exists())
+                return
+            self.assertEqual(result.returncode, 0, result.stderr)
+            key, labels = output.read_text().strip().split("=", 1)
+            self.assertEqual(key, "labels")
+            return json.loads(labels)
+
+    def test_dispatch_and_tag_defaults(self):
+        for choice in ("", "github-hosted"):
+            self.assertEqual(self.route("workflow_dispatch", "refs/heads/main", choice), ["macos-15"])
+        self.assertEqual(self.route("push", "refs/tags/v1.2.3", "self-hosted"), ["macos-15"])
+
+    def test_explicit_main_only_with_fixed_labels(self):
+        self.assertEqual(self.route("workflow_dispatch", "refs/heads/main", "self-hosted"),
+                         ["self-hosted", "macOS", "ARM64", "bifrost-release"])
+        for ref in ("refs/heads/feature", "refs/tags/v1.0.0"):
+            self.route("workflow_dispatch", ref, "self-hosted", False)
+        self.route("workflow_dispatch", "refs/heads/main", '["malicious"]', False)
+
+    def test_dispatch_links_only_to_macos_and_does_not_persist_credentials(self):
+        self.assertRegex(WORKFLOW, r"macos_runner:\n +description: [^\n]+\n +required: false\n +default: github-hosted\n +type: choice\n +options:\n +- github-hosted\n +- self-hosted")
+        self.assertIn("MACOS_RUNNER: ${{ inputs.macos_runner }}", WORKFLOW)
+        self.assertIn("macos_labels: ${{ steps.macos_runner.outputs.labels }}", WORKFLOW)
+        self.assertLess(WORKFLOW.index("id: macos_runner"), WORKFLOW.index("Calculate version"))
+        self.assertIn("persist-credentials: false", MAC_JOB)
+        self.assertNotIn("rustup default", MAC_JOB)
+        self.assertIn("RUSTUP_TOOLCHAIN: stable", MAC_JOB)
 
 
 class Assets(unittest.TestCase):
@@ -85,7 +133,7 @@ class Assets(unittest.TestCase):
         self.assertNotIn("Download checksums", WORKFLOW)
 
     def test_macos_targets_share_one_runner_and_upload_separate_artifacts(self):
-        self.assertEqual(WORKFLOW.count("runs-on: macos-15"), 1)
+        self.assertEqual(WORKFLOW.count("runs-on: ${{ fromJSON(needs.prepare.outputs.macos_labels) }}"), 1)
         self.assertNotIn("matrix:", MAC_JOB)
         self.assertIn("needs: [prepare, frontends]", MAC_JOB)
         self.assertIn("needs: [prepare, build, build-macos]", WORKFLOW)
@@ -145,7 +193,7 @@ class Assets(unittest.TestCase):
     def test_release_phase1_speedup_contracts(self):
         # 1) x86_64-apple-darwin cross-compiles on Apple Silicon macos-15 (no slow macos-15-intel).
         self.assertNotIn("macos-15-intel", WORKFLOW)
-        self.assertIn("runs-on: macos-15", MAC_JOB)
+        self.assertIn("runs-on: ${{ fromJSON(needs.prepare.outputs.macos_labels) }}", MAC_JOB)
         self.assertIn("TARGET: x86_64-apple-darwin", MAC_JOB)
         self.assertIn("bash scripts/validate-macos-desktop-architectures.sh", WORKFLOW)
 

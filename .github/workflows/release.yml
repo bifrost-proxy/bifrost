@@ -15,6 +15,14 @@ on:
           - patch
           - minor
           - major
+      macos_runner:
+        description: "macOS 构建机（github-hosted 托管 / self-hosted 本机，需先启动 Runner）"
+        required: false
+        default: github-hosted
+        type: choice
+        options:
+          - github-hosted
+          - self-hosted
       prerelease:
         description: "Pre-release identifier (e.g., alpha, beta, rc)"
         required: false
@@ -46,11 +54,35 @@ jobs:
       actions: write
     runs-on: ubuntu-latest
     outputs:
+      macos_labels: ${{ steps.macos_runner.outputs.labels }}
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
       sha: ${{ steps.commit.outputs.sha }}
       is_prerelease: ${{ steps.version.outputs.is_prerelease }}
     steps:
+      - name: Select macOS runner before changing the version
+        id: macos_runner
+        env:
+          MACOS_RUNNER: ${{ inputs.macos_runner }}
+        shell: bash
+        run: |
+          labels='["macos-15"]'
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            case "$MACOS_RUNNER" in
+              ""|github-hosted) ;;
+              self-hosted)
+                if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+                  echo "::error::The local macOS runner is only available on main."
+                  exit 1
+                fi
+                labels='["self-hosted","macOS","ARM64","bifrost-release"]'
+                ;;
+              *) echo "::error::Unknown macOS runner selection"; exit 1 ;;
+            esac
+          fi
+          echo "labels=$labels" >> "$GITHUB_OUTPUT"
+          echo "macOS runner: $labels" >> "$GITHUB_STEP_SUMMARY"
+
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -542,16 +574,18 @@ jobs:
   build-macos:
     name: Build (macOS x86_64 + arm64)
     needs: [prepare, frontends]
-    runs-on: macos-15
+    runs-on: ${{ fromJSON(needs.prepare.outputs.macos_labels) }}
     env:
       SKIP_FRONTEND_BUILD: "1"
       BIFROST_VERSION: ${{ needs.prepare.outputs.version }}
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
       APPLE_SIGNING_IDENTITY: "-"
+      RUSTUP_TOOLCHAIN: stable
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           name: frontends
@@ -573,7 +607,6 @@ jobs:
           for attempt in 1 2 3; do
             echo "Installing stable Rust toolchain for ${target} (attempt ${attempt}/3)"
             if rustup toolchain install stable --target "${target}" --profile minimal --no-self-update; then
-              rustup default stable
               exit 0
             fi
 
@@ -586,6 +619,7 @@ jobs:
           done
 
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
         with:
           shared-key: rust-macos-dual-arch
       - uses: pnpm/action-setup@v4
