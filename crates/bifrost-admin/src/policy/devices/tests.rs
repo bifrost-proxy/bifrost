@@ -1786,8 +1786,23 @@ fn managed_device_lifecycle() {
             .all(|r| r["enabled"] == enabled));
         assert_eq!(apply(&c, export.clone()).is_ok(), enabled);
     }
+    let service = json!({"service":"sill","transport":"tcp","port":7455});
+    assert!(apply(&c,json!({"action":"set_services","id":peer,"services":[{"service":"test","transport":"udp","port":999}]})).is_err());
+    apply(&c,json!({"action":"set_services","id":peer,"services":[service,{"service":"dns","transport":"udp","port":55}]})).unwrap();
+    assert!(apply(
+        &c,
+        json!({"action":"edit","id":id,"name":"mac","target":"auto","network":{}})
+    )
+    .is_err());
+    apply(&c, json!({"action":"set_services","id":peer,"services":[]})).unwrap();
     let edit = |network: Value| json!({"action":"edit","id":id,"name":"studio","target":"direct","network":network});
     assert!(apply(&c, edit(json!({"ip":"10.77.0.8"}))).is_err());
+    assert!(apply(&c, edit(json!({"system_interface":true,"tcp":[22]}))).is_err());
+    apply(&c, edit(json!({"system_interface":true,"via_proxy":true}))).unwrap();
+    let system = apply(&c, export.clone()).unwrap();
+    assert_eq!(system["config"]["endpoints"][0]["system"], true);
+    assert_eq!(system["config"]["endpoints"][0]["detour"], "gateway");
+    assert_eq!(cfg["endpoints"][0]["system"], false);
     apply(&c, edit(json!({}))).unwrap();
     apply(&c, json!({"action":"rotate","id":id})).unwrap();
     let after = apply(&c, export.clone()).unwrap();

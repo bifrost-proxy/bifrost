@@ -50,6 +50,41 @@ test("create one paired device, download and edit its private services", async (
     expect(
       snapshot.rows.find((r: { pair?: object }) => r.pair).pair.network.tcp,
     ).toEqual([443]);
+    await page.getByRole("button", { name: "Service discovery" }).click();
+    const directory = page
+      .getByRole("dialog")
+      .filter({ hasText: "Service discovery" });
+    const device = directory
+      .getByRole("row")
+      .filter({ hasText: "Studio desk" });
+    await expect(device).toContainText("Offline");
+    await device.getByRole("button", { name: "Configure" }).click();
+    const editor = page
+      .getByRole("dialog")
+      .filter({ hasText: "Automatic services" });
+    const entries = editor.getByLabel("Service entries");
+    await entries.fill("https:tcp:443 https:tcp:444");
+    await expect(editor.locator(".ant-btn-primary")).toBeDisabled();
+    await entries.fill("https:tcp:443");
+    await editor.locator(".ant-btn-primary").click();
+    await expect(device).toContainText("https · TCP 443");
+    await expect(device).toContainText("Pending");
+    await expect(device).toContainText("No grants");
+    await device.getByRole("button", { name: "Configure" }).click();
+    await entries.fill("");
+    await editor.locator(".ant-btn-primary").click();
+    await expect(editor).toHaveCount(0);
+    await expect(device).not.toContainText("TCP 443");
+    await page.keyboard.press("Escape");
+    await row.getByRole("button", { name: "Edit" }).click();
+    await dialog.locator("#system_interface").click();
+    await expect(dialog).toContainText("host firewall");
+    await dialog.locator(".ant-modal-footer .ant-btn-primary").click();
+    await expect(dialog).toContainText("Clear loopback ports first");
+    await dialog.locator("#tcp").fill("");
+    await dialog.locator(".ant-modal-footer .ant-btn-primary").click();
+    await expect(dialog).toHaveCount(0);
+    await expect(row).toContainText("OS interface");
   } finally {
     await target.close();
   }

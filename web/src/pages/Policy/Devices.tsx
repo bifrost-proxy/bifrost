@@ -36,6 +36,7 @@ import {
   type Profile,
 } from "../../api/policy";
 import { getApiErrorPayload } from "../../api/client";
+import PrivateServices from "./PrivateServices";
 import QuickDevice from "./QuickDevice";
 import { useI18n } from "../../i18n";
 
@@ -363,6 +364,7 @@ export default function Devices({ nodes }: { nodes: string[] }) {
   const [form] = Form.useForm();
   const protocol = Form.useWatch("protocol", form);
   const paired = Form.useWatch("paired", form);
+  const system = Form.useWatch("system_interface", form);
   const visibleRows = data?.rows.filter((row) => !row.owner_id);
   async function refresh() {
     const request = ++seq.current;
@@ -488,6 +490,7 @@ export default function Devices({ nodes }: { nodes: string[] }) {
       name: row?.name ?? "",
       paired: !!row?.pair,
       ip: row?.private_ip ?? "",
+      system_interface: !!row?.pair?.network.system_interface,
       via_proxy: row?.pair?.network.via_proxy ?? false,
       tcp: row?.pair?.network.tcp.join(", ") ?? "",
       udp: row?.pair?.network.udp.join(", ") ?? "",
@@ -558,7 +561,14 @@ export default function Devices({ nodes }: { nodes: string[] }) {
             )}
           </Typography.Text>
         </div>
-        <Space>
+        <Space wrap>
+          {data?.auto_services && !data.private_ha_mode && (
+            <PrivateServices
+              data={data}
+              refresh={refresh}
+              disabled={busy || !!error}
+            />
+          )}
           <Button icon={<ReloadOutlined />} disabled={busy} onClick={refresh}>
             {l("Refresh", "刷新")}
           </Button>
@@ -717,6 +727,9 @@ export default function Devices({ nodes }: { nodes: string[] }) {
                 >
                   {r.ip || "—"}
                 </Typography.Text>
+                {r.pair?.network.system_interface && (
+                  <Tag>{l("OS interface", "系统网卡")}</Tag>
+                )}
                 {r.private_ip && (
                   <Typography.Text copyable type="secondary">
                     {l("Private IP", "私网 IP")}: {r.private_ip}
@@ -918,6 +931,7 @@ export default function Devices({ nodes }: { nodes: string[] }) {
                 ? {
                     ip: values.ip?.trim() || undefined,
                     via_proxy: !!values.via_proxy,
+                    ...(system ? { system_interface: true } : {}),
                     tcp: ports(values.tcp),
                     udp: ports(values.udp),
                   }
@@ -1004,6 +1018,45 @@ export default function Devices({ nodes }: { nodes: string[] }) {
               >
                 <Switch />
               </Form.Item>
+              <Form.Item
+                name="system_interface"
+                valuePropName="checked"
+                label={l(
+                  "System WireGuard interface (advanced)",
+                  "WireGuard 系统网卡（高级）",
+                )}
+                rules={[
+                  {
+                    validator: async (_, on) => {
+                      if (
+                        on &&
+                        [
+                          form.getFieldValue("tcp"),
+                          form.getFieldValue("udp"),
+                        ].some((v) => v?.trim())
+                      )
+                        throw new Error(
+                          l(
+                            "Clear loopback ports first",
+                            "请先清空回环转发端口",
+                          ),
+                        );
+                    },
+                  },
+                ]}
+              >
+                <Switch />
+              </Form.Item>
+              {system && (
+                <Alert
+                  type="warning"
+                  showIcon
+                  title={l(
+                    "Requires privileged standalone sing-box. Use the host firewall for inbound access. Loopback forwarding and app-based VPN clients are not supported in this mode.",
+                    "需要有系统权限的独立 sing-box。入站访问由主机防火墙控制，此模式不使用回环转发，不适用于手机或 SFM。",
+                  )}
+                />
+              )}
               <Flex gap={12}>
                 {["tcp", "udp"].map((key) => (
                   <Form.Item
@@ -1047,14 +1100,16 @@ export default function Devices({ nodes }: { nodes: string[] }) {
                   </Form.Item>
                 ))}
               </Flex>
-              <Alert
-                showIcon
-                type="info"
-                title={l(
-                  "Leave ports blank for a client-only device. Grant access separately in Private Network. Reimport the profile after changing these ports.",
-                  "只访问其他设备时，端口留空。在私网管理中另行授权。修改本机端口后需重新导入配置。",
-                )}
-              />
+              {!system && (
+                <Alert
+                  showIcon
+                  type="info"
+                  title={l(
+                    "Leave ports blank for a client-only device. Grant access separately in Private Network. Reimport the profile after changing these ports.",
+                    "只访问其他设备时，端口留空。在私网管理中另行授权。修改本机端口后需重新导入配置。",
+                  )}
+                />
+              )}
             </>
           )}
           <Typography.Text type="secondary">

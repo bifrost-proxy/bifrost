@@ -685,7 +685,10 @@ impl Network {
     ) -> bool {
         use hickory_resolver::proto::{
             op::{Message, MessageType, OpCode, ResponseCode},
-            rr::{rdata::SRV, DNSClass, Name, RData, Record, RecordType},
+            rr::{
+                rdata::{PTR, SRV, TXT},
+                DNSClass, Name, RData, Record, RecordType,
+            },
         };
         // Avoid parsing ordinary forwarded traffic twice.
         if !self.dynamic
@@ -716,13 +719,22 @@ impl Network {
             return false;
         }
         let query = &request.queries[0];
-        if query.query_type() != RecordType::SRV {
-            return false;
-        }
         let name = query.name().to_ascii().to_ascii_lowercase();
         let Some(label) = name.strip_suffix(".services.bifrost.internal.") else {
             return false;
         };
+        // Keep the original type-level SRV lookup. DNS-SD clients browse
+        // PTR first and then resolve the selected instance's SRV and TXT.
+        let (instance, label) = match label.split_once('.') {
+            Some((owner, rest)) if owner.starts_with("device-") => (Some(&owner[7..]), rest),
+            _ => (None, label),
+        };
+        if !matches!(
+            (query.query_type(), instance),
+            (RecordType::SRV, _) | (RecordType::PTR, None) | (RecordType::TXT, Some(_))
+        ) {
+            return false;
+        }
         let Some((service, transport)) = label
             .strip_prefix('_')
             .and_then(|label| label.rsplit_once("._"))
@@ -753,20 +765,35 @@ impl Network {
                 response.metadata.authoritative = true;
                 response.metadata.recursion_desired = request.metadata.recursion_desired;
                 response.queries = request.queries.clone();
-                if records.is_empty() {
-                    response.metadata.response_code = ResponseCode::NXDomain;
-                }
-                for record in records {
-                    let Ok(target) =
-                        Name::from_ascii(format!("device-{}.bifrost.internal.", record.device_id))
-                    else {
-                        return;
+                for record in records
+                    .iter()
+                    .filter(|r| instance.is_none_or(|id| id == r.device_id))
+                {
+                    let owner = format!("device-{}", record.device_id);
+                    let data = match query.query_type() {
+                        RecordType::PTR => {
+                            let Ok(target) = Name::from_ascii(format!("{owner}.{name}")) else {
+                                return;
+                            };
+                            RData::PTR(PTR(target))
+                        }
+                        RecordType::TXT => RData::TXT(TXT::new(vec![String::new()])),
+                        _ => {
+                            let Ok(target) = Name::from_ascii(format!("{owner}.bifrost.internal."))
+                            else {
+                                return;
+                            };
+                            RData::SRV(SRV::new(0, 0, record.port, target))
+                        }
                     };
                     response.add_answer(Record::from_rdata(
                         query.name().clone(),
                         u32::from(record.ttl_seconds.min(5)),
-                        RData::SRV(SRV::new(0, 0, record.port, target)),
+                        data,
                     ));
+                }
+                if response.answers.is_empty() {
+                    response.metadata.response_code = ResponseCode::NXDomain;
                 }
                 let Ok(payload) = response.to_vec() else {
                     return;
@@ -1448,6 +1475,39 @@ mod tests {
         let answer = resolve(a, &query).unwrap();
         assert_eq!(answer.answers.len(), 1);
         assert!(matches!(&answer.answers[0].data,RData::SRV(srv) if srv.port==7455));
+        let ty = "_sill._tcp.services.bifrost.internal";
+        let ptr = make_query(ty, 12, A);
+        let answer = resolve(a, &ptr).unwrap();
+        let instance = format!("device-{B_ID}.{ty}");
+        assert!(
+            matches!(&answer.answers[0].data,RData::PTR(value) if value.0.to_ascii()==format!("{instance}."))
+        );
+        let srv = make_query(&instance, 33, A);
+        let txt = make_query(&instance, 16, A);
+        assert!(
+            matches!(&resolve(a,&srv).unwrap().answers[0].data,RData::SRV(value) if value.port==7455)
+        );
+        assert!(matches!(
+            &resolve(a, &txt).unwrap().answers[0].data,
+            RData::TXT(_)
+        ));
+        assert_eq!(
+            resolve(a, &make_query(&format!("device-{A_ID}.{ty}"), 33, A))
+                .unwrap()
+                .metadata
+                .response_code,
+            ResponseCode::NXDomain
+        );
+        assert_eq!(
+            resolve(
+                a,
+                &make_query("_sill._udp.services.bifrost.internal", 12, A)
+            )
+            .unwrap()
+            .metadata
+            .response_code,
+            ResponseCode::NXDomain
+        );
         let wrong = make_query("_sill._udp.services.bifrost.internal", 33, A);
         assert_eq!(
             resolve(a, &wrong).unwrap().metadata.response_code,
@@ -1483,6 +1543,12 @@ mod tests {
             resolve(a, &query).unwrap().to_vec().unwrap(),
             unknown.to_vec().unwrap()
         );
+        for q in [&ptr, &srv, &txt] {
+            assert_eq!(
+                resolve(a, q).unwrap().metadata.response_code,
+                ResponseCode::NXDomain
+            );
+        }
         let mut bad_ip = query.clone();
         bad_ip[10] ^= 0xff;
         assert!(!network.service_dns_reply(a, &bad_ip, &center, |_| panic!("invalid ipv4")));
@@ -1498,6 +1564,8 @@ mod tests {
         );
         for ignored in [
             make_query("_sill._tcp.example.com", 33, A),
+            make_query(ty, 16, A),
+            make_query(&instance, 12, A),
             make_query("plain.services.bifrost.internal", 33, A),
             make_query("_sill._sctp.services.bifrost.internal", 33, A),
         ] {

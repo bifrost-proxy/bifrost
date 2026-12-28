@@ -34,6 +34,14 @@ fn device_selector_and_options() {
     assert_eq!(identity(&data, "b").unwrap(), "b");
     for (args, expected) in [
         ("add a", Ok(Value::Null)),
+        (
+            "add a --private --system-interface",
+            Ok(json!({"system_interface":true})),
+        ),
+        (
+            "add a --private --userspace",
+            Ok(json!({"system_interface":false})),
+        ),
         ("add a --via-proxy", Err(())),
         ("add a --private --listen-tcp x", Err(())),
         (
@@ -164,6 +172,8 @@ fn device_client_round_trip() {
             target: "auto".into(),
             network: NetworkArgs {
                 private: false,
+                system_interface: false,
+                userspace: false,
                 ip: None,
                 via_proxy: false,
                 direct: false,
@@ -189,6 +199,11 @@ fn device_client_round_trip() {
     )
     .unwrap();
     assert_eq!(std::fs::read(&private_out).unwrap(), [3, 1, 0]);
+    run(parse("services"), port).unwrap();
+    run(parse("advertise phone http:tcp:22 dns:udp:53"), port).unwrap();
+    run(parse("advertise phone --clear"), port).unwrap();
+    assert!(run(parse("advertise phone invalid"), port).is_err());
+    assert!(run(parse("advertise phone http:tcp:x"), port).is_err());
     drop(std::net::TcpStream::connect(("127.0.0.1", port)).unwrap());
     let writes = server.join().unwrap();
     assert_eq!(
@@ -201,6 +216,13 @@ fn device_client_round_trip() {
     assert_eq!(writes[5]["rules"][1]["tcp"], json!([22, 80]));
     assert_eq!(writes[6]["rules"][1]["udp"], json!([53]));
     assert_eq!(writes[7]["rules"].as_array().unwrap().len(), 1);
+    assert_eq!(writes[13]["action"], "set_services");
+    assert_eq!(writes[13]["id"], "aa");
+    assert_eq!(
+        writes[13]["services"][1],
+        json!({"service":"dns","port":53,"transport":"udp"})
+    );
+    assert_eq!(writes[14]["services"], json!([]));
     assert_eq!(writes[8]["action"], "delete");
     assert_eq!(writes[10]["host"], "gateway.test");
     assert_eq!(writes[11]["host"], "custom.test");

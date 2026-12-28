@@ -334,6 +334,8 @@ struct Store {
     rows: BTreeMap<String, Record>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pairs: BTreeMap<String, managed::Pair>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    auto_services: BTreeMap<String, Vec<private_services::Advertisement>>,
     // Explicit administrator-owned credential UUID -> canonical WireGuard
     // device UUID. An existing device database has no cross-protocol grants.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -409,6 +411,7 @@ impl Devices {
             {
                 Some(store)
                     if store.valid_pairs()
+                        && store.valid_advertisements()
                         && store.valid_private_only()
                         && store
                             .private_network_policy
@@ -657,6 +660,10 @@ enum Command {
         target: String,
         network: Option<managed::Network>,
     },
+    SetServices {
+        id: String,
+        services: Vec<private_services::Advertisement>,
+    },
     CreatePrivateWireguard {
         name: String,
     },
@@ -826,7 +833,7 @@ impl State {
             );
         }
         self.store.present(&mut rows, &self.accounts);
-        json!({"private_enabled":self.private_policy_snapshot.enabled,"revision":self.store.revision,"local_ips":local_ips,"listeners":listeners,"rows":rows})
+        json!({"auto_services":self.store.auto_services,"private_enabled":self.private_policy_snapshot.enabled,"revision":self.store.revision,"local_ips":local_ips,"listeners":listeners,"rows":rows})
     }
     // Mixed profiles use their authenticated proxy to fetch rules; the
     // WireGuard device endpoint does not require a separate TUIC listener.
@@ -945,6 +952,14 @@ impl Center {
         let rotate = matches!(change.command, Command::Rotate { .. });
         let creating = matches!(change.command, Command::Create { .. });
         let id = match change.command {
+            Command::SetServices { id, services } => {
+                refresh = false;
+                if !services.is_empty() && !self.private_services_available(&state) {
+                    return Err("Private service directory unavailable".into());
+                }
+                next.set_advertisements(&state, &id, services)?;
+                id
+            }
             Command::Create {
                 protocol,
                 name,
@@ -1054,6 +1069,8 @@ impl Center {
             Command::Delete { id } => {
                 next.rows.remove(&id).ok_or("Unknown device")?;
                 next.remove_pair(&id, self.devices.private_ha_mode())?;
+                next.auto_services
+                    .retain(|key, _| next.rows.contains_key(key));
                 // Never transfer a stale grant to a replacement at the same
                 // address or with the same display name.
                 next.private_bindings.remove(&id);
@@ -1257,6 +1274,9 @@ impl Center {
                 peer.secret = listener.generate();
                 peer.feed_secret = None;
             }
+        }
+        if !next.valid_advertisements() {
+            return Err("Check service names, duplicates, limits and receiving ports".into());
         }
         if !next.valid_private_only() || !next.valid_pairs() {
             return Err("Invalid private credential scope".into());

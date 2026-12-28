@@ -212,6 +212,7 @@
 | [unified-protocol-listeners.md](./unified-protocol-listeners.md) | 统一协议监听管理、设备账号与观测全协议 | 5 | 普通/桌面启动下统一协议监听热启停与主端口合并编辑、主端口热重绑零中断、策略中心设备账号桌面端 CORS/Origin 修复与空监听引导、观测页全 13 种代理/VPN 协议统计防双算及亮暗双主题验收 |
 | [udp-endpoints.md](./udp-endpoints.md) | Hysteria 2, TUIC v5 and WireGuard | 6 | Listener opt-in, certificate export, sing-box TCP/UDP routing, source filtering and device bindings |
 | [managed-devices.md](./managed-devices.md) | 设备管理与私网配置导出 | 4 | 新建、增删改、配置下载、私网授权与撤销 |
+| [private-discovery.md](./private-discovery.md) | 私网服务发现 | 3 | 在线登记、撤权、系统网卡配置、管理端与本机 Bonjour |
 | [wireguard-private-network.md](./wireguard-private-network.md) | WireGuard private network | 7 | Per-device ACL, peer routing, revocation, client and isolated gateway acceptance |
 | [encrypted-proxy-interop.md](./encrypted-proxy-interop.md) | Shadowsocks and Trojan | 13 | Multi-process TCP and UDP routing, account certificates, Bifrost pairs and sing-box interoperability, absolute HTTPS, UDP recording, multi-user authentication, large transfers and reconnects |
 | [proxy-client-nodelay.md](./proxy-client-nodelay.md) | TCP_NODELAY on accepted sockets | 1 | Check the socket option and compare small replies over HTTP, SSE, CONNECT and both SOCKS5 listeners. |

@@ -8,6 +8,8 @@ pub(super) struct Network {
     pub ip: Option<IpAddr>,
     #[serde(default)]
     pub via_proxy: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub system_interface: bool,
     #[serde(default)]
     pub tcp: Vec<u16>,
     #[serde(default)]
@@ -56,7 +58,7 @@ impl Store {
                     .filter(|r| r.address == peer.address)
                     .count()
                     == 1
-                && private_policy::valid_ports(&pair.network.tcp, &pair.network.udp, false)
+                && pair.network.valid()
                 && !self.private_bindings.contains_key(id)
                 && !self.private_bindings.values().any(|v| v == &pair.id)
         })
@@ -116,7 +118,10 @@ impl Store {
         if proxy.protocol == "wireguard" || self.private_bindings.contains_key(id) {
             return Err("Choose an unbound proxy device".into());
         }
-        if !private_policy::valid_ports(&network.tcp, &network.udp, false) {
+        if network.system_interface && (!network.tcp.is_empty() || !network.udp.is_empty()) {
+            return Err("System interfaces require host firewall rules, not loopback ports".into());
+        }
+        if !network.valid() {
             return Err("Use up to 128 unique, non-zero local ports".into());
         }
         let listener = state.account_listener("wireguard")?;
@@ -194,11 +199,20 @@ impl Store {
 }
 
 impl Network {
+    fn valid(&self) -> bool {
+        (!self.system_interface || (self.tcp.is_empty() && self.udp.is_empty()))
+            && private_policy::valid_ports(&self.tcp, &self.udp, false)
+    }
+
     pub(super) fn routes(&self, config: &mut Value) {
         if self.via_proxy {
             let endpoint = &mut config["endpoints"][0];
             endpoint["detour"] = json!("gateway");
             endpoint["peers"][0]["address"] = json!("127.0.0.1");
+        }
+        if self.system_interface {
+            config["endpoints"][0]["system"] = json!(true);
+            return;
         }
         // sing-box maps traffic to the endpoint's own address to loopback.
         // Fence other inbound traffic before DNS and private-LAN shortcuts.
