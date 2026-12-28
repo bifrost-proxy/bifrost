@@ -4,7 +4,9 @@
 
 在 main 运行 [Release](../.github/workflows/release.yml) 选择版本增量，或推送已有版本的 v 开头 Tag。发布任务串行执行。手动升版时，工作流将 main 和 Tag 一次性推送，后续任务固定使用同一提交。
 
-Ubuntu 只构建一次 Web 前端和一次桌面前端，分别保留 web/dist 和 web/dist-desktop。九个平台任务下载这两份资源。macOS 和 Windows 在 CLI 打包后把原编译结果复制给 Tauri，保留独立归档和签名检查。Apple Silicon 只需要分配一台机器。桌面打包出错时，重跑单位是整个目标平台。
+Ubuntu 只构建一次 Web 前端和一次桌面前端，分别保留 web/dist 和 web/dist-desktop。五个 Linux 任务、两个 Windows 任务和一个 macOS 任务下载这两份资源，合计交付九个目标平台。macOS 和 Windows 在 CLI 打包后把原编译结果复制给 Tauri，保留独立归档和签名检查。
+
+Release 的两个 macOS 目标共用一个 `macos-15` ARM64 runner。先交叉编译、校验并上传 x86_64 产物，再准备 ARM64 专用的 sherpa-onnx 库，构建并上传 aarch64 产物。两次构建各自更新 Tauri sidecar，按目标隔离 CLI 和 DMG 目录及校验和。任一步失败都会阻止发布，重跑整个 macOS 任务会覆盖两套同名产物。普通 CI 仍按架构独立调度。
 
 [产物检查](../scripts/ci/release_assets.py) 要求七个 Unix 目标各有 tar.gz 和 tar.xz、两个 Windows 目标各有 zip，另有两个 DMG 和两个 MSI。逐一复算 SHA-256 并核对文件名，齐全后生成校验清单，加上 20 个安装包一起发布。Homebrew 直接使用核验结果。npm 按[分发设计](npm-distribution.md)核验已有包，预发布沿用 next 并跳过 Homebrew。
 
