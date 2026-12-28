@@ -1,7 +1,7 @@
 mod ax_tree;
 use ax_tree::{ax_element_doc_text, find_document_text_in_tree, find_target_ax_window, walk_ax};
 mod chromium;
-mod ime;
+pub(crate) mod ime;
 mod scroll;
 
 use std::collections::HashSet;
@@ -1162,6 +1162,7 @@ impl ComputerBackend for MacOsComputerBackend {
                 }
             },
         );
+        ime::restore_pending_ime_now();
         macos_objc::end_takeover_session();
     }
 

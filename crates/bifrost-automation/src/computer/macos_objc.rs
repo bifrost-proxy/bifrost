@@ -1194,6 +1194,123 @@ pub fn write_pasteboard_with_fallback(
     write_pbcopy(text.as_bytes())
 }
 
+/// Safety settle window between dispatching `Cmd+V` and restoring the user's prior
+/// `NSPasteboard` contents, widened for high-concurrency multi-app desktop loads where
+/// the target app reads `NSPasteboard` asynchronously.
+pub(crate) const PASTE_RESTORE_SETTLE_DELAY: Duration = Duration::from_millis(150);
+
+/// Returns `NSPasteboard.generalPasteboard.changeCount` (monotonically incremented on every write).
+pub fn pasteboard_change_count() -> Option<isize> {
+    let _pool = AutoreleasePool::new();
+    let pb_cls = get_class("NSPasteboard");
+    if pb_cls.is_null() {
+        return None;
+    }
+    // SAFETY: Standard AppKit read-only NSPasteboard changeCount query.
+    unsafe {
+        let pb = msg_send_id0(pb_cls, get_sel("generalPasteboard"));
+        if pb.is_null() {
+            return None;
+        }
+        Some(msg_send_usize0(pb, get_sel("changeCount")) as isize)
+    }
+}
+
+/// Generic clipboard save/write/paste/settle/guarded-restore state machine.
+/// Returns `Ok(None)` when `write` fails so callers can fall back to `pbpaste`/`pbcopy`.
+pub(crate) fn paste_with_clipboard_restore_ops<S, F>(
+    save: impl FnOnce() -> Option<S>,
+    write: impl FnOnce() -> bool,
+    change_count: impl Fn() -> Option<isize>,
+    trigger_paste: F,
+    sleep: impl FnOnce(Duration),
+    restore: impl FnOnce(&S) -> bool,
+) -> crate::config::Result<Option<bool>>
+where
+    F: FnOnce() -> crate::config::Result<()>,
+{
+    let saved = save();
+    if !write() {
+        return Ok(None);
+    }
+    let written_change_count = change_count();
+    let res = trigger_paste();
+    let restored = if let Some(ref original) = saved {
+        if res.is_ok() {
+            sleep(PASTE_RESTORE_SETTLE_DELAY);
+        }
+        let external_write = written_change_count
+            .zip(change_count())
+            .is_some_and(|(expected, current)| current != expected);
+        if external_write {
+            false
+        } else {
+            restore(original)
+        }
+    } else {
+        false
+    };
+    res?;
+    Ok(Some(restored))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paste_with_clipboard_restore_with_fallback<P, B, F>(
+    save_primary: impl FnOnce() -> Option<P>,
+    write_primary: impl FnOnce() -> bool,
+    restore_primary: impl FnOnce(&P) -> bool,
+    save_fallback: impl FnOnce() -> Option<B>,
+    write_fallback: impl FnOnce() -> crate::config::Result<()>,
+    restore_fallback: impl FnOnce(&B) -> bool,
+    change_count: impl Fn() -> Option<isize>,
+    trigger_paste: F,
+    sleep: impl FnMut(Duration),
+) -> crate::config::Result<bool>
+where
+    F: FnOnce() -> crate::config::Result<()>,
+{
+    let mut trigger_paste = Some(trigger_paste);
+    let mut sleep = sleep;
+    if let Some(restored) = paste_with_clipboard_restore_ops(
+        save_primary,
+        write_primary,
+        &change_count,
+        || trigger_paste.take().expect("trigger_paste invoked once")(),
+        &mut sleep,
+        restore_primary,
+    )? {
+        return Ok(restored);
+    }
+
+    let mut write_err: Option<crate::config::AutomationError> = None;
+    let restored = paste_with_clipboard_restore_ops(
+        save_fallback,
+        || match write_fallback() {
+            Ok(()) => true,
+            Err(err) => {
+                write_err = Some(err);
+                false
+            }
+        },
+        &change_count,
+        || trigger_paste.take().expect("trigger_paste invoked once")(),
+        &mut sleep,
+        restore_fallback,
+    )?;
+    if let Some(err) = write_err {
+        return Err(err);
+    }
+    Ok(restored.unwrap_or(false))
+}
+
+fn read_pbpaste_bytes() -> Option<Vec<u8>> {
+    Command::new("pbpaste")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| o.stdout)
+}
+
 pub fn paste_with_clipboard_restore<F>(
     text: &str,
     html: Option<&str>,
@@ -1203,34 +1320,17 @@ pub fn paste_with_clipboard_restore<F>(
 where
     F: FnOnce() -> crate::config::Result<()>,
 {
-    let saved_pb = save_pasteboard();
-    if write_pasteboard_rich(text, html, markdown) {
-        let res = trigger_paste();
-        let restored = if let Some(ref original) = saved_pb {
-            std::thread::sleep(Duration::from_millis(80));
-            restore_pasteboard(original)
-        } else {
-            false
-        };
-        res?;
-        return Ok(restored);
-    }
-
-    let prev = Command::new("pbpaste")
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| o.stdout);
-    write_pbcopy(text.as_bytes())?;
-    let res = trigger_paste();
-    let restored = if let Some(orig) = prev {
-        std::thread::sleep(Duration::from_millis(80));
-        write_pbcopy(&orig).is_ok()
-    } else {
-        false
-    };
-    res?;
-    Ok(restored)
+    paste_with_clipboard_restore_with_fallback(
+        save_pasteboard,
+        || write_pasteboard_rich(text, html, markdown),
+        restore_pasteboard,
+        read_pbpaste_bytes,
+        || write_pbcopy(text.as_bytes()),
+        |orig| write_pbcopy(orig).is_ok(),
+        pasteboard_change_count,
+        trigger_paste,
+        std::thread::sleep,
+    )
 }
 
 fn write_pbcopy(bytes: &[u8]) -> crate::config::Result<()> {
@@ -1351,6 +1451,7 @@ pub fn begin_takeover_session(abort: &AbortSwitch) {
 
 /// Immediately releases any active keep-awake assertion and clears takeover indicator state.
 pub fn end_takeover_session() {
+    crate::computer::macos::ime::restore_pending_ime_now();
     reset_mouse_takeover_tracker();
     *ACTIVE_KEEP_AWAKE.lock() = None;
     show_takeover_indicator(false);
@@ -1578,5 +1679,158 @@ mod tests {
         assert!(!is_foreground_mouse_takeover_armed());
         assert!(running_application_bundle_path(0).is_none());
         let _ = running_application_bundle_path(std::process::id());
+    }
+
+    #[test]
+    fn paste_restore_uses_widened_settle_window_and_change_count_guard() {
+        assert!(PASTE_RESTORE_SETTLE_DELAY >= Duration::from_millis(120));
+        assert!(PASTE_RESTORE_SETTLE_DELAY <= Duration::from_millis(180));
+        // Read-only AppKit changeCount query never panics or mutates clipboard.
+        let _ = pasteboard_change_count();
+
+        // 1. Normal flow waits PASTE_RESTORE_SETTLE_DELAY and restores original when changeCount is unchanged.
+        let mut slept = None;
+        let mut restored_val = None;
+        let res = paste_with_clipboard_restore_ops(
+            || Some("SENTINEL".to_string()),
+            || true,
+            || Some(42),
+            || Ok(()),
+            |d| slept = Some(d),
+            |orig| {
+                restored_val = Some(orig.clone());
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(res, Some(true));
+        assert_eq!(slept, Some(PASTE_RESTORE_SETTLE_DELAY));
+        assert_eq!(restored_val.as_deref(), Some("SENTINEL"));
+
+        // 2. Concurrent external clipboard write (changeCount advanced) skips restore to avoid clobbering.
+        let calls = std::cell::Cell::new(0usize);
+        let mut restore_called = false;
+        let res_ext = paste_with_clipboard_restore_ops(
+            || Some("SENTINEL".to_string()),
+            || true,
+            || {
+                let n = calls.get();
+                calls.set(n + 1);
+                Some(if n == 0 { 100 } else { 101 })
+            },
+            || Ok(()),
+            |_| {},
+            |_| {
+                restore_called = true;
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(res_ext, Some(false));
+        assert!(!restore_called);
+
+        // 3. Write failure returns Ok(None) so caller falls back to pbcopy without invoking trigger_paste.
+        let res_fallback = paste_with_clipboard_restore_ops(
+            || Some("SENTINEL".to_string()),
+            || false,
+            || Some(1),
+            || panic!("trigger_paste must not run when write fails"),
+            |_| panic!("sleep must not run when write fails"),
+            |_| panic!("restore must not run when write fails"),
+        )
+        .unwrap();
+        assert_eq!(res_fallback, None);
+
+        // 4. Missing saved snapshot skips sleep/restore and returns Ok(Some(false)).
+        let res_no_saved = paste_with_clipboard_restore_ops(
+            || None::<String>,
+            || true,
+            || Some(7),
+            || Ok(()),
+            |_| panic!("no sleep when nothing saved"),
+            |_| panic!("no restore when nothing saved"),
+        )
+        .unwrap();
+        assert_eq!(res_no_saved, Some(false));
+
+        // 5. trigger_paste error restores original immediately without waiting settle delay and propagates error.
+        let mut err_slept = false;
+        let mut err_restored = false;
+        let res_err = paste_with_clipboard_restore_ops(
+            || Some("SENTINEL".to_string()),
+            || true,
+            || Some(9),
+            || {
+                Err(crate::config::AutomationError::ComputerUse(
+                    "synthetic paste error".into(),
+                ))
+            },
+            |_| err_slept = true,
+            |_| {
+                err_restored = true;
+                true
+            },
+        );
+        assert!(res_err.is_err());
+        assert!(!err_slept);
+        assert!(err_restored);
+
+        // 6. Primary write failure transparently falls back to pbcopy path with widened settle + changeCount guard.
+        let mut fb_slept = None;
+        let mut fb_restored = None;
+        let fb_ok = paste_with_clipboard_restore_with_fallback(
+            || Some("unused".to_string()),
+            || false,
+            |_| panic!("primary restore must not run"),
+            || Some(b"FALLBACK_SENTINEL".to_vec()),
+            || Ok(()),
+            |orig| {
+                fb_restored = Some(orig.clone());
+                true
+            },
+            || Some(55),
+            || Ok(()),
+            |d| fb_slept = Some(d),
+        )
+        .unwrap();
+        assert!(fb_ok);
+        assert_eq!(fb_slept, Some(PASTE_RESTORE_SETTLE_DELAY));
+        assert_eq!(
+            fb_restored.as_deref(),
+            Some(b"FALLBACK_SENTINEL".as_slice())
+        );
+
+        // 7. Primary success short-circuits fallback completely.
+        let primary_ok = paste_with_clipboard_restore_with_fallback(
+            || Some("ORIG".to_string()),
+            || true,
+            |_| true,
+            || panic!("fallback save must not run"),
+            || panic!("fallback write must not run"),
+            |_: &Vec<u8>| panic!("fallback restore must not run"),
+            || Some(12),
+            || Ok(()),
+            |_| {},
+        )
+        .unwrap();
+        assert!(primary_ok);
+
+        // 8. Fallback write error propagates cleanly without invoking trigger_paste.
+        let fb_err = paste_with_clipboard_restore_with_fallback(
+            || Some("unused".to_string()),
+            || false,
+            |_| false,
+            || Some(b"ORIG".to_vec()),
+            || {
+                Err(crate::config::AutomationError::ComputerUse(
+                    "pbcopy failed".into(),
+                ))
+            },
+            |_| false,
+            || Some(1),
+            || panic!("trigger_paste must not run on fallback write error"),
+            |_| {},
+        );
+        assert!(fb_err.is_err());
     }
 }

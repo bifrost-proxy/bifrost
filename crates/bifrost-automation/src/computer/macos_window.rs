@@ -1,4 +1,5 @@
 use std::process::Command;
+use std::time::Duration;
 
 use core_foundation::array::CFArray;
 use core_foundation::base::{CFRelease, CFType, CFTypeRef, TCFType};
@@ -320,6 +321,8 @@ fn set_ax_size(win_ref: AXUIElementRef, w: f64, h: f64) -> i32 {
 
 const WINDOW_MOVE_TOLERANCE_PX: f64 = 20.0;
 const WINDOW_SIZE_TOLERANCE_PX: f64 = 10.0;
+const SIZE_SETTLE_POLL_STEP: Duration = Duration::from_millis(10);
+const SIZE_SETTLE_MAX_POLLS: usize = 8; // bounded 80ms ceiling between AXSize and AXPosition
 
 pub(crate) struct WindowGeometryReconcile {
     pub bounds: Option<crate::ax::AxRect>,
@@ -358,8 +361,9 @@ pub(crate) fn window_size_mismatch(
     }
 }
 
-/// Applies `AXSize` before `AXPosition` so AppKit windows (e.g. TextEdit) do not shift their
-/// top-left `y` origin or partially converge when resized and moved in the same call.
+/// Applies `AXSize` before `AXPosition` with a bounded size-settle wait when both are requested,
+/// preventing AppKit windows from discarding a pending `AXSize` when `AXPosition` arrives
+/// back-to-back in the same run-loop turn.
 fn apply_ax_window_geometry(
     win_ref: AXUIElementRef,
     requested_pos: Option<(f64, f64)>,
@@ -370,6 +374,8 @@ fn apply_ax_window_geometry(
         requested_size,
         |w, h| set_ax_size(win_ref, w, h),
         |px, py| set_ax_position_point(win_ref, px, py),
+        || ax_bounds(win_ref),
+        std::thread::sleep,
     )
 }
 
@@ -383,7 +389,7 @@ fn reconcile_ax_window_geometry(
         requested_pos,
         requested_size,
         initial_bounds,
-        || std::thread::sleep(std::time::Duration::from_millis(30)),
+        std::thread::sleep,
         |w, h| set_ax_size(win_ref, w, h),
         |px, py| set_ax_position_point(win_ref, px, py),
         || ax_bounds(win_ref),
@@ -452,16 +458,69 @@ fn build_window_manage_response(
     json!({ "window": win_obj })
 }
 
+/// Polls `read_bounds` with bounded short steps after `AXSize` so AppKit commits the resized
+/// frame before a subsequent `AXPosition` arrives. Stops early as soon as the size converges,
+/// stabilizes at a clamped size away from `before`, or bounds become unreadable.
+pub(crate) fn wait_for_window_size_settle(
+    before: Option<&crate::ax::AxRect>,
+    target_w: f64,
+    target_h: f64,
+    read_bounds: &mut impl FnMut() -> Option<crate::ax::AxRect>,
+    sleep: &mut impl FnMut(Duration),
+) -> Option<crate::ax::AxRect> {
+    if let Some(b) = before {
+        if (b.width - target_w).abs() < 1.0 && (b.height - target_h).abs() < 1.0 {
+            return Some(b.clone());
+        }
+    }
+    let mut last_changed: Option<(f64, f64)> = None;
+    let mut latest = None;
+    for _ in 0..SIZE_SETTLE_MAX_POLLS {
+        sleep(SIZE_SETTLE_POLL_STEP);
+        let Some(cur) = read_bounds() else {
+            break;
+        };
+        latest = Some(cur.clone());
+        if window_size_mismatch(target_w, target_h, Some(&cur)).is_none() {
+            break;
+        }
+        if let Some(b) = before {
+            let changed_from_before =
+                (cur.width - b.width).abs() >= 1.0 || (cur.height - b.height).abs() >= 1.0;
+            if changed_from_before {
+                if let Some((lw, lh)) = last_changed {
+                    if (cur.width - lw).abs() < 1.0 && (cur.height - lh).abs() < 1.0 {
+                        break;
+                    }
+                }
+                last_changed = Some((cur.width, cur.height));
+            }
+        }
+    }
+    latest
+}
+
 pub(crate) fn apply_window_geometry_with(
     requested_pos: Option<(f64, f64)>,
     requested_size: Option<(f64, f64)>,
     mut set_size: impl FnMut(f64, f64) -> i32,
     mut set_pos: impl FnMut(f64, f64) -> i32,
+    mut read_bounds: impl FnMut() -> Option<crate::ax::AxRect>,
+    mut sleep: impl FnMut(Duration),
 ) -> Result<()> {
     if let Some((w, h)) = requested_size {
+        let before = if requested_pos.is_some() {
+            read_bounds()
+        } else {
+            None
+        };
         let rc = set_size(w, h);
         if rc != 0 {
             return Err(ax_err("window_manage resize", "AXSize", rc));
+        }
+        if requested_pos.is_some() {
+            let _ =
+                wait_for_window_size_settle(before.as_ref(), w, h, &mut read_bounds, &mut sleep);
         }
     }
     if let Some((px, py)) = requested_pos {
@@ -477,10 +536,10 @@ pub(crate) fn reconcile_window_geometry_with_hooks(
     requested_pos: Option<(f64, f64)>,
     requested_size: Option<(f64, f64)>,
     initial_bounds: Option<crate::ax::AxRect>,
-    sleep_once: impl FnOnce(),
+    mut sleep: impl FnMut(Duration),
     mut set_size: impl FnMut(f64, f64) -> i32,
     mut set_pos: impl FnMut(f64, f64) -> i32,
-    read_bounds: impl FnOnce() -> Option<crate::ax::AxRect>,
+    mut read_bounds: impl FnMut() -> Option<crate::ax::AxRect>,
 ) -> WindowGeometryReconcile {
     if requested_pos.is_none() && requested_size.is_none() {
         return WindowGeometryReconcile {
@@ -490,16 +549,38 @@ pub(crate) fn reconcile_window_geometry_with_hooks(
             warnings: Vec::new(),
         };
     }
-    reconcile_window_geometry_with(requested_pos, requested_size, initial_bounds, || {
-        sleep_once();
-        if let Some((w, h)) = requested_size {
-            let _ = set_size(w, h);
-        }
-        if let Some((px, py)) = requested_pos {
-            let _ = set_pos(px, py);
-        }
-        read_bounds()
-    })
+    reconcile_window_geometry_with(
+        requested_pos,
+        requested_size,
+        initial_bounds.clone(),
+        || {
+            sleep(Duration::from_millis(30));
+            let current = read_bounds();
+            let ref_bounds = current.as_ref().or(initial_bounds.as_ref());
+            let size_mismatched = requested_size
+                .is_some_and(|(w, h)| window_size_mismatch(w, h, ref_bounds).is_some());
+            let pos_mismatched = requested_pos
+                .is_some_and(|(px, py)| window_move_mismatch(px, py, ref_bounds).is_some());
+            if !size_mismatched && !pos_mismatched && current.is_some() {
+                return current;
+            }
+            if size_mismatched {
+                if let Some((w, h)) = requested_size {
+                    let _ = set_size(w, h);
+                    let _ =
+                        wait_for_window_size_settle(ref_bounds, w, h, &mut read_bounds, &mut sleep);
+                }
+                if let Some((px, py)) = requested_pos {
+                    let _ = set_pos(px, py);
+                }
+            } else if pos_mismatched {
+                if let Some((px, py)) = requested_pos {
+                    let _ = set_pos(px, py);
+                }
+            }
+            read_bounds()
+        },
+    )
 }
 
 pub(crate) fn reconcile_window_geometry_with(
@@ -677,8 +758,21 @@ mod window_move_tests {
         assert!(failed.warnings[0].contains("600.0x390.0"));
         assert!(failed.warnings[0].contains("560.0x360.0"));
 
-        // Verify AXSize is applied strictly before AXPosition and errors propagate cleanly.
+        // Verify AXSize is applied strictly before AXPosition with bounded settle polling.
         let order = std::cell::RefCell::new(Vec::new());
+        let poll_idx = std::cell::Cell::new(0usize);
+        let initial_old = AxRect {
+            x: 242.0,
+            y: 107.0,
+            width: 656.0,
+            height: 422.0,
+        };
+        let resized_not_moved = AxRect {
+            x: 242.0,
+            y: 107.0,
+            width: 560.0,
+            height: 360.0,
+        };
         apply_window_geometry_with(
             Some((180.0, 140.0)),
             Some((560.0, 360.0)),
@@ -690,47 +784,93 @@ mod window_move_tests {
                 order.borrow_mut().push(format!("pos:{x},{y}"));
                 0
             },
+            || {
+                let idx = poll_idx.get();
+                poll_idx.set(idx + 1);
+                // 0 = before size, 1 = still old size (async AppKit), 2 = converged!
+                if idx < 2 {
+                    Some(initial_old.clone())
+                } else {
+                    Some(resized_not_moved.clone())
+                }
+            },
+            |d| {
+                order
+                    .borrow_mut()
+                    .push(format!("sleep:{}ms", d.as_millis()))
+            },
         )
         .unwrap();
-        assert_eq!(*order.borrow(), vec!["size:560x360", "pos:180,140"]);
-        assert!(
-            apply_window_geometry_with(None, Some((560.0, 360.0)), |_, _| -25200, |_, _| 0)
-                .is_err()
+        assert_eq!(
+            *order.borrow(),
+            vec!["size:560x360", "sleep:10ms", "sleep:10ms", "pos:180,140"]
         );
-        assert!(
-            apply_window_geometry_with(Some((10.0, 20.0)), None, |_, _| 0, |_, _| -25200).is_err()
-        );
+        assert!(apply_window_geometry_with(
+            None,
+            Some((560.0, 360.0)),
+            |_, _| -25200,
+            |_, _| 0,
+            || None,
+            |_| {},
+        )
+        .is_err());
+        assert!(apply_window_geometry_with(
+            Some((10.0, 20.0)),
+            None,
+            |_, _| 0,
+            |_, _| -25200,
+            || None,
+            |_| {},
+        )
+        .is_err());
 
         // Hooks reconcile: no-op when neither pos nor size requested.
         let noop = reconcile_window_geometry_with_hooks(
             None,
             None,
             Some(target.clone()),
-            || panic!("no sleep"),
+            |_| panic!("no sleep"),
             |_, _| 0,
             |_, _| 0,
             || None,
         );
         assert!(noop.moved.is_none() && noop.resized.is_none() && noop.warnings.is_empty());
 
-        // Hooks reconcile: mismatch sleeps once, re-applies size then pos, and reads final bounds.
+        // Hooks reconcile: size+pos mismatch sleeps 30ms, re-applies size -> settle -> pos, reads final bounds.
         let retry_steps = std::cell::RefCell::new(Vec::new());
+        let retry_reads = std::cell::Cell::new(0usize);
         let retried_res = reconcile_window_geometry_with_hooks(
             Some((180.0, 140.0)),
             Some((560.0, 360.0)),
-            Some(half_converged),
-            || retry_steps.borrow_mut().push("sleep"),
+            Some(half_converged.clone()),
+            |d| {
+                retry_steps
+                    .borrow_mut()
+                    .push(format!("sleep:{}", d.as_millis()))
+            },
             |_, _| {
-                retry_steps.borrow_mut().push("size");
+                retry_steps.borrow_mut().push("size".to_string());
                 0
             },
             |_, _| {
-                retry_steps.borrow_mut().push("pos");
+                retry_steps.borrow_mut().push("pos".to_string());
                 0
             },
-            || Some(target.clone()),
+            || {
+                let n = retry_reads.get();
+                retry_reads.set(n + 1);
+                if n == 0 {
+                    // Still half-converged after initial 30ms sleep.
+                    Some(half_converged.clone())
+                } else {
+                    Some(target.clone())
+                }
+            },
         );
-        assert_eq!(*retry_steps.borrow(), vec!["sleep", "size", "pos"]);
+        assert_eq!(
+            *retry_steps.borrow(),
+            vec!["sleep:30", "size", "sleep:10", "pos"]
+        );
         assert_eq!(retried_res.moved, Some(true));
         assert_eq!(retried_res.resized, Some(true));
         assert!(retried_res.warnings.is_empty());
@@ -780,5 +920,136 @@ mod window_move_tests {
             vec![],
         );
         assert_eq!(fin["window"]["window_id"], 42);
+    }
+
+    #[test]
+    fn simultaneous_move_and_resize_settle_handles_async_clamp_noop_and_cross_display() {
+        let initial = AxRect {
+            x: 242.0,
+            y: 107.0,
+            width: 656.0,
+            height: 422.0,
+        };
+
+        // 1. Already at target size: zero settle sleep before AXPosition.
+        let mut sleeps = 0usize;
+        let settled_noop = wait_for_window_size_settle(
+            Some(&initial),
+            656.0,
+            422.0,
+            &mut || panic!("must not poll when size already matches"),
+            &mut |_| sleeps += 1,
+        );
+        assert_eq!(sleeps, 0);
+        assert_eq!(settled_noop, Some(initial.clone()));
+
+        // 2. Clamped app min-size: stops early once changed size stabilizes across two polls.
+        let clamped_min = AxRect {
+            x: 242.0,
+            y: 107.0,
+            width: 400.0,
+            height: 300.0,
+        };
+        let mut clamp_sleeps = 0usize;
+        let settled_clamp = wait_for_window_size_settle(
+            Some(&initial),
+            200.0,
+            100.0,
+            &mut || Some(clamped_min.clone()),
+            &mut |_| clamp_sleeps += 1,
+        );
+        assert_eq!(clamp_sleeps, 2);
+        assert_eq!(settled_clamp, Some(clamped_min));
+
+        // 3. Window refuses to resize at all: strictly bounded by SIZE_SETTLE_MAX_POLLS (80ms).
+        let mut max_sleeps = 0usize;
+        let settled_stuck = wait_for_window_size_settle(
+            Some(&initial),
+            500.0,
+            300.0,
+            &mut || Some(initial.clone()),
+            &mut |_| max_sleeps += 1,
+        );
+        assert_eq!(max_sleeps, SIZE_SETTLE_MAX_POLLS);
+        assert_eq!(settled_stuck, Some(initial.clone()));
+
+        // 4. Unreadable bounds breaks immediately after first poll instead of spinning.
+        let mut none_sleeps = 0usize;
+        assert_eq!(
+            wait_for_window_size_settle(Some(&initial), 500.0, 300.0, &mut || None, &mut |_| {
+                none_sleeps += 1
+            },),
+            None
+        );
+        assert_eq!(none_sleeps, 1);
+
+        // 5. Reconcile cross-display move where size already converged: only re-applies AXPosition.
+        let cross_before = AxRect {
+            x: 1400.0,
+            y: 160.0,
+            width: 640.0,
+            height: 440.0,
+        };
+        let cross_after = AxRect {
+            x: 2120.0,
+            y: 160.0,
+            width: 640.0,
+            height: 440.0,
+        };
+        let steps = std::cell::RefCell::new(Vec::new());
+        let reads = std::cell::Cell::new(0usize);
+        let cross_res = reconcile_window_geometry_with_hooks(
+            Some((2120.0, 160.0)),
+            Some((640.0, 440.0)),
+            Some(cross_before.clone()),
+            |d| steps.borrow_mut().push(format!("sleep:{}", d.as_millis())),
+            |_, _| {
+                steps.borrow_mut().push("size".to_string());
+                0
+            },
+            |_, _| {
+                steps.borrow_mut().push("pos".to_string());
+                0
+            },
+            || {
+                let n = reads.get();
+                reads.set(n + 1);
+                if n == 0 {
+                    Some(cross_before.clone())
+                } else {
+                    Some(cross_after.clone())
+                }
+            },
+        );
+        assert_eq!(*steps.borrow(), vec!["sleep:30", "pos"]);
+        assert_eq!(cross_res.moved, Some(true));
+        assert_eq!(cross_res.resized, Some(true));
+        assert!(cross_res.warnings.is_empty());
+
+        // 6. Reconcile where async resize finished during the initial 30ms sleep: no redundant AX writes.
+        let early_steps = std::cell::RefCell::new(Vec::new());
+        let early_res = reconcile_window_geometry_with_hooks(
+            Some((2120.0, 160.0)),
+            Some((640.0, 440.0)),
+            Some(initial),
+            |d| {
+                early_steps
+                    .borrow_mut()
+                    .push(format!("sleep:{}", d.as_millis()))
+            },
+            |_, _| {
+                early_steps.borrow_mut().push("size".to_string());
+                0
+            },
+            |_, _| {
+                early_steps.borrow_mut().push("pos".to_string());
+                0
+            },
+            || Some(cross_after.clone()),
+        );
+        assert_eq!(*early_steps.borrow(), vec!["sleep:30"]);
+        assert_eq!(early_res.moved, Some(true));
+        assert_eq!(early_res.resized, Some(true));
+        assert!(early_res.warnings.is_empty());
     }
 }

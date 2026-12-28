@@ -94,6 +94,56 @@ pub(crate) const MODERN_SET_VALUE_JS: &str = r#"function(v) {
     el.dispatchEvent(new (win.Event || Event)('change', { bubbles: true, composed: true }));
     return { kind: 'select', value: el.value, label: (m.textContent || '').trim() };
   }
+  if (tag === 'TEXTAREA') {
+    const getCS = typeof win.getComputedStyle === 'function'
+      ? (n) => win.getComputedStyle(n)
+      : (typeof getComputedStyle === 'function' ? (n) => getComputedStyle(n) : null);
+    const cs = getCS ? getCS(el) : null;
+    const hiddenByDisplay = Boolean(cs && (cs.display === 'none' || cs.visibility === 'hidden'));
+    const root = typeof el.getRootNode === 'function' ? el.getRootNode() : doc;
+    const active = root && 'activeElement' in root
+      ? root.activeElement
+      : (doc && 'activeElement' in doc ? doc.activeElement : undefined);
+    const focusOk = active === undefined || active === null || active === el;
+    let isHiddenProxy = false;
+    if (!hiddenByDisplay && focusOk) {
+      const r = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null;
+      if (r && (r.width <= 4 || r.height <= 4 || r.right < -1000 || r.bottom < -1000)) {
+        isHiddenProxy = true;
+      }
+      if (!isHiddenProxy && cs) {
+        const op = parseFloat(cs.opacity);
+        if (!Number.isNaN(op) && op <= 0.05) isHiddenProxy = true;
+        else if (cs.color === 'rgba(0, 0, 0, 0)' || cs.color === 'transparent') isHiddenProxy = true;
+        else if (cs.clip === 'rect(0px, 0px, 0px, 0px)' || (typeof cs.clipPath === 'string' && /inset\(\s*(?:50|100)%/.test(cs.clipPath))) isHiddenProxy = true;
+      }
+      if (!isHiddenProxy) {
+        let p = el.parentElement;
+        for (let depth = 0; p && depth < 3; depth++, p = p.parentElement) {
+          const pcs = getCS ? getCS(p) : null;
+          const ov = pcs ? (pcs.overflow || '') + ' ' + (pcs.overflowX || '') + ' ' + (pcs.overflowY || '') : '';
+          if (/(?:hidden|clip)/.test(ov)) {
+            const pr = typeof p.getBoundingClientRect === 'function' ? p.getBoundingClientRect() : null;
+            if (pr && (pr.width <= 4 || pr.height <= 4)) {
+              isHiddenProxy = true;
+              break;
+            }
+          }
+        }
+      }
+    }
+    if (isHiddenProxy) {
+      const nav = win.navigator || (typeof navigator !== 'undefined' ? navigator : null);
+      const plat = String((nav && (nav.platform || nav.userAgent)) || '');
+      return {
+        kind: 'textarea',
+        needs_cdp_insert: true,
+        needs_cdp_select_all: true,
+        select_all_platform: /mac/i.test(plat) ? 'mac' : 'other',
+        value: el.value,
+      };
+    }
+  }
   const proto = tag === 'TEXTAREA' ? win.HTMLTextAreaElement?.prototype : tag === 'INPUT' ? win.HTMLInputElement?.prototype : null;
   const desc = proto ? Object.getOwnPropertyDescriptor(proto, 'value') : null;
   if (desc && typeof desc.set === 'function') desc.set.call(el, v); else el.value = v;
@@ -267,6 +317,16 @@ impl SelectOptionRequest<'_> {
     }
 }
 
+const DEFAULT_SELECT_ALL_MODIFIERS: u32 = if cfg!(target_os = "macos") { 4 } else { 2 };
+
+pub(crate) fn select_all_cdp_modifiers(platform: Option<&str>) -> u32 {
+    match platform {
+        Some("mac") => 4,
+        Some("other") => 2,
+        _ => DEFAULT_SELECT_ALL_MODIFIERS,
+    }
+}
+
 impl CdpSession {
     pub async fn set_backend_node_value(
         &mut self,
@@ -355,15 +415,25 @@ impl CdpSession {
             .cloned()
             .unwrap_or_else(|| json!({ "kind": "unknown" }));
         if out.get("needs_cdp_insert").and_then(Value::as_bool) == Some(true) {
-            if value.is_empty() {
+            let needs_select_all = out
+                .get("needs_cdp_select_all")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if needs_select_all {
+                let modifiers = select_all_cdp_modifiers(
+                    out.get("select_all_platform").and_then(Value::as_str),
+                );
                 self.send_scoped_command(
                     oopif_session_id,
                     "Input.dispatchKeyEvent",
                     json!({
                         "type": "keyDown",
-                        "key": "Backspace",
-                        "code": "Backspace",
-                        "windowsVirtualKeyCode": 8
+                        "modifiers": modifiers,
+                        "key": "a",
+                        "code": "KeyA",
+                        "windowsVirtualKeyCode": 65,
+                        "nativeVirtualKeyCode": 65,
+                        "commands": ["selectAll"]
                     }),
                 )
                 .await?;
@@ -372,12 +442,25 @@ impl CdpSession {
                     "Input.dispatchKeyEvent",
                     json!({
                         "type": "keyUp",
-                        "key": "Backspace",
-                        "code": "Backspace",
-                        "windowsVirtualKeyCode": 8
+                        "modifiers": modifiers,
+                        "key": "a",
+                        "code": "KeyA",
+                        "windowsVirtualKeyCode": 65,
+                        "nativeVirtualKeyCode": 65
                     }),
                 )
                 .await?;
+                self.dispatch_backspace_in_session(oopif_session_id).await?;
+                if !value.is_empty() {
+                    self.send_scoped_command(
+                        oopif_session_id,
+                        "Input.insertText",
+                        json!({ "text": value }),
+                    )
+                    .await?;
+                }
+            } else if value.is_empty() {
+                self.dispatch_backspace_in_session(oopif_session_id).await?;
             } else {
                 self.send_scoped_command(
                     oopif_session_id,
@@ -388,11 +471,44 @@ impl CdpSession {
             }
             if let Some(obj) = out.as_object_mut() {
                 obj.remove("needs_cdp_insert");
+                obj.remove("needs_cdp_select_all");
+                obj.remove("select_all_platform");
                 obj.insert("method".to_string(), json!("cdp_insert_text"));
                 obj.insert("value".to_string(), json!(value));
             }
         }
         Ok(out)
+    }
+
+    async fn dispatch_backspace_in_session(
+        &mut self,
+        oopif_session_id: Option<&str>,
+    ) -> Result<()> {
+        self.send_scoped_command(
+            oopif_session_id,
+            "Input.dispatchKeyEvent",
+            json!({
+                "type": "keyDown",
+                "key": "Backspace",
+                "code": "Backspace",
+                "windowsVirtualKeyCode": 8,
+                "nativeVirtualKeyCode": 8
+            }),
+        )
+        .await?;
+        self.send_scoped_command(
+            oopif_session_id,
+            "Input.dispatchKeyEvent",
+            json!({
+                "type": "keyUp",
+                "key": "Backspace",
+                "code": "Backspace",
+                "windowsVirtualKeyCode": 8,
+                "nativeVirtualKeyCode": 8
+            }),
+        )
+        .await?;
+        Ok(())
     }
 
     pub async fn select_option(
