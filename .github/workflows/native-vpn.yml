@@ -32,17 +32,21 @@ jobs:
           Invoke-WebRequest https://www.wintun.net/builds/wintun-0.14.1.zip -OutFile wintun.zip
           if ((Get-FileHash wintun.zip -Algorithm SHA256).Hash -ne '07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51') { throw 'Wrong Wintun digest' }
           Expand-Archive wintun.zip -DestinationPath driver
-          Copy-Item driver/wintun/bin/amd64/wintun.dll target/debug/deps/
       - name: Verify adapter creation, route, encrypted UDP echo and cleanup
         shell: bash
         run: |
           set -euo pipefail
           cargo test -p bifrost-vpn --lib --locked --no-run --message-format=json > test-binary.json
-          python3 - <<'PY'
-          import json, os, subprocess
+          python_bin=python3
+          if [[ "$RUNNER_OS" == Windows ]]; then python_bin=python; fi
+          "$python_bin" - <<'PY'
+          import json, os, shutil, subprocess
+          from pathlib import Path
           with open('test-binary.json') as source:
               [binary] = [entry['executable'] for entry in map(json.loads, source)
                           if entry.get('executable') and entry['target']['name'] == 'bifrost_vpn']
+          if os.name == 'nt':
+              shutil.copyfile('driver/wintun/bin/amd64/wintun.dll', Path(binary).with_name('wintun.dll'))
           elevate = [] if os.name == 'nt' else ['sudo', '-n']
           cmd = elevate + [binary, '--ignored', '--exact', 'tests::platform_adapter_round_trip', '--nocapture']
           out = subprocess.check_output(cmd, text=True, timeout=60)
