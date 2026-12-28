@@ -14,6 +14,9 @@ pub struct Service {
 }
 
 struct Pending {
+    packet: Vec<u8>,
+    retry_at: Instant,
+    retries: u8,
     query: Query,
     kind: String,
     port: Option<u16>,
@@ -120,6 +123,9 @@ impl Directory {
         self.pending.insert(
             id,
             Pending {
+                packet: bytes.clone(),
+                retry_at: Instant::now() + Duration::from_millis(500),
+                retries: 0,
                 query,
                 kind: kind.to_string(),
                 port,
@@ -150,6 +156,21 @@ impl Directory {
         )?);
         Ok(packets)
     }
+    // Resend only unanswered questions within this lookup. A new round
+    // drops all pending IDs and the first accepted reply consumes its ID.
+    pub fn retry(&mut self, now: Instant) -> Vec<Vec<u8>> {
+        let mut packets = Vec::new();
+        for pending in self.pending.values_mut() {
+            if pending.retries < 3 && now >= pending.retry_at {
+                packets.push(pending.packet.clone());
+                pending.retries += 1;
+                pending.retry_at =
+                    now + Duration::from_millis(500 * (1 + u64::from(pending.retries)));
+            }
+        }
+        packets
+    }
+
     pub fn done(&self) -> bool {
         self.responded && self.pending.is_empty()
     }
