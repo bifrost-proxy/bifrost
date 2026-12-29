@@ -154,7 +154,9 @@ function Manager() {
       />
     );
   if (!state) return <Spin style={{ margin: 40 }} />;
-  const profile = state.profiles.find((p) => p.name === selected);
+  const profile = state.foreground
+    ? undefined
+    : state.profiles.find((p) => p.name === selected);
   const active = state.status;
   const needsService =
     !state.system &&
@@ -177,6 +179,20 @@ function Manager() {
       }}
       personal={() => submit({ action: "personal" })}
     />
+  );
+  const sessionControls = (
+    <>
+      <Button disabled={busy} onClick={() => submit({ action: "reconnect" })}>
+        {t("vpnClient.reconnect")}
+      </Button>
+      <Button
+        danger
+        disabled={busy}
+        onClick={() => submit({ action: "disconnect" })}
+      >
+        {t("vpnClient.disconnect")}
+      </Button>
+    </>
   );
   const connected = state.running && active?.state === "connected";
   const status = !state.running
@@ -223,7 +239,14 @@ function Manager() {
                 setNotice={setNotice}
               />
               <Card size="small" title={t("vpnClient.profiles")}>
-                {!profile ? (
+                {state.foreground ? (
+                  <Space direction="vertical">
+                    <Typography.Text>
+                      {t("vpnClient.foreground")}
+                    </Typography.Text>
+                    <Space wrap>{sessionControls}</Space>
+                  </Space>
+                ) : !profile ? (
                   <Empty
                     image={Empty.PRESENTED_IMAGE_SIMPLE}
                     description={t("vpnClient.empty")}
@@ -258,19 +281,7 @@ function Manager() {
                       />
                     ) : (
                       <Space wrap>
-                        <Button
-                          disabled={busy}
-                          onClick={() => submit({ action: "reconnect" })}
-                        >
-                          {t("vpnClient.reconnect")}
-                        </Button>
-                        <Button
-                          danger
-                          disabled={busy}
-                          onClick={() => submit({ action: "disconnect" })}
-                        >
-                          {t("vpnClient.disconnect")}
-                        </Button>
+                        {sessionControls}
                         {state.profiles
                           .filter((p) => p.name !== selected)
                           .map((p) => (

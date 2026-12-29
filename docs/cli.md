@@ -121,6 +121,8 @@ bifrost vpn probe laptop --resolve studio
 bifrost vpn connect laptop --mode private
 ```
 
+在同一用户、同一数据目录下通过 `bifrost vpn connect` 前台连接后，可以在「工具箱 → VPN 客户端」查看状态、刷新规则、重连或断开。`bifrost vpn state` 以 `foreground: true` 标记此会话。前台连接不采用管理器上次保存的选择，切换配置前请先断开。
+
 连接命令在前台运行，网关失联后会重试。另开终端执行以下命令。用 `ifconfig`、`ipconfig` 或 `ip addr` 检查本机私网地址。按 Ctrl+C 或使用 `disconnect` 释放网卡。
 
 ```bash

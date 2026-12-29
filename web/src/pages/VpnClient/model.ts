@@ -47,6 +47,7 @@ export type LivePolicy = {
 export type ManagerState = {
   system: boolean;
   offline?: boolean;
+  foreground?: boolean;
   running: boolean;
   selection: Selection | null;
   profiles: Profile[];

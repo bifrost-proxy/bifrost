@@ -697,12 +697,31 @@ async fn reconnects_after_link_failure_and_removes_stale_session() {
         let second = wait_state(&dir, "reconnecting").await;
         assert_eq!(second["reconnects"], 1);
         assert!(second["services"].as_array().unwrap().is_empty());
+        let state = toolbox(root.path().to_owned(), json!({"action":"state"}))
+            .await
+            .unwrap();
+        assert_eq!(state["foreground"], true);
+        assert_eq!(state["running"], true);
+        assert_eq!(state["manager_online"], false);
+        assert!(state["selection"].is_null());
+        assert_eq!(state["status"]["reconnects"], 1);
+        assert!(!state.to_string().contains("token"));
+        assert!(execute(
+            Command::Remove {
+                profile: "sg".into()
+            },
+            &dir
+        )
+        .await
+        .is_err());
+        assert!(!dir.join("manager.json").exists());
         let path = dir.join("session.json");
         let old = fs::read(&path).unwrap();
         let mut local: Value = serde_json::from_slice(&old).unwrap();
         local["token"] = json!("stale");
         fs::write(&path, local.to_string()).unwrap();
         assert!(execute(Command::Status, &dir).await.is_err());
+        assert!(execute(Command::State, &dir).await.is_err());
         fs::write(path, &old).unwrap();
         execute(Command::Disconnect, &dir).await.unwrap();
     };
@@ -713,6 +732,72 @@ async fn reconnects_after_link_failure_and_removes_stale_session() {
     .unwrap()
     .unwrap();
     assert!(!dir.join("session.json").exists());
+}
+
+#[tokio::test]
+async fn foreground_controls_use_the_session_and_ignore_stale_descriptors() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("vpn");
+    let (sock, p, _) = fixture().await;
+    let visible = AtomicBool::new(true);
+    let (mem, _app) = memory().await;
+    let opts = options();
+    let lock = control::lock(&dir).unwrap();
+    let verify = async {
+        wait_state(&dir, "connected").await;
+        toolbox(root.path().to_owned(), json!({"action":"reconnect"}))
+            .await
+            .unwrap();
+        for _ in 0..100 {
+            let state: Value =
+                serde_json::from_str(&execute(Command::State, &dir).await.unwrap()).unwrap();
+            if state["status"]["reconnects"] == 1 {
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+        let state: Value =
+            serde_json::from_str(&execute(Command::State, &dir).await.unwrap()).unwrap();
+        assert_eq!(state["status"]["reconnects"], 1);
+        // An idle personal manager can coexist with a foreground client.
+        let idle_manager = async {
+            while !dir.join("manager.json").exists() {
+                tokio::task::yield_now().await;
+            }
+            let state = toolbox(root.path().to_owned(), json!({"action":"state"}))
+                .await
+                .unwrap();
+            assert_eq!(state["manager_online"], true);
+            assert_eq!(state["foreground"], true);
+            assert_eq!(state["status"]["reconnects"], 1);
+            assert!(state["selection"].is_null());
+            assert!(execute(Command::Start { profile: None }, &dir)
+                .await
+                .is_err());
+        };
+        tokio::select! {
+            _ = control::manager::run(&dir, false) => panic!("manager stopped"),
+            _ = idle_manager => {}
+        }
+        toolbox(root.path().to_owned(), json!({"action":"disconnect"}))
+            .await
+            .unwrap();
+    };
+    timeout(WAIT, async {
+        tokio::select! {
+            _=gateway(sock,&visible)=>panic!(),
+            r=async{tokio::join!(control::serve(&dir,&p,&opts,&mem,"test"),verify).0}=>r.unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    drop(lock);
+    fs::write(dir.join("session.json"), b"stale").unwrap();
+    let idle = toolbox(root.path().to_owned(), json!({"action":"state"}))
+        .await
+        .unwrap();
+    assert_eq!(idle["running"], false);
+    assert!(idle["foreground"].is_null());
 }
 
 #[cfg(unix)]

@@ -9,6 +9,7 @@ const messages: Record<keyof typeof en, string> = {
   selectionChange: "切换出口",
   autoInterval: "实际刷新间隔",
   sourceInterval: "配置原值",
+  foreground: "当前会话由命令行启动。切换配置前，请先断开连接。",
   live: "当前会话的规则与出口",
   refreshRules: "立即刷新",
   testNow: "立即测速",

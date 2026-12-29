@@ -7,6 +7,7 @@ const messages = {
   selectionChange: "Selection changed",
   autoInterval: "Effective update interval",
   sourceInterval: "Requested interval",
+  foreground: "Connected from the CLI. Disconnect before switching profiles.",
   live: "Session rules and outbounds",
   refreshRules: "Refresh rules",
   testNow: "Test now",

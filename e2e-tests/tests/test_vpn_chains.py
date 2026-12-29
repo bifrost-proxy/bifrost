@@ -96,6 +96,16 @@ def refresh(root):
         settled("protocol", 4, True)
         rules("node", str(entry["index"]), "true")
         settled("protocol", 5)
+        if os.getenv("BIFROST_VPN_WEB_TEST") == "1":
+            port = free_port()
+            with bifrost(root, BIN, port):
+                subprocess.run(
+                    ["node", Path(__file__).resolve().with_name("vpn_foreground.cjs"),
+                     str(port), str(rule["index"])], check=True, timeout=60,
+                )
+                result = settled("rule", 8)
+                assert result["rules"][rule["index"]]["enabled"]
+                assert not (session.parent / "manager.json").exists()
         run(root, 8888, "vpn", "disconnect")
         assert proc.wait(timeout=15) == 0
     finally:

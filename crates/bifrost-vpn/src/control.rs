@@ -26,6 +26,10 @@ impl Drop for Lock {
 }
 
 pub fn lock(dir: &Path) -> io::Result<Lock> {
+    try_session_lock(dir)?
+        .ok_or_else(|| invalid("Another VPN session is active in this data directory"))
+}
+fn try_session_lock(dir: &Path) -> io::Result<Option<Lock>> {
     profile::prepare(dir)?;
     let file = fs::File::options()
         .read(true)
@@ -33,9 +37,11 @@ pub fn lock(dir: &Path) -> io::Result<Lock> {
         .create(true)
         .truncate(false)
         .open(dir.join("session.lock"))?;
-    file.try_lock()
-        .map_err(|_| invalid("Another VPN session is active in this data directory"))?;
-    Ok(Lock(file))
+    match file.try_lock() {
+        Ok(()) => Ok(Some(Lock(file))),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(err)) => Err(err),
+    }
 }
 #[derive(Serialize, Deserialize, Clone)]
 struct Local {

@@ -132,6 +132,30 @@ fn read_selection(root: &Path) -> io::Result<Option<Selection>> {
     }
     Ok(Some(serde_json::from_slice(&profile::bytes(&path)?)?))
 }
+// A foreground client owns the adapter lock but has no managed selection.
+// Never infer its profile from a saved selection or trust a stale descriptor.
+fn foreground_active(dir: &Path) -> io::Result<bool> {
+    Ok(dir.join("session.json").try_exists()? && try_session_lock(dir)?.is_none())
+}
+
+async fn foreground_action(dir: &Path, path: &str, online: bool) -> io::Result<Value> {
+    let command = match path {
+        "/state" => {
+            let status: Value = serde_json::from_str(&request(dir, Command::Status).await?)?;
+            return Ok(json!({
+                "manager_online":online, "foreground":true, "system":false,
+                "running":true, "selection":null, "profiles":profiles(dir)?,
+                "status":status, "error":null
+            }));
+        }
+        "/disconnect" => Command::Disconnect,
+        "/reconnect" => Command::Reconnect,
+        _ => return Err(invalid("Disconnect the foreground VPN first")),
+    };
+    request(dir, command).await?;
+    Ok(json!({"ok":true}))
+}
+
 impl Manager {
     fn start(&mut self, config: &Selection) -> io::Result<()> {
         if self.running.is_some() {
@@ -169,6 +193,17 @@ impl Manager {
     }
     async fn action(&mut self, path: &str, data: &[u8]) -> io::Result<Value> {
         self.check().await;
+        if !self.system
+            && self.running.is_none()
+            && path != "/flows"
+            && foreground_active(&self.root)?
+        {
+            return foreground_action(&self.root, path, true).await;
+        }
+        self.apply(path, data).await
+    }
+
+    async fn apply(&mut self, path: &str, data: &[u8]) -> io::Result<Value> {
         let dir = &self.root;
         match path {
             "/flows" => return Ok(serde_json::to_value(self.journal.snapshot())?),

@@ -21,3 +21,4 @@
 12. **TUIC 拥塞控制**。以本次构建的 CLI 和 VPN 测试程序运行 `test_vpn_chains.py`，入口 TUIC 配置 cubic，出口 TUIC 配置 bbr。检查 16 种组合各自的 preview 和 probe，确认规则集数为 15 且私网 DNS 成功。用不带该选项的原始导出配置复测。
 13. **WireGuard 握手与 MTU**。在独立 Linux 网络命名空间启用 lo，运行 VPN 测试二进制的 `--ignored --exact tests::platform_adapter_round_trip --nocapture`。对比默认 1280 无预共享密钥和 1400 有预共享密钥时的系统 MTU、满长度 UDP 回显和 Ping。退出后路由应恢复。另运行 `preshared_key_controls_authenticated_dns`，确认错误密钥无法建立已认证会话。
 14. **解析后分流**。在隔离 Linux 虚拟机运行 `test_vpn_tun_routes.py`。为 hit.test 和 miss.test 配置返回相反结果的两个 hosts 解析器，路由指定其中一个。检查后续 CIDR 选中不同出口，服务端始终为原来的 203.0.113.40，核对 HTTP 数据逐字节返回。
+15. **前台 CLI 与工具箱共用会话**。用本次构建的嵌入式 WebUI、CLI 和 VPN 测试程序，按前三项设置两个路径，再执行 `BIFROST_VPN_WEB_TEST=1 python3 e2e-tests/tests/test_vpn_chains.py`。使用两个真实本地网关及内存网卡。启动前台会话后，工具箱必须显示命令行来源和 v5，不能出现无关配置选择器或配置读取失败。浏览器立即刷新到 v6，关闭再启用同一条规则后到 v8，CLI 确认 v8 且规则已启用。过程中不启动额外管理器。随后运行 `node e2e-tests/tests/test_toolbox_vpn_client.cjs` 回归导入与系统服务界面。

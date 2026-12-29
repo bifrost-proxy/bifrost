@@ -194,3 +194,14 @@ A synthetic destination needs a non-synthetic answer before direct use.
 A missing reference, timeout, or unusable answer fails closed. The
 managed private DNS path remains separate. Preview follows the same
 resolution steps and reports the address used for matching.
+
+## Foreground client in Toolbox
+
+A personal `vpn connect` process owns the adapter independently of the
+manager. When its session lock is held and a local endpoint exists, Toolbox
+and `vpn state` query that session directly. The result has `foreground`
+and `running` set to true and a null selection. The saved selection belongs
+to the manager and may refer to another profile. The current session accepts
+rule operations, reconnect and disconnect. Disconnect before changing
+profiles. An unlocked descriptor alone cannot mark a session active.
+The system service continues to use its own manager and store.

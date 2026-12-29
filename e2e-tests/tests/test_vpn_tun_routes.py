@@ -83,6 +83,10 @@ def run(child, root):
                     time.sleep(.1)
                 else:
                     raise TimeoutError("TUN not ready")
+                state = json.loads(client("state"))
+                assert state["foreground"] and state["running"] and not state["manager_online"]
+                assert state["selection"] is None and state["status"]["interface"]
+                assert not (root / "client/vpn/manager.json").exists()
             yield
         finally:
             if proc.poll() is None:
