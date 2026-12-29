@@ -7,6 +7,7 @@ import {
   DatabaseOutlined,
   DesktopOutlined,
   RobotOutlined,
+  SafetyCertificateOutlined,
   ThunderboltOutlined,
 } from "@ant-design/icons";
 import { useThemeStore } from "../../stores/useThemeStore";
@@ -29,6 +30,7 @@ const TOOL_ICONS: Record<ToolboxToolId, ReactNode> = {
   scripts: <CodeOutlined />,
   replay: <ThunderboltOutlined />,
   devtools: <BugOutlined />,
+  "vpn-client": <SafetyCertificateOutlined />,
   policy: <BranchesOutlined />,
   "remote-invoke": <ApiOutlined />,
   automation: <DesktopOutlined />,

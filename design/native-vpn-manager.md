@@ -2,6 +2,12 @@
 
 Run `bifrost vpn manage` and open the printed loopback URL locally. Treat the fragment as a credential. Only the local manager controls the adapter. Remote gateway administrators do not receive this capability. Uploads are bounded and stored without replacement. Service installation is opt-in.
 
+## Toolbox entry
+
+Open **Toolbox → VPN Client** at `/_bifrost/vpn-client` on the local loopback WebUI, including when no VPN listener is configured. VPN routing policies remain a separate server tool. The page shares the current user's profile store and selection with the CLI. Visiting it, importing without Connect, and saving do not start a tunnel. Connect can start the personal manager inside Bifrost. Auto-connect applies at standalone manager startup, never when browsing the toolbox. Disconnect before closing the process.
+
+The local-only POST endpoint accepts named actions and bounded profile bytes. It rejects remote administration even after login. The page does not expose stored profile contents or accept server filesystem paths. If the adapter requires elevation, use the explicit system manager action and approve the OS prompt. Import separately in that manager because the system and personal stores are isolated.
+
 ## Setup and import
 
 Open the release launcher (`Bifrost-VPN.command`, `Bifrost-VPN.cmd` or `Bifrost-VPN.sh`) or run `bifrost vpn open`. The native OS prompt authorizes a fixed service setup operation. On Linux the desktop needs pkexec and xdg-open. An existing registration is reused. The browser opens only after the system manager responds. A foreground manager can request this setup while idle. The browser never collects an administrator password.

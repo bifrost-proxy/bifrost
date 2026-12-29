@@ -285,6 +285,7 @@ pub(crate) fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
 
     install_panic_hook();
     init_crypto_provider();
+    bifrost_admin::vpn_client::register(|request| bifrost_vpn::toolbox(data_dir(), request));
     commands::remote_automation::run_if_local_automation_host_process();
 
     let cli = parse_cli();

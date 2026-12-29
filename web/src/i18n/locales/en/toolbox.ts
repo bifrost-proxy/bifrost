@@ -15,6 +15,8 @@ const en = {
   "tool.replay.description": "Compose, edit, and replay HTTP/HTTPS requests with collections.",
   "tool.devtools.title": "DevTools",
   "tool.devtools.description": "Inspect remote DOM, console, storage, and bridged page traffic.",
+  "tool.vpnClient.title": "VPN Client",
+  "tool.vpnClient.description": "Import local profiles, choose routing and manage VPN connections.",
   "tool.policy.title": "VPN Routing Policy",
   "tool.policy.description": "Orchestrate routing rules, shared plans, exits, and device accounts.",
   "tool.remoteInvoke.title": "Remote Invoke",

@@ -204,6 +204,7 @@
 | [managed-devices.md](./managed-devices.md) | 设备管理与私网配置导出 | 4 | 新建、增删改、配置下载、私网授权与撤销 |
 | [private-discovery.md](./private-discovery.md) | 私网服务发现 | 3 | 在线登记、撤权、系统网卡配置、管理端与本机 Bonjour |
 | [vpn-client-manager.md](./vpn-client-manager.md) | 原生 VPN 管理 | 5 | 文件导入、CLI 与浏览器联动、隔离网关和虚拟机系统服务 |
+| [toolbox-vpn-client.md](./toolbox-vpn-client.md) | 工具箱 VPN 客户端 | 4 | 独立入口、导入、CLI 联动、连接失败与恢复 |
 | [native-private-vpn.md](./native-private-vpn.md) | 三平台原生私网客户端 | 5 | 直连握手、私网 DNS、管理端互通、热撤权、网卡收发、Ping 和释放 |
 | [private-dns-retry.md](./private-dns-retry.md) | 私网 DNS 丢包恢复 | 2 | 首包丢失、重试上限、实时撤权 |
 | [wireguard-private-network.md](./wireguard-private-network.md) | WireGuard private network | 7 | Per-device ACL, peer routing, revocation, client and isolated gateway acceptance |

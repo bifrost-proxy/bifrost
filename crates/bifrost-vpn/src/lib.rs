@@ -9,6 +9,7 @@ use std::{
 };
 use tokio::sync::watch;
 mod control;
+pub use control::manager::toolbox;
 mod directory;
 mod gateway;
 mod internet;

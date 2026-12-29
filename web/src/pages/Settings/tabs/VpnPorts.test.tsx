@@ -59,6 +59,7 @@ it.each(["vpn", "https"] as const)(
         await Promise.resolve();
       });
       const client = node.querySelector('[data-testid="vpn-client"]');
+      expect(client?.querySelector("a")?.getAttribute("href")).toBe("/vpn-client");
       expect(client?.textContent).toContain("bifrost vpn open");
       expect(client?.textContent).toContain("bifrost vpn manage");
       expect(client?.textContent).toContain("bifrost vpn service dashboard");

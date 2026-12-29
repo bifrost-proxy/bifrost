@@ -1,4 +1,6 @@
 mod cli;
+mod toolbox;
+pub use toolbox::toolbox;
 #[cfg(test)]
 mod cli_tests;
 use super::*;
@@ -210,6 +212,7 @@ impl Manager {
                     write_settings(dir, options_path(dir, &old.profile)?, old)?;
                 }
                 write_settings(dir, dir.join("connection.json"), &config)?;
+                self.failure = None;
                 self.selected = Some(config.clone());
                 if path == "/switch" {
                     self.stop().await;
@@ -255,6 +258,7 @@ impl Manager {
                 {
                     fs::remove_file(dir.join("connection.json"))?;
                     self.selected = None;
+                    self.failure = None;
                 }
                 fs::remove_file(dest)?;
             }
@@ -351,6 +355,17 @@ pub async fn run(dir: &Path, system: bool) -> io::Result<String> {
     let lock = manager_lock(dir)?;
     lock.try_lock()
         .map_err(|_| invalid("Use vpn dashboard to access the running manager"))?;
+    serve_locked(dir, system, lock, None).await
+}
+
+// An embedded manager starts only on an explicit connection request. It must
+// neither print its capability to proxy logs nor connect a previously saved profile.
+async fn serve_locked(
+    dir: &Path,
+    system: bool,
+    _lock: fs::File,
+    ready: Option<tokio::sync::oneshot::Sender<Local>>,
+) -> io::Result<String> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let local = Local {
         port: listener.local_addr()?.port(),
@@ -361,10 +376,15 @@ pub async fn run(dir: &Path, system: bool) -> io::Result<String> {
     tmp.write_all(&serde_json::to_vec(&local)?)?;
     tmp.persist(&file).map_err(|e| e.error)?;
     let _lease = Lease(file);
-    if !system {
+    let selected = read_selection(dir)?;
+    let embedded = ready.is_some();
+    if let Some(ready) = ready {
+        ready
+            .send(local.clone())
+            .map_err(|_| invalid("VPN request cancelled"))?;
+    } else if !system {
         println!("{}", url(dir)?)
     }
-    let selected = read_selection(dir)?;
     let mut state = Manager {
         root: dir.into(),
         selected: selected.clone(),
@@ -374,7 +394,7 @@ pub async fn run(dir: &Path, system: bool) -> io::Result<String> {
     };
     let tasks = tokio::task::LocalSet::new();
     tasks.run_until(async move{
-        if let Some(c)=selected.filter(|c|c.auto){
+        if let Some(c)=selected.filter(|c|c.auto && !embedded){
             if state.start(&c).is_err(){state.failure=Some("Check startup profile".into())}
         }
         let shared=Rc::new(tokio::sync::Mutex::new(state));

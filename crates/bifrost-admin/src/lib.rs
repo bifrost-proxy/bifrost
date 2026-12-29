@@ -54,6 +54,7 @@ mod traffic;
 pub mod traffic_db;
 pub mod usage;
 mod version_check;
+pub mod vpn_client;
 pub mod worker_runtime;
 mod ws_payload_store;
 

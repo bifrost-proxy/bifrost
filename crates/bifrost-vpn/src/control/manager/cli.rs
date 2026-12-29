@@ -31,6 +31,15 @@ pub(crate) async fn cli(cmd: Command, dir: &Path) -> io::Result<String> {
         Command::Reconnect => ("/reconnect".into(), Vec::new()),
         _ => return Err(invalid("Unknown management command")),
     };
+    dispatch(dir, path, data, false).await
+}
+
+pub(super) async fn dispatch(
+    dir: &Path,
+    path: String,
+    data: Vec<u8>,
+    embedded: bool,
+) -> io::Result<String> {
     // Offline writes must never race a running manager's in-memory selection.
     let lock = manager_lock(dir)?;
     // A competing offline CLI or a manager still publishing its endpoint can
@@ -43,7 +52,7 @@ pub(crate) async fn cli(cmd: Command, dir: &Path) -> io::Result<String> {
             Err(fs::TryLockError::Error(e)) => return Err(e),
             Err(fs::TryLockError::WouldBlock) if endpoint.try_exists()? => {
                 let local: Local = serde_json::from_slice(&profile::bytes(&endpoint)?)?;
-                return timeout(Duration::from_secs(6), send(&local, &path, data)).await?;
+                return send(&local, &path, data).await;
             }
             Err(_) if retries == 0 => return Err(invalid("VPN manager busy, retry shortly")),
             Err(_) => {
@@ -53,7 +62,11 @@ pub(crate) async fn cli(cmd: Command, dir: &Path) -> io::Result<String> {
         }
     }
 
-    if path != "/save" && path != "/state" && !path.starts_with("/remove/") {
+    if embedded && matches!(path.as_str(), "/connect" | "/switch") {
+        let local = toolbox::launch(dir.to_owned(), lock).await?;
+        return send(&local, &path, data).await;
+    }
+    if !matches!(path.as_str(), "/save" | "/state" | "/setup") && !path.starts_with("/remove/") {
         return Err(invalid(
             "Start vpn manage or install the system service first",
         ));
@@ -74,6 +87,11 @@ pub(crate) async fn cli(cmd: Command, dir: &Path) -> io::Result<String> {
 }
 
 async fn send(local: &Local, path: &str, body: Vec<u8>) -> io::Result<String> {
+    let seconds = if path == "/setup" { 120 } else { 6 };
+    timeout(Duration::from_secs(seconds), send_inner(local, path, body)).await?
+}
+
+async fn send_inner(local: &Local, path: &str, body: Vec<u8>) -> io::Result<String> {
     let socket = TcpStream::connect((Ipv4Addr::LOCALHOST, local.port)).await?;
     let (mut client, conn) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
         .await

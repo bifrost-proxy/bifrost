@@ -61,6 +61,10 @@ use crate::{is_remote_access_enabled, validate_admin_jwt, ADMIN_PATH_PREFIX};
 
 const CSRF_HEADER_NAME: &str = "x-bifrost-csrf";
 
+fn restricted_local_cors(path: &str) -> bool {
+    path == "/api/vpn-client" || restricted_device_policy_path(path)
+}
+
 fn restricted_device_policy_path(path: &str) -> bool {
     matches!(
         path,
@@ -69,7 +73,7 @@ fn restricted_device_policy_path(path: &str) -> bool {
 }
 
 fn should_apply_cors(admin_path: &str) -> bool {
-    admin_path != "/share-env/exit" && !restricted_device_policy_path(admin_path)
+    admin_path != "/share-env/exit" && !restricted_local_cors(admin_path)
 }
 
 fn apply_local_devices_cors<B>(
@@ -217,7 +221,7 @@ impl AdminRouter {
             let mut resp = cors_preflight();
             if admin_path == "/api/rules/share-env/exit" {
                 apply_share_env_exit_cors(&mut resp, origin.as_deref());
-            } else if restricted_device_policy_path(&admin_path) {
+            } else if restricted_local_cors(&admin_path) {
                 apply_local_devices_cors(&mut resp, &req, origin.as_deref(), peer_addr);
             } else if should_apply_cors(&admin_path) {
                 apply_cors_headers(&mut resp, origin.as_deref());
@@ -225,7 +229,7 @@ impl AdminRouter {
             return resp;
         }
 
-        let devices_cors_allowed = restricted_device_policy_path(&admin_path)
+        let devices_cors_allowed = restricted_local_cors(&admin_path)
             && is_local_admin(&req, peer_addr)
             && origin.as_deref().is_some_and(|origin_val| {
                 req.headers()
@@ -317,6 +321,10 @@ impl AdminRouter {
                 }),
                 _ => method_not_allowed(),
             };
+        }
+
+        if path == "/api/vpn-client" {
+            return crate::vpn_client::handle(req, peer_addr).await;
         }
 
         if path == "/api/docs" {

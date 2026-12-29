@@ -23,6 +23,7 @@ import Replay from "./pages/Replay";
 import Activity from "./pages/Activity";
 import Observe from "./pages/Observe";
 import Toolbox from "./pages/Toolbox";
+import VpnClient from "./pages/VpnClient";
 import PolicyCenter from "./pages/Policy";
 import AutomationPanel from "./pages/Automation";
 import RemoteInvokePage from "./pages/RemoteInvoke";
@@ -361,6 +362,14 @@ function AppRoutes() {
             element={
               <ToolboxToolLayout titleKey="toolbox.tool.replay.title">
                 <Replay />
+              </ToolboxToolLayout>
+            }
+          />
+          <Route
+            path="vpn-client"
+            element={
+              <ToolboxToolLayout titleKey="toolbox.tool.vpnClient.title" scroll padded>
+                <VpnClient />
               </ToolboxToolLayout>
             }
           />
