@@ -35,6 +35,7 @@ async fn fixture(mode: &str, dns: Value) -> Exit {
     let plan = Arc::new(policy::Plan::parse(&cfg).unwrap());
     let snapshot = std::sync::RwLock::new(plan.load(&gateway).await.unwrap());
     Exit {
+        protocol: "trojan",
         gateway,
         plan,
         snapshot,
@@ -61,6 +62,7 @@ fn fake() -> Value {
 
 #[tokio::test]
 async fn precedence_and_fail_closed() {
+    let meter = flows::Meter::default();
     let mut exit = fixture("smart", Value::Null).await;
     let cn = "223.5.5.5:443".parse().unwrap();
     let outside = "192.0.2.1:443".parse().unwrap();
@@ -83,7 +85,7 @@ async fn precedence_and_fail_closed() {
     let (tx, rx) = mpsc::channel(1);
     let (back, _) = mpsc::channel(1);
     drop(tx);
-    assert!(exit.udp(unknown, rx, back).await.is_err());
+    assert!(exit.udp(unknown, rx, back, &meter).await.is_err());
 }
 
 #[tokio::test]
@@ -91,6 +93,8 @@ async fn stream_and_datagram_use_pinned_loopback() {
     let exit = Arc::new(fixture("profile", Value::Null).await);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let log = flows::Journal::default();
+    let meter = log.begin(addr, addr, "TCP", "trojan");
     let (mut app, stream) = duplex(64);
     let client = async {
         app.write_all(b"abc").await.unwrap();
@@ -107,7 +111,7 @@ async fn stream_and_datagram_use_pinned_loopback() {
         conn.write_all(b"reply").await.unwrap();
     };
     timeout(Duration::from_secs(5), async {
-        let (r, _, _) = tokio::join!(exit.tcp(stream, addr), client, server);
+        let (r, _, _) = tokio::join!(exit.tcp(stream, addr, &meter), client, server);
         r.unwrap();
     })
     .await
@@ -116,7 +120,20 @@ async fn stream_and_datagram_use_pinned_loopback() {
     let dst = socket.local_addr().unwrap();
     let (tx, rx) = mpsc::channel(1);
     let (send, mut replies) = mpsc::channel(1);
-    let relay = tokio::spawn(relay(exit, addr, dst, rx, send));
+    drop(meter);
+    let row = log.snapshot().pop().unwrap();
+    assert_eq!(
+        (row.route.as_str(), row.up, row.down, row.open),
+        ("Direct", 3, 5, false)
+    );
+    let relay = tokio::spawn(relay(
+        exit,
+        addr,
+        dst,
+        rx,
+        send,
+        log.begin(addr, dst, "UDP", "trojan"),
+    ));
     timeout(Duration::from_secs(5), async {
         for data in [b"one", b"two"] {
             tx.send(data.to_vec()).await.unwrap();
@@ -128,6 +145,11 @@ async fn stream_and_datagram_use_pinned_loopback() {
         }
         drop(tx);
         relay.await.unwrap().unwrap();
+        let row = log.snapshot().pop().unwrap();
+        assert_eq!(
+            (row.route.as_str(), row.up, row.down, row.open),
+            ("Direct", 6, 6, false)
+        );
     })
     .await
     .unwrap();
@@ -135,6 +157,7 @@ async fn stream_and_datagram_use_pinned_loopback() {
 
 #[tokio::test]
 async fn dns_across_tcp_udp_and_reverse_cache() {
+    let meter = flows::Meter::default();
     let exit = fixture("profile", fake()).await;
     let dst = "192.0.2.1:53".parse().unwrap();
     let q = question();
@@ -152,7 +175,7 @@ async fn dns_across_tcp_udp_and_reverse_cache() {
         app.shutdown().await.unwrap();
         reply
     };
-    let (r, reply) = tokio::join!(exit.tcp(stream, dst), tcp);
+    let (r, reply) = tokio::join!(exit.tcp(stream, dst, &meter), tcp);
     assert_eq!(r.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
     assert_eq!(Message::from_vec(&reply).unwrap().answers.len(), 1);
     let (tx, rx) = mpsc::channel(2);
@@ -160,7 +183,7 @@ async fn dns_across_tcp_udp_and_reverse_cache() {
     tx.send(vec![0]).await.unwrap();
     tx.send(q.clone()).await.unwrap();
     drop(tx);
-    exit.udp(dst, rx, send).await.unwrap();
+    exit.udp(dst, rx, send, &meter).await.unwrap();
     assert_eq!(replies.recv().await.unwrap(), reply);
     assert!(replies.recv().await.is_none());
 
@@ -215,6 +238,7 @@ async fn userspace_stack_separates_private_and_dns_frames() {
         dev: &dev,
         rx: Mutex::new(rx),
     };
+    let journal = flows::Journal::default();
     let scenario = async {
         let mut buf = [0; 1500];
         let mut frame = vec![];
@@ -235,6 +259,11 @@ async fn userspace_stack_separates_private_and_dns_frames() {
             .unwrap();
         app.send(&frame).await.unwrap();
         let n = app.recv(&mut buf).await.unwrap();
+        let rows = journal.snapshot();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].route, "DNS");
+        assert_eq!(rows[0].up, question().len() as u64);
+        assert_eq!(rows[0].down, (n - 28) as u64);
         assert_eq!(&buf[12..16], &[192, 0, 2, 1]);
         assert_eq!(Message::from_vec(&buf[28..n]).unwrap().answers.len(), 1);
         frame.clear();
@@ -249,7 +278,7 @@ async fn userspace_stack_separates_private_and_dns_frames() {
         assert_eq!(buf[33] & 0x12, 0x12);
     };
     tokio::select! {
-        r=super::super::forward(&dev,exit,tx)=>panic!("unexpected exit {r:?}"),
+        r=flows::CURRENT.scope(journal.clone(),super::super::forward(&dev,exit,tx))=>panic!("unexpected exit {r:?}"),
         r=timeout(Duration::from_secs(5),scenario)=>r.unwrap()
     }
 }
@@ -284,6 +313,7 @@ async fn invalid_gateway_stops_before_adapter_creation() {
 
 #[tokio::test]
 async fn reject_mismatched_dns_replies_and_unresolved_domains() {
+    let meter = flows::Meter::default();
     let exit = fixture("profile", fake()).await;
     let mut msg = Message::from_vec(&question()).unwrap();
     let query = msg.clone();
@@ -300,7 +330,7 @@ async fn reject_mismatched_dns_replies_and_unresolved_domains() {
     peer.shutdown().await.unwrap();
     let error = timeout(
         Duration::from_secs(3),
-        exit.tcp(stream, "192.0.2.1:80".parse().unwrap()),
+        exit.tcp(stream, "192.0.2.1:80".parse().unwrap(), &meter),
     )
     .await
     .unwrap()

@@ -78,10 +78,12 @@ async fn offline_management_keeps_profiles_private() {
 async fn online_manager_accepts_cli_commands() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = &tmp.path().join("vpn");
+    assert!(client_flows(tmp.path()).await.unwrap().is_empty());
     let check = async {
         while !dir.join("manager.json").is_file() {
             tokio::task::yield_now().await
         }
+        assert!(client_flows(tmp.path()).await.unwrap().is_empty());
         let _locked = control::lock(dir).unwrap();
         let file = tmp.path().join("config.json");
         fs::write(&file, proxy().to_string()).unwrap();
@@ -132,6 +134,7 @@ async fn rejects_mismatched_settings_and_oversized_uploads() {
         token: uuid::Uuid::new_v4().to_string(),
     };
     let manager = Rc::new(tokio::sync::Mutex::new(Manager {
+        journal: Default::default(),
         root: dir.clone(),
         selected: None,
         running: None,

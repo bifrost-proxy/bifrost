@@ -117,6 +117,7 @@ fn profiles(dir: &Path) -> io::Result<Vec<Value>> {
 }
 struct Manager {
     root: PathBuf,
+    journal: flows::Journal,
     selected: Option<Selection>,
     running: Option<JoinHandle<io::Result<String>>>,
     failure: Option<String>,
@@ -137,9 +138,11 @@ impl Manager {
         let dir = self.root.clone();
         let cmd = config.command(&dir)?;
         self.failure = None;
-        self.running = Some(tokio::task::spawn_local(async move {
-            Box::pin(execute(cmd, &dir)).await
-        }));
+        self.running = Some(tokio::task::spawn_local(
+            flows::CURRENT.scope(self.journal.clone(), async move {
+                Box::pin(execute(cmd, &dir)).await
+            }),
+        ));
         Ok(())
     }
     async fn stop(&mut self) {
@@ -166,6 +169,7 @@ impl Manager {
         self.check().await;
         let dir = &self.root;
         match path {
+            "/flows" => return Ok(serde_json::to_value(self.journal.snapshot())?),
             "/state" => {
                 let status = if self.running.is_some() {
                     request(dir, Command::Status)
@@ -346,6 +350,27 @@ pub fn url(dir: &Path) -> io::Result<String> {
     let local: Local = serde_json::from_slice(&profile::bytes(&dir.join("manager.json"))?)?;
     Ok(format!("{}/#{}", local.url(), local.token))
 }
+/// Only the local Core collector calls this. The WebUI action enum deliberately
+/// does not accept a log retrieval command or a manager address.
+pub async fn client_flows(root: &Path) -> io::Result<Vec<flows::Flow>> {
+    let dir = root.join("vpn");
+    let system = dir.join("use-service").try_exists()?;
+    let endpoint = if system {
+        startup::access::endpoint(&startup::root())
+    } else {
+        dir.join("manager.json")
+    };
+    if !endpoint.try_exists()? {
+        return Ok(vec![]);
+    }
+    let local: Local = serde_json::from_slice(&profile::bytes(&endpoint)?)?;
+    uuid::Uuid::parse_str(&local.token).map_err(|_| invalid("Invalid VPN service"))?;
+    let reply = match cli::send(&local, "/flows", vec![]).await {
+        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => return Ok(vec![]),
+        result => result?,
+    };
+    Ok(serde_json::from_str(&reply)?)
+}
 fn manager_lock(dir: &Path) -> io::Result<fs::File> {
     fs::File::options()
         .read(true)
@@ -393,6 +418,7 @@ async fn serve_locked(
         println!("{}", url(dir)?)
     }
     let mut state = Manager {
+        journal: Default::default(),
         root: dir.into(),
         selected: selected.clone(),
         running: None,
@@ -440,6 +466,7 @@ mod tests {
                 let dir = tmp.path().join("vpn");
                 profile::prepare(&dir).unwrap();
                 let mut manager = Manager {
+                    journal: Default::default(),
                     root: dir.clone(),
                     selected: read_selection(&dir).unwrap(),
                     system: false,
@@ -510,6 +537,7 @@ mod tests {
     async fn loopback_management_requires_capability() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("vpn");
+        assert!(client_flows(tmp.path()).await.unwrap().is_empty());
         let check = async {
             while !dir.join("manager.json").exists() {
                 tokio::task::yield_now().await
@@ -520,8 +548,11 @@ mod tests {
                 execute(Command::Dashboard, &dir).await.unwrap(),
                 url(&dir).unwrap()
             );
+            assert!(client_flows(tmp.path()).await.unwrap().is_empty());
             for (method, path, origin, auth, code) in [
                 ("GET", "/", "", false, 200),
+                ("POST", "/flows", "", false, 403),
+                ("POST", "/flows", "http://example.org", true, 403),
                 ("POST", "/state", "", false, 403),
                 ("POST", "/state", "http://example.org", true, 403),
                 ("POST", "/state", "", true, 200),

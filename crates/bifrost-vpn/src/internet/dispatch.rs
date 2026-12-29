@@ -110,12 +110,32 @@ impl Exit {
         self.names.observe(&q, &name, &response)?;
         Ok(response)
     }
+    fn observe_route(
+        &self,
+        dst: SocketAddr,
+        network: &str,
+        name: &str,
+        meter: &flows::Meter,
+    ) -> io::Result<bool> {
+        let decision = self.decision(dst, network, name);
+        meter.label(
+            name,
+            match &decision {
+                Ok(true) => Some("Direct"),
+                Ok(false) => None,
+                Err(_) => Some("Rejected"),
+            },
+        );
+        decision
+    }
     pub(super) async fn tcp(
         &self,
         mut stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
         dst: SocketAddr,
+        meter: &flows::Meter,
     ) -> io::Result<()> {
         if dst.port() == 53 && self.plan.dns.enabled {
+            meter.label("", Some("DNS"));
             loop {
                 let n = stream.read_u16().await?;
                 let mut data = vec![0; n.into()];
@@ -129,6 +149,7 @@ impl Exit {
                     )
                     .await?;
                 stream.write_all(&r).await?;
+                meter.count(usize::from(n) + 2, r.len() + 2);
             }
         }
         let mut prefix = vec![];
@@ -140,16 +161,19 @@ impl Exit {
                 name = host.to_ascii_lowercase()
             }
         }
-        let mut up: bifrost_proxy::vpn_egress::Connection = if self.decision(dst, "tcp", &name)? {
-            Box::new(timeout(Duration::from_secs(12), self.direct_tcp(dst)).await??)
-        } else {
-            let host = if synthetic(dst.ip()) {
-                name
+        let up: bifrost_proxy::vpn_egress::Connection =
+            if self.observe_route(dst, "tcp", &name, meter)? {
+                Box::new(timeout(Duration::from_secs(12), self.direct_tcp(dst)).await??)
             } else {
-                dst.ip().to_string()
+                let host = if synthetic(dst.ip()) {
+                    name
+                } else {
+                    dst.ip().to_string()
+                };
+                self.gateway.tcp(&host, dst.port()).await?
             };
-            self.gateway.tcp(&host, dst.port()).await?
-        };
+        // Meter successful upstream writes and reads, including any replayed prefix.
+        let mut up = meter.stream(up);
         up.write_all(&prefix).await?;
         tokio::io::copy_bidirectional(&mut stream, &mut up).await?;
         Ok(())
@@ -159,8 +183,10 @@ impl Exit {
         dst: SocketAddr,
         mut rx: mpsc::Receiver<Vec<u8>>,
         tx: mpsc::Sender<Vec<u8>>,
+        meter: &flows::Meter,
     ) -> io::Result<()> {
         if dst.port() == 53 && self.plan.dns.enabled {
+            meter.label("", Some("DNS"));
             while let Some(data) = rx.recv().await {
                 if let Ok(Ok(reply)) =
                     timeout(Duration::from_secs(10), self.resolve(dst, data)).await
@@ -173,7 +199,7 @@ impl Exit {
             return Ok(());
         }
         let name = self.names.lookup(dst.ip()).unwrap_or_default();
-        if !self.decision(dst, "udp", &name)? {
+        if !self.observe_route(dst, "udp", &name, meter)? {
             return self
                 .gateway
                 .udp_target(dst, synthetic(dst.ip()).then_some(name.as_str()), rx, tx)

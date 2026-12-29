@@ -73,6 +73,7 @@ pub(super) async fn dispatch(
     }
     let _session = control::lock(dir)?;
     let mut offline = Manager {
+        journal: Default::default(),
         root: dir.to_owned(),
         selected: read_selection(dir)?,
         running: None,

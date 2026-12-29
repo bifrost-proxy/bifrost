@@ -25,6 +25,98 @@ const cli = (...args) =>
     encoding: "utf8",
   });
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+// Serve only the privileged manager boundary. Core, both pages and the
+// background polling loop are real. No proxy settings or routes are changed.
+async function verifyVpnFlows(page, base) {
+  const token = require("node:crypto").randomUUID();
+  const row = {
+    id: "fixture-flow",
+    source: "10.77.0.2:30100",
+    target: "192.0.2.42:443",
+    host: "vpn-observe.example",
+    network: "TCP",
+    route: "hysteria2",
+    up: 1024,
+    down: 2048,
+    open: true,
+    elapsed_ms: 500,
+  };
+  let polls = 0;
+  const server = require("node:http")
+    .createServer((req, res) => {
+      if (
+        req.method !== "POST" ||
+        req.url !== "/flows" ||
+        req.headers.authorization !== "Bearer " + token
+      ) {
+        res.writeHead(403).end();
+        return;
+      }
+      polls++;
+      res.setHeader("Content-Type", "application/json");
+      res.end(
+        JSON.stringify(
+          polls > 3
+            ? []
+            : [{ ...row, open: polls < 3, down: polls === 3 ? 4096 : 2048 }],
+        ),
+      );
+    })
+    .listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const dir = path.join(root, "vpn");
+  const endpoint = path.join(dir, "manager.json");
+  try {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(
+      endpoint,
+      JSON.stringify({ port: server.address().port, token }),
+      { flag: "wx", mode: 0o600 },
+    );
+    await expect
+      .poll(() => polls, { timeout: 12000 })
+      .toBeGreaterThanOrEqual(4);
+    const items = async () =>
+      (
+        await (
+          await fetch(base + "api/metrics/hosts?include_summary=true")
+        ).json()
+      ).items;
+    const hosts = (await items()).filter((x) => x.host === row.host);
+    assert.equal(hosts.length, 1);
+    assert.deepEqual(
+      [
+        hosts[0].requests,
+        hosts[0].bytes_sent,
+        hosts[0].bytes_received,
+        hosts[0].hysteria2_requests,
+      ],
+      [1, 1024, 4096, 1],
+    );
+    await page.goto(base + "traffic");
+    await page.getByText(row.host, { exact: false }).first().waitFor();
+    if (process.env.BIFROST_TOOLBOX_SHOTS)
+      await page.screenshot({
+        path: path.join(process.env.BIFROST_TOOLBOX_SHOTS, "vpn-network.png"),
+      });
+    await page.goto(base + "observe?view=breakdown");
+    const panel = page.getByTestId("metrics-breakdown");
+    await panel.getByText(/^(Applications|应用)$/).click();
+    await expect(panel).toContainText("Bifrost VPN · hysteria2");
+    await panel.getByText(/^(Proxy hosts|代理主机)$/).click();
+    await expect(panel).toContainText(row.host);
+    if (process.env.BIFROST_TOOLBOX_SHOTS)
+      await page.screenshot({
+        path: path.join(process.env.BIFROST_TOOLBOX_SHOTS, "vpn-observe.png"),
+      });
+    console.log(
+      "PASS VPN flow visible outside Toolbox, cumulative bytes counted once",
+    );
+  } finally {
+    fs.rmSync(endpoint, { force: true });
+    server.close();
+  }
+}
 async function main() {
   let browser, child, page;
   try {
@@ -75,6 +167,7 @@ async function main() {
         await dialog.getByRole("button", { name: /暂\s*不|Not now/ }).click();
       },
     );
+    await verifyVpnFlows(page, base);
     await page.goto(base + "toolbox");
     await id("toolbox-card-vpn-client").waitFor();
     await expect(id("toolbox-card-policy")).toHaveAttribute(
@@ -212,6 +305,7 @@ async function main() {
     // Model the OS boundary only. Never elevate the host running this test.
     await page.setViewportSize({ width: 1240, height: 850 });
     const personal = JSON.parse(cli("state"));
+    assert.equal(personal.profiles[0].name, "travel");
     const settings = {
       profile: "travel",
       mode: "global",
@@ -337,6 +431,12 @@ async function main() {
     console.log(
       "PASS regular proxy, separate Toolbox route, pick/drop, duplicate retry, CLI sync, save/reload, canceled setup, gateway failure, removal, light and dark/mobile, inline service continuation and offline state",
     );
+  } catch (error) {
+    if (page && process.env.BIFROST_TOOLBOX_SHOTS)
+      await page.screenshot({
+        path: path.join(process.env.BIFROST_TOOLBOX_SHOTS, "vpn-failure.png"),
+      });
+    throw error;
   } finally {
     if (browser) await browser.close();
     if (child && child.exitCode === null) {

@@ -47,6 +47,16 @@ Private mode restricts forwarding to the managed subnet. A peer may use the gate
 
 Profile mode uses ordered rules and the configured final action. Global mode sends accepted public flows to the gateway. Smart mode honors explicit rules first and uses IP ranges for unmatched traffic. Synthetic addresses require a cached domain. The bundled CN list uses APNIC delegated allocations, not measured location. Regenerate with data/update.py using the [APNIC delegated file](https://ftp.apnic.net/stats/apnic/delegated-apnic-latest) on standard input.
 
+## VPN flow accounting
+
+The foreground or daemon Core reads the selected local manager every second over its authenticated loopback connection. The manager starts a separate in-memory journal per instance. Its internal `/flows` operation requires the same capability and origin checks as `/state`. Opening a WebUI page is unnecessary. Existing system managers need the updated executable for this operation.
+
+Both client and gateway use the admin VPN usage meter and protocol counters. Upload means bytes from the client toward the target. Download means bytes in the reverse direction. Public TCP counts upstream writes and reads, including any replayed prefix. UDP counts payloads accepted by the relay queues. Private WireGuard flows count inner IP packets including headers, expire after 60 seconds of inactivity and exclude tunnel handshakes. These measurements describe different points in the path. Avoid summing both endpoints or combining a separate explicit proxy hop with its underlying tunnel as if they were unique traffic.
+
+Network shows an in-memory connection record with transport, destination, route, duration and byte counts. Observe uses the existing host, app and protocol aggregates. The client label `Bifrost VPN · <route>` identifies the forwarding path, without inferring an originating process. The client records metadata in both performance modes. Existing gateway capture behavior remains unchanged. The collector neither decrypts TLS nor stores payloads, URLs or credentials from the tunnel.
+
+The journal holds up to 1,024 entries, prefers live flows and drops excess observations under load. A single reader receives cumulative totals while a flow is live and consumes its final snapshot on close. Core applies only positive deltas within the collector lifetime. Restarting Core during a live flow can count its previous bytes again. This is best-effort observability, unsuitable for billing.
+
 ## Compatibility limits
 
 One Hysteria2, TUIC, Trojan or Shadowsocks gateway is supported with a restricted option set. Managed WireGuard expects one private peer, MTU 1280 and a configurable keepalive (default 25 seconds, zero disables it). Both managed system-interface and userspace exports use the native TUN when connected. Importing a profile does not create an adapter or grant access. General WireGuard default routes, selectors, VMess, VLESS, plugins, scripts and extensions are outside this implementation. DNS and binary rule sets support a subset of sing-box semantics. Do not assume arbitrary profiles are equivalent. Profile mode does not reproduce OS-level route exclusions.
