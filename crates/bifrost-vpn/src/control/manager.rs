@@ -154,6 +154,9 @@ impl Manager {
             let r = self.running.take().unwrap().await;
             self.failure = match r {
                 Ok(Ok(_)) => None,
+                Ok(Err(e)) if !self.system && e.kind() == io::ErrorKind::PermissionDenied => {
+                    Some("VPN service required".into())
+                }
                 Ok(Err(e)) if e.kind() == io::ErrorKind::InvalidInput => Some(e.to_string()),
                 _ => Some("VPN stopped. Check adapter permissions and routes.".into()),
             }
@@ -376,6 +379,9 @@ async fn serve_locked(
     tmp.write_all(&serde_json::to_vec(&local)?)?;
     tmp.persist(&file).map_err(|e| e.error)?;
     let _lease = Lease(file);
+    if system {
+        startup::access::renew(dir)?;
+    }
     let selected = read_selection(dir)?;
     let embedded = ready.is_some();
     if let Some(ready) = ready {
@@ -490,6 +496,12 @@ mod tests {
                 manager.action("/remove/example", b"").await.unwrap();
                 assert!(profiles(&dir).unwrap().is_empty());
                 assert!(manager.action("/unknown", b"").await.is_err());
+                manager.running = Some(tokio::task::spawn_local(async {
+                    Err(io::ErrorKind::PermissionDenied.into())
+                }));
+                tokio::task::yield_now().await;
+                manager.check().await;
+                assert_eq!(manager.failure.as_deref(), Some("VPN service required"));
             })
             .await
     }

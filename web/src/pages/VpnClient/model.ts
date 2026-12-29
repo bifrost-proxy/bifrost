@@ -17,17 +17,31 @@ export type Profile = {
   settings: Selection | null;
 };
 export type ManagerState = {
+  system: boolean;
+  offline?: boolean;
   running: boolean;
   selection: Selection | null;
   profiles: Profile[];
   error: string | null;
-  status: { state: string; interface?: string; ip?: string } | null;
+  status: {
+    state: string;
+    interface?: string;
+    ip?: string;
+    handshake_age_seconds?: number | null;
+    private_dns?: boolean;
+    tx_bytes?: number;
+    rx_bytes?: number;
+    reconnects?: number;
+    services?: { kind: string; ip: string; port: number }[];
+    peers?: string[];
+  } | null;
 };
 export type Notice = { type: "error" | "success"; message: string };
 export type Operation =
   | { action: "save" | "connect"; settings: Selection }
   | { action: "remove" | "switch"; name: string }
-  | { action: "disconnect" | "reconnect" | "setup" };
+  | { action: "disconnect" | "reconnect" | "personal" }
+  | { action: "setup"; settings?: Selection; connect?: boolean };
 
 export function defaults(profile: Profile): Selection {
   return (

@@ -86,7 +86,7 @@ pub(super) async fn dispatch(
     Ok(result.to_string())
 }
 
-async fn send(local: &Local, path: &str, body: Vec<u8>) -> io::Result<String> {
+pub(super) async fn send(local: &Local, path: &str, body: Vec<u8>) -> io::Result<String> {
     let seconds = if path == "/setup" { 120 } else { 6 };
     timeout(Duration::from_secs(seconds), send_inner(local, path, body)).await?
 }

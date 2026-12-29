@@ -60,12 +60,44 @@ const messages = {
   address: "Virtual address",
   protocol: "Gateway protocol",
   service: "System service",
+  systemSubtitle:
+    "Managing profiles for this device’s system service. Importing keeps the current connection intact.",
+  boot: "Connect at system startup",
+  local: "Personal mode",
+  online: "Running",
+  unreachable: "Unavailable",
   serviceHelp:
-    "Creating an adapter may require administrator access. For boot connections, import into the separate system manager. Personal profiles are not copied.",
-  open: "Authorize and open system manager",
+    "Enable the system service for adapter permissions and connections at startup.",
+  runningHelp:
+    "The service continues running after Bifrost closes. Disconnect to return to personal profiles.",
+  repairHelp:
+    "Check that the service is running or authorize access again. Personal profiles are unchanged.",
+  enable: "Enable system service",
+  repair: "Authorize again",
+  continue: "Enable service and connect",
   setupAsk:
-    "Request administrator access to install or open the local VPN service?",
-  opened: "Requested the system manager.",
+    "Allow local Toolbox access to the VPN service? Initial setup may require administrator approval.",
+  copy: "Copy {name} and its current settings to the service. Keep the personal copy.",
+  copyConnect:
+    "Copy {name} and its settings to the service and retry the connection. Keep the personal copy.",
+  existing: "Use existing service profiles",
+  existingAsk:
+    "Switch to the service without copying personal profiles? Administrator approval may be needed.",
+  personal: "Use personal profiles",
+  enabled: "Now using the system service.",
+  conflict:
+    "A service profile with this name already exists. Nothing was overwritten. Select “Use existing service profiles”.",
+  permission:
+    "Additional permissions are needed. Enable the service to continue connecting.",
+  handshake: "Last handshake",
+  seconds: "{count} s ago",
+  dns: "Private DNS",
+  ready: "Ready",
+  traffic: "Private upload / download",
+  retries: "Reconnects",
+  services: "Private services",
+  none: "No visible services",
+  peers: "Visible devices",
   pending: "Connect after import",
   partial:
     "Imported, but the connection could not start. Check local permissions.",

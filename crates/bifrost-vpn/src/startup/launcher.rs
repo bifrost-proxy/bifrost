@@ -2,7 +2,8 @@
 //! Never accept a program, arguments, profile or password from the page.
 use super::*;
 
-fn authorize(os: &str, exe: &Path) -> Process {
+fn authorize(os: &str, exe: &Path, owner: Option<&str>) -> Process {
+    let (action, user) = owner.map_or(("service", "setup"), |uid| ("pair", uid));
     match os {
         "macos" => {
             let mut p = Process::new("/usr/bin/osascript");
@@ -10,22 +11,22 @@ fn authorize(os: &str, exe: &Path) -> Process {
                 "-e",
                 r#"on run argv
 set appPath to quoted form of (item 1 of argv)
-return do shell script (appPath & " vpn service setup") with administrator privileges
+return do shell script (appPath & " vpn " & quoted form of (item 2 of argv) & " " & quoted form of (item 3 of argv)) with administrator privileges
 end run"#,
             ])
-            .arg(exe);
+            .args([exe.as_os_str(), action.as_ref(), user.as_ref()]);
             p
         }
         "windows" => {
             let mut p = Process::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
-            p.env("BIFROST_VPN_EXECUTABLE",exe)
+            p.env("BIFROST_VPN_EXECUTABLE",exe).env("BIFROST_ACTION",action).env("BIFROST_ARGUMENT",user)
                 .args(["-NoProfile","-NonInteractive","-Command",
-                    "$ErrorActionPreference='Stop'; $p=Start-Process -FilePath $env:BIFROST_VPN_EXECUTABLE -ArgumentList 'vpn','service','setup' -Verb RunAs -PassThru -Wait; exit $p.ExitCode"]);
+                    "$ErrorActionPreference='Stop'; $p=Start-Process -FilePath $env:BIFROST_VPN_EXECUTABLE -ArgumentList 'vpn',$env:BIFROST_ACTION,$env:BIFROST_ARGUMENT -Verb RunAs -PassThru -Wait; exit $p.ExitCode"]);
             p
         }
         _ => {
             let mut p = Process::new("/usr/bin/pkexec");
-            p.arg(exe).args(["vpn", "service", "setup"]);
+            p.arg(exe).args(["vpn", action, user]);
             p
         }
     }
@@ -80,15 +81,50 @@ fn authorized(
 pub(crate) async fn open() -> io::Result<()> {
     tokio::task::spawn_blocking(|| {
         let os = std::env::consts::OS;
-        let output = authorize(os, &std::env::current_exe()?).output()?;
+        let output = authorize(os, &std::env::current_exe()?, None).output()?;
         authorized(output, os, launch)
     })
     .await
     .map_err(io::Error::other)?
 }
 
-// Do not overwrite an installed service when reopening the dashboard.
+pub(crate) async fn pair() -> io::Result<()> {
+    pair_with(|mut command| Ok(command.output()?.status.success())).await
+}
+
+async fn pair_with(
+    run: impl FnOnce(Process) -> io::Result<bool> + Send + 'static,
+) -> io::Result<()> {
+    tokio::task::spawn_blocking(move || {
+        let user = super::access::account()?;
+        let command = authorize(std::env::consts::OS, &std::env::current_exe()?, Some(&user));
+        if !run(command)? {
+            return Err(invalid("Service authorization failed"));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(io::Error::other)?
+}
+
+// Only the independent CLI launcher opens a dashboard.
 pub(super) async fn setup() -> io::Result<String> {
+    dashboard(ensure().await?, cfg!(windows), launch)
+}
+
+fn dashboard(
+    url: String,
+    windows: bool,
+    open: impl FnOnce(&str) -> io::Result<()>,
+) -> io::Result<String> {
+    if windows {
+        open(&url)?;
+        return Ok(String::new());
+    }
+    Ok(url)
+}
+
+pub(super) async fn ensure() -> io::Result<String> {
     let dir = root().join("vpn");
     let registered = if cfg!(windows) {
         Process::new(r"C:\Windows\System32\schtasks.exe")
@@ -102,12 +138,7 @@ pub(super) async fn setup() -> io::Result<String> {
     if !registered {
         install(&root())?;
     }
-    let url = wait_for_manager(&dir).await?;
-    if cfg!(windows) {
-        launch(&url)?;
-        return Ok(String::new());
-    }
-    Ok(url)
+    wait_for_manager(&dir).await
 }
 
 async fn wait_for_manager(dir: &Path) -> io::Result<String> {
@@ -131,7 +162,7 @@ mod tests {
     fn launchers_only_accept_internal_targets() {
         let app = &std::env::temp_dir().join("a b'c");
         for os in ["macos", "windows", "linux"] {
-            let p = authorize(os, app);
+            let p = authorize(os, app, None);
             if os == "windows" {
                 assert!(p.get_envs().any(|(_, v)| v == Some(app.as_os_str())));
             } else {
@@ -176,6 +207,33 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn pairing_does_not_request_a_dashboard() {
+        for os in ["macos", "windows", "linux"] {
+            let cmd = authorize(os, Path::new("example"), Some("501"));
+            if os == "windows" {
+                assert!(cmd
+                    .get_envs()
+                    .any(|(k, v)| k == "BIFROST_ACTION" && v.unwrap() == "pair"));
+            } else {
+                assert!(cmd.get_args().any(|v| v == "pair"));
+                assert!(!cmd.get_args().any(|v| v == "setup"));
+            }
+        }
+        pair_with(|_| Ok(true)).await.unwrap();
+        assert!(pair_with(|_| Ok(false)).await.is_err());
+        assert_eq!(
+            dashboard("link".into(), false, |_| panic!()).unwrap(),
+            "link"
+        );
+        assert!(dashboard("link".into(), true, |url| {
+            assert_eq!(url, "link");
+            Ok(())
+        })
+        .unwrap()
+        .is_empty());
     }
 
     #[tokio::test]

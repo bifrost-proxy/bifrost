@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, useImperativeHandle, type Ref } from "react";
 import {
   Button,
   Checkbox,
@@ -17,14 +17,21 @@ import {
   split,
   type Operation,
   type Profile,
+  type Selection,
 } from "./model";
 
 export default function Settings({
   profile,
+  system,
+  needsService,
+  draft,
   disabled,
   submit,
 }: {
   profile: Profile;
+  system: boolean;
+  needsService: boolean;
+  draft: Ref<() => Selection | null>;
   disabled: boolean;
   submit: (operation: Operation) => void;
 }) {
@@ -40,20 +47,24 @@ export default function Settings({
   const listen_tcp = inbound ? ports(tcp) : [];
   const listen_udp = inbound ? ports(udp) : [];
   const invalid = !listen_tcp || !listen_udp;
+  const settings =
+    listen_tcp && listen_udp
+      ? {
+          profile: profile.name,
+          mode,
+          auto,
+          direct: mode === "smart" ? split(direct) : [],
+          outbound_only: profile.private && outbound,
+          listen_tcp,
+          listen_udp,
+        }
+      : null;
+  useImperativeHandle(draft, () => () => settings);
   function apply(action: "save" | "connect") {
-    if (!listen_tcp || !listen_udp) return;
-    submit({
-      action,
-      settings: {
-        profile: profile.name,
-        mode,
-        auto,
-        direct: mode === "smart" ? split(direct) : [],
-        outbound_only: profile.private && outbound,
-        listen_tcp,
-        listen_udp,
-      },
-    });
+    if (!settings) return;
+    if (action === "connect" && needsService)
+      return submit({ action: "setup", settings, connect: true });
+    submit({ action, settings });
   }
   return (
     <Form layout="vertical" disabled={disabled}>
@@ -120,12 +131,19 @@ export default function Settings({
       )}
       <Form.Item>
         <Checkbox checked={auto} onChange={(e) => setAuto(e.target.checked)}>
-          {t("vpnClient.auto")}
+          {t(system ? "vpnClient.boot" : "vpnClient.auto")}
         </Checkbox>
       </Form.Item>
       <Space wrap>
         <Popconfirm
-          title={t("vpnClient.confirmConnect")}
+          title={t(
+            needsService ? "vpnClient.setupAsk" : "vpnClient.confirmConnect",
+          )}
+          description={
+            needsService
+              ? t("vpnClient.copyConnect", { name: profile.name })
+              : undefined
+          }
           onConfirm={() => apply("connect")}
           disabled={disabled || invalid}
         >
@@ -134,7 +152,7 @@ export default function Settings({
             disabled={disabled || invalid}
             data-testid="vpn-connect"
           >
-            {t("vpnClient.connect")}
+            {t(needsService ? "vpnClient.continue" : "vpnClient.connect")}
           </Button>
         </Popconfirm>
         <Button

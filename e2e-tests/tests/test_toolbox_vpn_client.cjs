@@ -209,13 +209,87 @@ async function main() {
           path: path.join(screenshots, "vpn-" + width + ".png"),
         });
     }
+    // Model the OS boundary only. Never elevate the host running this test.
+    await page.setViewportSize({ width: 1240, height: 850 });
+    const personal = JSON.parse(cli("state"));
+    const settings = {
+      profile: "travel",
+      mode: "global",
+      auto: false,
+      outbound_only: false,
+      direct: [],
+      listen_tcp: [],
+      listen_udp: [],
+    };
+    const writes = [];
+    let state = {
+      ...personal,
+      system: false,
+      selection: settings,
+      profiles: [{ ...personal.profiles[0], settings }],
+      error: "VPN service required",
+    };
+    await page.route("**/api/vpn-client", async (route) => {
+      const op = route.request().postDataJSON();
+      if (op.action === "state") return route.fulfill({ json: state });
+      writes.push(op);
+      if (op.action === "setup") {
+        state = {
+          ...state,
+          system: true,
+          error: null,
+          running: true,
+          selection: op.settings,
+          status: {
+            state: "connected",
+            interface: "utun42",
+            ip: "10.77.0.2",
+            handshake_age_seconds: 1,
+            private_dns: true,
+            tx_bytes: 2048,
+            rx_bytes: 4096,
+          },
+        };
+      }
+      return route.fulfill({ json: { ok: true } });
+    });
+    await page.reload();
+    await id("vpn-connection-error").waitFor();
+    await expect(id("vpn-setup")).toHaveCount(0);
+    await page.locator("form input[type=checkbox]").check();
+    await id("vpn-connect").click();
+    await expect(page.locator(".ant-popconfirm:visible")).toContainText(
+      "travel",
+    );
+    await page.locator(".ant-popconfirm:visible .ant-btn-primary").click();
+    await expect(id("vpn-client-page")).toContainText("utun42");
+    await expect(id("vpn-personal")).toBeDisabled();
+    await page.reload();
+    await expect(id("vpn-client-page")).toContainText("utun42");
+    await expect(id("vpn-setup")).toHaveCount(0);
+    await expect(page).toHaveURL(/\/vpn-client$/);
+    assert.equal(page.context().pages().length, 1);
+    assert.deepEqual(writes, [
+      {
+        action: "setup",
+        system: false,
+        connect: true,
+        settings: { ...settings, auto: true },
+      },
+    ]);
+    state = { system: true, offline: true, running: false, profiles: [] };
+    await page.reload();
+    await id("vpn-setup").waitFor();
+    await expect(id("vpn-drop")).toHaveCount(0);
+    await expect(id("vpn-save")).toHaveCount(0);
+    assert.equal(writes.length, 1);
     await id("toolbox-back-link").click();
     await id("toolbox-card-vpn-client").waitFor();
     await id("toolbox-card-policy").click();
     await expect(page).toHaveURL(/\/policy$/);
     assert.deepEqual(errors, []);
     console.log(
-      "PASS regular proxy, separate Toolbox route, pick/drop, duplicate retry, CLI sync, save/reload, canceled setup, gateway failure, removal, light and dark/mobile",
+      "PASS regular proxy, separate Toolbox route, pick/drop, duplicate retry, CLI sync, save/reload, canceled setup, gateway failure, removal, light and dark/mobile, inline service continuation and offline state",
     );
   } finally {
     if (browser) await browser.close();
