@@ -211,7 +211,7 @@
 | [native-private-vpn.md](./native-private-vpn.md) | 三平台原生私网客户端 | 5 | 直连握手、私网 DNS、管理端互通、热撤权、网卡收发、Ping 和释放 |
 | [private-dns-retry.md](./private-dns-retry.md) | 私网 DNS 丢包恢复 | 2 | 首包丢失、重试上限、实时撤权 |
 | [wireguard-private-network.md](./wireguard-private-network.md) | WireGuard private network | 7 | Per-device ACL, peer routing, revocation, client and isolated gateway acceptance |
-| [encrypted-proxy-interop.md](./encrypted-proxy-interop.md) | Shadowsocks and Trojan | 13 | Multi-process TCP and UDP routing, account certificates, Bifrost pairs and sing-box interoperability, absolute HTTPS, UDP recording, multi-user authentication, large transfers and reconnects |
+| [encrypted-proxy-interop.md](./encrypted-proxy-interop.md) | Shadowsocks and Trojan | 14 | Multi-process TCP and UDP routing, account certificates, Bifrost pairs and sing-box interoperability, absolute HTTPS, UDP recording, multi-user authentication, large transfers and reconnects |
 | [proxy-client-nodelay.md](./proxy-client-nodelay.md) | TCP_NODELAY on accepted sockets | 1 | Check the socket option and compare small replies over HTTP, SSE, CONNECT and both SOCKS5 listeners. |
 | [upstream-connection-stability.md](./upstream-connection-stability.md) | 上游连接稳定性治理 | 4 | 渐进式 idle-aware client cache 淘汰、跨 partition 全局响应头背压、TCP 建连并发阀门、EADDRNOTAVAIL/ENOBUFS/FD 压力有界退避与 single-probe 恢复，以及真实 HTTP/CONNECT 突发和普通拒绝连接后的健康恢复 |
 | [status-code-direct-response.md](./status-code-direct-response.md) | statusCode 直接响应 | 3 | `statusCode://code` 命中后直接返回且不请求 upstream，`replaceStatus://code` 保持请求 upstream 后替换状态码语义，`statusCode` 不短路同条规则中的请求/响应改写流水线 |

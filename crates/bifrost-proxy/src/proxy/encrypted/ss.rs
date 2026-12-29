@@ -399,6 +399,22 @@ pub(crate) struct Listener {
     dns: Arc<crate::dns::DnsResolver>,
 }
 
+// TCP and UDP allocate ephemeral ports independently. Keep the TCP
+// reservation until both sockets are bound. Never move a configured port.
+async fn pair_udp(addr: SocketAddr, mut tcp: TcpListener) -> io::Result<(TcpListener, UdpSocket)> {
+    let mut retries = if addr.port() == 0 { 15 } else { 0 };
+    loop {
+        match UdpSocket::bind(tcp.local_addr()?).await {
+            Ok(udp) => return Ok((tcp, udp)),
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse && retries > 0 => {
+                retries -= 1;
+                tcp = TcpListener::bind(addr).await?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 pub(crate) async fn bind(
     addr: SocketAddr,
     method: &str,
@@ -435,7 +451,7 @@ pub(crate) async fn bind(
         config.set_user_manager(manager);
     }
     let tcp = TcpListener::bind(addr).await?;
-    let udp = UdpSocket::bind(tcp.local_addr()?).await?;
+    let (tcp, udp) = pair_udp(addr, tcp).await?;
     Ok(Listener {
         inspection: None,
         policies: Default::default(),
@@ -851,6 +867,23 @@ mod tests {
     const LOCAL: &str = "127.0.0.1:0";
 
     #[tokio::test]
+    async fn ephemeral_pair_retries_udp_collision_but_fixed_port_fails() -> io::Result<()> {
+        let ephemeral: SocketAddr = LOCAL.parse().unwrap();
+        let (tcp, occupied) = pair_udp(ephemeral, TcpListener::bind(ephemeral).await?).await?;
+        let first = occupied.local_addr()?;
+        assert_eq!(tcp.local_addr()?, first);
+        let (new_tcp, new_udp) = pair_udp(ephemeral, tcp).await?;
+        assert_ne!(new_tcp.local_addr()?, first);
+        assert_eq!(new_tcp.local_addr()?, new_udp.local_addr()?);
+        let retry = TcpListener::bind(first).await?;
+        let error = pair_udp(first, retry).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
+        // No TCP listener may survive the failed pair.
+        let _released = TcpListener::bind(first).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn unbound_private_tcp_and_udp_are_denied_before_ordinary_routing() -> io::Result<()> {
         let policies = Arc::new(bifrost_admin::policy::Center::default());
         policies.devices.attach(
@@ -1127,9 +1160,9 @@ mod tests {
     }
 
     async fn exercise_client(addr: SocketAddr, method: &str, pass: &str) -> io::Result<()> {
-        let origin = TcpListener::bind(LOCAL).await?;
+        let (origin, udp) =
+            pair_udp(LOCAL.parse().unwrap(), TcpListener::bind(LOCAL).await?).await?;
         let dst = origin.local_addr()?;
-        let udp = UdpSocket::bind(dst).await?;
         let stream = TcpStream::connect(addr).await?;
         let mut io = client(stream, method, pass, "127.0.0.1", dst.port()).await?;
         let (mut peer, _) = timeout(CONNECT_TIMEOUT, origin.accept()).await??;
