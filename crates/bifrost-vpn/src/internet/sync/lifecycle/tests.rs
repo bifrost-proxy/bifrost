@@ -345,6 +345,11 @@ async fn profile_sync_five_listeners() {
     ] {
         cmd.arg(flag).arg(free().to_string());
     }
+    // The Windows resolver needs SystemRoot to locate the hosts file.
+    #[cfg(windows)]
+    cmd.env("SystemRoot", std::env::var_os("SystemRoot").unwrap())
+        .env("TEMP", root.path())
+        .env("TMP", root.path());
     let mut server = cmd.spawn().unwrap();
     let api = |suffix: &str, body: Value| {
         let mut curl = Command::new("curl");
@@ -374,7 +379,9 @@ async fn profile_sync_five_listeners() {
             .as_array()
             .is_none_or(|a| a.len() != 5)
         {
-            assert!(server.try_wait().unwrap().is_none());
+            if let Some(status) = server.try_wait().unwrap() {
+                panic!("gateway exited {status}");
+            }
             sleep(Duration::from_millis(150)).await;
         }
     })
