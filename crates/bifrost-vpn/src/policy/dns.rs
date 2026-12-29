@@ -91,6 +91,9 @@ impl Config {
         if let Some(tag) = d.get("final") {
             config.fallback = get(tag)?
         }
+        if config.fallback == Resolver::Fake {
+            return Err(invalid("FakeIP cannot be the default DNS server"));
+        }
         for r in items(&d["rules"]) {
             let m = Matcher::compile(r)?;
             m.check(tags)?;

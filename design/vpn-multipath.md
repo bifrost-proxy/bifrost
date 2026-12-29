@@ -94,3 +94,19 @@ This implementation covers the existing supported Bifrost feeds and DNS
 transports. It does not add arbitrary remote rule sources, more proxy protocols,
 scripts, extension execution, durable cross-session overrides or arbitrary
 sing-box configuration compatibility.
+
+## Compatibility and session changes
+
+A rule-feed HTTP client may explicitly request version 2. HTTPS uses ALPN to
+negotiate HTTP/2 or HTTP/1.1. The local cleartext rules service uses HTTP/1.1.
+Other explicit versions remain unsupported. FakeIP must be selected by a DNS
+rule with a real fallback resolver.
+
+For direct Shadowsocks and Trojan UDP replies, return the requested socket
+address after a destination rewrite. Named requests keep the resolved IP and
+the original port. A Trojan association rejects ambiguous reverse mappings.
+
+A zero weight drains new requests without terminating existing TCP streams.
+Publishing an explicit account deny closes pooled TCP streams for that
+protocol and user, including streams opened before the drain. This guarantee
+does not cover arbitrary edits to domain rules or existing direct connections.

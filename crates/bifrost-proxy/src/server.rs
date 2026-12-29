@@ -492,6 +492,9 @@ pub struct DevtoolsRule {
 
 /// Feedback for one proxy selection. Never report origin errors here.
 pub trait UpstreamFeedback: Send + Sync + std::fmt::Debug {
+    fn pool_permit(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        None
+    }
     fn failed(&self);
 }
 

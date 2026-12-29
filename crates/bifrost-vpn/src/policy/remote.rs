@@ -44,51 +44,84 @@ pub(crate) async fn http(
     if tls {
         let mut roots = rustls::RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .map_err(io::Error::other)?
         .with_root_certificates(roots)
         .with_no_client_auth();
+        cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         let name = ServerName::try_from(host.to_owned()).map_err(|_| bad())?;
-        stream = Box::new(
-            tokio_rustls::TlsConnector::from(Arc::new(cfg))
-                .connect(name, stream)
-                .await?,
-        );
-    }
-    let (mut tx, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-        .await
-        .map_err(io::Error::other)?;
-    let request = async {
-        let (req, data) = if let Some(b) = dns {
-            (
-                Request::post(path)
-                    .header("Content-Type", "application/dns-message")
-                    .header("Accept", "application/dns-message"),
-                b,
-            )
-        } else {
-            (Request::get(path), vec![])
-        };
-        let req = req
-            .header("Host", host)
-            .header("Connection", "close")
-            .body(Full::new(Bytes::from(data)))
-            .map_err(|_| bad())?;
-        let res = tx.send_request(req).await.map_err(io::Error::other)?;
-        if !res.status().is_success() {
-            return Err(invalid("Gateway policy or DNS request failed"));
+        let connected = tokio_rustls::TlsConnector::from(Arc::new(cfg))
+            .connect(name, stream)
+            .await?;
+        let h2 = connected.get_ref().1.alpn_protocol() == Some(b"h2");
+        stream = Box::new(connected);
+        if h2 {
+            return exchange(stream, host, path, dns, true).await;
         }
-        Ok(Limited::new(res.into_body(), 4 * 1024 * 1024)
-            .collect()
-            .await
-            .map_err(|_| bad())?
-            .to_bytes())
+    }
+    exchange(stream, host, path, dns, false).await
+}
+
+async fn exchange(
+    stream: Connection,
+    host: &str,
+    path: &str,
+    dns: Option<Vec<u8>>,
+    h2: bool,
+) -> io::Result<Bytes> {
+    let (req, data) = if let Some(b) = dns {
+        (
+            Request::post(path)
+                .header("Content-Type", "application/dns-message")
+                .header("Accept", "application/dns-message"),
+            b,
+        )
+    } else {
+        (Request::get(path), vec![])
     };
-    tokio::pin!(request);
-    tokio::select! {v=&mut request=>v,r=conn=>{r.map_err(io::Error::other)?;request.await}}
+    let req = if h2 {
+        req.uri(format!("https://{host}{path}"))
+            .version(hyper::Version::HTTP_2)
+    } else {
+        req.header("Host", host).header("Connection", "close")
+    }
+    .body(Full::new(Bytes::from(data)))
+    .map_err(|_| bad())?;
+    let io = TokioIo::new(stream);
+    if h2 {
+        let (mut tx, conn) =
+            hyper::client::conn::http2::handshake(hyper_util::rt::TokioExecutor::new(), io)
+                .await
+                .map_err(io::Error::other)?;
+        let request = receive(tx.send_request(req));
+        tokio::pin!(request);
+        tokio::select! {v=&mut request=>v,r=conn=>{r.map_err(io::Error::other)?;request.await}}
+    } else {
+        let (mut tx, conn) = hyper::client::conn::http1::handshake(io)
+            .await
+            .map_err(io::Error::other)?;
+        let request = receive(tx.send_request(req));
+        tokio::pin!(request);
+        tokio::select! {v=&mut request=>v,r=conn=>{r.map_err(io::Error::other)?;request.await}}
+    }
+}
+async fn receive(
+    request: impl std::future::Future<
+        Output = Result<hyper::Response<hyper::body::Incoming>, hyper::Error>,
+    >,
+) -> io::Result<Bytes> {
+    let res = request.await.map_err(io::Error::other)?;
+    if !res.status().is_success() {
+        return Err(invalid("Gateway policy or DNS request failed"));
+    }
+    Ok(Limited::new(res.into_body(), 4 * 1024 * 1024)
+        .collect()
+        .await
+        .map_err(|_| bad())?
+        .to_bytes())
 }
 pub(super) async fn fetch(client: &Client, set: &Value) -> io::Result<Set> {
     validate(set)?;
@@ -126,6 +159,37 @@ pub(super) async fn fetch(client: &Client, set: &Value) -> io::Result<Set> {
 mod tests {
     use super::*;
     use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
+    #[tokio::test]
+    async fn h2_download_uses_authority_and_exact_query() {
+        use hyper_util::rt::TokioExecutor;
+        for post in [false, true] {
+            let (stream, peer) = duplex(4096);
+            let service =
+                hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| async move {
+                    assert_eq!(req.uri().authority().unwrap(), "resolver.test");
+                    assert_eq!(req.uri().path_and_query().unwrap(), "/policy?q=1");
+                    assert_eq!(req.method(), if post { "POST" } else { "GET" });
+                    assert!(!req.headers().contains_key("connection"));
+                    if post {
+                        assert_eq!(
+                            req.into_body().collect().await.unwrap().to_bytes(),
+                            &b"dns"[..]
+                        );
+                    }
+                    Ok::<_, io::Error>(hyper::Response::new(Full::new(Bytes::from_static(b"body"))))
+                });
+            let builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
+            let server = builder.serve_connection(TokioIo::new(peer), service);
+            let request = exchange(
+                Box::new(stream),
+                "resolver.test",
+                "/policy?q=1",
+                post.then(|| b"dns".to_vec()),
+                true,
+            );
+            tokio::select! {r=request=>assert_eq!(r.unwrap(),&b"body"[..]),r=server=>panic!("early server exit {r:?}")}
+        }
+    }
     #[tokio::test]
     async fn isolated_http_checks_the_dns_body_and_rejects_redirects() {
         let (stream, mut peer) = duplex(4096);

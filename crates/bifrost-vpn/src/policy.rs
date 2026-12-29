@@ -220,7 +220,13 @@ impl Plan {
         let sources = items(&route["rule_set"]).to_vec();
         let mut feeds = HashMap::new();
         for http in items(&v["http_clients"]) {
-            fields(http, "tag detour")?;
+            fields(http, "tag detour version")?;
+            // Explicit HTTP/2 uses the same negotiation as the default client.
+            if http.get("version").is_some_and(|v| v != 2) {
+                return Err(invalid(
+                    "Only HTTP client version 2 with fallback is supported",
+                ));
+            }
             let id = http["tag"]
                 .as_str()
                 .filter(|s| !s.is_empty())
@@ -530,6 +536,29 @@ mod tests {
             assert!(g.matches(host, ip.parse().unwrap()), "{file}");
             assert!(!g.matches("not-real.example", "192.0.2.1".parse().unwrap()))
         }
+    }
+    #[test]
+    fn exported_http_client_and_dns_defaults() {
+        let mut value = json!({
+            "outbounds":[{"type":"hysteria2","tag":"gateway"}],
+            "http_clients":[{"tag":"rules","version":2,"detour":"gateway"}],
+            "route":{"rule_set":[{"tag":"geo","type":"remote","http_client":"rules",
+                "url":"https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs",
+                "update_interval":"24h0m0s"}]}
+        });
+        assert!(Plan::parse(&value).is_ok());
+        for version in [json!(3), json!("2"), json!(1), json!(null)] {
+            value["http_clients"][0]["version"] = version;
+            assert!(Plan::parse(&value).is_err());
+        }
+        value["http_clients"][0] = json!({"tag":"rules","detour":"gateway"});
+        assert!(Plan::parse(&value).is_ok());
+        value["dns"] = json!({"servers":[{"type":"fakeip","tag":"fake","inet4_range":"198.18.0.0/15","inet6_range":"2001:2::/48"},{"type":"local","tag":"real"}]});
+        assert!(Plan::parse(&value).is_err());
+        value["dns"]["final"] = json!("fake");
+        assert!(Plan::parse(&value).is_err());
+        value["dns"]["final"] = json!("real");
+        assert!(Plan::parse(&value).is_ok());
     }
     #[test]
     fn profile_rules_and_dns() {
