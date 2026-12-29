@@ -828,7 +828,7 @@ previous runtime settings."
     #[command(
         about = "Run a standard MCP stdio server for local & paired remote Computer Use and Browser Use (supports list_devices + device/target routing)"
     )]
-    Mcp(Box<crate::commands::remote_mcp::RemoteMcpArgs>),
+    Mcp(Box<crate::commands::remote_mcp::LocalMcpArgs>),
     #[command(about = "Search traffic records with advanced filtering, newest request time first")]
     Search(Box<SearchCommandArgs>),
     #[command(visible_alias = "comp", about = "Generate shell completion scripts")]
@@ -936,8 +936,9 @@ previous runtime settings."
         relay_url: Option<String>,
         #[arg(
             long,
+            alias = "device",
             global = true,
-            help = "Target client instance ID / label prefix. Put this after `remote`, before the subcommand; env fallback: BIFROST_REMOTE_CLIENT_ID"
+            help = "Target client instance ID / device name prefix (alias: --device); env fallback: BIFROST_REMOTE_CLIENT_ID"
         )]
         client_id: Option<String>,
         #[arg(

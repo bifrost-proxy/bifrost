@@ -31,11 +31,11 @@ fn scope_note(surface: &str, scope: AutomationScope) -> &'static str {
 fn header_section(computer_scope: AutomationScope, browser_scope: AutomationScope) -> String {
     format!(
         "# Bifrost Automation JS REPL\n\
-         Persistent sandboxed QuickJS session (`let`/`const`/`var`/`function`/`globalThis` survive calls in same `session_id`; top-level `const`/`let` may be safely redeclared across turns; wrap temporary `class` declarations in `{{ ... }}` or pass `reset: true`).\n\
+         Persistent QuickJS session (bindings survive calls in same `session_id`; top-level `const`/`let` may be redeclared; pass `reset:true` to clear).\n\
          Scopes -> {comp} | {brow}\n\
          Runtime -> 32 MiB mem, 1 MiB stack, `timeout_ms` (default 30000, 100..=120000) & Esc/AbortSwitch interrupt loops/awaits immediately.\n\
-         Errors -> Host failures throw/reject `Error` (catchable via `try/catch`; `e.code` holds error kind).\n\
-         Async -> Promises & top-level `await` resolve automatically; returning a screenshot lifts it into `images` and omits `data_base64` from `value`. Use `browser.async.*`, `computer.async.*`, `asyncSleep(ms)` (`sleep.async(ms)`), and `parallel(tasks)` with `Promise.all`/`allSettled`/`race` for true concurrent multi-tab & desktop+browser I/O; sync `browser.*`, `computer.*`, and `sleep(ms)` stay blocking for backward compatibility.\n\
+         Errors -> Host failures throw/reject `Error` (catchable via `try/catch`; `e.code`, `e.error_code`, `e.retryable`, `e.hint` include method signature hints on invalid args).\n\
+         Async -> Promises & top-level `await` auto-resolve; returned screenshots lift into `images`. Use `browser.async.*`, `computer.async.*`, `asyncSleep(ms)`, `parallel(tasks)` for concurrent multi-tab/desktop I/O.\n\
          Globals -> `sleep(ms)`, `asyncSleep(ms)`, `parallel(tasks)`, `emitImage(shot)` (up to 8/call), `console.log|info|warn|error(...)`, `help(topic?)` (`all|computer|browser|examples`).\n",
         comp = scope_note("computer", computer_scope),
         brow = scope_note("browser", browser_scope),
@@ -50,11 +50,11 @@ fn computer_section(scope: AutomationScope) -> String {
         return out;
     }
     out.push_str(
-        "Observe: `status()`, `apps(opts?)`, `windows(appOrOpts?)`, `state(appOrOpts?)` (`{app,query,max_depth,max_nodes,disable_diff,include_snapshot,include_screenshot,include_menu_bar}`), `screenshot(opts?)` (`{window_id,display_index,all_displays,format,max_width,region}`; crop before resizing).\n",
+        "Observe: `status()`, `apps(opts?)`, `windows(appOrOpts?)`, `state(opts?)` (`{app,query,interactive_only,max_depth,max_nodes,disable_diff,include_snapshot,include_screenshot}` -> `snapshot_id`), `waitForElement({app?,query,timeout_ms?,interactive_only?})`, `screenshot({window_id,display_index,all_displays,format:'jpeg'|'png',max_width,region})`.\n",
     );
     if scope.allows_control() {
         out.push_str(
-            "Control: `activate(app)`, `launchApp(app)`, `click(opts)` (`{element_index}` or `{x,y,button,click_count,modifiers,coordinate_space}`), `mouseMove(opts)`, `setValue({element_index,value})`, `performAction({element_index,action})`, `performSecondaryAction(opts)`, `selectText(opts)`, `typeText(text,opts?)`, `pressKey(key,opts?)`, `keyDown(key,opts?)`, `keyUp(key,opts?)`, `scroll({direction,amount,x,y,coordinate_space,app})`, `drag(opts)`, `dragStart/dragMove/dragEnd(opts)`, `paste(text,opts?)`, `clipboardGet()`, `clipboardSet(text,opts?)`, `windowManage(opts)`, `approveApp(app,mode?)`, `denyApp(app)`, `clearAppApproval(app)`, `abort(opts?)`, `batch(steps,opts?)`, `call(op,args)`.\n",
+            "Control: `activate(app)`, `launchApp(app)`, `click({element_index,snapshot_id?}|{x,y,coordinate_space?,button?,modifiers?}|{target})`, `mouseMove(opts)`, `setValue({element_index,value,snapshot_id?})`, `performAction({element_index,action,snapshot_id?})`, `performSecondaryAction(opts)`, `selectText(opts)`, `typeText(text,opts?)`, `pressKey(key,opts?)`, `keyDown/keyUp(key,opts?)`, `scroll({direction,amount,x,y,coordinate_space?,app?})`, `drag({from,to,...})`, `dragStart/dragMove/dragEnd(opts)`, `paste(text,opts?)`, `clipboardGet()`, `clipboardSet(text,opts?)`, `windowManage(opts)`, `approveApp/denyApp/clearAppApproval(app)`, `abort(opts?)`, `batch(steps,opts?)`, `call(op,args)`.\n",
         );
     } else {
         out.push_str("Control methods require `computer_use=control`.\n");
@@ -73,11 +73,11 @@ fn browser_section(scope: AutomationScope) -> String {
         return out;
     }
     out.push_str(
-        "Observe: `status(opts?)`, `tabs(opts?)`, `state(opts?)` (`{tab_id,query,disable_diff,include_snapshot,include_screenshot}`), `screenshot(opts?)` (`{tab_id,full_page,max_width,region,clip}`; origin + pixel/scale per axis, minus scroll_x/scroll_y for full_page), `console(opts?)`, `extractContent(opts?)`, `profiles()`, `history(opts?)`, `printPdf(opts?)`, `waitForResponse(opts?)`.\n",
+        "Observe: `status(opts?)`, `tabs(opts?)`, `state({tab_id,query,interactive_only,disable_diff,include_snapshot,include_screenshot})` (`snapshot_id`), `waitForElement({tab_id?,query?,selector?,timeout_ms?,interactive_only?})`, `screenshot({tab_id,full_page,max_width,region})` (`screenshot_id`), `console(opts?)`, `extractContent(opts?)`, `profiles()`, `history(opts?)`, `printPdf(opts?)`, `waitForResponse(opts?)`.\n",
     );
     if scope.allows_control() {
         out.push_str(
-            "Control: `launch(opts?)`, `openTab(url,opts?)` (returns `{id,tab_id,...}`), `closeTab(tabId)`, `activateTab(tabId)`, `navigate(url,opts?)`, `back/forward/reload(opts?)`, `click(opts)` (`{element_index}` or `{selector}` or `{x,y}`), `hover(opts)`, `drag({from_element_index|from_selector|from_x,from_y,to_element_index|to_selector|to_x,to_y,steps?,duration_ms?})`, `typeText(text,opts?)` (`{dispatch_key_events?}`, US keys, no IME. Check pending_dialog), `setValue(opts)`, `selectText({selector|element_index,text,prefix?,suffix?,selection_type?})`, `selectOption({element_index|selector,value|label|index|values|labels|indices,additive?})`, `uploadFile(opts)`, `pressKey(key,opts?)`, `scroll(opts)`, `handleDialog(opts)`, `waitFor(opts)`, `downloads(opts?)`, `cookies({action:\"get\"|\"set\"|\"clear\",url?,name?,value?,domain?,path?,all?})`, `storage({storage_type|kind:\"local\"|\"session\",action:\"get\"|\"set\"|\"remove\"|\"clear\",key?,value?})`, `setViewport(opts)`, `claimTab/releaseTab(tabId)`, `finalizeTabs()`, `eval(expr,opts?)`, `cdp(method,params?,opts?)`, `batch(steps,opts?)`, `call(op,args)`.\n",
+            "Control: `launch(opts?)`, `openTab(url,opts?)`, `closeTab/activateTab(tabId)`, `navigate(url,opts?)`, `back/forward/reload(opts?)`, `click({element_index,snapshot_id?}|{selector}|{x,y,coordinate_space?:'viewport'|'document'|'image',screenshot_id?}|{target})`, `hover(opts)`, `drag({from,to}|{from_selector,from_x,from_y,to_selector,to_x,to_y},coordinate_space?,steps?,duration_ms?)`, `typeText(text,{dispatch_key_events?})`, `setValue(opts)`, `selectText(opts)`, `selectOption({element_index|selector,value|label|index|values|labels|indices,additive?})`, `uploadFile(opts)`, `pressKey(key,opts?)`, `scroll(opts)`, `handleDialog({accept?,prompt_text?,tab_id?})`, `waitFor(opts)`, `downloads(opts?)`, `cookies({action:\"get\"|\"set\"|\"clear\",url?,name?,value?,domain?,all?})`, `storage({storage_type|kind:\"local\"|\"session\",action,key?,value?})`, `setViewport(opts)`, `claimTab/releaseTab(tabId)`, `finalizeTabs()`, `eval(expr,opts?)`, `cdp(method,params?,opts?)`, `batch(steps,opts?)`, `call(op,args)`.\n",
         );
     } else {
         out.push_str("Control methods require `browser_use=control`.\n");
@@ -88,17 +88,14 @@ fn browser_section(scope: AutomationScope) -> String {
 
 fn examples_section() -> &'static str {
     "\n## Examples\n\
-     1) Poll browser until element appears, click, and emit screenshot:\n\
+     1) Wait for an interactive element, click with stale-snapshot protection, and emit screenshot:\n\
      ```js\n\
-     let found = null;\n\
-     for (let i = 0; i < 6; i++) {\n\
-       const st = browser.state({ query: 'Submit', disable_diff: true });\n\
-       found = (st.snapshot?.elements || []).find(e => /submit/i.test(e.name || ''));\n\
-       if (found) break;\n\
-       sleep(300);\n\
+     const hit = browser.waitForElement({ query: 'Submit', timeout_ms: 3000 });\n\
+     if (hit.found) {\n\
+       browser.click({ element_index: hit.element.index, snapshot_id: hit.snapshot_id });\n\
+       emitImage(browser.screenshot());\n\
      }\n\
-     if (found) { browser.click({ element_index: found.index }); emitImage(browser.screenshot()); }\n\
-     ({ clicked: !!found });\n\
+     ({ clicked: hit.found, attempts: hit.attempts });\n\
      ```\n\
      2) Concurrent multi-tab reads + desktop query via `Promise.all`:\n\
      ```js\n\
@@ -187,6 +184,9 @@ pub(crate) const BOOTSTRAP_JS: &str = r#"
       if (parsed.__bifrost_err_hint) {
         err.hint = parsed.__bifrost_err_hint;
       }
+      if (typeof parsed.__bifrost_err_retryable === 'boolean') {
+        err.retryable = parsed.__bifrost_err_retryable;
+      }
       if (parsed.__bifrost_err_details !== undefined && parsed.__bifrost_err_details !== null) {
         err.details = parsed.__bifrost_err_details;
       }
@@ -262,7 +262,104 @@ pub(crate) const BOOTSTRAP_JS: &str = r#"
     return __bifrost_help(topic == null ? 'all' : String(topic));
   };
 
-  function buildComputerApi(invoke) {
+  function pickMatchedElement(st, query) {
+    const els = (st && st.snapshot && Array.isArray(st.snapshot.elements)) ? st.snapshot.elements : [];
+    if (!els.length) return null;
+    if (!query) return els[0];
+    const needle = String(query).trim().toLowerCase();
+    return els.find(function (e) {
+      const hay = ((e.name || '') + ' ' + (e.value || '') + ' ' + (e.placeholder || '') + ' ' + (e.role || '')).toLowerCase();
+      return hay.indexOf(needle) !== -1;
+    }) || els[0];
+  }
+
+  function makeWaitForElementSync(invoke, defaultOpts) {
+    return function (opts) {
+      const cfg = strOrObj(opts, 'query');
+      const timeoutMs = Math.max(100, Math.min(Number(cfg.timeout_ms || 5000), 60000));
+      const pollMs = Math.max(50, Math.min(Number(cfg.poll_ms || 200), 2000));
+      const deadline = Date.now() + timeoutMs;
+      const stateArgs = Object.assign({
+        disable_diff: true,
+        include_snapshot: true,
+        interactive_only: cfg.interactive_only !== undefined ? !!cfg.interactive_only : true,
+      }, defaultOpts || {});
+      if (cfg.app !== undefined) stateArgs.app = cfg.app;
+      if (cfg.tab_id !== undefined) stateArgs.tab_id = cfg.tab_id;
+      if (cfg.query !== undefined) stateArgs.query = cfg.query;
+      if (cfg.max_depth !== undefined) stateArgs.max_depth = cfg.max_depth;
+      if (cfg.max_nodes !== undefined) stateArgs.max_nodes = cfg.max_nodes;
+      if (cfg.selector && !cfg.query) {
+        invoke('wait_for', { selector: cfg.selector, tab_id: cfg.tab_id, timeout_ms: timeoutMs });
+      }
+      let attempts = 0;
+      let lastSnapshotId = null;
+      while (true) {
+        attempts += 1;
+        const st = invoke('state', stateArgs);
+        if (st && st.snapshot_id) lastSnapshotId = st.snapshot_id;
+        const el = pickMatchedElement(st, cfg.query);
+        if (el) {
+          return { found: true, element: el, snapshot_id: lastSnapshotId, attempts: attempts, state: st };
+        }
+        if (Date.now() >= deadline) {
+          if (cfg.throw_on_timeout) {
+            const err = new Error('waitForElement timed out after ' + timeoutMs + 'ms');
+            err.code = 'timeout';
+            err.retryable = true;
+            throw err;
+          }
+          return { found: false, element: null, snapshot_id: lastSnapshotId, attempts: attempts };
+        }
+        sleep(Math.min(pollMs, Math.max(10, deadline - Date.now())));
+      }
+    };
+  }
+
+  function makeWaitForElementAsync(invoke, defaultOpts) {
+    return async function (opts) {
+      const cfg = strOrObj(opts, 'query');
+      const timeoutMs = Math.max(100, Math.min(Number(cfg.timeout_ms || 5000), 60000));
+      const pollMs = Math.max(50, Math.min(Number(cfg.poll_ms || 200), 2000));
+      const deadline = Date.now() + timeoutMs;
+      const stateArgs = Object.assign({
+        disable_diff: true,
+        include_snapshot: true,
+        interactive_only: cfg.interactive_only !== undefined ? !!cfg.interactive_only : true,
+      }, defaultOpts || {});
+      if (cfg.app !== undefined) stateArgs.app = cfg.app;
+      if (cfg.tab_id !== undefined) stateArgs.tab_id = cfg.tab_id;
+      if (cfg.query !== undefined) stateArgs.query = cfg.query;
+      if (cfg.max_depth !== undefined) stateArgs.max_depth = cfg.max_depth;
+      if (cfg.max_nodes !== undefined) stateArgs.max_nodes = cfg.max_nodes;
+      if (cfg.selector && !cfg.query) {
+        await invoke('wait_for', { selector: cfg.selector, tab_id: cfg.tab_id, timeout_ms: timeoutMs });
+      }
+      let attempts = 0;
+      let lastSnapshotId = null;
+      while (true) {
+        attempts += 1;
+        const st = await invoke('state', stateArgs);
+        if (st && st.snapshot_id) lastSnapshotId = st.snapshot_id;
+        const el = pickMatchedElement(st, cfg.query);
+        if (el) {
+          return { found: true, element: el, snapshot_id: lastSnapshotId, attempts: attempts, state: st };
+        }
+        if (Date.now() >= deadline) {
+          if (cfg.throw_on_timeout) {
+            const err = new Error('waitForElement timed out after ' + timeoutMs + 'ms');
+            err.code = 'timeout';
+            err.retryable = true;
+            throw err;
+          }
+          return { found: false, element: null, snapshot_id: lastSnapshotId, attempts: attempts };
+        }
+        await asyncSleep(Math.min(pollMs, Math.max(10, deadline - Date.now())));
+      }
+    };
+  }
+
+  function buildComputerApi(invoke, isAsync) {
     return {
       call: invoke,
       status: function () { return invoke('status', {}); },
@@ -271,6 +368,7 @@ pub(crate) const BOOTSTRAP_JS: &str = r#"
       activate: function (app) { return invoke('activate', strOrObj(app, 'app')); },
       launchApp: function (app) { return invoke('launch_app', strOrObj(app, 'app')); },
       state: function (opts) { return invoke('state', strOrObj(opts, 'app')); },
+      waitForElement: isAsync ? makeWaitForElementAsync(invoke) : makeWaitForElementSync(invoke),
       screenshot: function (opts) { return invoke('screenshot', opts || {}); },
       click: function (opts, y) {
         if (typeof opts === 'number' && typeof y === 'number') {
@@ -319,10 +417,10 @@ pub(crate) const BOOTSTRAP_JS: &str = r#"
     return __bifrost_computer_async(String(op), JSON.stringify(args || {})).then(unwrapHostAsync);
   }
 
-  globalThis.computer = buildComputerApi(computerCall);
-  globalThis.computer.async = buildComputerApi(computerCallAsync);
+  globalThis.computer = buildComputerApi(computerCall, false);
+  globalThis.computer.async = buildComputerApi(computerCallAsync, true);
 
-  function buildBrowserApi(invoke) {
+  function buildBrowserApi(invoke, isAsync) {
     return {
       call: invoke,
       status: function (opts) { return invoke('status', opts || {}); },
@@ -336,6 +434,7 @@ pub(crate) const BOOTSTRAP_JS: &str = r#"
       forward: function (opts) { return invoke('forward', opts || {}); },
       reload: function (opts) { return invoke('reload', opts || {}); },
       state: function (opts) { return invoke('state', opts || {}); },
+      waitForElement: isAsync ? makeWaitForElementAsync(invoke) : makeWaitForElementSync(invoke),
       screenshot: function (opts) { return invoke('screenshot', opts || {}); },
       click: function (opts) { return invoke('click', opts || {}); },
       hover: function (opts) { return invoke('hover', opts || {}); },
@@ -382,7 +481,7 @@ pub(crate) const BOOTSTRAP_JS: &str = r#"
     return __bifrost_browser_async(String(op), JSON.stringify(args || {})).then(unwrapHostAsync);
   }
 
-  globalThis.browser = buildBrowserApi(browserCall);
-  globalThis.browser.async = buildBrowserApi(browserCallAsync);
+  globalThis.browser = buildBrowserApi(browserCall, false);
+  globalThis.browser.async = buildBrowserApi(browserCallAsync, true);
 })();
 "#;

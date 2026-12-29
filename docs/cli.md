@@ -963,6 +963,23 @@ bifrost remote --client-id macbook exec --detach --shell-text "python3 check.py"
 bifrost remote --client-id macbook job watch <call_id> --output-file ./check.log
 ```
 
+### 统一本机/远端 MCP 与 CUA/BUA 自动化
+
+```bash
+# 默认启动精简 8 工具 MCP（list_devices / automation_repl / automation_docs / computer_status / browser_status / remote_file / remote_exec / remote_job）
+bifrost mcp
+bifrost mcp --device macbook             # 指定默认远端设备（别名 --target）
+bifrost mcp --mode full                  # 全量原子工具模式
+bifrost install-mcp                      # 一键注册到本机 Coding Agents
+
+# CLI 统一支持 --device（别名 --target / --client-id）与防误点/自动坐标换算参数
+bifrost computer --device macbook state --interactive-only
+bifrost computer click --element-index 4 --snapshot-id cs_1 --prefer-ax true
+bifrost browser --device macbook state --interactive-only
+bifrost browser click --x 320 --y 240 --coordinate-space image --screenshot-id bs_1
+bifrost browser handle-dialog --accept false
+```
+
 `remote run` 是“远端跑本地脚本”的一等公民入口：CLI 会先用 `remote file scratch-dir` 与 `remote file write` 把本地脚本上传到授权目录，再通过 `remote exec` 以 argv 方式执行，避免 heredoc、反引号、管道符和 `/tmp` symlink escape 等问题。前台执行默认在结束后删除上传脚本；`--detach` 会保留脚本以便远端 job 后续读取。
 
 普通 `remote exec` / streaming exec 的调用事件订阅有 300 秒无事件 idle timeout。长时间静默的构建、轮询、迁移或 `--wait` 命令应使用 `remote exec --detach` 或 `remote run --detach`，再通过 `remote job watch <call_id> --output-file <log>` 获取真实远端退出码，不要在 caller 侧用 `sleep` 轮询。

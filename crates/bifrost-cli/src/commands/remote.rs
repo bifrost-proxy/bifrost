@@ -376,6 +376,14 @@ struct LocalConnection {
     peer_binding_fp: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     client_long_term_fp: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    grant_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file_access: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    computer_use: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    browser_use: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1170,6 +1178,69 @@ fn merge_transport_context(
     })
 }
 
+fn apply_grant_summary_scopes(conn: &mut LocalConnection, summary: &GrantSummary) {
+    if let Some(scope) = summary
+        .scope
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        conn.grant_scope = Some(scope.to_string());
+    }
+    if let Some(fa) = summary
+        .file_access
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        conn.file_access = Some(fa.to_string());
+    }
+    if let Some(cu) = summary
+        .computer_use
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        conn.computer_use = Some(cu.to_string());
+    }
+    if let Some(bu) = summary
+        .browser_use
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        conn.browser_use = Some(bu.to_string());
+    }
+}
+
+fn remote_device_scopes_json(
+    conn: &LocalConnection,
+    summary: Option<&GrantSummary>,
+) -> serde_json::Value {
+    let grant_scope = summary
+        .and_then(|s| s.scope.as_deref())
+        .or(conn.grant_scope.as_deref())
+        .unwrap_or("unknown");
+    let file_access = summary
+        .and_then(|s| s.file_access.as_deref())
+        .or(conn.file_access.as_deref())
+        .unwrap_or("unknown");
+    let computer_use = summary
+        .and_then(|s| s.computer_use.as_deref())
+        .or(conn.computer_use.as_deref())
+        .unwrap_or("unknown");
+    let browser_use = summary
+        .and_then(|s| s.browser_use.as_deref())
+        .or(conn.browser_use.as_deref())
+        .unwrap_or("unknown");
+    serde_json::json!({
+        "grant_scope": grant_scope,
+        "file_access": file_access,
+        "computer_use": computer_use,
+        "browser_use": browser_use,
+    })
+}
+
 fn reconcile_reusable_grant_for_transport(
     conn: &mut LocalConnection,
     grant: GrantInfo,
@@ -1214,6 +1285,9 @@ fn reconcile_reusable_grant_for_transport(
     }
     if let Some(expires_at) = &grant.expires_at {
         conn.grant_session_expires_at = Some(expires_at.clone());
+    }
+    if let Some(summary) = &grant.grant_summary {
+        apply_grant_summary_scopes(conn, summary);
     }
     if grant.caller_ephemeral_pub.is_some() {
         conn.caller_ephemeral_pub = grant.caller_ephemeral_pub.clone();
@@ -2396,6 +2470,10 @@ async fn handle_connect(
                 caller_long_term_fp: Some(caller_long_term_fp),
                 peer_binding_fp: None,
                 client_long_term_fp: pinned_client_fp,
+                grant_scope: None,
+                file_access: None,
+                computer_use: None,
+                browser_use: None,
             };
 
             upsert_local_connection(&mut connections, new_conn);
@@ -2658,6 +2736,10 @@ async fn handle_connect_with_ssh(
                 caller_long_term_fp: Some(caller_long_term_fp),
                 peer_binding_fp: Some(loaded_key.ssh_key_fingerprint.clone()),
                 client_long_term_fp: pinned_client_fp,
+                grant_scope: None,
+                file_access: None,
+                computer_use: None,
+                browser_use: None,
             };
 
             upsert_local_connection(&mut connections, new_conn);
@@ -3201,42 +3283,8 @@ pub(crate) async fn execute_remote_automation_json(
     op: &str,
     payload: &Value,
 ) -> bifrost_core::Result<Value> {
-    let caller = cached_caller_relay_client(&opts.relay_url, opts.allow_insecure_http)?;
-    let caller_identity = load_or_create_caller_identity()?;
-    let mut connections = load_connections()?;
-    let mut conn = resolve_local_connection(&connections, opts.client_id.as_deref())?;
-
-    let grant = if !grant_session_needs_refresh(&conn) {
-        local_grant_from_saved_session(&conn)
-    } else {
-        None
-    };
-    let grant = if let Some(local_grant) = grant {
-        local_grant
-    } else {
-        match caller
-            .find_reusable_grant(&conn.client_instance_id, &caller_identity, Some(&conn))
-            .await?
-        {
-            Some(g) => g,
-            None => {
-                let conn_label = if conn.device_name.is_empty() {
-                    conn.client_instance_id.clone()
-                } else {
-                    conn.device_name.clone()
-                };
-                let _ = remove_saved_connections(&[&conn]);
-                return Err(BifrostError::Config(format!(
-                    "authorization for '{conn_label}' expired or revoked on the relay; run `bifrost remote conn up <pair-code>` to re-authorize"
-                )));
-            }
-        }
-    };
-
-    let grant = reconcile_reusable_grant_for_transport(&mut conn, grant)?;
-    persist_connection_if_changed(&mut connections, &conn)?;
-
-    let transport = merge_transport_context(&conn, &grant)?;
+    let (caller, caller_identity, conn, grant, transport) =
+        resolve_remote_call_context(opts).await?;
     let prefix = match kind {
         CommandKind::ComputerUse => "computer",
         CommandKind::BrowserUse => "browser",
@@ -3302,6 +3350,427 @@ pub(crate) async fn execute_remote_automation_json(
     })
 }
 
+async fn resolve_remote_call_context(
+    opts: &RemoteOptions,
+) -> bifrost_core::Result<(
+    CallerRelayClient,
+    CallerPopIdentity,
+    LocalConnection,
+    GrantInfo,
+    OpenCallTransportContext,
+)> {
+    let caller = cached_caller_relay_client(&opts.relay_url, opts.allow_insecure_http)?;
+    let caller_identity = load_or_create_caller_identity()?;
+    let mut connections = load_connections()?;
+    let mut conn = resolve_local_connection(&connections, opts.client_id.as_deref())?;
+
+    let grant = if !grant_session_needs_refresh(&conn) {
+        local_grant_from_saved_session(&conn)
+    } else {
+        None
+    };
+    let grant = if let Some(local_grant) = grant {
+        local_grant
+    } else {
+        match caller
+            .find_reusable_grant(&conn.client_instance_id, &caller_identity, Some(&conn))
+            .await?
+        {
+            Some(g) => g,
+            None => {
+                let conn_label = if conn.device_name.is_empty() {
+                    conn.client_instance_id.clone()
+                } else {
+                    conn.device_name.clone()
+                };
+                let _ = remove_saved_connections(&[&conn]);
+                return Err(BifrostError::Config(format!(
+                    "authorization for '{conn_label}' expired or revoked on the relay; run `bifrost remote conn up <pair-code>` to re-authorize"
+                )));
+            }
+        }
+    };
+
+    let grant = reconcile_reusable_grant_for_transport(&mut conn, grant)?;
+    persist_connection_if_changed(&mut connections, &conn)?;
+    let transport = merge_transport_context(&conn, &grant)?;
+    Ok((caller, caller_identity, conn, grant, transport))
+}
+
+/// Builds a capture-mode `CommandKind::File` request from MCP `remote_file` arguments.
+fn build_remote_file_mcp_command(args: &Value) -> bifrost_core::Result<BuiltRemoteCommand> {
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            BifrostError::Config(
+                "remote_file requires 'action' (read|read_many|list|stat|glob|find|hash|outline|write|edit|mkdir|move|delete|patch)".to_string(),
+            )
+        })?;
+    let file_op = match action.to_ascii_lowercase().as_str() {
+        "read" => "file.read",
+        "read_many" | "read-many" => "file.read_many",
+        "list" | "ls" => "file.list",
+        "stat" => "file.stat",
+        "glob" => "file.glob",
+        "find" | "search" => "file.search",
+        "hash" => "file.hash",
+        "outline" => "file.outline",
+        "write" => "file.write",
+        "edit" => "file.edit",
+        "mkdir" => "file.mkdir",
+        "move" | "mv" => "file.move",
+        "delete" | "rm" => "file.delete",
+        "patch" | "apply_patch" => "file.apply_patch",
+        other => {
+            return Err(BifrostError::Config(format!(
+                "unsupported remote_file action '{other}' (expected read|read_many|list|stat|glob|find|hash|outline|write|edit|mkdir|move|delete|patch)"
+            )));
+        }
+    };
+    let mut payload = args.clone();
+    if let Some(obj) = payload.as_object_mut() {
+        obj.remove("action");
+        obj.remove("device");
+        obj.remove("target");
+    }
+    let path_hint = payload
+        .get("path")
+        .or_else(|| payload.get("pattern"))
+        .or_else(|| payload.get("from"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let label = if path_hint.is_empty() {
+        file_op.to_string()
+    } else {
+        format!("{file_op} {path_hint}")
+    };
+    Ok(BuiltRemoteCommand {
+        kind: CommandKind::File,
+        label,
+        command: Some(file_op.to_string()),
+        args_json: Some(payload.to_string()),
+        query: None,
+        shell_exec: None,
+        render: RemoteRenderMode::Capture,
+        streaming_prefs: None,
+    })
+}
+
+/// Builds a capture-mode `CommandKind::ShellExec` request from MCP `remote_exec` arguments.
+/// Returns `(command, detach)`.
+fn build_remote_exec_mcp_command(args: &Value) -> bifrost_core::Result<(BuiltRemoteCommand, bool)> {
+    let shell_text = args
+        .get("shell_text")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let program = args
+        .get("program")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let argv_override = args.get("argv").and_then(Value::as_array).map(|arr| {
+        arr.iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect::<Vec<_>>()
+    });
+    let extra_args = args
+        .get("args")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    let cwd = args
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let timeout_ms = args.get("timeout_ms").and_then(Value::as_u64);
+    let login = args.get("login").and_then(Value::as_bool).unwrap_or(false);
+    let detach = args.get("detach").and_then(Value::as_bool).unwrap_or(false);
+    let env = args.get("env").and_then(Value::as_object).map(|map| {
+        map.iter()
+            .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+            .collect::<std::collections::BTreeMap<String, String>>()
+    });
+
+    let (shell_exec, preview) = if let Some(text) = shell_text {
+        (
+            ShellExecPayload {
+                exec_mode: "shell_text".to_string(),
+                argv: None,
+                command_text: Some(text.clone()),
+                cwd,
+                env,
+                timeout_ms,
+                login,
+                stdin_mode: None,
+                pty: None,
+                output_mode: None,
+            },
+            text,
+        )
+    } else {
+        let mut argv = Vec::new();
+        if let Some(prog) = program {
+            argv.push(prog);
+            argv.extend(extra_args);
+        } else if let Some(list) = argv_override {
+            argv = list;
+        }
+        if argv.is_empty() {
+            return Err(BifrostError::Config(
+                "remote_exec requires either 'program' (with optional 'args') or 'shell_text'"
+                    .to_string(),
+            ));
+        }
+        let preview = argv.join(" ");
+        (
+            ShellExecPayload {
+                exec_mode: "argv_exec".to_string(),
+                argv: Some(argv),
+                command_text: None,
+                cwd,
+                env,
+                timeout_ms,
+                login: false,
+                stdin_mode: None,
+                pty: None,
+                output_mode: None,
+            },
+            preview,
+        )
+    };
+
+    Ok((
+        BuiltRemoteCommand {
+            kind: CommandKind::ShellExec,
+            label: "shell.exec".to_string(),
+            command: Some(preview),
+            args_json: None,
+            query: None,
+            shell_exec: Some(shell_exec),
+            render: RemoteRenderMode::Capture,
+            streaming_prefs: None,
+        },
+        detach,
+    ))
+}
+
+/// Executes a policy-gated `remote_file` command over Remote Invoke in Capture mode
+/// (protocol-clean for MCP stdio) and returns structured JSON.
+pub(crate) async fn execute_remote_file_json(
+    opts: &RemoteOptions,
+    args: &Value,
+) -> bifrost_core::Result<Value> {
+    let command = build_remote_file_mcp_command(args)?;
+    let (caller, caller_identity, conn, grant, transport) =
+        resolve_remote_call_context(opts).await?;
+    let result = open_and_wait_remote_command(
+        &caller,
+        &conn,
+        &grant,
+        &caller_identity,
+        &transport,
+        &command,
+        CALL_EVENT_TIMEOUT_SECS,
+    )
+    .await?;
+
+    format_remote_file_mcp_result(&command.label, &result)
+}
+
+fn format_remote_file_mcp_result(label: &str, result: &CallResult) -> bifrost_core::Result<Value> {
+    if result.cancelled {
+        return Err(BifrostError::Config(format!(
+            "remote file command '{label}' was cancelled"
+        )));
+    }
+    let trimmed = result.stdout.as_deref().map(str::trim).unwrap_or("");
+    if result.exit_code != 0 {
+        let detail = result
+            .stderr
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| (!trimmed.is_empty()).then_some(trimmed))
+            .unwrap_or("remote file command failed");
+        return Err(BifrostError::Config(format!(
+            "remote {label} failed (exit {}): {detail}",
+            result.exit_code
+        )));
+    }
+    if trimmed.is_empty() {
+        return Ok(serde_json::json!({ "ok": true }));
+    }
+    Ok(serde_json::from_str::<Value>(trimmed)
+        .unwrap_or_else(|_| serde_json::json!({ "ok": true, "output": trimmed })))
+}
+
+/// Executes a `remote_exec` command over Remote Invoke in Capture mode (supporting `detach: true`).
+pub(crate) async fn execute_remote_exec_json(
+    opts: &RemoteOptions,
+    args: &Value,
+) -> bifrost_core::Result<Value> {
+    let (command, detach) = build_remote_exec_mcp_command(args)?;
+    let (caller, caller_identity, conn, grant, transport) =
+        resolve_remote_call_context(opts).await?;
+    if detach {
+        let call_id = uuid::Uuid::new_v4().to_string();
+        let call_transport = transport.with_call_nonce(&call_id);
+        let command_summary = build_open_call_command_summary(&command);
+        let stream_mode = resolve_command_stream_mode(&command, true);
+        let command_encrypted = encrypt_remote_command_with_stream_mode(
+            &call_id,
+            &command,
+            &grant.grant_id,
+            &call_transport,
+            stream_mode,
+        )?;
+        let open_request = OpenCallRequest {
+            call_id: call_id.clone(),
+            client_instance_id: conn.client_instance_id.clone(),
+            command_summary: command_summary.clone(),
+            command_kind: command.kind,
+            command_encrypted,
+            pty_enabled: None,
+        };
+        let grant_session_token = decrypt_grant_session_token(&conn)?;
+        let opened = caller
+            .open_call(&open_request, &grant_session_token, &caller_identity)
+            .await?;
+        let now = now_millis();
+        remember_remote_job(RemoteJobRecord {
+            call_id: opened.call_id.clone(),
+            relay_token_encrypted: encrypt_local_secret(opened.relay_token.as_bytes())?,
+            relay_url: opts.relay_url.clone(),
+            client_instance_id: Some(conn.client_instance_id.clone()),
+            device_name: Some(conn.device_name.clone()),
+            command_preview: Some(command_summary.command_preview.clone()),
+            status: "running".to_string(),
+            exit_code: None,
+            call_nonce: Some(call_id),
+            created_at: now,
+            updated_at: now,
+        })?;
+        return Ok(serde_json::json!({
+            "detached": true,
+            "call_id": opened.call_id,
+            "status": "running",
+            "device_name": conn.device_name,
+            "client_instance_id": conn.client_instance_id,
+            "command": command_summary.command_preview,
+        }));
+    }
+
+    let result = open_and_wait_remote_command(
+        &caller,
+        &conn,
+        &grant,
+        &caller_identity,
+        &transport,
+        &command,
+        CALL_EVENT_TIMEOUT_SECS,
+    )
+    .await?;
+    Ok(serde_json::json!({
+        "exit_code": result.exit_code,
+        "cancelled": result.cancelled,
+        "stdout": result.stdout.unwrap_or_default(),
+        "stderr": result.stderr.unwrap_or_default(),
+        "device_name": conn.device_name,
+        "client_instance_id": conn.client_instance_id,
+    }))
+}
+
+/// Inspects locally remembered detached remote jobs (`action: list | status`) in JSON mode.
+pub(crate) async fn execute_remote_job_json(
+    opts: &RemoteOptions,
+    args: &Value,
+) -> bifrost_core::Result<Value> {
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("list");
+    match action.to_ascii_lowercase().as_str() {
+        "list" => {
+            let jobs = load_remote_jobs()?;
+            let items: Vec<Value> = jobs
+                .into_iter()
+                .map(|j| {
+                    serde_json::json!({
+                        "call_id": j.call_id,
+                        "status": j.status,
+                        "exit_code": j.exit_code,
+                        "device_name": j.device_name,
+                        "client_instance_id": j.client_instance_id,
+                        "command": j.command_preview,
+                        "created_at": j.created_at,
+                        "updated_at": j.updated_at,
+                    })
+                })
+                .collect();
+            Ok(serde_json::json!({ "jobs": items }))
+        }
+        "status" => {
+            let call_id = args
+                .get("call_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    BifrostError::Config(
+                        "remote_job action='status' requires 'call_id'".to_string(),
+                    )
+                })?;
+            let wait_ms = args.get("wait_ms").and_then(Value::as_u64).unwrap_or(0);
+            let (resolved_token, relay_url) = resolve_remote_job(call_id)?;
+            let effective_relay = if relay_url.is_empty() {
+                opts.relay_url.as_str()
+            } else {
+                relay_url.as_str()
+            };
+            let caller = cached_caller_relay_client(effective_relay, opts.allow_insecure_http)?;
+            match caller
+                .poll_call_terminal_status(call_id, &resolved_token, Duration::from_millis(wait_ms))
+                .await?
+            {
+                Some(status) => {
+                    update_remote_job_status(call_id, &status.status, status.exit_code)?;
+                    Ok(serde_json::json!({
+                        "call_id": call_id,
+                        "status": status.status,
+                        "exit_code": status.exit_code,
+                        "duration_ms": status.duration_ms,
+                    }))
+                }
+                None => {
+                    update_remote_job_status(call_id, "running", None)?;
+                    Ok(serde_json::json!({
+                        "call_id": call_id,
+                        "status": "running",
+                    }))
+                }
+            }
+        }
+        other => Err(BifrostError::Config(format!(
+            "unsupported remote_job action '{other}' (expected 'list' or 'status')"
+        ))),
+    }
+}
+
 /// Looks up the saved relay URL for a paired remote device matching `selector`
 /// (client instance ID prefix or device name), falling back to the single saved
 /// connection when `selector` is omitted.
@@ -3352,12 +3821,12 @@ async fn list_paired_remote_devices_from(
     let identity_ref = caller_identity.as_ref();
     let futures = connections.into_iter().map(|conn| async move {
         let short_id = remote_client_short_id(&conn.client_instance_id).to_string();
-        let (online, status, error) = if !probe_relay {
-            (false, "paired_unverified".to_string(), None)
+        let (online, status, error, probed_summary) = if !probe_relay {
+            (false, "paired_unverified".to_string(), None, None)
         } else if !grant_session_needs_refresh(&conn)
             && local_grant_from_saved_session(&conn).is_some()
         {
-            (true, "online".to_string(), None)
+            (true, "online".to_string(), None, None)
         } else if let Some(ident) = identity_ref {
             match CallerRelayClient::try_new(&conn.relay_url, false) {
                 Ok(caller) => match tokio::time::timeout(
@@ -3366,21 +3835,23 @@ async fn list_paired_remote_devices_from(
                 )
                 .await
                 {
-                    Ok(Ok(Some(_))) => (true, "online".to_string(), None),
-                    Ok(Ok(None)) => (false, "expired_or_revoked".to_string(), None),
-                    Ok(Err(e)) => (false, "unreachable".to_string(), Some(e.to_string())),
+                    Ok(Ok(Some(g))) => (true, "online".to_string(), None, g.grant_summary),
+                    Ok(Ok(None)) => (false, "expired_or_revoked".to_string(), None, None),
+                    Ok(Err(e)) => (false, "unreachable".to_string(), Some(e.to_string()), None),
                     Err(_) => (
                         false,
                         "unreachable".to_string(),
                         Some("relay probe timed out".to_string()),
+                        None,
                     ),
                 },
-                Err(e) => (false, "unreachable".to_string(), Some(e.to_string())),
+                Err(e) => (false, "unreachable".to_string(), Some(e.to_string()), None),
             }
         } else {
-            (false, "paired_unverified".to_string(), None)
+            (false, "paired_unverified".to_string(), None, None)
         };
 
+        let scopes = remote_device_scopes_json(&conn, probed_summary.as_ref());
         let mut entry = serde_json::json!({
             "id": conn.client_instance_id,
             "short_id": short_id,
@@ -3388,6 +3859,7 @@ async fn list_paired_remote_devices_from(
             "platform": conn.platform,
             "relay_url": conn.relay_url,
             "grant_mode": conn.grant_mode,
+            "scopes": scopes,
             "online": online,
             "status": status,
         });
@@ -6012,6 +6484,10 @@ struct GrantSummary {
     #[serde(default)]
     file_access: Option<String>,
     #[serde(default)]
+    computer_use: Option<String>,
+    #[serde(default)]
+    browser_use: Option<String>,
+    #[serde(default)]
     client_ephemeral_pub: Option<String>,
     #[serde(default)]
     client_long_term_pubkey: Option<String>,
@@ -8189,6 +8665,10 @@ mod tests {
             caller_long_term_fp: None,
             peer_binding_fp: None,
             client_long_term_fp: None,
+            grant_scope: None,
+            file_access: None,
+            computer_use: None,
+            browser_use: None,
         }
     }
 
@@ -9407,6 +9887,10 @@ mod tests {
             caller_long_term_fp: None,
             peer_binding_fp: None,
             client_long_term_fp: None,
+            grant_scope: None,
+            file_access: None,
+            computer_use: None,
+            browser_use: None,
         };
         let grant = GrantInfo {
             grant_id: "grant-1".to_string(),
@@ -9453,6 +9937,10 @@ mod tests {
                 caller_long_term_fp: None,
                 peer_binding_fp: None,
                 client_long_term_fp: None,
+                grant_scope: None,
+                file_access: None,
+                computer_use: None,
+                browser_use: None,
             };
             let relay_grant = GrantInfo {
                 grant_id: "relay-grant".to_string(),
@@ -9506,6 +9994,10 @@ mod tests {
                 caller_long_term_fp: None,
                 peer_binding_fp: None,
                 client_long_term_fp: None,
+                grant_scope: None,
+                file_access: None,
+                computer_use: None,
+                browser_use: None,
             };
             let relay_grant = GrantInfo {
                 grant_id: "relay-grant".to_string(),
@@ -9555,6 +10047,10 @@ mod tests {
                     caller_long_term_fp: None,
                     peer_binding_fp: None,
                     client_long_term_fp: None,
+                    grant_scope: None,
+                    file_access: None,
+                    computer_use: None,
+                    browser_use: None,
                 },
                 LocalConnection {
                     client_instance_id: "client-2".to_string(),
@@ -9581,6 +10077,10 @@ mod tests {
                     caller_long_term_fp: None,
                     peer_binding_fp: None,
                     client_long_term_fp: None,
+                    grant_scope: None,
+                    file_access: None,
+                    computer_use: None,
+                    browser_use: None,
                 },
             ];
 
@@ -9610,6 +10110,10 @@ mod tests {
                     caller_long_term_fp: None,
                     peer_binding_fp: None,
                     client_long_term_fp: None,
+                    grant_scope: None,
+                    file_access: None,
+                    computer_use: None,
+                    browser_use: None,
                 },
             );
 
@@ -10417,6 +10921,10 @@ mod coverage_boost {
             caller_long_term_fp: None,
             peer_binding_fp: None,
             client_long_term_fp: None,
+            grant_scope: None,
+            file_access: None,
+            computer_use: None,
+            browser_use: None,
         }
     }
 
@@ -12593,6 +13101,10 @@ mod coverage_boost_v2 {
             caller_long_term_fp: None,
             peer_binding_fp: None,
             client_long_term_fp: None,
+            grant_scope: None,
+            file_access: None,
+            computer_use: None,
+            browser_use: None,
         };
 
         let conns = vec![
@@ -13339,6 +13851,10 @@ mod coverage_boost_v3 {
             caller_long_term_fp: Some(caller_fp.to_string()),
             peer_binding_fp: None,
             client_long_term_fp: Some(pinned_fp.clone()),
+            grant_scope: None,
+            file_access: None,
+            computer_use: None,
+            browser_use: None,
         };
         assert!(verify_and_pin_target_identity(
             "client-pin",
@@ -14426,6 +14942,10 @@ mod coverage_boost_v3 {
             caller_long_term_fp: Some(caller_fp.clone()),
             peer_binding_fp: None,
             client_long_term_fp: None,
+            grant_scope: None,
+            file_access: None,
+            computer_use: None,
+            browser_use: None,
         };
         let grant = local_grant_from_saved_session(&conn).expect("local grant");
         let transport = merge_transport_context(&conn, &grant).expect("transport");
@@ -14655,6 +15175,170 @@ mod coverage_boost_v3 {
         })
         .await
         .expect("async remote status should succeed");
+
+        // Exercise MCP remote_file, remote_exec (foreground + detached), and remote_job (list + status + invalid) over wiremock
+        let mcp_opts = RemoteOptions {
+            relay_url: mock_server.uri(),
+            client_id: Some(conn.client_instance_id.clone()),
+            allow_insecure_http: true,
+            action: RemoteCommands::Automation(crate::cli::RemoteAutomationCommands::Mcp(
+                Box::default(),
+            )),
+        };
+        let mcp_job_list =
+            execute_remote_job_json(&mcp_opts, &serde_json::json!({ "action": "list" }))
+                .await
+                .expect("mcp remote_job list");
+        assert!(mcp_job_list["jobs"].is_array());
+
+        let mcp_job_status = execute_remote_job_json(
+            &mcp_opts,
+            &serde_json::json!({ "action": "status", "call_id": job_call_id, "wait_ms": 50 }),
+        )
+        .await
+        .expect("mcp remote_job status");
+        assert_eq!(mcp_job_status["status"], "exited");
+        assert_eq!(mcp_job_status["exit_code"], 0);
+
+        assert!(
+            execute_remote_job_json(&mcp_opts, &serde_json::json!({ "action": "status" }))
+                .await
+                .is_err()
+        );
+        assert!(
+            execute_remote_job_json(&mcp_opts, &serde_json::json!({ "action": "bogus" }))
+                .await
+                .is_err()
+        );
+
+        // Use a dedicated wiremock server for MCP remote_exec (detached + foreground) and remote_file
+        let mcp_mock = wiremock::MockServer::start().await;
+        let mut mcp_conn = conn.clone();
+        mcp_conn.relay_url = mcp_mock.uri();
+        mcp_conn.client_instance_id = "inst-mcp-e2e-1".to_string();
+        let mut all_conns = connections.clone();
+        all_conns.push(mcp_conn.clone());
+        save_connections(&all_conns).expect("save mcp connection");
+        let mcp_opts_isolated = RemoteOptions {
+            relay_url: mcp_mock.uri(),
+            client_id: Some(mcp_conn.client_instance_id.clone()),
+            allow_insecure_http: true,
+            action: RemoteCommands::Automation(crate::cli::RemoteAutomationCommands::Mcp(
+                Box::default(),
+            )),
+        };
+
+        let mcp_call_id = "mcp-call-e2e-1";
+        let mcp_relay_token = "mcp-relay-tok-1";
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/v5/remote-invoke/calls/open"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "code": 0,
+                    "data": { "call_id": mcp_call_id, "relay_token": mcp_relay_token }
+                })),
+            )
+            .mount(&mcp_mock)
+            .await;
+
+        let detached_exec = execute_remote_exec_json(
+            &mcp_opts_isolated,
+            &serde_json::json!({ "program": "echo", "args": ["hi"], "detach": true }),
+        )
+        .await
+        .expect("mcp detached exec");
+        assert_eq!(detached_exec["detached"], true);
+        assert_eq!(detached_exec["call_id"], mcp_call_id);
+        assert_eq!(detached_exec["status"], "running");
+
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(format!(
+                "/v4/remote-invoke/calls/{mcp_call_id}/status"
+            )))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "code": 0,
+                    "data": { "status": "running" }
+                })),
+            )
+            .mount(&mcp_mock)
+            .await;
+        let running_status = execute_remote_job_json(
+            &mcp_opts_isolated,
+            &serde_json::json!({ "action": "status", "call_id": mcp_call_id, "wait_ms": 0 }),
+        )
+        .await
+        .expect("mcp running job status");
+        assert_eq!(running_status["status"], "running");
+
+        save_connections(&connections).expect("restore connections");
+
+        let file_res = execute_remote_file_json(
+            &mcp_opts,
+            &serde_json::json!({ "action": "list", "path": "." }),
+        )
+        .await
+        .expect("mcp remote_file list");
+        assert!(file_res.is_object());
+
+        let exec_res =
+            execute_remote_exec_json(&mcp_opts, &serde_json::json!({ "program": "pwd" }))
+                .await
+                .expect("mcp remote_exec fg");
+        assert_eq!(exec_res["exit_code"], 0);
+        assert_eq!(exec_res["cancelled"], false);
+
+        // Cover format_remote_file_mcp_result edge branches (cancelled, non-zero exit, empty, plain text)
+        assert!(format_remote_file_mcp_result(
+            "file.read",
+            &CallResult {
+                exit_code: 0,
+                stdout: None,
+                stderr: None,
+                duration_ms: Some(1),
+                cancelled: true
+            }
+        )
+        .is_err());
+        assert!(format_remote_file_mcp_result(
+            "file.read",
+            &CallResult {
+                exit_code: 1,
+                stdout: None,
+                stderr: Some("denied".into()),
+                duration_ms: Some(1),
+                cancelled: false
+            }
+        )
+        .is_err());
+        assert_eq!(
+            format_remote_file_mcp_result(
+                "file.mkdir",
+                &CallResult {
+                    exit_code: 0,
+                    stdout: Some("".into()),
+                    stderr: None,
+                    duration_ms: Some(1),
+                    cancelled: false
+                }
+            )
+            .unwrap()["ok"],
+            true
+        );
+        assert_eq!(
+            format_remote_file_mcp_result(
+                "file.read",
+                &CallResult {
+                    exit_code: 0,
+                    stdout: Some("plain text".into()),
+                    stderr: None,
+                    duration_ms: Some(1),
+                    cancelled: false
+                }
+            )
+            .unwrap()["output"],
+            "plain text"
+        );
 
         // Exercise streaming Reconnect & Error encrypted StreamFrames + idle/grace timeouts.
         let make_stream_sse = |seq: u64, frame_type: &str, frame: &StreamFrame| {
@@ -15074,5 +15758,137 @@ mod coverage_boost_v3 {
                 cancelled: false,
             },
         );
+    }
+
+    #[test]
+    fn mcp_remote_file_exec_builders_and_device_scopes_work() {
+        // Cover all remote_file MCP actions
+        for (action, expected_op) in [
+            ("read", "file.read"),
+            ("read_many", "file.read_many"),
+            ("list", "file.list"),
+            ("stat", "file.stat"),
+            ("glob", "file.glob"),
+            ("find", "file.search"),
+            ("hash", "file.hash"),
+            ("outline", "file.outline"),
+            ("write", "file.write"),
+            ("edit", "file.edit"),
+            ("mkdir", "file.mkdir"),
+            ("move", "file.move"),
+            ("delete", "file.delete"),
+            ("patch", "file.apply_patch"),
+        ] {
+            let cmd = build_remote_file_mcp_command(&serde_json::json!({
+                "action": action,
+                "path": "Cargo.toml",
+                "device": "mac-mini"
+            }))
+            .expect(action);
+            assert_eq!(cmd.kind, CommandKind::File);
+            assert_eq!(cmd.command.as_deref(), Some(expected_op));
+            assert!(matches!(cmd.render, RemoteRenderMode::Capture));
+            let payload: Value = serde_json::from_str(cmd.args_json.as_deref().unwrap()).unwrap();
+            assert!(payload.get("action").is_none());
+            assert!(payload.get("device").is_none());
+            assert_eq!(payload["path"], "Cargo.toml");
+        }
+        assert!(build_remote_file_mcp_command(&serde_json::json!({})).is_err());
+        assert!(build_remote_file_mcp_command(&serde_json::json!({ "action": "bogus" })).is_err());
+
+        // Cover remote_exec MCP builder (argv, shell_text, detach, error)
+        let (argv_cmd, detach) = build_remote_exec_mcp_command(&serde_json::json!({
+            "program": "git",
+            "args": ["status", "--short"],
+            "cwd": "/repo",
+            "env": { "RUST_LOG": "info" },
+            "timeout_ms": 5000
+        }))
+        .expect("argv exec");
+        assert!(!detach);
+        assert_eq!(argv_cmd.kind, CommandKind::ShellExec);
+        assert!(matches!(argv_cmd.render, RemoteRenderMode::Capture));
+        let se = argv_cmd.shell_exec.as_ref().unwrap();
+        assert_eq!(se.exec_mode, "argv_exec");
+        assert_eq!(
+            se.argv.as_deref(),
+            Some(
+                &[
+                    "git".to_string(),
+                    "status".to_string(),
+                    "--short".to_string()
+                ][..]
+            )
+        );
+        assert_eq!(se.cwd.as_deref(), Some("/repo"));
+        assert_eq!(se.timeout_ms, Some(5000));
+
+        let (shell_cmd, detach2) = build_remote_exec_mcp_command(&serde_json::json!({
+            "shell_text": "cargo build --release",
+            "login": true,
+            "detach": true
+        }))
+        .expect("shell exec");
+        assert!(detach2);
+        let se2 = shell_cmd.shell_exec.as_ref().unwrap();
+        assert_eq!(se2.exec_mode, "shell_text");
+        assert_eq!(se2.command_text.as_deref(), Some("cargo build --release"));
+        assert!(se2.login);
+
+        let (argv_list_cmd, _) = build_remote_exec_mcp_command(&serde_json::json!({
+            "argv": ["uname", "-a"]
+        }))
+        .expect("argv list");
+        assert_eq!(
+            argv_list_cmd.shell_exec.as_ref().unwrap().argv.as_deref(),
+            Some(&["uname".to_string(), "-a".to_string()][..])
+        );
+
+        assert!(build_remote_exec_mcp_command(&serde_json::json!({})).is_err());
+
+        // Cover grant summary scope persistence and scopes JSON output
+        let mut conn = LocalConnection {
+            client_instance_id: "inst-scope-1".to_string(),
+            device_name: "mac-studio".to_string(),
+            platform: "macos".to_string(),
+            relay_url: "https://relay.example.test".to_string(),
+            grant_id: "g-1".to_string(),
+            grant_mode: "permanent".to_string(),
+            caller_fingerprint: "fp-1".to_string(),
+            connected_at: 1,
+            auth_method: None,
+            ssh_key_fingerprint: None,
+            ssh_key_source: None,
+            device_code: None,
+            transport_context_version: None,
+            caller_ephemeral_pub: None,
+            client_ephemeral_pub: None,
+            shared_secret_encrypted: None,
+            grant_session_token: None,
+            grant_session_expires_at: None,
+            caller_long_term_fp: None,
+            peer_binding_fp: None,
+            client_long_term_fp: None,
+            grant_scope: None,
+            file_access: None,
+            computer_use: None,
+            browser_use: None,
+        };
+        let summary = GrantSummary {
+            scope: Some("remote_shell_exec".to_string()),
+            mode: Some("permanent".to_string()),
+            file_access: Some("read_write".to_string()),
+            computer_use: Some("control".to_string()),
+            browser_use: Some("observe".to_string()),
+            client_ephemeral_pub: None,
+            client_long_term_pubkey: None,
+            client_ephemeral_sig: None,
+        };
+        apply_grant_summary_scopes(&mut conn, &summary);
+        let scopes = remote_device_scopes_json(&conn, None);
+        assert_eq!(scopes["grant_scope"], "remote_shell_exec");
+        assert_eq!(scopes["file_access"], "read_write");
+        assert_eq!(scopes["computer_use"], "control");
+        assert_eq!(scopes["browser_use"], "observe");
     }
 }

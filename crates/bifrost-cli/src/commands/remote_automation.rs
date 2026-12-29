@@ -313,6 +313,9 @@ pub fn build_computer_remote_args(action: &RemoteComputerAction) -> (String, Val
             if a.include_menu_bar {
                 payload["include_menu_bar"] = json!(true);
             }
+            if a.interactive_only {
+                payload["interactive_only"] = json!(true);
+            }
             ("state".into(), payload)
         }
         A::Screenshot(a) => {
@@ -359,15 +362,18 @@ pub fn build_computer_remote_args(action: &RemoteComputerAction) -> (String, Val
                 "action": a.action,
             }),
         ),
-        A::Click(a) => (
-            "click".into(),
-            json!({
+        A::Click(a) => {
+            let mut payload = json!({
                 "element_index": a.element_index, "x": a.x, "y": a.y, "button": a.button,
                 "click_count": a.click_count, "app": a.app,
-                "coordinate_space": a.coordinate_space, "prefer_ax": !a.no_ax_press,
+                "coordinate_space": a.coordinate_space, "prefer_ax": a.prefer_ax.unwrap_or(!a.no_ax_press),
                 "modifiers": a.modifiers, "duration_ms": a.duration_ms,
-            }),
-        ),
+            });
+            if let Some(sid) = &a.snapshot_id {
+                payload["snapshot_id"] = json!(sid);
+            }
+            ("click".into(), payload)
+        }
         A::SetValue(a) => (
             "set_value".into(),
             json!({ "element_index": a.element_index, "value": a.value, "app": a.app }),
@@ -525,6 +531,9 @@ pub fn build_browser_remote_args(
             if a.include_snapshot {
                 payload["include_snapshot"] = json!(true);
             }
+            if a.interactive_only {
+                payload["interactive_only"] = json!(true);
+            }
             ("state".into(), payload)
         }
         B::ExtractContent(a) => {
@@ -565,14 +574,23 @@ pub fn build_browser_remote_args(
             }
             ("screenshot".into(), payload)
         }
-        B::Click(a) => (
-            "click".into(),
-            json!({
+        B::Click(a) => {
+            let mut payload = json!({
                 "tab_id": a.tab_id, "element_index": a.element_index, "selector": a.selector,
                 "x": a.x, "y": a.y, "button": a.button, "click_count": a.click_count,
                 "force": a.force,
-            }),
-        ),
+            });
+            if let Some(sid) = &a.snapshot_id {
+                payload["snapshot_id"] = json!(sid);
+            }
+            if let Some(cs) = &a.coordinate_space {
+                payload["coordinate_space"] = json!(cs);
+            }
+            if let Some(shid) = &a.screenshot_id {
+                payload["screenshot_id"] = json!(shid);
+            }
+            ("click".into(), payload)
+        }
         B::TypeText(a) => {
             let mut payload = json!({
                 "text": a.text,
@@ -597,22 +615,40 @@ pub fn build_browser_remote_args(
                 "value": a.value, "tab_id": a.tab_id, "force": a.force,
             }),
         ),
-        B::Hover(a) => (
-            "hover".into(),
-            json!({
+        B::Hover(a) => {
+            let mut payload = json!({
                 "element_index": a.element_index, "selector": a.selector,
                 "x": a.x, "y": a.y, "tab_id": a.tab_id, "force": a.force,
-            }),
-        ),
-        B::Drag(a) => (
-            "drag".into(),
-            json!({
+            });
+            if let Some(sid) = &a.snapshot_id {
+                payload["snapshot_id"] = json!(sid);
+            }
+            if let Some(cs) = &a.coordinate_space {
+                payload["coordinate_space"] = json!(cs);
+            }
+            if let Some(shid) = &a.screenshot_id {
+                payload["screenshot_id"] = json!(shid);
+            }
+            ("hover".into(), payload)
+        }
+        B::Drag(a) => {
+            let mut payload = json!({
                 "from_element_index": a.from_element_index, "from_selector": a.from_selector,
                 "from_x": a.from_x, "from_y": a.from_y, "to_element_index": a.to_element_index,
                 "to_selector": a.to_selector, "to_x": a.to_x, "to_y": a.to_y,
                 "steps": a.steps, "duration_ms": a.duration_ms, "tab_id": a.tab_id,
-            }),
-        ),
+            });
+            if let Some(sid) = &a.snapshot_id {
+                payload["snapshot_id"] = json!(sid);
+            }
+            if let Some(cs) = &a.coordinate_space {
+                payload["coordinate_space"] = json!(cs);
+            }
+            if let Some(shid) = &a.screenshot_id {
+                payload["screenshot_id"] = json!(shid);
+            }
+            ("drag".into(), payload)
+        }
         B::SelectOption(a) => (
             "select_option".into(),
             json!({
@@ -626,7 +662,7 @@ pub fn build_browser_remote_args(
         ),
         B::HandleDialog(a) => (
             "handle_dialog".into(),
-            json!({ "accept": !a.dismiss, "prompt_text": a.prompt_text, "tab_id": a.tab_id }),
+            json!({ "accept": a.accept.unwrap_or(!a.dismiss), "prompt_text": a.prompt_text, "tab_id": a.tab_id }),
         ),
         B::WaitFor(a) => (
             "wait_for".into(),
@@ -656,13 +692,22 @@ pub fn build_browser_remote_args(
             "press_key".into(),
             json!({ "key": key, "tab_id": tab_id, "element_index": element_index, "selector": selector }),
         ),
-        B::Scroll(a) => (
-            "scroll".into(),
-            json!({
+        B::Scroll(a) => {
+            let mut payload = json!({
                 "direction": a.direction, "amount": a.amount, "tab_id": a.tab_id,
                 "element_index": a.element_index, "selector": a.selector, "x": a.x, "y": a.y,
-            }),
-        ),
+            });
+            if let Some(sid) = &a.snapshot_id {
+                payload["snapshot_id"] = json!(sid);
+            }
+            if let Some(cs) = &a.coordinate_space {
+                payload["coordinate_space"] = json!(cs);
+            }
+            if let Some(shid) = &a.screenshot_id {
+                payload["screenshot_id"] = json!(shid);
+            }
+            ("scroll".into(), payload)
+        }
         B::Eval { expression, tab_id } => (
             "eval".into(),
             json!({ "expression": expression, "tab_id": tab_id }),

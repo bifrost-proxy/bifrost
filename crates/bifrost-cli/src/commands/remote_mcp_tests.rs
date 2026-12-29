@@ -494,9 +494,10 @@ async fn mcp_protocol_initialize_list_call_and_image_blocks() {
         &tools.iter().find(|t| t["name"] == tool_name).unwrap()["inputSchema"]["properties"]
     };
     assert!(find_props("automation_repl").get("device").is_some());
-    assert!(find_props("automation_repl").get("target").is_some());
+    assert!(find_props("automation_repl").get("target").is_none());
     assert!(find_props("computer_status").get("device").is_some());
-    assert!(find_props("browser_status").get("target").is_some());
+    assert!(find_props("browser_status").get("device").is_some());
+    assert!(find_props("browser_status").get("target").is_none());
 
     let devices_call = handle_mcp_request(
         &json!({"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"list_devices","arguments":{"probe_remote":false}}}),
@@ -721,7 +722,10 @@ async fn mcp_repl_mode_cross_device_routing_and_self_healing_errors() {
             "automation_repl",
             "automation_docs",
             "computer_status",
-            "browser_status"
+            "browser_status",
+            "remote_file",
+            "remote_exec",
+            "remote_job",
         ]
     );
 
@@ -1691,4 +1695,227 @@ fn mcp_schemas_expose_browser_dispatch_key_events_and_screenshot_scaling_and_cro
         c_shot["inputSchema"]["properties"]["format"]["type"],
         "string"
     );
+}
+
+#[tokio::test]
+async fn mcp_schema_hygiene_defaults_session_binding_and_remote_device_tools() {
+    // 1. Default mode is lean `repl` (8 tools)
+    let default_args = RemoteMcpArgs::default();
+    assert_eq!(default_args.mode, "repl");
+
+    let repl_tools = mcp_tools_schema_for_mode("repl");
+    let repl_arr = repl_tools.as_array().unwrap();
+    assert_eq!(repl_arr.len(), 8);
+
+    // Every property of `automation_repl` has a non-empty description
+    let repl_tool = repl_arr
+        .iter()
+        .find(|t| t["name"] == "automation_repl")
+        .unwrap();
+    for (prop_name, prop_schema) in repl_tool["inputSchema"]["properties"].as_object().unwrap() {
+        assert!(
+            prop_schema
+                .get("description")
+                .and_then(Value::as_str)
+                .is_some_and(|d| !d.is_empty()),
+            "automation_repl.{prop_name} missing description"
+        );
+    }
+
+    // 2. Full schema hygiene checks: no duplicate `target` property, fixed computer_batch, computer_scroll, browser coordinate_space, enums
+    let full_tools = mcp_tools_schema_for_mode("full");
+    let full_arr = full_tools.as_array().unwrap();
+    let find_tool = |name: &str| full_arr.iter().find(|t| t["name"] == name).unwrap();
+    for t in full_arr {
+        let props = t["inputSchema"]["properties"].as_object().unwrap();
+        assert!(
+            !props.contains_key("target"),
+            "tool {} should not advertise duplicate 'target' alias",
+            t["name"]
+        );
+    }
+
+    let comp_batch_desc = find_tool("computer_batch")["inputSchema"]["properties"]["steps"]
+        ["description"]
+        .as_str()
+        .unwrap();
+    assert!(comp_batch_desc.contains("activate"));
+    assert!(!comp_batch_desc.contains("navigate"));
+
+    let comp_scroll_props = &find_tool("computer_scroll")["inputSchema"]["properties"];
+    assert!(comp_scroll_props.get("app").is_some());
+    assert!(comp_scroll_props.get("coordinate_space").is_some());
+    assert!(comp_scroll_props.get("snapshot_id").is_some());
+
+    assert_eq!(
+        find_tool("computer_screenshot")["inputSchema"]["properties"]["format"]["enum"],
+        json!(["jpeg", "png"])
+    );
+    assert_eq!(
+        find_tool("browser_select_text")["inputSchema"]["properties"]["selection_type"]["enum"],
+        json!(["select", "cursor_before", "cursor_after"])
+    );
+    assert_eq!(
+        find_tool("browser_console")["inputSchema"]["properties"]["level"]["enum"],
+        json!(["error", "warn", "info", "log", "debug"])
+    );
+    for btool in [
+        "browser_click",
+        "browser_hover",
+        "browser_drag",
+        "browser_scroll",
+    ] {
+        let props = &find_tool(btool)["inputSchema"]["properties"];
+        assert_eq!(
+            props["coordinate_space"]["enum"],
+            json!(["viewport", "document", "image"]),
+            "{btool} missing coordinate_space enum"
+        );
+        assert!(
+            props.get("screenshot_id").is_some(),
+            "{btool} missing screenshot_id"
+        );
+        assert!(
+            props.get("snapshot_id").is_some(),
+            "{btool} missing snapshot_id"
+        );
+    }
+    assert!(find_tool("computer_state")["inputSchema"]["properties"]
+        .get("interactive_only")
+        .is_some());
+    assert!(find_tool("browser_state")["inputSchema"]["properties"]
+        .get("interactive_only")
+        .is_some());
+
+    // 3. Silent backward compatibility for `target` alias in extract_device_override
+    let mut legacy_args = json!({ "target": "mac-mini", "code": "1+1" });
+    assert_eq!(
+        extract_device_override(&mut legacy_args).as_deref(),
+        Some("mac-mini")
+    );
+    assert!(legacy_args.get("target").is_none());
+
+    // 4. Session-level device binding in UnifiedMcpExecutor
+    let dir = tempfile::tempdir().unwrap();
+    let unified = UnifiedMcpExecutor::new(
+        AutomationManager::new(dir.path().to_path_buf(), None),
+        None,
+        "https://relay.example.test".to_string(),
+    );
+    assert_eq!(
+        unified
+            .resolve_repl_device_selector(Some("mac-studio"), &json!({ "session_id": "s1" }))
+            .as_deref(),
+        Some("mac-studio")
+    );
+    // Omitting `device` reuses bound device for `s1`
+    assert_eq!(
+        unified
+            .resolve_repl_device_selector(None, &json!({ "session_id": "s1" }))
+            .as_deref(),
+        Some("mac-studio")
+    );
+    // Different session stays unbound
+    assert_eq!(
+        unified.resolve_repl_device_selector(None, &json!({ "session_id": "s2" })),
+        None
+    );
+    // Explicit override to local updates binding
+    assert_eq!(
+        unified
+            .resolve_repl_device_selector(Some("local"), &json!({ "session_id": "s1" }))
+            .as_deref(),
+        Some("local")
+    );
+    assert_eq!(
+        unified
+            .resolve_repl_device_selector(None, &json!({ "session_id": "s1" }))
+            .as_deref(),
+        Some("local")
+    );
+    // Closing clears binding
+    assert_eq!(
+        unified
+            .resolve_repl_device_selector(None, &json!({ "session_id": "s1", "close": true }))
+            .as_deref(),
+        Some("local")
+    );
+    assert_eq!(
+        unified.resolve_repl_device_selector(None, &json!({ "session_id": "s1" })),
+        None
+    );
+
+    // 5. list_devices exposes local scopes; remote_file/remote_exec reject local target with actionable guidance
+    let dev_list = handle_mcp_request_with_mode(
+        &json!({ "jsonrpc": "2.0", "id": 100, "method": "tools/call", "params": { "name": "list_devices", "arguments": { "probe_remote": false } } }),
+        &unified,
+        None,
+        "repl",
+    )
+    .await
+    .unwrap();
+    let dev_val: Value =
+        serde_json::from_str(dev_list["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(dev_val["local"]["scopes"]["computer_use"].is_string());
+    assert!(dev_val["local"]["scopes"]["browser_use"].is_string());
+
+    for tool_name in ["remote_file", "remote_exec"] {
+        let resp = handle_mcp_request_with_mode(
+            &json!({ "jsonrpc": "2.0", "id": 101, "method": "tools/call", "params": { "name": tool_name, "arguments": { "device": "local", "action": "list" } } }),
+            &unified,
+            None,
+            "repl",
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp["result"]["isError"], true);
+        let msg = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            msg.contains("Next step: Call `list_devices`"),
+            "{tool_name}: {msg}"
+        );
+    }
+
+    // remote_job list succeeds without a remote target
+    let job_resp = handle_mcp_request_with_mode(
+        &json!({ "jsonrpc": "2.0", "id": 102, "method": "tools/call", "params": { "name": "remote_job", "arguments": { "action": "list" } } }),
+        &unified,
+        None,
+        "repl",
+    )
+    .await
+    .unwrap();
+    assert_eq!(job_resp["result"]["isError"], false);
+    let job_val: Value =
+        serde_json::from_str(job_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(job_val["jobs"].is_array());
+
+    // Cover default McpExecutor trait methods & UnifiedMcpExecutor remote error forwarding
+    let local_only = LocalMcpExecutor(AutomationManager::new(dir.path().to_path_buf(), None));
+    assert!(local_only
+        .execute_remote_file_on(None, &json!({}))
+        .await
+        .is_err());
+    assert!(local_only
+        .execute_remote_exec_on(None, &json!({}))
+        .await
+        .is_err());
+    assert!(local_only
+        .execute_remote_job_on(None, &json!({}))
+        .await
+        .is_err());
+
+    let bad_unified = UnifiedMcpExecutor::new(
+        AutomationManager::new(dir.path().to_path_buf(), None),
+        None,
+        "://invalid-relay".to_string(),
+    );
+    assert!(bad_unified
+        .execute_remote_file_on(Some("missing-dev"), &json!({ "action": "list" }))
+        .await
+        .is_err());
+    assert!(bad_unified
+        .execute_remote_exec_on(Some("missing-dev"), &json!({ "program": "pwd" }))
+        .await
+        .is_err());
 }

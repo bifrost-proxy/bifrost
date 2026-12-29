@@ -669,3 +669,155 @@ async fn browser_downloads_persists_and_replays_browser_download_behavior_across
     let after_close = load_persisted_download_dirs(data_dir.path());
     assert!(!after_close.tabs.contains_key("tab-dl-1"));
 }
+
+#[test]
+fn browser_coordinate_space_structured_locators_and_stale_snapshot_guard() {
+    // 1. Structured locator normalization for click, drag, and polymorphic select_option
+    let norm_click = normalize_browser_args(
+        "click",
+        &json!({
+            "target": {
+                "index": 4,
+                "selector": "#go",
+                "x": 120,
+                "y": 80,
+                "space": "image",
+                "screenshot_id": "bs_1",
+                "snapshot_id": "bs_snap_1"
+            }
+        }),
+    );
+    assert_eq!(norm_click["element_index"], 4);
+    assert_eq!(norm_click["selector"], "#go");
+    assert_eq!(norm_click["x"], 120);
+    assert_eq!(norm_click["y"], 80);
+    assert_eq!(norm_click["coordinate_space"], "image");
+    assert_eq!(norm_click["screenshot_id"], "bs_1");
+    assert_eq!(norm_click["snapshot_id"], "bs_snap_1");
+
+    let norm_drag = normalize_browser_args(
+        "drag",
+        &json!({
+            "from": { "index": 1, "selector": "#a", "x": 10, "y": 20, "space": "image", "screenshot_id": "bs_2", "snapshot_id": "bs_snap_2" },
+            "to": { "index": 2, "selector": "#b", "x": 30, "y": 40 }
+        }),
+    );
+    assert_eq!(norm_drag["from_element_index"], 1);
+    assert_eq!(norm_drag["from_selector"], "#a");
+    assert_eq!(norm_drag["from_x"], 10);
+    assert_eq!(norm_drag["from_y"], 20);
+    assert_eq!(norm_drag["to_element_index"], 2);
+    assert_eq!(norm_drag["to_selector"], "#b");
+    assert_eq!(norm_drag["to_x"], 30);
+    assert_eq!(norm_drag["to_y"], 40);
+    assert_eq!(norm_drag["coordinate_space"], "image");
+    assert_eq!(norm_drag["screenshot_id"], "bs_2");
+    assert_eq!(norm_drag["snapshot_id"], "bs_snap_2");
+
+    let norm_sel = normalize_browser_args(
+        "select_option",
+        &json!({ "values": "prod", "labels": "Production", "indices": 2 }),
+    );
+    assert_eq!(norm_sel["values"], json!(["prod"]));
+    assert_eq!(norm_sel["labels"], json!(["Production"]));
+    assert_eq!(norm_sel["indices"], json!([2]));
+
+    // 2. CachedBrowserScreenshot image->viewport mapping (viewport + full_page document)
+    let vp_shot = CachedBrowserScreenshot::from_value(
+        "bs_1".to_string(),
+        &json!({
+            "origin_x": 100.0,
+            "origin_y": 50.0,
+            "scale_x": 2.0,
+            "scale_y": 2.0,
+            "scroll_x": 10.0,
+            "scroll_y": 200.0,
+            "coordinate_space": "css_viewport"
+        }),
+    )
+    .expect("vp shot");
+    assert_eq!(vp_shot.map_image_to_viewport(40.0, 60.0), (120.0, 80.0));
+
+    let doc_shot = CachedBrowserScreenshot::from_value(
+        "bs_2".to_string(),
+        &json!({
+            "origin_x": 0.0,
+            "origin_y": 0.0,
+            "scale_x": 2.0,
+            "scale_y": 2.0,
+            "scroll_x": 10.0,
+            "scroll_y": 200.0,
+            "coordinate_space": "css_document"
+        }),
+    )
+    .expect("doc shot");
+    assert_eq!(doc_shot.map_image_to_viewport(200.0, 600.0), (90.0, 100.0));
+
+    // 3. apply_cached_browser_coordinate_space across viewport / document / image / drag / errors
+    let shots = vec![vp_shot, doc_shot];
+    let mut click_args =
+        json!({ "x": 40.0, "y": 60.0, "coordinate_space": "image", "screenshot_id": "bs_1" });
+    assert!(!apply_cached_browser_coordinate_space("click", &mut click_args, &shots).unwrap());
+    assert_eq!(click_args["x"], 120.0);
+    assert_eq!(click_args["y"], 80.0);
+
+    let mut drag_args = json!({ "from_x": 200.0, "from_y": 600.0, "to_x": 400.0, "to_y": 800.0, "coordinate_space": "image" });
+    assert!(!apply_cached_browser_coordinate_space("drag", &mut drag_args, &shots).unwrap());
+    assert_eq!(drag_args["from_x"], 90.0);
+    assert_eq!(drag_args["from_y"], 100.0);
+    assert_eq!(drag_args["to_x"], 190.0);
+    assert_eq!(drag_args["to_y"], 200.0);
+
+    let mut doc_args = json!({ "x": 50.0, "y": 300.0, "coordinate_space": "document" });
+    assert!(apply_cached_browser_coordinate_space("click", &mut doc_args, &shots).unwrap());
+    apply_document_scroll_offset("click", &mut doc_args, 10.0, 200.0);
+    assert_eq!(doc_args["x"], 40.0);
+    assert_eq!(doc_args["y"], 100.0);
+
+    let mut doc_drag = json!({ "from_x": 50.0, "from_y": 300.0, "to_x": 80.0, "to_y": 350.0 });
+    apply_document_scroll_offset("drag", &mut doc_drag, 10.0, 200.0);
+    assert_eq!(doc_drag["from_x"], 40.0);
+    assert_eq!(doc_drag["to_y"], 150.0);
+
+    let mut vp_args = json!({ "x": 10.0, "y": 20.0, "coordinate_space": "viewport" });
+    assert!(!apply_cached_browser_coordinate_space("click", &mut vp_args, &shots).unwrap());
+
+    let mut bad_sid =
+        json!({ "x": 10.0, "y": 20.0, "coordinate_space": "image", "screenshot_id": "bs_999" });
+    assert!(apply_cached_browser_coordinate_space("click", &mut bad_sid, &shots).is_err());
+
+    let mut no_shots = json!({ "x": 10.0, "y": 20.0, "coordinate_space": "image" });
+    assert!(apply_cached_browser_coordinate_space("click", &mut no_shots, &[]).is_err());
+
+    let mut bad_space = json!({ "x": 10.0, "y": 20.0, "coordinate_space": "bogus" });
+    assert!(apply_cached_browser_coordinate_space("click", &mut bad_space, &shots).is_err());
+
+    // 4. Ring buffer cap on BrowserService::record_tab_screenshot & validate_tab_snapshot_id
+    let svc = BrowserService::new(AbortSwitch::new());
+    for _ in 0..10 {
+        let mut shot_val = json!({ "scale_x": 1.0, "scale_y": 1.0 });
+        svc.record_tab_screenshot("tab-1", &mut shot_val);
+        assert!(shot_val["screenshot_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("bs_"));
+    }
+    assert_eq!(
+        svc.tab_screenshots.read()["tab-1"].len(),
+        MAX_CACHED_SCREENSHOTS_PER_TAB
+    );
+
+    let sid = svc.next_snapshot_id();
+    svc.tab_snapshot_ids
+        .write()
+        .insert("tab-1".to_string(), sid.clone());
+    assert!(svc
+        .validate_tab_snapshot_id("tab-1", &json!({ "snapshot_id": sid }))
+        .is_ok());
+    let stale = svc
+        .validate_tab_snapshot_id("tab-1", &json!({ "snapshot_id": "bs_snap_old" }))
+        .unwrap_err()
+        .to_structured();
+    assert_eq!(stale.error_code, "STALE_SNAPSHOT");
+    assert!(stale.retryable);
+}

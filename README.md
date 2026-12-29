@@ -185,7 +185,7 @@ bifrost rule update Default --content "internal.example.test dns://10.0.0.53"
 bifrost computer status
 bifrost browser status
 bifrost repl --docs all
-bifrost mcp --mode repl
+bifrost mcp          # 默认精简 8 工具模式（list_devices / REPL / status / remote_file / remote_exec / remote_job）
 bifrost install-mcp
 
 # 权限体检、一键引导（含本机 Agent MCP 注册）与兼容远端命令

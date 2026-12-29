@@ -90,6 +90,7 @@ impl ComputerService {
         let query = opt_str(args, "query")
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let interactive_only = opt_bool(args, "interactive_only").unwrap_or(false);
         let disable_diff = opt_bool(args, "disable_diff").unwrap_or(false);
         let full = self.backend.get_ax_tree(app, pid, opts)?;
         let (total, focused, truncated, truncated_reason, omitted_nodes) = (
@@ -106,17 +107,28 @@ impl ComputerService {
             Some(sid) => format!("session:{sid}|{base_key}"),
             None => base_key,
         };
+        let snapshot_id = self.next_snapshot_id();
         let (returned, ax_text, is_diff) = {
             let mut baselines = self.snapshot_baselines.write();
             let mut scoped_guard = self.scoped_snapshots.write();
+            let mut scoped_id_guard = self.scoped_snapshot_ids.write();
             let mut last_guard = self.last_snapshot.write();
+            let mut last_id_guard = self.last_snapshot_id.write();
             let prev = baselines
                 .get(&cache_key)
                 .or_else(|| scope.is_unscoped().then_some(last_guard.as_ref()).flatten());
+            let base_view = if interactive_only {
+                full.filter_interactive()
+            } else {
+                full.clone()
+            };
             let res = if let Some(q) = query {
-                let filtered = full.filter_query(q);
+                let filtered = base_view.filter_query(q);
                 let text = filtered.render_full();
                 (filtered, text, false)
+            } else if interactive_only {
+                let text = base_view.render_full();
+                (base_view, text, false)
             } else {
                 let (text, diff) = if disable_diff {
                     (full.render_full(), false)
@@ -133,7 +145,9 @@ impl ComputerService {
             }
             baselines.insert(cache_key, full.clone());
             scoped_guard.insert(&scope, full.app.as_deref(), pid, full.clone());
+            scoped_id_guard.insert(&scope, full.app.as_deref(), pid, snapshot_id.clone());
             *last_guard = Some(full);
+            *last_id_guard = Some(snapshot_id.clone());
             res
         };
         let screenshot = if opt_bool(args, "include_screenshot").unwrap_or(false) {
@@ -143,8 +157,10 @@ impl ComputerService {
         };
         let emit_snapshot = opt_bool(args, "include_snapshot").unwrap_or(false);
         let mut payload = json!({
+            "snapshot_id": snapshot_id,
             "ax_text": ax_text,
             "is_diff": is_diff,
+            "interactive_only": interactive_only,
             "element_count": returned.elements.len(),
             "total_element_count": total,
             "focused_element": focused,
@@ -1054,5 +1070,124 @@ mod cua_regression_tests {
                 Some("com.example.windowless".into())
             )]
         );
+    }
+
+    #[test]
+    fn state_interactive_only_snapshot_id_stale_guard_and_structured_locators() {
+        let backend = Arc::new(TestComputerBackend::new());
+        let mut static_el = AxElement {
+            index: 1,
+            depth: 1,
+            role: "AXStaticText".to_string(),
+            subrole: None,
+            name: Some("Banner".to_string()),
+            value: None,
+            placeholder: None,
+            description: None,
+            focused: false,
+            disabled: false,
+            selected: false,
+            expanded: None,
+            selected_text: None,
+            actions: vec![],
+            bounds: Some(AxRect {
+                x: 0.0,
+                y: 0.0,
+                width: 100.0,
+                height: 20.0,
+            }),
+            backend_id: Some("static-1".to_string()),
+            frame_id: None,
+        };
+        let mut btn_el = static_el.clone();
+        btn_el.index = 2;
+        btn_el.role = "AXButton".to_string();
+        btn_el.name = Some("Save".to_string());
+        btn_el.actions = vec!["AXPress".to_string()];
+        btn_el.backend_id = Some("btn-2".to_string());
+        static_el.actions.clear();
+
+        *backend.snapshot.lock() = AxSnapshot {
+            title: Some("Editor".to_string()),
+            url: None,
+            app: Some("Notes".to_string()),
+            focused_element: Some(2),
+            elements: vec![static_el, btn_el],
+            ..Default::default()
+        };
+
+        let svc = ComputerService::new(backend, AbortSwitch::new());
+        let mut cfg = AutomationConfig::default();
+        cfg.computer_use.enabled = true;
+        cfg.computer_use.settle_ms = 0;
+
+        let st = svc
+            .execute_command(
+                "state",
+                &json!({ "app": "Notes", "interactive_only": true, "include_snapshot": true }),
+                AutomationScope::Observe,
+                &cfg,
+            )
+            .expect("state interactive_only");
+        assert_eq!(st["interactive_only"], true);
+        assert_eq!(st["element_count"], 1);
+        assert_eq!(st["total_element_count"], 2);
+        let sid = st["snapshot_id"].as_str().expect("snapshot_id").to_string();
+        assert!(sid.starts_with("cs_"));
+        assert_eq!(st["snapshot"]["elements"][0]["index"], 2);
+
+        // Matching snapshot_id succeeds with structured target locator
+        svc.execute_command(
+            "click",
+            &json!({ "app": "Notes", "target": { "index": 2, "snapshot_id": sid } }),
+            AutomationScope::Control,
+            &cfg,
+        )
+        .expect("click with matching snapshot_id");
+
+        // Refresh state to advance snapshot_id, then old snapshot_id fails with STALE_SNAPSHOT
+        let st2 = svc
+            .execute_command(
+                "state",
+                &json!({ "app": "Notes", "query": "Save", "interactive_only": true }),
+                AutomationScope::Observe,
+                &cfg,
+            )
+            .expect("second state");
+        assert_ne!(st2["snapshot_id"], st["snapshot_id"]);
+
+        let stale_err = svc
+            .execute_command(
+                "click",
+                &json!({ "app": "Notes", "element_index": 2, "snapshot_id": st["snapshot_id"] }),
+                AutomationScope::Control,
+                &cfg,
+            )
+            .unwrap_err();
+        let structured = stale_err.to_structured();
+        assert_eq!(structured.error_code, "STALE_SNAPSHOT");
+        assert!(structured.retryable);
+
+        // Structured drag locator normalization
+        let norm_drag = crate::computer::normalize_computer_args(
+            "drag",
+            &json!({
+                "from": { "x": 10, "y": 20, "space": "image" },
+                "to": { "x": 30, "y": 40 }
+            }),
+        );
+        assert_eq!(norm_drag["from_x"], 10);
+        assert_eq!(norm_drag["from_y"], 20);
+        assert_eq!(norm_drag["to_x"], 30);
+        assert_eq!(norm_drag["to_y"], 40);
+        assert_eq!(norm_drag["coordinate_space"], "image");
+
+        let norm_target = crate::computer::normalize_computer_args(
+            "click",
+            &json!({ "target": { "x": 15, "y": 25, "coordinate_space": "logical" } }),
+        );
+        assert_eq!(norm_target["x"], 15);
+        assert_eq!(norm_target["y"], 25);
+        assert_eq!(norm_target["coordinate_space"], "logical");
     }
 }

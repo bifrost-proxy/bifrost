@@ -7,7 +7,7 @@
 
 ## 连接与授权
 
-1. 先用 `bifrost remote conn status` 核对目标并复用有效授权。多台设备用 `bifrost remote --client-id <唯一前缀> conn status`，每条命令都在 `remote` 后指定同一目标，不凭名称相似度猜测。
+1. 先用 `bifrost remote conn status` 核对目标并复用有效授权。多台设备用 `bifrost remote --device <唯一前缀> conn status`（别名 `--client-id`），每条命令都在 `remote` 后指定同一目标，不凭名称相似度猜测。使用 MCP（`bifrost mcp` 默认精简 8 工具模式）时，可直接调用 `list_devices` 查看设备在线态与权限矩阵 `scopes`，并通过 `remote_file`、`remote_exec`、`remote_job` 与 CUA/BUA 共享同一套 `device` 路由。
 2. 首次连接或授权失效时，在目标机用 `bifrost status` 检查正式实例。需要启动时，普通 `bifrost start` 沿用已保存配置，新配置系统代理默认开启，无需接管时加 `--no-system-proxy`。在目标端 WebUI（默认 `http://127.0.0.1:9900/_bifrost/settings?tab=remote-invoke`）确认 Relay 在线。
 3. 目标端选择 Enter Discovery Mode 后，调用端用 `bifrost remote conn up <一次性配对码>`，由目标端批准权限和时长。已有授权的 SSH key 文件用 `bifrost remote conn up --ssh-key <路径>`，省略路径时读取 `BIFROST_REMOTE_SSH_KEY`。不要回显密钥或覆盖已有密钥。连接后复查目标身份。
 4. `bifrost setting shell`、`setting ssh-key` 和 `setting grant` 管理当前本机。需在目标机配置 Shell Access policy 时，在该机查 `bifrost setting shell profile add --help` 和 `bifrost setting shell policy add --help`。确需远程执行系统操作时，应通过已授权的 `remote exec`，不可自行扩权。
