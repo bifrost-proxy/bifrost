@@ -121,6 +121,10 @@ class Assets(unittest.TestCase):
                 for file in files:
                     with tarfile.open(file) as archive:
                         self.assertEqual(archive.extractfile(base + "/bifrost").read(), target.encode())
+                        launcher = "Bifrost-VPN.command" if target in assets.MAC else "Bifrost-VPN.sh"
+                        entry = archive.getmember(f"{base}/{launcher}")
+                        self.assertEqual(entry.mode & 0o777, 0o755)
+                        self.assertEqual(archive.extractfile(entry).read(), (HERE.parent / "vpn/open.sh").read_bytes())
 
     def test_missing_cli_stops_packaging(self):
         with tempfile.TemporaryDirectory() as tmp:

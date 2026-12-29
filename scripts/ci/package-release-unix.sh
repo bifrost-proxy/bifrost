@@ -17,7 +17,8 @@ case "$TARGET" in
   *-apple-darwin) launcher=Bifrost-VPN.command ;;
   *) launcher=Bifrost-VPN.sh ;;
 esac
-install -m 755 scripts/vpn/open.sh "${STAGE}/${ARCHIVE_NAME}/$launcher"
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+install -m 755 "$script_dir/../vpn/open.sh" "${STAGE}/${ARCHIVE_NAME}/$launcher"
 cd "${OUTPUT}"
 tar -czf "${ARCHIVE_NAME}.tar.gz" -C "${STAGE}" "${ARCHIVE_NAME}" &
 pid_gz=$!
