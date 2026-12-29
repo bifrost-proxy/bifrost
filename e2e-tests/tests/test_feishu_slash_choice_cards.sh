@@ -611,7 +611,6 @@ assert json.loads(group_value)["chatId"] == "oc_group", group_value
 
 callback(model_row, model_value, "evt_click_model")
 callback(effort_row, effort_value, "evt_click_effort")
-callback(group_row, group_value, "evt_click_group_model")
 
 for index, (row, value, overrides) in enumerate([
     (model_row, model_value, {"operator": "ou_intruder"}),
@@ -634,7 +633,6 @@ callback(model_row, json.dumps(forbidden), "evt_rejected_command", expected=400)
 PY
 wait_session_field "feishu-choice-e2e:ou_owner" modelOverride "gpt-unit"
 wait_session_field "feishu-choice-e2e:ou_owner" reasoningEffortOverride "high"
-wait_session_field "im:feishu-choice-e2e:group:oc_group" modelOverride "gpt-unit"
 
 python3 - "$BIFROST_PORT" "$FEISHU_DRY_RUN" <<'PY'
 import json
@@ -707,6 +705,131 @@ PY
 wait_session_field "feishu-choice-e2e:ou_owner" modelOverride "__ABSENT__"
 wait_session_field "feishu-choice-e2e:ou_owner" reasoningEffortOverride "__ABSENT__"
 
+python3 - "$BIFROST_PORT" "$FEISHU_DRY_RUN" <<'PY'
+import json
+import pathlib
+import sys
+import urllib.request
+
+port, capture_path = sys.argv[1:3]
+base = f"http://127.0.0.1:{port}/_bifrost/api/im-gateway/debug/mock-card-action"
+rows = [
+    json.loads(line)
+    for line in pathlib.Path(capture_path).read_text(encoding="utf-8").splitlines()
+]
+
+
+def choice(source_message_id, command):
+    row = next(
+        item for item in rows
+        if item.get("kind") == "card"
+        and item.get("sourceMessageId") == source_message_id
+    )
+    option = next(
+        option
+        for element in row["card"]["body"]["elements"]
+        if element.get("tag") == "select_static"
+        for option in element["options"]
+        if json.loads(option["value"])["command"] == command
+    )
+    return row, option["value"]
+
+
+def callback(row, option_value, event_id):
+    binding = json.loads(option_value)
+    payload = {
+        "providerId": "feishu-choice-e2e",
+        "payload": {
+            "header": {
+                "event_id": event_id,
+                "event_type": "card.action.trigger"
+            },
+            "event": {
+                "operator": {"open_id": "ou_owner"},
+                "action": {
+                    "tag": "select_static",
+                    "option": option_value,
+                    "value": {"bifrostAction": "slash_choice"}
+                },
+                "context": {
+                    "open_message_id": row["messageId"],
+                    "open_chat_id": binding["chatId"]
+                }
+            }
+        }
+    }
+    request = urllib.request.Request(
+        base,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"content-type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=30) as response:
+        assert response.status == 200, response.read().decode("utf-8")
+
+
+group_row, group_value = choice("om_group_model", "/model gpt-unit")
+callback(group_row, group_value, "evt_click_group_model")
+PY
+wait_session_field "feishu-choice-e2e:ou_owner" modelOverride "gpt-unit"
+
+python3 - "$BIFROST_PORT" "$FEISHU_DRY_RUN" <<'PY'
+import json
+import pathlib
+import sys
+import urllib.request
+
+port, capture_path = sys.argv[1:3]
+base = f"http://127.0.0.1:{port}/_bifrost/api/im-gateway/debug/mock-card-action"
+rows = [
+    json.loads(line)
+    for line in pathlib.Path(capture_path).read_text(encoding="utf-8").splitlines()
+]
+group_row = next(
+    item for item in rows
+    if item.get("kind") == "card"
+    and item.get("sourceMessageId") == "om_group_model"
+)
+group_clear = next(
+    option["value"]
+    for element in group_row["card"]["body"]["elements"]
+    if element.get("tag") == "select_static"
+    for option in element["options"]
+    if json.loads(option["value"])["command"] == "/model clear"
+)
+binding = json.loads(group_clear)
+payload = {
+    "providerId": "feishu-choice-e2e",
+    "payload": {
+        "header": {
+            "event_id": "evt_click_group_model_clear",
+            "event_type": "card.action.trigger"
+        },
+        "event": {
+            "operator": {"open_id": "ou_owner"},
+            "action": {
+                "tag": "select_static",
+                "option": group_clear,
+                "value": {"bifrostAction": "slash_choice"}
+            },
+            "context": {
+                "open_message_id": group_row["messageId"],
+                "open_chat_id": binding["chatId"]
+            }
+        }
+    }
+}
+request = urllib.request.Request(
+    base,
+    data=json.dumps(payload).encode("utf-8"),
+    headers={"content-type": "application/json"},
+    method="POST",
+)
+with urllib.request.urlopen(request, timeout=30) as response:
+    assert response.status == 200, response.read().decode("utf-8")
+PY
+wait_session_field "feishu-choice-e2e:ou_owner" modelOverride "__ABSENT__"
+
 python3 - "$BIFROST_PORT" <<'PY'
 import json
 import sys
@@ -763,16 +886,15 @@ direct = next(
     if session.get("sessionKey") == "feishu-choice-e2e:ou_owner"
     and session.get("runnerId") == "choice-codex"
 )
-group = next(
+detached_group = [
     session
     for session in sessions.values()
     if session.get("sessionKey") == "im:feishu-choice-e2e:group:oc_group"
-    and session.get("runnerId") == "choice-codex"
-)
+]
+assert not detached_group, detached_group
 assert direct["externalThreadId"] == "11111111-1111-1111-1111-111111111111", direct
 assert direct["modelOverride"] == "gpt-unit", direct
 assert direct["reasoningEffortOverride"] == "high", direct
-assert group["modelOverride"] == "gpt-unit", group
 
 rows = [
     json.loads(line)
