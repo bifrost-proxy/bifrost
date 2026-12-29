@@ -123,6 +123,8 @@ impl State {
                 tokio::select! {
                 r=control::serve(dir,p,opts,&link,name)=>return r.map(|_|String::new()),
                 r=forward(dev,exit.clone(),tx)=>return r.map(|_|String::new()),
+                _=exit.test_groups()=>unreachable!(),
+                _=exit.refresh()=>unreachable!(),
                 r=self.watch(&config,p,Some(exit),Transport::Proxy(&exit.gateway),&mut trial)=>r
                 }
             } else {

@@ -66,6 +66,7 @@ pub(crate) struct QuicUpstreamSpec {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct PoolKey {
+    parent: Option<Uuid>,
     uplink: Option<u32>,
     protocol: QuicUpstreamProtocol,
     host: String,
@@ -96,6 +97,10 @@ impl QuicUpstreamSpec {
         }
 
         PoolKey {
+            parent: crate::vpn_egress::circuit::PARENT
+                .try_with(|p| p.as_ref().map(|v| v.0))
+                .ok()
+                .flatten(),
             uplink: crate::vpn_egress::UPLINK.try_with(|v| v.index).ok(),
             protocol: self.protocol,
             host: self.host.clone(),

@@ -11,6 +11,9 @@ const FEED: &str = "http://rules.bifrost.invalid/v1/rules?";
 const GEO: &str = "https://raw.githubusercontent.com/SagerNet/";
 pub(super) fn validate(s: &Value) -> io::Result<()> {
     fields(s, "type tag format url http_client update_interval rules")?;
+    if let Some(v) = s.get("update_interval") {
+        crate::paths::duration(v.as_str().ok_or_else(bad)?)?;
+    }
     if s["type"] == "inline" {
         Set::source(&s["rules"])?;
         return Ok(());
@@ -31,7 +34,7 @@ pub(super) fn validate(s: &Value) -> io::Result<()> {
         _=>Err(invalid("Unsupported remote rule set. Use a Bifrost source feed or a supported geosite/geoip set."))
     }
 }
-pub(super) async fn http(
+pub(crate) async fn http(
     mut stream: Connection,
     host: &str,
     path: &str,

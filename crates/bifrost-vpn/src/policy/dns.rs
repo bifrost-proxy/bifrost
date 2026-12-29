@@ -18,6 +18,7 @@ pub enum Resolver {
         addr: SocketAddr,
         name: String,
         proxy: bool,
+        detour: Option<String>,
     },
 }
 pub struct Config {
@@ -69,6 +70,7 @@ impl Config {
                         addr: SocketAddr::new(ip, port),
                         name: s["tls"]["server_name"].as_str().ok_or_else(bad)?.into(),
                         proxy: s.get("detour").is_some(),
+                        detour: s["detour"].as_str().map(String::from),
                     }
                 }
                 _ => return Err(bad()),

@@ -224,6 +224,15 @@ impl Manager {
             "/setup" if !self.system && self.running.is_none() && data.is_empty() => {
                 startup::open().await?;
             }
+            "/refresh-rules" if self.running.is_some() => {
+                request(
+                    dir,
+                    Command::Rules {
+                        action: crate::RulesAction::Refresh,
+                    },
+                )
+                .await?;
+            }
             "/disconnect" => self.stop().await,
             "/reconnect" => {
                 let config = self

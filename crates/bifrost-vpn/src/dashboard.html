@@ -75,7 +75,7 @@
     }
     h1 {
       font:
-        600 clamp(25px, 6vw, 42px)/1.2 ui-monospace,
+        600 clamp(25px, 6vw, 42px) / 1.2 ui-monospace,
         monospace;
       letter-spacing: -1px;
       margin: 8px 0 20px;
@@ -183,6 +183,7 @@
     <footer>
       <span data-zh="仅私网 · 10.77.0.0/24">Private only · 10.77.0.0/24</span>
       <div>
+        <button hidden id="update" data-zh="立即刷新规则">Refresh rules</button>
         <button disabled id="refresh" data-zh="重新连接">Reconnect</button>
         <button disabled id="stop" data-zh="断开连接">Disconnect</button>
       </div>
@@ -226,7 +227,16 @@
       );
       $("state").className = "";
       $("services").replaceChildren();
-      for (const id of ["ip", "tx", "rx", "dns", "time", "iface", "peers", "full"])
+      for (const id of [
+        "ip",
+        "tx",
+        "rx",
+        "dns",
+        "time",
+        "iface",
+        "peers",
+        "full",
+      ])
         $(id).textContent = "—";
       $("refresh").disabled = $("stop").disabled = true;
     }
@@ -234,6 +244,10 @@
       try {
         const data = await (await api("status")).json();
         if (ended) return;
+        $("update").hidden = !data.policy;
+        $("update").disabled = !!(
+          data.policy?.refresh.loading || data.policy?.refresh.pending
+        );
         const up = data.state === "connected";
         $("state").textContent = up
           ? t("Connected", "已连接")
@@ -280,6 +294,14 @@
       }
       if (!ended) setTimeout(poll, 1500);
     }
+    $("update").onclick = async () => {
+      $("update").disabled = true;
+      try {
+        await api("rules/refresh", "POST");
+      } catch {
+        off();
+      }
+    };
     $("refresh").onclick = async () => {
       try {
         await api("reconnect", "POST");

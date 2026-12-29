@@ -123,6 +123,25 @@ bifrost vpn disconnect
 - Older gateways cannot supply full grants. Legacy clients and sing-box keep their own receiver settings. Only IPv4 Echo requests and matched replies are supported for ping. No broadcast or multicast forwarding. Loopback-only services are not directly reachable.
 - For automatic startup, supervise the tested foreground command using launchd, Windows Task Scheduler or systemd. Protect the executable and use the same service account and data directory. Avoid duplicate instances. No startup entries are installed automatically.
 
+### Refresh rules and switch outbounds
+
+Choose **Refresh rules** on the active session in Toolbox → VPN client, or use another terminal. Read the current indices with `status` first. These numbers are examples.
+
+```bash
+bifrost vpn rules status
+bifrost vpn rules refresh
+bifrost vpn rules rule 0 false
+bifrost vpn rules rule 0 true
+bifrost vpn rules node 1 false
+bifrost vpn rules node 1 true
+bifrost vpn rules select 2 1
+bifrost vpn rules test
+```
+
+`refresh` queues a request. Check `pending`, `loading`, `failed` and `applied` with `status`. Initial connection loads once. Automatic reloads wait 900 seconds. Reconnecting, changing a rule or outbound, and switching a selector also request a reload. Disabling a required feed path can prevent refresh. The previous complete snapshot stays active. Import and page views do not download subscriptions.
+
+Changes apply to this session only. Disabling a rule can change subsequent routing. Disabling a node interrupts its connections. Reject rules and private inbound grants cannot be disabled here. Private-only sessions have no Internet rules panel. `select` takes the selector and member outbound indices. `test` probes URL test groups immediately. For a client chain through A to B, set `"detour": "A"` on B and route to B.
+
 ## Global Options and Environment Variables
 
 ```txt

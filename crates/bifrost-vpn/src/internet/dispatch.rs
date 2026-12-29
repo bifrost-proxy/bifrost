@@ -8,16 +8,18 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 impl Exit {
     pub(super) async fn refresh(&self) {
         loop {
-            tokio::time::sleep(Duration::from_secs(900)).await;
-            match self.plan.load(&self.gateway).await {
-                Ok(next) => *self.snapshot.write().unwrap() = next,
-                Err(_) => {
-                    eprintln!("VPN policy update failed. Retaining the last complete snapshot.")
-                }
-            }
+            let ticket = self.plan.updates.next().await;
+            let result = self.plan.load(&self.gateway).await;
+            self.plan.updates.finish(ticket, result, |next| {
+                *self.snapshot.write().unwrap() = next
+            });
         }
     }
+    #[cfg(test)]
     fn decision(&self, dst: SocketAddr, network: &str, name: &str) -> io::Result<bool> {
+        Ok(self.destination(dst, network, name)?.is_none())
+    }
+    fn destination(&self, dst: SocketAddr, network: &str, name: &str) -> io::Result<Option<usize>> {
         let t = Target {
             name,
             addr: dst,
@@ -37,15 +39,21 @@ impl Exit {
             if name.is_empty() {
                 return Err(invalid("Unknown synthetic address"));
             }
-            return Ok(false);
+            if !matches!(result, Some(Decision::Via(_))) {
+                return Ok(Some(self.plan.default_index()));
+            }
         }
         if self.mode == "global" {
-            return Ok(false);
+            return Ok(Some(self.plan.default_index()));
         }
         if self.mode == "smart" && result.is_none() && self.policy.direct(dst.ip()) {
-            return Ok(true);
+            return Ok(None);
         }
-        Ok(result == Some(Decision::Direct))
+        Ok(match result {
+            Some(Decision::Direct) => None,
+            Some(Decision::Via(i)) => Some(i),
+            _ => Some(self.plan.default_index()),
+        })
     }
     async fn resolve(&self, dst: SocketAddr, data: Vec<u8>) -> io::Result<Vec<u8>> {
         let q = Message::from_vec(&data).map_err(|_| invalid("Invalid DNS packet"))?;
@@ -95,15 +103,25 @@ impl Exit {
                 buf.truncate(n);
                 buf
             }
-            Resolver::Https { addr, name, proxy } => {
-                let stream: bifrost_proxy::vpn_egress::Connection =
-                    if proxy || self.mode == "global" {
-                        self.gateway
-                            .tcp(&addr.ip().to_string(), addr.port())
-                            .await?
-                    } else {
-                        Box::new(self.direct_tcp(addr).await?)
-                    };
+            Resolver::Https {
+                addr,
+                name,
+                proxy,
+                detour,
+            } => {
+                let choice = if proxy || self.mode == "global" {
+                    Some(
+                        detour
+                            .as_deref()
+                            .map(|tag| self.plan.paths.index(tag))
+                            .transpose()?
+                            .unwrap_or_else(|| self.plan.default_index()),
+                    )
+                } else {
+                    None
+                };
+                let path = self.path(choice)?;
+                let stream = self.open_tcp(&path, addr, &addr.ip().to_string()).await?;
                 policy::dns::doh(stream, &name, data).await?
             }
         };
@@ -140,19 +158,47 @@ impl Exit {
                 name = host.to_ascii_lowercase()
             }
         }
-        let mut up: bifrost_proxy::vpn_egress::Connection = if self.decision(dst, "tcp", &name)? {
-            Box::new(timeout(Duration::from_secs(12), self.direct_tcp(dst)).await??)
+        let mut path = self.path(self.destination(dst, "tcp", &name)?)?;
+        let host = if synthetic(dst.ip()) {
+            name
         } else {
-            let host = if synthetic(dst.ip()) {
-                name
-            } else {
-                dst.ip().to_string()
-            };
-            self.gateway.tcp(&host, dst.port()).await?
+            dst.ip().to_string()
         };
-        up.write_all(&prefix).await?;
-        tokio::io::copy_bidirectional(&mut stream, &mut up).await?;
-        Ok(())
+        let mut up = timeout(Duration::from_secs(30), self.open_tcp(&path, dst, &host)).await??;
+        tokio::select! {
+            result=async{
+                up.write_all(&prefix).await?;
+                tokio::io::copy_bidirectional(&mut stream,&mut up).await?;
+                Ok(())
+            }=>result,
+            _=path.interrupted()=>Err(io::ErrorKind::ConnectionAborted.into())
+        }
+    }
+    fn path(&self, index: Option<usize>) -> io::Result<paths::Route> {
+        index
+            .map(|i| self.plan.paths.route(i))
+            .transpose()
+            .map(Option::unwrap_or_default)
+    }
+    async fn open_tcp(
+        &self,
+        path: &paths::Route,
+        dst: SocketAddr,
+        host: &str,
+    ) -> io::Result<bifrost_proxy::vpn_egress::Connection> {
+        if path.path.is_empty() {
+            if synthetic(dst.ip()) {
+                return Err(invalid("Direct path cannot dial a synthetic address"));
+            }
+            Ok(Box::new(self.direct_tcp(dst).await?))
+        } else {
+            self.plan
+                .paths
+                .client(path)
+                .await?
+                .tcp(host, dst.port())
+                .await
+        }
     }
     pub(super) async fn udp(
         &self,
@@ -173,11 +219,16 @@ impl Exit {
             return Ok(());
         }
         let name = self.names.lookup(dst.ip()).unwrap_or_default();
-        if !self.decision(dst, "udp", &name)? {
-            return self
-                .gateway
-                .udp_target(dst, synthetic(dst.ip()).then_some(name.as_str()), rx, tx)
-                .await;
+        let mut path = self.path(self.destination(dst, "udp", &name)?)?;
+        if !path.path.is_empty() {
+            let gateway = self.plan.paths.client(&path).await?;
+            return tokio::select! {
+                r=gateway.udp_target(dst,synthetic(dst.ip()).then_some(name.as_str()),rx,tx)=>r,
+                _=path.interrupted()=>Err(io::ErrorKind::ConnectionAborted.into())
+            };
+        }
+        if synthetic(dst.ip()) {
+            return Err(invalid("Direct path cannot dial a synthetic address"));
         }
         let sock = UdpSocket::bind(if dst.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" }).await?;
         routes::bind(&socket2::SockRef::from(&sock), self.index, dst.is_ipv6())?;
@@ -185,6 +236,7 @@ impl Exit {
         let mut buf = vec![0; 65536];
         loop {
             tokio::select! {
+                _=path.interrupted()=>return Err(io::ErrorKind::ConnectionAborted.into()),
                 data=rx.recv()=>if let Some(data)=data{sock.send(&data).await?;}else{return Ok(())},
                 n=sock.recv(&mut buf)=>if tx.send(buf[..n?].to_vec()).await.is_err(){return Ok(())}
             }

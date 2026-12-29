@@ -1,6 +1,7 @@
 use super::*;
 use crate::tunnel::Link;
 use bifrost_proxy::vpn_egress::Transport;
+use bifrost_proxy::vpn_egress::Uplink;
 use etherparse::PacketBuilder;
 use hickory_proto::{
     op::Query,
@@ -35,7 +36,7 @@ async fn fixture(mode: &str, dns: Value) -> Exit {
     let plan = Arc::new(policy::Plan::parse(&cfg).unwrap());
     let snapshot = std::sync::RwLock::new(plan.load(&gateway).await.unwrap());
     Exit {
-        gateway,
+        gateway: Arc::new(gateway),
         plan,
         snapshot,
         mode: mode.into(),
@@ -320,4 +321,54 @@ async fn logical_rules_match_ipv6_private_ranges() {
     assert!(!exit
         .decision("[2001:db8::1]:443".parse().unwrap(), "tcp", "")
         .unwrap());
+}
+
+#[tokio::test]
+async fn encrypted_exit_and_wireguard_detour_stop_when_disabled() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let node = json!({"type":"shadowsocks","tag":"entry","server":"127.0.0.1","server_port":listener.local_addr().unwrap().port(),"method":"aes-256-gcm","password":"test-secret"});
+    let mut cfg = json!({"outbounds":[node,{"type":"selector","tag":"main","outbounds":["entry"]}],"route":{"final":"main"}});
+    let mut p = profile::parse(&serde_json::to_vec(&cfg).unwrap()).unwrap();
+    let target = "127.0.0.1:9876".parse().unwrap();
+    let status = preview(&mut p, target, "app.test", "tcp").await.unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&status).unwrap()["path"],
+        json!(["entry"])
+    );
+    let exit = Exit::open(
+        &mut p,
+        routes::Split::new(false, vec![]).unwrap(),
+        "profile",
+    )
+    .await
+    .unwrap();
+    let path = exit
+        .path(exit.destination(target, "tcp", "").unwrap())
+        .unwrap();
+    exit.open_tcp(&path, target, "app.test").await.unwrap();
+    let (_send, rx) = mpsc::channel(2);
+    let (back, _recv) = mpsc::channel(2);
+    p.detour_index = Some(1);
+    let bridge = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    p.port = 9876;
+    let cancel = async {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        p.plan.change("/rules/node/0/false").unwrap();
+    };
+    let (a, b, _) = timeout(
+        Duration::from_secs(3),
+        Box::pin(async {
+            tokio::join!(
+                Box::pin(detour(&p, bridge)),
+                Box::pin(exit.udp(target, rx, back)),
+                cancel
+            )
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(a.unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+    assert_eq!(b.unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+    cfg["outbounds"][0]["detour"] = json!("main");
+    assert!(profile::parse(&serde_json::to_vec(&cfg).unwrap()).is_err());
 }

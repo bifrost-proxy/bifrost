@@ -13,6 +13,11 @@ enum Action {
     Disconnect,
     Reconnect,
     Setup,
+    RefreshRules,
+    TestGroups,
+    SelectMember { group: usize, member: usize },
+    SetRule { index: usize, enabled: bool },
+    SetNode { index: usize, enabled: bool },
 }
 
 /// A local WebUI can manage the invoking user's profiles, but cannot supply
@@ -21,6 +26,20 @@ pub async fn toolbox(root: PathBuf, input: Value) -> io::Result<Value> {
     let dir = root.join("vpn");
     let action: Action = serde_json::from_value(input)?;
     profile::prepare(&dir)?;
+    let rules = match action {
+        Action::RefreshRules => Some(crate::RulesAction::Refresh),
+        Action::TestGroups => Some(crate::RulesAction::Test),
+        Action::SetRule { index, enabled } => Some(crate::RulesAction::Rule { index, enabled }),
+        Action::SetNode { index, enabled } => Some(crate::RulesAction::Node { index, enabled }),
+        Action::SelectMember { group, member } => {
+            Some(crate::RulesAction::Select { group, member })
+        }
+        _ => None,
+    };
+    if let Some(action) = rules {
+        let raw = crate::control::request(&dir, Command::Rules { action }).await?;
+        return Ok(serde_json::from_str(&raw)?);
+    }
     let (path, data) = match action {
         Action::State => ("/state".into(), vec![]),
         Action::Import { name, content } => {
@@ -52,6 +71,7 @@ pub async fn toolbox(root: PathBuf, input: Value) -> io::Result<Value> {
         Action::Disconnect => ("/disconnect".into(), vec![]),
         Action::Reconnect => ("/reconnect".into(), vec![]),
         Action::Setup => ("/setup".into(), vec![]),
+        _ => unreachable!(),
     };
     let response = cli::dispatch(&dir, path, data, true).await?;
     Ok(serde_json::from_str(&response)?)

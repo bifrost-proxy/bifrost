@@ -140,6 +140,25 @@ bifrost vpn disconnect
 - 旧网关无法下发完全互通授权。旧客户端及 sing-box 仍按原有接收配置工作。仅支持 IPv4 Echo 请求和匹配的应答，不转发广播或组播。仅监听回环的服务无法直接访问。
 - 如需自动启动，可将已验证的前台连接命令交给 macOS 的 launchd、Windows 任务计划程序或 Linux 的 systemd。使用受保护的可执行文件及同一服务账号和数据目录，避免重复启动。Bifrost 不会自动安装启动项。
 
+### 在线刷新规则与切换节点
+
+在工具箱的 VPN 客户端中打开当前会话，点击「立即刷新」。也可以在另一个终端操作。先用 `status` 确认当前索引，以下数字仅作示例。
+
+```bash
+bifrost vpn rules status
+bifrost vpn rules refresh
+bifrost vpn rules rule 0 false
+bifrost vpn rules rule 0 true
+bifrost vpn rules node 1 false
+bifrost vpn rules node 1 true
+bifrost vpn rules select 2 1
+bifrost vpn rules test
+```
+
+`refresh` 提交刷新请求。查看 `status` 中的 `pending`、`loading`、`failed` 和 `applied` 确认结果。首次连接加载一次，之后每 900 秒刷新。重连、启停规则或协议节点、切换出口也会触发刷新。停用订阅所需的节点可能导致刷新失败，此时保留上一次完整规则。仅导入文件或打开页面不会下载订阅。
+
+`rule` 和 `node` 的开关只影响这次会话。停用规则会改变后续选路，停用节点还会中断经过它的连接。拒绝规则和私网入站权限不能通过这些命令关闭。纯私网模式没有公网规则刷新面板。`select` 的两个参数分别是选择组和成员的出站索引。`test` 会立即对自动组测速。要经 A 转发到 B，在 B 出站设置 `"detour": "A"` 并将流量路由到 B。
+
 ## 全局参数
 
 ```txt

@@ -250,7 +250,7 @@ pub async fn session<L: Link>(
         bridge.connect(client.local_addr()?).await?;
         return tokio::select! {
             r=exchange(p,options,dev,tx,client)=>r,
-            r=crate::internet::detour(p,bridge)=>r
+            r=Box::pin(crate::internet::detour(p,bridge))=>r
         };
     }
     exchange(p, options, dev, tx, udp(p, retry).await?).await

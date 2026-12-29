@@ -12,12 +12,18 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 pub(super) struct Stream<T = ProxyStream> {
     inner: T,
+    reservation: crate::SelectionFeedback,
     meter: Option<Meter>,
 }
 impl<T> Stream<T> {
+    pub(super) fn track(mut self, feedback: crate::SelectionFeedback) -> Self {
+        self.reservation = feedback;
+        self
+    }
     pub(super) fn new(inner: T, peer: Option<&Peer>, host: &str, port: u16) -> Self {
         Self {
             inner,
+            reservation: None,
             meter: peer.map(|p| p.flow(host, bifrost_admin::usage::Transport::Tcp(port))),
         }
     }

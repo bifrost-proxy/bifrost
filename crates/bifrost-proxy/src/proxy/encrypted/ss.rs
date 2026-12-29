@@ -166,8 +166,8 @@ pub(crate) fn config(
 }
 
 #[derive(Debug)]
-pub(crate) struct ClientStream {
-    inner: CryptoStream<TcpStream>,
+pub(crate) struct ClientStream<T = TcpStream> {
+    inner: CryptoStream<T>,
     check_request_salt: bool,
     write_limit: usize,
 }
@@ -178,7 +178,7 @@ impl ClientStream {
     }
 }
 
-impl AsyncRead for ClientStream {
+impl<T: AsyncRead + AsyncWrite + Unpin> AsyncRead for ClientStream<T> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
@@ -201,7 +201,7 @@ impl AsyncRead for ClientStream {
     }
 }
 
-impl AsyncWrite for ClientStream {
+impl<T: AsyncRead + AsyncWrite + Unpin> AsyncWrite for ClientStream<T> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
@@ -235,7 +235,18 @@ pub(crate) async fn client(
     host: &str,
     port: u16,
 ) -> io::Result<ClientStream> {
-    let config = config(stream.peer_addr()?, method, password)?;
+    let server = stream.peer_addr()?;
+    client_over(stream, server, method, password, host, port).await
+}
+pub(crate) async fn client_over<T: AsyncRead + AsyncWrite + Unpin>(
+    stream: T,
+    server: SocketAddr,
+    method: &str,
+    password: &str,
+    host: &str,
+    port: u16,
+) -> io::Result<ClientStream<T>> {
+    let config = config(server, method, password)?;
     let addr = target(host, port)?;
     let is_2022 = config.method().is_aead_2022();
     let mut request = BytesMut::with_capacity(addr.serialized_len() + 2);
@@ -302,7 +313,12 @@ pub(crate) async fn associate(
         .map_err(|_| io::Error::other("Invalid Shadowsocks server"))?;
     let cfg = config(endpoint, method, password)?;
     let dest = target(host, port)?;
-    let socket = connected_udp(server).await?;
+    let pipe = crate::vpn_egress::circuit::Pipe::current();
+    let socket = if pipe.is_none() {
+        Some(connected_udp(server).await?)
+    } else {
+        None
+    };
     let mut control = UdpSocketControlData::default();
     control.client_session_id = rand::random();
     if !cfg.identity_keys().is_empty() {
@@ -316,11 +332,11 @@ pub(crate) async fn associate(
                 let Some(payload) = input else { return Ok(()) };
                 packet.clear();
                 encrypt_client_payload(&CLIENT, cfg.method(), cfg.key(), &dest, &control, cfg.identity_keys(), &payload, &mut packet);
-                socket.send(&packet).await?;
+                if let Some(pipe)=&pipe {pipe.send(&packet).await?}else{socket.as_ref().unwrap().send(&packet).await?;}
                 flow.sent(payload.len());
                 control.packet_id += 1;
             }
-            n = socket.recv(&mut buf) => {
+            n = async {match &pipe {Some(p)=>p.receive(&mut buf).await,None=>socket.as_ref().unwrap().recv(&mut buf).await}} => {
                 let Some((len, src, _)) = decode(&CLIENT, &cfg, &mut buf[..n?], Some(&control)) else {
                     continue;
                 };

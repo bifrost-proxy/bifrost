@@ -14,8 +14,10 @@ mod directory;
 mod gateway;
 mod internet;
 mod packets;
+mod paths;
 mod policy;
 mod profile;
+mod refresh;
 mod routes;
 mod startup;
 #[cfg(test)]
@@ -102,6 +104,11 @@ pub enum Command {
         #[arg(long,default_value="tcp",value_parser=["udp","tcp"])]
         network: String,
     },
+    /// Inspect, refresh, or change a numbered rule or outbound in this running session
+    Rules {
+        #[command(subcommand)]
+        action: RulesAction,
+    },
     /// Print local tunnel state
     Status,
     /// List peers observed through authorized service records, private DNS and traffic
@@ -116,6 +123,30 @@ pub enum Command {
     Disconnect,
 }
 
+#[derive(Subcommand)]
+pub enum RulesAction {
+    Status,
+    Refresh,
+    /// Toggle a routing rule by its session index (see rules status)
+    Rule {
+        index: usize,
+        #[arg(action=clap::ArgAction::Set)]
+        enabled: bool,
+    },
+    /// Toggle an encrypted outbound for new traffic
+    Node {
+        index: usize,
+        #[arg(action=clap::ArgAction::Set)]
+        enabled: bool,
+    },
+    /// Select a member by group and outbound indices
+    Select {
+        group: usize,
+        member: usize,
+    },
+    /// Run an immediate group test
+    Test,
+}
 #[derive(Args)]
 pub struct Settings {
     profile: String,
@@ -202,7 +233,13 @@ pub fn run_scoped(cmd: Command, root: PathBuf, system: bool) -> io::Result<()> {
     Ok(())
 }
 
-async fn execute(cmd: Command, dir: &Path) -> io::Result<String> {
+fn execute(
+    cmd: Command,
+    dir: &Path,
+) -> std::pin::Pin<Box<impl std::future::Future<Output = io::Result<String>> + '_>> {
+    Box::pin(execute_inner(cmd, dir))
+}
+async fn execute_inner(cmd: Command, dir: &Path) -> io::Result<String> {
     use Command::*;
     match cmd {
         Manage => control::manager::run(dir, false).await,
