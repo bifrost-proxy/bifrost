@@ -7,10 +7,10 @@ use core_foundation::string::CFString;
 use serde_json::{json, Value};
 
 use crate::computer::macos::{
-    _AXUIElementGetWindow, ax_bounds, ax_copy_attr, ax_perform_str_action_rc, ax_set_bool_attr_rc,
-    ax_string_attr, require_accessibility, AXUIElementCreateApplication, AXUIElementRef,
-    AXUIElementSetAttributeValue, AXValueCreate, CGPoint, CGSize, MacOsComputerBackend,
-    K_AX_VALUE_CGPOINT_TYPE, K_AX_VALUE_CGSIZE_TYPE,
+    _AXUIElementGetWindow, ax_bool_attr, ax_bounds, ax_copy_attr, ax_perform_str_action_rc,
+    ax_set_bool_attr_rc, ax_string_attr, require_accessibility, AXUIElementCreateApplication,
+    AXUIElementRef, AXUIElementSetAttributeValue, AXValueCreate, CGPoint, CGSize,
+    MacOsComputerBackend, K_AX_VALUE_CGPOINT_TYPE, K_AX_VALUE_CGSIZE_TYPE,
 };
 use crate::computer::macos_objc;
 use crate::computer::macos_overlay::activate_open_command_args;
@@ -181,6 +181,24 @@ pub(crate) fn manage_window_with_action_macos(
     };
 
     let mut warnings: Vec<String> = Vec::new();
+    let mut unminimized = false;
+    let was_minimized = ax_bool_attr(win_ref, "AXMinimized").unwrap_or(false);
+    if should_unminimize_before_manage(
+        was_minimized,
+        focus,
+        x.is_some() || y.is_some() || width.is_some() || height.is_some(),
+        action,
+    ) {
+        let unmin_rc = ax_set_bool_attr_rc(win_ref, "AXMinimized", false);
+        if unmin_rc == 0 {
+            unminimized = wait_for_window_unminimize(
+                &mut || ax_bool_attr(win_ref, "AXMinimized"),
+                &mut std::thread::sleep,
+            );
+        } else {
+            warnings.push(format!("AXMinimized(false) failed (AXError={unmin_rc})"));
+        }
+    }
     let mut focus_applied = false;
     if focus {
         let app_activated = macos_objc::activate_running_application_by_pid(target_pid);
@@ -267,6 +285,7 @@ pub(crate) fn manage_window_with_action_macos(
             window_id: resolved_wid.or(window_id),
             pid: target_pid,
             focused: focus_applied,
+            unminimized,
             action,
             requested_pos,
             requested_size,
@@ -321,8 +340,15 @@ fn set_ax_size(win_ref: AXUIElementRef, w: f64, h: f64) -> i32 {
 
 const WINDOW_MOVE_TOLERANCE_PX: f64 = 20.0;
 const WINDOW_SIZE_TOLERANCE_PX: f64 = 10.0;
-const SIZE_SETTLE_POLL_STEP: Duration = Duration::from_millis(10);
-const SIZE_SETTLE_MAX_POLLS: usize = 8; // bounded 80ms ceiling between AXSize and AXPosition
+/// 60Hz frame-aware poll step (>16.67ms) so consecutive reads cross display frame boundaries
+/// instead of mistaking two samples within the same animation frame for a settled/clamped size.
+const SIZE_SETTLE_POLL_STEP: Duration = Duration::from_millis(20);
+/// Continuous stability window required before declaring a non-target size clamped (~3.6 frames at 60Hz).
+const SIZE_SETTLE_STABLE_DURATION: Duration = Duration::from_millis(60);
+/// Bounded 240ms ceiling between `AXSize` and `AXPosition` for AppKit animated resizes.
+const SIZE_SETTLE_MAX_POLLS: usize = 12;
+const UNMINIMIZE_SETTLE_POLL_STEP: Duration = Duration::from_millis(20);
+const UNMINIMIZE_SETTLE_MAX_POLLS: usize = 10; // bounded 200ms wait for Dock restore
 
 pub(crate) struct WindowGeometryReconcile {
     pub bounds: Option<crate::ax::AxRect>,
@@ -400,6 +426,7 @@ struct WindowManageMeta<'a> {
     window_id: Option<u64>,
     pid: u32,
     focused: bool,
+    unminimized: bool,
     action: Option<&'a str>,
     requested_pos: Option<(f64, f64)>,
     requested_size: Option<(f64, f64)>,
@@ -422,17 +449,20 @@ fn finalize_ax_window_manage(
         meta.pid,
         title,
         meta.focused,
+        meta.unminimized,
         meta.action,
         reconciled,
         warnings,
     )
 }
 
-fn build_window_manage_response(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_window_manage_response(
     window_id: Option<u64>,
     pid: u32,
     title: Option<String>,
     focused: bool,
+    unminimized: bool,
     action: Option<&str>,
     reconciled: WindowGeometryReconcile,
     mut warnings: Vec<String>,
@@ -446,6 +476,9 @@ fn build_window_manage_response(
         "action": action,
         "bounds": reconciled.bounds,
     });
+    if unminimized {
+        win_obj["unminimized"] = json!(true);
+    }
     if let Some(m) = reconciled.moved {
         win_obj["moved"] = json!(m);
     }
@@ -456,6 +489,31 @@ fn build_window_manage_response(
         win_obj["warnings"] = json!(warnings);
     }
     json!({ "window": win_obj })
+}
+
+pub(crate) fn should_unminimize_before_manage(
+    was_minimized: bool,
+    focus: bool,
+    has_geometry: bool,
+    action: Option<&str>,
+) -> bool {
+    if !was_minimized || matches!(action, Some("minimize" | "close")) {
+        return false;
+    }
+    focus || has_geometry || matches!(action, Some("unminimize" | "restore" | "fullscreen"))
+}
+
+pub(crate) fn wait_for_window_unminimize(
+    read_minimized: &mut impl FnMut() -> Option<bool>,
+    sleep: &mut impl FnMut(Duration),
+) -> bool {
+    for _ in 0..UNMINIMIZE_SETTLE_MAX_POLLS {
+        if read_minimized() == Some(false) {
+            return true;
+        }
+        sleep(UNMINIMIZE_SETTLE_POLL_STEP);
+    }
+    read_minimized() != Some(true)
 }
 
 /// Polls `read_bounds` with bounded short steps after `AXSize` so AppKit commits the resized
@@ -474,6 +532,7 @@ pub(crate) fn wait_for_window_size_settle(
         }
     }
     let mut last_changed: Option<(f64, f64)> = None;
+    let mut stable_elapsed = Duration::ZERO;
     let mut latest = None;
     for _ in 0..SIZE_SETTLE_MAX_POLLS {
         sleep(SIZE_SETTLE_POLL_STEP);
@@ -481,6 +540,7 @@ pub(crate) fn wait_for_window_size_settle(
             break;
         };
         latest = Some(cur.clone());
+        // Target reached -> exit immediately without waiting out stability window.
         if window_size_mismatch(target_w, target_h, Some(&cur)).is_none() {
             break;
         }
@@ -490,10 +550,18 @@ pub(crate) fn wait_for_window_size_settle(
             if changed_from_before {
                 if let Some((lw, lh)) = last_changed {
                     if (cur.width - lw).abs() < 1.0 && (cur.height - lh).abs() < 1.0 {
-                        break;
+                        stable_elapsed += SIZE_SETTLE_POLL_STEP;
+                        if stable_elapsed >= SIZE_SETTLE_STABLE_DURATION {
+                            break;
+                        }
+                    } else {
+                        last_changed = Some((cur.width, cur.height));
+                        stable_elapsed = Duration::ZERO;
                     }
+                } else {
+                    last_changed = Some((cur.width, cur.height));
+                    stable_elapsed = Duration::ZERO;
                 }
-                last_changed = Some((cur.width, cur.height));
             }
         }
     }
@@ -803,7 +871,7 @@ mod window_move_tests {
         .unwrap();
         assert_eq!(
             *order.borrow(),
-            vec!["size:560x360", "sleep:10ms", "sleep:10ms", "pos:180,140"]
+            vec!["size:560x360", "sleep:20ms", "sleep:20ms", "pos:180,140"]
         );
         assert!(apply_window_geometry_with(
             None,
@@ -869,7 +937,7 @@ mod window_move_tests {
         );
         assert_eq!(
             *retry_steps.borrow(),
-            vec!["sleep:30", "size", "sleep:10", "pos"]
+            vec!["sleep:30", "size", "sleep:20", "pos"]
         );
         assert_eq!(retried_res.moved, Some(true));
         assert_eq!(retried_res.resized, Some(true));
@@ -900,6 +968,7 @@ mod window_move_tests {
             1234,
             Some("TextEdit".into()),
             true,
+            false,
             None,
             failed,
             vec![],
@@ -912,6 +981,7 @@ mod window_move_tests {
             WindowManageMeta {
                 window_id: Some(42),
                 pid: 1234,
+                unminimized: false,
                 focused: false,
                 action: None,
                 requested_pos: None,
@@ -958,10 +1028,10 @@ mod window_move_tests {
             &mut || Some(clamped_min.clone()),
             &mut |_| clamp_sleeps += 1,
         );
-        assert_eq!(clamp_sleeps, 2);
+        assert_eq!(clamp_sleeps, 4);
         assert_eq!(settled_clamp, Some(clamped_min));
 
-        // 3. Window refuses to resize at all: strictly bounded by SIZE_SETTLE_MAX_POLLS (80ms).
+        // 3. Window refuses to resize at all: strictly bounded by SIZE_SETTLE_MAX_POLLS (240ms).
         let mut max_sleeps = 0usize;
         let settled_stuck = wait_for_window_size_settle(
             Some(&initial),

@@ -149,6 +149,8 @@ pub struct ComputerUseConfig {
     pub enable_escape_abort: bool,
     /// Abort active foreground takeover when sustained physical mouse movement is detected (opt-in; default false).
     pub abort_on_mouse_takeover: bool,
+    /// Block and redact private/incognito/InPrivate browser windows by default.
+    pub block_private_browser_windows: bool,
 }
 
 impl Default for ComputerUseConfig {
@@ -168,6 +170,7 @@ impl Default for ComputerUseConfig {
             approval_wait_timeout_ms: 0,
             enable_escape_abort: true,
             abort_on_mouse_takeover: false,
+            block_private_browser_windows: true,
         }
     }
 }
@@ -221,6 +224,8 @@ pub struct BrowserUseConfig {
     pub download_dir: Option<String>,
     /// Optional launch headless flag (defaults to false so users can visually supervise).
     pub headless: bool,
+    /// Maximum control actions allowed per 60-second sliding window (0 = unlimited).
+    pub max_actions_per_minute: u32,
 }
 
 impl Default for BrowserUseConfig {
@@ -236,6 +241,7 @@ impl Default for BrowserUseConfig {
             origin_policies: Vec::new(),
             download_dir: None,
             headless: false,
+            max_actions_per_minute: 120,
         }
     }
 }
@@ -376,6 +382,7 @@ mod tests {
                 y: 0.0,
                 width: 400.0,
                 height: 300.0,
+                minimized: None,
             };
             assert!(
                 crate::computer::macos_capture::is_window_blocked(&cfg, &win),

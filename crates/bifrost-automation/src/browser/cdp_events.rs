@@ -47,8 +47,11 @@ pub struct NetworkResponseEvent {
 #[derive(Debug, Clone, PartialEq)]
 pub struct OopifSessionInfo {
     pub session_id: String,
+    pub parent_target_id: Option<String>,
     pub offset_x: f64,
     pub offset_y: f64,
+    pub width: f64,
+    pub height: f64,
 }
 
 #[derive(Debug, Default)]
@@ -63,6 +66,8 @@ pub(crate) struct CdpEventStore {
     pub(crate) network_failed: VecDeque<(String, String)>,
     pub(crate) load_event_seq: u64,
     pub(crate) page_load_seq: u64,
+    pub(crate) target_crashed: bool,
+    pub(crate) target_crash_reason: Option<String>,
     pub(crate) network_tx: Option<tokio::sync::broadcast::Sender<NetworkResponseEvent>>,
 }
 
@@ -307,6 +312,32 @@ impl CdpEventStore {
             }
             "Page.domContentEventFired" => {
                 self.load_event_seq = self.load_event_seq.saturating_add(1);
+            }
+            "Inspector.targetCrashed" | "Target.targetCrashed" => {
+                self.target_crashed = true;
+                let status = params
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                let code = params.get("errorCode").and_then(Value::as_i64);
+                let reason = match (status, code) {
+                    (Some(st), Some(c)) => format!("target crashed ({st}, code={c})"),
+                    (Some(st), None) => format!("target crashed ({st})"),
+                    (None, Some(c)) => format!("target crashed (code={c})"),
+                    (None, None) => "target crashed".to_string(),
+                };
+                self.target_crash_reason = Some(reason);
+            }
+            "Inspector.detached" => {
+                let reason = params
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let lower = reason.to_ascii_lowercase();
+                if lower.contains("crash") || lower.contains("target_closed") {
+                    self.target_crashed = true;
+                    self.target_crash_reason = Some(format!("target crashed ({reason})"));
+                }
             }
             _ => {}
         }

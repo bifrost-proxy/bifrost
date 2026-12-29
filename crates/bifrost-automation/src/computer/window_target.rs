@@ -256,6 +256,7 @@ mod tests {
             y: 20.,
             width: 100.,
             height: 90.,
+            minimized: None,
         };
         let windows = [
             WindowSummary {

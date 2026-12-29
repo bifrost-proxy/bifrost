@@ -63,6 +63,7 @@ fn execute_helper_capture_request(
         enabled: true,
         allowed_apps: Vec::new(),
         blocked_apps: merged_blocked_apps.clone(),
+        block_private_browser_windows: cfg.block_private_browser_windows,
         ..ComputerUseConfig::default()
     };
 
@@ -133,7 +134,7 @@ fn execute_helper_capture_request(
     Ok(shot)
 }
 
-pub(super) fn handle_helper_rpc_request(
+pub(crate) fn handle_helper_rpc_request(
     req: HelperRpcRequest,
     expected_token: &str,
     state: &Arc<Mutex<HelperRuntimeState>>,
@@ -276,6 +277,7 @@ pub(super) fn handle_helper_rpc_request(
         }
         "overlay.hide" => {
             macos_sck::invalidate_warm_stream();
+            macos_objc::disarm_foreground_mouse_takeover_window();
             let mut guard = state.lock();
             guard.hide();
             HelperRpcResponse::ok(json!({ "visible": false }))
@@ -353,6 +355,7 @@ pub(super) fn handle_helper_rpc_request(
                 .get("config")
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
                 .unwrap_or_else(|| AutomationConfig::load(data_dir).unwrap_or_default());
+            macos_objc::sync_mouse_takeover_policy(cfg.computer_use.abort_on_mouse_takeover);
 
             let windows = if matches!(op, "status" | "abort" | "apps" | "windows") {
                 Vec::new()
@@ -456,12 +459,20 @@ pub(super) fn handle_helper_rpc_request(
             state.lock().dragging = false;
             HelperRpcResponse::ok(json!({"released":true}))
         }
-        "abort.poll" => HelperRpcResponse::ok(json!({
-            "aborted": abort.is_aborted(),
-            "status": abort.status(),
-        })),
+        "abort.poll" => {
+            if let Ok(disk_cfg) = AutomationConfig::load(data_dir) {
+                macos_objc::sync_mouse_takeover_policy(
+                    disk_cfg.computer_use.abort_on_mouse_takeover,
+                );
+            }
+            HelperRpcResponse::ok(json!({
+                "aborted": abort.is_aborted(),
+                "status": abort.status(),
+                "abort_on_mouse_takeover": macos_objc::mouse_takeover_policy_enabled(),
+            }))
+        }
         "abort.reset" => {
-            macos_objc::reset_mouse_takeover_tracker();
+            macos_objc::disarm_foreground_mouse_takeover_window();
             computer.reset_abort();
             HelperRpcResponse::ok(json!({
                 "aborted": false,

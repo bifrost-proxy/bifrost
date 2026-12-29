@@ -5,7 +5,11 @@ use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::net::TcpStream;
-use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{
+    connect_async_with_config,
+    tungstenite::{protocol::WebSocketConfig, Message},
+    MaybeTlsStream, WebSocketStream,
+};
 
 use crate::ax::AxRect;
 pub use crate::browser::cdp_actions::parse_cdp_ax_tree;
@@ -26,6 +30,32 @@ use crate::keymap::KeyChord;
 const DEFAULT_NAVIGATE_TIMEOUT_MS: u64 = 15_000;
 const MIN_NAVIGATE_TIMEOUT_MS: u64 = 500;
 const MAX_NAVIGATE_TIMEOUT_MS: u64 = 60_000;
+/// Raised WebSocket limits so large flat-document `Accessibility.getFullAXTree` frames
+/// (often 25-45 MiB on changelog/spec pages) do not abort at tungstenite's 16 MiB default.
+pub const CDP_WS_MAX_MESSAGE_SIZE: usize = 128 * 1024 * 1024;
+pub const CDP_WS_MAX_FRAME_SIZE: usize = 128 * 1024 * 1024;
+
+pub(crate) fn cdp_websocket_config() -> WebSocketConfig {
+    let mut cfg = WebSocketConfig::default();
+    cfg.max_message_size = Some(CDP_WS_MAX_MESSAGE_SIZE);
+    cfg.max_frame_size = Some(CDP_WS_MAX_FRAME_SIZE);
+    cfg
+}
+
+pub(crate) fn target_crashed_error(method: &str, reason: Option<&str>) -> AutomationError {
+    let detail = reason
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("renderer process crashed");
+    AutomationError::coded(
+        "TARGET_CRASHED",
+        "browser_cdp",
+        format!("browser tab target crashed during '{method}': {detail}"),
+        "The browser tab renderer crashed. Reload the tab (`browser reload`), navigate to another URL, or close and open a new tab (`browser close-tab` + `browser open-tab`).",
+        false,
+        Some(json!({ "method": method, "reason": detail })),
+    )
+}
 
 pub(crate) fn cdp_editing_commands(chord: &KeyChord) -> Option<&'static [&'static str]> {
     if chord.modifiers.alt || (chord.modifiers.meta == chord.modifiers.ctrl) {
@@ -62,6 +92,7 @@ pub struct CdpSession {
     transport: CdpTransport,
     next_id: u64,
     session_id: Option<String>,
+    attached_target_id: Option<String>,
     domains_enabled: bool,
     enabled_domains: HashSet<String>,
     transport_broken: bool,
@@ -76,16 +107,18 @@ pub struct CdpSession {
 
 impl CdpSession {
     pub async fn connect(ws_url: &str) -> Result<Self> {
-        let (ws, _) = tokio::time::timeout(Duration::from_secs(5), connect_async(ws_url))
-            .await
-            .map_err(|_| AutomationError::BrowserCdp(format!("CDP connect timeout ({ws_url})")))?
-            .map_err(|e| {
-                AutomationError::BrowserCdp(format!("CDP connect failed ({ws_url}): {e}"))
-            })?;
+        let (ws, _) = tokio::time::timeout(
+            Duration::from_secs(5),
+            connect_async_with_config(ws_url, Some(cdp_websocket_config()), false),
+        )
+        .await
+        .map_err(|_| AutomationError::BrowserCdp(format!("CDP connect timeout ({ws_url})")))?
+        .map_err(|e| AutomationError::BrowserCdp(format!("CDP connect failed ({ws_url}): {e}")))?;
         Ok(Self {
             transport: CdpTransport::WebSocket(Box::new(ws)),
             next_id: 1,
             session_id: None,
+            attached_target_id: None,
             domains_enabled: false,
             enabled_domains: HashSet::new(),
             transport_broken: false,
@@ -108,6 +141,7 @@ impl CdpSession {
             transport: CdpTransport::Extension { client, tab_id },
             next_id: 1,
             session_id: None,
+            attached_target_id: None,
             domains_enabled: false,
             enabled_domains: HashSet::new(),
             transport_broken: false,
@@ -151,6 +185,10 @@ impl CdpSession {
 
     pub fn is_broken(&self) -> bool {
         self.transport_broken
+    }
+
+    pub fn is_target_crashed(&self) -> bool {
+        self.events.target_crashed
     }
 
     pub fn record_cdp_event(&mut self, method: &str, params: &Value) {
@@ -249,7 +287,15 @@ impl CdpSession {
         if self.domains_enabled || !self.event_stream_supported {
             return Ok(());
         }
-        for domain in ["Page", "Runtime", "DOM", "Accessibility", "Log", "Network"] {
+        for domain in [
+            "Inspector",
+            "Page",
+            "Runtime",
+            "DOM",
+            "Accessibility",
+            "Log",
+            "Network",
+        ] {
             self.ensure_domain_enabled(domain).await?;
         }
         self.domains_enabled = true;
@@ -290,11 +336,19 @@ impl CdpSession {
         let Self {
             transport,
             session_id,
+            attached_target_id,
             transport_broken,
             event_stream_supported,
             events,
             ..
         } = self;
+        if events.target_crashed {
+            *transport_broken = true;
+            return Err(target_crashed_error(
+                "drain_events",
+                events.target_crash_reason.as_deref(),
+            ));
+        }
         let ws = match transport {
             CdpTransport::Extension { client, tab_id } => {
                 let val = match client
@@ -327,6 +381,13 @@ impl CdpSession {
                             count += 1;
                         }
                     }
+                }
+                if events.target_crashed {
+                    *transport_broken = true;
+                    return Err(target_crashed_error(
+                        "drain_events",
+                        events.target_crash_reason.as_deref(),
+                    ));
                 }
                 return Ok(count);
             }
@@ -375,8 +436,20 @@ impl CdpSession {
                 _ => continue,
             };
             if let Ok(parsed) = serde_json::from_str::<Value>(&text) {
-                if record_if_event(events, session_id.as_deref(), &parsed) {
+                if record_if_event(
+                    events,
+                    session_id.as_deref(),
+                    attached_target_id.as_deref(),
+                    &parsed,
+                ) {
                     count += 1;
+                    if events.target_crashed {
+                        *transport_broken = true;
+                        return Err(target_crashed_error(
+                            "drain_events",
+                            events.target_crash_reason.as_deref(),
+                        ));
+                    }
                 }
             }
         }
@@ -441,10 +514,18 @@ impl CdpSession {
             transport,
             next_id,
             session_id: attached_sid,
+            attached_target_id,
             transport_broken,
             events,
             ..
         } = self;
+        if events.target_crashed {
+            *transport_broken = true;
+            return Err(target_crashed_error(
+                method,
+                events.target_crash_reason.as_deref(),
+            ));
+        }
 
         match transport {
             CdpTransport::Extension { client, tab_id } => {
@@ -484,6 +565,16 @@ impl CdpSession {
                         Ok(if val.is_null() { json!({}) } else { val })
                     }
                     Err(err) => {
+                        let lower = err.to_string().to_ascii_lowercase();
+                        if lower.contains("target crashed")
+                            || lower.contains("tab crashed")
+                            || lower.contains("renderer crashed")
+                        {
+                            events.target_crashed = true;
+                            events.target_crash_reason = Some(err.to_string());
+                            *transport_broken = true;
+                            return Err(target_crashed_error(method, Some(&err.to_string())));
+                        }
                         if is_extension_session_broken_error(&err) {
                             *transport_broken = true;
                         }
@@ -510,6 +601,7 @@ impl CdpSession {
                 }
 
                 let target_sid = attached_sid.as_deref();
+                let our_target_id = attached_target_id.as_deref();
                 let fut = async {
                     while let Some(frame) = ws.next().await {
                         let msg = match frame {
@@ -541,6 +633,16 @@ impl CdpSession {
                         })?;
                         if parsed.get("id").and_then(Value::as_u64) == Some(id) {
                             if let Some(err) = parsed.get("error") {
+                                let err_str = err.to_string();
+                                let lower = err_str.to_ascii_lowercase();
+                                if lower.contains("target crashed")
+                                    || lower.contains("renderer crashed")
+                                {
+                                    events.target_crashed = true;
+                                    events.target_crash_reason = Some(err_str.clone());
+                                    *transport_broken = true;
+                                    return Err(target_crashed_error(method, Some(&err_str)));
+                                }
                                 return Err(AutomationError::BrowserCdp(format!(
                                     "CDP '{method}' error: {err}"
                                 )));
@@ -549,13 +651,27 @@ impl CdpSession {
                         }
                         // A modal dialog suspends the triggering input response.
                         // Yield to handle_dialog. The late reply has its own ID.
-                        if record_if_event(events, target_sid, &parsed)
-                            && parsed["method"] == "Page.javascriptDialogOpening"
-                        {
-                            match method {
-                                "Input.dispatchMouseEvent" | "Input.dispatchKeyEvent" => return Ok(json!({})),
-                                "Runtime.evaluate" | "Runtime.callFunctionOn" => return Err(AutomationError::BrowserCdp("JavaScript dialog opened; use handle_dialog before resuming".into())),
-                                _ => {}
+                        if record_if_event(events, target_sid, our_target_id, &parsed) {
+                            if events.target_crashed {
+                                *transport_broken = true;
+                                return Err(target_crashed_error(
+                                    method,
+                                    events.target_crash_reason.as_deref(),
+                                ));
+                            }
+                            if parsed["method"] == "Page.javascriptDialogOpening" {
+                                match method {
+                                    "Input.dispatchMouseEvent" | "Input.dispatchKeyEvent" => {
+                                        return Ok(json!({}))
+                                    }
+                                    "Runtime.evaluate" | "Runtime.callFunctionOn" => {
+                                        return Err(AutomationError::BrowserCdp(
+                                            "JavaScript dialog opened; use handle_dialog before resuming"
+                                                .into(),
+                                        ))
+                                    }
+                                    _ => {}
+                                }
                             }
                         }
                     }
@@ -649,6 +765,7 @@ impl CdpSession {
                 ))
             })?;
         self.session_id = Some(sid.to_string());
+        self.attached_target_id = Some(target_id.to_string());
         Ok(())
     }
 
@@ -962,8 +1079,37 @@ impl CdpSession {
         }
     }
 
-    pub(crate) async fn dispatch_dom_click_at_point(
+    pub(crate) async fn eval_js_in_session(
         &mut self,
+        oopif_session_id: Option<&str>,
+        expression: &str,
+    ) -> Result<Value> {
+        if oopif_session_id.is_none() {
+            return self.eval_js(expression).await;
+        }
+        let res = self
+            .send_scoped_command(
+                oopif_session_id,
+                "Runtime.evaluate",
+                json!({
+                    "expression": expression,
+                    "returnByValue": true,
+                    "awaitPromise": true
+                }),
+            )
+            .await?;
+        if let Some(exc) = res.get("exceptionDetails") {
+            return Err(crate::browser::cdp_observability::format_cdp_js_exception(
+                "JavaScript exception",
+                exc,
+            ));
+        }
+        Ok(res.pointer("/result/value").cloned().unwrap_or(Value::Null))
+    }
+
+    pub(crate) async fn probe_and_dom_click_at_point_in_session(
+        &mut self,
+        oopif_session_id: Option<&str>,
         x: f64,
         y: f64,
         button: MouseButton,
@@ -978,20 +1124,50 @@ impl CdpSession {
                 {DEEP_ELEMENT_FROM_POINT_JS}\
                 const found = deepElementFromPoint(document, {sx}, {sy});\
                 if (!found || !found.el) return {{ found: false, reason: 'no DOM element at coordinates' }};\
+                const tag = (found.el.tagName || '').toUpperCase();\
+                if (tag === 'IFRAME' || tag === 'FRAME') {{\
+                    let accessible = false;\
+                    try {{ accessible = Boolean(found.el.contentDocument); }} catch (_) {{ accessible = false; }}\
+                    if (!accessible) {{\
+                        return {{ found: false, cross_origin_iframe: true, reason: 'coordinate landed on cross-origin iframe' }};\
+                    }}\
+                }}\
                 return ({DOM_CLICK_ELEMENT_JS}).call(found.el, found.x, found.y, {btn_code}, {count});\
             }})()"
         );
-        let val = self.eval_js(&expr).await?;
-        if val.get("found").and_then(Value::as_bool) != Some(true) {
-            let reason = val
-                .get("reason")
-                .and_then(Value::as_str)
-                .unwrap_or("target element not found");
-            return Err(AutomationError::BrowserCdp(format!(
-                "tab is hidden (visibilityState='hidden') and DOM click fallback at ({sx}, {sy}) failed: {reason}"
-            )));
+        self.eval_js_in_session(oopif_session_id, &expr).await
+    }
+
+    pub(crate) async fn dispatch_dom_click_at_point(
+        &mut self,
+        x: f64,
+        y: f64,
+        button: MouseButton,
+        click_count: u32,
+    ) -> Result<Value> {
+        let sx = if x.is_finite() { x } else { 0.0 };
+        let sy = if y.is_finite() { y } else { 0.0 };
+        let val = self
+            .probe_and_dom_click_at_point_in_session(None, sx, sy, button, click_count)
+            .await?;
+        if val.get("found").and_then(Value::as_bool) == Some(true) {
+            return Ok(val);
         }
-        Ok(val)
+        if val.get("cross_origin_iframe").and_then(Value::as_bool) == Some(true) {
+            if let Some(oopif_val) = self
+                .dispatch_dom_click_in_oopif_at_point(sx, sy, button, click_count)
+                .await?
+            {
+                return Ok(oopif_val);
+            }
+        }
+        let reason = val
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("target element not found");
+        Err(AutomationError::BrowserCdp(format!(
+            "tab is hidden (visibilityState='hidden') and DOM click fallback at ({sx}, {sy}) failed: {reason}"
+        )))
     }
 
     pub async fn insert_text(&mut self, text: &str) -> Result<()> {
@@ -1210,6 +1386,7 @@ pub(crate) fn is_extension_session_broken_error(err: &AutomationError) -> bool {
 fn record_if_event(
     events: &mut CdpEventStore,
     attached_session_id: Option<&str>,
+    attached_target_id: Option<&str>,
     parsed: &Value,
 ) -> bool {
     if parsed.get("id").is_some() {
@@ -1228,6 +1405,16 @@ fn record_if_event(
     }
     let empty = Value::Null;
     let params = parsed.get("params").unwrap_or(&empty);
+    if method == "Target.targetCrashed" {
+        if let (Some(our_tid), Some(ev_tid)) = (
+            attached_target_id,
+            params.get("targetId").and_then(Value::as_str),
+        ) {
+            if our_tid != ev_tid {
+                return false;
+            }
+        }
+    }
     events.record(method, params);
     true
 }

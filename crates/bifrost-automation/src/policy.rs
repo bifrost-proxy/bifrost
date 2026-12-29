@@ -1,10 +1,10 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -88,40 +88,7 @@ pub fn enforce_high_risk_shortcut(cfg: &ComputerUseConfig, chord: &KeyChord) -> 
     Ok(())
 }
 
-/// Sliding-window per-minute rate limiter for Computer Use control actions.
-#[derive(Debug, Default)]
-pub struct ActionRateLimiter {
-    timestamps: Mutex<VecDeque<Instant>>,
-}
-
-impl ActionRateLimiter {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn check_and_record(&self, max_per_minute: u32) -> Result<()> {
-        if max_per_minute == 0 {
-            return Ok(());
-        }
-        let now = Instant::now();
-        let window = Duration::from_secs(60);
-        let mut guard = self.timestamps.lock();
-        while let Some(front) = guard.front() {
-            if now.duration_since(*front) >= window {
-                guard.pop_front();
-            } else {
-                break;
-            }
-        }
-        if guard.len() >= max_per_minute as usize {
-            return Err(AutomationError::PolicyDenied(format!(
-                "computer_use rate limit exceeded ({max_per_minute} control actions/minute)"
-            )));
-        }
-        guard.push_back(now);
-        Ok(())
-    }
-}
+pub use crate::rate_limit::ActionRateLimiter;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -486,6 +453,100 @@ pub fn enforce_app_policy(
     Ok(())
 }
 
+/// Returns `true` when the application name or bundle ID identifies a web browser.
+pub fn is_browser_app(app: Option<&str>, bundle_id: Option<&str>) -> bool {
+    let mut candidates = Vec::new();
+    if let Some(a) = app.map(str::trim).filter(|s| !s.is_empty()) {
+        candidates.push(a.to_ascii_lowercase());
+    }
+    if let Some(b) = bundle_id.map(str::trim).filter(|s| !s.is_empty()) {
+        candidates.push(b.to_ascii_lowercase());
+    }
+    candidates.iter().any(|c| {
+        matches!(
+            c.as_str(),
+            "google chrome"
+                | "google chrome canary"
+                | "google chrome beta"
+                | "google chrome dev"
+                | "chromium"
+                | "microsoft edge"
+                | "microsoft edge beta"
+                | "microsoft edge dev"
+                | "microsoft edge canary"
+                | "safari"
+                | "safari technology preview"
+                | "firefox"
+                | "firefox developer edition"
+                | "firefox nightly"
+                | "brave browser"
+                | "arc"
+                | "vivaldi"
+                | "opera"
+                | "zen"
+                | "zen browser"
+                | "orion"
+                | "dia"
+                | "comet"
+        ) || c.starts_with("com.google.chrome")
+            || c.starts_with("org.chromium.")
+            || c.starts_with("com.microsoft.edgemac")
+            || c.starts_with("com.apple.safari")
+            || c.starts_with("org.mozilla.firefox")
+            || c.starts_with("com.brave.browser")
+            || c.starts_with("company.thebrowser.")
+            || c.starts_with("com.vivaldi.vivaldi")
+            || c.starts_with("com.operasoftware.")
+            || c.starts_with("app.zen-browser.")
+    })
+}
+
+/// Returns `true` when a browser window title carries standard private/incognito markers
+/// across Chrome, Edge, Safari, Firefox, Brave, Arc, and localized CJK titles.
+pub fn is_private_browser_window_title(title: &str) -> bool {
+    let t = title.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let lower = t.to_ascii_lowercase();
+    lower.contains("incognito")
+        || lower.contains("inprivate")
+        || lower.contains("private browsing")
+        || lower.contains("private window")
+        || t.contains("无痕")
+        || t.contains("無痕")
+        || t.contains("隐私浏览")
+        || t.contains("隱私瀏覽")
+        || t.contains("私密浏览")
+        || t.contains("私密瀏覽")
+}
+
+/// Returns `true` when the given window belongs to a web browser in private/incognito mode.
+pub fn is_private_browser_window(
+    app: Option<&str>,
+    bundle_id: Option<&str>,
+    title: Option<&str>,
+) -> bool {
+    is_browser_app(app, bundle_id) && title.is_some_and(is_private_browser_window_title)
+}
+
+/// Blocks interaction or capture on private/incognito browser windows when
+/// `ComputerUseConfig::block_private_browser_windows` is enabled.
+pub fn enforce_window_privacy_policy(
+    cfg: &ComputerUseConfig,
+    app: Option<&str>,
+    bundle_id: Option<&str>,
+    title: Option<&str>,
+) -> Result<()> {
+    if cfg.block_private_browser_windows && is_private_browser_window(app, bundle_id, title) {
+        let label = app.or(bundle_id).unwrap_or("browser");
+        return Err(AutomationError::PolicyDenied(format!(
+            "private/incognito browser window for '{label}' is blocked by local computer_use.block_private_browser_windows policy"
+        )));
+    }
+    Ok(())
+}
+
 /// Evaluates whether navigating or interacting with `target_url` is permitted by
 /// `BrowserUseConfig.allowed_origins`.
 pub fn enforce_origin_policy(cfg: &BrowserUseConfig, target_url: &str) -> Result<()> {
@@ -529,8 +590,27 @@ pub fn enforce_origin_policy(cfg: &BrowserUseConfig, target_url: &str) -> Result
     Ok(())
 }
 
+fn normalize_origin_rule(rule: &str) -> String {
+    let trimmed = rule.trim();
+    if let Ok(parsed_rule) = Url::parse(trimmed) {
+        if matches!(parsed_rule.scheme(), "http" | "https")
+            && (parsed_rule.path().is_empty() || parsed_rule.path() == "/")
+            && parsed_rule.query().is_none()
+            && parsed_rule.fragment().is_none()
+            && parsed_rule.username().is_empty()
+            && parsed_rule.password().is_none()
+        {
+            return parsed_rule
+                .origin()
+                .ascii_serialization()
+                .to_ascii_lowercase();
+        }
+    }
+    trimmed.trim_end_matches('/').to_ascii_lowercase()
+}
+
 fn origin_rule_matches(rule: &str, parsed: &Url, origin: &str) -> bool {
-    let r = rule.trim().trim_end_matches('/').to_ascii_lowercase();
+    let r = normalize_origin_rule(rule);
     if r == "*" {
         return true;
     }

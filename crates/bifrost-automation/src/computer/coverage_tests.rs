@@ -14,9 +14,9 @@ use crate::policy::{AbortSwitch, AppApprovalStore, AutomationScope};
 
 use super::test_backend::MinimalBackend;
 
-pub(super) struct CovMockBackend {
+pub(crate) struct CovMockBackend {
     pub(super) calls: Mutex<Vec<String>>,
-    pub(super) windows: RwLock<Vec<WindowSummary>>,
+    pub(crate) windows: RwLock<Vec<WindowSummary>>,
     displays: RwLock<Vec<DisplayBounds>>,
     pub(crate) frontmost: RwLock<Option<AppSummary>>,
     ax_flags: RwLock<[bool; 4]>,
@@ -28,7 +28,7 @@ pub(super) struct CovMockBackend {
 }
 
 impl CovMockBackend {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             calls: Mutex::new(Vec::new()),
             windows: RwLock::new(vec![
@@ -42,6 +42,7 @@ impl CovMockBackend {
                     y: 0.0,
                     width: 600.0,
                     height: 500.0,
+                    minimized: None,
                 },
                 WindowSummary {
                     id: 20,
@@ -53,6 +54,7 @@ impl CovMockBackend {
                     y: 0.0,
                     width: 400.0,
                     height: 500.0,
+                    minimized: None,
                 },
             ]),
             displays: RwLock::new(vec![
@@ -821,6 +823,7 @@ fn click_set_value_actions_select_text_and_unknown_command_branches() {
             y: 0.0,
             width: 100.0,
             height: 100.0,
+            minimized: None,
         },
     );
     assert!(matches!(
@@ -1033,6 +1036,7 @@ fn p0_p1_launch_window_manage_displays_smart_coords_scroll_move_approvals_and_ad
         y: 900.0,
         width: 200.0,
         height: 200.0,
+        minimized: None,
     });
     assert!(matches!(
         ctrl(

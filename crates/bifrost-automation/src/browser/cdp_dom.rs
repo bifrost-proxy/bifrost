@@ -485,13 +485,14 @@ pub(crate) const ACTIONABILITY_FN_JS: &str = r#"function() {
 
   let offX = 0;
   let offY = 0;
+  let reachedTop = true;
   {
     let w = win;
     let d = 0;
     while (w && w.parent && w !== w.parent && d < 16) {
       let frame = null;
-      try { frame = w.frameElement; } catch (_) { break; }
-      if (!frame || typeof frame.getBoundingClientRect !== 'function') break;
+      try { frame = w.frameElement; } catch (_) { reachedTop = false; break; }
+      if (!frame || typeof frame.getBoundingClientRect !== 'function') { reachedTop = false; break; }
       const fr = frame.getBoundingClientRect();
       const fwin = frame.ownerDocument && frame.ownerDocument.defaultView;
       const cs = fwin && typeof fwin.getComputedStyle === 'function' ? fwin.getComputedStyle(frame) : null;
@@ -503,6 +504,9 @@ pub(crate) const ACTIONABILITY_FN_JS: &str = r#"function() {
       offY += fr.top + bt + pt;
       w = w.parent;
       d++;
+    }
+    if (w && w.parent && w !== w.parent) {
+      reachedTop = false;
     }
   }
 
@@ -517,6 +521,7 @@ pub(crate) const ACTIONABILITY_FN_JS: &str = r#"function() {
     cy: hitY,
     click_x: hitX + offX,
     click_y: hitY + offY,
+    reached_top: reachedTop,
     x,
     y,
     width: r.width,

@@ -239,6 +239,7 @@ where
     let event_buffers: Arc<Mutex<HashMap<i64, VecDeque<Value>>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let attached_tabs: Arc<Mutex<HashSet<i64>>> = Arc::new(Mutex::new(HashSet::new()));
+    let tab_leases: Arc<Mutex<HashMap<i64, HostTabLease>>> = Arc::new(Mutex::new(HashMap::new()));
     let stdout_lock: Arc<Mutex<W>> = Arc::new(Mutex::new(stdout));
     let next_req_id = Arc::new(AtomicU64::new(1));
 
@@ -369,6 +370,7 @@ where
                 let dialog_sensitive_c = pending_dialog_sensitive.clone();
                 let events_c = event_buffers.clone();
                 let attached_c = attached_tabs.clone();
+                let leases_c = tab_leases.clone();
                 let stdout_c = stdout_lock.clone();
                 let seq_c = next_req_id.clone();
                 let sid = session_id.clone();
@@ -428,8 +430,121 @@ where
                         }
                     }
 
+                    let caller_sid = extract_host_caller_session_id(&params);
+                    if op == "releaseTab" {
+                        let tab_id = params.get("tabId").and_then(Value::as_i64).unwrap_or(0);
+                        let reply = {
+                            let mut leases = leases_c.lock();
+                            if let Some(existing) = leases.get(&tab_id) {
+                                if existing.owner != caller_sid {
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": wire_id,
+                                        "error": {
+                                            "code": -32009,
+                                            "message": format!(
+                                                "ownership_conflict: tab {tab_id} is claimed by session '{}'",
+                                                existing.owner
+                                            )
+                                        }
+                                    })
+                                } else {
+                                    leases.remove(&tab_id);
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": wire_id,
+                                        "result": { "tabId": tab_id, "released": true }
+                                    })
+                                }
+                            } else {
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": wire_id,
+                                    "result": { "tabId": tab_id, "released": false }
+                                })
+                            }
+                        };
+                        let _ = write_half.write_all(format!("{reply}\n").as_bytes()).await;
+                        let _ = write_half.flush().await;
+                        return;
+                    }
+
+                    if matches!(op, "claimTab" | "claimUserTab") {
+                        let tab_id = params.get("tabId").and_then(Value::as_i64).unwrap_or(0);
+                        if tab_id > 0 {
+                            let conflict_owner = {
+                                let leases = leases_c.lock();
+                                leases
+                                    .get(&tab_id)
+                                    .filter(|lease| lease.owner != caller_sid)
+                                    .map(|lease| lease.owner.clone())
+                            };
+                            if let Some(owner) = conflict_owner {
+                                let reply = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": wire_id,
+                                    "error": {
+                                        "code": -32009,
+                                        "message": format!(
+                                            "ownership_conflict: tab {tab_id} is already claimed by session '{owner}'"
+                                        )
+                                    }
+                                });
+                                let _ = write_half.write_all(format!("{reply}\n").as_bytes()).await;
+                                let _ = write_half.flush().await;
+                                return;
+                            }
+                            // In Bifrost native mode, tab claim is tracked locally per caller session
+                            // on browser-host so multi-REPL lease conflicts fail fast without forwarding
+                            // an unknown op to the extension.
+                            if mode == BridgeProtocolMode::Bifrost {
+                                leases_c
+                                    .lock()
+                                    .entry(tab_id)
+                                    .or_insert_with(|| HostTabLease {
+                                        owner: caller_sid.to_string(),
+                                        temporary: false,
+                                    });
+                                let reply = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": wire_id,
+                                    "result": { "tabId": tab_id, "claimed": true }
+                                });
+                                let _ = write_half.write_all(format!("{reply}\n").as_bytes()).await;
+                                let _ = write_half.flush().await;
+                                return;
+                            }
+                        }
+                    }
+
+                    let mut effective_params = params.clone();
+                    if op == "finalizeTabs" && mode == BridgeProtocolMode::CodexCompat {
+                        // Preserve any tab still leased by another active caller session.
+                        let other_tabs: Vec<i64> = leases_c
+                            .lock()
+                            .iter()
+                            .filter(|(_, lease)| lease.owner != caller_sid)
+                            .map(|(&tab_id, _)| tab_id)
+                            .collect();
+                        if !other_tabs.is_empty() {
+                            if let Some(keep_arr) =
+                                effective_params.get_mut("keep").and_then(Value::as_array_mut)
+                            {
+                                let present: HashSet<i64> = keep_arr
+                                    .iter()
+                                    .filter_map(|e| e.get("tabId").and_then(Value::as_i64))
+                                    .collect();
+                                for other_id in other_tabs {
+                                    if !present.contains(&other_id) {
+                                        keep_arr.push(json!({ "tabId": other_id, "status": "handoff" }));
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     let tid = turn_id_c.lock().clone();
-                    let wire_msg = build_extension_wire_request(mode, &wire_id, op, &params, &sid, &tid);
+                    let wire_msg = build_extension_wire_request(mode, &wire_id, op, &effective_params, &sid, &tid);
 
                     let (tx, rx) = oneshot::channel();
                     pending_c.lock().insert(wire_id.clone(), tx);
@@ -463,7 +578,41 @@ where
                     };
                     let err_val = reply.get("error").filter(|v| !v.is_null());
                     if err_val.is_none() {
-                        if matches!(op, "attach" | "executeCdp") {
+                        if matches!(op, "claimTab" | "claimUserTab") {
+                            if let Some(tab_id) = params.get("tabId").and_then(Value::as_i64) {
+                                leases_c
+                                    .lock()
+                                    .entry(tab_id)
+                                    .or_insert_with(|| HostTabLease {
+                                        owner: caller_sid.to_string(),
+                                        temporary: false,
+                                    });
+                            }
+                        } else if op == "createTab" {
+                            let claim = params
+                                .get("claim")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(true);
+                            if claim {
+                                let created_id = reply
+                                    .pointer("/result/id")
+                                    .or_else(|| reply.pointer("/result/tabId"))
+                                    .and_then(|v| {
+                                        v.as_i64().or_else(|| {
+                                            v.as_str().and_then(|s| s.parse::<i64>().ok())
+                                        })
+                                    });
+                                if let Some(tab_id) = created_id {
+                                    leases_c.lock().insert(
+                                        tab_id,
+                                        HostTabLease {
+                                            owner: caller_sid.to_string(),
+                                            temporary: true,
+                                        },
+                                    );
+                                }
+                            }
+                        } else if matches!(op, "attach" | "executeCdp") {
                             if let Some(tab_id) = params.get("tabId").and_then(Value::as_i64) {
                                 attached_c.lock().insert(tab_id);
                             }
@@ -471,20 +620,28 @@ where
                             if let Some(tab_id) = params.get("tabId").and_then(Value::as_i64) {
                                 attached_c.lock().remove(&tab_id);
                                 events_c.lock().remove(&tab_id);
+                                if op == "closeTab" {
+                                    leases_c.lock().remove(&tab_id);
+                                }
                             }
-                        } else if op == "finalizeTabs" && mode == BridgeProtocolMode::CodexCompat {
-                            let keep_ids: HashSet<i64> = params
-                                .get("keep")
-                                .and_then(Value::as_array)
-                                .into_iter()
-                                .flatten()
-                                .filter_map(|entry| entry.get("tabId").and_then(Value::as_i64))
-                                .collect();
-                            attached_c.lock().clear();
-                            events_c.lock().retain(|tab_id, _| keep_ids.contains(tab_id));
-                            let mut guard = turn_id_c.lock();
-                            if *guard == tid {
-                                *guard = uuid::Uuid::new_v4().to_string();
+                        } else if op == "finalizeTabs" {
+                            leases_c
+                                .lock()
+                                .retain(|_, lease| lease.owner != caller_sid);
+                            if mode == BridgeProtocolMode::CodexCompat {
+                                let keep_ids: HashSet<i64> = effective_params
+                                    .get("keep")
+                                    .and_then(Value::as_array)
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(|entry| entry.get("tabId").and_then(Value::as_i64))
+                                    .collect();
+                                attached_c.lock().retain(|tab_id| keep_ids.contains(tab_id));
+                                events_c.lock().retain(|tab_id, _| keep_ids.contains(tab_id));
+                                let mut guard = turn_id_c.lock();
+                                if *guard == tid {
+                                    *guard = uuid::Uuid::new_v4().to_string();
+                                }
                             }
                         }
                     } else if matches!(op, "executeCdp" | "closeTab" | "attach") {
@@ -509,4 +666,21 @@ where
     }
     let _ = remove_bridge_endpoint_if_owned(&ep_path, ep_info.pid, &ep_info.token, ep_info.port);
     Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HostTabLease {
+    owner: String,
+    temporary: bool,
+}
+
+fn extract_host_caller_session_id(params: &Value) -> &str {
+    params
+        .get("callerSessionId")
+        .or_else(|| params.get("_session_id"))
+        .or_else(|| params.get("session_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default")
 }

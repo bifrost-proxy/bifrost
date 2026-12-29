@@ -11,6 +11,7 @@ fn mk_win(id: u64, x: f64, y: f64, width: f64, height: f64) -> WindowSummary {
         y,
         width,
         height,
+        minimized: None,
     }
 }
 
@@ -214,6 +215,7 @@ fn screenshot_format_parsing_and_app_primary_window_resolution() {
             y: 0.0,
             width: 10.0,
             height: 10.0,
+            minimized: None,
         },
         WindowSummary {
             id: 2,
@@ -225,6 +227,7 @@ fn screenshot_format_parsing_and_app_primary_window_resolution() {
             y: 0.0,
             width: 800.0,
             height: 600.0,
+            minimized: None,
         },
         WindowSummary {
             id: 3,
@@ -236,6 +239,7 @@ fn screenshot_format_parsing_and_app_primary_window_resolution() {
             y: 30.0,
             width: 1200.0,
             height: 900.0,
+            minimized: None,
         },
     ];
 

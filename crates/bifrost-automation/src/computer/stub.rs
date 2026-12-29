@@ -447,6 +447,7 @@ mod tests {
             y: rect.1,
             width: rect.2,
             height: rect.3,
+            minimized: None,
         }
     }
 

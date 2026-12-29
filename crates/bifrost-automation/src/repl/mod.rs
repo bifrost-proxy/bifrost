@@ -798,6 +798,7 @@ fn install_host_bindings<'js>(
         let svc = services.clone();
         let handle = tokio_handle.clone();
         let intr = interrupt.clone();
+        let repl_sid = session_id.clone();
         let func = Function::new(
             ctx.clone(),
             move |op: String, args_json: String| -> String {
@@ -822,6 +823,10 @@ fn install_host_bindings<'js>(
                     )
                 };
                 inject_default_endpoint(&mut args, default_ep.as_deref());
+                if let Some(obj) = args.as_object_mut() {
+                    obj.entry("_session_id".to_string())
+                        .or_insert_with(|| json!(repl_sid));
+                }
                 let cfg = svc.reload_config();
                 let remaining_ms = deadline_ms.saturating_sub(now_epoch_ms()).max(50);
 
@@ -881,6 +886,7 @@ fn install_host_bindings<'js>(
         let intr = interrupt.clone();
         let in_flight = in_flight_async.clone();
         let idle = idle_notify.clone();
+        let repl_sid = session_id.clone();
         let func = Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, op: String, args_json: String| -> rquickjs::Result<Promise<'js>> {
@@ -907,6 +913,10 @@ fn install_host_bindings<'js>(
                     )
                 };
                 inject_default_endpoint(&mut args, default_ep.as_deref());
+                if let Some(obj) = args.as_object_mut() {
+                    obj.entry("_session_id".to_string())
+                        .or_insert_with(|| json!(repl_sid));
+                }
                 let guard = InFlightGuard::enter(&in_flight, &idle);
                 let svc = svc.clone();
                 let intr = intr.clone();

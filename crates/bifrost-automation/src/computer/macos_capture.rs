@@ -85,9 +85,18 @@ pub fn resolve_app_primary_window<'a>(
         })
     };
 
+    let is_visible = |w: &&WindowSummary| w.minimized != Some(true);
     windows
         .iter()
-        .find(|w| exact_match(w) && is_substantial(w))
+        .find(|w| is_visible(w) && exact_match(w) && is_substantial(w))
+        .or_else(|| windows.iter().find(|w| is_visible(w) && exact_match(w)))
+        .or_else(|| {
+            windows
+                .iter()
+                .find(|w| is_visible(w) && contains_match(w) && is_substantial(w))
+        })
+        .or_else(|| windows.iter().find(|w| is_visible(w) && contains_match(w)))
+        .or_else(|| windows.iter().find(|w| exact_match(w) && is_substantial(w)))
         .or_else(|| windows.iter().find(|w| exact_match(w)))
         .or_else(|| {
             windows
@@ -499,9 +508,37 @@ pub(crate) fn is_window_blocked(cfg: &ComputerUseConfig, w: &WindowSummary) -> b
         enabled: true,
         allowed_apps: Vec::new(),
         blocked_apps: cfg.blocked_apps.clone(),
+        block_private_browser_windows: cfg.block_private_browser_windows,
         ..ComputerUseConfig::default()
     };
-    enforce_app_policy(&blocked_only, Some(&w.app), w.bundle_id.as_deref()).is_err()
+    if enforce_app_policy(&blocked_only, Some(&w.app), w.bundle_id.as_deref()).is_err() {
+        return true;
+    }
+    crate::policy::enforce_window_privacy_policy(
+        &blocked_only,
+        Some(&w.app),
+        w.bundle_id.as_deref(),
+        Some(&w.title),
+    )
+    .is_err()
+}
+
+/// Merges on-screen windows (front-to-back z-order) with off-screen Dock-minimized windows,
+/// deduplicating by `WindowSummary.id` and tagging appended off-screen entries as minimized.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn merge_on_screen_and_minimized_windows(
+    mut on_screen: Vec<WindowSummary>,
+    minimized_candidates: Vec<WindowSummary>,
+) -> Vec<WindowSummary> {
+    let mut seen: HashSet<u64> = on_screen.iter().map(|w| w.id).collect();
+    for mut win in minimized_candidates {
+        if win.id == 0 || !seen.insert(win.id) {
+            continue;
+        }
+        win.minimized = Some(true);
+        on_screen.push(win);
+    }
+    on_screen
 }
 
 #[cfg(target_os = "macos")]
@@ -659,8 +696,7 @@ fn dict_f64(dict: &CFDictionary<CFString, CFType>, key: &str) -> Option<f64> {
 }
 
 #[cfg(target_os = "macos")]
-pub fn list_on_screen_windows_checked() -> Result<Vec<WindowSummary>> {
-    let opts = K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS;
+fn list_cg_windows_with_opts(opts: u32) -> Result<Vec<WindowSummary>> {
     // SAFETY: CoreGraphics returns an owned CFArrayRef of CFDictionaryRef or null.
     let raw = unsafe { CGWindowListCopyWindowInfo(opts, 0) };
     if raw.is_null() {
@@ -713,11 +749,159 @@ pub fn list_on_screen_windows_checked() -> Result<Vec<WindowSummary>> {
             y,
             width,
             height,
+            minimized: None,
         });
     }
     Ok(windows)
 }
 
+#[cfg(target_os = "macos")]
+pub fn list_on_screen_windows_checked() -> Result<Vec<WindowSummary>> {
+    list_cg_windows_with_opts(
+        K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+    )
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn filter_offscreen_window_candidates(
+    all_windows: Vec<WindowSummary>,
+    on_screen_ids: &HashSet<u64>,
+    self_pid: u32,
+) -> Vec<WindowSummary> {
+    all_windows
+        .into_iter()
+        .filter(|w| {
+            w.id != 0
+                && w.pid != self_pid
+                && !on_screen_ids.contains(&w.id)
+                && w.width > 0.0
+                && w.height > 0.0
+        })
+        .collect()
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn fallback_minimized_candidates(offscreen: Vec<WindowSummary>) -> Vec<WindowSummary> {
+    offscreen
+        .into_iter()
+        .filter(|w| !w.title.trim().is_empty() && w.width >= 50.0 && w.height >= 50.0)
+        .collect()
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn collect_offscreen_candidate_pids(
+    offscreen: &[WindowSummary],
+) -> Vec<(u32, String, Option<String>)> {
+    let mut seen_pids = HashSet::new();
+    let mut out = Vec::new();
+    for w in offscreen {
+        if seen_pids.insert(w.pid) {
+            out.push((w.pid, w.app.clone(), w.bundle_id.clone()));
+        }
+    }
+    out
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn build_minimized_window_summary(
+    wid: u64,
+    offscreen_by_id: &std::collections::HashMap<u64, WindowSummary>,
+    ax_title: String,
+    ax_rect: Option<crate::ax::AxRect>,
+    app_name: &str,
+    bundle_id: Option<&str>,
+    pid: u32,
+) -> WindowSummary {
+    if let Some(mut cg_win) = offscreen_by_id.get(&wid).cloned() {
+        if cg_win.title.trim().is_empty() && !ax_title.is_empty() {
+            cg_win.title = ax_title;
+        }
+        cg_win.minimized = Some(true);
+        return cg_win;
+    }
+    let b = ax_rect.unwrap_or(crate::ax::AxRect {
+        x: 0.0,
+        y: 0.0,
+        width: 1.0,
+        height: 1.0,
+    });
+    WindowSummary {
+        id: wid,
+        app: app_name.to_string(),
+        bundle_id: bundle_id.map(str::to_string),
+        pid,
+        title: ax_title,
+        x: b.x,
+        y: b.y,
+        width: b.width,
+        height: b.height,
+        minimized: Some(true),
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn list_windows_including_minimized_checked() -> Result<Vec<WindowSummary>> {
+    use crate::computer::macos::{
+        _AXUIElementGetWindow, ax_bool_attr, ax_bounds, ax_copy_attr, ax_string_attr,
+        AXUIElementCreateApplication, AXUIElementRef,
+    };
+    use crate::permissions::macos_is_accessibility_trusted;
+    use core_foundation::base::CFRelease;
+
+    let on_screen = list_on_screen_windows_checked()?;
+    let all_windows = list_cg_windows_with_opts(K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS)?;
+    let on_screen_ids: HashSet<u64> = on_screen.iter().map(|w| w.id).collect();
+    let offscreen =
+        filter_offscreen_window_candidates(all_windows, &on_screen_ids, std::process::id());
+    if offscreen.is_empty() {
+        return Ok(on_screen);
+    }
+    if !macos_is_accessibility_trusted() {
+        return Ok(merge_on_screen_and_minimized_windows(
+            on_screen,
+            fallback_minimized_candidates(offscreen),
+        ));
+    }
+
+    let offscreen_by_id: std::collections::HashMap<u64, WindowSummary> =
+        offscreen.iter().cloned().map(|w| (w.id, w)).collect();
+    let mut minimized = Vec::new();
+    for (pid, app_name, bundle_id) in collect_offscreen_candidate_pids(&offscreen) {
+        let app_ref = unsafe { AXUIElementCreateApplication(pid as i32) };
+        if app_ref.is_null() {
+            continue;
+        }
+        if let Some(ax_windows_raw) = ax_copy_attr(app_ref, "AXWindows") {
+            let ax_windows: CFArray<CFType> =
+                unsafe { CFArray::wrap_under_create_rule(ax_windows_raw.cast()) };
+            for win in ax_windows.iter() {
+                let win_ref = win.as_CFTypeRef() as AXUIElementRef;
+                let mut wnum: u32 = 0;
+                if ax_bool_attr(win_ref, "AXMinimized") != Some(true)
+                    || unsafe { _AXUIElementGetWindow(win_ref, &mut wnum) } != 0
+                    || wnum == 0
+                {
+                    continue;
+                }
+                let wid = u64::from(wnum);
+                if on_screen_ids.contains(&wid) {
+                    continue;
+                }
+                minimized.push(build_minimized_window_summary(
+                    wid,
+                    &offscreen_by_id,
+                    ax_string_attr(win_ref, "AXTitle").unwrap_or_default(),
+                    ax_bounds(win_ref),
+                    &app_name,
+                    bundle_id.as_deref(),
+                    pid,
+                ));
+            }
+        }
+        unsafe { CFRelease(app_ref.cast()) };
+    }
+    Ok(merge_on_screen_and_minimized_windows(on_screen, minimized))
+}
 #[cfg(target_os = "macos")]
 pub fn main_display_bounds() -> (f64, f64, f64, f64) {
     // SAFETY: CoreGraphics display geometry query with no pointer arguments.

@@ -59,6 +59,7 @@ impl ComputerBackend for ReplMockComputerBackend {
             y: 0.0,
             width: 800.0,
             height: 600.0,
+            minimized: None,
         }])
     }
 

@@ -143,7 +143,7 @@ pub(crate) fn should_retry_broken_session(
     remaining_budget: Duration,
     op_timeout: Duration,
 ) -> bool {
-    if is_timeout_error(err) {
+    if is_timeout_error(err) || err.error_code() == "TARGET_CRASHED" {
         return false;
     }
     if !(was_cached || (is_extension_transport && !did_fresh_attach)) {
