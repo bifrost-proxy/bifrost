@@ -787,7 +787,7 @@ impl Listener {
                         Some((_, socket,meter)) => {
                             let n = socket.recv(&mut buf).await?;
                             if let Some(m)=meter{m.add(0,n as u64);}
-                            Ok::<_, io::Error>((Address::SocketAddress(socket.peer_addr()?), buf[..n].to_vec()))
+                            Ok::<_, io::Error>((Address::SocketAddress(routing::reply_source(&dst, socket.peer_addr()?)), buf[..n].to_vec()))
                         }
                         None => std::future::pending().await,
                     }

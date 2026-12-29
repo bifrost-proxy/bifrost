@@ -8,3 +8,6 @@
 4. **工具箱与 CLI**。运行 `node e2e-tests/tests/test_toolbox_vpn_client.cjs`，在真实浏览器检查独立入口、导入与 CLI 列表一致，连接失败时不更改宿主机网络。
 
 运行前三项前设置 `BIFROST_BIN` 为 CLI 路径，`BIFROST_VPN_TEST_BIN` 为 `cargo test -p bifrost-vpn --lib --no-run` 生成的测试程序路径。运行 `python3 e2e-tests/tests/test_vpn_chains.py`。测试需要本机回环监听权限。
+
+5. **地址改写和三跳回滚**。运行 `python3 e2e-tests/tests/test_vpn_routing_acceptance.py`。Trojan 与 Shadowsocks 各做 40 次 TCP 和 40 次 UDP，核对原目标地址、端口及完整载荷。验证三跳身份和收发计数，拒绝中间跳后目标不能收到数据，回滚后恢复。
+6. **分发与撤权**。同一次运行分别建立 100 条 TCP 和 100 条 UDP，3 比 2 的池各分到 60 和 40。最少连接模式下保留长连接并检查短连接流向。排空原节点后旧 TCP 仍可发送，发布账户拒绝后对端收到关闭，所有节点排空时禁止绕行。

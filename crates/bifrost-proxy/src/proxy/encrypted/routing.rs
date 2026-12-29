@@ -19,6 +19,19 @@ use tokio::{
     time::timeout,
 };
 
+/// Reply in the client's address space. A connected UDP socket has already
+/// validated the actual upstream peer. For names, keep the resolved IP and
+/// restore the original service port.
+pub(super) fn reply_source(request: &Address, mut peer: SocketAddr) -> SocketAddr {
+    match request {
+        Address::SocketAddress(original) => *original,
+        Address::DomainNameAddress(_, port) => {
+            peer.set_port(*port);
+            peer
+        }
+    }
+}
+
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const MAX_UDP_PEERS: usize = 256;
 
@@ -506,8 +519,14 @@ use bifrost_admin::policy::Reservation;
 use std::sync::{Arc as Shared, Weak};
 
 #[derive(Debug)]
-struct PoolFeedback(Shared<Reservation>);
+struct PoolFeedback(
+    Shared<Reservation>,
+    Option<tokio::sync::watch::Receiver<()>>,
+);
 impl crate::server::UpstreamFeedback for PoolFeedback {
+    fn pool_permit(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        self.1.clone()
+    }
     fn failed(&self) {
         self.0.failed()
     }
@@ -809,7 +828,11 @@ impl Scoped {
                     }
                     rules.proxy = if d.target == "direct" { None } else { d.proxy };
                     rules.upstream_feedback = slot.map(|lease| {
-                        Shared::new(PoolFeedback(lease))
+                        let permit = DATAGRAM.try_with(|_| ()).is_err().then(|| {
+                            self.policies
+                                .pool_permit(snapshot.revision, self.protocol, &self.user)
+                        });
+                        Shared::new(PoolFeedback(lease, permit))
                             as Shared<dyn crate::server::UpstreamFeedback>
                     });
                     rules.name_independent_route = d.target == "direct" && !by_name;
@@ -824,6 +847,25 @@ impl Scoped {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn translated_datagrams_restore_the_client_destination() {
+        let target = "203.0.113.40:44990"
+            .parse::<std::net::SocketAddr>()
+            .unwrap();
+        let peer = "[::1]:8080".parse().unwrap();
+        assert_eq!(
+            super::reply_source(&super::Address::SocketAddress(target), peer),
+            target
+        );
+        assert_eq!(
+            super::reply_source(
+                &super::Address::DomainNameAddress("example.test".into(), 53),
+                peer
+            ),
+            "[::1]:53".parse().unwrap()
+        );
+    }
+
     use super::*;
     use crate::server::ResolvedRules;
     use std::{collections::HashMap, sync::Arc};

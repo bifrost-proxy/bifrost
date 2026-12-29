@@ -57,7 +57,7 @@ fn question() -> Vec<u8> {
 }
 
 fn fake() -> Value {
-    json!({"servers":[{"type":"fakeip","tag":"fake","inet4_range":"198.18.0.0/15","inet6_range":"2001:2::/48"}],"final":"fake"})
+    json!({"servers":[{"type":"fakeip","tag":"fake","inet4_range":"198.18.0.0/15","inet6_range":"2001:2::/48"},{"type":"local","tag":"system"}],"final":"system","rules":[{"query_type":["A","AAAA"],"server":"fake"}]})
 }
 
 #[tokio::test]

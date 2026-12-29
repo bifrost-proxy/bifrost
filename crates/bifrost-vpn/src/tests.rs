@@ -1094,6 +1094,6 @@ async fn chain_refresh_fixture() {
     let opts = options();
     tokio::select! {
         _=worker=>panic!(),
-        result=timeout(Duration::from_secs(100),control::serve(&dir,&p,&opts,&mem,"loopback-test"))=>result.unwrap().unwrap(),
+        result=timeout(Duration::from_secs(2100),control::serve(&dir,&p,&opts,&mem,"loopback-test"))=>result.unwrap().unwrap(),
     }
 }

@@ -326,6 +326,7 @@ pub struct Center {
     pub devices: devices::Devices,
     path: PathBuf,
     current: RwLock<Arc<View>>,
+    pool_permits: Mutex<balance::Permits>,
     writer: Mutex<()>,
     receipts: Mutex<std::collections::BTreeMap<String, profile_sync::Receipt>>,
     fetches: Mutex<account::Ledger>,
@@ -377,6 +378,7 @@ impl Center {
             devices: devices::Devices::open(dir),
             path,
             current: RwLock::new(Arc::new(state)),
+            pool_permits: Default::default(),
             writer: Mutex::new(()),
             observed: Default::default(),
             receipts: Default::default(),
@@ -464,7 +466,9 @@ impl Center {
         save().map_err(|_| "Cannot persist policy")?;
         let next = Arc::new(next);
         let mut counts = self.observed.lock();
+        let mut permits = self.pool_permits.lock();
         *self.current.write() = next.clone();
+        permits.revoke(&next.document);
         counts.clear();
         Ok(next)
     }
