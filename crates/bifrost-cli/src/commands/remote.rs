@@ -16317,7 +16317,7 @@ mod coverage_boost_v3 {
         // Verify remote_file wire-protocol translations (write -> content_b64, scratch-dir, move, patch, mkdir, find)
         let write_cmd = build_remote_file_mcp_command(&serde_json::json!({
             "action": "write",
-            "path": "/tmp/demo.txt",
+            "path": "demo.txt",
             "content": "hello",
             "allow_overwrite": true,
             "create_parents": true
