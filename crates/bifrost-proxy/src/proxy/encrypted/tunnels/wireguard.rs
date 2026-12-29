@@ -518,6 +518,31 @@ impl Peer {
                     if !self.member_valid() {
                         return Err(io::ErrorKind::PermissionDenied.into());
                     }
+                    use crate::vpn_egress::sync_packet;
+                    if sync_packet::is_request(pkt, src) {
+                        if let Some(network) = self.private_network.as_ref() {
+                            let rev = network.snapshot(policies).revision;
+                            if let Some(reply) = sync_packet::reply(pkt, src, |q| {
+                                policies.sync_response("wireguard", &self.account, q)
+                            }) {
+                                network.with_dns_reply(
+                                    policies,
+                                    rev,
+                                    &self.ha_member,
+                                    &self.account,
+                                    || {
+                                        let mut buf = vec![0; reply_capacity];
+                                        if let TunnResult::WriteToNetwork(bytes) =
+                                            self.tunnel.encapsulate(&reply, &mut buf)
+                                        {
+                                            let _ = self.socket.try_send_to(bytes, addr);
+                                        }
+                                    },
+                                );
+                            }
+                        }
+                        break;
+                    }
                     // WriteToTunnelV4 has just selected an authenticated
                     // BoringTun session; send immediately under the guard,
                     // not through a separate queue.
@@ -1124,6 +1149,14 @@ mod udp_tunnel_tests {
             let mut b=Client::pair(addr,[42;32],4).await;
             let account=policies.devices.accounts("wireguard").into_iter().find(|x|x.id==MESH_A).unwrap();
             assert!(account.private_only());
+            use crate::vpn_egress::{profile_sync::{Manifest,Mode,Request},sync_packet};
+            a.send(&sync_packet::request(A.into(),19,0,&Request::Manifest).unwrap()).await;
+            let response=a.recv().await;
+            let (size,raw)=sync_packet::chunk(&response,A.into(),19,0).unwrap();
+            assert_eq!(size,raw.len());
+            let manifest:Manifest=serde_json::from_slice(raw).unwrap();
+            assert_eq!(manifest.mode,Mode::RulesOnly);
+            assert_eq!(manifest.instance,format!("wireguard/{MESH_A}"));
             let tcp=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let udp=UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let mut syn=Vec::new();

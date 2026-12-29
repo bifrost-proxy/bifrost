@@ -484,11 +484,7 @@ describe("Policy model layered simulation, impact lookup and diff", () => {
       setItem.id === "media-ai"
         ? {
             ...setItem,
-            entries: [
-              "chat.ai.example",
-              "video.media.example",
-              "192.0.2.0/24",
-            ],
+            entries: ["chat.ai.example", "video.media.example", "192.0.2.0/24"],
           }
         : setItem,
     );
@@ -664,18 +660,18 @@ describe("Policy model layered simulation, impact lookup and diff", () => {
       busy: false,
     };
     expect(canConfirmRollbackTarget(base)).toBe(true);
-    expect(
-      canConfirmRollbackTarget({ ...base, activePreviewRev: 10 }),
-    ).toBe(false);
-    expect(
-      canConfirmRollbackTarget({ ...base, pendingTargetRev: 10 }),
-    ).toBe(false);
-    expect(
-      canConfirmRollbackTarget({ ...base, pendingTargetRev: null }),
-    ).toBe(false);
-    expect(
-      canConfirmRollbackTarget({ ...base, currentRevision: 13 }),
-    ).toBe(false);
+    expect(canConfirmRollbackTarget({ ...base, activePreviewRev: 10 })).toBe(
+      false,
+    );
+    expect(canConfirmRollbackTarget({ ...base, pendingTargetRev: 10 })).toBe(
+      false,
+    );
+    expect(canConfirmRollbackTarget({ ...base, pendingTargetRev: null })).toBe(
+      false,
+    );
+    expect(canConfirmRollbackTarget({ ...base, currentRevision: 13 })).toBe(
+      false,
+    );
     expect(
       canConfirmRollbackTarget({ ...base, availableHistoryRevs: [10] }),
     ).toBe(false);
@@ -951,4 +947,25 @@ describe("Policy model layered simulation, impact lookup and diff", () => {
     expect(patternsOverlap("192.0.2.0/24", "192.0.2.42")).toBe(true);
     expect(patternsOverlap("192.0.2.0/24", "198.51.100.42")).toBe(false);
   });
+});
+
+it("detects profile-only edits and reset in publication previews", () => {
+  const doc = makeBasePolicy();
+  const full: Policy = {
+    ...doc,
+    profile_sync: { mode: "full", interval_seconds: 60 },
+  };
+  expect(computePolicyDiff(doc, full, []).items).toMatchObject([
+    { section: "profile_sync", changeKind: "added" },
+  ]);
+  expect(
+    computePolicyDiff(
+      full,
+      { ...full, profile_sync: { mode: "full", interval_seconds: 120 } },
+      [],
+    ).hasChanges,
+  ).toBe(true);
+  expect(computePolicyDiff(full, doc, []).items).toMatchObject([
+    { section: "profile_sync", changeKind: "removed" },
+  ]);
 });

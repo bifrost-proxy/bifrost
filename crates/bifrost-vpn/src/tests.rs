@@ -43,12 +43,12 @@ fn cmd(s: &str) -> Command {
         .unwrap()
         .cmd
 }
-fn conf(port: u16) -> Value {
+pub(crate) fn conf(port: u16) -> Value {
     json!({"endpoints":[{"type":"wireguard","tag":"private-network","address":["10.77.0.211/32"],
         "private_key":STANDARD.encode(CLIENT),"peers":[{"address":"127.0.0.1","port":port,
         "public_key":STANDARD.encode(PublicKey::from(&StaticSecret::from(SERVER)).as_bytes()),"allowed_ips":["10.77.0.0/24"]}]}]})
 }
-fn bpf(raw: &Value) -> Vec<u8> {
+pub(crate) fn bpf(raw: &Value) -> Vec<u8> {
     let bytes = serde_json::to_vec(raw).unwrap();
     let mut gzip = flate2::write::GzEncoder::new(vec![3, 1], flate2::Compression::fast());
     let n = bytes.len();
@@ -58,7 +58,7 @@ fn bpf(raw: &Value) -> Vec<u8> {
     gzip.write_all(&bytes).unwrap();
     gzip.finish().unwrap()
 }
-fn options() -> Options {
+pub(crate) fn options() -> Options {
     let Command::Probe { options, .. } = cmd("probe test --resolve studio") else {
         unreachable!()
     };
@@ -391,6 +391,15 @@ async fn gateway(sock: UdpSocket, visible: &AtomicBool) {
 }
 
 async fn gateway_with_loss(sock: UdpSocket, visible: &AtomicBool, lose_first: bool) {
+    gateway_with_sync(sock, visible, lose_first, |_| None).await
+}
+pub(crate) async fn gateway_with_sync(
+    sock: UdpSocket,
+    visible: &AtomicBool,
+    lose_first: bool,
+    lookup: impl Fn(&bifrost_proxy::vpn_egress::profile_sync::Request) -> Option<Vec<u8>>,
+) {
+    use bifrost_proxy::vpn_egress::sync_packet;
     let mut seen = std::collections::HashSet::new();
     let mut server = Tunn::new(
         StaticSecret::from(SERVER),
@@ -407,7 +416,9 @@ async fn gateway_with_loss(sock: UdpSocket, visible: &AtomicBool, lose_first: bo
         let packet = match server.decapsulate(Some(addr.ip()), &incoming[..n], &mut output) {
             TunnResult::WriteToNetwork(data) => data.to_vec(),
             TunnResult::WriteToTunnelV4(data, _) => {
-                let reply = if data[16..20] == DNS.octets() {
+                let reply = if sync_packet::is_request(data, LOCAL) {
+                    sync_packet::reply(data, LOCAL, &lookup).unwrap()
+                } else if data[16..20] == DNS.octets() {
                     // Simulate loss of the first copy of each distinct DNS packet,
                     // including the follow-up address query for a service.
                     if lose_first && seen.insert(data.to_vec()) {
@@ -484,7 +495,7 @@ async fn check_probe(lose_first: bool) {
     }
 }
 
-struct Memory(UdpSocket, SocketAddr);
+pub(crate) struct Memory(UdpSocket, SocketAddr);
 impl Link for Memory {
     async fn read(&self, bytes: &mut [u8]) -> io::Result<usize> {
         self.0.recv(bytes).await
@@ -493,13 +504,13 @@ impl Link for Memory {
         self.0.send_to(bytes, self.1).await.map(|_| ())
     }
 }
-async fn memory() -> (Memory, UdpSocket) {
+pub(crate) async fn memory() -> (Memory, UdpSocket) {
     let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     b.connect(a.local_addr().unwrap()).await.unwrap();
     (Memory(a, b.local_addr().unwrap()), b)
 }
-async fn wait_state(dir: &Path, state: &str) -> Value {
+pub(crate) async fn wait_state(dir: &Path, state: &str) -> Value {
     timeout(WAIT, async {
         loop {
             if let Ok(data) = control::request(dir, Command::Status).await {

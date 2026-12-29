@@ -1,5 +1,6 @@
 //! One public stack per adapter and one shared private path. WireGuard retries must not stall HY2.
 mod dispatch;
+pub(crate) mod sync;
 use super::*;
 use bifrost_proxy::vpn_egress::Client;
 use futures_util::{SinkExt, StreamExt};
@@ -63,7 +64,10 @@ impl Exit {
         .await??
         .find(|s| profile::valid_gateway(s.ip()))
         .ok_or_else(|| invalid("No gateway address"))?;
-        let index = routes::uplink(server)?;
+        let index = match p.uplink {
+            Some(i) => i,
+            None => routes::uplink(server)?,
+        };
         if !p.detour && p.keys.is_some() {
             if p.host != g.host {
                 return Err(invalid("Combined profiles require a shared gateway host"));
@@ -254,6 +258,17 @@ async fn run_adapters<D: tunnel::Device>(
     exit: Arc<Exit>,
     apply: fn(&str, &str, bool) -> io::Result<()>,
 ) -> io::Result<String> {
+    let (devices, _guards, name) = open_adapters::<D>(p, apply).await?;
+    tokio::select! {
+        r=run_public(dir,p,opts,&exit,&devices,&name)=>r,
+        _=exit.refresh()=>unreachable!(),
+    }
+}
+
+async fn open_adapters<D: tunnel::Device>(
+    p: &profile::Profile,
+    apply: fn(&str, &str, bool) -> io::Result<()>,
+) -> io::Result<(Vec<D>, Vec<routes::Routes>, String)> {
     let mut devices = vec![];
     let mut guards = vec![];
     let mut names = vec![];
@@ -266,7 +281,18 @@ async fn run_adapters<D: tunnel::Device>(
         names.push(name);
         devices.push(dev);
     }
-    let name = names.join(",");
+    Ok((devices, guards, names.join(",")))
+}
+
+async fn run_public(
+    dir: &Path,
+    p: &profile::Profile,
+    opts: &Options,
+    exit: &Arc<Exit>,
+    devices: &[impl Link],
+    name: &str,
+) -> io::Result<String> {
+    let plans = &p.plan.adapters;
     let (tx, rx) = mpsc::channel(256);
     let link = Private {
         dev: &devices[0],
@@ -282,10 +308,10 @@ async fn run_adapters<D: tunnel::Device>(
         ));
     }
     tokio::select! {
-        r=control::serve(dir,p,opts,&link,&name)=>r?,
+        r=control::serve(dir,p,opts,&link,name)=>r?,
         Some(r)=stacks.next()=>r?,
         _=exit.test_groups()=>unreachable!(),
-        _=exit.refresh()=>unreachable!(),
+
     }
     Ok(String::new())
 }

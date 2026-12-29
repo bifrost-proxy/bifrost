@@ -642,6 +642,7 @@ impl Listener {
                         "ss",
                         name,
                     )
+                    .authenticated(account)
                     .serve(FramedIo::new(inbound)),
                 )
                 .await?;

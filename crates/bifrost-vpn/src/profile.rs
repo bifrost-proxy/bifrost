@@ -46,6 +46,9 @@ struct Peer {
 }
 
 pub(crate) struct Profile {
+    pub private_ready: std::sync::atomic::AtomicBool,
+    pub channel: Option<crate::internet::sync::Pipe>,
+    pub sync_status: crate::internet::sync::Status,
     pub keepalive: Option<u16>,
     pub plan: std::sync::Arc<policy::Plan>,
     pub ip: Ipv4Addr,
@@ -87,7 +90,7 @@ fn bad() -> io::Error {
     invalid("Expected sing-box JSON or BPF with a managed WireGuard endpoint or verified encrypted outbounds")
 }
 
-pub fn parse(bytes: &[u8]) -> io::Result<Profile> {
+pub fn decode(bytes: &[u8]) -> io::Result<serde_json::Value> {
     if bytes.len() > LIMIT {
         return Err(bad());
     }
@@ -104,6 +107,10 @@ pub fn parse(bytes: &[u8]) -> io::Result<Profile> {
     } else {
         serde_json::from_slice(bytes).map_err(|_| bad())?
     };
+    Ok(value)
+}
+pub fn parse(bytes: &[u8]) -> io::Result<Profile> {
+    let value = decode(bytes)?;
     let mut plan = policy::Plan::parse(&value)?;
     let config: Envelope = serde_json::from_value(value).map_err(|_| bad())?;
     plan.paths = paths::Graph::parse(&config.outbounds)?;
@@ -112,6 +119,9 @@ pub fn parse(bytes: &[u8]) -> io::Result<Profile> {
     if config.endpoints.is_empty() {
         let gateway = proxy.ok_or_else(bad)?;
         return Ok(Profile {
+            private_ready: Default::default(),
+            channel: None,
+            sync_status: Default::default(),
             keepalive: None,
             ip: plan
                 .adapters
@@ -161,6 +171,9 @@ pub fn parse(bytes: &[u8]) -> io::Result<Profile> {
         return Err(bad());
     }
     Ok(Profile {
+        private_ready: Default::default(),
+        channel: None,
+        sync_status: Default::default(),
         keepalive: peer
             .persistent_keepalive_interval
             .or(Some(25))

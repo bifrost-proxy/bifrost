@@ -123,10 +123,10 @@ async fn receive(
         .map_err(|_| bad())?
         .to_bytes())
 }
-pub(super) async fn fetch(client: &Client, set: &Value) -> io::Result<Set> {
+pub(super) async fn fetch(client: &Client, set: &Value) -> io::Result<(Set, Value)> {
     validate(set)?;
     if set["type"] == "inline" {
-        return Set::source(&set["rules"]);
+        return Ok((Set::source(&set["rules"])?, set.clone()));
     }
     let uri = set["url"]
         .as_str()
@@ -148,10 +148,13 @@ pub(super) async fn fetch(client: &Client, set: &Value) -> io::Result<Set> {
     })
     .await??;
     if tls {
-        Ok(Set::Geo(srs::Geo::parse(&data)?))
+        Ok((Set::Geo(srs::Geo::parse(&data)?), set.clone()))
     } else {
         let v: Value = serde_json::from_slice(&data)?;
-        Set::source(&v["rules"])
+        Ok((
+            Set::source(&v["rules"])?,
+            serde_json::json!({"tag":set["tag"],"type":"inline","rules":v["rules"]}),
+        ))
     }
 }
 

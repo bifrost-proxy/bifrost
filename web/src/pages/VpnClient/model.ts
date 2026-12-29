@@ -54,6 +54,11 @@ export type ManagerState = {
     state: string;
     interface?: string;
     ip?: string;
+    profile_sync?: {
+      phase: string;
+      active: number;
+      target: number | null;
+    } | null;
   } | null;
 };
 export type Notice = { type: "error" | "success"; message: string };

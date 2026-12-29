@@ -154,7 +154,7 @@ fn dispatch_top_level_automation_command(
                 args.target.as_deref(),
                 cli_port,
             );
-            commands::remote_automation::handle_top_level_mcp(*args, relay_url)
+            commands::remote_automation::handle_top_level_mcp((*args).into(), relay_url)
         }
         _ => Err(BifrostError::Config(
             "expected top-level automation command".to_string(),

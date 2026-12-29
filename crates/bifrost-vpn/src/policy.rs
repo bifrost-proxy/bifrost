@@ -352,9 +352,10 @@ impl Plan {
     }
     pub async fn load(&self, client: &Client) -> io::Result<Snapshot> {
         let mut sets = HashMap::new();
+        let mut cache = Vec::new();
         for set in &self.sources {
             let tag = set["tag"].as_str().ok_or_else(bad)?;
-            let value = if let Some(id) = set["http_client"].as_str() {
+            let (compiled, source) = if let Some(id) = set["http_client"].as_str() {
                 // A feed can use its own service account. A failed path must
                 // never fall back to another account or a direct connection.
                 let path = self.paths.route(self.feeds[id])?;
@@ -363,9 +364,10 @@ impl Plan {
             } else {
                 remote::fetch(client, set).await?
             };
-            sets.insert(tag.to_owned(), value);
+            sets.insert(tag.to_owned(), compiled);
+            cache.push(source);
         }
-        Ok(Snapshot(sets))
+        Ok(Snapshot(sets, Value::Array(cache)))
     }
     pub fn default_index(&self) -> usize {
         if let Some(Decision::Via(i)) = self.final_route {
@@ -433,7 +435,7 @@ impl Plan {
         serde_json::json!({"feeds":feeds,"rules":rules,"outbounds":self.paths.report(),"refresh":self.updates.status(),"sets":self.sources.len(),"interval_seconds":900})
     }
 }
-pub struct Snapshot(Sets);
+pub struct Snapshot(Sets, pub Value);
 
 impl Snapshot {
     pub fn len(&self) -> usize {
@@ -570,6 +572,7 @@ mod tests {
                     )
                 })
                 .collect(),
+            Value::Null,
         );
         assert_eq!(snap.len(), 2);
         let unmatched = Target {

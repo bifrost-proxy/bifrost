@@ -378,6 +378,7 @@ const policy = {
 
   "config.subnavAria": "配置分组",
   "config.accounts": "设备账号",
+  "config.profile_sync": "VPN 配置同步",
   "config.assignments": "账号策略",
   "config.plans": "共享方案",
   "config.routes": "路由顺序",

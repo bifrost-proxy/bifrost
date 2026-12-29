@@ -425,7 +425,7 @@ pub(crate) async fn serve(
                     super::device::run(account,async {
                     let mut tls=super::device::Meter(tls,account.connect(client));
                     if command==CONNECT&&super::device::feed(&target){
-                        return timeout(HANDSHAKE_TIMEOUT,bifrost_admin::policy::TuicRuleFeed::for_protocol(policies,"trojan",&account.id).serve(tls)).await?;
+                        return timeout(HANDSHAKE_TIMEOUT,bifrost_admin::policy::TuicRuleFeed::for_protocol(policies,"trojan",&account.id).authenticated(account).serve(tls)).await?;
                     }
                     let rules = routing::scoped(rules, policies, "trojan", &account.id);
                     let peer=super::inspect::peer(&inspector,&rules,"trojan",&account.id,client);

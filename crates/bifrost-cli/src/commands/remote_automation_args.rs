@@ -51,7 +51,7 @@ pub struct InstallMcpArgs {
     /// Target local coding agent(s), comma-separated or repeatable: codex, traex, trae, trae-cn, claude-code, cursor, opencode, all (default: auto-detect installed agents)
     #[arg(long, value_delimiter = ',')]
     pub agent: Vec<String>,
-    /// MCP tool exposure mode to register: 'repl' (lean 5-tool schema, default) or 'full'
+    /// MCP tool exposure mode to register: 'repl' (lean 8-tool schema, default) or 'full'
     #[arg(long, default_value = "repl", value_parser = ["repl", "full"])]
     pub mode: String,
     /// Remove the Bifrost MCP server entry instead of registering it
@@ -79,8 +79,14 @@ impl Default for InstallMcpArgs {
 
 #[derive(Args, Clone, Debug)]
 pub struct LocalComputerArgs {
-    /// Target a paired remote device (name or client ID prefix) instead of the local machine
-    #[arg(long, conflicts_with = "local")]
+    /// Target a paired remote device (name or client ID prefix; aliases: --target, --client-id)
+    #[arg(
+        long = "device",
+        alias = "target",
+        alias = "client-id",
+        value_name = "DEVICE",
+        conflicts_with = "local"
+    )]
     pub target: Option<String>,
     /// Execute against the default paired remote device over Relay instead of locally
     #[arg(long, conflicts_with = "local")]
@@ -97,8 +103,14 @@ pub struct LocalBrowserArgs {
     /// Optional explicit CDP HTTP endpoint (e.g. http://127.0.0.1:9222)
     #[arg(long)]
     pub endpoint: Option<String>,
-    /// Target a paired remote device (name or client ID prefix) instead of the local machine
-    #[arg(long, conflicts_with = "local")]
+    /// Target a paired remote device (name or client ID prefix; aliases: --target, --client-id)
+    #[arg(
+        long = "device",
+        alias = "target",
+        alias = "client-id",
+        value_name = "DEVICE",
+        conflicts_with = "local"
+    )]
     pub target: Option<String>,
     /// Execute against the default paired remote device over Relay instead of locally
     #[arg(long, conflicts_with = "local")]
@@ -112,8 +124,14 @@ pub struct LocalBrowserArgs {
 
 #[derive(Args, Clone, Debug)]
 pub struct LocalReplArgs {
-    /// Target a paired remote device (name or client ID prefix) instead of the local machine
-    #[arg(long, conflicts_with = "local")]
+    /// Target a paired remote device (name or client ID prefix; aliases: --target, --client-id)
+    #[arg(
+        long = "device",
+        alias = "target",
+        alias = "client-id",
+        value_name = "DEVICE",
+        conflicts_with = "local"
+    )]
     pub target: Option<String>,
     /// Execute against the default paired remote device over Relay instead of locally
     #[arg(long, conflicts_with = "local")]
@@ -257,6 +275,9 @@ pub struct ComputerStateArgs {
     /// Include collapsed top-level AXMenuBar subtrees (skipped by default to cut AX noise)
     #[arg(long)]
     pub include_menu_bar: bool,
+    /// Return only interactive controls while preserving original 1-based element indices
+    #[arg(long)]
+    pub interactive_only: bool,
 }
 
 #[derive(Args, Clone, Debug)]
@@ -304,6 +325,12 @@ pub struct ComputerClickArgs {
     /// Coordinate space: logical | image
     #[arg(long, value_parser = ["logical", "image"])]
     pub coordinate_space: Option<String>,
+    /// Optional snapshot_id from `state` to guard against stale element indices
+    #[arg(long)]
+    pub snapshot_id: Option<String>,
+    /// Prefer native AXPress before falling back to pointer click (default: true; positive counterpart to --no-ax-press)
+    #[arg(long, conflicts_with = "no_ax_press")]
+    pub prefer_ax: Option<bool>,
     /// Disable native AXPress preference and force pointer click
     #[arg(long)]
     pub no_ax_press: bool,
@@ -684,6 +711,9 @@ pub struct BrowserStateArgs {
     /// Include structured `snapshot` element array even when `is_diff` is true
     #[arg(long)]
     pub include_snapshot: bool,
+    /// Return only interactive controls while preserving original 1-based element indices
+    #[arg(long)]
+    pub interactive_only: bool,
 }
 
 #[derive(Args, Clone, Debug)]
@@ -719,6 +749,15 @@ pub struct BrowserClickArgs {
     pub button: String,
     #[arg(long, default_value_t = 1)]
     pub click_count: u32,
+    /// Optional snapshot_id from `browser state` to guard against stale element indices
+    #[arg(long)]
+    pub snapshot_id: Option<String>,
+    /// Coordinate space for --x/--y: viewport (default) | document | image
+    #[arg(long, value_parser = ["viewport", "document", "image"])]
+    pub coordinate_space: Option<String>,
+    /// Optional screenshot_id from `browser screenshot` when using --coordinate-space image
+    #[arg(long)]
+    pub screenshot_id: Option<String>,
     /// Bypass hit-test occlusion check before clicking
     #[arg(long)]
     pub force: bool,
@@ -787,6 +826,15 @@ pub struct BrowserHoverArgs {
     pub y: Option<f64>,
     #[arg(long)]
     pub tab_id: Option<String>,
+    /// Optional snapshot_id from `browser state` to guard against stale element indices
+    #[arg(long)]
+    pub snapshot_id: Option<String>,
+    /// Coordinate space for --x/--y: viewport (default) | document | image
+    #[arg(long, value_parser = ["viewport", "document", "image"])]
+    pub coordinate_space: Option<String>,
+    /// Optional screenshot_id from `browser screenshot` when using --coordinate-space image
+    #[arg(long)]
+    pub screenshot_id: Option<String>,
     /// Bypass hit-test occlusion check before hovering
     #[arg(long)]
     pub force: bool,
@@ -814,6 +862,15 @@ pub struct BrowserDragArgs {
     pub steps: Option<u32>,
     #[arg(long)]
     pub duration_ms: Option<u64>,
+    /// Optional snapshot_id from `browser state` to guard against stale element indices
+    #[arg(long)]
+    pub snapshot_id: Option<String>,
+    /// Coordinate space for coordinates: viewport (default) | document | image
+    #[arg(long, value_parser = ["viewport", "document", "image"])]
+    pub coordinate_space: Option<String>,
+    /// Optional screenshot_id from `browser screenshot` when using --coordinate-space image
+    #[arg(long)]
+    pub screenshot_id: Option<String>,
     #[arg(long)]
     pub tab_id: Option<String>,
 }
@@ -851,6 +908,9 @@ pub struct BrowserUploadFileArgs {
 
 #[derive(Args, Clone, Debug)]
 pub struct BrowserHandleDialogArgs {
+    /// Accept (true, default) or dismiss (false) the dialog (positive counterpart to --dismiss)
+    #[arg(long, conflicts_with = "dismiss")]
+    pub accept: Option<bool>,
     /// Dismiss the dialog instead of accepting it
     #[arg(long)]
     pub dismiss: bool,
@@ -894,12 +954,21 @@ pub struct BrowserScrollArgs {
     pub tab_id: Option<String>,
     #[arg(long)]
     pub element_index: Option<usize>,
+    /// Optional snapshot_id from `browser state` to guard against stale element indices
+    #[arg(long)]
+    pub snapshot_id: Option<String>,
     #[arg(long)]
     pub selector: Option<String>,
     #[arg(long)]
     pub x: Option<f64>,
     #[arg(long)]
     pub y: Option<f64>,
+    /// Coordinate space for --x/--y: viewport (default) | document | image
+    #[arg(long, value_parser = ["viewport", "document", "image"])]
+    pub coordinate_space: Option<String>,
+    /// Optional screenshot_id from `browser screenshot` when using --coordinate-space image
+    #[arg(long)]
+    pub screenshot_id: Option<String>,
 }
 
 #[derive(Args, Clone, Debug)]

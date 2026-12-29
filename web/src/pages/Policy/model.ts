@@ -241,7 +241,8 @@ export interface SemanticDiffItem {
     | "routes"
     | "bindings"
     | "plans"
-    | "assignments";
+    | "assignments"
+    | "profile_sync";
   changeKind: DiffChangeKind;
   entityId: string;
   summary: string;
@@ -511,7 +512,10 @@ export function classifyAttention(params: {
   ) {
     return "behind_revision";
   }
-  if (fetches.sharedCount === SHARED_ROLES.length && fetches.policyCount === 0) {
+  if (
+    fetches.sharedCount === SHARED_ROLES.length &&
+    fetches.policyCount === 0
+  ) {
     return "shared_only";
   }
   if (

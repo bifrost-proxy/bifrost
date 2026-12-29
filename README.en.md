@@ -170,6 +170,10 @@ bifrost browser type-text --tab-id "$TAB_ID" 'Bifrost'
 
 The match must be unique. To insert beside it, use `--selection-type cursor_before` or `cursor_after`. The REPL method `browser.selectText` and MCP tool `browser_select_text` require control access and write permission for the target origin. See the [automation design](design/remote-computer-browser-use.md) for background actions and tab cleanup.
 
+**Unified Local & Remote Automation MCP (`bifrost mcp`)**
+
+`bifrost mcp` defaults to the lean 8-tool `repl` mode (`list_devices`, `automation_repl`, `automation_docs`, `computer_status`, `browser_status`, `remote_file`, `remote_exec`, `remote_job`), exposing per-device permission `scopes`, session-level `device` binding in `automation_repl`, `interactive_only` AX filtering, `snapshot_id` stale-element guards, and automatic `coordinate_space: "image"` pixel-to-viewport mapping for browser pointer actions. Use `--device` (alias `--target` / `--client-id`) consistently across CLI commands, or run `bifrost install-mcp` to register with local coding agents.
+
 ### Reuse a remote pairing across cloud machines
 
 Set `BIFROST_REMOTE_DIR` on each trusted caller to the same private NAS directory, for example `export BIFROST_REMOTE_DIR="$HOME/nas/bifrost-controller"` (missing directories are auto-initialized with `0700`; invalid, uncreatable, or unsafe paths log a warning and fall back to the default local data directory). Pair once with `bifrost remote conn up <pair-code>` and approve on the target. Other callers can then run `bifrost remote conn status` without a sync login. For a custom relay, pass the same `--relay-url` on both machines.

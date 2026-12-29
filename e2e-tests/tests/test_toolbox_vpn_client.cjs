@@ -213,6 +213,52 @@ async function main() {
     await id("toolbox-card-vpn-client").waitFor();
     await id("toolbox-card-policy").click();
     await expect(page).toHaveURL(/\/policy$/);
+    await page.setViewportSize({ width: 1400, height: 900 });
+    await page
+      .getByText(/^(Devices & Accounts|设备与账号)$/)
+      .first()
+      .click();
+    await id("accounts-subtab-switch")
+      .getByText(/Fetch & Gateway Evidence|拉取与观测证据/)
+      .click();
+    const sync = id("profile-sync-default");
+    await sync.locator(".ant-select").first().click();
+    await page
+      .locator(".ant-select-item-option")
+      .filter({ hasText: /Full profile|全量配置/ })
+      .click();
+    const period = sync.getByRole("spinbutton").first();
+    await period.fill("120");
+    await period.press("Tab");
+    for (const [width, colorScheme] of [
+      [1400, "light"],
+      [390, "dark"],
+    ]) {
+      await page.emulateMedia({ colorScheme });
+      await page.setViewportSize({ width, height: 900 });
+      await sync.scrollIntoViewIfNeeded();
+      await wait(350);
+      assert(await sync.evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+      if (screenshots)
+        await sync.screenshot({
+          path: path.join(screenshots, "sync-" + width + ".png"),
+        });
+    }
+    await page.setViewportSize({ width: 1400, height: 900 });
+    await page
+      .getByRole("button", { name: /^(Publish Global Policy|发布全局策略)$/ })
+      .click();
+    await page
+      .getByRole("button", { name: /Confirm Publish Global|确认发布全局策略/ })
+      .click();
+    await expect
+      .poll(
+        async () =>
+          (await fetch(base + "api/policy").then((r) => r.json())).document
+            .profile_sync,
+      )
+      .toMatchObject({ mode: "full", interval_seconds: 120 });
+    console.log("PASS VPN profile sync publication and light/dark layouts");
     assert.deepEqual(errors, []);
     console.log(
       "PASS regular proxy, separate Toolbox route, pick/drop, duplicate retry, CLI sync, save/reload, canceled setup, gateway failure, removal, light and dark/mobile",

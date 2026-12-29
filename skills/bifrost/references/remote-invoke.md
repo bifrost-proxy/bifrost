@@ -7,7 +7,7 @@
 
 ## 连接与授权
 
-1. 先用 `bifrost remote conn status` 核对目标并复用有效授权。多台设备用 `bifrost remote --client-id <唯一前缀> conn status`，每条命令都在 `remote` 后指定同一目标，不凭名称相似度猜测。
+1. 先用 `bifrost remote conn status` 核对目标并复用有效授权。多台设备用 `bifrost remote --device <唯一前缀> conn status`（别名 `--client-id` / `--target`），每条命令都在 `remote` 后指定同一目标，不凭名称相似度猜测。使用 MCP（`bifrost mcp` 默认精简 8 工具模式）时，可直接调用 `list_devices` 查看设备在线态与权限矩阵 `scopes`，并通过 `remote_file`、`remote_exec`、`remote_job` 与 CUA/BUA 共享同一套 `device` 路由。
 2. 首次连接或授权失效时，在目标机用 `bifrost status` 检查正式实例。需要启动时，普通 `bifrost start` 沿用已保存配置，新配置系统代理默认开启，无需接管时加 `--no-system-proxy`。在目标端 WebUI（默认 `http://127.0.0.1:9900/_bifrost/settings?tab=remote-invoke`）确认 Relay 在线。
 3. 目标端选择 Enter Discovery Mode 后，调用端用 `bifrost remote conn up <一次性配对码>`，由目标端批准权限和时长。已有授权的 SSH key 文件用 `bifrost remote conn up --ssh-key <路径>`，省略路径时读取 `BIFROST_REMOTE_SSH_KEY`。不要回显密钥或覆盖已有密钥。连接后复查目标身份。
 4. `bifrost setting shell`、`setting ssh-key` 和 `setting grant` 管理当前本机。需在目标机配置 Shell Access policy 时，在该机查 `bifrost setting shell profile add --help` 和 `bifrost setting shell policy add --help`。确需远程执行系统操作时，应通过已授权的 `remote exec`，不可自行扩权。
@@ -40,6 +40,21 @@
 - 构建等长任务用 `remote exec --detach` 或 `remote run --detach`，保存 `call_id`。断线后用 `remote job list` 找回 ID。它只列出当前调用端记住的后台任务，空列表不能证明远端进程已结束。
 - 用 `remote job status <call_id>` 查状态、`remote job logs <call_id>` 查日志、`remote job watch <call_id>` 等待真实远端退出码。提交成功不代表执行成功，状态不明时不要重复启动，也无需手工复制 relay token。
 - 授权过期或设备身份变化时重新核对目标和授权。`conn down` 会撤销授权，默认影响所选设备的全部 grant，不能当作普通重连步骤。
+
+## MCP 远端文件、命令与后台任务（默认 8 工具 `bifrost mcp`）
+
+通过 `bifrost mcp`（默认精简 8 工具 `repl` 模式）操作已配对远端设备时，先调用 `list_devices` 获取设备名/ID 及 `scopes` 权限矩阵（`grant_scope`、`file_access`、`computer_use`、`browser_use`），再统一传入 `device: "<设备名或前缀>"`（服务端静默兼容旧 `target` 别名）：
+
+- **`remote_file`**：支持 `action` = `read` | `read_many` | `scratch-dir` | `list` | `stat` | `glob` | `find` | `hash` | `outline` | `write` | `edit` | `mkdir` | `move` | `delete` | `patch`。
+  - 建暂存目录：`{ "device": "<id>", "action": "scratch-dir", "cwd": "/repo", "name": ".bifrost-scratch" }`
+  - 写文件（UTF-8 `content` 自动 Base64 编码）：`{ "device": "<id>", "action": "write", "path": "/repo/a.txt", "content": "hello\n", "allow_overwrite": true, "create_parents": true }`
+  - 读/列/移动：`{ "device": "<id>", "action": "read", "path": "/repo/a.txt" }`、`{ "device": "<id>", "action": "list", "path": "/repo" }`、`{ "device": "<id>", "action": "move", "from": "a.txt", "to": "b.txt" }`
+- **`remote_exec`**：优先使用 `program` + `args`，需 shell 时使用 `shell_text`（可选 `cwd`、`env`、`timeout_ms`、`login`）；长任务传 `detach: true` 立即返回 `call_id`。
+  - 前台：`{ "device": "<id>", "program": "git", "args": ["status", "--short"], "cwd": "/repo" }`
+  - 后台：`{ "device": "<id>", "shell_text": "cargo test", "cwd": "/repo", "detach": true }`
+- **`remote_job`**：支持 `action` = `list` | `status` | `logs` | `watch`。
+  - 查列表/状态：`{ "device": "<id>", "action": "list" }`、`{ "device": "<id>", "action": "status", "call_id": "<id>", "wait_ms": 2000 }`
+  - 拉日志/等退出：`{ "device": "<id>", "action": "logs", "call_id": "<id>" }`、`{ "device": "<id>", "action": "watch", "call_id": "<id>" }`
 
 ## Relay TLS 与技能排查
 

@@ -379,6 +379,33 @@ impl Graph {
         r.path.reverse();
         Ok(r)
     }
+    // A live profile trial may change ports but must never discover a new uplink via its own TUN.
+    pub fn pin(&self, old: &Self, index: u32) -> io::Result<()> {
+        let mut servers = vec![];
+        for item in &self.items {
+            servers.push(if let Kind::Proxy(g, _) = &item.kind {
+                let i = old.index(&g.tag)?;
+                let Kind::Proxy(prev, _) = &old.items[i].kind else {
+                    return Err(bad());
+                };
+                if prev.host != g.host {
+                    return Err(bad());
+                }
+                let (mut dst, iface) = match old.servers.get() {
+                    Some(addrs) => addrs[i].ok_or_else(bad)?,
+                    None => (
+                        SocketAddr::new(g.host.parse().map_err(|_| bad())?, g.port),
+                        index,
+                    ),
+                };
+                dst.set_port(g.port);
+                Some((dst, iface))
+            } else {
+                None
+            })
+        }
+        self.servers.set(servers).map_err(|_| bad())
+    }
     pub async fn prepare(&self) -> io::Result<()> {
         if self.servers.get().is_some() {
             return Ok(());

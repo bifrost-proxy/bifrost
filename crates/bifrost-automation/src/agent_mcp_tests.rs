@@ -650,7 +650,7 @@ fn detects_agents_from_path_env_and_mode_variants() {
         detect_registered_mode(&["mcp".into(), "--mode".into(), "other".into()]),
         "custom"
     );
-    assert_eq!(detect_registered_mode(&["mcp".into()]), "full");
+    assert_eq!(detect_registered_mode(&["mcp".into()]), "repl");
 }
 
 #[test]

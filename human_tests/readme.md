@@ -204,6 +204,7 @@
 | [udp-endpoints.md](./udp-endpoints.md) | Hysteria 2, TUIC v5 and WireGuard | 6 | Listener opt-in, certificate export, sing-box TCP/UDP routing, source filtering and device bindings |
 | [managed-devices.md](./managed-devices.md) | 设备管理与私网配置导出 | 4 | 新建、增删改、配置下载、私网授权与撤销 |
 | [private-discovery.md](./private-discovery.md) | 私网服务发现 | 3 | 在线登记、撤权、系统网卡配置、管理端与本机 Bonjour |
+| [vpn-profile-sync.md](./vpn-profile-sync.md) | VPN 全量配置同步 | 4 | 真实 TUN 五协议、组合连接、在线升级、回滚和策略发布 |
 | [vpn-client-manager.md](./vpn-client-manager.md) | 原生 VPN 管理 | 5 | 文件导入、CLI 与浏览器联动、隔离网关和虚拟机系统服务 |
 | [toolbox-vpn-client.md](./toolbox-vpn-client.md) | 工具箱 VPN 客户端 | 4 | 独立入口、导入、CLI 联动、连接失败与恢复 |
 | [vpn-multipath.md](./vpn-multipath.md) | 多节点与规则刷新 | 8 | 网关分发、多跳回滚、真实订阅刷新、工具箱、UDP 改写与撤权、HY2 容量与 TUN 路由 |

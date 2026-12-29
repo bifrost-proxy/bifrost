@@ -17,6 +17,7 @@ pub use account::{Assignment, Override, Plan};
 pub use balance::Reservation;
 pub mod devices;
 mod profile;
+pub mod profile_sync;
 mod tuic;
 pub use tuic::TuicRuleFeed;
 #[cfg(test)]
@@ -26,6 +27,8 @@ pub use profile::{compile, serve, Feed};
 #[derive(Clone, Default, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Document {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_sync: Option<profile_sync::Settings>,
     pub nodes: Vec<Node>,
     pub sets: Vec<Set>,
     pub groups: Vec<Group>,
@@ -132,6 +135,7 @@ fn matches_host(entry: &str, host: &str) -> bool {
 
 impl Document {
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_sync()?;
         let mut ids = HashSet::new();
         for id in self
             .nodes
@@ -324,6 +328,7 @@ pub struct Center {
     current: RwLock<Arc<View>>,
     pool_permits: Mutex<balance::Permits>,
     writer: Mutex<()>,
+    receipts: Mutex<std::collections::BTreeMap<String, profile_sync::Receipt>>,
     fetches: Mutex<account::Ledger>,
     // Bounded by the current set of authenticated bindings, reset on publication.
     observed: Mutex<std::collections::BTreeMap<String, Observation>>,
@@ -350,7 +355,7 @@ impl Center {
     }
     fn stats(&self) -> Value {
         let counts = self.observed.lock();
-        json!({"revision":self.view().revision,"accounts":&*counts,"fetches":&*self.fetches.lock()})
+        json!({"revision":self.view().revision,"accounts":&*counts,"fetches":&*self.fetches.lock(),"profile_sync":&*self.receipts.lock()})
     }
 
     pub fn open(dir: &Path) -> Self {
@@ -376,6 +381,7 @@ impl Center {
             pool_permits: Default::default(),
             writer: Mutex::new(()),
             observed: Default::default(),
+            receipts: Default::default(),
             fetches: Default::default(),
         }
     }

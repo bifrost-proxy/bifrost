@@ -236,6 +236,16 @@ bifrost remote conn up <pair-code>
 bifrost remote --client-id devbox file read README.md --cwd /path/to/repo
 bifrost remote run --script-file ./check.py --interpreter python3 --cwd /path/to/repo
 bifrost remote exec -- bifrost status
+
+# Unified MCP server (defaults to lean 8-tool 'repl' mode: list_devices, automation_repl, automation_docs, computer_status, browser_status, remote_file, remote_exec, remote_job)
+bifrost mcp
+bifrost mcp --device devbox
+bifrost install-mcp
+
+# Local-first or remote (--device) CUA/BUA with interactive_only, snapshot_id stale guards, and image-space browser clicks
+bifrost computer --device devbox state --interactive-only
+bifrost browser --device devbox state --interactive-only
+bifrost browser click --x 320 --y 240 --coordinate-space image --screenshot-id bs_1
 bifrost keep-awake status
 bifrost export rules local-dev -o ./rules.bifrost && bifrost import ./rules.bifrost
 bifrost metrics summary && bifrost completions zsh && bifrost install-skill -y
