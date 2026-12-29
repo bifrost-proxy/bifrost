@@ -13,7 +13,16 @@ pub struct Service {
     pub port: u16,
 }
 
+// At most 42 initial questions (8 types with 4 addresses each, label,
+// peer list). Reserve the single peer query's retries independently.
+const MAX_RETRIES: u8 = 3;
+const LOOKUP_RETRY_BUDGET: u8 = 20;
+
 struct Pending {
+    sent_at: Instant,
+    packet: Vec<u8>,
+    retry_at: Instant,
+    retries: u8,
     query: Query,
     kind: String,
     port: Option<u16>,
@@ -31,6 +40,7 @@ impl Peers {
         txt: &hickory_proto::rr::rdata::TXT,
         own: Ipv4Addr,
         ttl: u32,
+        sent_at: Instant,
     ) -> Option<Self> {
         let [version, full, scoped] = txt.txt_data.as_ref() else {
             return None;
@@ -39,7 +49,7 @@ impl Peers {
             return None;
         }
         let mut peers = Self {
-            expires: Some(Instant::now() + Duration::from_secs(ttl.into())),
+            expires: Some(sent_at + Duration::from_secs(ttl.into())),
             ..Self::default()
         };
         for (list, ids) in [(&mut peers.full, full), (&mut peers.scoped, scoped)] {
@@ -62,6 +72,7 @@ pub struct Directory {
     own: Ipv4Addr,
     source: u16,
     pending: HashMap<u16, Pending>,
+    service_retries_left: u8,
     pub services: BTreeSet<Service>,
     pub resolved: BTreeSet<Ipv4Addr>,
     pub responded: bool,
@@ -91,6 +102,7 @@ impl Directory {
             peers: Peers::default(),
             source: 49152 + (rand::random::<u16>() % 16384),
             pending: HashMap::new(),
+            service_retries_left: LOOKUP_RETRY_BUDGET - MAX_RETRIES,
             services: BTreeSet::new(),
             resolved: BTreeSet::new(),
             responded: false,
@@ -117,9 +129,14 @@ impl Directory {
             .udp(self.source, 53)
             .write(&mut bytes, &payload)
             .map_err(io::Error::other)?;
+        let sent_at = Instant::now();
         self.pending.insert(
             id,
             Pending {
+                sent_at,
+                packet: bytes.clone(),
+                retry_at: sent_at + Duration::from_millis(500),
+                retries: 0,
                 query,
                 kind: kind.to_string(),
                 port,
@@ -150,6 +167,27 @@ impl Directory {
         )?);
         Ok(packets)
     }
+    // Resend only unanswered questions within this lookup. A new round
+    // drops all pending IDs and the first accepted reply consumes its ID.
+    pub fn retry(&mut self, now: Instant) -> Vec<Vec<u8>> {
+        let mut packets = Vec::new();
+        for pending in self.pending.values_mut() {
+            if pending.retries < MAX_RETRIES && now >= pending.retry_at {
+                if pending.query.query_type() != RecordType::TXT {
+                    if self.service_retries_left == 0 {
+                        continue;
+                    }
+                    self.service_retries_left -= 1;
+                }
+                packets.push(pending.packet.clone());
+                pending.retries += 1;
+                pending.retry_at =
+                    now + Duration::from_millis(500 * (1 + u64::from(pending.retries)));
+            }
+        }
+        packets
+    }
+
     pub fn done(&self) -> bool {
         self.responded && self.pending.is_empty()
     }
@@ -186,7 +224,8 @@ impl Directory {
                 if let [a] = r.answers.as_slice() {
                     if a.name == *p.query.name() && a.dns_class == p.query.query_class() {
                         if let RData::TXT(data) = &a.data {
-                            self.peers = Peers::decode(data, self.own, a.ttl).unwrap_or_default();
+                            self.peers =
+                                Peers::decode(data, self.own, a.ttl, p.sent_at).unwrap_or_default();
                         }
                     }
                 }

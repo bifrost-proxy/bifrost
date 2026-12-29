@@ -266,6 +266,62 @@ fn answer(bytes: &[u8], visible: bool) -> Vec<u8> {
 }
 
 #[test]
+fn retry_budget_prioritizes_peer_refresh_and_bounds_the_round() {
+    let mut d = directory::Directory::new(LOCAL);
+    let mut opts = options();
+    opts.service = (0..8).map(|i| format!("app{i}:tcp")).collect();
+    let requests = d.start(&opts).unwrap();
+    let now = Instant::now();
+    let mut count = 0;
+    for ms in [500, 1500, 3000] {
+        let retry = d.retry(now + Duration::from_millis(ms));
+        assert!(retry.contains(requests.last().unwrap()));
+        count += retry.len();
+    }
+    assert!(count <= 20);
+}
+
+#[test]
+fn late_peer_response_does_not_extend_the_grant() {
+    let mut d = directory::Directory::new(LOCAL);
+    let query = d.start(&options()).unwrap().pop().unwrap();
+    let after_start = Instant::now();
+    std::thread::sleep(Duration::from_millis(2));
+    d.answer(&answer(&query, true)[28..]).unwrap();
+    assert!(d.peers.current(Instant::now()));
+    assert!(!d.peers.current(after_start + Duration::from_secs(8)));
+    let mut next = directory::Directory::new(LOCAL);
+    next.peers = d.peers.clone();
+    let current = next.start(&options()).unwrap().pop().unwrap();
+    next.answer(&answer(&current, false)[28..]).unwrap();
+    next.answer(&answer(&query, true)[28..]).unwrap();
+    assert!(!next.peers.current(Instant::now()));
+}
+
+#[test]
+fn retries_are_bounded_and_stop_on_negative_answers() {
+    let mut d = directory::Directory::new(LOCAL);
+    let queries = d.start(&options()).unwrap();
+    let now = Instant::now();
+    assert!(d.retry(now).is_empty());
+    for offset in [500, 1500, 3000] {
+        assert_eq!(
+            d.retry(now + Duration::from_millis(offset)).len(),
+            queries.len()
+        );
+    }
+    assert!(d.retry(now + Duration::from_secs(6)).is_empty());
+    let mut d = directory::Directory::new(LOCAL);
+    for q in d.start(&options()).unwrap() {
+        assert!(d.answer(&answer(&q, false)[28..]).unwrap().is_empty());
+        assert!(d.answer(&answer(&q, true)[28..]).unwrap().is_empty());
+    }
+    assert!(d.done());
+    assert!(d.retry(Instant::now() + Duration::from_secs(1)).is_empty());
+    assert!(d.services.is_empty());
+}
+
+#[test]
 fn private_dns_requires_an_exact_response() {
     let mut d = directory::Directory::new(LOCAL);
     let mut requests = d.start(&options()).unwrap();
@@ -289,6 +345,11 @@ fn private_dns_requires_an_exact_response() {
 }
 
 async fn gateway(sock: UdpSocket, visible: &AtomicBool) {
+    gateway_with_loss(sock, visible, false).await
+}
+
+async fn gateway_with_loss(sock: UdpSocket, visible: &AtomicBool, lose_first: bool) {
+    let mut seen = std::collections::HashSet::new();
     let mut server = Tunn::new(
         StaticSecret::from(SERVER),
         PublicKey::from(&StaticSecret::from(CLIENT)),
@@ -305,6 +366,11 @@ async fn gateway(sock: UdpSocket, visible: &AtomicBool) {
             TunnResult::WriteToNetwork(data) => data.to_vec(),
             TunnResult::WriteToTunnelV4(data, _) => {
                 let reply = if data[16..20] == DNS.octets() {
+                    // Simulate loss of the first copy of each distinct DNS packet,
+                    // including the follow-up address query for a service.
+                    if lose_first && seen.insert(data.to_vec()) {
+                        continue;
+                    }
                     answer(data, visible.load(Ordering::Relaxed))
                 } else if data[9] == 1 {
                     assert_eq!(data[20], 8);
@@ -346,6 +412,17 @@ async fn fixture() -> (UdpSocket, profile::Profile, Vec<u8>) {
 }
 #[tokio::test]
 async fn real_handshake_dns_and_probe_cli() {
+    check_probe(false).await;
+}
+
+#[tokio::test]
+async fn probe_recovers_lost_service_and_address_queries() {
+    timeout(Duration::from_secs(3), check_probe(true))
+        .await
+        .unwrap();
+}
+
+async fn check_probe(lose_first: bool) {
     let folder = tempfile::tempdir().unwrap();
     let dir = &folder.path().join("vpn");
     let (sock, _, bytes) = fixture().await;
@@ -353,7 +430,7 @@ async fn real_handshake_dns_and_probe_cli() {
     fs::write(dir.join("profile-demo.bpf"), bytes).unwrap();
     let visible = AtomicBool::new(true);
     tokio::select! {
-        _=gateway(sock,&visible)=>panic!(),
+        _=gateway_with_loss(sock,&visible,lose_first)=>panic!(),
         result=execute(cmd("probe demo --resolve studio"),dir)=>{
             let status:Value=serde_json::from_str(&result.unwrap()).unwrap();
             assert_eq!(status["state"],"connected");
@@ -581,9 +658,17 @@ fn authenticated_directory_and_local_limits() {
         vec![b"BF1", &[212], &[212]],
         vec![b"BF1", &[212, 212], &[]],
     ] {
-        assert!(directory::Peers::decode(&TXT::from_bytes(data), LOCAL, 8).is_none());
+        assert!(
+            directory::Peers::decode(&TXT::from_bytes(data), LOCAL, 8, Instant::now()).is_none()
+        );
     }
-    assert!(directory::Peers::decode(&TXT::from_bytes(vec![b"BF1", &[], &[]]), LOCAL, 9).is_none());
+    assert!(directory::Peers::decode(
+        &TXT::from_bytes(vec![b"BF1", &[], &[]]),
+        LOCAL,
+        9,
+        Instant::now()
+    )
+    .is_none());
     let now = Instant::now();
     let mut filter = packets::Filter::default();
     let mut opts = options();

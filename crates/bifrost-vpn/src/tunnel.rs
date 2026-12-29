@@ -250,6 +250,8 @@ pub async fn session<L: Link>(
                     dir = next;
                     queries = dir.start(options)?;
                     next_lookup = now + Duration::from_secs(4);
+                } else if online && !dir.done() {
+                    queries = dir.retry(now);
                 }
                 if now >= next_publish {
                     seen.retain(|_, at| now.duration_since(*at) < Duration::from_secs(90));
