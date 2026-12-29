@@ -118,3 +118,43 @@ pub(super) async fn fetch(client: &Client, set: &Value) -> io::Result<Set> {
         Set::source(&v["rules"])
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
+    #[tokio::test]
+    async fn isolated_http_checks_the_dns_body_and_rejects_redirects() {
+        let (stream, mut peer) = duplex(4096);
+        let server = async {
+            let mut bytes = vec![];
+            while !bytes.ends_with(b"\r\n\r\n") {
+                bytes.push(peer.read_u8().await.unwrap());
+            }
+            let headers = String::from_utf8(bytes).unwrap().to_ascii_lowercase();
+            assert!(headers.starts_with("post /dns-query http/1.1"));
+            assert!(headers.contains("content-type: application/dns-message"));
+            assert!(headers.contains("host: resolver.test"));
+            let mut body = [0; 3];
+            peer.read_exact(&mut body).await.unwrap();
+            assert_eq!(body, b"dns"[..]);
+            peer.write_all(b"HTTP/1.1 302 Found\r\nLocation: https://example.org/\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+        };
+        let (result, _) = tokio::join!(
+            http(
+                Box::new(stream),
+                "resolver.test",
+                "/dns-query",
+                false,
+                Some(b"dns".to_vec())
+            ),
+            server
+        );
+        assert!(result.unwrap_err().to_string().contains("request failed"));
+        let (stream, peer) = duplex(4096);
+        drop(peer);
+        assert!(dns::doh(Box::new(stream), "resolver.test", vec![1, 2])
+            .await
+            .is_err());
+    }
+}

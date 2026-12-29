@@ -380,7 +380,22 @@ mod tests {
         for host in ["x", "y", "z"] {
             assert_eq!(g.matches(host, "8.8.8.8".parse().unwrap()), host != "z")
         }
+        let set = Set::Geo(g);
+        assert!(set.matches(&Target {
+            name: "test",
+            addr: "1.0.1.1:80".parse().unwrap(),
+            network: "tcp",
+            query: ""
+        }));
         for bad in [
+            vec![2, 0],
+            vec![1, 0, 2, 1],
+            vec![1, 0, 4, 0x81, 0x04],
+            vec![1, 0, 6, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0],
+            vec![
+                1, 0, 6, 1, 0, 0, 0, 0, 0, 0, 0, 1, 4, 10, 0, 0, 2, 4, 10, 0, 0, 1,
+            ],
+            vec![1, 0, 6, 1, 0, 0, 0, 0, 0, 3, 0, 0],
             vec![1, 0, 8],
             vec![1, 0, 2, 0, 255],
             vec![1, 0, 4, 255, 255, 255, 255],

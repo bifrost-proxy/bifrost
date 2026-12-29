@@ -799,3 +799,115 @@ async fn two_native_clients() {
         result=timeout(Duration::from_secs(30),scenario)=>result.unwrap(),
     }
 }
+
+#[test]
+fn policy_inbound_scope_and_bad_references() {
+    let rule = json!({"inbound":["private-network"],"source_ip_cidr":["10.77.0.0/24"],"ip_cidr":["127.0.0.1/32"],"network":"tcp","port":[7455],"action":"route","outbound":"local"});
+    let mut cfg = conf(1224);
+    cfg["outbounds"] = json!([{"type":"direct","tag":"local"}]);
+    cfg["route"] = json!({"rules":[rule,{"inbound":["private-network"],"action":"reject"}],"final":"private-network"});
+    let p = profile::parse(&bpf(&cfg)).unwrap();
+    let flow = packets::Flow {
+        peer: OTHER,
+        local: 7455,
+        remote: 57321,
+        protocol: 6,
+    };
+    assert!(p.plan.allows(&flow));
+    assert!(!p.plan.allows(&packets::Flow {
+        protocol: 17,
+        ..flow
+    }));
+    assert!(!p.plan.allows(&packets::Flow { local: 22, ..flow }));
+    assert!(!p.plan.allows(&packets::Flow {
+        peer: Ipv4Addr::LOCALHOST,
+        ..flow
+    }));
+    for (key, v) in [
+        ("inbound", json!("missing")),
+        ("outbound", json!("missing")),
+        ("ip_cidr", json!("0.0.0.0/0")),
+        ("port", json!(-1)),
+    ] {
+        let mut bad = cfg.clone();
+        bad["route"]["rules"][0][key] = v;
+        assert!(profile::parse(&bpf(&bad)).is_err(), "{key}");
+    }
+    let set = json!({"type":"inline","tag":"x","rules":[]});
+    for invalid in [
+        json!({"inbounds":[{"type":"http"}]}),
+        json!({"route":{"rule_set":[set,set]}}),
+        json!({"route":{"rule_set":[{"tag":"x","type":"unknown"}]}}),
+        json!({"route":{"rule_set":[{"tag":"x","type":"remote","url":"https://example.org/custom"}]}}),
+        json!({"route":{"rules":[{"action":"reject","type":"logical","rules":[]}]}}),
+        json!({"route":{"rules":[{"action":"script"}]}}),
+        json!({"dns":{"servers":[{"type":"local","tag":"x"},{"type":"local","tag":"x"}]}}),
+        json!({"dns":{"rules":[{"action":"reject"}]}}),
+        json!({"dns":{"servers":[{"type":"https","tag":"x","server":"127.0.0.1","tls":{}}]}}),
+        json!({"dns":{"servers":[{"type":"https","tag":"x","path":"/custom","tls":{}}]}}),
+    ] {
+        assert!(policy::Plan::parse(&invalid).is_err(), "{invalid}");
+    }
+}
+
+#[tokio::test]
+async fn proxy_only_preflight_and_invalid_transports() {
+    let outbound = json!({"type":"trojan","tag":"gateway","server":"127.0.0.1","server_port":12345,"tls":{"enabled":true,"server_name":"localhost","certificate":["a","b"]},"password":"test"});
+    let config = json!({"outbounds":[outbound]});
+    let p = profile::parse(&bpf(&config)).unwrap();
+    assert_eq!(p.gateway.as_ref().unwrap().ca.as_deref(), Some("a\nb"));
+    assert!(p.keys.is_none());
+    let (tx, mut rx) = watch::channel(tunnel::Status::new(&p, "test"));
+    let opt = options();
+    assert!(tunnel::session(&p, &opt, &tunnel::Probe, &tx, 0)
+        .await
+        .is_err());
+    let (mem, _) = memory().await;
+    tokio::select! {
+        _=tunnel::session(&p,&opt,&mem,&tx,0)=>panic!("session closed"),
+        s=timeout(WAIT,rx.wait_for(|s|s.state=="connected"))=>{s.unwrap().unwrap();}
+    }
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("vpn");
+    profile::prepare(&dir).unwrap();
+    assert!(execute(
+        Command::Service {
+            action: "invalid".into()
+        },
+        &dir
+    )
+    .await
+    .is_err());
+    let src = root.path().join("proxy.bpf");
+    fs::write(&src, bpf(&config)).unwrap();
+    profile::store(&dir, &src, "proxy").unwrap();
+    for command in [
+        "connect proxy",
+        "connect proxy --direct 192.0.2.0/24",
+        "connect proxy --mode global --direct 192.0.2.0/24",
+    ] {
+        assert!(execute(cmd(command), &dir).await.is_err());
+    }
+    for (key, val) in [
+        ("server_port", json!(0)),
+        ("plugin", json!("x")),
+        ("tls", json!({"enabled":true,"insecure":true})),
+        ("tls", json!({"enabled":true,"extension":{}})),
+        ("tls", json!({"enabled":true,"certificate":false})),
+        ("type", json!("vmess")),
+    ] {
+        let mut g = outbound.clone();
+        g[key] = val;
+        assert!(gateway::Gateway::extract(&[g]).is_none(), "{key}");
+    }
+    let mut g = outbound;
+    g["type"] = json!("tuic");
+    g["uuid"] = json!("317a839d-1026-4824-85e3-44489b571c79");
+    g["udp_relay_mode"] = json!("other");
+    assert!(gateway::Gateway::extract(&[g.clone()]).is_none());
+    g["udp_relay_mode"] = json!("quic");
+    assert_eq!(
+        gateway::Gateway::extract(&[g]).unwrap().protocol.name(),
+        "tuic"
+    );
+}

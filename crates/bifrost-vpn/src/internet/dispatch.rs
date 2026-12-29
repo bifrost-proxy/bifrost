@@ -191,3 +191,6 @@ impl Exit {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

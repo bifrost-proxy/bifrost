@@ -60,9 +60,20 @@ pub fn pin_udp(s: &std::net::UdpSocket, index: u32) -> io::Result<()> {
 }
 const NETWORKS: [&str; 4] = ["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"];
 fn change(dev: &str, net: &str, add: bool) -> io::Result<()> {
+    let (program, args) = command(std::env::consts::OS, dev, net, add);
+    if !Process::new(program).args(args).output()?.status.success() {
+        let action = if add { "add" } else { "delete" };
+        return Err(io::Error::other(format!(
+            "Cannot {action} route {net} on {dev}"
+        )));
+    }
+    Ok(())
+}
+
+fn command<'a>(os: &str, dev: &'a str, net: &'a str, add: bool) -> (&'static str, Vec<&'a str>) {
     let action = if add { "add" } else { "delete" };
     let v6 = net.contains(':');
-    let (program, args) = if cfg!(target_os = "macos") {
+    if os == "macos" {
         (
             "/sbin/route",
             vec![
@@ -75,7 +86,7 @@ fn change(dev: &str, net: &str, add: bool) -> io::Result<()> {
                 dev,
             ],
         )
-    } else if cfg!(windows) {
+    } else if os == "windows" {
         (
             r"C:\Windows\System32\netsh.exe",
             vec![
@@ -104,13 +115,7 @@ fn change(dev: &str, net: &str, add: bool) -> io::Result<()> {
                 dev,
             ],
         )
-    };
-    if !Process::new(program).args(args).output()?.status.success() {
-        return Err(io::Error::other(format!(
-            "Cannot {action} route {net} on {dev}"
-        )));
     }
-    Ok(())
 }
 pub struct Routes {
     dev: String,
@@ -193,6 +198,57 @@ mod tests {
             let (size, source) = receiver.recv_from(&mut buf).unwrap();
             assert_eq!(source, sender.local_addr().unwrap());
             assert_eq!(&buf[..size], b"pinned");
+        }
+    }
+
+    #[test]
+    fn route_commands_are_interface_scoped_and_reversible() {
+        for net in NETWORKS {
+            let ipv6 = net.contains(':');
+            for add in [true, false] {
+                let verb = if add { "add" } else { "delete" };
+                let (program, args) = command("macos", "utun8", net, add);
+                assert_eq!(program, "/sbin/route");
+                assert_eq!(
+                    args,
+                    [
+                        "-n",
+                        verb,
+                        if ipv6 { "-inet6" } else { "-inet" },
+                        "-net",
+                        net,
+                        "-interface",
+                        "utun8"
+                    ]
+                );
+                let (program, args) = command("windows", "Local Tunnel", net, add);
+                assert_eq!(program, r"C:\Windows\System32\netsh.exe");
+                assert_eq!(
+                    args,
+                    [
+                        "interface",
+                        if ipv6 { "ipv6" } else { "ipv4" },
+                        verb,
+                        "route",
+                        net,
+                        "Local Tunnel",
+                        "store=active"
+                    ]
+                );
+                let (program, args) = command("linux", "tun8", net, add);
+                assert!(program.ends_with("/sbin/ip"));
+                assert_eq!(
+                    args,
+                    [
+                        if ipv6 { "-6" } else { "-4" },
+                        "route",
+                        if add { "add" } else { "del" },
+                        net,
+                        "dev",
+                        "tun8"
+                    ]
+                );
+            }
         }
     }
 
