@@ -132,6 +132,21 @@ pub struct CreatedFeishuGroupRecord {
     pub created_at: u64,
 }
 
+/// Persisted record of a Feishu private collaboration group automatically
+/// created when a non-owner user sends a P2P direct message under
+/// `non_owner_dm_policy = create_group`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NonOwnerDmGroupRecord {
+    pub provider_id: String,
+    pub chat_id: String,
+    pub requester_open_id: String,
+    pub owner_open_id: String,
+    pub source_message_id: String,
+    pub group_name: String,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FeishuMessageAnchor {
     pub provider_id: String,
@@ -1722,6 +1737,155 @@ impl ImGroupContextStore {
             .map_err(|error| format!("read Feishu p2p chat cache: {error}"))
     }
 
+    /// Persist a newly auto-created non-owner DM collaboration group.
+    pub fn save_non_owner_dm_group(&self, record: &NonOwnerDmGroupRecord) -> Result<(), String> {
+        let connection = self.connection.lock();
+        connection
+            .execute(
+                "INSERT INTO im_feishu_non_owner_dm_groups (
+                    provider_id, chat_id, requester_open_id, owner_open_id,
+                    source_message_id, group_name, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(provider_id, chat_id) DO UPDATE SET
+                    group_name = excluded.group_name,
+                    updated_at = excluded.updated_at",
+                params![
+                    record.provider_id,
+                    record.chat_id,
+                    record.requester_open_id,
+                    record.owner_open_id,
+                    record.source_message_id,
+                    record.group_name,
+                    record.created_at,
+                    record.updated_at
+                ],
+            )
+            .map_err(|error| format!("save non-owner DM auto-group record: {error}"))?;
+        Ok(())
+    }
+
+    /// Look up an auto-created non-owner DM group by the triggering P2P message ID
+    /// for idempotent replay handling.
+    pub fn non_owner_dm_group_by_source_message(
+        &self,
+        provider_id: &str,
+        source_message_id: &str,
+    ) -> Result<Option<NonOwnerDmGroupRecord>, String> {
+        let provider_id = provider_id.trim();
+        let source_message_id = source_message_id.trim();
+        if provider_id.is_empty() || source_message_id.is_empty() {
+            return Ok(None);
+        }
+        let connection = self.connection.lock();
+        connection
+            .query_row(
+                "SELECT provider_id, chat_id, requester_open_id, owner_open_id,
+                        source_message_id, group_name, created_at, updated_at
+                 FROM im_feishu_non_owner_dm_groups
+                 WHERE provider_id = ?1 AND source_message_id = ?2
+                 ORDER BY created_at DESC
+                 LIMIT 1",
+                params![provider_id, source_message_id],
+                |row| {
+                    Ok(NonOwnerDmGroupRecord {
+                        provider_id: row.get(0)?,
+                        chat_id: row.get(1)?,
+                        requester_open_id: row.get(2)?,
+                        owner_open_id: row.get(3)?,
+                        source_message_id: row.get(4)?,
+                        group_name: row.get(5)?,
+                        created_at: row.get(6)?,
+                        updated_at: row.get(7)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|error| format!("read non-owner DM group by source message: {error}"))
+    }
+
+    /// Look up the most recent auto-created non-owner DM group for a requester
+    /// whose `updated_at` is at or after `since_ms` (used for short-window burst dedup).
+    pub fn recent_non_owner_dm_group(
+        &self,
+        provider_id: &str,
+        requester_open_id: &str,
+        since_ms: u64,
+    ) -> Result<Option<NonOwnerDmGroupRecord>, String> {
+        let provider_id = provider_id.trim();
+        let requester_open_id = requester_open_id.trim();
+        if provider_id.is_empty() || requester_open_id.is_empty() {
+            return Ok(None);
+        }
+        let connection = self.connection.lock();
+        connection
+            .query_row(
+                "SELECT provider_id, chat_id, requester_open_id, owner_open_id,
+                        source_message_id, group_name, created_at, updated_at
+                 FROM im_feishu_non_owner_dm_groups
+                 WHERE provider_id = ?1 AND requester_open_id = ?2 AND updated_at >= ?3
+                 ORDER BY updated_at DESC
+                 LIMIT 1",
+                params![provider_id, requester_open_id, since_ms],
+                |row| {
+                    Ok(NonOwnerDmGroupRecord {
+                        provider_id: row.get(0)?,
+                        chat_id: row.get(1)?,
+                        requester_open_id: row.get(2)?,
+                        owner_open_id: row.get(3)?,
+                        source_message_id: row.get(4)?,
+                        group_name: row.get(5)?,
+                        created_at: row.get(6)?,
+                        updated_at: row.get(7)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|error| format!("read recent non-owner DM group: {error}"))
+    }
+
+    /// Refresh the `updated_at` timestamp of a reused auto-created non-owner DM group.
+    pub fn touch_non_owner_dm_group(
+        &self,
+        provider_id: &str,
+        chat_id: &str,
+        now: u64,
+    ) -> Result<(), String> {
+        let connection = self.connection.lock();
+        connection
+            .execute(
+                "UPDATE im_feishu_non_owner_dm_groups
+                 SET updated_at = ?3
+                 WHERE provider_id = ?1 AND chat_id = ?2",
+                params![provider_id, chat_id, now],
+            )
+            .map_err(|error| format!("touch non-owner DM group: {error}"))?;
+        Ok(())
+    }
+
+    /// Returns `true` if `chat_id` was automatically created to isolate a
+    /// non-owner DM conversation. Such groups must always stay isolated from
+    /// the Owner's private primary Agent Manager session.
+    pub fn is_non_owner_dm_group(&self, provider_id: &str, chat_id: &str) -> bool {
+        let provider_id = provider_id.trim();
+        let chat_id = chat_id.trim();
+        if provider_id.is_empty() || chat_id.is_empty() {
+            return false;
+        }
+        let connection = self.connection.lock();
+        connection
+            .query_row(
+                "SELECT 1 FROM im_feishu_non_owner_dm_groups
+                 WHERE provider_id = ?1 AND chat_id = ?2
+                 LIMIT 1",
+                params![provider_id, chat_id],
+                |_| Ok(()),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
     /// Atomically claim a welcome-card send slot for `(provider_id, chat_id, user_id)`
     /// if no welcome card was sent within `cooldown_ms`. Returns `Ok(true)` when
     /// claimed and `Ok(false)` when suppressed by cooldown.
@@ -2448,7 +2612,22 @@ fn init_schema(connection: &Connection) -> Result<(), String> {
                 user_id TEXT NOT NULL,
                 last_sent_at INTEGER NOT NULL,
                 PRIMARY KEY(provider_id, chat_id, user_id)
-             );",
+             );
+             CREATE TABLE IF NOT EXISTS im_feishu_non_owner_dm_groups (
+                provider_id TEXT NOT NULL,
+                chat_id TEXT NOT NULL,
+                requester_open_id TEXT NOT NULL,
+                owner_open_id TEXT NOT NULL,
+                source_message_id TEXT NOT NULL,
+                group_name TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY(provider_id, chat_id)
+             );
+             CREATE INDEX IF NOT EXISTS idx_im_feishu_non_owner_dm_groups_source
+                ON im_feishu_non_owner_dm_groups(provider_id, source_message_id);
+             CREATE INDEX IF NOT EXISTS idx_im_feishu_non_owner_dm_groups_requester
+                ON im_feishu_non_owner_dm_groups(provider_id, requester_open_id, updated_at DESC);",
         )
         .map_err(|error| format!("initialize group context schema: {error}"))?;
     if let Err(error) = connection.execute(

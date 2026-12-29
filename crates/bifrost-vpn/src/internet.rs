@@ -39,6 +39,7 @@ pub async fn detour(p: &profile::Profile, bridge: UdpSocket) -> io::Result<()> {
     }
 }
 struct Exit {
+    protocol: &'static str,
     gateway: Option<Arc<Client>>,
     plan: Arc<policy::Plan>,
     snapshot: std::sync::RwLock<policy::Snapshot>,
@@ -62,6 +63,7 @@ impl Exit {
             let initial = p.plan.load_from(None).await?;
             p.plan.updates.initialized();
             return Ok(Self {
+                protocol: "direct",
                 gateway: None,
                 plan: p.plan.clone(),
                 mode: mode.into(),
@@ -95,6 +97,7 @@ impl Exit {
         }
         p.gateway.as_mut().unwrap().host = server.ip().to_string();
         p.uplink = Some(index);
+        let protocol = g.protocol.name();
         p.plan.paths.prepare().await?;
         p.plan.dns.prepare().await?;
         let primary = p.plan.paths.index(&g.tag)?;
@@ -110,6 +113,7 @@ impl Exit {
             has_private: p.keys.is_some(),
             names: Default::default(),
             mode: mode.into(),
+            protocol,
             gateway: Some(hy),
             index,
             policy,
@@ -156,16 +160,17 @@ async fn relay(
     dst: SocketAddr,
     mut flow: mpsc::Receiver<Vec<u8>>,
     out: mpsc::Sender<Datagram>,
+    meter: flows::Meter,
 ) -> io::Result<()> {
     let (tx, rx) = mpsc::channel(32);
     let (back, mut replies) = mpsc::channel(32);
-    let worker = exit.udp_from(Some(src.ip()), dst, rx, back);
+    let worker = exit.udp_from(Some(src.ip()), dst, rx, back, &meter);
     tokio::pin!(worker);
     loop {
         tokio::select! {
             r=&mut worker=>return r,
-            data=flow.recv()=>if let Some(b)=data{let _=tx.try_send(b);}else{return Ok(())},
-            data=replies.recv()=>if let Some(b)=data{let _=out.try_send((b,dst,src));}else{return Ok(())},
+            data=flow.recv()=>if let Some(b)=data{let n=b.len(); if tx.try_send(b).is_ok(){meter.count(n,0);}}else{return Ok(())},
+            data=replies.recv()=>if let Some(b)=data{let n=b.len(); if out.try_send((b,dst,src)).is_ok(){meter.count(0,n);}}else{return Ok(())},
             _=tokio::time::sleep(Duration::from_secs(60))=>return Ok(())
         }
     }
@@ -212,7 +217,8 @@ async fn forward(
             Some((io,src,dst))=tcp.next()=>{
                 if tasks.len()<1024&&public(dst.ip()){
                     let exit=exit.clone();
-                    tasks.spawn(async move{exit.tcp_from(Some(src.ip()),io,dst).await});
+                    let meter=flows::Meter::start(src,dst,"TCP",exit.protocol);
+                    tasks.spawn(async move{exit.tcp_from(Some(src.ip()),io,dst,&meter).await});
                 }
             }
             Some((data,src,dst))=udp_rx.next()=>{
@@ -221,7 +227,8 @@ async fn forward(
                 if flows.get(&key).is_none_or(|tx|tx.is_closed()) {
                     if tasks.len()>=1024||flows.len()>=2048{continue}
                     let (tx,rx)=mpsc::channel(32);
-                    tasks.spawn(relay(exit.clone(),src,dst,rx,out.clone()));
+                    let meter=flows::Meter::start(src,dst,"UDP",exit.protocol);
+                    tasks.spawn(relay(exit.clone(),src,dst,rx,out.clone(),meter));
                     flows.insert(key,tx);
                 }
                 let _=flows[&key].try_send(data);

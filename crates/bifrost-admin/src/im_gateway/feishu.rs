@@ -47,8 +47,9 @@ pub use message_ops::{
 mod chat_ops;
 pub use chat_ops::{
     FeishuApplicationScopes, FeishuChatListPage, FeishuChatMember, FeishuChatMemberListPage,
-    FeishuChatSummary, FeishuScopeItem, DEFAULT_CHAT_LIST_PAGE_SIZE, DEFAULT_CHAT_MEMBERS_LIMIT,
-    MAX_CHAT_LIST_PAGE_SIZE, MAX_CHAT_MEMBERS_LIMIT,
+    FeishuChatSummary, FeishuCreateChatRequest, FeishuScopeItem, DEFAULT_CHAT_LIST_PAGE_SIZE,
+    DEFAULT_CHAT_MEMBERS_LIMIT, MAX_CHAT_LIST_PAGE_SIZE, MAX_CHAT_MEMBERS_LIMIT,
+    REQUIRED_CHAT_CREATE_SCOPES,
 };
 mod chat_ui;
 #[cfg(test)]
@@ -5885,6 +5886,7 @@ mod tests {
             secret_ref: None,
             owner_open_id: None,
             owner_auth_enabled: true,
+            non_owner_dm_policy: Default::default(),
             event_connection_enabled: true,
             event_types: Vec::new(),
             agent_config: None,

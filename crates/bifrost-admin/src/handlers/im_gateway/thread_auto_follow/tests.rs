@@ -24,6 +24,7 @@ fn make_provider(id: &str, policy: GroupThreadAutoFollowPolicy) -> ImProviderCon
         secret_ref: Some("sec_test".to_string()),
         owner_open_id: Some("ou_owner".to_string()),
         owner_auth_enabled: true,
+        non_owner_dm_policy: Default::default(),
         event_connection_enabled: true,
         event_types: vec!["im.message.receive_v1".to_string()],
         agent_config: None,

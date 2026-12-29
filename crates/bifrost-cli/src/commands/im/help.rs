@@ -32,6 +32,7 @@ fn im_option_takes_value(value: &str) -> bool {
                 | "--enabled"
                 | "--owner-open-id"
                 | "--owner-auth-enabled"
+                | "--non-owner-dm-policy"
                 | "--enable-long-connection"
                 | "--runner"
                 | "--agent-runner"
@@ -121,10 +122,10 @@ pub(super) fn print_im_context_help(args: &[String]) {
 
     match (group, action) {
         ("provider", Some("add")) => println!(
-            "Usage: bifrost im provider add <ID> --type <feishu|weixin|wechat> [--app-id <ID>] [--secret <SECRET>] [--display-name <NAME>] [--enabled <BOOL>] [--owner-open-id <ID>] [--owner-auth-enabled <BOOL>] [--enable-long-connection <BOOL>] [--runner <RUNNER>] [--mode <manager|direct>] [--manager-workspace <PATH>] [--manager-max-concurrency <N>] [--show-worker-progress-card <BOOL>] [--group-reply-in-thread <BOOL>] [--brand <BRAND>]"
+            "Usage: bifrost im provider add <ID> --type <feishu|weixin|wechat> [--app-id <ID>] [--secret <SECRET>] [--display-name <NAME>] [--enabled <BOOL>] [--owner-open-id <ID>] [--owner-auth-enabled <BOOL>] [--non-owner-dm-policy <deny|allow|create_group>] [--enable-long-connection <BOOL>] [--runner <RUNNER>] [--mode <manager|direct>] [--manager-workspace <PATH>] [--manager-max-concurrency <N>] [--show-worker-progress-card <BOOL>] [--group-reply-in-thread <BOOL>] [--brand <BRAND>]"
         ),
         ("provider", Some("update")) => println!(
-            "Usage: bifrost im provider update <ID> [--display-name <NAME>] [--enabled <BOOL>] [--owner-open-id <ID>] [--owner-auth-enabled <BOOL>] [--enable-long-connection <BOOL>] [--mode <manager|direct>] [--manager-workspace <PATH>] [--manager-max-concurrency <N>] [--show-worker-progress-card <BOOL>] [--group-reply-in-thread <BOOL>]"
+            "Usage: bifrost im provider update <ID> [--display-name <NAME>] [--enabled <BOOL>] [--owner-open-id <ID>] [--owner-auth-enabled <BOOL>] [--non-owner-dm-policy <deny|allow|create_group>] [--enable-long-connection <BOOL>] [--mode <manager|direct>] [--manager-workspace <PATH>] [--manager-max-concurrency <N>] [--show-worker-progress-card <BOOL>] [--group-reply-in-thread <BOOL>]"
         ),
         ("owner-grants", Some("list")) => {
             println!("Usage: bifrost im owner-grants list --provider <ID> [--json]")
@@ -138,6 +139,12 @@ pub(super) fn print_im_context_help(args: &[String]) {
         ("owner-grants", _) => {
             println!("Usage: bifrost im owner-grants <list|revoke|clear> --provider <ID> [--json]")
         }
+        ("provider", Some("list")) => println!(
+            "Usage: bifrost im provider list [--json]"
+        ),
+        ("provider", Some("get")) => println!(
+            "Usage: bifrost im provider get <ID> [--json]"
+        ),
         ("provider", Some("delete" | "status")) => println!(
             "Usage: bifrost im provider {} <ID>",
             action.unwrap_or_default()
@@ -149,7 +156,7 @@ pub(super) fn print_im_context_help(args: &[String]) {
             "Usage: bifrost im provider scopes <PROVIDER_ID> [--format human|json|json-pretty]\n\nLists granted and ungranted Feishu application permission scopes via GET /application/v6/scopes."
         ),
         ("provider", _) => println!(
-            "Usage: bifrost im provider <list|add|update|delete|status|capabilities|scopes>"
+            "Usage: bifrost im provider <list|get|add|update|delete|status|capabilities|scopes>"
         ),
         ("send", _) => print_im_send_help(),
         ("recall", _) => println!(

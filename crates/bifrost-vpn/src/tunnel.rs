@@ -332,6 +332,7 @@ async fn exchange<L: Link>(
     let mut next_lookup = last;
     let mut next_publish = last;
     let mut filter = Filter::default();
+    let mut meters = flows::Private::default();
     let mut seen = HashMap::new();
     let mut dir = Directory::new(p.ip);
     let mut previous = None;
@@ -371,6 +372,7 @@ async fn exchange<L: Link>(
                 if now >= next_publish {
                     seen.retain(|_, at| now.duration_since(*at) < Duration::from_secs(90));
                     filter.prune(now);
+                    meters.prune(now);
                     let visible = previous
                         .as_ref()
                         .filter(|(_, until)| now < *until && !dir.done())
@@ -391,6 +393,7 @@ async fn exchange<L: Link>(
                 };
                 filter.outbound(&packet, Instant::now());
                 send(&socket, tunnel.encapsulate(bytes, &mut out)).await?;
+                meters.packet(p.ip, packet.flow, n, 0);
             }
             Event::Network(n) => {
                 if n == 0 {
@@ -434,6 +437,7 @@ async fn exchange<L: Link>(
                                         seen.insert(packet.flow.peer, last);
                                     }
                                     dev.write(bytes).await?;
+                                    meters.packet(p.ip, packet.flow, 0, bytes.len());
                                 }
                             }
                             break;

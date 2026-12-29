@@ -13,6 +13,7 @@ import {
 } from "./model";
 
 type Props = {
+  system: boolean;
   busy: boolean;
   running: boolean;
   run: (work: () => Promise<void>) => Promise<void>;
@@ -22,6 +23,7 @@ type Props = {
 
 export default function ProfileImport({
   busy,
+  system,
   running,
   run,
   refresh,
@@ -48,6 +50,7 @@ export default function ProfileImport({
       try {
         await post("/vpn-client", {
           action: "import",
+          system,
           name: localName,
           content: await readProfile(file),
         });
@@ -74,9 +77,10 @@ export default function ProfileImport({
             action: "state",
           });
           const imported = next.profiles.find((p) => p.name === localName);
-          if (imported && !next.running)
+          if (imported && !next.running && next.system === system)
             await post("/vpn-client", {
               action: "connect",
+              system,
               settings: defaults(imported),
             });
         } catch {

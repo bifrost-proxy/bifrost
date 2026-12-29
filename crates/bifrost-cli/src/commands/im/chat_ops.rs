@@ -728,6 +728,18 @@ pub(super) fn handle_im_provider_scopes(host: &str, port: u16, args: &[String]) 
         for item in &ungranted {
             println!("    ✗ {}", item["scope_name"].as_str().unwrap_or("-"));
         }
+        if resp["create_group_scope_required"]
+            .as_bool()
+            .unwrap_or(false)
+            && !resp["create_group_scope_granted"]
+                .as_bool()
+                .unwrap_or(false)
+        {
+            println!(
+                "  {} non_owner_dm_policy=create_group requires Feishu scope 'im:chat:create' or 'im:chat'.",
+                "!".bright_yellow().bold()
+            );
+        }
     }
     Ok(())
 }

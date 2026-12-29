@@ -1,8 +1,9 @@
 //! Install a dedicated, machine-owned manager. Never run a user-writable
 //! executable or read a user's home directory from a privileged boot job.
+pub(crate) mod access;
 mod launcher;
 use super::*;
-pub(crate) use launcher::open;
+pub(crate) use launcher::{open, pair};
 use std::{fs, process::Command as Process};
 const ID: &str = "io.bifrost.vpn";
 const LABEL: &str = "/Library/LaunchDaemons/io.bifrost.vpn.plist";
@@ -155,7 +156,10 @@ pub async fn service(action: &str) -> io::Result<String> {
         "dashboard" => return control::manager::url(&dir),
         "run" => return control::manager::run(&dir, true).await,
         "install" => install(&root())?,
-        "remove" => unregister(std::env::consts::OS, registration_path(), invoke)?,
+        "remove" => {
+            unregister(std::env::consts::OS, registration_path(), invoke)?;
+            access::revoke(&root())?;
+        }
         _ => return Err(invalid("Unknown service action")),
     }
     Ok("Service updated. Existing profiles are retained.".into())

@@ -240,6 +240,7 @@ fn add_feishu_provider(
         secret_ref: Some("secret_test".to_string()),
         owner_open_id: Some("ou_owner".to_string()),
         owner_auth_enabled: true,
+        non_owner_dm_policy: Default::default(),
         event_connection_enabled: false,
         event_types: vec!["message.receive".to_string()],
         agent_config: Some(ImProviderAgentConfig {
@@ -2162,6 +2163,7 @@ async fn feishu_typing_reaction_post_bundle_no_auto_file_and_manager_silent_busy
         secret_ref: Some("sec_ux".to_string()),
         owner_open_id: Some("ou_owner".to_string()),
         owner_auth_enabled: true,
+        non_owner_dm_policy: Default::default(),
         event_connection_enabled: false,
         event_types: Vec::new(),
         agent_config: Some(ImProviderAgentConfig {
@@ -2543,6 +2545,7 @@ async fn manager_callbacks_store_worktree_and_direct_fallback_cover_edge_branche
         secret_ref: Some("tok".to_string()),
         owner_open_id: Some("owner@im.wechat".to_string()),
         owner_auth_enabled: true,
+        non_owner_dm_policy: Default::default(),
         event_connection_enabled: false,
         event_types: Vec::new(),
         agent_config: Some(ImProviderAgentConfig {
@@ -3194,6 +3197,7 @@ async fn worker_callback_survives_turn_end_clear_session_and_cross_process_activ
         secret_ref: Some("sec_zero_loss".to_string()),
         owner_open_id: Some("ou_owner".to_string()),
         owner_auth_enabled: true,
+        non_owner_dm_policy: Default::default(),
         event_connection_enabled: false,
         event_types: Vec::new(),
         agent_config: Some(ImProviderAgentConfig {
@@ -3323,6 +3327,7 @@ async fn worker_send_defaults_to_steer_supports_queue_mode_and_full_lifecycle() 
         secret_ref: None,
         owner_open_id: Some("ou_owner".to_string()),
         owner_auth_enabled: true,
+        non_owner_dm_policy: Default::default(),
         event_connection_enabled: false,
         event_types: Vec::new(),
         agent_config: Some(ImProviderAgentConfig {
@@ -3730,6 +3735,7 @@ async fn feishu_doc_and_base_comment_mention_end_to_end_receive_hydrate_and_repl
         secret_ref: Some("sec_doc".to_string()),
         owner_open_id: Some("ou_human_1".to_string()),
         owner_auth_enabled: true,
+        non_owner_dm_policy: Default::default(),
         event_connection_enabled: false,
         event_types: Vec::new(),
         agent_config: Some(ImProviderAgentConfig {
@@ -4022,6 +4028,7 @@ async fn manager_lifecycle_edge_errors_and_doc_comment_error_paths_are_handled_c
         secret_ref: Some("sec_edge2".to_string()),
         owner_open_id: Some("ou_human_1".to_string()),
         owner_auth_enabled: true,
+        non_owner_dm_policy: Default::default(),
         event_connection_enabled: false,
         event_types: Vec::new(),
         agent_config: Some(ImProviderAgentConfig {
@@ -4546,6 +4553,7 @@ async fn feishu_doc_comment_reactions_send_routing_and_merge_forward_hydration()
         secret_ref: Some("sec_ux2".to_string()),
         owner_open_id: Some("ou_owner".to_string()),
         owner_auth_enabled: true,
+        non_owner_dm_policy: Default::default(),
         event_connection_enabled: false,
         event_types: Vec::new(),
         agent_config: Some(ImProviderAgentConfig {
@@ -5895,6 +5903,7 @@ async fn manager_mode_routes_all_authorized_sources_through_manager_with_model_i
         secret_ref: Some("sec_unify".to_string()),
         owner_open_id: Some("ou_owner".to_string()),
         owner_auth_enabled: true,
+        non_owner_dm_policy: Default::default(),
         event_connection_enabled: false,
         event_types: Vec::new(),
         agent_config: Some(ImProviderAgentConfig {

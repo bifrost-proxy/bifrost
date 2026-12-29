@@ -1038,6 +1038,8 @@ bifrost im provider list
 bifrost im provider add feishu-main --type feishu --runner traex
 bifrost im provider add weixin-main --type weixin --runner codex
 bifrost im provider update feishu-main --mode manager --manager-max-concurrency 8 --show-worker-progress-card true
+bifrost im provider get feishu-main
+bifrost im provider update feishu-main --non-owner-dm-policy create_group
 bifrost im provider add feishu-main --type feishu --app-id cli_xxx --secret env:FEISHU_APP_SECRET --owner-open-id ou_xxx --enabled true
 bifrost im target add oncall --receive-id-type chat_id --receive-id oc_xxx
 bifrost im send --text "hello owner"
@@ -1058,6 +1060,8 @@ bifrost im messages list --direction inbound
 - 手动凭据配置：已持有 App ID / Secret 时继续传 `--app-id`、`--secret env:NAME`、`--owner-open-id` 等字段。Feishu / Weixin / WeChat provider 仍必须绑定 Runner。
 
 Runner 选择规则：交互式终端中未传 `--runner` 时会展示启用 Runner 列表，使用上下键和回车选择；stdin 非交互时必须显式传 `--runner`，否则命令会报错并列出可用 Runner。`--runner` 会校验是否存在且启用，支持常见别名如 `codex`、`traex` / `trae`、`Claude Code`；错误信息会同时提示当前可用 Runner 和内置默认 Runner 类型。Feishu / Weixin provider 的 `base_url` 由 provider 类型固定管理，CLI 不接受 `--base-url`，避免把不同平台的 OpenAPI 入口写错到 provider 配置中。
+
+飞书 Provider 支持非 Owner 私聊策略（`non_owner_dm_policy`），可通过 CLI（`bifrost im provider add/update ... --non-owner-dm-policy <deny|allow|create_group>` 与 `bifrost im provider get <id>`）或 Web 设置页配置，默认为 `deny`（拒绝非管理员私聊并礼貌回复，不触发任务执行）；设为 `allow` 时允许非管理员在独立隔离会话中直接私聊并继续受 Owner 授权审批保护；设为 `create_group` 时会自动创建包含管理员、机器人与发起人的私有协作群并在新群直接发起隔离任务对话（需开通飞书 `im:chat:create` 或 `im:chat` 权限），若未配置 `owner_open_id` 或建群失败则严格 fail-closed 拒绝执行，管理员本人私聊始终直通不受影响。
 
 需要 provider 的 IM 命令都支持 `--provider <id>` 显式指定。未提供 `--provider` 时，CLI 会复用统一选择逻辑：只有一个 enabled provider 时自动选择；多个 enabled provider 且处于交互式终端时展示列表让用户选择；多个 provider 且 stdin 非交互时会要求显式传 `--provider`。`bifrost im send` 未传 `--target` 时默认发送给所选 provider 的 owner，因此 provider 需要配置 `owner_open_id`（可在创建时用 `--owner-open-id`，或由后端连接飞书后自动检测）。
 

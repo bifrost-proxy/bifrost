@@ -867,6 +867,7 @@ async fn two_native_clients() {
             .unwrap();
         assert!(result.status.success());
     };
+    let journal = flows::Journal::default();
     let scenario = async {
         ra.wait_for(|s| s.state == "connected").await.unwrap();
         rb.wait_for(|s| s.state == "connected").await.unwrap();
@@ -906,6 +907,17 @@ async fn two_native_clients() {
         app_b.send(&reply).await.unwrap();
         let n = app_a.recv(&mut buf).await.unwrap();
         assert_eq!(&buf[20..n], &reply[20..]);
+        // Only accepted inner packets count, including their IP headers.
+        let totals = |kind: &str| {
+            journal
+                .snapshot()
+                .iter()
+                .filter(|f| f.route == "WireGuard" && f.network == kind && f.target.ip() == b.ip)
+                .fold((0u64, 0u64), |(up, down), f| (up + f.up, down + f.down))
+        };
+        assert_eq!(totals("UDP"), (0, datagram.len() as u64));
+        assert_eq!(totals("TCP"), (syn.len() as u64, 0));
+        assert_eq!(totals("ICMP"), (echo.len() as u64, reply.len() as u64));
         update("revoke");
         app_b.send(&datagram).await.unwrap();
         assert!(timeout(Duration::from_millis(350), app_a.recv(&mut buf))
@@ -915,12 +927,13 @@ async fn two_native_clients() {
             .await
             .unwrap();
         rb.wait_for(|s| s.full_access.is_empty()).await.unwrap();
+        assert_eq!(totals("UDP"), (0, datagram.len() as u64));
         println!(
             "PASS hot allow, service discovery, arbitrary UDP, TCP SYN, ping, immediate revoke"
         );
     };
     tokio::select! {
-        result=tunnel::session(&a,&opts,&left,&ta,0)=>panic!("{result:?}"),
+        result=flows::CURRENT.scope(journal.clone(),tunnel::session(&a,&opts,&left,&ta,0))=>panic!("{result:?}"),
         result=tunnel::session(&b,&opts,&right,&tb,0)=>panic!("{result:?}"),
         result=timeout(Duration::from_secs(30),scenario)=>result.unwrap(),
     }

@@ -1,0 +1,265 @@
+//! Bounded connection metadata only. The manager owns the journal, so one
+//! user's tunnel never shares a process-global stream with another manager.
+use super::*;
+use serde::Deserialize;
+use std::{
+    net::SocketAddr,
+    pin::Pin,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        Arc, Mutex,
+    },
+    task::{Context, Poll},
+};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Flow {
+    pub id: String,
+    pub source: SocketAddr,
+    pub target: SocketAddr,
+    pub host: String,
+    pub network: String,
+    pub route: String,
+    pub up: u64,
+    pub down: u64,
+    pub elapsed_ms: u64,
+    pub open: bool,
+}
+struct Entry {
+    flow: Mutex<Flow>,
+    labeled: AtomicBool,
+    start: Instant,
+    up: AtomicU64,
+    down: AtomicU64,
+}
+#[derive(Default, Clone)]
+pub(crate) struct Journal(Arc<Mutex<Vec<Arc<Entry>>>>);
+tokio::task_local! {pub(crate) static CURRENT: Journal;}
+const LIMIT: usize = 1024;
+
+impl Journal {
+    pub fn snapshot(&self) -> Vec<Flow> {
+        let mut rows = vec![];
+        self.0.lock().unwrap().retain(|entry| {
+            let meta = entry.flow.lock().unwrap();
+            let mut row = meta.clone();
+            row.open = Arc::strong_count(entry) > 1;
+            // Wait for DNS/SNI and the actual routing decision before creating
+            // an immutable host/protocol bucket in the traffic store.
+            if !entry.labeled.load(Relaxed) {
+                if row.open {
+                    return true;
+                }
+                row.route = "Unknown".into();
+            }
+            row.up = entry.up.load(Relaxed);
+            row.down = entry.down.load(Relaxed);
+            row.elapsed_ms = entry.start.elapsed().as_millis() as u64;
+            let open = row.open;
+            rows.push(row);
+            open
+        });
+        rows
+    }
+    pub fn begin(
+        &self,
+        source: SocketAddr,
+        target: SocketAddr,
+        network: &str,
+        route: &str,
+    ) -> Meter {
+        let mut all = self.0.lock().unwrap();
+        if all.len() >= LIMIT {
+            if let Some(i) = all.iter().position(|e| Arc::strong_count(e) == 1) {
+                all.swap_remove(i);
+            } else {
+                return Meter::default();
+            }
+        }
+        let entry = Arc::new(Entry {
+            flow: Mutex::new(Flow {
+                id: uuid::Uuid::new_v4().simple().to_string(),
+                source,
+                target,
+                host: String::new(),
+                network: network.into(),
+                route: route.into(),
+                up: 0,
+                down: 0,
+                elapsed_ms: 0,
+                open: true,
+            }),
+            labeled: AtomicBool::new(route == "WireGuard"),
+            start: Instant::now(),
+            up: AtomicU64::new(0),
+            down: AtomicU64::new(0),
+        });
+        all.push(entry.clone());
+        Meter(Some(entry))
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Meter(Option<Arc<Entry>>);
+impl Meter {
+    pub fn start(src: SocketAddr, dst: SocketAddr, network: &str, route: &str) -> Self {
+        CURRENT
+            .try_with(|j| j.begin(src, dst, network, route))
+            .unwrap_or_default()
+    }
+    pub fn label(&self, host: &str, route: Option<&str>) {
+        if let Some(entry) = &self.0 {
+            let mut flow = entry.flow.lock().unwrap();
+            if !host.is_empty()
+                && host.len() <= 253
+                && host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
+            {
+                flow.host = host.trim_end_matches('.').to_ascii_lowercase();
+            }
+            entry.labeled.store(true, Relaxed);
+            if let Some(route) = route {
+                flow.route = route.into()
+            }
+        }
+    }
+    pub fn count(&self, up: usize, down: usize) {
+        if let Some(e) = &self.0 {
+            if up != 0 {
+                e.up.fetch_add(up as u64, Relaxed);
+            }
+            if down != 0 {
+                e.down.fetch_add(down as u64, Relaxed);
+            }
+        }
+    }
+    pub fn stream<S>(&self, stream: S) -> Measured<'_, S> {
+        Measured(self, stream)
+    }
+}
+
+pub(crate) struct Measured<'a, S>(&'a Meter, S);
+impl<S: AsyncRead + Unpin> AsyncRead for Measured<'_, S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let r = Pin::new(&mut self.1).poll_read(cx, buf);
+        self.0.count(0, buf.filled().len() - before);
+        r
+    }
+}
+impl<S: AsyncWrite + Unpin> AsyncWrite for Measured<'_, S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let r = Pin::new(&mut self.1).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = r {
+            self.0.count(n, 0);
+        }
+        r
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.1).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.1).poll_shutdown(cx)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Private(std::collections::HashMap<packets::Flow, (Instant, Meter)>);
+impl Private {
+    pub fn prune(&mut self, now: Instant) {
+        self.0
+            .retain(|_, (last, _)| now.duration_since(*last) < Duration::from_secs(60));
+    }
+    pub fn packet(&mut self, ip: Ipv4Addr, key: packets::Flow, up: usize, down: usize) {
+        if self.0.len() >= LIMIT && !self.0.contains_key(&key) {
+            return;
+        }
+        let now = Instant::now();
+        let (last, meter) = self.0.entry(key).or_insert_with(|| {
+            let network = match key.protocol {
+                6 => "TCP",
+                17 => "UDP",
+                _ => "ICMP",
+            };
+            (
+                now,
+                Meter::start(
+                    (ip, key.local).into(),
+                    (key.peer, key.remote).into(),
+                    network,
+                    "WireGuard",
+                ),
+            )
+        });
+        *last = now;
+        meter.count(up, down);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn private_flows_expire_and_finished_connections_are_delivered_once() {
+        let log = Journal::default();
+        let local = Ipv4Addr::new(10, 77, 0, 2);
+        let mut cache = Private::default();
+        CURRENT
+            .scope(log.clone(), async {
+                for protocol in [1, 6, 17] {
+                    let key = packets::Flow {
+                        peer: DNS,
+                        local: 1234,
+                        remote: 53,
+                        protocol,
+                    };
+                    cache.packet(local, key, 42, 0);
+                    cache.packet(local, key, 0, 56);
+                }
+            })
+            .await;
+        let rows = log.snapshot();
+        assert_eq!(rows.len(), 3);
+        assert!(rows
+            .iter()
+            .all(|r| r.open && r.up == 42 && r.down == 56 && r.route == "WireGuard"));
+        cache.prune(Instant::now() + Duration::from_secs(61));
+        let rows = log.snapshot();
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|r| !r.open));
+        assert!(log.snapshot().is_empty());
+    }
+    #[test]
+    fn bounded_journal_never_evicts_live_connections_or_accepts_urls() {
+        let log = Journal::default();
+        let src = "10.77.0.2:443".parse().unwrap();
+        let create = || log.begin(src, src, "TCP", "hysteria2");
+        let mut active: Vec<_> = (0..LIMIT).map(|_| create()).collect();
+        assert!(create().0.is_none());
+        assert!(log.snapshot().is_empty());
+        for meter in &active {
+            meter.label("", None);
+        }
+        active.pop();
+        let last = create();
+        last.label("APP.Example.", None);
+        last.label("https://not-a-host/path", Some("Rejected"));
+        let rows = log.snapshot();
+        assert_eq!(rows.len(), LIMIT);
+        let row = rows.last().unwrap();
+        assert_eq!(row.host, "app.example");
+        assert_eq!(row.route, "Rejected");
+        assert!(serde_json::to_vec(&rows).unwrap().len() < 1024 * 1024);
+    }
+}

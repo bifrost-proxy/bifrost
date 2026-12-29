@@ -11,6 +11,7 @@ export type ConnectionState =
   | "failed";
 
 export type ImProviderAgentMode = "manager" | "direct";
+export type NonOwnerDmPolicy = "deny" | "allow" | "create_group";
 export type GroupThreadAutoFollowPolicy = "mention_only" | "auto_selective";
 export type GroupThreadTriageMode = "lightweight" | "direct_no_action";
 
@@ -33,6 +34,7 @@ export interface ImProviderConfig {
   secret_configured?: boolean;
   owner_open_id?: string;
   owner_auth_enabled?: boolean;
+  non_owner_dm_policy?: NonOwnerDmPolicy;
   event_connection_enabled: boolean;
   event_types: string[];
   agent_config?: {
@@ -508,6 +510,16 @@ export function effectiveOwnerAuthEnabled(
   provider?: Pick<ImProviderConfig, "owner_auth_enabled">,
 ): boolean {
   return provider?.owner_auth_enabled !== false;
+}
+
+export function effectiveNonOwnerDmPolicy(
+  provider?: Pick<ImProviderConfig, "non_owner_dm_policy">,
+): NonOwnerDmPolicy {
+  const policy = provider?.non_owner_dm_policy;
+  if (policy === "allow" || policy === "create_group" || policy === "deny") {
+    return policy;
+  }
+  return "deny";
 }
 
 export async function listOwnerGrants(

@@ -268,6 +268,9 @@ pub(super) async fn handle_provider_by_id(
                 Ok(v) => v,
                 Err(resp) => return resp,
             };
+            if let Err(err) = validate_provider_patch(&patch) {
+                return error_response(StatusCode::BAD_REQUEST, &err);
+            }
             let Some(mut existing) = service.provider_store.get(id) else {
                 return error_response(StatusCode::NOT_FOUND, "Provider not found");
             };
@@ -370,6 +373,7 @@ mod tests {
             secret_ref: None,
             owner_open_id: None,
             owner_auth_enabled: true,
+            non_owner_dm_policy: Default::default(),
             event_connection_enabled: false,
             event_types: Vec::new(),
             agent_config: None,

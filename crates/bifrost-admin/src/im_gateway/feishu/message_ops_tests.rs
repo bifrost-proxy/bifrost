@@ -27,6 +27,7 @@ fn mock_feishu_config(base_url: String) -> ImProviderConfig {
         secret_ref: Some("secret_test".to_string()),
         owner_open_id: Some("ou_owner".to_string()),
         owner_auth_enabled: true,
+        non_owner_dm_policy: Default::default(),
         event_connection_enabled: false,
         event_types: Vec::new(),
         agent_config: None,

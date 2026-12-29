@@ -13,6 +13,7 @@ pub const DEFAULT_CHAT_MEMBERS_LIMIT: usize = 100;
 pub const MAX_CHAT_MEMBERS_LIMIT: usize = 500;
 const CHAT_MEMBERS_PAGE_SIZE: usize = 100;
 const MAX_CHAT_MEMBER_PAGES: usize = 10;
+pub const REQUIRED_CHAT_CREATE_SCOPES: &[&str] = &["im:chat:create", "im:chat"];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeishuChatSummary {
@@ -76,6 +77,50 @@ pub struct FeishuScopeItem {
 pub struct FeishuApplicationScopes {
     pub granted: Vec<FeishuScopeItem>,
     pub ungranted: Vec<FeishuScopeItem>,
+}
+
+impl FeishuApplicationScopes {
+    /// Returns true when the app holds `im:chat:create` or `im:chat` needed
+    /// for creating private collaboration groups.
+    pub fn has_chat_create_scope(&self) -> bool {
+        self.granted
+            .iter()
+            .any(|item| REQUIRED_CHAT_CREATE_SCOPES.contains(&item.scope_name.as_str()))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FeishuCreateChatRequest {
+    pub name: String,
+    pub description: Option<String>,
+    pub owner_id: Option<String>,
+    pub user_id_list: Vec<String>,
+    pub chat_mode: String,
+    pub chat_type: String,
+    pub group_message_type: Option<String>,
+    pub set_bot_manager: bool,
+    pub uuid: Option<String>,
+}
+
+impl FeishuCreateChatRequest {
+    pub fn private_group(
+        name: impl Into<String>,
+        owner_open_id: impl Into<String>,
+        user_id_list: Vec<String>,
+        uuid: Option<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            description: None,
+            owner_id: Some(owner_open_id.into()),
+            user_id_list,
+            chat_mode: "group".to_string(),
+            chat_type: "private".to_string(),
+            group_message_type: None,
+            set_bot_manager: true,
+            uuid,
+        }
+    }
 }
 
 fn check_feishu_code(operation: &str, body: &Value) -> Result<()> {
@@ -382,6 +427,208 @@ impl FeishuProvider {
         granted.sort_by(|a, b| a.scope_name.cmp(&b.scope_name));
         ungranted.sort_by(|a, b| a.scope_name.cmp(&b.scope_name));
         Ok(FeishuApplicationScopes { granted, ungranted })
+    }
+
+    /// Create a Feishu chat via `POST /open-apis/im/v1/chats?user_id_type=open_id`.
+    ///
+    /// Supports inviting explicit members (`user_id_list`), setting `owner_id`,
+    /// optional `set_bot_manager=true`, and idempotency `uuid`.
+    pub async fn create_chat(
+        &self,
+        config: &ImProviderConfig,
+        request: &FeishuCreateChatRequest,
+    ) -> Result<super::FeishuCreatedChat> {
+        let name = request.name.trim();
+        if name.is_empty() {
+            return Err(BifrostError::Config(
+                "Feishu create_chat name must not be empty".to_string(),
+            ));
+        }
+        let base_url = Self::base_url(config);
+        let app_secret = config.secret_ref.as_deref().unwrap_or_default();
+        let token = self.get_tenant_token(config, app_secret).await?;
+
+        let mut url = format!("{base_url}/im/v1/chats?user_id_type=open_id");
+        if request.set_bot_manager {
+            url.push_str("&set_bot_manager=true");
+        }
+        if let Some(uuid) = request
+            .uuid
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            url.push_str(&format!("&uuid={}", urlencoding::encode(uuid)));
+        }
+
+        let mut deduped_users: Vec<String> = Vec::new();
+        for user_id in &request.user_id_list {
+            let trimmed = user_id.trim();
+            if !trimmed.is_empty() && !deduped_users.iter().any(|existing| existing == trimmed) {
+                deduped_users.push(trimmed.to_string());
+            }
+        }
+
+        let chat_mode = if request.chat_mode.trim().is_empty() {
+            "group"
+        } else {
+            request.chat_mode.trim()
+        };
+        let chat_type = if request.chat_type.trim().is_empty() {
+            "private"
+        } else {
+            request.chat_type.trim()
+        };
+
+        let mut body = serde_json::json!({
+            "name": name,
+            "chat_mode": chat_mode,
+            "chat_type": chat_type,
+        });
+        if let Some(description) = request
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            body["description"] = serde_json::json!(description);
+        }
+        if let Some(owner_id) = request
+            .owner_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            body["owner_id"] = serde_json::json!(owner_id);
+        }
+        if !deduped_users.is_empty() {
+            body["user_id_list"] = serde_json::json!(deduped_users);
+        }
+        if let Some(group_message_type) = request
+            .group_message_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            body["group_message_type"] = serde_json::json!(group_message_type);
+        }
+
+        let response = self
+            .http
+            .post(&url)
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|error| {
+                BifrostError::Network(format!("Feishu create_chat request failed: {error}"))
+            })?;
+        let request_id = response
+            .headers()
+            .get("x-tt-logid")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        let value: Value = response.json().await.map_err(|error| {
+            BifrostError::Network(format!("Feishu create_chat response parse failed: {error}"))
+        })?;
+        let code = value
+            .get("code")
+            .and_then(Value::as_i64)
+            .unwrap_or_default();
+        if code != 0 {
+            let message = value
+                .get("msg")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown error");
+            let request_suffix = request_id
+                .as_deref()
+                .map(|id| format!(", request_id={id}"))
+                .unwrap_or_default();
+            let lower = message.to_ascii_lowercase();
+            let scope_hint = if code == 99991672
+                || lower.contains("scope")
+                || lower.contains("permission")
+                || lower.contains("im:chat")
+            {
+                " (missing Feishu scope: grant im:chat:create or im:chat and republish the app)"
+            } else {
+                ""
+            };
+            return Err(BifrostError::Network(format!(
+                "Feishu create_chat failed: code={code}, msg={message}{request_suffix}{scope_hint}"
+            )));
+        }
+        let data = value.get("data").unwrap_or(&value);
+        let chat_id = data
+            .get("chat_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| {
+                BifrostError::Network("Feishu create_chat response missing chat_id".to_string())
+            })?
+            .to_string();
+        let response_name = data
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or(name)
+            .to_string();
+        Ok(super::FeishuCreatedChat {
+            chat_id,
+            name: response_name,
+        })
+    }
+
+    /// Best-effort lookup of a user's display name via
+    /// `GET /open-apis/contact/v3/users/:open_id?user_id_type=open_id`.
+    pub async fn fetch_user_display_name(
+        &self,
+        config: &ImProviderConfig,
+        open_id: &str,
+    ) -> Result<Option<String>> {
+        let open_id = open_id.trim();
+        if open_id.is_empty() {
+            return Ok(None);
+        }
+        let base_url = Self::base_url(config);
+        let app_secret = config.secret_ref.as_deref().unwrap_or_default();
+        let token = self.get_tenant_token(config, app_secret).await?;
+        let url = format!(
+            "{base_url}/contact/v3/users/{}?user_id_type=open_id",
+            urlencoding::encode(open_id)
+        );
+        let response = self
+            .http
+            .get(&url)
+            .header("Authorization", format!("Bearer {token}"))
+            .send()
+            .await
+            .map_err(|error| {
+                BifrostError::Network(format!(
+                    "Feishu fetch_user_display_name request failed: {error}"
+                ))
+            })?;
+        if !response.status().is_success() {
+            return Ok(None);
+        }
+        let value: Value = response.json().await.map_err(|error| {
+            BifrostError::Network(format!(
+                "Feishu fetch_user_display_name parse failed: {error}"
+            ))
+        })?;
+        if value.get("code").and_then(Value::as_i64).unwrap_or(-1) != 0 {
+            return Ok(None);
+        }
+        let name = value
+            .pointer("/data/user/name")
+            .or_else(|| value.pointer("/data/user/en_name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(ToString::to_string);
+        Ok(name)
     }
 }
 

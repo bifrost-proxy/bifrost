@@ -95,3 +95,6 @@ def main():
 
 if __name__ == "__main__":
     main()
+    if os.environ.get("BIFROST_VPN_TEST_BIN"):
+        import test_native_vpn_accounting
+        test_native_vpn_accounting.main()

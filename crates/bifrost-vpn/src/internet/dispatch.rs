@@ -345,21 +345,47 @@ impl Exit {
         self.names.observe(&q, &name, &response)?;
         Ok(response)
     }
+    async fn observe_path(
+        &self,
+        dst: &mut SocketAddr,
+        network: &str,
+        name: &str,
+        source: Option<IpAddr>,
+        protocol: &str,
+        meter: &flows::Meter,
+    ) -> io::Result<paths::Route> {
+        let resolved = self
+            .select(dst, network, name, source, protocol)
+            .await
+            .and_then(|choice| self.path(choice));
+        meter.label(
+            name,
+            match &resolved {
+                Ok(path) if path.path.is_empty() => Some("Direct"),
+                Ok(_) => None,
+                Err(_) => Some("Rejected"),
+            },
+        );
+        resolved
+    }
     #[cfg(test)]
     async fn tcp(
         &self,
         stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
         dst: SocketAddr,
+        meter: &flows::Meter,
     ) -> io::Result<()> {
-        self.tcp_from(None, stream, dst).await
+        self.tcp_from(None, stream, dst, meter).await
     }
     pub(super) async fn tcp_from(
         &self,
         source: Option<IpAddr>,
         mut stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
         dst: SocketAddr,
+        meter: &flows::Meter,
     ) -> io::Result<()> {
         if dst.port() == 53 && self.plan.dns.enabled {
+            meter.label("", Some("DNS"));
             loop {
                 let n = stream.read_u16().await?;
                 let mut data = vec![0; n.into()];
@@ -373,6 +399,7 @@ impl Exit {
                     )
                     .await?;
                 stream.write_all(&r).await?;
+                meter.count(usize::from(n) + 2, r.len() + 2);
             }
         }
         let mut dst = dst;
@@ -394,16 +421,17 @@ impl Exit {
                 }
             }
         }
-        let mut path = self.path(
-            self.select(&mut dst, "tcp", &name, source, protocol)
-                .await?,
-        )?;
+        let mut path = self
+            .observe_path(&mut dst, "tcp", &name, source, protocol, meter)
+            .await?;
         let host = if synthetic(dst.ip()) {
             name
         } else {
             dst.ip().to_string()
         };
-        let mut up = timeout(Duration::from_secs(30), self.open_tcp(&path, dst, &host)).await??;
+        let up = timeout(Duration::from_secs(30), self.open_tcp(&path, dst, &host)).await??;
+        // Meter successful upstream writes and reads, including any replayed prefix.
+        let mut up = meter.stream(up);
         tokio::select! {
             result=async{
                 up.write_all(&prefix).await?;
@@ -445,8 +473,9 @@ impl Exit {
         dst: SocketAddr,
         rx: mpsc::Receiver<Vec<u8>>,
         tx: mpsc::Sender<Vec<u8>>,
+        meter: &flows::Meter,
     ) -> io::Result<()> {
-        self.udp_from(None, dst, rx, tx).await
+        self.udp_from(None, dst, rx, tx, meter).await
     }
     pub(super) async fn udp_from(
         &self,
@@ -454,8 +483,10 @@ impl Exit {
         dst: SocketAddr,
         mut rx: mpsc::Receiver<Vec<u8>>,
         tx: mpsc::Sender<Vec<u8>>,
+        meter: &flows::Meter,
     ) -> io::Result<()> {
         if dst.port() == 53 && self.plan.dns.enabled {
+            meter.label("", Some("DNS"));
             while let Some(data) = rx.recv().await {
                 if let Ok(Ok(reply)) =
                     timeout(Duration::from_secs(10), self.resolve(dst, data)).await
@@ -469,7 +500,9 @@ impl Exit {
         }
         let name = self.names.lookup(dst.ip()).unwrap_or_default();
         let mut dst = dst;
-        let mut path = self.path(self.select(&mut dst, "udp", &name, source, "").await?)?;
+        let mut path = self
+            .observe_path(&mut dst, "udp", &name, source, "", meter)
+            .await?;
         if !path.path.is_empty() {
             let gateway = self.plan.paths.client(&path).await?;
             return tokio::select! {
