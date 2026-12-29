@@ -427,11 +427,15 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
       # Keep cargo-udeps capped at 2 jobs to prevent ubuntu-latest 16 GB OOM (#614).
       CARGO_UDEPS_JOBS: "2"
+      # rustc 543beefeb fails on asn1-rs 0.7.2 (E0308). Pin only the audit.
+      CARGO_UDEPS_TOOLCHAIN: nightly-2026-12-28
       SKIP_UDEPS: ${{ needs.classify.outputs.deps_changed != 'true' && '1' || '0' }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: dtolnay/rust-toolchain@master
         if: needs.classify.outputs.deps_changed == 'true'
+        with:
+          toolchain: ${{ env.CARGO_UDEPS_TOOLCHAIN }}
       - name: Configure slim dev debuginfo for dependencies
         if: needs.classify.outputs.deps_changed == 'true'
         shell: bash

@@ -9,7 +9,8 @@ use crate::browser::cdp::{
 };
 pub use crate::browser::cdp_ax::{
     ax_nodes_contain_iframe, collect_child_frame_ids, is_interactive_ax_role, parse_cdp_ax_nodes,
-    parse_cdp_ax_nodes_with_stats, parse_cdp_ax_tree, parse_dom_snapshot_bounds, DomSnapshotBounds,
+    parse_cdp_ax_nodes_with_password_ids, parse_cdp_ax_nodes_with_stats, parse_cdp_ax_tree,
+    parse_dom_snapshot_bounds, DomSnapshotBounds,
 };
 use crate::browser::cdp_content::{
     query_selector_deep_expr, DEEP_QUERY_SELECTOR_JS, DEFAULT_ACTION_TIMEOUT_MS,
@@ -690,7 +691,11 @@ pub(crate) async fn dispatch_tab_command(
         "cdp" => {
             let method = require_str(args, "cdp", "method")?;
             let params = args.get("params").cloned().unwrap_or_else(|| json!({}));
-            let result = session.send_command(method, params).await?;
+            let result = if matches!(method, "Page.reload" | "Page.navigate") {
+                session.send_crash_recovery_cdp(method, params).await?
+            } else {
+                session.send_command(method, params).await?
+            };
             Ok(json!({ "tab_id": tab_id, "method": method, "result": result }))
         }
         "set_viewport" | "print_pdf" | "wait_for_response" | "history" => {
@@ -835,18 +840,28 @@ impl CdpSession {
             .map(Vec::as_slice)
             .unwrap_or(&[]);
 
-        let (mut elements, mut omitted_nodes) =
-            parse_cdp_ax_nodes_with_stats(main_nodes, None, max_nodes, 1);
-        let mut skipped_frames: Vec<String> = Vec::new();
-
         // Capture a single O(1) DOMSnapshot upfront when bounds are requested. It supplies
-        // both viewport bounds for all in-process elements and the same-process frame list
-        // (eliminating both the N+1 DOM.getBoxModel loop and redundant Page.getFrameTree in CodexCompat).
+        // viewport bounds, DOM `<input type="password">` backendNodeIds for redaction, and
+        // the same-process frame list in one CDP round-trip.
         let dom_snapshot = if opts.include_bounds {
             self.capture_dom_snapshot_bounds().await?
         } else {
             None
         };
+        let empty_password_ids = HashSet::new();
+        let password_backend_ids = dom_snapshot
+            .as_ref()
+            .map(|snap| &snap.password_backend_ids)
+            .unwrap_or(&empty_password_ids);
+
+        let (mut elements, mut omitted_nodes) = parse_cdp_ax_nodes_with_password_ids(
+            main_nodes,
+            None,
+            max_nodes,
+            1,
+            password_backend_ids,
+        );
+        let mut skipped_frames: Vec<String> = Vec::new();
 
         if elements.len() < max_nodes {
             let mut known_frame_ids = HashSet::new();
@@ -903,8 +918,13 @@ impl CdpSession {
                             .and_then(Value::as_array)
                             .map(Vec::as_slice)
                             .unwrap_or(&[]);
-                        let (parsed, om) =
-                            parse_cdp_ax_nodes_with_stats(nodes, Some(&fid), remaining, next_idx);
+                        let (parsed, om) = parse_cdp_ax_nodes_with_password_ids(
+                            nodes,
+                            Some(&fid),
+                            remaining,
+                            next_idx,
+                            password_backend_ids,
+                        );
                         omitted_nodes = omitted_nodes.saturating_add(om);
                         elements.extend(parsed);
                     }

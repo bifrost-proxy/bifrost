@@ -10,6 +10,23 @@ const SHIM_MANAGER_PARENTS: &[&str] = &[
     ".phpenv", "tfenv", ".tfenv", "volta", ".volta", "scoop",
 ];
 
+const KNOWN_VERSION_MANAGER_BINARIES: &[&str] = &[
+    "mise",
+    "asdf",
+    "rtx",
+    "anyenv",
+    "volta",
+    "volta-shim",
+    "nodenv",
+    "pyenv",
+    "rbenv",
+    "jenv",
+    "goenv",
+    "phpenv",
+    "tfenv",
+    "scoop",
+];
+
 /// Returns `true` when `path` resides inside a version-manager shim directory
 /// (such as `mise/shims`, `asdf/shims`, `rtx/shims`, or `anyenv/shims`) that typically
 /// fails under Chrome Native Messaging's minimal `PATH=/usr/bin:/bin` environment.
@@ -40,6 +57,43 @@ pub fn is_shim_binary_path(path: &Path) -> bool {
     false
 }
 
+/// Returns `true` when `path`'s executable filename matches a known version-manager binary
+/// (e.g. `mise`, `asdf`, `rtx`, `volta`) rather than a Bifrost executable.
+pub fn is_known_version_manager_binary(path: &Path) -> bool {
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let lower = stem.to_ascii_lowercase();
+    KNOWN_VERSION_MANAGER_BINARIES.contains(&lower.as_str())
+}
+
+fn is_disallowed_launcher_path(path: &Path) -> bool {
+    is_shim_binary_path(path) || is_known_version_manager_binary(path)
+}
+
+/// Validates that `--version` stdout clearly identifies a Bifrost binary
+/// (first non-empty line starts with `bifrost ` followed by a valid numeric version token,
+/// rejecting version-manager outputs such as `2026.9.10 macos-arm64` from `mise`).
+pub fn is_valid_bifrost_version_output(stdout: &str) -> bool {
+    let Some(first_line) = stdout.lines().map(str::trim).find(|line| !line.is_empty()) else {
+        return false;
+    };
+    let mut parts = first_line.split_whitespace();
+    let (Some(name), Some(raw_version)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    if !name.eq_ignore_ascii_case("bifrost") {
+        return false;
+    }
+    let version = raw_version.trim_start_matches('v').trim_start_matches('V');
+    let core = version.split(['-', '+']).next().unwrap_or("");
+    let segments: Vec<&str> = core.split('.').collect();
+    segments.len() >= 2
+        && segments
+            .iter()
+            .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Extracts the executable path referenced by an existing Bifrost-managed native host
 /// launcher script (`bifrost-browser-host.{sh,cmd}` or `bifrost-codex-browser-host.{sh,cmd}`).
 pub fn extract_launcher_target_binary(script_content: &str) -> Option<PathBuf> {
@@ -67,15 +121,20 @@ pub fn extract_launcher_target_binary(script_content: &str) -> Option<PathBuf> {
 
 /// Probes `exe --version` in a minimal Chrome Native Messaging environment
 /// (`PATH=/usr/bin:/bin` on Unix, with `MISE_*` / `ASDF_*` / `RTX_*` / `ANYENV_*` stripped)
-/// to confirm the binary can launch without interactive shell initialization.
+/// and verifies both exit code 0 and a Bifrost version line on stdout.
 pub fn probe_binary_in_minimal_env(exe: &Path) -> bool {
-    if !exe.is_file() {
+    if !exe.is_file() || is_disallowed_launcher_path(exe) {
         return false;
+    }
+    if let Ok(canonical) = std::fs::canonicalize(exe) {
+        if is_disallowed_launcher_path(&canonical) {
+            return false;
+        }
     }
     let mut cmd = Command::new(exe);
     cmd.arg("--version")
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null());
 
     for (key, _) in std::env::vars() {
@@ -99,7 +158,10 @@ pub fn probe_binary_in_minimal_env(exe: &Path) -> bool {
     }
 
     match cmd.output() {
-        Ok(out) => out.status.success(),
+        Ok(out) => {
+            out.status.success()
+                && is_valid_bifrost_version_output(&String::from_utf8_lossy(&out.stdout))
+        }
         Err(_) => false,
     }
 }
@@ -130,8 +192,11 @@ fn try_version_manager_which(shim_path: &Path) -> Option<PathBuf> {
         return None;
     }
     let p = PathBuf::from(resolved);
+    if is_disallowed_launcher_path(&p) {
+        return None;
+    }
     let canonical = std::fs::canonicalize(&p).unwrap_or(p);
-    (canonical.is_file() && !is_shim_binary_path(&canonical)).then_some(canonical)
+    (canonical.is_file() && !is_disallowed_launcher_path(&canonical)).then_some(canonical)
 }
 
 fn default_real_binary_fallbacks(candidate: &Path) -> Vec<PathBuf> {
@@ -139,6 +204,7 @@ fn default_real_binary_fallbacks(candidate: &Path) -> Vec<PathBuf> {
     let bin_name = candidate
         .file_name()
         .and_then(|n| n.to_str())
+        .filter(|n| !is_known_version_manager_binary(Path::new(n)))
         .unwrap_or("bifrost");
 
     if is_shim_binary_path(candidate) {
@@ -148,13 +214,15 @@ fn default_real_binary_fallbacks(candidate: &Path) -> Vec<PathBuf> {
     }
 
     if let Ok(cur) = std::env::current_exe() {
-        let canonical = std::fs::canonicalize(&cur).unwrap_or(cur);
-        let matches_name = canonical
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.eq_ignore_ascii_case(bin_name));
-        if matches_name && canonical.is_file() && !is_shim_binary_path(&canonical) {
-            out.push(canonical);
+        if !is_disallowed_launcher_path(&cur) {
+            let canonical = std::fs::canonicalize(&cur).unwrap_or(cur);
+            let matches_name = canonical
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(bin_name));
+            if matches_name && canonical.is_file() && !is_disallowed_launcher_path(&canonical) {
+                out.push(canonical);
+            }
         }
     }
 
@@ -176,8 +244,11 @@ fn default_real_binary_fallbacks(candidate: &Path) -> Vec<PathBuf> {
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
             let p = dir.join(bin_name);
-            if p.is_file() && !is_shim_binary_path(&p) {
-                out.push(std::fs::canonicalize(&p).unwrap_or(p));
+            if p.is_file() && !is_disallowed_launcher_path(&p) {
+                let canonical = std::fs::canonicalize(&p).unwrap_or(p);
+                if !is_disallowed_launcher_path(&canonical) {
+                    out.push(canonical);
+                }
             }
         }
     }
@@ -191,7 +262,7 @@ pub fn resolve_verified_host_launcher_binary(
     candidate: &Path,
     existing_script: Option<&str>,
 ) -> Result<PathBuf> {
-    let fallbacks = if is_shim_binary_path(candidate) {
+    let fallbacks = if is_disallowed_launcher_path(candidate) {
         default_real_binary_fallbacks(candidate)
     } else {
         Vec::new()
@@ -255,15 +326,16 @@ pub(crate) fn resolve_verified_host_launcher_binary_with_fallbacks(
     existing_script: Option<&str>,
     fallback_candidates: &[PathBuf],
 ) -> Result<PathBuf> {
-    let is_shim = is_shim_binary_path(candidate);
+    let is_disallowed_candidate = is_disallowed_launcher_path(candidate);
     let existing_working = existing_script
         .and_then(extract_launcher_target_binary)
+        .filter(|p| !is_disallowed_launcher_path(p))
         .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
-        .filter(|p| !is_shim_binary_path(p) && probe_binary_in_minimal_env(p));
-    if !is_shim && is_cargo_test_harness_binary(candidate) {
+        .filter(|p| !is_disallowed_launcher_path(p) && probe_binary_in_minimal_env(p));
+    if !is_disallowed_candidate && is_cargo_test_harness_binary(candidate) {
         return Ok(std::fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf()));
     }
-    if !is_shim && !is_executable_file(candidate) {
+    if !is_disallowed_candidate && !is_executable_file(candidate) {
         if let Some(existing_bin) = existing_working {
             return Err(AutomationError::BrowserCdp(format!(
                 "refusing to overwrite working native host launcher ('{}') with non-executable binary '{}'",
@@ -276,28 +348,24 @@ pub(crate) fn resolve_verified_host_launcher_binary_with_fallbacks(
 
     let mut ordered: Vec<PathBuf> = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
-    let mut push_unique = |p: PathBuf| {
-        let canonical = std::fs::canonicalize(&p).unwrap_or(p);
-        if seen.insert(canonical.clone()) {
+    let mut push_verified_candidate = |p: &Path| {
+        if is_disallowed_launcher_path(p) || !p.exists() {
+            return;
+        }
+        let canonical = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        if !is_disallowed_launcher_path(&canonical) && seen.insert(canonical.clone()) {
             ordered.push(canonical);
         }
     };
 
-    if candidate.exists() {
-        let canonical =
-            std::fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
-        if !is_shim_binary_path(&canonical) {
-            push_unique(canonical);
-        }
+    // Never canonicalize a version-manager shim (e.g. `mise/shims/bifrost` -> `mise`)
+    // into a direct candidate; skip straight to real Bifrost fallback candidates.
+    if !is_disallowed_candidate {
+        push_verified_candidate(candidate);
     }
 
     for fb in fallback_candidates {
-        if fb.exists() {
-            let canonical = std::fs::canonicalize(fb).unwrap_or_else(|_| fb.clone());
-            if !is_shim_binary_path(&canonical) {
-                push_unique(canonical);
-            }
-        }
+        push_verified_candidate(fb);
     }
 
     for path in &ordered {

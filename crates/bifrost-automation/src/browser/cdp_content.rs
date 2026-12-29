@@ -295,20 +295,34 @@ impl CdpSession {
         wait_until: &str,
         timeout_ms: u64,
     ) -> Result<Value> {
-        self.enable_default_domains().await?;
+        self.detach_oopif_sessions().await;
+        self.clear_network_inflight();
+        let mut saw_crash = self.prepare_crash_recovery().await?;
         let start_load_seq = self.events.load_event_seq;
         let start_page_load_seq = self.events.page_load_seq;
-        self.send_command("Page.reload", json!({ "ignoreCache": ignore_cache }))
+        let start_reloaded_seq = self.events.reloaded_after_crash_seq;
+        let (_, cmd_saw_crash) = self
+            .send_crash_recovery_command(
+                "Page.reload",
+                json!({ "ignoreCache": ignore_cache }),
+                Duration::from_secs(15),
+            )
             .await?;
+        saw_crash |= cmd_saw_crash;
         let (loaded, ready_state) = self
-            .wait_for_load_state(
+            .wait_for_load_state_with_recovery(
                 wait_until,
                 timeout_ms,
                 start_load_seq,
                 start_page_load_seq,
                 true,
+                saw_crash,
+                start_reloaded_seq,
             )
             .await;
+        let re_enable_now = loaded || !wait_until.trim().eq_ignore_ascii_case("none");
+        self.finish_crash_recovery_domains(saw_crash, re_enable_now)
+            .await?;
         Ok(json!({
             "reloaded": true,
             "ignore_cache": ignore_cache,

@@ -448,6 +448,7 @@ mod tests {
             width: rect.2,
             height: rect.3,
             minimized: None,
+            is_private_browser: None,
         }
     }
 

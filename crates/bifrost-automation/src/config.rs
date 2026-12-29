@@ -383,6 +383,7 @@ mod tests {
                 width: 400.0,
                 height: 300.0,
                 minimized: None,
+                is_private_browser: None,
             };
             assert!(
                 crate::computer::macos_capture::is_window_blocked(&cfg, &win),

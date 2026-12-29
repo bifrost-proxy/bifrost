@@ -96,6 +96,7 @@ pub struct CdpSession {
     domains_enabled: bool,
     enabled_domains: HashSet<String>,
     transport_broken: bool,
+    tolerate_target_crash: bool,
     pub(crate) event_stream_supported: bool,
     pub(crate) disabled_domains: Vec<String>,
     pub(crate) events: CdpEventStore,
@@ -122,6 +123,7 @@ impl CdpSession {
             domains_enabled: false,
             enabled_domains: HashSet::new(),
             transport_broken: false,
+            tolerate_target_crash: false,
             event_stream_supported: true,
             disabled_domains: Vec::new(),
             events: CdpEventStore::default(),
@@ -145,6 +147,7 @@ impl CdpSession {
             domains_enabled: false,
             enabled_domains: HashSet::new(),
             transport_broken: false,
+            tolerate_target_crash: false,
             event_stream_supported,
             disabled_domains: Vec::new(),
             events: CdpEventStore::default(),
@@ -516,10 +519,11 @@ impl CdpSession {
             session_id: attached_sid,
             attached_target_id,
             transport_broken,
+            tolerate_target_crash,
             events,
             ..
         } = self;
-        if events.target_crashed {
+        if events.target_crashed && (!*tolerate_target_crash || events.target_closed) {
             *transport_broken = true;
             return Err(target_crashed_error(
                 method,
@@ -652,7 +656,9 @@ impl CdpSession {
                         // A modal dialog suspends the triggering input response.
                         // Yield to handle_dialog. The late reply has its own ID.
                         if record_if_event(events, target_sid, our_target_id, &parsed) {
-                            if events.target_crashed {
+                            if events.target_crashed
+                                && (!*tolerate_target_crash || events.target_closed)
+                            {
                                 *transport_broken = true;
                                 return Err(target_crashed_error(
                                     method,
@@ -787,6 +793,117 @@ impl CdpSession {
         Ok(())
     }
 
+    /// Prepares a session for in-place recovery (`Page.reload` / `Page.navigate`) on a
+    /// potentially crashed tab by enabling `Page` and probing `Inspector` while tolerating
+    /// Chrome's initial replayed `Inspector.targetCrashed` event. Returns `true` if a
+    /// pre-existing renderer crash was observed.
+    pub(crate) async fn prepare_crash_recovery(&mut self) -> Result<bool> {
+        let mut saw_crash = self.events.target_crashed;
+        if !self.events.target_closed {
+            self.events.clear_target_crashed();
+            self.transport_broken = false;
+        }
+        self.tolerate_target_crash = true;
+        let prep_res = if self.event_stream_supported {
+            // Probe `Inspector.enable` first: it is handled in Chrome's browser process and
+            // immediately replays `Inspector.targetCrashed` on a dead renderer without hanging.
+            // Skip `Page.enable` when crashed because `Page.enable` is renderer-bound and would
+            // stall until timeout; `Page.reload` / `Page.navigate` will revive the renderer first.
+            let insp_res = self.ensure_domain_enabled("Inspector").await;
+            if self.events.target_crashed {
+                saw_crash = true;
+            }
+            if insp_res.is_ok() && !saw_crash {
+                self.ensure_domain_enabled("Page").await
+            } else {
+                insp_res
+            }
+        } else {
+            Ok(())
+        };
+        if self.events.target_crashed {
+            saw_crash = true;
+        }
+        self.tolerate_target_crash = false;
+        prep_res?;
+        if saw_crash && !self.events.target_closed {
+            self.events.clear_target_crashed();
+            self.transport_broken = false;
+        }
+        Ok(saw_crash)
+    }
+
+    pub(crate) async fn send_crash_recovery_command(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<(Value, bool)> {
+        self.tolerate_target_crash = true;
+        let res = self
+            .send_command_with_timeout(method, params, timeout)
+            .await;
+        let saw_crash = self.events.target_crashed;
+        self.tolerate_target_crash = false;
+        let val = res?;
+        if saw_crash && !self.events.target_closed {
+            self.events.clear_target_crashed();
+            self.transport_broken = false;
+        }
+        Ok((val, saw_crash))
+    }
+
+    pub(crate) async fn finish_crash_recovery_domains(
+        &mut self,
+        saw_crash: bool,
+        re_enable_now: bool,
+    ) -> Result<()> {
+        if saw_crash {
+            self.domains_enabled = false;
+            self.enabled_domains.clear();
+            self.disabled_domains.clear();
+        }
+        if re_enable_now && !self.is_broken() {
+            self.enable_default_domains().await?;
+        }
+        Ok(())
+    }
+
+    /// Dispatches a raw CDP recovery command (`Page.reload` / `Page.navigate`) that can
+    /// revive a crashed tab in-place without tripping on Chrome's initial crash replay.
+    pub(crate) async fn send_crash_recovery_cdp(
+        &mut self,
+        method: &str,
+        params: Value,
+    ) -> Result<Value> {
+        let mut saw_crash = self.prepare_crash_recovery().await?;
+        let start_load_seq = self.events.load_event_seq;
+        let start_page_load_seq = self.events.page_load_seq;
+        let start_reloaded_seq = self.events.reloaded_after_crash_seq;
+        let (val, cmd_saw_crash) = self
+            .send_crash_recovery_command(method, params, Duration::from_secs(15))
+            .await?;
+        saw_crash |= cmd_saw_crash;
+        if saw_crash {
+            let (loaded, _) = self
+                .wait_for_load_state_with_recovery(
+                    "domcontentloaded",
+                    10_000,
+                    start_load_seq,
+                    start_page_load_seq,
+                    true,
+                    true,
+                    start_reloaded_seq,
+                )
+                .await;
+            self.finish_crash_recovery_domains(true, loaded).await?;
+        } else {
+            self.finish_crash_recovery_domains(false, !self.domains_enabled)
+                .await?;
+        }
+        Ok(val)
+    }
+
     /// Navigates to `url` and waits for page readiness according to `wait_until`
     /// (`"load"`, `"domcontentloaded"`, or `"none"`).
     pub async fn navigate(
@@ -797,9 +914,10 @@ impl CdpSession {
     ) -> Result<Value> {
         self.detach_oopif_sessions().await;
         self.clear_network_inflight();
-        self.enable_default_domains().await?;
+        let mut saw_crash = self.prepare_crash_recovery().await?;
         let start_load_seq = self.events.load_event_seq;
         let start_page_load_seq = self.events.page_load_seq;
+        let start_reloaded_seq = self.events.reloaded_after_crash_seq;
 
         let nav_cmd_timeout = Duration::from_millis(if timeout_ms == 0 {
             DEFAULT_NAVIGATE_TIMEOUT_MS
@@ -808,9 +926,10 @@ impl CdpSession {
                 .clamp(MIN_NAVIGATE_TIMEOUT_MS, MAX_NAVIGATE_TIMEOUT_MS)
                 .max(DEFAULT_NAVIGATE_TIMEOUT_MS)
         });
-        let nav = self
-            .send_command_with_timeout("Page.navigate", json!({ "url": url }), nav_cmd_timeout)
+        let (nav, cmd_saw_crash) = self
+            .send_crash_recovery_command("Page.navigate", json!({ "url": url }), nav_cmd_timeout)
             .await?;
+        saw_crash |= cmd_saw_crash;
         if let Some(err_text) = nav
             .get("errorText")
             .and_then(Value::as_str)
@@ -824,15 +943,20 @@ impl CdpSession {
         let frame_id = nav.get("frameId").cloned().unwrap_or(Value::Null);
         let loader_id = nav.get("loaderId").cloned().unwrap_or(Value::Null);
         let (loaded, mut ready_state) = self
-            .wait_for_load_state(
+            .wait_for_load_state_with_recovery(
                 wait_until,
                 timeout_ms,
                 start_load_seq,
                 start_page_load_seq,
                 !loader_id.is_null(),
+                saw_crash,
+                start_reloaded_seq,
             )
             .await;
 
+        let re_enable_now = loaded || !wait_until.trim().eq_ignore_ascii_case("none");
+        self.finish_crash_recovery_domains(saw_crash, re_enable_now)
+            .await?;
         let nav_summary = self.read_page_nav_summary().await;
         let final_url = nav_summary
             .as_ref()
@@ -874,13 +998,16 @@ impl CdpSession {
         Ok(out)
     }
 
-    pub(crate) async fn wait_for_load_state(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn wait_for_load_state_with_recovery(
         &mut self,
         wait_until: &str,
         timeout_ms: u64,
         start_load_seq: u64,
         start_page_load_seq: u64,
         has_loader: bool,
+        recovering_from_crash: bool,
+        start_reloaded_seq: u64,
     ) -> (bool, Option<String>) {
         let mode = wait_until.trim().to_ascii_lowercase();
         let clamped_timeout = if timeout_ms == 0 {
@@ -935,6 +1062,14 @@ impl CdpSession {
             }
             if self.events.pending_dialog.is_some() {
                 break;
+            }
+            let crash_renderer_reloaded =
+                !recovering_from_crash || self.events.reloaded_after_crash_seq > start_reloaded_seq;
+            if !is_ext
+                && !crash_renderer_reloaded
+                && wait_started.elapsed() < Duration::from_millis(2_000)
+            {
+                continue;
             }
             if !is_ext && has_loader && wait_started.elapsed() < Duration::from_millis(160) {
                 continue;
