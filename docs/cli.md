@@ -968,7 +968,7 @@ bifrost remote --client-id macbook job watch <call_id> --output-file ./check.log
 ```bash
 # 默认启动精简 8 工具 MCP（list_devices / automation_repl / automation_docs / computer_status / browser_status / remote_file / remote_exec / remote_job）
 bifrost mcp
-bifrost mcp --device macbook             # 指定默认远端设备（别名 --target）
+bifrost mcp --device macbook             # 指定默认远端设备（别名 --target / --client-id）
 bifrost mcp --mode full                  # 全量原子工具模式
 bifrost install-mcp                      # 一键注册到本机 Coding Agents
 

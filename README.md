@@ -181,7 +181,7 @@ bifrost rule add local-dev --content "example.com host://127.0.0.1:3000"
 # 编辑全局默认规则，主端口和所有临时端口都会自动生效
 bifrost rule update Default --content "internal.example.test dns://10.0.0.53"
 
-# 本机优先 Computer Use & Browser Use（无需启动代理守护进程或 Relay；支持 --target 切换远端设备）
+# 本机优先 Computer Use & Browser Use（无需启动代理守护进程或 Relay；支持 --device 切换远端设备）
 bifrost computer status
 bifrost browser status
 bifrost repl --docs all

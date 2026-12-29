@@ -211,9 +211,16 @@ impl CachedBrowserScreenshot {
         })
     }
 
+    pub(crate) fn map_image_to_css(&self, px: f64, py: f64) -> (f64, f64) {
+        (
+            self.origin_x + px / self.scale_x,
+            self.origin_y + py / self.scale_y,
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn map_image_to_viewport(&self, px: f64, py: f64) -> (f64, f64) {
-        let mut x = self.origin_x + px / self.scale_x;
-        let mut y = self.origin_y + py / self.scale_y;
+        let (mut x, mut y) = self.map_image_to_css(px, py);
         if self.is_document_space {
             x -= self.scroll_x;
             y -= self.scroll_y;
@@ -1916,7 +1923,10 @@ pub(crate) fn normalize_browser_args(op: &str, args: &Value) -> Value {
     let has_poly_select = op == "select_option"
         && (obj.get("values").is_some_and(Value::is_string)
             || obj.get("labels").is_some_and(Value::is_string)
-            || obj.get("indices").is_some_and(Value::is_number));
+            || obj.get("indices").is_some_and(Value::is_number)
+            || obj.get("value").is_some_and(Value::is_array)
+            || obj.get("label").is_some_and(Value::is_array)
+            || obj.get("index").is_some_and(Value::is_array));
     if !has_target && !has_from_to && !has_poly_select {
         return args.clone();
     }
@@ -2012,6 +2022,19 @@ pub(crate) fn normalize_browser_args(op: &str, args: &Value) -> Value {
         }
     }
     if op == "select_option" {
+        for (singular, plural) in [
+            ("value", "values"),
+            ("label", "labels"),
+            ("index", "indices"),
+        ] {
+            if out.get(singular).is_some_and(Value::is_array) {
+                if let Some(arr) = out.remove(singular) {
+                    if !out.contains_key(plural) {
+                        out.insert(plural.to_string(), arr);
+                    }
+                }
+            }
+        }
         for key in ["values", "labels", "indices"] {
             if let Some(val) = out.get(key) {
                 if val.is_string() || val.is_number() {
@@ -2081,7 +2104,7 @@ pub(crate) fn apply_cached_browser_coordinate_space(
                         obj.get("from_x").and_then(Value::as_f64),
                         obj.get("from_y").and_then(Value::as_f64),
                     ) {
-                        let (mx, my) = shot.map_image_to_viewport(fx, fy);
+                        let (mx, my) = shot.map_image_to_css(fx, fy);
                         obj.insert("from_x".to_string(), json!(mx));
                         obj.insert("from_y".to_string(), json!(my));
                     }
@@ -2089,7 +2112,7 @@ pub(crate) fn apply_cached_browser_coordinate_space(
                         obj.get("to_x").and_then(Value::as_f64),
                         obj.get("to_y").and_then(Value::as_f64),
                     ) {
-                        let (mx, my) = shot.map_image_to_viewport(tx, ty);
+                        let (mx, my) = shot.map_image_to_css(tx, ty);
                         obj.insert("to_x".to_string(), json!(mx));
                         obj.insert("to_y".to_string(), json!(my));
                     }
@@ -2097,12 +2120,12 @@ pub(crate) fn apply_cached_browser_coordinate_space(
                     obj.get("x").and_then(Value::as_f64),
                     obj.get("y").and_then(Value::as_f64),
                 ) {
-                    let (mx, my) = shot.map_image_to_viewport(x, y);
+                    let (mx, my) = shot.map_image_to_css(x, y);
                     obj.insert("x".to_string(), json!(mx));
                     obj.insert("y".to_string(), json!(my));
                 }
             }
-            Ok(false)
+            Ok(shot.is_document_space)
         }
         other => Err(AutomationError::InvalidArgument(format!(
             "invalid browser coordinate_space '{other}' (expected 'viewport', 'document', or 'image')"

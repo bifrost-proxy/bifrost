@@ -804,3 +804,57 @@ fn cli_supports_device_alias_interactive_only_snapshot_id_browser_coordinate_spa
         }
     }
 }
+
+#[test]
+fn cli_accepts_device_target_and_client_id_uniformly_across_all_surfaces() {
+    use crate::cli::{Cli, Commands};
+    use clap::Parser;
+    for flag in ["--device", "--target", "--client-id"] {
+        let p_remote =
+            Cli::try_parse_from(["bifrost", "remote", flag, "mac-mini", "conn", "status"])
+                .unwrap_or_else(|e| panic!("remote {flag}: {e}"));
+        match p_remote.command {
+            Some(Commands::Remote { client_id, .. }) => {
+                assert_eq!(client_id.as_deref(), Some("mac-mini"))
+            }
+            _ => panic!("expected Remote for {flag}"),
+        }
+
+        let p_comp = Cli::try_parse_from(["bifrost", "computer", flag, "mac-mini", "status"])
+            .unwrap_or_else(|e| panic!("computer {flag}: {e}"));
+        match p_comp.command {
+            Some(Commands::Computer(args)) => assert_eq!(args.target.as_deref(), Some("mac-mini")),
+            _ => panic!("expected Computer for {flag}"),
+        }
+
+        let p_br = Cli::try_parse_from(["bifrost", "browser", flag, "mac-mini", "status"])
+            .unwrap_or_else(|e| panic!("browser {flag}: {e}"));
+        match p_br.command {
+            Some(Commands::Browser(args)) => assert_eq!(args.target.as_deref(), Some("mac-mini")),
+            _ => panic!("expected Browser for {flag}"),
+        }
+
+        let p_repl = Cli::try_parse_from(["bifrost", "repl", flag, "mac-mini", "--code", "1+1"])
+            .unwrap_or_else(|e| panic!("repl {flag}: {e}"));
+        match p_repl.command {
+            Some(Commands::Repl(args)) => assert_eq!(args.target.as_deref(), Some("mac-mini")),
+            _ => panic!("expected Repl for {flag}"),
+        }
+
+        let p_mcp = Cli::try_parse_from(["bifrost", "mcp", flag, "mac-mini"])
+            .unwrap_or_else(|e| panic!("mcp {flag}: {e}"));
+        match p_mcp.command {
+            Some(Commands::Mcp(args)) => assert_eq!(args.target.as_deref(), Some("mac-mini")),
+            _ => panic!("expected Mcp for {flag}"),
+        }
+
+        let p_rmcp = Cli::try_parse_from(["bifrost", "remote", "mcp", flag, "mac-mini"])
+            .unwrap_or_else(|e| panic!("remote mcp {flag}: {e}"));
+        match p_rmcp.command {
+            Some(Commands::Remote { client_id, .. }) => {
+                assert_eq!(client_id.as_deref(), Some("mac-mini"))
+            }
+            _ => panic!("expected Remote Mcp for {flag}"),
+        }
+    }
+}

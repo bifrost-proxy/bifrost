@@ -63,7 +63,7 @@ bifrost computer perform-action --element-index 4 --action AXPress --app <App>
 bifrost computer type-text "hello" [--app <App>]
 bifrost computer press-key "Super+c" [--app <App>]
 bifrost computer paste "hello" [--html "<b>hello</b>"] [--app <App>]
-bifrost computer scroll --direction down --unit page --pages 1
+bifrost computer scroll --app <App> --direction down --unit page --pages 1 --coordinate-space logical
 bifrost computer drag-start --x 200 --y 200 && bifrost computer drag-move --x 300 --y 240 && bifrost computer drag-end --x 400 --y 280
 
 # 审批与急停治理
@@ -75,4 +75,5 @@ bifrost computer abort [--reset] [--reason "<说明>"]
 ## 跨设备与 MCP 使用
 
 - **MCP 统一入口**：注册一次 `bifrost mcp`（默认精简 8 工具 `repl` 模式，含 `list_devices`/`automation_repl`/`automation_docs`/`computer_status`/`browser_status`/`remote_file`/`remote_exec`/`remote_job`）后，先调用 `list_devices` 查看本机与已配对远端设备的在线态及 `scopes` 权限矩阵；所有工具统一传入 `device: "<设备名或前缀>"` 切换远端（服务端静默兼容旧 `target` 别名），`automation_repl` 同一 `session_id` 会自动复用已绑定的 `device`，传入 `device: "local"` 切回本机。
-- **CLI 切换远端**：顶层命令传 `bifrost computer --device <设备名或前缀> windows`（别名 `--target`）或使用 `bifrost remote --device <前缀> computer windows`（别名 `--client-id`）。
+- **REPL 高阶用法**：`computer.waitForElement({ app, query, timeout_ms: 3000 })`（及 `await computer.async.waitForElement(...)`）自动轮询并返回 `{ found, element, snapshot_id }`；`computer.drag({ from: { x: 200, y: 200 }, to: { x: 400, y: 280 }, coordinate_space: 'image' })` 支持结构化坐标；远端配合任务时可直接在同 MCP 会话内调用 `remote_file`（`read`/`write`/`list`/`scratch-dir`）、`remote_exec`（`program`+`args` 或 `shell_text` + `detach: true`）与 `remote_job`（`list`/`status`/`logs`/`watch`）。
+- **CLI 切换远端**：顶层命令统一支持 `bifrost computer --device <设备名或前缀> windows`（别名 `--target` / `--client-id`），兼容 `bifrost remote --device <前缀> computer windows`。

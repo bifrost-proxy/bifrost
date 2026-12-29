@@ -79,8 +79,14 @@ impl Default for InstallMcpArgs {
 
 #[derive(Args, Clone, Debug)]
 pub struct LocalComputerArgs {
-    /// Target a paired remote device (name or client ID prefix) instead of the local machine
-    #[arg(long, alias = "device", conflicts_with = "local")]
+    /// Target a paired remote device (name or client ID prefix; aliases: --target, --client-id)
+    #[arg(
+        long = "device",
+        alias = "target",
+        alias = "client-id",
+        value_name = "DEVICE",
+        conflicts_with = "local"
+    )]
     pub target: Option<String>,
     /// Execute against the default paired remote device over Relay instead of locally
     #[arg(long, conflicts_with = "local")]
@@ -97,8 +103,14 @@ pub struct LocalBrowserArgs {
     /// Optional explicit CDP HTTP endpoint (e.g. http://127.0.0.1:9222)
     #[arg(long)]
     pub endpoint: Option<String>,
-    /// Target a paired remote device (name or client ID prefix) instead of the local machine
-    #[arg(long, alias = "device", conflicts_with = "local")]
+    /// Target a paired remote device (name or client ID prefix; aliases: --target, --client-id)
+    #[arg(
+        long = "device",
+        alias = "target",
+        alias = "client-id",
+        value_name = "DEVICE",
+        conflicts_with = "local"
+    )]
     pub target: Option<String>,
     /// Execute against the default paired remote device over Relay instead of locally
     #[arg(long, conflicts_with = "local")]
@@ -112,8 +124,14 @@ pub struct LocalBrowserArgs {
 
 #[derive(Args, Clone, Debug)]
 pub struct LocalReplArgs {
-    /// Target a paired remote device (name or client ID prefix) instead of the local machine
-    #[arg(long, alias = "device", conflicts_with = "local")]
+    /// Target a paired remote device (name or client ID prefix; aliases: --target, --client-id)
+    #[arg(
+        long = "device",
+        alias = "target",
+        alias = "client-id",
+        value_name = "DEVICE",
+        conflicts_with = "local"
+    )]
     pub target: Option<String>,
     /// Execute against the default paired remote device over Relay instead of locally
     #[arg(long, conflicts_with = "local")]

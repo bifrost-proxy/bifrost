@@ -803,7 +803,7 @@ previous runtime settings."
         cwd: bool,
         #[arg(
             long,
-            help = "Also auto-detect local coding agents and register the Bifrost MCP server (`bifrost mcp --mode repl`)"
+            help = "Also auto-detect local coding agents and register the Bifrost MCP server (default lean 8-tool `bifrost mcp`)"
         )]
         with_mcp: bool,
         #[arg(short = 'y', long, help = "Skip confirmation prompt")]
@@ -814,19 +814,19 @@ previous runtime settings."
     )]
     InstallMcp(Box<crate::commands::remote_automation::InstallMcpArgs>),
     #[command(
-        about = "Local-first Browser Use via native CDP / extension bridge (zero proxy/Relay required; supports --target for remote devices)"
+        about = "Local-first Browser Use via native CDP / extension bridge (zero proxy/Relay required; supports --device for remote devices)"
     )]
     Browser(Box<crate::commands::remote_automation::LocalBrowserArgs>),
     #[command(
-        about = "Local-first desktop Computer Use (zero proxy/Relay required; supports --target for remote devices)"
+        about = "Local-first desktop Computer Use (zero proxy/Relay required; supports --device for remote devices)"
     )]
     Computer(Box<crate::commands::remote_automation::LocalComputerArgs>),
     #[command(
-        about = "Local-first persistent Computer Use + Browser Use JavaScript REPL (zero proxy/Relay required; supports --target for remote devices)"
+        about = "Local-first persistent Computer Use + Browser Use JavaScript REPL (zero proxy/Relay required; supports --device for remote devices)"
     )]
     Repl(Box<crate::commands::remote_automation::LocalReplArgs>),
     #[command(
-        about = "Run a standard MCP stdio server for local & paired remote Computer Use and Browser Use (supports list_devices + device/target routing)"
+        about = "Run a standard MCP stdio server for local & paired remote automation and remote file/exec/job (default lean 8-tool mode; supports list_devices + device routing)"
     )]
     Mcp(Box<crate::commands::remote_mcp::LocalMcpArgs>),
     #[command(about = "Search traffic records with advanced filtering, newest request time first")]
@@ -936,9 +936,10 @@ previous runtime settings."
         relay_url: Option<String>,
         #[arg(
             long,
-            alias = "device",
+            visible_alias = "device",
+            alias = "target",
             global = true,
-            help = "Target client instance ID / device name prefix (alias: --device); env fallback: BIFROST_REMOTE_CLIENT_ID"
+            help = "Target paired remote device (name or client ID prefix; aliases: --device, --target); env fallback: BIFROST_REMOTE_CLIENT_ID"
         )]
         client_id: Option<String>,
         #[arg(

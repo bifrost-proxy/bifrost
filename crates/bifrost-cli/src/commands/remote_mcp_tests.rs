@@ -1919,3 +1919,56 @@ async fn mcp_schema_hygiene_defaults_session_binding_and_remote_device_tools() {
         .await
         .is_err());
 }
+
+#[test]
+fn lean_mcp_schema_has_complete_descriptions_and_extended_remote_actions() {
+    let tools = mcp_tools_schema_for_mode("repl");
+    let arr = tools.as_array().expect("tools array");
+    assert_eq!(arr.len(), 8);
+    for tool in arr {
+        let name = tool["name"].as_str().unwrap();
+        let props = tool["inputSchema"]["properties"].as_object().unwrap();
+        assert!(
+            !props.contains_key("target"),
+            "{name} should not expose duplicate target"
+        );
+        for (prop_name, prop_schema) in props {
+            let desc = prop_schema["description"].as_str().unwrap_or("");
+            assert!(
+                !desc.is_empty(),
+                "default MCP tool {name}.{prop_name} must have a non-empty description"
+            );
+        }
+    }
+    let rf = arr.iter().find(|t| t["name"] == "remote_file").unwrap();
+    let rf_actions: Vec<&str> = rf["inputSchema"]["properties"]["action"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(rf_actions.contains(&"scratch-dir"));
+    assert!(rf["inputSchema"]["properties"]
+        .get("allow_overwrite")
+        .is_some());
+
+    let rj = arr.iter().find(|t| t["name"] == "remote_job").unwrap();
+    let rj_actions: Vec<&str> = rj["inputSchema"]["properties"]["action"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(rj_actions, vec!["list", "status", "logs", "watch"]);
+
+    let full = mcp_tools_schema_for_mode("full");
+    let full_arr = full.as_array().unwrap();
+    let bdrag = full_arr
+        .iter()
+        .find(|t| t["name"] == "browser_drag")
+        .unwrap();
+    assert!(!bdrag["inputSchema"]["properties"]["steps"]["description"]
+        .as_str()
+        .unwrap_or("")
+        .is_empty());
+}

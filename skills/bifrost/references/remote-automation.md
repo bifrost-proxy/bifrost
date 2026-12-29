@@ -3,14 +3,14 @@
 ## 权限边界与目标选择
 
 - **本机优先直连（零代理守护进程、零 Relay 依赖）**：
-  - 直接运行顶层子命令 `bifrost browser ...`、`bifrost computer ...`、`bifrost repl ...`、`bifrost mcp ...` 默认操作本机，无需 `--local`，也无需启动 `bifrost start` 或配对 Relay；需要操作远端时可加 `--device <设备名或前缀>`（别名 `--target`）或 `--remote`。
+  - 直接运行顶层子命令 `bifrost browser ...`、`bifrost computer ...`、`bifrost repl ...`、`bifrost mcp ...` 默认操作本机，无需 `--local`，也无需启动 `bifrost start` 或配对 Relay；需要操作远端时可加 `--device <设备名或前缀>`（别名 `--target` / `--client-id`）或 `--remote`。
   - 使用 `bifrost install-mcp`（或 `bifrost install-skill --with-mcp`、`bifrost remote setup --install-agents`）可一键探测并幂等注册本机 Codex / TraeX / TRAE IDE / Claude Code / Cursor / OpenCode 的 `bifrost` MCP 服务。
   - 聚焦浏览器或桌面任务时，可直接参考随包附带的专用高召回技能 `bifrost-browser-use` 与 `bifrost-computer-use`。
 - `computer_use` 与 `browser_use` 各自独立授权为 `none | observe | control`，与 `query`、`file`、`shell` 正交：
   - `observe`：只读状态、AX 树、截图、网页内容提取、控制台与浏览历史。
   - `control`：点击、输入、按键、拖拽、导航、剪贴板写入、窗口管理与批量操作。
   - 仅需观察时只申请 `observe`，不要顺手申请 `shell` 或更高权限。
-- 远端操作可在 `bifrost remote` 后显式带 `--device <唯一前缀>`（别名 `--client-id`），或顶层命令带 `--device <前缀>`（别名 `--target`）；兼容旧写法 `bifrost remote computer/browser/repl/mcp --local`。
+- 远端操作可在 `bifrost remote` 后显式带 `--device <唯一前缀>`（别名 `--client-id` / `--target`），或顶层命令带 `--device <前缀>`（别名 `--target` / `--client-id`）；兼容旧写法 `bifrost remote computer/browser/repl/mcp --local`。
 
 ## 环境诊断与初始化（`remote doctor` / `remote setup`）
 
@@ -33,13 +33,14 @@ bifrost remote setup --install-helper --launch-helper --install-extension
   - `--enable-codex-compat` / `--restore-codex-host`：开启或恢复与 Codex Chrome/Edge 扩展协议的透明兼容桥接。
   - `--open`：自动打开缺失权限对应的 macOS 系统设置面板；`--launch-browser`：启动或校验 Bifrost 托管 CDP 浏览器；`--dismiss` / `--reset-onboarding` 控制启动引导提示；`--json` 输出结构化结果。
 
-## 多步交互首选：持久化 QuickJS REPL（`remote repl`）
+## 多步交互首选：持久化 QuickJS REPL（`bifrost repl` / `remote repl`）
 
-多步桌面或浏览器任务优先使用 `bifrost remote repl`，跨轮保留 JS 上下文与变量，在一次调用中合并观察、条件等待与控制，显著减少 Relay 往返与 token 消耗。
+多步桌面或浏览器任务优先使用 `bifrost repl`（远端加 `--device <id>`，兼容 `bifrost remote repl`），跨轮保留 JS 上下文与变量，在一次调用中合并观察、条件等待与控制，显著减少 Relay 往返与 token 消耗。
 
 ```bash
-bifrost remote repl --docs all
-bifrost remote repl --session demo --code 'const s = browser.state(); emitImage(browser.screenshot()); s.url'
+bifrost repl --docs all
+bifrost repl --session demo --code 'const s = browser.state({ interactive_only: true }); emitImage(browser.screenshot()); s.snapshot_id'
+bifrost repl --device <id> --session remote-demo --code 'computer.waitForElement({ app: "Notes", query: "Save", timeout_ms: 3000 })'
 ```
 
 - 内置全局对象与函数：同步 `computer.*` / `browser.*` / `sleep(ms)`，异步并发 `computer.async.*` / `browser.async.*` / `asyncSleep(ms)`（`sleep.async(ms)`）/ `parallel(tasks)`（支持顶层 `await` 与多标签 `Promise.all`），以及 `emitImage(...)`。内置 `computer.waitForElement(...)` / `browser.waitForElement(...)`（含 `.async` 镜像）替代手写轮询；参数错误时 `Error` 携带 `e.code`、`e.retryable` 与方法签名提示 `e.hint`。
@@ -65,7 +66,13 @@ bifrost mcp --mode repl --device <client-id前缀或设备名>
 bifrost mcp --mode full --device <client-id前缀或设备名>
 ```
 
-- 目标路由与权限可见性：默认本机直连；传 `--device <id>`（别名 `--target`）或 `--remote` 设默认远端目标。`list_devices` 直接返回本机与各配对远端设备的 `scopes` 权限矩阵（`grant_scope`、`file_access`、`computer_use`、`browser_use`）。所有工具在 Schema 中统一使用规范字段 `device`（服务端静默兼容旧 `target` 别名）；`automation_repl` 按 `session_id` 自动记忆已绑定的 `device`，多轮操作远端时无需重复传参，`close: true` 时自动释放绑定。
+- 目标路由与权限可见性：默认本机直连；传 `--device <id>`（别名 `--target` / `--client-id`）或 `--remote` 设默认远端目标。`list_devices` 直接返回本机与各配对远端设备的 `scopes` 权限矩阵（`grant_scope`、`file_access`、`computer_use`、`browser_use`）。所有工具在 Schema 中统一使用规范字段 `device`（服务端静默兼容旧 `target` 别名）；`automation_repl` 按 `session_id` 自动记忆已绑定的 `device`，多轮操作远端时无需重复传参，`close: true` 时自动释放绑定。
+- 典型 MCP 调用示例：
+  - 查看本机与远端设备及权限：`list_devices({})`
+  - 远端会话绑定 REPL（第 1 轮传 `device`，后续同 `session_id` 可省略 `device`，传 `device: "local"` 切回本机或 `close: true` 释放）：
+    `automation_repl({ "session_id": "work", "device": "<id>", "code": "const h = browser.waitForElement({ query: 'Submit', timeout_ms: 3000 }); browser.click({ element_index: h.element.index, snapshot_id: h.snapshot_id })" })`
+  - 截图像素直点（自动换算）：`automation_repl({ "session_id": "work", "code": "const s = browser.screenshot({ max_width: 1280 }); browser.click({ x: 320, y: 240, coordinate_space: 'image', screenshot_id: s.screenshot_id })" })`
+  - 同入口远端文件/命令/任务：`remote_file({ "device": "<id>", "action": "read|write|list|scratch-dir|...", "path": "..." })`、`remote_exec({ "device": "<id>", "program": "git", "args": ["status"], "detach": false })`、`remote_job({ "device": "<id>", "action": "list|status|logs|watch", "call_id": "..." })`
 
 ## 单步桌面自动化（`remote computer`）
 

@@ -577,11 +577,7 @@ pub struct RemoteMcpArgs {
         help = "Run MCP in Remote Invoke mode against the default connected remote target (or --target / --device / --client-id)"
     )]
     pub remote: bool,
-    #[arg(
-        long,
-        conflicts_with = "local",
-        help = "Target remote client ID (or prefix / device name) to execute MCP tools over Remote Invoke"
-    )]
+    #[arg(skip)]
     pub target: Option<String>,
     #[arg(
         long,
@@ -625,10 +621,12 @@ pub struct LocalMcpArgs {
     )]
     pub remote: bool,
     #[arg(
-        long,
-        alias = "device",
+        long = "device",
+        alias = "target",
+        alias = "client-id",
+        value_name = "DEVICE",
         conflicts_with = "local",
-        help = "Target remote client ID (or prefix / device name) to execute MCP tools over Remote Invoke (alias: --device)"
+        help = "Target remote device name or client ID prefix for Remote Invoke (aliases: --target, --client-id)"
     )]
     pub target: Option<String>,
     #[arg(
@@ -754,6 +752,7 @@ fn remote_device_mcp_tools_schema() -> Vec<Value> {
     const FILE_ACTION: &[&str] = &[
         "read",
         "read_many",
+        "scratch-dir",
         "list",
         "stat",
         "glob",
@@ -767,7 +766,7 @@ fn remote_device_mcp_tools_schema() -> Vec<Value> {
         "delete",
         "patch",
     ];
-    const JOB_ACTION: &[&str] = &["list", "status"];
+    const JOB_ACTION: &[&str] = &["list", "status", "logs", "watch"];
 
     build_tool_schemas(&[
         (
@@ -777,6 +776,7 @@ fn remote_device_mcp_tools_schema() -> Vec<Value> {
             &[
                 ("path", "string"),
                 ("paths", "array:string"),
+                ("name", "string"),
                 ("cwd", "string"),
                 ("pattern", "string"),
                 ("from", "string"),
@@ -785,6 +785,7 @@ fn remote_device_mcp_tools_schema() -> Vec<Value> {
                 ("edits", "array:object"),
                 ("patch", "string"),
                 ("base_sha256", "string"),
+                ("allow_overwrite", "boolean"),
                 ("create_parents", "boolean"),
                 ("recursive", "boolean"),
                 ("max_bytes", "integer"),
@@ -811,9 +812,13 @@ fn remote_device_mcp_tools_schema() -> Vec<Value> {
         ),
         (
             "remote_job",
-            "List locally remembered detached remote jobs (`action: 'list'`) or poll terminal status for a `call_id` (`action: 'status'`).",
+            "Inspect or rejoin locally remembered detached remote jobs (`list`, `status`, `logs`, or `watch`).",
             &[],
-            &[("call_id", "string"), ("wait_ms", "integer")],
+            &[
+                ("call_id", "string"),
+                ("wait_ms", "integer"),
+                ("no_verify_digest", "boolean"),
+            ],
             &[("action", JOB_ACTION)],
         ),
     ])
@@ -837,17 +842,24 @@ fn mcp_property_description(tool_name: &str, key: &str) -> Option<&'static str> 
         ("automation_repl", "include_docs") => Some("Include concise REPL API docs alongside the evaluation response (default: false)."),
         ("automation_repl", "endpoint") => Some("Optional explicit CDP HTTP endpoint override (e.g. 'http://127.0.0.1:9222')."),
         ("automation_docs", "topic") => Some("Documentation slice to return: 'all' (default), 'computer', 'browser', or 'examples'."),
-        ("remote_file", "action") => Some("File operation: read, read_many, list, stat, glob, find, hash, outline, write, edit, mkdir, move, delete, or patch."),
+        ("remote_file", "action") => Some("File operation: read, read_many, scratch-dir, list, stat, glob, find, hash, outline, write, edit, mkdir, move, delete, or patch."),
         ("remote_file", "path") => Some("Target file or directory path on the remote device (absolute or relative to `cwd`)."),
         ("remote_file", "paths") => Some("List of remote file paths (for `action: 'read_many'`)."),
+        ("remote_file", "name") => Some("Scratch directory name under `cwd` (for `action: 'scratch-dir'`, default: '.bifrost-scratch')."),
         ("remote_file", "cwd") => Some("Remote working directory used to resolve relative paths."),
         ("remote_file", "pattern") => Some("Glob or regex pattern (for `glob` / `find`)."),
         ("remote_file", "from") => Some("Source path (for `action: 'move'`)."),
         ("remote_file", "to") => Some("Destination path (for `action: 'move'`)."),
-        ("remote_file", "content") => Some("UTF-8 content to write (for `action: 'write'`)."),
+        ("remote_file", "content") => Some("UTF-8 content to write (automatically base64-encoded for `action: 'write'`)."),
         ("remote_file", "edits") => Some("Array of anchored/line-range edit objects (for `action: 'edit'`)."),
         ("remote_file", "patch") => Some("Unified diff string (for `action: 'patch'`)."),
         ("remote_file", "base_sha256") => Some("Expected current SHA-256 hex digest for optimistic concurrency checks."),
+        ("remote_file", "allow_overwrite") => Some("Allow overwriting an existing target file on `write` or `move` (default: false)."),
+        ("remote_file", "create_parents") => Some("Create missing parent directories automatically on `write` or `mkdir` (default: false)."),
+        ("remote_file", "recursive") => Some("Recursively delete a directory on `action: 'delete'` (default: false)."),
+        ("remote_file", "max_bytes") => Some("Maximum byte budget to read for `read`, `read_many`, or `outline`."),
+        ("remote_file", "offset") => Some("Optional 1-based starting line or byte offset for `read`."),
+        ("remote_file", "limit") => Some("Optional maximum number of lines or items to return."),
         ("remote_exec", "program") => Some("Executable name or path for direct argv execution (preferred over `shell_text`)."),
         ("remote_exec", "args") => Some("Argument list passed to `program` without shell interpolation."),
         ("remote_exec", "shell_text") => Some("Raw shell command string (used when policy permits shell execution)."),
@@ -856,9 +868,11 @@ fn mcp_property_description(tool_name: &str, key: &str) -> Option<&'static str> 
         ("remote_exec", "timeout_ms") => Some("Remote process timeout in milliseconds."),
         ("remote_exec", "login") => Some("Run `shell_text` inside the remote user's login shell when permitted (default: false)."),
         ("remote_exec", "detach") => Some("Start as a background job and immediately return `{ call_id, status: 'running' }` (default: false)."),
-        ("remote_job", "action") => Some("Job operation: 'list' (default) or 'status'."),
+        ("remote_job", "action") => Some("Job operation: 'list' (default), 'status', 'logs', or 'watch'."),
         ("remote_job", "call_id") => Some("Detached job call_id returned by `remote_exec` with `detach: true`."),
         ("remote_job", "wait_ms") => Some("Optional wait duration in milliseconds while polling terminal status (default: 0)."),
+        ("remote_job", "no_verify_digest") => Some("Allow inspecting an already-finished job without an authenticated terminal digest frame (default: false)."),
+        ("browser_drag", "steps") | ("computer_drag", "steps") | ("computer_drag_move", "steps") => Some("Number of intermediate interpolation steps during the drag gesture."),
         (_, "verbose") => Some("Include full diagnostic details in the status report (default: false)."),
         (_, "tab_id") => Some("Target browser tab ID from `browser_tabs` (defaults to the active tab)."),
         (_, "app") => Some("Target desktop application name or bundle ID (defaults to frontmost app)."),

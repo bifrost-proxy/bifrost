@@ -722,6 +722,17 @@ fn browser_coordinate_space_structured_locators_and_stale_snapshot_guard() {
     assert_eq!(norm_sel["labels"], json!(["Production"]));
     assert_eq!(norm_sel["indices"], json!([2]));
 
+    let norm_sel_arr = normalize_browser_args(
+        "select_option",
+        &json!({ "value": ["a", "c"], "label": ["Alpha", "Gamma"], "index": [0, 2] }),
+    );
+    assert_eq!(norm_sel_arr["values"], json!(["a", "c"]));
+    assert_eq!(norm_sel_arr["labels"], json!(["Alpha", "Gamma"]));
+    assert_eq!(norm_sel_arr["indices"], json!([0, 2]));
+    assert!(norm_sel_arr.get("value").is_none());
+    assert!(norm_sel_arr.get("label").is_none());
+    assert!(norm_sel_arr.get("index").is_none());
+
     // 2. CachedBrowserScreenshot image->viewport mapping (viewport + full_page document)
     let vp_shot = CachedBrowserScreenshot::from_value(
         "bs_1".to_string(),
@@ -762,11 +773,17 @@ fn browser_coordinate_space_structured_locators_and_stale_snapshot_guard() {
     assert_eq!(click_args["y"], 80.0);
 
     let mut drag_args = json!({ "from_x": 200.0, "from_y": 600.0, "to_x": 400.0, "to_y": 800.0, "coordinate_space": "image" });
-    assert!(!apply_cached_browser_coordinate_space("drag", &mut drag_args, &shots).unwrap());
+    // Full-page (css_document) screenshots map to CSS document space and request live scroll subtraction.
+    assert!(apply_cached_browser_coordinate_space("drag", &mut drag_args, &shots).unwrap());
+    assert_eq!(drag_args["from_x"], 100.0);
+    assert_eq!(drag_args["from_y"], 300.0);
+    assert_eq!(drag_args["to_x"], 200.0);
+    assert_eq!(drag_args["to_y"], 400.0);
+    apply_document_scroll_offset("drag", &mut drag_args, 10.0, 250.0);
     assert_eq!(drag_args["from_x"], 90.0);
-    assert_eq!(drag_args["from_y"], 100.0);
+    assert_eq!(drag_args["from_y"], 50.0);
     assert_eq!(drag_args["to_x"], 190.0);
-    assert_eq!(drag_args["to_y"], 200.0);
+    assert_eq!(drag_args["to_y"], 150.0);
 
     let mut doc_args = json!({ "x": 50.0, "y": 300.0, "coordinate_space": "document" });
     assert!(apply_cached_browser_coordinate_space("click", &mut doc_args, &shots).unwrap());
