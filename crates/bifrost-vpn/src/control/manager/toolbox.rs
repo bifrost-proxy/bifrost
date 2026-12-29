@@ -60,6 +60,24 @@ async fn personal(dir: &Path) -> io::Result<Value> {
     )?)
 }
 
+// A concurrent process launch can briefly retain a duplicate of the open
+// descriptor. Release the lock explicitly on every exit, including cancellation.
+struct WriteGuard(fs::File);
+
+impl WriteGuard {
+    fn acquire(file: fs::File) -> io::Result<Self> {
+        file.try_lock()
+            .map_err(|_| invalid("VPN operation in progress"))?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for WriteGuard {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 async fn manage<F: std::future::Future<Output = io::Result<()>>>(
     dir: &Path,
     endpoint: &Path,
@@ -95,8 +113,7 @@ async fn manage<F: std::future::Future<Output = io::Result<()>>>(
         .create(true)
         .truncate(false)
         .open(dir.join("toolbox.lock"))?;
-    lock.try_lock()
-        .map_err(|_| invalid("VPN operation in progress"))?;
+    let _guard = WriteGuard::acquire(lock)?;
     if scope.unwrap_or(false) != preference.try_exists()? {
         return Err(invalid("Refresh VPN scope"));
     }
@@ -289,6 +306,75 @@ mod tests {
 mod service_tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn writes_unlock_even_when_a_descriptor_is_retained() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("toolbox.lock");
+        let file = fs::File::create(&path).unwrap();
+        let _duplicate = file.try_clone().unwrap();
+        let guard = WriteGuard::acquire(file).unwrap();
+        let next = || WriteGuard::acquire(fs::File::options().write(true).open(&path).unwrap());
+        assert!(next().is_err());
+        drop(guard);
+        assert!(next().is_ok());
+    }
+
+    #[tokio::test]
+    async fn active_service_blocks_copy_and_switch_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("personal");
+        let endpoint = tmp.path().join("grant");
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let local = Local {
+            port: listener.local_addr().unwrap().port(),
+            token: uuid::Uuid::new_v4().to_string(),
+        };
+        fs::write(&endpoint, serde_json::to_vec(&local).unwrap()).unwrap();
+        let serve = async {
+            for _ in 0..2 {
+                let (socket, _) = listener.accept().await.unwrap();
+                let service =
+                    hyper::service::service_fn(|_: Request<hyper::body::Incoming>| async {
+                        Ok::<_, Infallible>(response(
+                            200,
+                            "application/json",
+                            r#"{"system":true,"manager_online":true,"running":true}"#,
+                        ))
+                    });
+                hyper::server::conn::http1::Builder::new()
+                    .keep_alive(false)
+                    .serve_connection(TokioIo::new(socket), service)
+                    .await
+                    .unwrap();
+            }
+        };
+        let check = async {
+            let call = |v| manage(&dir, &endpoint, v, || async { panic!("already paired") });
+            call(json!({"action":"import","name":"one","content":STANDARD.encode(super::super::tests::proxy().to_string())})).await.unwrap();
+            let setup = json!({"action":"setup","settings":{"profile":"one","mode":"global"}});
+            assert_eq!(
+                call(setup).await.unwrap_err().to_string(),
+                "Disconnect service before copying"
+            );
+            let preference = dir.join("use-service");
+            assert!(!preference.exists());
+            fs::write(&preference, []).unwrap();
+            assert_eq!(
+                call(json!({"action":"personal","system":true}))
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                "Disconnect first"
+            );
+            assert!(preference.exists());
+        };
+        timeout(Duration::from_secs(10), async {
+            tokio::join!(serve, check);
+        })
+        .await
+        .unwrap();
+    }
 
     #[tokio::test]
     async fn one_authorization_routes_all_operations_and_preserves_stores() {

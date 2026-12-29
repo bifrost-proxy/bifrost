@@ -40,17 +40,21 @@ pub(super) fn account() -> io::Result<String> {
 }
 
 pub(crate) async fn grant(owner: &str) -> io::Result<String> {
-    validate(owner)?;
-    launcher::ensure().await?;
-    bind(&root(), owner)?;
-    Ok(String::new())
+    bind(&root(), owner, launcher::ensure()).await
 }
 
-fn bind(root: &Path, owner: &str) -> io::Result<()> {
+async fn bind(
+    root: &Path,
+    owner: &str,
+    ensure: impl std::future::Future<Output = io::Result<String>>,
+) -> io::Result<String> {
+    validate(owner)?;
+    ensure.await?;
     let mut record = tempfile::NamedTempFile::new_in(root)?;
     record.write_all(owner.as_bytes())?;
     record.persist(root.join(OWNER)).map_err(|e| e.error)?;
-    renew(&root.join("vpn"))
+    renew(&root.join("vpn"))?;
+    Ok(String::new())
 }
 
 pub(crate) fn renew(dir: &Path) -> io::Result<()> {
@@ -122,7 +126,15 @@ mod tests {
         assert!(!endpoint(&root).exists());
         let file = dir.join("manager.json");
         fs::write(&file, "first").unwrap();
-        bind(&root, &account().unwrap()).unwrap();
+        let user = account().unwrap();
+        assert!(bind(&root, &user, async { Err(invalid("Offline")) })
+            .await
+            .is_err());
+        assert!(!root.join(OWNER).exists());
+        let result = bind(&root, &user, async { Ok("private url".into()) })
+            .await
+            .unwrap();
+        assert!(result.is_empty());
         assert_eq!(fs::read_to_string(endpoint(&root)).unwrap(), "first");
         #[cfg(unix)]
         {
