@@ -130,14 +130,10 @@ pub(crate) fn list_managed_devices(data_dir: &Path) -> Vec<ManagedDeviceInfo> {
         expired: false,
     }];
 
-    let connections_path = match bifrost_storage::remote_dir::RemoteDir::from_env() {
-        Ok(Some(dir)) => dir.path().join(REMOTE_CONNECTIONS_FILE),
-        Ok(None) => data_dir.join(REMOTE_CONNECTIONS_FILE),
-        Err(error) => {
-            tracing::warn!(%error, "shared controller unavailable");
-            return devices;
-        }
-    };
+    let connections_path = bifrost_storage::remote_dir::RemoteDir::from_env().map_or_else(
+        || data_dir.join(REMOTE_CONNECTIONS_FILE),
+        |dir| dir.path().join(REMOTE_CONNECTIONS_FILE),
+    );
     let Ok(raw) = std::fs::read_to_string(&connections_path) else {
         return devices;
     };
@@ -287,15 +283,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shared_controller_device_picker_never_falls_back_to_local_pairings() {
+    fn shared_controller_device_picker_auto_inits_and_falls_back_on_invalid_remote_dir() {
         // Only the subprocess sees the profile override.
         if let Some(root) = std::env::var_os("BIFROST_TEST_PICKER_ROOT") {
             let root = PathBuf::from(root);
+            // 1. Existing valid BIFROST_REMOTE_DIR reads shared pairings.
             let devices = list_managed_devices(&root);
             assert_eq!(devices.len(), 2);
             assert_eq!(devices[1].id, "shared");
+
+            // 2. Missing BIFROST_REMOTE_DIR auto-initializes as an empty 0700 directory.
             std::fs::rename(root.join("nas"), root.join("offline")).unwrap();
             assert_eq!(list_managed_devices(&root).len(), 1);
+            assert!(root.join("nas").is_dir());
+
+            // 3. Invalid BIFROST_REMOTE_DIR (occupied by regular file) falls back to local data_dir.
+            std::fs::remove_dir_all(root.join("nas")).unwrap();
+            std::fs::write(root.join("nas"), b"not-a-directory").unwrap();
+            let fallback_devices = list_managed_devices(&root);
+            assert_eq!(fallback_devices.len(), 2);
+            assert_eq!(fallback_devices[1].id, "private");
             return;
         }
         let temp = tempfile::tempdir().unwrap();
@@ -308,13 +315,23 @@ mod tests {
             )
             .unwrap();
         }
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .arg("shared_controller_device_picker_never_falls_back_to_local_pairings")
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("--nocapture")
+            .arg("handlers::im_gateway::manager::devices::tests::shared_controller_device_picker_auto_inits_and_falls_back_on_invalid_remote_dir")
             .env("BIFROST_TEST_PICKER_ROOT", temp.path())
             .env("BIFROST_REMOTE_DIR", shared)
-            .status()
+            .output()
             .unwrap();
-        assert!(status.success());
+        assert!(
+            output.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("Warning: BIFROST_REMOTE_DIR"),
+            "expected fallback warning on stderr"
+        );
     }
 
     #[test]

@@ -974,7 +974,7 @@ struct LocalSecretEnvelope {
 }
 
 fn load_or_create_connections_key() -> bifrost_core::Result<[u8; 32]> {
-    let shared = bifrost_storage::remote_dir::RemoteDir::from_env()?;
+    let shared = bifrost_storage::remote_dir::RemoteDir::from_env();
     let path = shared
         .as_ref()
         .map_or_else(bifrost_storage::data_dir, |dir| dir.path().to_owned())
@@ -8068,14 +8068,102 @@ mod tests {
         assert!(!persist_connection_if_changed(&mut stale, &changed).unwrap());
         assert!(remove_saved_connections(&[&changed]).unwrap());
         assert_eq!(load_connections().unwrap(), [other]);
-        std::fs::write(connections_path().unwrap(), "bad-json").unwrap();
+        std::fs::write(connections_path(), "bad-json").unwrap();
         assert!(load_connections().is_err());
-        let key = controller_dir().unwrap().join("remote-device.key");
+        let key = controller_dir().join("remote-device.key");
         let backup = key.with_extension("bak");
         std::fs::rename(&key, &backup).unwrap();
         assert!(load_or_create_caller_identity().is_err());
         assert!(!key.exists());
         std::fs::rename(backup, key).unwrap();
+    }
+
+    #[test]
+    fn shared_controller_auto_inits_missing_dir_and_falls_back_on_invalid_dir() {
+        if let Some(mode) = std::env::var_os("BIFROST_TEST_SHARED_FALLBACK_MODE") {
+            let identity = load_or_create_caller_identity().unwrap();
+            assert!(is_valid_caller_fingerprint(&identity.caller_fingerprint));
+            let key = load_or_create_connections_key().unwrap();
+            assert_eq!(key.len(), 32);
+            let mode_str = mode.to_string_lossy();
+            let guard = lock_controller().unwrap();
+            assert_eq!(guard.is_some(), mode_str == "auto");
+            drop(guard);
+            let conn = sample_local_connection(&mode_str, "https://relay-fallback-test");
+            save_connections(std::slice::from_ref(&conn)).unwrap();
+            let mut snapshot = vec![conn.clone()];
+            let mut updated = conn;
+            updated.connected_at += 1;
+            assert!(persist_connection_if_changed(&mut snapshot, &updated).unwrap());
+            assert_eq!(load_connections().unwrap(), vec![updated]);
+            return;
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let exe = std::env::current_exe().unwrap();
+
+        // 1. Missing BIFROST_REMOTE_DIR -> auto-created with 0700 and used for controller files.
+        let missing_remote = tmp.path().join("auto-init-parent").join("controller");
+        let local_a = tmp.path().join("local-a");
+        let out_a = std::process::Command::new(&exe)
+            .arg("--exact")
+            .arg("--nocapture")
+            .arg("commands::remote::tests::shared_controller_auto_inits_missing_dir_and_falls_back_on_invalid_dir")
+            .env("BIFROST_TEST_SHARED_FALLBACK_MODE", "auto")
+            .env("BIFROST_REMOTE_DIR", &missing_remote)
+            .env("BIFROST_DATA_DIR", &local_a)
+            .output()
+            .unwrap();
+        assert!(
+            out_a.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out_a.stderr)
+        );
+        assert!(missing_remote.join(CALLER_IDENTITY_FILE).exists());
+        assert!(missing_remote.join("remote-device.key").exists());
+        assert!(missing_remote.join(CONNECTIONS_KEY_FILE).exists());
+        assert!(missing_remote.join(CONNECTIONS_FILE).exists());
+        assert!(!local_a.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::symlink_metadata(&missing_remote)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+        }
+
+        // 2. Invalid BIFROST_REMOTE_DIR (regular file) -> warns on stderr and falls back to BIFROST_DATA_DIR.
+        let invalid_remote = tmp.path().join("occupied-file");
+        std::fs::write(&invalid_remote, b"file").unwrap();
+        let local_b = tmp.path().join("local-b");
+        let out_b = std::process::Command::new(&exe)
+            .arg("--exact")
+            .arg("--nocapture")
+            .arg("commands::remote::tests::shared_controller_auto_inits_missing_dir_and_falls_back_on_invalid_dir")
+            .env("BIFROST_TEST_SHARED_FALLBACK_MODE", "fallback")
+            .env("BIFROST_REMOTE_DIR", &invalid_remote)
+            .env("BIFROST_DATA_DIR", &local_b)
+            .output()
+            .unwrap();
+        assert!(
+            out_b.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out_b.stderr)
+        );
+        let stderr_b = String::from_utf8_lossy(&out_b.stderr);
+        assert!(
+            stderr_b.contains("Warning: BIFROST_REMOTE_DIR"),
+            "expected stderr warning, got: {stderr_b}"
+        );
+        assert!(local_b.join(CALLER_IDENTITY_FILE).exists());
+        assert!(local_b.join("remote-device.key").exists());
+        assert!(local_b.join(CONNECTIONS_KEY_FILE).exists());
+        assert!(local_b.join(CONNECTIONS_FILE).exists());
     }
 
     fn sample_local_connection(client_id: &str, relay_url: &str) -> LocalConnection {
@@ -10714,7 +10802,7 @@ mod coverage_boost {
     fn load_connections_missing_file_returns_empty_vec() {
         with_connections_lock(|| {
             init_test_data_dir();
-            let path = connections_path().unwrap();
+            let path = connections_path();
             let _ = std::fs::remove_file(&path);
             let loaded = load_connections().expect("load should succeed");
             assert!(loaded.is_empty());
@@ -11769,7 +11857,7 @@ mod coverage_boost {
     fn phase1_persist_connection_if_changed_skips_redundant_writes() {
         with_connections_lock(|| {
             init_test_data_dir();
-            let path = connections_path().unwrap();
+            let path = connections_path();
             let _ = std::fs::remove_file(&path);
 
             let conn = sample_local_connection("client-persist-1", "https://relay.example.com");
