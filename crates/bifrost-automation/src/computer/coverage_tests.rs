@@ -43,6 +43,7 @@ impl CovMockBackend {
                     width: 600.0,
                     height: 500.0,
                     minimized: None,
+                    is_private_browser: None,
                 },
                 WindowSummary {
                     id: 20,
@@ -55,6 +56,7 @@ impl CovMockBackend {
                     width: 400.0,
                     height: 500.0,
                     minimized: None,
+                    is_private_browser: None,
                 },
             ]),
             displays: RwLock::new(vec![
@@ -824,6 +826,7 @@ fn click_set_value_actions_select_text_and_unknown_command_branches() {
             width: 100.0,
             height: 100.0,
             minimized: None,
+            is_private_browser: None,
         },
     );
     assert!(matches!(
@@ -1037,6 +1040,7 @@ fn p0_p1_launch_window_manage_displays_smart_coords_scroll_move_approvals_and_ad
         width: 200.0,
         height: 200.0,
         minimized: None,
+        is_private_browser: None,
     });
     assert!(matches!(
         ctrl(

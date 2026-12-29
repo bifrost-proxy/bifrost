@@ -5,7 +5,8 @@ use serde_json::{json, Value};
 use crate::ax::AxElement;
 use crate::browser::cdp::{quad_rect, CdpSession, OopifSessionInfo};
 use crate::browser::cdp_actions::{
-    is_interactive_ax_role, parse_cdp_ax_nodes, parse_dom_snapshot_bounds, MAX_BOUNDS_ELEMENTS,
+    is_interactive_ax_role, parse_cdp_ax_nodes_with_password_ids, parse_dom_snapshot_bounds,
+    MAX_BOUNDS_ELEMENTS,
 };
 use crate::browser::cdp_ax::collect_frame_parent_map;
 use crate::browser::cdp_dom::VIEWPORT_RECT_DEEP_JS;
@@ -709,10 +710,8 @@ impl CdpSession {
                         let frame_tag = format!("oopif:{target_id}");
                         let budget = remaining - stitched.len();
                         let next_idx = start_index + stitched.len();
-                        let mut parsed =
-                            parse_cdp_ax_nodes(nodes, Some(&frame_tag), budget, next_idx);
-                        if include_bounds {
-                            let oopif_snap = match self
+                        let oopif_snap = if include_bounds {
+                            match self
                                 .send_session_command(
                                     &sid,
                                     "DOMSnapshot.captureSnapshot",
@@ -727,7 +726,23 @@ impl CdpSession {
                                 Ok(val) => parse_dom_snapshot_bounds(&val),
                                 Err(_) if !self.is_broken() => None,
                                 Err(e) => return Err(e),
-                            };
+                            }
+                        } else {
+                            None
+                        };
+                        let empty_pw = HashSet::new();
+                        let oopif_pw_ids = oopif_snap
+                            .as_ref()
+                            .map(|snap| &snap.password_backend_ids)
+                            .unwrap_or(&empty_pw);
+                        let (mut parsed, _) = parse_cdp_ax_nodes_with_password_ids(
+                            nodes,
+                            Some(&frame_tag),
+                            budget,
+                            next_idx,
+                            oopif_pw_ids,
+                        );
+                        if include_bounds {
                             for el in &mut parsed {
                                 if bounds_fetched >= MAX_BOUNDS_ELEMENTS {
                                     break;

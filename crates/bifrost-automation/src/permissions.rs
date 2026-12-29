@@ -1012,6 +1012,7 @@ mod tests {
             signed: true,
             running: true,
             pid: Some(42),
+            bundle_version: Some(env!("CARGO_PKG_VERSION").to_string()),
             protocol_version: Some(crate::computer::CUA_HELPER_PROTOCOL_VERSION),
             required_protocol_version: crate::computer::CUA_HELPER_PROTOCOL_VERSION,
             upgrade_required: false,

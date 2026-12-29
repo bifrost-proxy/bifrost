@@ -273,6 +273,34 @@ impl BrowserService {
         data_dir: &Path,
         skip_codex_attach: bool,
         op_timeout: Duration,
+        op: F,
+    ) -> Result<T>
+    where
+        F: for<'a> FnMut(
+            &'a mut CdpSession,
+        ) -> Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>,
+    {
+        self.with_tab_session_recovery_opts(
+            endpoint,
+            target,
+            data_dir,
+            skip_codex_attach,
+            false,
+            op_timeout,
+            op,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn with_tab_session_recovery_opts<T, F>(
+        &self,
+        endpoint: &str,
+        target: &CdpTargetInfo,
+        data_dir: &Path,
+        skip_codex_attach: bool,
+        allow_crashed_recovery: bool,
+        op_timeout: Duration,
         mut op: F,
     ) -> Result<T>
     where
@@ -299,13 +327,20 @@ impl BrowserService {
                 let now = Instant::now();
                 guard.retain(|_, entry| now.duration_since(entry.last_used) < SESSION_IDLE_TTL);
                 guard.remove(&key).map(|entry| entry.session)
-            };
+            }
+            .filter(|s| !(allow_crashed_recovery && (s.is_target_crashed() || s.is_broken())));
 
             let (mut session, was_cached, did_fresh_attach) = match cached {
                 Some(s) => (s, true, false),
                 None => {
                     let (s, attached) = self
-                        .connect_tab_with_options(target, data_dir, skip_codex_attach, false)
+                        .connect_tab_with_options(
+                            target,
+                            data_dir,
+                            skip_codex_attach,
+                            false,
+                            allow_crashed_recovery,
+                        )
                         .await?;
                     (s, false, attached)
                 }
@@ -344,7 +379,13 @@ impl BrowserService {
                         ) {
                             debug!(tab_id = %target.id, "CDP session broken; reconnecting once");
                             let (mut fresh, _) = self
-                                .connect_tab_with_options(target, data_dir, false, true)
+                                .connect_tab_with_options(
+                                    target,
+                                    data_dir,
+                                    false,
+                                    true,
+                                    allow_crashed_recovery,
+                                )
                                 .await?;
                             fresh
                                 .events
@@ -998,12 +1039,14 @@ impl BrowserService {
                 // For `handle_dialog` in CodexCompat mode, dispatch directly without redundant
                 // `attach`/`claimUserTab` probes that trigger `executeScript` cleanup deadlocks.
                 let skip_codex_attach = op == "handle_dialog";
+                let allow_crashed_recovery = is_crash_recovery_operation(&op_owned, &args_owned);
                 let op_timeout = cdp_observability::tab_op_timeout_for(&op_owned, &args_owned);
-                let res = Box::pin(self.with_tab_session_opts(
+                let res = Box::pin(self.with_tab_session_recovery_opts(
                     &endpoint,
                     &target,
                     data_dir,
                     skip_codex_attach,
+                    allow_crashed_recovery,
                     op_timeout,
                     |session| {
                         let op_s = op_owned.clone();
@@ -1024,24 +1067,39 @@ impl BrowserService {
                                     ));
                                 }
                             }
-                            if let Some(ref dir_str) = replay_dir {
-                                if session.configured_download_dir.as_deref()
-                                    != Some(dir_str.as_str())
-                                {
-                                    if let Err(err) = session.apply_download_behavior(dir_str).await
+                            if !allow_crashed_recovery {
+                                if let Some(ref dir_str) = replay_dir {
+                                    if session.configured_download_dir.as_deref()
+                                        != Some(dir_str.as_str())
                                     {
-                                        if session.is_broken() {
-                                            return Err(err);
+                                        if let Err(err) =
+                                            session.apply_download_behavior(dir_str).await
+                                        {
+                                            if session.is_broken() {
+                                                return Err(err);
+                                            }
+                                            tracing::warn!(
+                                                download_dir = %dir_str,
+                                                error = %err,
+                                                "failed to replay persisted browser download_dir before command"
+                                            );
                                         }
-                                        tracing::warn!(
-                                            download_dir = %dir_str,
-                                            error = %err,
-                                            "failed to replay persisted browser download_dir before command"
-                                        );
                                     }
                                 }
                             }
-                            dispatch_tab_command(session, &op_s, &tid, &a, &idx).await
+                            let cmd_res =
+                                dispatch_tab_command(session, &op_s, &tid, &a, &idx).await?;
+                            if allow_crashed_recovery {
+                                if let Some(ref dir_str) = replay_dir {
+                                    if !session.is_broken()
+                                        && session.configured_download_dir.as_deref()
+                                            != Some(dir_str.as_str())
+                                    {
+                                        let _ = session.apply_download_behavior(dir_str).await;
+                                    }
+                                }
+                            }
+                            Ok(cmd_res)
                         })
                     },
                 ))
@@ -1521,7 +1579,7 @@ impl BrowserService {
     #[cfg(test)]
     async fn connect_tab(&self, target: &CdpTargetInfo, data_dir: &Path) -> Result<CdpSession> {
         Ok(self
-            .connect_tab_with_options(target, data_dir, false, false)
+            .connect_tab_with_options(target, data_dir, false, false, false)
             .await?
             .0)
     }
@@ -1532,6 +1590,7 @@ impl BrowserService {
         data_dir: &Path,
         skip_codex_attach: bool,
         force_attach: bool,
+        allow_crashed_recovery: bool,
     ) -> Result<(CdpSession, bool)> {
         let ws_url = target.ws_debugger_url.as_deref().ok_or_else(|| {
             AutomationError::BrowserCdp(format!("tab '{}' has no webSocketDebuggerUrl", target.id))
@@ -1569,7 +1628,9 @@ impl BrowserService {
         if ws_url.contains("/devtools/browser/") {
             session.attach_to_target(&target.id).await?;
         }
-        session.enable_default_domains().await?;
+        if !allow_crashed_recovery {
+            session.enable_default_domains().await?;
+        }
         Ok((session, false))
     }
 
@@ -1622,6 +1683,17 @@ impl BrowserService {
             from_element,
             to_element,
         })
+    }
+}
+
+pub(crate) fn is_crash_recovery_operation(op: &str, args: &Value) -> bool {
+    match op {
+        "reload" | "navigate" => true,
+        "cdp" => matches!(
+            args.get("method").and_then(Value::as_str),
+            Some("Page.reload" | "Page.navigate")
+        ),
+        _ => false,
     }
 }
 

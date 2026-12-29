@@ -19,6 +19,8 @@ pub mod macos_helper_app;
 pub(crate) mod macos_objc;
 #[cfg(target_os = "macos")]
 mod macos_overlay;
+#[cfg(any(target_os = "macos", test))]
+pub(crate) mod macos_privacy;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos_sck;
 #[cfg(target_os = "macos")]
@@ -1352,11 +1354,12 @@ impl ComputerService {
             return enforce_app_policy(cfg, None, None);
         }
         if let Some(w) = self.find_scoped_window(op, args) {
-            crate::policy::enforce_window_privacy_policy(
+            crate::policy::enforce_window_privacy_policy_with_hint(
                 cfg,
                 Some(&w.app),
                 w.bundle_id.as_deref(),
                 Some(&w.title),
+                w.is_private_browser,
             )?;
             return self.enforce_app_and_approval(
                 cfg,
@@ -1373,11 +1376,12 @@ impl ComputerService {
                             .iter()
                             .find(|w| w.minimized != Some(true) && w.pid == fm.pid)
                         {
-                            crate::policy::enforce_window_privacy_policy(
+                            crate::policy::enforce_window_privacy_policy_with_hint(
                                 cfg,
                                 Some(&w.app),
                                 w.bundle_id.as_deref(),
                                 Some(&w.title),
+                                w.is_private_browser,
                             )?;
                         }
                     }
@@ -1403,20 +1407,22 @@ impl ComputerService {
         };
         if let Some(wid) = opt_u64(args, "window_id") {
             if let Some(w) = windows.iter().find(|w| w.id == wid) {
-                return crate::policy::enforce_window_privacy_policy(
+                return crate::policy::enforce_window_privacy_policy_with_hint(
                     cfg,
                     Some(&w.app),
                     w.bundle_id.as_deref(),
                     Some(&w.title),
+                    w.is_private_browser,
                 );
             }
         }
         if let Some(w) = resolve_app_primary_window(&windows, t.app, t.bundle) {
-            crate::policy::enforce_window_privacy_policy(
+            crate::policy::enforce_window_privacy_policy_with_hint(
                 cfg,
                 Some(&w.app),
                 w.bundle_id.as_deref(),
                 Some(&w.title),
+                w.is_private_browser,
             )?;
         }
         Ok(())
@@ -1435,6 +1441,13 @@ impl ComputerService {
             }
             if let Ok(apps) = self.backend.list_apps() {
                 if let Some(a) = apps.into_iter().find(|a| a.pid == pid) {
+                    #[cfg(target_os = "macos")]
+                    let is_private_browser =
+                        (crate::policy::is_browser_app(Some(&a.name), Some(&a.id))
+                            && macos_privacy::is_private_browser_pid(a.pid))
+                        .then_some(true);
+                    #[cfg(not(target_os = "macos"))]
+                    let is_private_browser = None;
                     return Some(WindowSummary {
                         id: 0,
                         app: a.name,
@@ -1446,6 +1459,7 @@ impl ComputerService {
                         width: 0.0,
                         height: 0.0,
                         minimized: None,
+                        is_private_browser,
                     });
                 }
             }
@@ -1511,11 +1525,12 @@ impl ComputerService {
                 && y >= w.y
                 && y <= w.y + w.height
         }) {
-            crate::policy::enforce_window_privacy_policy(
+            crate::policy::enforce_window_privacy_policy_with_hint(
                 cfg,
                 Some(&w.app),
                 w.bundle_id.as_deref(),
                 Some(&w.title),
+                w.is_private_browser,
             )?;
             self.enforce_app_and_approval(cfg, Some(&w.app), w.bundle_id.as_deref(), wait_ms)?;
         }

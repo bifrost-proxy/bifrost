@@ -30,6 +30,8 @@ pub struct WindowSummary {
     pub height: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub minimized: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_private_browser: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

@@ -446,6 +446,7 @@ async fn format_doctor_report_covers_all_permission_states_and_branches() {
         signed: true,
         running: true,
         pid: Some(1234),
+        bundle_version: Some(env!("CARGO_PKG_VERSION").to_string()),
         protocol_version: Some(bifrost_automation::computer::CUA_HELPER_PROTOCOL_VERSION),
         required_protocol_version: bifrost_automation::computer::CUA_HELPER_PROTOCOL_VERSION,
         upgrade_required: false,
@@ -457,7 +458,11 @@ async fn format_doctor_report_covers_all_permission_states_and_branches() {
         frontmost_app: None,
     });
     let formatted_ok = format_doctor_report(&report_ok_helper);
-    assert!(formatted_ok.contains("protocol=v2 (required v2)"));
+    let expected_proto = format!(
+        "protocol=v{v} (required v{v})",
+        v = bifrost_automation::computer::CUA_HELPER_PROTOCOL_VERSION
+    );
+    assert!(formatted_ok.contains(&expected_proto));
     assert!(!formatted_ok.contains("upgrade_required=true"));
 }
 
