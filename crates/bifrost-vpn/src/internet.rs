@@ -1,7 +1,7 @@
 //! One adapter, two independent data paths. WireGuard retries must not stall HY2.
 mod dispatch;
 use super::*;
-use bifrost_proxy::vpn_egress::{Client, Uplink};
+use bifrost_proxy::vpn_egress::Client;
 use futures_util::{SinkExt, StreamExt};
 use std::{
     collections::HashMap,
@@ -17,48 +17,28 @@ use tokio::{
 use tunnel::Link;
 
 pub async fn detour(p: &profile::Profile, bridge: UdpSocket) -> io::Result<()> {
-    let g = p
-        .gateway
-        .clone()
+    let index = p
+        .detour_index
         .ok_or_else(|| invalid("Missing gateway detour"))?;
-    let server = timeout(
-        Duration::from_secs(8),
-        tokio::net::lookup_host((&*g.host, g.port)),
-    )
-    .await??
-    .find(|s| profile::valid_gateway(s.ip()))
-    .ok_or_else(|| invalid("No gateway address"))?;
-    let index = match p.uplink {
-        Some(i) => i,
-        None => routes::uplink(server)?,
-    };
-    let hy = Client::new(
-        server,
-        g.name,
-        g.password,
-        g.ca,
-        g.protocol,
-        Uplink {
-            index,
-            bind: routes::pin_udp,
-            tcp: |s, i, v| routes::bind(&socket2::SockRef::from(s), i, v),
-        },
-    );
+    p.plan.paths.prepare().await?;
+    let mut path = p.plan.paths.route(index)?;
+    let hy = p.plan.paths.client(&path).await?;
     let (tx, rx) = mpsc::channel(64);
     let (back, mut replies) = mpsc::channel(64);
-    let worker = hy.udp(SocketAddr::from((Ipv4Addr::LOCALHOST, p.port)), rx, back);
+    let worker = Box::pin(hy.udp(SocketAddr::from((Ipv4Addr::LOCALHOST, p.port)), rx, back));
     tokio::pin!(worker);
     let mut data = vec![0; 65536];
     loop {
         tokio::select! {
             r=&mut worker=>return r,
+            _=path.interrupted()=>return Err(io::ErrorKind::ConnectionAborted.into()),
             n=bridge.recv(&mut data)=>{let _=tx.try_send(data[..n?].to_vec());},
             reply=replies.recv()=>if let Some(b)=reply{bridge.send(&b).await?;}else{return Err(io::ErrorKind::BrokenPipe.into())}
         }
     }
 }
 struct Exit {
-    gateway: Client,
+    gateway: Arc<Client>,
     plan: Arc<policy::Plan>,
     snapshot: std::sync::RwLock<policy::Snapshot>,
     mode: String,
@@ -68,6 +48,9 @@ struct Exit {
     policy: routes::Split,
 }
 impl Exit {
+    async fn test_groups(&self) {
+        self.plan.paths.probes(self.index, &self.plan.updates).await;
+    }
     async fn open(p: &mut profile::Profile, policy: routes::Split, mode: &str) -> io::Result<Self> {
         let g = p
             .gateway
@@ -89,23 +72,16 @@ impl Exit {
         }
         p.gateway.as_mut().unwrap().host = server.ip().to_string();
         p.uplink = Some(index);
-        let hy = Client::new(
-            server,
-            g.name,
-            g.password,
-            g.ca,
-            g.protocol,
-            Uplink {
-                index,
-                bind: routes::pin_udp,
-                tcp: |s, i, v| routes::bind(&socket2::SockRef::from(s), i, v),
-            },
-        );
+        p.plan.paths.prepare().await?;
+        let primary = p.plan.paths.index(&g.tag)?;
+        let hy = p.plan.paths.client(&p.plan.paths.route(primary)?).await?;
         hy.ready()
             .await
             .map_err(|_| invalid("Gateway preflight failed before route installation"))?;
+        let initial = p.plan.load(&hy).await?;
+        p.plan.updates.initialized();
         Ok(Self {
-            snapshot: std::sync::RwLock::new(p.plan.load(&hy).await?),
+            snapshot: std::sync::RwLock::new(initial),
             plan: p.plan.clone(),
             has_private: p.keys.is_some(),
             names: Default::default(),
@@ -124,6 +100,14 @@ impl Exit {
         routes::bind(&socket2::SockRef::from(&sock), self.index, dst.is_ipv6())?;
         sock.connect(dst).await
     }
+}
+
+#[cfg(test)]
+pub(crate) async fn live_policy(p: &mut profile::Profile) -> impl std::future::Future<Output = ()> {
+    let exit = Exit::open(p, routes::Split::new(false, vec![]).unwrap(), "profile")
+        .await
+        .unwrap();
+    async move { exit.refresh().await }
 }
 
 struct Private<'a, L> {
@@ -243,7 +227,12 @@ pub async fn preview(
             },
         )
         .unwrap_or(policy::Decision::Gateway);
-    Ok(serde_json::json!({"rule_sets":s.len(),"route":format!("{decision:?}"),"dns":format!("{:?}",exit.plan.dns.select(&s,domain,"A"))}).to_string())
+    let route = match decision {
+        policy::Decision::Via(i) => exit.plan.paths.route(i)?,
+        policy::Decision::Gateway => exit.plan.paths.route(exit.plan.default_index())?,
+        _ => paths::Route::default(),
+    };
+    Ok(serde_json::json!({"path":exit.plan.paths.tags(&route),"rule_sets":s.len(),"route":format!("{decision:?}"),"dns":format!("{:?}",exit.plan.dns.select(&s,domain,"A"))}).to_string())
 }
 pub async fn connect(
     dir: &Path,
@@ -269,6 +258,7 @@ pub async fn connect(
     tokio::select! {
         r=control::serve(dir,&p,opts,&link,&name)=>r?,
         r=forward(&dev,exit.clone(),tx)=>r?,
+        _=exit.test_groups()=>unreachable!(),
         _=exit.refresh()=>unreachable!(),
     }
     Ok(String::new())

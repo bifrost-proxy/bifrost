@@ -344,6 +344,7 @@
         <div id="actions" hidden>
           <div id="alternatives"></div>
           <div class="row">
+            <button id="refresh-rules" hidden>立即刷新规则</button>
             <button id="reconnect">重新连接</button
             ><button id="disconnect">断开</button>
           </div>
@@ -463,6 +464,7 @@
       const current = ++revision,
         next = await api("state");
       if (current !== revision) return;
+      $("refresh-rules").hidden = !next.status?.policy;
       const s = next.status || {},
         changed =
           !state ||
@@ -561,6 +563,19 @@
             : null,
         ],
         ["重新连接次数", s.reconnects],
+        ...(s.policy
+          ? [
+              ["规则版本", s.policy.refresh.applied],
+              [
+                "规则状态",
+                s.policy.refresh.loading || s.policy.refresh.pending
+                  ? "刷新中"
+                  : s.policy.refresh.failed
+                    ? "失败，保留上一版"
+                    : "已应用",
+              ],
+            ]
+          : []),
       ])
         row("stats", label, value ?? "—");
       $("services").replaceChildren();
@@ -683,6 +698,7 @@
       "save",
       "connect",
       "disconnect",
+      "refresh-rules",
       "reconnect",
       "remove",
       "setup",

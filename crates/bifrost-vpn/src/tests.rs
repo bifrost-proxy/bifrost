@@ -997,3 +997,92 @@ async fn proxy_only_preflight_and_invalid_transports() {
         "tuic"
     );
 }
+
+#[tokio::test]
+async fn live_rule_controls_and_reconnect_refresh() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = &tmp.path().join("vpn");
+    profile::prepare(dir).unwrap();
+    let (sock, _, _) = fixture().await;
+    let mut cfg = conf(sock.local_addr().unwrap().port());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let node = |tag: &str| json!({"type":"shadowsocks","tag":tag,"server":"127.0.0.1","server_port":listener.local_addr().unwrap().port(),"method":"aes-256-gcm","password":"private-test-value"});
+    cfg["outbounds"] =
+        json!([node("a"),node("b"),{"type":"selector","tag":"group","outbounds":["a","b"]}]);
+    cfg["route"] = json!({"final":"group","rules":[{"domain":"foo.test","outbound":"a"},{"domain":"blocked.test","action":"reject"}]});
+    let mut p = profile::parse(&serde_json::to_vec(&cfg).unwrap()).unwrap();
+    let worker = internet::live_policy(&mut p).await;
+    let opts = options();
+    let visible = AtomicBool::new(true);
+    let (mem, _app) = memory().await;
+    let scenario = async {
+        let initial = wait_state(dir, "connected").await;
+        assert_eq!(initial["policy"]["refresh"]["applied"], 1);
+        let mut applied = 1;
+        let call = |request| toolbox(tmp.path().to_owned(), request);
+        for (args, reason, action) in [
+            ("rules refresh", "manual", Value::Null),
+            ("rules rule 0 false", "rule", Value::Null),
+            (
+                "",
+                "rule",
+                json!({"action":"set_rule","index":0,"enabled":true}),
+            ),
+            ("rules select 2 1", "selection", Value::Null),
+            (
+                "",
+                "selection",
+                json!({"action":"select_member","group":2,"member":0}),
+            ),
+            ("rules node 1 false", "protocol", Value::Null),
+            (
+                "",
+                "protocol",
+                json!({"action":"set_node","index":1,"enabled":true}),
+            ),
+            ("", "manual", json!({"action":"refresh_rules"})),
+            ("reconnect", "reconnect", Value::Null),
+        ] {
+            if action.is_null() {
+                execute(cmd(args), dir).await.unwrap();
+            } else {
+                call(action).await.unwrap();
+            }
+            applied += 1;
+            loop {
+                let raw = execute(cmd("rules status"), dir).await.unwrap();
+                let status: Value = serde_json::from_str(&raw).unwrap();
+                assert!(!raw.contains("private-test-value"));
+                if status["refresh"]["applied"] == applied {
+                    assert_eq!(status["refresh"]["reason"], reason);
+                    break;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        }
+        execute(cmd("rules test"), dir).await.unwrap();
+        call(json!({"action":"test_groups"})).await.unwrap();
+        assert!(execute(cmd("rules rule 1 false"), dir).await.is_err());
+        execute(Command::Disconnect, dir).await.unwrap();
+    };
+    tokio::select! {
+        _=gateway(sock,&visible)=>panic!(),
+        _=worker=>panic!(),
+        result=timeout(WAIT,async{tokio::join!(control::serve(dir,&p,&opts,&mem,"fixture"),scenario).0})=>result.unwrap().unwrap(),
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires two ephemeral authenticated gateways from test_vpn_chains.py"]
+async fn chain_refresh_fixture() {
+    let dir = PathBuf::from(std::env::var_os("BIFROST_DATA_DIR").unwrap()).join("vpn");
+    let _lock = control::lock(&dir).unwrap();
+    let mut p = profile::load(&dir, "ss-ss").unwrap();
+    let worker = internet::live_policy(&mut p).await;
+    let (mem, _app) = memory().await;
+    let opts = options();
+    tokio::select! {
+        _=worker=>panic!(),
+        result=timeout(Duration::from_secs(100),control::serve(&dir,&p,&opts,&mem,"loopback-test"))=>result.unwrap().unwrap(),
+    }
+}

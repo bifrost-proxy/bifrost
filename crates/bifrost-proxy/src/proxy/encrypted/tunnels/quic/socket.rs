@@ -56,6 +56,14 @@ pub(crate) fn bind_server_endpoint(
 
 /// Create a Quinn client `Endpoint` with tuned UDP buffers (and safe Apple socket).
 pub(crate) fn bind_client_endpoint(addr: SocketAddr, tuning: QuicTuning) -> io::Result<Endpoint> {
+    if let Some(pipe) = crate::vpn_egress::circuit::Pipe::current() {
+        return Endpoint::new_with_abstract_socket(
+            tuned_endpoint_config(tuning.max_udp_payload_size),
+            None,
+            Arc::new(pipe),
+            Arc::new(quinn::TokioRuntime),
+        );
+    }
     let std_sock = bind_tuned_udp(addr, tuning.udp_socket_buffer_bytes)?;
     if let Ok(result) = crate::vpn_egress::UPLINK.try_with(|v| (v.bind)(&std_sock, v.index)) {
         result?;

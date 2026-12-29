@@ -1,4 +1,22 @@
 const messages = {
+  manual: "Manual",
+  timer: "Scheduled",
+  startup: "First connection",
+  nodeChange: "Outbound changed",
+  ruleChange: "Rule changed",
+  selectionChange: "Selection changed",
+  autoInterval: "Effective update interval",
+  sourceInterval: "Requested interval",
+  live: "Session rules and outbounds",
+  refreshRules: "Refresh rules",
+  testNow: "Test now",
+  applied: "Last applied",
+  refreshFailed: "Update failed. Previous rules are still active.",
+  updating: "Updating",
+  sessionHint:
+    "Session only. Disabling a rule may change where new traffic goes.",
+  rules: "Rules",
+  changeRoute: "Change routing for this session?",
   gatewayError:
     "The gateway is unreachable. No routes were installed. Check the address and network.",
   title: "Local VPN client",

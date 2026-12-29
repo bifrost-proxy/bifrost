@@ -9,7 +9,11 @@ export const collections = [
 export type Collection = (typeof collections)[number];
 export type Entity = Record<
   string,
-  string | string[] | Record<string, string | undefined> | null
+  | string
+  | string[]
+  | Record<string, string | undefined>
+  | Record<string, number>
+  | null
 >;
 export interface AccountRule {
   pattern: string;
@@ -63,8 +67,20 @@ export function parseDraft(text: string): Policy {
             !!item &&
             typeof item === "object" &&
             !Array.isArray(item) &&
-            Object.values(item).every(
-              (v) =>
+            Object.entries(item).every(
+              ([key, v]) =>
+                (k === "groups" &&
+                  key === "weights" &&
+                  v !== null &&
+                  typeof v === "object" &&
+                  !Array.isArray(v) &&
+                  Object.values(v).every(
+                    (w) =>
+                      typeof w === "number" &&
+                      Number.isInteger(w) &&
+                      w >= 0 &&
+                      w <= 65535,
+                  )) ||
                 v === null ||
                 typeof v === "string" ||
                 (Array.isArray(v) && v.every((s) => typeof s === "string")),

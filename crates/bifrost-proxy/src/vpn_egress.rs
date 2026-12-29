@@ -1,11 +1,12 @@
 //! Adapter from native VPN flows to the existing encrypted client implementations.
+pub(crate) mod circuit;
 pub use crate::proxy::encrypted::sniff::tcp_hint;
 use crate::proxy::encrypted::{ss, trojan, tunnels::quic_client as quic, Downstream, UdpFlow};
 use rustls::pki_types::{pem::PemObject, CertificateDer, ServerName};
 use std::{io, net::SocketAddr, sync::Arc};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    net::{TcpSocket, TcpStream},
+    net::TcpSocket,
     sync::mpsc,
     time::{timeout, Duration},
 };
@@ -40,6 +41,7 @@ pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<S: AsyncRead + AsyncWrite + Unpin + Send> Stream for S {}
 pub type Connection = Box<dyn Stream>;
 pub struct Client {
+    parent: Option<circuit::Parent>,
     server: SocketAddr,
     password: String,
     transport: Transport,
@@ -57,6 +59,7 @@ impl Client {
         uplink: Uplink,
     ) -> Self {
         Self {
+            parent: None,
             server,
             name,
             password,
@@ -64,6 +67,15 @@ impl Client {
             transport,
             uplink,
         }
+    }
+    pub fn via(mut self, parent: Arc<Self>) -> Self {
+        self.parent = Some((Uuid::new_v4(), parent, self.server));
+        self
+    }
+    async fn scoped<T>(&self, f: impl std::future::Future<Output = T>) -> T {
+        circuit::PARENT
+            .scope(self.parent.clone(), UPLINK.scope(self.uplink, f))
+            .await
     }
     fn quic(&self) -> quic::QuicUpstreamSpec {
         let (protocol, uuid, reliable) = match self.transport {
@@ -88,16 +100,21 @@ impl Client {
             tuning: Default::default(),
         }
     }
-    async fn dial(&self) -> io::Result<TcpStream> {
+    async fn dial(&self) -> io::Result<Connection> {
+        if let Some((_, parent, addr)) = &self.parent {
+            return Box::pin(parent.tcp(&addr.ip().to_string(), addr.port())).await;
+        }
         let s = if self.server.is_ipv4() {
             TcpSocket::new_v4()?
         } else {
             TcpSocket::new_v6()?
         };
         (self.uplink.tcp)(&s, self.uplink.index, self.server.is_ipv6())?;
-        timeout(Duration::from_secs(10), s.connect(self.server)).await?
+        Ok(Box::new(
+            timeout(Duration::from_secs(10), s.connect(self.server)).await??,
+        ))
     }
-    async fn tls(&self) -> io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
+    async fn tls(&self) -> io::Result<tokio_rustls::client::TlsStream<Connection>> {
         crate::ensure_crypto_provider();
         let mut roots = rustls::RootCertStore::empty();
         if let Some(pem) = &self.ca {
@@ -127,8 +144,8 @@ impl Client {
                 ss::config(self.server, method, &self.password)?;
                 self.dial().await.map(drop)
             }
-            _ => UPLINK
-                .scope(self.uplink, quic::authenticate(&self.quic()))
+            _ => self
+                .scoped(quic::authenticate(&self.quic()))
                 .await
                 .map_err(io::Error::other),
         }
@@ -141,11 +158,18 @@ impl Client {
                 Ok(Box::new(s))
             }
             Transport::Shadowsocks { method } => Ok(Box::new(
-                ss::client(self.dial().await?, method, &self.password, host, port).await?,
+                ss::client_over(
+                    self.dial().await?,
+                    self.server,
+                    method,
+                    &self.password,
+                    host,
+                    port,
+                )
+                .await?,
             )),
             _ => Ok(Box::new(
-                UPLINK
-                    .scope(self.uplink, quic::open_tcp(&self.quic(), host, port, None))
+                self.scoped(quic::open_tcp(&self.quic(), host, port, None))
                     .await
                     .map_err(io::Error::other)?,
             )),
@@ -195,7 +219,7 @@ impl Client {
         let ip = domain
             .map(str::to_owned)
             .unwrap_or_else(|| dst.ip().to_string());
-        let run = UPLINK.scope(self.uplink, self.associate(&ip, dst.port(), flow));
+        let run = self.scoped(self.associate(&ip, dst.port(), flow));
         tokio::pin!(run);
         loop {
             tokio::select! {

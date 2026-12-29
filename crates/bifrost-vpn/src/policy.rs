@@ -10,7 +10,7 @@ use std::{
     sync::Arc,
 };
 pub mod dns;
-mod remote;
+pub(crate) mod remote;
 mod srs;
 
 fn bad() -> io::Error {
@@ -174,10 +174,15 @@ impl Set {
 pub enum Decision {
     Direct,
     Gateway,
+    Via(usize),
     Reject,
 }
 pub struct Plan {
+    pub updates: crate::refresh::Updates,
+    pub paths: crate::paths::Graph,
+    paused: std::sync::RwLock<HashSet<usize>>,
     sources: Vec<Value>,
+    feeds: HashMap<String, usize>,
     routes: Vec<(Matcher, Decision)>,
     pub dns: dns::Config,
     pub exclude: Vec<IpNet>,
@@ -213,14 +218,47 @@ impl Plan {
             )?
         }
         let sources = items(&route["rule_set"]).to_vec();
+        let mut feeds = HashMap::new();
+        for http in items(&v["http_clients"]) {
+            fields(http, "tag detour")?;
+            let id = http["tag"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(bad)?;
+            let tag = http["detour"].as_str().ok_or_else(bad)?;
+            let index = items(&v["outbounds"])
+                .iter()
+                .position(|o| o["tag"] == tag && o["type"] != "direct")
+                .ok_or_else(bad)?;
+            if feeds.insert(id.to_owned(), index).is_some() {
+                return Err(bad());
+            }
+        }
         let mut tags = HashSet::new();
         for set in &sources {
+            if let Some(reference) = set.get("http_client") {
+                if !feeds.contains_key(reference.as_str().ok_or_else(bad)?) {
+                    return Err(bad());
+                }
+            }
             if !tags.insert(set["tag"].as_str().ok_or_else(bad)?.into()) {
                 return Err(bad());
             }
             remote::validate(set)?;
         }
         let dns = dns::Config::parse(&v["dns"], &tags)?;
+        for server in items(&v["dns"]["servers"]) {
+            if let Some(o) = server.get("detour") {
+                let refs = if server["type"] == "udp" {
+                    items(&v["endpoints"])
+                } else {
+                    items(&v["outbounds"])
+                };
+                if !o.is_string() || !refs.iter().any(|v| v["tag"] == *o) {
+                    return Err(bad());
+                }
+            }
+        }
         for out in items(&v["outbounds"])
             .iter()
             .filter(|o| o["type"] == "direct")
@@ -235,10 +273,14 @@ impl Plan {
                 }
             }
         }
+        let outs = items(&v["outbounds"]);
+        let multi = outs.iter().filter(|x| x["type"] != "direct").count() > 1;
         let decision = |tag: &str| {
             if let Some(o) = items(&v["outbounds"]).iter().find(|o| o["tag"] == tag) {
                 return Ok(if o["type"] == "direct" {
                     Decision::Direct
+                } else if multi {
+                    Decision::Via(outs.iter().position(|o| o["tag"] == tag).ok_or_else(bad)?)
                 } else {
                     Decision::Gateway
                 });
@@ -249,7 +291,11 @@ impl Plan {
             Err(bad())
         };
         let mut plan = Self {
+            updates: Default::default(),
+            paths: Default::default(),
+            paused: Default::default(),
             sources,
+            feeds,
             routes: vec![],
             dns,
             exclude,
@@ -311,18 +357,83 @@ impl Plan {
         let mut sets = HashMap::new();
         for set in &self.sources {
             let tag = set["tag"].as_str().ok_or_else(bad)?;
-            sets.insert(tag.to_owned(), remote::fetch(client, set).await?);
+            let value = if let Some(id) = set["http_client"].as_str() {
+                // A feed can use its own service account. A failed path must
+                // never fall back to another account or a direct connection.
+                let path = self.paths.route(self.feeds[id])?;
+                let source = self.paths.client(&path).await?;
+                remote::fetch(&source, set).await?
+            } else {
+                remote::fetch(client, set).await?
+            };
+            sets.insert(tag.to_owned(), value);
         }
         Ok(Snapshot(sets))
+    }
+    pub fn default_index(&self) -> usize {
+        if let Some(Decision::Via(i)) = self.final_route {
+            i
+        } else {
+            self.paths.default_index()
+        }
     }
     pub fn decide(&self, s: &Snapshot, t: &Target) -> Option<Decision> {
         self.matched(s, t).or(self.final_route)
     }
     pub fn matched(&self, s: &Snapshot, t: &Target) -> Option<Decision> {
+        let off = self.paused.read().unwrap();
         self.routes
             .iter()
-            .find(|(rule, _)| rule.matches(t, &s.0))
-            .map(|(_, d)| *d)
+            .enumerate()
+            .find(|(i, (rule, _))| !off.contains(i) && rule.matches(t, &s.0))
+            .map(|(_, (_, d))| *d)
+    }
+    pub fn change(&self, path: &str) -> io::Result<()> {
+        let args = path.trim_start_matches('/').split('/').collect::<Vec<_>>();
+        let index = |s: &str| s.parse::<usize>().map_err(|_| bad());
+        match args.as_slice() {
+            ["rules", "refresh"] => self.updates.request("manual"),
+            ["rules", "test"] => self.paths.test.notify_one(),
+            ["rules", "rule", i, on] => {
+                let i = index(i)?;
+                let (_, d) = self.routes.get(i).ok_or_else(bad)?;
+                if *d == Decision::Reject {
+                    return Err(bad());
+                }
+                let mut off = self.paused.write().unwrap();
+                let changed = match *on {
+                    "true" => off.remove(&i),
+                    "false" => off.insert(i),
+                    _ => return Err(bad()),
+                };
+                drop(off);
+                if changed {
+                    self.updates.request("rule")
+                }
+            }
+            ["rules", "node", i, on] => {
+                if self
+                    .paths
+                    .enable(index(i)?, on.parse().map_err(|_| bad())?)?
+                {
+                    self.updates.request("protocol")
+                }
+            }
+            ["rules", "select", g, m] => {
+                if self.paths.select(index(g)?, index(m)?)? {
+                    self.updates.request("selection")
+                }
+            }
+            _ => return Err(bad()),
+        }
+        Ok(())
+    }
+    pub fn report(&self) -> Value {
+        let off = self.paused.read().unwrap();
+        let rules=self.routes.iter().enumerate().map(|(i,(_,d))|serde_json::json!({"index":i,"action":format!("{d:?}"),"enabled":!off.contains(&i),"locked":*d==Decision::Reject})).collect::<Vec<_>>();
+        drop(off);
+        let feeds=self.sources.iter().filter(|s|s["type"]=="remote").map(|s|serde_json::json!({"tag":s["tag"],"update_interval":s["update_interval"],"http_client":s["http_client"]})).collect::<Vec<_>>();
+        serde_json::json!({"feeds":feeds,"rules":rules,"outbounds":self.paths.report(),"refresh":self.updates.status(),"sets":self.sources.len(),"interval_seconds":900})
     }
 }
 pub struct Snapshot(Sets);

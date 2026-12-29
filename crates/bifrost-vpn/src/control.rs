@@ -57,6 +57,7 @@ enum Action {
 }
 #[derive(Clone)]
 struct Panel {
+    plan: Option<std::sync::Arc<policy::Plan>>,
     local: Local,
     status: watch::Receiver<Status>,
     control: mpsc::Sender<Action>,
@@ -87,12 +88,24 @@ impl Panel {
             )
         } else if !auth {
             (403, "text/plain", "Forbidden".into())
+        } else if path.starts_with("/rules") {
+            match &self.plan {
+                Some(plan) if path == "/rules" && r.method() == "GET" => {
+                    (200, "application/json", plan.report().to_string())
+                }
+                Some(plan) if r.method() == "POST" && plan.change(path).is_ok() => {
+                    (202, "application/json", plan.report().to_string())
+                }
+                _ => (409, "text/plain", "Policy action unavailable".into()),
+            }
         } else if path == "/status" && r.method() == "GET" {
-            (
-                200,
-                "application/json",
-                serde_json::to_string(&*self.status.borrow()).unwrap_or_default(),
-            )
+            (200, "application/json", {
+                let mut value = serde_json::json!(&*self.status.borrow());
+                if let Some(plan) = &self.plan {
+                    value["policy"] = plan.report();
+                }
+                value.to_string()
+            })
         } else if r.method() == "POST" && matches!(path, "/disconnect" | "/reconnect") {
             let action = if path == "/disconnect" {
                 Action::Stop
@@ -126,7 +139,22 @@ pub async fn request(dir: &Path, cmd: Command) -> io::Result<String> {
     if matches!(cmd, Command::Dashboard) {
         return Ok(format!("{}/#{}", local.url(), local.token));
     }
+    let owned;
     let (method, path) = match cmd {
+        Command::Rules {
+            action: RulesAction::Status,
+        } => ("GET", "/rules"),
+        Command::Rules { ref action } => {
+            owned = match action {
+                RulesAction::Status => unreachable!(),
+                RulesAction::Refresh => "/rules/refresh".into(),
+                RulesAction::Test => "/rules/test".into(),
+                RulesAction::Rule { index, enabled } => format!("/rules/rule/{index}/{enabled}"),
+                RulesAction::Node { index, enabled } => format!("/rules/node/{index}/{enabled}"),
+                RulesAction::Select { group, member } => format!("/rules/select/{group}/{member}"),
+            };
+            ("POST", owned.as_str())
+        }
         Command::Reconnect => ("POST", "/reconnect"),
         Command::Disconnect => ("POST", "/disconnect"),
         _ => ("GET", "/status"),
@@ -148,10 +176,10 @@ pub async fn request(dir: &Path, cmd: Command) -> io::Result<String> {
         if !res.status().is_success() {
             return Err(invalid("VPN control request refused"));
         }
-        if method == "POST" {
+        if method == "POST" && !path.starts_with("/rules/") {
             return Ok("Accepted".to_string());
         }
-        let data = http_body_util::Limited::new(res.into_body(), 65536)
+        let data = http_body_util::Limited::new(res.into_body(), 2 * 1024 * 1024)
             .collect()
             .await
             .map_err(io::Error::other)?
@@ -187,6 +215,7 @@ pub async fn serve<L: tunnel::Link>(
     let (tx, status) = watch::channel(Status::new(p, name));
     let (control, mut actions) = mpsc::channel(4);
     let panel = Panel {
+        plan: p.uplink.map(|_| p.plan.clone()),
         local,
         status,
         control,
@@ -217,7 +246,12 @@ pub async fn serve<L: tunnel::Link>(
                 _ = &mut ctrl_c => break 'reconnect,
                 _ = &mut run => break,
                 action = actions.recv() => match action {
-                    Some(Action::Refresh) => break,
+                    Some(Action::Refresh) => {
+                        if let Some(plan) = &panel.plan {
+                            plan.updates.request("reconnect");
+                        }
+                        break;
+                    },
                     _ => {
                         // Let the control connection finish its short acknowledgement.
                         sleep(Duration::from_millis(80)).await;
@@ -259,6 +293,7 @@ mod tests {
             token: "test-only".into(),
         };
         let panel = Panel {
+            plan: Some(p.plan.clone()),
             local: local.clone(),
             control,
             status,
@@ -295,6 +330,9 @@ mod tests {
         }
         for (method, path, expected) in [
             ("GET", "/status", 200),
+            ("GET", "/rules", 200),
+            ("POST", "/rules/refresh", 202),
+            ("POST", "/rules/node/99/false", 409),
             ("GET", "/disconnect", 404),
             ("POST", "/reconnect", 202),
             ("POST", "/disconnect", 409),

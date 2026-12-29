@@ -19,6 +19,7 @@ import ProfileImport from "./ProfileImport";
 import { post } from "../../api/client";
 import { useI18n } from "../../i18n";
 import { isDesktopShell } from "../../runtime";
+import LiveRules from "./LiveRules";
 import Settings from "./Settings";
 import {
   isLocal,
@@ -239,6 +240,9 @@ function Manager() {
                 </>
               )}
             </Card>
+            {active?.policy && (
+              <LiveRules data={active.policy} busy={busy} submit={submit} />
+            )}
           </Space>
         </Col>
         <Col xs={24} lg={10}>

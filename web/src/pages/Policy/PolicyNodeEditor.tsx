@@ -11,6 +11,7 @@ import {
   Form,
   Grid,
   Input,
+  InputNumber,
   Popconfirm,
   Select,
   Space,
@@ -30,11 +31,7 @@ import {
   type Policy,
 } from "../../api/policy";
 import { useI18n, type TranslationKey } from "../../i18n";
-import type {
-  DagNode,
-  PolicyDagProjection,
-  PolicyScope,
-} from "./dag";
+import type { DagNode, PolicyDagProjection, PolicyScope } from "./dag";
 import type { DeviceView } from "./model";
 import { formatTargetLabel } from "./helpers";
 
@@ -138,6 +135,9 @@ export default function PolicyNodeEditor({
   const [setForm] = Form.useForm();
   const [ruleForm] = Form.useForm();
   const [groupForm] = Form.useForm();
+  const groupMode = Form.useWatch("mode", groupForm);
+  const pool = ["weighted", "affinity", "least"].includes(groupMode);
+  const members: string[] = Form.useWatch("options", groupForm) ?? [];
   const [nodeForm] = Form.useForm();
 
   const ref = node?.entityRef ?? null;
@@ -202,7 +202,9 @@ export default function PolicyNodeEditor({
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
       if (
-        document.querySelector(".ant-select-dropdown:not(.ant-select-dropdown-hidden)") ||
+        document.querySelector(
+          ".ant-select-dropdown:not(.ant-select-dropdown-hidden)",
+        ) ||
         document.querySelector(".ant-popconfirm:not(.ant-popover-hidden)")
       ) {
         return;
@@ -262,6 +264,7 @@ export default function PolicyNodeEditor({
     if (ref.kind === "group" && activeGroup) {
       groupForm.setFieldsValue({
         id: String(activeGroup.id ?? ""),
+        weights: activeGroup.weights ?? {},
         mode: String(activeGroup.mode ?? "select"),
         options: Array.isArray(activeGroup.options)
           ? activeGroup.options.map(String)
@@ -552,6 +555,7 @@ export default function PolicyNodeEditor({
     id: string;
     mode: string;
     options: string[];
+    weights?: Record<string, number>;
     default: string;
   }) {
     if (activeGroupIndex < 0 || !activeGroup) return;
@@ -563,7 +567,12 @@ export default function PolicyNodeEditor({
       id: newId,
       mode: values.mode,
       options: values.options,
-      default: values.default,
+      weights: pool
+        ? Object.fromEntries(
+            values.options.map((id) => [id, values.weights?.[id] ?? 1]),
+          )
+        : {},
+      default: pool ? values.options[0] : values.default,
     };
     const nextRoutes =
       oldId && newId && oldId !== newId
@@ -573,7 +582,13 @@ export default function PolicyNodeEditor({
               : route,
           )
         : doc.routes;
-    onDocChange({ ...doc, groups: nextGroups, routes: nextRoutes });
+    const bindings =
+      oldId && oldId !== newId
+        ? doc.bindings.map((b) =>
+            b.target === oldId ? { ...b, target: newId } : b,
+          )
+        : doc.bindings;
+    onDocChange({ ...doc, groups: nextGroups, routes: nextRoutes, bindings });
     message.success(t("policy.inspector.saved"));
   }
 
@@ -611,6 +626,15 @@ export default function PolicyNodeEditor({
     const nextGroups = renamed
       ? doc.groups.map((group) => ({
           ...group,
+          ...(group.weights && typeof group.weights === "object"
+            ? {
+                weights: Object.fromEntries(
+                  Object.entries(group.weights as Record<string, number>).map(
+                    ([id, w]) => [id === oldId ? newId : id, w],
+                  ),
+                ),
+              }
+            : {}),
           default:
             String(group.default ?? "") === oldId ? newId : group.default,
           options: Array.isArray(group.options)
@@ -647,7 +671,9 @@ export default function PolicyNodeEditor({
       groups: nextGroups,
       bindings: nextBindings,
       ...(nextPlans !== undefined ? { plans: nextPlans } : {}),
-      ...(nextAssignments !== undefined ? { assignments: nextAssignments } : {}),
+      ...(nextAssignments !== undefined
+        ? { assignments: nextAssignments }
+        : {}),
     });
     message.success(t("policy.inspector.saved"));
   }
@@ -702,15 +728,12 @@ export default function PolicyNodeEditor({
     ...nodeIds.map((id) => ({ value: id, label: id })),
   ];
 
-  const groupExitOptions = [
-    "auto",
-    "direct",
-    "local",
-    ...nodeIds,
-  ].map((value) => ({
-    value,
-    label: formatTargetLabel(value, t),
-  }));
+  const groupExitOptions = ["auto", "direct", "local", ...nodeIds].map(
+    (value) => ({
+      value,
+      label: formatTargetLabel(value, t),
+    }),
+  );
 
   const renderBody = () => {
     if (!node || !ref) return null;
@@ -783,7 +806,10 @@ export default function PolicyNodeEditor({
                   { value: "standard", label: "standard (Global / CN DNS)" },
                   { value: "tcp", label: "tcp (IPv4-only + no-QUIC)" },
                   { value: "fakeip", label: "fakeip (FakeIP DNS)" },
-                  { value: "fakeip-tcp", label: "fakeip-tcp (FakeIP + no-QUIC)" },
+                  {
+                    value: "fakeip-tcp",
+                    label: "fakeip-tcp (FakeIP + no-QUIC)",
+                  },
                 ]}
               />
             </Form.Item>
@@ -816,10 +842,7 @@ export default function PolicyNodeEditor({
                     placeholder={"example.org\n192.0.2.0/24"}
                   />
                 </Form.Item>
-                <Form.Item
-                  name="srs"
-                  label={t("policy.inspector.editSetSrs")}
-                >
+                <Form.Item name="srs" label={t("policy.inspector.editSetSrs")}>
                   <Input
                     allowClear
                     placeholder="https://raw.githubusercontent.com/.../rule.srs"
@@ -906,10 +929,7 @@ export default function PolicyNodeEditor({
                 ]}
               />
             </Form.Item>
-            <Form.Item
-              name="ipv4_only"
-              label={t("policy.transport.ipv4Only")}
-            >
+            <Form.Item name="ipv4_only" label={t("policy.transport.ipv4Only")}>
               <Select
                 allowClear
                 options={[
@@ -959,19 +979,51 @@ export default function PolicyNodeEditor({
                   { value: "select", label: "select" },
                   { value: "fixed", label: "fixed" },
                   { value: "urltest", label: "urltest" },
+                  { value: "weighted", label: t("policy.field.weighted") },
+                  { value: "least", label: t("policy.field.least") },
+                  { value: "affinity", label: t("policy.field.affinity") },
                 ]}
               />
             </Form.Item>
-            <Form.Item name="options" label={t("policy.field.options")}>
-              <Select mode="tags" options={groupExitOptions} />
-            </Form.Item>
             <Form.Item
-              name="default"
-              label={t("policy.field.default")}
+              name="options"
+              label={t("policy.field.options")}
               rules={[{ required: true }]}
             >
-              <Select options={groupExitOptions} />
+              <Select
+                mode={pool ? "multiple" : "tags"}
+                options={
+                  pool
+                    ? nodeIds.map((value) => ({ value, label: value }))
+                    : groupExitOptions
+                }
+              />
             </Form.Item>
+            {pool ? (
+              <>
+                <Typography.Text type="secondary">
+                  {t("policy.field.weights")}
+                </Typography.Text>
+                {members.map((id) => (
+                  <Form.Item key={id} name={["weights", id]} label={id}>
+                    <InputNumber
+                      min={0}
+                      max={65535}
+                      precision={0}
+                      placeholder="1"
+                    />
+                  </Form.Item>
+                ))}
+              </>
+            ) : (
+              <Form.Item
+                name="default"
+                label={t("policy.field.default")}
+                rules={[{ required: true }]}
+              >
+                <Select options={groupExitOptions} />
+              </Form.Item>
+            )}
             <Button type="primary" htmlType="submit">
               {t("policy.inspector.save")}
             </Button>
@@ -1000,7 +1052,8 @@ export default function PolicyNodeEditor({
               rules={[
                 { required: true, whitespace: true },
                 {
-                  pattern: /^(trojan|shadowsocks|hysteria2|tuic):\/\/[^/@?#\s]+:\d+$/,
+                  pattern:
+                    /^(trojan|shadowsocks|hysteria2|tuic):\/\/[^/@?#\s]+:\d+$/,
                   message:
                     "Expected trojan://, shadowsocks://, hysteria2://, or tuic:// host:port without credentials",
                 },
@@ -1080,9 +1133,14 @@ export default function PolicyNodeEditor({
                   className="policy-inspector-list-item"
                 >
                   <div>
-                    <Typography.Text strong>{contributor.title}</Typography.Text>
+                    <Typography.Text strong>
+                      {contributor.title}
+                    </Typography.Text>
                     <div>
-                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      <Typography.Text
+                        type="secondary"
+                        style={{ fontSize: 12 }}
+                      >
                         {contributor.subtitle}
                       </Typography.Text>
                     </div>
@@ -1255,9 +1313,7 @@ export default function PolicyNodeEditor({
           <Typography.Text strong>
             {t("policy.dag.inheritGlobalTitle")}
           </Typography.Text>
-          <Typography.Text type="secondary">
-            {node.subtitle}
-          </Typography.Text>
+          <Typography.Text type="secondary">{node.subtitle}</Typography.Text>
           <Button
             type="primary"
             onClick={() => {

@@ -58,6 +58,7 @@ pub(crate) struct Profile {
         boringtun::x25519::PublicKey,
     )>,
     pub detour: bool,
+    pub detour_index: Option<usize>,
 }
 
 fn key(s: &str) -> io::Result<[u8; 32]> {
@@ -83,7 +84,7 @@ fn field<'a>(bytes: &mut &'a [u8]) -> io::Result<&'a [u8]> {
     Err(bad())
 }
 fn bad() -> io::Error {
-    invalid("Expected sing-box JSON or BPF with a managed WireGuard endpoint or one verified encrypted outbound")
+    invalid("Expected sing-box JSON or BPF with a managed WireGuard endpoint or verified encrypted outbounds")
 }
 
 pub fn parse(bytes: &[u8]) -> io::Result<Profile> {
@@ -103,14 +104,11 @@ pub fn parse(bytes: &[u8]) -> io::Result<Profile> {
     } else {
         serde_json::from_slice(bytes).map_err(|_| bad())?
     };
-    let plan = std::sync::Arc::new(policy::Plan::parse(&value)?);
+    let mut plan = policy::Plan::parse(&value)?;
     let config: Envelope = serde_json::from_value(value).map_err(|_| bad())?;
-    let proxy = crate::gateway::Gateway::extract(&config.outbounds);
-    if proxy.is_none() && config.outbounds.iter().any(|o| o["type"] != "direct") {
-        return Err(invalid(
-            "Unsupported outbound, transport, TLS or plugin settings",
-        ));
-    }
+    plan.paths = paths::Graph::parse(&config.outbounds)?;
+    let proxy = plan.paths.primary(plan.default_index());
+    let plan = std::sync::Arc::new(plan);
     if config.endpoints.is_empty() {
         let gateway = proxy.ok_or_else(bad)?;
         return Ok(Profile {
@@ -123,6 +121,7 @@ pub fn parse(bytes: &[u8]) -> io::Result<Profile> {
             uplink: None,
             keys: None,
             detour: false,
+            detour_index: None,
         });
     }
     let [ep]: [Endpoint; 1] = config.endpoints.try_into().map_err(|_| bad())?;
@@ -130,14 +129,15 @@ pub fn parse(bytes: &[u8]) -> io::Result<Profile> {
         return Err(bad());
     }
     let detour = ep.detour.is_some();
-    if detour
-        && proxy
-            .as_ref()
-            .is_none_or(|g| Some(&g.tag) != ep.detour.as_ref())
-    {
-        return Err(invalid(
-            "WireGuard detour must reference a single encrypted outbound",
-        ));
+    let detour_index = ep
+        .detour
+        .as_deref()
+        .map(|tag| plan.paths.index(tag))
+        .transpose()?;
+    if let Some(i) = detour_index {
+        if plan.paths.route(i)?.path.is_empty() {
+            return Err(invalid("WireGuard requires an encrypted detour"));
+        }
     }
     let [address]: [String; 1] = ep.address.try_into().map_err(|_| bad())?;
     let ip = address
@@ -166,6 +166,7 @@ pub fn parse(bytes: &[u8]) -> io::Result<Profile> {
         ip,
         gateway: proxy,
         detour,
+        detour_index,
         uplink: None,
         host: peer.address,
         port: peer.port,
