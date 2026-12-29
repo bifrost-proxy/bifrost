@@ -34,18 +34,19 @@ impl Device for tun_rs::AsyncDevice {
 }
 
 /// Interface lifetime is bound to this process. No global route or resolver writes.
-pub async fn adapter(ip: Ipv4Addr) -> io::Result<tun_rs::AsyncDevice> {
-    Ok(adapter_for(ip, false, None).await?.0)
+pub async fn adapter(ip: Ipv4Addr, mtu: u16) -> io::Result<tun_rs::AsyncDevice> {
+    Ok(adapter_for(ip, false, None, mtu).await?.0)
 }
 pub async fn adapter_for<D: Device>(
     ip: Ipv4Addr,
     public: bool,
     plan: Option<&policy::adapters::Adapter>,
+    default_mtu: u16,
 ) -> io::Result<(D, String)> {
     if in_net(ip) {
         ensure_free(getifaddrs::getifaddrs()?.filter_map(|i| i.address.ip_addr()))?;
     }
-    let mtu = plan.map_or(MTU, |a| a.mtu);
+    let mtu = plan.map_or(default_mtu, |a| a.mtu);
     let mut builder = tun_rs::DeviceBuilder::new().mtu(mtu);
     if let Some(a) = plan {
         if let Some(name) = &a.name {
@@ -317,7 +318,7 @@ async fn exchange<L: Link>(
     let mut tunnel = Tunn::new(
         private.clone(),
         *public,
-        None,
+        p.preshared,
         p.keepalive,
         rand::random::<u32>() >> 8,
         None,
@@ -385,7 +386,7 @@ async fn exchange<L: Link>(
                     return Err(io::ErrorKind::UnexpectedEof.into());
                 }
                 let bytes = &frame[..n];
-                let Some(packet) = Packet::parse(bytes, p.ip, false) else {
+                let Some(packet) = Packet::parse_for(bytes, p.ip, false, p.mtu) else {
                     continue;
                 };
                 filter.outbound(&packet, Instant::now());
@@ -410,7 +411,7 @@ async fn exchange<L: Link>(
                                 }
                                 break;
                             }
-                            if let Some(packet) = Packet::parse(bytes, p.ip, true) {
+                            if let Some(packet) = Packet::parse_for(bytes, p.ip, true, p.mtu) {
                                 if dir.owns(&packet.flow) {
                                     queries = dir.answer(&bytes[28..])?;
                                     p.private_ready

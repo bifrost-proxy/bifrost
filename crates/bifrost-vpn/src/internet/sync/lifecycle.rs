@@ -62,8 +62,13 @@ impl State {
         let (devices, _guards, name) = if current.exit.is_some() {
             open_adapters::<tun_rs::AsyncDevice>(&current.p, routes::change).await?
         } else {
-            let (dev, name) =
-                tunnel::adapter_for::<tun_rs::AsyncDevice>(current.p.ip, false, None).await?;
+            let (dev, name) = tunnel::adapter_for::<tun_rs::AsyncDevice>(
+                current.p.ip,
+                false,
+                None,
+                current.p.mtu,
+            )
+            .await?;
             (vec![dev], vec![], name)
         };
         self.run(config, current, dir, opts, &devices, &name).await

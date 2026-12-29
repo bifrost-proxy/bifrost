@@ -446,9 +446,11 @@ async fn provisioning_is_transactional_and_every_stack_is_polled() {
         assert!(events[2..].contains(&(name.clone(), net.clone(), false)));
     }
     let first = &p.plan.adapters[0];
-    assert!(tunnel::adapter_for::<TestLink>(p.ip, true, Some(first))
-        .await
-        .is_err());
+    assert!(
+        tunnel::adapter_for::<TestLink>(p.ip, true, Some(first), p.mtu)
+            .await
+            .is_err()
+    );
     drop(routes::Routes::install("test".into(), None, apply).unwrap());
     assert_eq!(EVENTS.lock().unwrap().len(), 12);
 }

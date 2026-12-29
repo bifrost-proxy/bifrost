@@ -300,7 +300,7 @@ async fn open_adapters<D: tunnel::Device>(
     for i in 0..plans.len().max(1) {
         let a = plans.get(i);
         let ip = if i == 0 { p.ip } else { plans[i].v4.addr() };
-        let (dev, name) = tunnel::adapter_for::<D>(ip, true, a).await?;
+        let (dev, name) = tunnel::adapter_for::<D>(ip, true, a, p.mtu).await?;
         guards.push(routes::Routes::install(name.clone(), a, apply)?);
         names.push(name);
         devices.push(dev);
@@ -328,7 +328,7 @@ async fn run_public(
             dev,
             exit.clone(),
             tx.clone(),
-            plans.get(i).map_or(MTU, |a| a.mtu),
+            plans.get(i).map_or(p.mtu, |a| a.mtu),
         ));
     }
     tokio::select! {

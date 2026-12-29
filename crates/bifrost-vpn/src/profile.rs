@@ -50,6 +50,8 @@ pub(crate) struct Profile {
     pub channel: Option<crate::internet::sync::Pipe>,
     pub sync_status: crate::internet::sync::Status,
     pub keepalive: Option<u16>,
+    pub mtu: u16,
+    pub preshared: Option<[u8; 32]>,
     pub plan: std::sync::Arc<policy::Plan>,
     pub ip: Ipv4Addr,
     pub host: String,
@@ -130,6 +132,8 @@ pub fn parse(bytes: &[u8]) -> io::Result<Profile> {
             channel: None,
             sync_status: Default::default(),
             keepalive: None,
+            mtu: MTU,
+            preshared: None,
             ip: plan
                 .adapters
                 .first()
@@ -165,13 +169,13 @@ pub fn parse(bytes: &[u8]) -> io::Result<Profile> {
         .and_then(|ip| ip.parse().ok())
         .filter(|ip| device(*ip))
         .ok_or_else(bad)?;
-    if ep.mtu.is_some_and(|m| m != 1280) {
-        return Err(invalid("Managed WireGuard requires MTU 1280"));
+    let mtu = ep.mtu.unwrap_or(MTU);
+    if !(MTU..=1420).contains(&mtu) {
+        return Err(invalid("WireGuard MTU must be between 1280 and 1420"));
     }
     let [peer]: [Peer; 1] = ep.peers.try_into().map_err(|_| bad())?;
     if peer.port == 0
         || peer.allowed_ips != ["10.77.0.0/24"]
-        || peer.pre_shared_key.is_some()
         || !valid_host(&peer.address)
         || (detour && peer.address != "127.0.0.1")
     {
@@ -181,6 +185,8 @@ pub fn parse(bytes: &[u8]) -> io::Result<Profile> {
         private_ready: Default::default(),
         channel: None,
         sync_status: Default::default(),
+        mtu,
+        preshared: peer.pre_shared_key.as_deref().map(key).transpose()?,
         keepalive: peer
             .persistent_keepalive_interval
             .or(Some(25))

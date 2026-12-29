@@ -129,7 +129,13 @@ an optional OS-compatible name, and an MTU between 1280 and 65535. Up to
 16 non-overlapping adapters share the egress policy and run separate IP
 stacks. A profile with no explicit TUN keeps the built-in adapter and routes.
 In combined mode the first adapter also owns the managed private IPv4 address.
-WireGuard retains its separate MTU requirement.
+WireGuard accepts an endpoint MTU from 1280 through 1420, defaulting to
+1280. An explicit TUN MTU configures the shared OS interface. The WireGuard
+packet filter also applies the endpoint limit in both directions. With
+no explicit TUN, the interface inherits the endpoint MTU. The optional
+peer `pre_shared_key` must be a nonzero base64-encoded 32-byte key and
+is passed to BoringTun for every handshake. It is never sent to the
+management API or printed by profile validation.
 
 With auto_route enabled, install the requested prefixes minus exclusions,
 or the configured address families when no prefixes were specified.

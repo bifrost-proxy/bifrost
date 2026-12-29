@@ -399,12 +399,21 @@ pub(crate) async fn gateway_with_sync(
     lose_first: bool,
     lookup: impl Fn(&bifrost_proxy::vpn_egress::profile_sync::Request) -> Option<Vec<u8>>,
 ) {
+    gateway_with_key(sock, visible, lose_first, None, lookup).await
+}
+async fn gateway_with_key(
+    sock: UdpSocket,
+    visible: &AtomicBool,
+    lose_first: bool,
+    psk: Option<[u8; 32]>,
+    lookup: impl Fn(&bifrost_proxy::vpn_egress::profile_sync::Request) -> Option<Vec<u8>>,
+) {
     use bifrost_proxy::vpn_egress::sync_packet;
     let mut seen = std::collections::HashSet::new();
     let mut server = Tunn::new(
         StaticSecret::from(SERVER),
         PublicKey::from(&StaticSecret::from(CLIENT)),
-        None,
+        psk,
         None,
         1,
         None,
@@ -585,14 +594,29 @@ async fn live_control_and_data_path() {
 #[tokio::test]
 #[ignore = "ephemeral hosted runners only, needs a privileged adapter"]
 async fn platform_adapter_round_trip() {
-    let (sock, p, _) = fixture().await;
+    adapter_exchange(MTU, None).await;
+    adapter_exchange(1400, Some([38; 32])).await;
+}
+
+async fn adapter_exchange(mtu: u16, psk: Option<[u8; 32]>) {
+    let (sock, _, _) = fixture().await;
+    let mut cfg = conf(sock.local_addr().unwrap().port());
+    if let Some(key) = psk {
+        cfg["endpoints"][0]["mtu"] = json!(mtu);
+        cfg["endpoints"][0]["peers"][0]["pre_shared_key"] = json!(STANDARD.encode(key));
+    }
+    let p = profile::parse(&bpf(&cfg)).unwrap();
     let visible = AtomicBool::new(true);
-    let dev = tunnel::adapter(LOCAL)
+    let dev = tunnel::adapter(LOCAL, p.mtu)
         .await
         .expect("create a private TUN and verify its route");
     let name = dev.name().unwrap();
-    println!("Private adapter {name} {LOCAL}/24");
-    assert!(tunnel::adapter(LOCAL).await.is_err());
+    assert_eq!(dev.mtu().unwrap(), mtu);
+    println!(
+        "Private adapter {name} {LOCAL}/24 mtu={mtu} PSK={}",
+        psk.is_some()
+    );
+    assert!(tunnel::adapter(LOCAL, p.mtu).await.is_err());
     let (tx, mut rx) = watch::channel(tunnel::Status::new(&p, &name));
     let opts = options();
     let exchange = async {
@@ -603,6 +627,11 @@ async fn platform_adapter_round_trip() {
         let mut data = [0; 256];
         let n = app.recv(&mut data).await.unwrap();
         assert_eq!(&data[..n], b"platform echo");
+        let payload = vec![42; usize::from(mtu) - 28];
+        app.send(&payload).await.unwrap();
+        let mut full = vec![0; usize::from(mtu)];
+        let n = app.recv(&mut full).await.unwrap();
+        assert_eq!(&full[..n], payload.as_slice());
         let flag = if cfg!(windows) { "-n" } else { "-c" };
         let result = tokio::process::Command::new("ping")
             .args([flag, "1", &OTHER.to_string()])
@@ -614,7 +643,7 @@ async fn platform_adapter_round_trip() {
         println!("System ping passed on {name}");
     };
     tokio::select! {
-        _=gateway(sock,&visible)=>panic!(),
+        _=gateway_with_key(sock,&visible,false,psk,|_|None)=>panic!(),
         result=tunnel::session(&p,&opts,&dev,&tx,0)=>panic!("{result:?}"),
         result=timeout(WAIT,exchange)=>result.unwrap()
     }
@@ -1095,5 +1124,77 @@ async fn chain_refresh_fixture() {
     tokio::select! {
         _=worker=>panic!(),
         result=timeout(Duration::from_secs(2100),control::serve(&dir,&p,&opts,&mem,"loopback-test"))=>result.unwrap().unwrap(),
+    }
+}
+
+#[test]
+fn private_link_mtu_boundaries_and_invalid_key_rejection() {
+    let mut cfg = conf(51820);
+    assert_eq!(profile::parse(&bpf(&cfg)).unwrap().mtu, 1280);
+    for mtu in [1279u16, 1280, 1400, 1420, 1421] {
+        cfg["endpoints"][0]["mtu"] = json!(mtu);
+        let parsed = profile::parse(&bpf(&cfg));
+        if !(1280..=1420).contains(&mtu) {
+            assert!(parsed.is_err());
+            continue;
+        }
+        let p = parsed.unwrap();
+        assert_eq!(p.mtu, mtu);
+        for inbound in [false, true] {
+            let (from, to) = if inbound {
+                (OTHER, LOCAL)
+            } else {
+                (LOCAL, OTHER)
+            };
+            for excess in [0, 1] {
+                let bytes = udp(
+                    from,
+                    to,
+                    123,
+                    7455,
+                    &vec![0; usize::from(mtu) - 28 + excess],
+                );
+                assert_eq!(
+                    packets::Packet::parse_for(&bytes, p.ip, inbound, p.mtu).is_some(),
+                    excess == 0
+                );
+            }
+        }
+    }
+    cfg["endpoints"][0]["mtu"] = json!(1400);
+    for secret in [
+        STANDARD.encode([0u8; 32]),
+        STANDARD.encode([9u8; 31]),
+        "invalid-key".into(),
+    ] {
+        cfg["endpoints"][0]["peers"][0]["pre_shared_key"] = json!(secret);
+        let err = profile::parse(&bpf(&cfg)).err().unwrap();
+        assert!(!err.to_string().contains(&secret));
+    }
+}
+
+#[tokio::test]
+async fn preshared_key_controls_authenticated_dns() {
+    for matching in [true, false] {
+        let folder = tempfile::tempdir().unwrap();
+        let dir = &folder.path().join("vpn");
+        let (sock, _, _) = fixture().await;
+        let mut cfg = conf(sock.local_addr().unwrap().port());
+        let secret = STANDARD.encode([38u8; 32]);
+        cfg["endpoints"][0]["peers"][0]["pre_shared_key"] = json!(secret);
+        profile::prepare(dir).unwrap();
+        fs::write(dir.join("profile-demo.bpf"), bpf(&cfg)).unwrap();
+        let visible = AtomicBool::new(true);
+        let psk = if matching { [38; 32] } else { [39; 32] };
+        tokio::select! {
+            _=gateway_with_key(sock,&visible,false,Some(psk),|_|None)=>panic!(),
+            result=timeout(Duration::from_millis(if matching{4000}else{600}),execute(cmd("probe demo --resolve studio"),dir))=>{
+                if matching{
+                    let text=result.unwrap().unwrap();
+                    assert!(!text.contains(&secret));
+                    assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["resolved"],json!([OTHER]));
+                }else{assert!(!matches!(result,Ok(Ok(_))));}
+            }
+        }
     }
 }

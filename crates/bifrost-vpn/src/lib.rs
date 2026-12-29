@@ -264,7 +264,7 @@ async fn execute_inner(cmd: Command, dir: &Path) -> io::Result<String> {
                     |g| g.protocol.name()
                 ),
                 conf.detour,
-                conf.plan.adapters.first().map_or(MTU, |a| a.mtu)
+                conf.plan.adapters.first().map_or(conf.mtu, |a| a.mtu)
             ))
         }
         Import {
@@ -350,7 +350,7 @@ async fn execute_inner(cmd: Command, dir: &Path) -> io::Result<String> {
             if conf.keys.is_none() {
                 return Err(invalid("Proxy-only profile requires global or smart mode"));
             }
-            let tun = tunnel::adapter(conf.ip).await?;
+            let tun = tunnel::adapter(conf.ip, conf.mtu).await?;
             let name = tun.name()?;
             eprintln!("Private VPN · {name} · {}/24 · Ctrl+C to stop", conf.ip);
             control::serve(dir, &conf, &options, &tun, &name).await?;
