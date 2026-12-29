@@ -523,9 +523,13 @@ pub(in crate::handlers::im_gateway) async fn prepare_p2p_dispatch(
         hydrate_quote(client, provider, resources, &mut message_text).await;
     PreparedInboundDispatch {
         message_text,
-        session_key: matched_worker_anchor
-            .map(|(anchor, _)| anchor.manager_session_key.clone())
-            .unwrap_or_else(|| session_key_for_provider_event(provider, event)),
+        session_key: if should_route_to_primary_manager_session(provider, event) {
+            manager_primary_session_key(provider, event.source.user_id.as_deref())
+        } else {
+            matched_worker_anchor
+                .map(|(anchor, _)| anchor.manager_session_key.clone())
+                .unwrap_or_else(|| session_key_for_provider_event(provider, event))
+        },
         group_turn_id: None,
         reset_group_context: false,
         direct_reply: None,

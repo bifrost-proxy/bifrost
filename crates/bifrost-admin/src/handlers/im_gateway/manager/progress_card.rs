@@ -333,7 +333,7 @@ pub(super) async fn start_worker_feishu_progress_card(
         .map(str::trim)
         .filter(|id| !id.is_empty())
         .map(|owner_open_id| {
-            let is_group = task.parent_session_key.contains(":group:");
+            let is_group = super::manager_task_targets_group_chat(service, task);
             crate::im_gateway::progress_card::ProgressCardActionContext {
                 provider_id: provider.id.clone(),
                 chat_id: if receive_id.starts_with("oc_") {

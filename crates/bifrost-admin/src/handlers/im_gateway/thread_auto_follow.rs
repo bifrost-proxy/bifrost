@@ -506,9 +506,16 @@ pub(super) fn evaluate_l0_auto_follow(
             }
         });
 
+    let session_key = if super::event_loop::should_route_to_primary_manager_session(provider, event)
+    {
+        super::event_loop::manager_primary_session_key(provider, event.source.user_id.as_deref())
+    } else {
+        binding.derived_session_key
+    };
+
     L0FilterResult::Enqueue(Box::new(ThreadAutoFollowCandidate {
         key: ThreadAutoFollowKey::new(provider.id.clone(), chat_id, thread_id),
-        session_key: binding.derived_session_key,
+        session_key,
         root_message_id: root_message_id.to_string(),
         event: event.clone(),
         priority_worker_task_id,

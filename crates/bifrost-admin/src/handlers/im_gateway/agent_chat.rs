@@ -284,7 +284,7 @@ pub(super) async fn handle_im_new_group_command(
             crate::im_gateway::owner_auth::is_non_owner_group_event(ctx.provider, ctx.event);
         let mut detail = ctx.agent_session_manager.get_session_detail(session_key);
         let runner_id_override = ctx.group_context_store.runner_id_by_session(session_key).ok().flatten();
-        let status_context = resolve_im_status_runtime_context(agent_config, &ctx.external_cli_config_store.load(), &ctx.provider.id, session_key, runner_id_override.as_deref());
+        let status_context = resolve_im_status_runtime_context_for_provider(agent_config, &ctx.external_cli_config_store.load(), ctx.provider, session_key, runner_id_override.as_deref());
         let raw_default_work_dir = ctx
             .group_context_store
             .work_dir_by_session(session_key)
@@ -388,14 +388,21 @@ pub(super) async fn handle_im_new_group_command(
                 )
             }
             Ok(manager::ImModeCommand::Switch(target_mode)) => {
-                match persist_provider_agent_mode(ctx.provider_store, &ctx.provider.id, target_mode)
-                {
-                    Ok(_) => format!(
-                        "已将 Provider `{}` 切换为 `{}` 模式（与另一模式会话上下文保持隔离）。",
-                        ctx.provider.id,
-                        target_mode.as_str()
-                    ),
-                    Err(error) => format!("切换工作模式失败：{error}"),
+                if crate::im_gateway::owner_auth::is_non_owner_group_event(ctx.provider, ctx.event) {
+                    "仅 Provider Owner 可切换工作模式。".to_string()
+                } else {
+                    match persist_provider_agent_mode(
+                        ctx.provider_store,
+                        &ctx.provider.id,
+                        target_mode,
+                    ) {
+                        Ok(_) => format!(
+                            "已将 Provider `{}` 切换为 `{}` 模式（与另一模式会话上下文保持隔离）。",
+                            ctx.provider.id,
+                            target_mode.as_str()
+                        ),
+                        Err(error) => format!("切换工作模式失败：{error}"),
+                    }
                 }
             }
             Err(error) => error,
@@ -1195,7 +1202,7 @@ pub(super) fn inbound_message_preview(
             }
         });
         let runner_id_override = ctx.group_context_store.runner_id_by_session(session_key).ok().flatten();
-        let mut status_context = resolve_im_status_runtime_context(ctx.agent_config, &ctx.external_cli_config_store.load(), &ctx.provider.id, session_key, runner_id_override.as_deref());
+        let mut status_context = resolve_im_status_runtime_context_for_provider(ctx.agent_config, &ctx.external_cli_config_store.load(), ctx.provider, session_key, runner_id_override.as_deref());
         fill_missing_status_context(&mut status_context, &ctx.status_context);
         let queue_items = queue_manager.queue_status(session_key);
         let queue_info = format_status_queue_info(queue_items.len());

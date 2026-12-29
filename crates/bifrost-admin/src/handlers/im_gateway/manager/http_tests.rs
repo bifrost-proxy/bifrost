@@ -2521,6 +2521,7 @@ async fn manager_callbacks_store_worktree_and_direct_fallback_cover_edge_branche
                 group_turn_id: None,
                 thread_id: None,
                 root_id: None,
+                ..Default::default()
             }),
         );
     dispatch_manager_callback_turn(
@@ -3758,12 +3759,22 @@ async fn feishu_doc_and_base_comment_mention_end_to_end_receive_hydrate_and_repl
             .is_none()
     );
 
-    // Verify follow-up reply in a thread where @bot appeared in reply #1 triggers hydration!
+    // Verify follow-up reply in a thread where @bot appeared in reply #1 triggers hydration
+    // AND routes Owner's Manager-mode doc comment into the unified Manager primary session!
     let dispatch = prepare_feishu_doc_comment_dispatch(&client, &provider, &mut docx_event)
         .await
         .expect("follow-up reply in @bot comment thread must trigger");
+    assert_eq!(dispatch.session_key, "feishu-doc:ou_human_1");
+
+    // Non-owner doc comment with owner_auth_enabled MUST remain isolated from Owner's Manager session.
+    let mut non_owner_doc_event = docx_event.clone();
+    non_owner_doc_event.source.user_id = Some("ou_guest_commenter".to_string());
+    let non_owner_dispatch =
+        prepare_feishu_doc_comment_dispatch(&client, &provider, &mut non_owner_doc_event)
+            .await
+            .expect("non-owner doc comment still hydrates");
     assert_eq!(
-        dispatch.session_key,
+        non_owner_dispatch.session_key,
         "im:feishu-doc:doc:docx:SHxgd1WADoS5CVxMUccczTnLnfg:7722853629824093424"
     );
     assert!(dispatch.message_text.contains("新引擎命名为 Lean"));
@@ -5761,4 +5772,484 @@ async fn manager_callback_deduplicates_fallback_after_proactive_im_send_across_o
 
     admin_task.abort();
     feishu_task.abort();
+}
+
+#[tokio::test]
+async fn manager_mode_routes_all_authorized_sources_through_manager_with_model_inheritance_and_reply_isolation(
+) {
+    use crate::im_gateway::feishu::normalize_feishu_event;
+    use crate::im_gateway::session_state::{
+        load_session_state, remember_session_state, ImAgentSessionState,
+    };
+
+    let _guard = env_lock().lock().await;
+    let temp = tempfile::tempdir().expect("tempdir");
+    let _env_guard = crate::handlers::im_gateway::tests::EnvGuard::set_data_dir(temp.path());
+    std::env::set_var("BIFROST_E2E_ALLOW_FEISHU_LOOPBACK_BASE_URL", "1");
+
+    let calls: Arc<std::sync::Mutex<Vec<(String, String, Value)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let calls_srv = Arc::clone(&calls);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let feishu_addr = listener.local_addr().unwrap();
+    let _srv = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let calls_conn = Arc::clone(&calls_srv);
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let calls_req = Arc::clone(&calls_conn);
+                    async move {
+                        let method = req.method().as_str().to_string();
+                        let pq = req
+                            .uri()
+                            .path_and_query()
+                            .map(|v| v.as_str().to_string())
+                            .unwrap_or_default();
+                        let bytes = req
+                            .into_body()
+                            .collect()
+                            .await
+                            .map(|c| c.to_bytes())
+                            .unwrap_or_default();
+                        let payload: Value =
+                            serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+                        calls_req.lock().unwrap().push((
+                            method.clone(),
+                            pq.clone(),
+                            payload.clone(),
+                        ));
+
+                        let body = if pq.contains("/auth/v3/tenant_access_token") {
+                            json!({"code": 0, "tenant_access_token": "tok_unify", "expire": 7200})
+                        } else if pq.contains("/bot/v3/info") {
+                            json!({"code": 0, "bot": {"open_id": "ou_bot_self", "app_name": "BifrostBot"}})
+                        } else if pq.contains("/drive/v1/files/Z7ELdI6lroCtkwxIXPicTniVnrf/comments/batch_query") {
+                            json!({
+                                "code": 0,
+                                "data": {
+                                    "items": [{
+                                        "comment_id": "7724558157409782712",
+                                        "user_id": "ou_owner",
+                                        "is_whole": false,
+                                        "quote": "本周重点进展",
+                                        "reply_list": {
+                                            "replies": [{
+                                                "reply_id": "rep_doc_1",
+                                                "user_id": "ou_owner",
+                                                "content": { "elements": [
+                                                    { "type": "person", "person": { "user_id": "ou_bot_self" } },
+                                                    { "type": "text_run", "text_run": { "text": " 核对周报来源" } }
+                                                ] }
+                                            }]
+                                        }
+                                    }]
+                                }
+                            })
+                        } else if pq.contains("/drive/v1/files/Z7ELdI6lroCtkwxIXPicTniVnrf/comments?") && method == "GET" {
+                            json!({"code": 0, "data": {"items": []}})
+                        } else if pq.contains("/drive/v1/files/Z7ELdI6lroCtkwxIXPicTniVnrf/comments/7724558157409782712/replies") && method == "POST" {
+                            json!({"code": 0, "data": {"reply_id": "rep_bot_doc_1"}})
+                        } else if pq.contains("/drive/v2/files/") && pq.contains("/comments/reaction") {
+                            json!({"code": 0, "msg": "success"})
+                        } else if pq.contains("/im/v1/chats/") {
+                            json!({"code": 0, "data": {"name": "研发群"}})
+                        } else if pq.contains("/reactions") && method == "POST" {
+                            json!({"code": 0, "data": {"reaction_id": "react_1"}})
+                        } else if pq.contains("/reactions/") && method == "DELETE" {
+                            json!({"code": 0})
+                        } else if pq.contains("/im/v1/messages/") && pq.contains("/reply") && method == "POST" {
+                            json!({"code": 0, "data": {"message_id": "om_reply_group", "thread_id": "omt_grp_auto"}})
+                        } else if pq.contains("/im/v1/messages") && method == "POST" {
+                            json!({"code": 0, "data": {"message_id": "om_reply_p2p"}})
+                        } else {
+                            json!({"code": 0, "data": {}})
+                        };
+
+                        Ok::<_, std::convert::Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from(body.to_string())))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let service = Arc::new(ImGatewayService::new(temp.path()));
+    let provider = ImProviderConfig {
+        id: "feishu-unify".to_string(),
+        provider_type: ImProviderType::Feishu,
+        display_name: "Feishu Unify".to_string(),
+        enabled: true,
+        base_url: Some(format!("http://{feishu_addr}/open-apis")),
+        app_id: Some("cli_unify".to_string()),
+        secret_ref: Some("sec_unify".to_string()),
+        owner_open_id: Some("ou_owner".to_string()),
+        owner_auth_enabled: true,
+        event_connection_enabled: false,
+        event_types: Vec::new(),
+        agent_config: Some(ImProviderAgentConfig {
+            mode: Some(ImProviderAgentMode::Manager),
+            ..Default::default()
+        }),
+        group_thread_auto_follow: None,
+        created_at: now_ms(),
+        updated_at: now_ms(),
+    };
+    service.provider_store.add(provider.clone()).unwrap();
+
+    // 1. Seed primary Manager session with custom model & reasoning effort overrides
+    //    (simulating Owner having run `/model gemini-4-neon` and `/effort low` in P2P).
+    let manager_session = "feishu-unify:ou_owner";
+    remember_session_state(ImAgentSessionState {
+        session_key: manager_session.to_string(),
+        adapter: "codex".to_string(),
+        runner_id: Some("codex".to_string()),
+        external_thread_id: Some("thr_manager_main_001".to_string()),
+        model_override: Some("gemini-4-neon".to_string()),
+        model_override_source: Some("session slash command".to_string()),
+        reasoning_effort_override: Some("low".to_string()),
+        reasoning_effort_override_source: Some("session slash command".to_string()),
+        updated_at: now_ms(),
+        ..Default::default()
+    })
+    .unwrap();
+
+    // Verify routing rules for every source & caller role:
+    let doc_evt = normalize_feishu_event(
+        &json!({
+            "schema": "2.0",
+            "header": { "event_id": "ev_doc_unify_1", "event_type": "drive.notice.comment_add_v1" },
+            "event": {
+                "comment_id": "7724558157409782712",
+                "reply_id": "rep_doc_1",
+                "file_token": "Z7ELdI6lroCtkwxIXPicTniVnrf",
+                "file_type": "docx",
+                "is_mentioned": true,
+                "notice_meta": {
+                    "notice_type": "add_reply",
+                    "from_user_type": "user",
+                    "from_user_id": { "open_id": "ou_owner" },
+                    "to_user_id": { "open_id": "ou_bot_self" }
+                }
+            }
+        }),
+        &provider.id,
+    )
+    .expect("normalize doc event");
+    let p2p_evt = ImEvent {
+        event_id: "ev_p2p_unify_1".to_string(),
+        provider_id: provider.id.clone(),
+        provider_type: ImProviderType::Feishu,
+        event_type: "message.receive".to_string(),
+        source: ImEventSource {
+            chat_id: Some("oc_p2p_owner".to_string()),
+            chat_type: Some("p2p".to_string()),
+            user_id: Some("ou_owner".to_string()),
+            message_id: Some("om_p2p_1".to_string()),
+            ..Default::default()
+        },
+        message: Some(ImEventMessage {
+            text: "私聊追问：刚写的周报好了吗".to_string(),
+            raw_type: Some("text".to_string()),
+            ..Default::default()
+        }),
+        received_at: now_ms(),
+        raw_digest: None,
+    };
+    let owner_group_evt = ImEvent {
+        event_id: "ev_grp_owner_1".to_string(),
+        provider_id: provider.id.clone(),
+        provider_type: ImProviderType::Feishu,
+        event_type: "message.receive".to_string(),
+        source: ImEventSource {
+            chat_id: Some("oc_group_rd".to_string()),
+            chat_type: Some("group".to_string()),
+            user_id: Some("ou_owner".to_string()),
+            user_name: Some("Owner".to_string()),
+            sender_type: Some("user".to_string()),
+            message_id: Some("om_grp_owner_1".to_string()),
+        },
+        message: Some(ImEventMessage {
+            text: "@_user_1 群里帮我看下接口延迟".to_string(),
+            raw_type: Some("text".to_string()),
+            mentions: vec![crate::im_gateway::types::ImMention {
+                key: "@_user_1".to_string(),
+                open_id: Some("ou_bot_self".to_string()),
+                name: Some("BifrostBot".to_string()),
+                is_bot: true,
+                tenant_key: None,
+            }],
+            ..Default::default()
+        }),
+        received_at: now_ms(),
+        raw_digest: None,
+    };
+    let mut guest_group_evt = owner_group_evt.clone();
+    guest_group_evt.event_id = "ev_grp_guest_1".to_string();
+    guest_group_evt.source.user_id = Some("ou_guest".to_string());
+    guest_group_evt.source.message_id = Some("om_grp_guest_1".to_string());
+
+    assert_eq!(
+        session_key_for_provider_event(&provider, &p2p_evt),
+        manager_session
+    );
+    assert_eq!(
+        session_key_for_provider_event(&provider, &doc_evt),
+        manager_session
+    );
+    assert_eq!(
+        group_dispatch_session_key_with_store(
+            &provider,
+            &owner_group_evt,
+            &service.group_context_store,
+        )
+        .as_deref(),
+        Some(manager_session)
+    );
+    // Non-owner group event stays isolated from Owner's Manager session!
+    let guest_group_session = group_dispatch_session_key_with_store(
+        &provider,
+        &guest_group_evt,
+        &service.group_context_store,
+    )
+    .expect("guest group session key");
+    assert_ne!(guest_group_session, manager_session);
+    assert!(guest_group_session.contains(":group:oc_group_rd"));
+
+    // Non-owner isolated session inherits non-sensitive Manager model/effort overrides as fallback,
+    // while NEVER inheriting Owner's external_thread_id / conversation history!
+    let inherited = load_effective_session_override_state(
+        &provider,
+        &guest_group_session,
+        "codex",
+        Some("codex"),
+    )
+    .expect("inherited model/effort override");
+    assert_eq!(inherited.model_override.as_deref(), Some("gemini-4-neon"));
+    assert_eq!(inherited.reasoning_effort_override.as_deref(), Some("low"));
+    assert!(inherited.external_thread_id.is_none());
+    assert!(load_session_state(&guest_group_session, "codex", Some("codex")).is_none());
+
+    // Direct mode still isolates doc_comment and group into `:direct:` namespace.
+    let mut direct_provider = provider.clone();
+    direct_provider.agent_config = Some(ImProviderAgentConfig {
+        mode: Some(ImProviderAgentMode::Direct),
+        ..Default::default()
+    });
+    assert_eq!(
+        session_key_for_provider_event(&direct_provider, &doc_evt),
+        "im:feishu-unify:direct:doc:docx:Z7ELdI6lroCtkwxIXPicTniVnrf:7724558157409782712"
+    );
+    assert_eq!(
+        session_key_for_provider_event(&direct_provider, &p2p_evt),
+        "direct:feishu-unify:ou_owner"
+    );
+
+    // 2. Verify Manager runtime context accurately labels doc_comment & group triggers
+    //    and suppresses P2P-only smart follow-ups on group/doc_comment even though
+    //    session_key is the unified `feishu-unify:ou_owner`!
+    let doc_mgr_ctx = render_manager_runtime_context_for_source(
+        temp.path(),
+        Some(19900),
+        &service.manager_store,
+        &provider,
+        manager_session,
+        Some((
+            "chat_id",
+            "doc:docx:Z7ELdI6lroCtkwxIXPicTniVnrf:7724558157409782712",
+        )),
+        None,
+        None,
+        None,
+        None,
+        false,
+    )
+    .expect("doc manager context");
+    assert!(doc_mgr_ctx.contains("Manager Session Key: feishu-unify:ou_owner"));
+    assert!(doc_mgr_ctx.contains("Current Turn Trigger Source: Feishu Document Comment"));
+    assert!(!doc_mgr_ctx.contains("Smart follow-up bubbles (Feishu P2P)"));
+
+    let group_mgr_ctx = render_manager_runtime_context_for_source(
+        temp.path(),
+        Some(19900),
+        &service.manager_store,
+        &provider,
+        manager_session,
+        Some(("chat_id", "oc_group_rd")),
+        None,
+        None,
+        None,
+        None,
+        true,
+    )
+    .expect("group manager context");
+    assert!(group_mgr_ctx.contains("Manager Session Key: feishu-unify:ou_owner"));
+    assert!(group_mgr_ctx.contains("Current Turn Trigger Source: Feishu Group / Thread"));
+    assert!(!group_mgr_ctx.contains("Smart follow-up bubbles (Feishu P2P)"));
+
+    // 3. Verify non-owner cannot switch provider mode via `/mode direct`.
+    let mut guest_mode_evt = guest_group_evt.clone();
+    guest_mode_evt.event_id = "ev_guest_mode".to_string();
+    let handled = handle_idle_im_command(
+        "/mode direct",
+        &guest_group_session,
+        &service.agent_config_store.load(),
+        IdleImCommandContext {
+            client: &service.provider_client(&provider),
+            provider: &provider,
+            provider_store: &service.provider_store,
+            group_context_store: &service.group_context_store,
+            external_cli_config_store: &service.external_cli_config_store,
+            event: &guest_mode_evt,
+            message_log_store: &service.message_log_store,
+            agent_session_manager: &service.agent_session_manager,
+            queue_manager: &service.queue_manager,
+        },
+    )
+    .await;
+    assert!(handled);
+    assert!(service
+        .provider_store
+        .get(&provider.id)
+        .unwrap()
+        .is_manager_mode());
+
+    // 4. End-to-end concurrency test: send doc_comment + P2P + Owner group back-to-back
+    //    into the SAME unified Manager session with a 200ms mock runner so turn 2 & turn 3
+    //    arrive while turn 1 is actively running! Verify ZERO cross-channel reply leakage
+    //    and every turn receives the exact unified Manager session + its own reply target!
+    configure_mock_runner(
+        &service,
+        "import sys, time; msg = sys.stdin.buffer.read().decode('utf-8', errors='replace'); time.sleep(0.2); tag = 'DOC_REPLY_OK' if '核对周报来源' in msg else ('P2P_REPLY_OK' if '私聊追问' in msg else 'GROUP_REPLY_OK'); sys.stdout.buffer.write((tag + '\\n').encode('utf-8'))",
+    );
+    let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+    let loop_handle = tokio::spawn(run_event_loop_with_options(
+        ev_rx,
+        service.provider_client(&provider),
+        provider.clone(),
+        Arc::clone(&service.event_store),
+        Arc::clone(&service.message_log_store),
+        Arc::clone(&service.group_context_store),
+        Arc::clone(&service.feishu_group_permission_store),
+        Arc::clone(&service.route_store),
+        Arc::clone(&service.provider_store),
+        Arc::clone(&service.agent_config_store),
+        Arc::clone(&service.schedule_store),
+        Arc::clone(&service.scheduler),
+        Arc::clone(&service.target_store),
+        Arc::clone(&service.connection_manager),
+        Arc::clone(&service.agent_session_manager),
+        Arc::clone(&service.external_cli_config_store),
+        Arc::clone(&service.queue_manager),
+        Arc::clone(&service.progress_registry),
+        EventLoopOptions {
+            send_online_notification: false,
+            manager_context: Some(EventLoopManagerContext {
+                data_dir: temp.path().to_path_buf(),
+                proxy_port: None,
+                manager_store: Arc::clone(&service.manager_store),
+                service: Some(Arc::clone(&service)),
+            }),
+            owner_approval: None,
+            thread_triage_evaluator: None,
+        },
+    ));
+    ev_tx.send(doc_evt).unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    ev_tx.send(p2p_evt).unwrap();
+    ev_tx.send(owner_group_evt).unwrap();
+    drop(ev_tx);
+    tokio::time::timeout(Duration::from_secs(20), loop_handle)
+        .await
+        .expect("concurrent unified manager loop finished")
+        .expect("concurrent unified manager loop ok");
+
+    let recorded = calls.lock().unwrap().clone();
+    // Doc comment reply went ONLY to Drive Comment Reply API, NEVER containing P2P/Group replies!
+    let doc_replies: Vec<String> = recorded
+        .iter()
+        .filter(|(m, p, _)| {
+            m == "POST"
+                && p.contains(
+                    "/drive/v1/files/Z7ELdI6lroCtkwxIXPicTniVnrf/comments/7724558157409782712/replies",
+                )
+        })
+        .map(|(_, _, b)| b.to_string())
+        .collect();
+    assert!(
+        doc_replies.iter().any(|b| b.contains("DOC_REPLY_OK")),
+        "expected DOC_REPLY_OK in doc comment replies, got: {doc_replies:?}"
+    );
+    assert!(
+        !doc_replies
+            .iter()
+            .any(|b| b.contains("P2P_REPLY_OK") || b.contains("GROUP_REPLY_OK")),
+        "P2P/Group reply leaked into doc comment: {doc_replies:?}"
+    );
+
+    // P2P reply went ONLY to oc_p2p_owner!
+    let p2p_replies: Vec<String> = recorded
+        .iter()
+        .filter(|(m, p, b)| {
+            m == "POST"
+                && p.contains("/im/v1/messages")
+                && !p.contains("/reply")
+                && b["receive_id"].as_str() == Some("oc_p2p_owner")
+        })
+        .map(|(_, _, b)| b.to_string())
+        .collect();
+    assert!(
+        p2p_replies.iter().any(|b| b.contains("P2P_REPLY_OK")),
+        "expected P2P_REPLY_OK to oc_p2p_owner, got: {p2p_replies:?}"
+    );
+    assert!(
+        !p2p_replies
+            .iter()
+            .any(|b| b.contains("DOC_REPLY_OK") || b.contains("GROUP_REPLY_OK")),
+        "Doc/Group reply leaked into P2P: {p2p_replies:?}"
+    );
+
+    // Owner group reply went ONLY to group reply endpoint for om_grp_owner_1!
+    let group_replies: Vec<String> = recorded
+        .iter()
+        .filter(|(m, p, _)| m == "POST" && p.contains("/im/v1/messages/om_grp_owner_1/reply"))
+        .map(|(_, _, b)| b.to_string())
+        .collect();
+    assert!(
+        group_replies.iter().any(|b| b.contains("GROUP_REPLY_OK")),
+        "expected GROUP_REPLY_OK to om_grp_owner_1/reply, got: {group_replies:?}"
+    );
+    assert!(
+        !group_replies
+            .iter()
+            .any(|b| b.contains("DOC_REPLY_OK") || b.contains("P2P_REPLY_OK")),
+        "Doc/P2P reply leaked into group: {group_replies:?}"
+    );
+
+    // All 3 turns executed on the SINGLE unified Manager session `feishu-unify:ou_owner`,
+    // and NO detached `im:feishu-unify:doc:...` or `im:feishu-unify:group:...` session was created!
+    assert!(service
+        .agent_session_manager
+        .get_session_detail(manager_session)
+        .is_some());
+    assert!(service
+        .agent_session_manager
+        .get_session_detail(
+            "im:feishu-unify:doc:docx:Z7ELdI6lroCtkwxIXPicTniVnrf:7724558157409782712"
+        )
+        .is_none());
+    assert!(service
+        .agent_session_manager
+        .get_session_detail("im:feishu-unify:group:oc_group_rd")
+        .is_none());
 }

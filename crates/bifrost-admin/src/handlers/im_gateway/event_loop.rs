@@ -281,11 +281,210 @@ pub(super) async fn prepare_feishu_doc_comment_dispatch(
     })
 }
 
+/// Returns `true` when an inbound event should be processed by the provider's
+/// unified Agent Manager primary session rather than spawning a detached
+/// per-source session.
+///
+/// Security boundary: when `owner_auth_enabled` is active on a Feishu provider
+/// and the sender is a non-owner in a group chat or shared doc comment
+/// (`is_non_owner_group_event`), the turn stays in an isolated session so
+/// Owner's private Manager history, memory, workspace, and worker inventory
+/// are never leaked.
+pub(in crate::handlers::im_gateway) fn should_route_to_primary_manager_session(
+    provider: &ImProviderConfig,
+    event: &ImEvent,
+) -> bool {
+    provider.is_manager_mode()
+        && !crate::im_gateway::owner_auth::is_non_owner_group_event(provider, event)
+}
+
+/// Canonical primary Agent Manager session key for `provider`.
+///
+/// All authorized inbound sources (P2P, Feishu doc comments, Owner group/thread
+/// messages, etc.) converge onto `{provider_id}:{owner_open_id}` (or fall back
+/// to `{provider_id}:{sender_user_id}` when `owner_open_id` is unset).
+pub(in crate::handlers::im_gateway) fn manager_primary_session_key(
+    provider: &ImProviderConfig,
+    fallback_user_id: Option<&str>,
+) -> String {
+    let owner = provider
+        .owner_open_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let fallback = fallback_user_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    build_session_key(&provider.id, owner.or(fallback))
+}
+
+/// Resolve effective non-sensitive model / reasoning_effort / service_tier
+/// overrides for `session_key`.
+///
+/// In Manager mode, when an isolated secondary session (for example a non-owner
+/// group or doc-comment session) has no explicit override of its own, inherit
+/// ONLY the non-sensitive model/effort/service_tier overrides from the
+/// provider's primary Manager session — never inheriting conversation history
+/// or external thread IDs.
+pub(in crate::handlers::im_gateway) fn load_effective_session_override_state(
+    provider: &ImProviderConfig,
+    session_key: &str,
+    adapter: &str,
+    runner_id: Option<&str>,
+) -> Option<crate::im_gateway::session_state::ImAgentSessionState> {
+    let own = crate::im_gateway::session_state::load_session_state(session_key, adapter, runner_id);
+    if !provider.is_manager_mode() {
+        return own;
+    }
+    let has_owner = provider
+        .owner_open_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty());
+    if !has_owner {
+        return own;
+    }
+    let primary_key = manager_primary_session_key(provider, None);
+    if primary_key == session_key {
+        return own;
+    }
+    let Some(primary) =
+        crate::im_gateway::session_state::load_session_state(&primary_key, adapter, runner_id)
+    else {
+        return own;
+    };
+    let has_primary_overrides = primary.model_override.is_some()
+        || primary.reasoning_effort_override.is_some()
+        || primary.service_tier_override.is_some();
+    if !has_primary_overrides {
+        return own;
+    }
+    let mut merged = own.unwrap_or_else(|| crate::im_gateway::session_state::ImAgentSessionState {
+        session_key: session_key.to_string(),
+        adapter: adapter.to_string(),
+        runner_id: runner_id.map(ToString::to_string),
+        ..Default::default()
+    });
+    if merged.model_override.is_none() && primary.model_override.is_some() {
+        merged.model_override = primary.model_override;
+        merged.model_override_source = primary
+            .model_override_source
+            .or_else(|| Some("manager session default".to_string()));
+    }
+    if merged.reasoning_effort_override.is_none() && primary.reasoning_effort_override.is_some() {
+        merged.reasoning_effort_override = primary.reasoning_effort_override;
+        merged.reasoning_effort_override_source = primary
+            .reasoning_effort_override_source
+            .or_else(|| Some("manager session default".to_string()));
+    }
+    if merged.service_tier_override.is_none() && primary.service_tier_override.is_some() {
+        merged.service_tier_override = primary.service_tier_override;
+        merged.service_tier_override_source = primary
+            .service_tier_override_source
+            .or_else(|| Some("manager session default".to_string()));
+    }
+    Some(merged)
+}
+
+/// Build an isolation key representing the exact outbound reply channel for
+/// `event` (independent of provider config). Used to prevent live-steering a
+/// busy Manager turn from a different channel (e.g. P2P vs doc comment vs group
+/// vs distinct thread).
+pub(in crate::handlers::im_gateway) fn reply_route_isolation_key_for_event(
+    event: &ImEvent,
+) -> String {
+    if let Some(doc) = event
+        .message
+        .as_ref()
+        .and_then(|message| message.doc_comment.as_ref())
+    {
+        return format!(
+            "doc:{}:{}:{}",
+            doc.file_type, doc.file_token, doc.comment_id
+        );
+    }
+    let chat_id = event
+        .source
+        .chat_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let thread_id = event
+        .message
+        .as_ref()
+        .and_then(|message| message.thread_id.as_deref())
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let chat_type = event
+        .source
+        .chat_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("p2p");
+    if chat_type == "group" {
+        let cid = chat_id.unwrap_or("unknown");
+        if let Some(tid) = thread_id {
+            return format!("group:{cid}:thread:{tid}");
+        }
+        return format!("group:{cid}");
+    }
+    let peer = chat_id
+        .or_else(|| {
+            event
+                .source
+                .user_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        })
+        .unwrap_or("unknown");
+    if let Some(tid) = thread_id {
+        format!("{chat_type}:{peer}:thread:{tid}")
+    } else {
+        format!("{chat_type}:{peer}")
+    }
+}
+
+/// Provider-aware reply-route isolation key. When a Feishu group has
+/// `group_reply_in_thread = true`, each main-chat `@bot` message creates its
+/// own thread around `message_id`, so distinct main-chat triggers are isolated
+/// onto separate turns instead of live-steering into another message's thread.
+pub(in crate::handlers::im_gateway) fn reply_route_isolation_key(
+    provider: &ImProviderConfig,
+    event: &ImEvent,
+) -> String {
+    if is_feishu_group_auto_thread_event(provider, event) {
+        let cid = event
+            .source
+            .chat_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("unknown");
+        let mid = event
+            .source
+            .message_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("unknown");
+        return format!("group:{cid}:auto_thread:{mid}");
+    }
+    reply_route_isolation_key_for_event(event)
+}
+
 pub(super) fn group_dispatch_session_key_with_store(
     provider: &ImProviderConfig,
     event: &ImEvent,
     store: &ImGroupContextStore,
 ) -> Option<String> {
+    if should_route_to_primary_manager_session(provider, event) {
+        return Some(manager_primary_session_key(
+            provider,
+            event.source.user_id.as_deref(),
+        ));
+    }
     let chat_id = event.source.chat_id.as_deref()?;
     let base = if let Some((thread_id, _)) =
         crate::im_gateway::group_context::feishu_thread_parts(event)
@@ -319,6 +518,12 @@ pub(super) fn group_dispatch_session_key(
     provider: &ImProviderConfig,
     event: &ImEvent,
 ) -> Option<String> {
+    if should_route_to_primary_manager_session(provider, event) {
+        return Some(manager_primary_session_key(
+            provider,
+            event.source.user_id.as_deref(),
+        ));
+    }
     let chat_id = event.source.chat_id.as_deref()?;
     let base = if let Some((thread_id, _)) =
         crate::im_gateway::group_context::feishu_thread_parts(event)
@@ -372,6 +577,9 @@ pub(super) fn session_key_for_provider_event(
     provider: &ImProviderConfig,
     event: &ImEvent,
 ) -> String {
+    if should_route_to_primary_manager_session(provider, event) {
+        return manager_primary_session_key(provider, event.source.user_id.as_deref());
+    }
     let base = session_key_for_event(event);
     if provider.is_manager_mode() {
         base
@@ -494,9 +702,17 @@ pub(super) async fn prepare_group_worker_anchor_dispatch(
             )
         };
     }
+    let session_key = if should_route_to_primary_manager_session(provider, event) {
+        manager_primary_session_key(provider, event.source.user_id.as_deref())
+    } else if worker_anchor.manager_session_key.contains(":group:") {
+        worker_anchor.manager_session_key.clone()
+    } else {
+        group_dispatch_session_key_with_store(provider, event, group_context_store)
+            .unwrap_or_else(|| session_key_for_provider_event(provider, event))
+    };
     GroupInboundDispatch::Dispatch(Box::new(PreparedInboundDispatch {
         message_text: rendered_text,
-        session_key: worker_anchor.manager_session_key.clone(),
+        session_key,
         group_turn_id: None,
         reset_group_context: false,
         direct_reply: None,
@@ -564,7 +780,12 @@ pub(super) fn resolve_worker_anchor_for_event(
             .as_deref()
             .map(str::trim)
             .filter(|v| !v.is_empty())?;
-        if !manager::manager_task_belongs_to_group_chat(&task, current_chat_id) {
+        let anchor_belongs_to_group_chat = anchor.chat_id.trim() == current_chat_id
+            && task.im_receive_id_type.as_deref() == Some("chat_id")
+            && task.im_receive_id.as_deref().map(str::trim) == Some(current_chat_id);
+        if !anchor_belongs_to_group_chat
+            && !manager::manager_task_belongs_to_group_chat(&task, current_chat_id)
+        {
             return None;
         }
     }
@@ -1498,17 +1719,26 @@ pub(super) async fn run_event_loop_with_options(
         } else {
             None
         };
-        let mailbox_session_key = matched_worker_anchor
-            .as_ref()
-            .map(|(anchor, _)| anchor.manager_session_key.clone())
-            .or_else(|| {
-                if crate::im_gateway::group_context::is_feishu_group_event(&event) {
-                    group_dispatch_session_key_with_store(&provider, &event, &group_context_store)
-                } else {
-                    None
-                }
-            })
-            .unwrap_or_else(|| session_key_for_provider_event(&provider, &event));
+        let mailbox_session_key = if should_route_to_primary_manager_session(&provider, &event) {
+            manager_primary_session_key(&provider, event.source.user_id.as_deref())
+        } else {
+            matched_worker_anchor
+                .as_ref()
+                .filter(|(anchor, _)| anchor.manager_session_key.contains(":group:"))
+                .map(|(anchor, _)| anchor.manager_session_key.clone())
+                .or_else(|| {
+                    if crate::im_gateway::group_context::is_feishu_group_event(&event) {
+                        group_dispatch_session_key_with_store(
+                            &provider,
+                            &event,
+                            &group_context_store,
+                        )
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| session_key_for_provider_event(&provider, &event))
+        };
         // Bot/App anti-loop guard for Feishu group messages: never loop on bot/app messages.
         if crate::im_gateway::group_context::is_feishu_group_event(&event)
             && super::thread_auto_follow::is_bot_or_app_sender(&event, None)
@@ -1941,9 +2171,18 @@ pub(super) async fn run_event_loop_with_options(
                                     if t.provider_id != provider.id {
                                         return false;
                                     }
+                                    let owner_group_allowed =
+                                        !crate::im_gateway::owner_auth::is_non_owner_group_event(
+                                            &provider, &event,
+                                        );
                                     match current_group_chat_id {
                                         Some(Some(cid)) => {
                                             manager::manager_task_belongs_to_group_chat(&t, cid)
+                                                || (owner_group_allowed
+                                                    && t.im_receive_id_type.as_deref()
+                                                        == Some("chat_id")
+                                                    && t.im_receive_id.as_deref().map(str::trim)
+                                                        == Some(cid))
                                         }
                                         Some(None) => false,
                                         None => true,
@@ -3071,16 +3310,22 @@ pub(super) async fn prepare_group_inbound_dispatch(
                     rendered
                 }
             };
+            let route_to_manager = should_route_to_primary_manager_session(provider, event);
+            let dispatch_session_key = if route_to_manager {
+                manager_primary_session_key(provider, event.source.user_id.as_deref())
+            } else {
+                binding.derived_session_key
+            };
             return Ok(GroupInboundDispatch::Dispatch(Box::new(
                 PreparedInboundDispatch {
                     message_text,
-                    session_key: binding.derived_session_key,
+                    session_key: dispatch_session_key,
                     group_turn_id: None,
                     reset_group_context: topic_command
                         .as_ref()
                         .is_some_and(|(_, reset_context)| *reset_context),
                     direct_reply: None,
-                    thread_anchor_message_id: recovering
+                    thread_anchor_message_id: (!route_to_manager && recovering)
                         .then_some(binding.source_message_id.clone()),
                     thread_fallback_message: binding.fallback_message,
                     referenced_images,
@@ -3096,18 +3341,23 @@ pub(super) async fn prepare_group_inbound_dispatch(
             .filter(|anchor| anchor.chat_id == chat_id && anchor.is_derivable());
         if let Some((command, reset_context)) = topic_command {
             store.record_event(event, "event")?;
+            let command_session_key = if should_route_to_primary_manager_session(provider, event) {
+                manager_primary_session_key(provider, event.source.user_id.as_deref())
+            } else {
+                anchor
+                    .as_ref()
+                    .map(|anchor| anchor.source_session_key.clone())
+                    .unwrap_or_else(|| {
+                        crate::im_gateway::group_context::build_group_session_key(
+                            &event.provider_id,
+                            chat_id,
+                        )
+                    })
+            };
             return Ok(GroupInboundDispatch::Dispatch(Box::new(
                 PreparedInboundDispatch {
                     message_text: command,
-                    session_key: anchor
-                        .as_ref()
-                        .map(|anchor| anchor.source_session_key.clone())
-                        .unwrap_or_else(|| {
-                            crate::im_gateway::group_context::build_group_session_key(
-                                &event.provider_id,
-                                chat_id,
-                            )
-                        }),
+                    session_key: command_session_key,
                     group_turn_id: None,
                     reset_group_context: reset_context,
                     direct_reply: None,
@@ -3260,14 +3510,22 @@ pub(super) async fn prepare_group_inbound_dispatch(
         )?;
         let (referenced_images, referenced_files, attachment_notices) =
             hydrate_quote(client, provider, resources, &mut message_text).await;
+        let route_to_manager = should_route_to_primary_manager_session(provider, event);
+        let dispatch_session_key = if route_to_manager {
+            manager_primary_session_key(provider, event.source.user_id.as_deref())
+        } else {
+            binding.derived_session_key
+        };
         return Ok(GroupInboundDispatch::Dispatch(Box::new(
             PreparedInboundDispatch {
                 message_text,
-                session_key: binding.derived_session_key,
+                session_key: dispatch_session_key,
                 group_turn_id: None,
                 reset_group_context: false,
                 direct_reply: None,
-                thread_anchor_message_id: anchor.map(|_| root_message_id.to_string()),
+                thread_anchor_message_id: (!route_to_manager)
+                    .then(|| anchor.map(|_| root_message_id.to_string()))
+                    .flatten(),
                 thread_fallback_message: fallback_message,
                 referenced_images,
                 referenced_files,
@@ -3401,10 +3659,14 @@ pub(super) async fn prepare_group_inbound_dispatch(
         } => Ok(GroupInboundDispatch::Dispatch(Box::new(
             PreparedInboundDispatch {
                 message_text: command,
-                session_key: crate::im_gateway::group_context::build_group_session_key(
-                    &event.provider_id,
-                    chat_id,
-                ),
+                session_key: if should_route_to_primary_manager_session(provider, event) {
+                    manager_primary_session_key(provider, event.source.user_id.as_deref())
+                } else {
+                    crate::im_gateway::group_context::build_group_session_key(
+                        &event.provider_id,
+                        chat_id,
+                    )
+                },
                 group_turn_id: None,
                 reset_group_context: reset_context,
                 direct_reply: None,
@@ -3439,14 +3701,21 @@ pub(super) async fn prepare_group_inbound_dispatch(
                 .ok_or_else(|| "group event is missing message_id".to_string())?;
             let resources =
                 store.referenced_attachments_for_trigger(&event.provider_id, trigger_message_id)?;
-            let auto_thread_session_key =
+            let route_to_manager = should_route_to_primary_manager_session(provider, event);
+            let turn_session_key_override = if route_to_manager {
+                Some(manager_primary_session_key(
+                    provider,
+                    event.source.user_id.as_deref(),
+                ))
+            } else {
                 is_feishu_group_auto_thread_event(provider, event).then(|| {
                     crate::im_gateway::group_context::build_group_auto_thread_session_key(
                         &event.provider_id,
                         chat_id,
                         trigger_message_id,
                     )
-                });
+                })
+            };
             let prepared = match existing_turn {
                 Some(mut existing) => {
                     existing.duplicate = true;
@@ -3456,16 +3725,21 @@ pub(super) async fn prepare_group_inbound_dispatch(
                     event,
                     kind,
                     &active_request,
-                    auto_thread_session_key.as_deref(),
+                    turn_session_key_override.as_deref(),
                 )?,
             };
             store.mark_turn_dispatched(&prepared.turn_id, now_ms())?;
             let mut message_text = prepared.delivery_message(command_prefix);
             let (referenced_images, referenced_files, attachment_notices) =
                 hydrate_quote(client, provider, resources, &mut message_text).await;
+            let dispatch_session_key = if route_to_manager {
+                manager_primary_session_key(provider, event.source.user_id.as_deref())
+            } else {
+                prepared.session_key
+            };
             Ok(GroupInboundDispatch::Dispatch(Box::new(PreparedInboundDispatch {
                 message_text,
-                session_key: prepared.session_key,
+                session_key: dispatch_session_key,
                 group_turn_id: Some(prepared.turn_id),
                 reset_group_context: false,
                 direct_reply: prepared.quoted_message_missing.then(|| {

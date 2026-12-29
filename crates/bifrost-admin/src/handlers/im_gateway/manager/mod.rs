@@ -1299,7 +1299,7 @@ async fn execute_local_worker_task(
                             let user_id = provider.owner_open_id.as_deref().unwrap_or_default();
                             if !chat_id.is_empty() {
                                 let client = service.provider_client(&provider);
-                                let chat_type = if task.parent_session_key.contains(":group:") {
+                                let chat_type = if manager_task_targets_group_chat(&service, &task) {
                                     "group"
                                 } else {
                                     "p2p"
@@ -2699,7 +2699,7 @@ async fn handle_task_ask(
                     .owner_open_id
                     .clone()
                     .unwrap_or_else(|| receive_id.to_string());
-                let chat_type = if task.parent_session_key.contains(":group:") {
+                let chat_type = if manager_task_targets_group_chat(service, &task) {
                     "group"
                 } else {
                     "p2p"
@@ -3273,6 +3273,48 @@ pub(super) fn resolve_manager_cli_prefix(
     format!("{data_dir_prefix}{bin}{port_flags}")
 }
 
+/// Returns `true` when `task`'s IM route targets a Feishu group chat, even when
+/// `task.parent_session_key` is the unified Owner Manager session (`{pid}:{owner}`).
+pub(super) fn manager_task_targets_group_chat(
+    service: &ImGatewayService,
+    task: &ManagerTask,
+) -> bool {
+    if task.parent_session_key.contains(":group:") {
+        return true;
+    }
+    if task.im_reply_in_thread
+        || task
+            .im_thread_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|value| !value.is_empty())
+    {
+        return true;
+    }
+    if task.im_receive_id_type.as_deref() == Some("chat_id") {
+        if let Some(chat_id) = task
+            .im_receive_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            if service
+                .group_context_store
+                .binding_by_session(&crate::im_gateway::group_context::build_group_session_key(
+                    &task.provider_id,
+                    chat_id,
+                ))
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Returns true only when `task` explicitly belongs to the given group `chat_id`.
 /// Prevents group messages from cross-binding Owner P2P workers or workers from
 /// other group chats via `wt_xxx` task IDs or quoted message anchors.
@@ -3327,6 +3369,35 @@ pub(super) fn render_manager_runtime_context(
     thread_id: Option<&str>,
     default_target_work_dir: Option<&Path>,
     priority_worker_task: Option<&ManagerTask>,
+) -> Option<String> {
+    render_manager_runtime_context_for_source(
+        service_data_dir,
+        proxy_port,
+        manager_store,
+        provider,
+        session_key,
+        im_route,
+        thread_reply_to,
+        thread_id,
+        default_target_work_dir,
+        priority_worker_task,
+        session_key.contains(":group:"),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_manager_runtime_context_for_source(
+    service_data_dir: &Path,
+    proxy_port: Option<u16>,
+    manager_store: &crate::im_gateway::ImManagerStore,
+    provider: &ImProviderConfig,
+    session_key: &str,
+    im_route: Option<(&str, &str)>,
+    thread_reply_to: Option<&str>,
+    thread_id: Option<&str>,
+    default_target_work_dir: Option<&Path>,
+    priority_worker_task: Option<&ManagerTask>,
+    is_group_route: bool,
 ) -> Option<String> {
     if !provider.is_manager_mode() {
         return None;
@@ -3462,8 +3533,24 @@ pub(super) fn render_manager_runtime_context(
         format_manager_im_send_hints(ack_content_flag, cfg!(windows));
     let is_feishu_p2p = provider.provider_type == ImProviderType::Feishu
         && !is_doc_comment_route
+        && !is_group_route
         && !session_key.contains(":group:")
-        && thread_id.map(str::trim).filter(|v| !v.is_empty()).is_none();
+        && thread_id.map(str::trim).filter(|v| !v.is_empty()).is_none()
+        && thread_reply_to
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .is_none();
+    if is_doc_comment_route {
+        lines.push(
+            "Current Turn Trigger Source: Feishu Document Comment (running inside your unified Manager session with full memory/workspace/model/Worker control plane; your final reply is automatically posted strictly back to this exact document comment thread, NOT to P2P)."
+                .to_string(),
+        );
+    } else if is_group_route || session_key.contains(":group:") {
+        lines.push(
+            "Current Turn Trigger Source: Feishu Group / Thread (running inside your unified Manager session with full memory/workspace/model/Worker control plane; your final reply is automatically posted strictly back to this exact group/thread, NOT to P2P)."
+                .to_string(),
+        );
+    }
     lines.extend([
         "Manager Reply Style (Feishu/IM):".to_string(),
         if is_doc_comment_route {

@@ -864,6 +864,7 @@ async fn cross_thread_busy_messages_queue_instead_of_live_steering_main_chat_and
             group_turn_id: None,
             thread_id: Some("omt_B".to_string()),
             root_id: Some("om_root_b".to_string()),
+            ..Default::default()
         }),
     )
     .expect("cross-thread guide must fall back to queue");
@@ -963,6 +964,7 @@ async fn cross_thread_busy_messages_queue_instead_of_live_steering_main_chat_and
             group_turn_id: None,
             thread_id: Some("omt_A".to_string()),
             root_id: Some("om_root_a".to_string()),
+            ..Default::default()
         }),
     )
     .expect("same-thread guide succeeds");

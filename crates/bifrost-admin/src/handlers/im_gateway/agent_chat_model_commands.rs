@@ -175,7 +175,8 @@ pub(super) async fn handle_im_model_command(
             }
         }
         crate::im_gateway::external_cli::ExternalCliModelSlashCommand::Show => {
-            let state = crate::im_gateway::session_state::load_session_state(
+            let state = load_effective_session_override_state(
+                ctx.provider,
                 session_key,
                 &effective.settings.adapter,
                 Some(&effective.runner_id),
@@ -428,7 +429,8 @@ pub(super) async fn handle_im_effort_command(
             &effective.settings.adapter,
             &effective.settings.adapter_config,
         );
-    if let Some(state) = crate::im_gateway::session_state::load_session_state(
+    if let Some(state) = load_effective_session_override_state(
+        ctx.provider,
         session_key,
         &effective.settings.adapter,
         Some(&effective.runner_id),
@@ -459,7 +461,8 @@ pub(super) async fn handle_im_effort_command(
             )
         }
         crate::im_gateway::external_cli::ExternalCliEffortSlashCommand::Show => {
-            let state = crate::im_gateway::session_state::load_session_state(
+            let state = load_effective_session_override_state(
+                ctx.provider,
                 session_key,
                 &effective.settings.adapter,
                 Some(&effective.runner_id),
@@ -621,7 +624,8 @@ pub(super) async fn handle_im_fast_command(
             return true;
         }
     };
-    let state = crate::im_gateway::session_state::load_session_state(
+    let state = load_effective_session_override_state(
+        ctx.provider,
         session_key,
         &effective.settings.adapter,
         Some(&effective.runner_id),

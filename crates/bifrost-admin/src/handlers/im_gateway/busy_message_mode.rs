@@ -58,6 +58,54 @@ pub(super) fn busy_default_mode_for_external_adapter(_adapter: &str) -> BusyMess
     BusyMessageDefaultMode::ExternalGuide
 }
 
+fn reply_route_isolation_key_from_queue_context(
+    ctx: &crate::im_gateway::queue_manager::QueueItemContext,
+) -> Option<String> {
+    if let Some(doc) = ctx.doc_comment.as_ref() {
+        return Some(format!(
+            "doc:{}:{}:{}",
+            doc.file_type, doc.file_token, doc.comment_id
+        ));
+    }
+    let chat_type = ctx
+        .chat_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?;
+    let chat_id = ctx
+        .chat_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let thread_id = ctx
+        .thread_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if chat_type == "group" {
+        let cid = chat_id.unwrap_or("unknown");
+        return Some(if let Some(tid) = thread_id {
+            format!("group:{cid}:thread:{tid}")
+        } else {
+            format!("group:{cid}")
+        });
+    }
+    let peer = chat_id
+        .or_else(|| {
+            ctx.user_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        })
+        .unwrap_or("unknown");
+    Some(if let Some(tid) = thread_id {
+        format!("{chat_type}:{peer}:thread:{tid}")
+    } else {
+        format!("{chat_type}:{peer}")
+    })
+}
+
+#[cfg(test)]
 pub(super) fn should_isolate_cross_thread_busy_message(
     queue_manager: &SessionQueueManager,
     session_key: &str,
@@ -68,6 +116,23 @@ pub(super) fn should_isolate_cross_thread_busy_message(
         .as_ref()
         .and_then(|message| message.thread_id.as_deref());
     queue_manager.is_cross_thread_message(session_key, incoming_thread_id)
+        || queue_manager
+            .is_cross_route_message(session_key, &reply_route_isolation_key_for_event(event))
+}
+
+pub(super) fn should_isolate_cross_route_busy_message(
+    queue_manager: &SessionQueueManager,
+    provider: &ImProviderConfig,
+    session_key: &str,
+    event: &ImEvent,
+) -> bool {
+    let incoming_thread_id = event
+        .message
+        .as_ref()
+        .and_then(|message| message.thread_id.as_deref());
+    queue_manager.is_cross_thread_message(session_key, incoming_thread_id)
+        || queue_manager
+            .is_cross_route_message(session_key, &reply_route_isolation_key(provider, event))
 }
 
 #[cfg(test)]
@@ -93,7 +158,14 @@ pub(super) fn apply_busy_message_default_with_context(
     }
 
     let incoming_thread_id = context.as_ref().and_then(|ctx| ctx.thread_id.as_deref());
-    if queue_manager.is_cross_thread_message(session_key, incoming_thread_id) {
+    let incoming_route_key = context
+        .as_ref()
+        .and_then(reply_route_isolation_key_from_queue_context);
+    if queue_manager.is_cross_thread_message(session_key, incoming_thread_id)
+        || incoming_route_key
+            .as_deref()
+            .is_some_and(|key| queue_manager.is_cross_route_message(session_key, key))
+    {
         return queue_manager
             .push_queue_with_images_and_context(
                 session_key,
@@ -156,23 +228,10 @@ pub(super) fn enqueue_busy_default_message(
 pub(super) fn queue_item_context(
     ctx: &BusyMessageContext<'_>,
 ) -> crate::im_gateway::queue_manager::QueueItemContext {
-    crate::im_gateway::queue_manager::QueueItemContext {
-        event_id: ctx.event.event_id.clone(),
-        message_id: ctx.event.source.message_id.clone(),
-        user_id: ctx.event.source.user_id.clone(),
-        user_name: ctx.event.source.user_name.clone(),
-        group_turn_id: ctx.group_turn_id.map(ToString::to_string),
-        thread_id: ctx
-            .event
-            .message
-            .as_ref()
-            .and_then(|message| message.thread_id.clone()),
-        root_id: ctx
-            .event
-            .message
-            .as_ref()
-            .and_then(|message| message.root_id.clone()),
-    }
+    crate::im_gateway::queue_manager::QueueItemContext::from_event(
+        ctx.event,
+        ctx.group_turn_id.map(ToString::to_string),
+    )
 }
 
 pub(super) fn release_busy_group_turn(ctx: &BusyMessageContext<'_>, reason: &str) {
@@ -222,8 +281,13 @@ async fn handle_busy_guide_command_with_attachments(
         .await;
         return;
     }
-    if should_isolate_cross_thread_busy_message(ctx.queue_manager, session_key, ctx.event) {
-        info!(session_key = %session_key, "busy guide arrived from a different Feishu thread; queueing separately");
+    if should_isolate_cross_route_busy_message(
+        ctx.queue_manager,
+        ctx.provider,
+        session_key,
+        ctx.event,
+    ) {
+        info!(session_key = %session_key, "busy guide arrived from a different channel/thread; queueing separately");
         return queue_busy_guide_with_attachments(
             guide_text,
             session_key,
@@ -523,12 +587,13 @@ pub(super) async fn handle_busy_default_message(
         .await;
         return;
     }
-    let effective_mode = if should_isolate_cross_thread_busy_message(
+    let effective_mode = if should_isolate_cross_route_busy_message(
         ctx.queue_manager,
+        ctx.provider,
         session_key,
         ctx.event,
     ) {
-        info!(session_key = %session_key, "busy default message arrived from a different Feishu thread; queueing separately");
+        info!(session_key = %session_key, "busy default message arrived from a different channel/thread; queueing separately");
         BusyMessageDefaultMode::Queue
     } else {
         ctx.default_mode
