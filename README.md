@@ -241,7 +241,7 @@ internal-api.example.test https://10.37.102.138:8080 upstreamUnsafeSsl://true
 
 ### 多台云设备复用远程配对
 
-在同一用户的各台控制端上，将 `BIFROST_REMOTE_DIR` 指向 NAS 上同一个已存在的私有目录。先在一台设备执行一次 `bifrost remote conn up <配对码>` 并在被控端批准，其他设备设置同一变量后就能执行 `bifrost remote conn status`。无需在控制端执行 `bifrost login`。使用自建 Relay 时，两台设备都传入相同的 `--relay-url`。
+在同一用户的各台控制端上，将 `BIFROST_REMOTE_DIR` 指向 NAS 上同一个私有目录（不存在时会自动按 `0700` 创建；若路径不可用或权限不安全，将输出 warning 并降级回默认本机数据目录）。先在一台设备执行一次 `bifrost remote conn up <配对码>` 并在被控端批准，其他设备设置同一变量后就能执行 `bifrost remote conn status`。无需在控制端执行 `bifrost login`。使用自建 Relay 时，两台设备都传入相同的 `--relay-url`。
 
 ```bash
 export BIFROST_REMOTE_DIR="$HOME/nas/bifrost-controller"
