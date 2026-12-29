@@ -1,6 +1,6 @@
 [package]
 name = "bifrost-admin"
-version = "0.0.230"
+version = "0.0.231"
 edition = "2021"
 license-file.workspace = true
 description = "Admin API and web interface for Bifrost proxy"
