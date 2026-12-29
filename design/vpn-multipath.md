@@ -172,3 +172,9 @@ requires a 200 DNS message response and limits the body to 65535 bytes.
 Profile mode binds the socket to the original uplink. Global mode and
 HTTP/3 detours send datagrams through the selected proxy transport.
 Each exchange owns its QUIC connection and shares the DNS timeout.
+
+For TUIC, the optional outbound `congestion_control` selects `bbr`,
+`cubic`, or `new_reno` for that hop's Quinn transport. Omitting it keeps
+the existing Bifrost tuning. The connection pool already includes tuning
+in its identity. Unknown controllers and use on unrelated protocols fail
+import. A TUIC controller does not enable early data.

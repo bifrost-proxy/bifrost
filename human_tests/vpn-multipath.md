@@ -18,3 +18,4 @@
 9. **出站与匹配**。在独立 Ubuntu 来宾中设置 BIFROST_BIN，管理员执行 `python3 e2e-tests/tests/test_vpn_tun_routes.py`。需要 iproute2、unshare、nsenter 和 OpenSSL。分别检查空出站与显式直连、源地址、IP 版本、端口范围端点、改写后的 8080 和返回元组。域名和正则各有命中和未命中。比较分段 HTTP、TLS 与超时首包的完整字节。
 10. **DNS 实际传输**。同一脚本在隔离挂载空间内设置解析器主机名，核对 UDP、TCP、DoT 与 DoH 的问题、应答、SNI 以及自定义路径。错误证书必须失败。hosts 静态命中和拒绝规则不访问上游，未命中继续解析。检查 198.19.0.0/16 分配结果和退出后的路由。
 11. **DoQ 和 HTTP/3 出口**。在隔离的 Linux 来宾中，设置 `BIFROST_VPN_TEST_BIN` 为同一版本的 VPN 单元测试可执行文件，运行 `test_vpn_tun_routes.py`。必须看到 quic、h3 各两条 PASS。解析器核对直连源 192.0.2.2 与代理源 192.0.2.1，校验 DoQ 的零编号和返回原编号、HTTP/3 的请求路径、域名、端口及分块响应。任何 SKIP 均不算通过。
+12. **TUIC 拥塞控制**。以本次构建的 CLI 和 VPN 测试程序运行 `test_vpn_chains.py`，入口 TUIC 配置 cubic，出口 TUIC 配置 bbr。检查 16 种组合各自的 preview 和 probe，确认规则集数为 15 且私网 DNS 成功。用不带该选项的原始导出配置复测。

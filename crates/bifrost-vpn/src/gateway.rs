@@ -1,5 +1,5 @@
 use super::*;
-use bifrost_proxy::vpn_egress::Transport;
+use bifrost_proxy::vpn_egress::{CongestionControl, Transport};
 #[derive(Clone)]
 pub struct Gateway {
     pub protocol: Transport,
@@ -16,7 +16,7 @@ impl Gateway {
         let g = gateways.next()?;
         let tls = &g["tls"];
         if !g.as_object()?.keys().all(|k| {
-            "type tag server server_port connect_timeout tls password method uuid udp_relay_mode"
+            "type tag server server_port connect_timeout tls password method uuid udp_relay_mode congestion_control"
                 .split_whitespace()
                 .any(|v| v == k)
         }) {
@@ -33,7 +33,8 @@ impl Gateway {
         }
         let host = g["server"].as_str()?;
         let tag = g["tag"].as_str().unwrap_or("gateway");
-        if gateways.next().is_some()
+        if (g.get("congestion_control").is_some() && g["type"] != "tuic")
+            || gateways.next().is_some()
             || !profile::valid_host(host)
             || tag.is_empty()
             || ["obfs", "server_ports", "detour", "hop_interval"]
@@ -57,6 +58,15 @@ impl Gateway {
         let protocol = match g["type"].as_str()? {
             "hysteria2" => Transport::Hysteria2,
             "tuic" => Transport::Tuic {
+                congestion: match g.get("congestion_control") {
+                    None => None,
+                    Some(v) => Some(match v.as_str()? {
+                        "bbr" => CongestionControl::Bbr,
+                        "cubic" => CongestionControl::Cubic,
+                        "new_reno" => CongestionControl::NewReno,
+                        _ => return None,
+                    }),
+                },
                 uuid: g["uuid"].as_str()?.parse().ok()?,
                 reliable: match g["udp_relay_mode"].as_str() {
                     Some("quic") => true,
@@ -96,5 +106,34 @@ impl Gateway {
             password: password.into(),
             ca,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn accept_only_supported_tuic_congestion_controllers() {
+        let mut cfg = json!({"type":"tuic","uuid":"00000000-0000-4000-8000-000000000001","server":"192.0.2.1","server_port":443,"password":"fixture","tls":{"enabled":true}});
+        let parse = |value| Gateway::extract(&[value]);
+        assert!(parse(cfg.clone()).is_some());
+        for (name, expected) in [
+            ("bbr", CongestionControl::Bbr),
+            ("cubic", CongestionControl::Cubic),
+            ("new_reno", CongestionControl::NewReno),
+        ] {
+            cfg["congestion_control"] = json!(name);
+            assert!(
+                matches!(parse(cfg.clone()).unwrap().protocol,Transport::Tuic{congestion:Some(cc),..} if cc==expected)
+            );
+        }
+        for v in [json!("bad"), json!(false), json!(null)] {
+            cfg["congestion_control"] = v;
+            assert!(parse(cfg.clone()).is_none());
+        }
+        cfg["type"] = json!("hysteria2");
+        cfg["congestion_control"] = json!("bbr");
+        assert!(parse(cfg).is_none());
     }
 }

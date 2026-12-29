@@ -20,12 +20,20 @@ pub struct Uplink {
 }
 tokio::task_local! { pub(crate) static UPLINK: Uplink; }
 
+pub use bifrost_storage::CongestionControl;
+
 #[derive(Clone)]
 pub enum Transport {
     Hysteria2,
-    Tuic { uuid: Uuid, reliable: bool },
+    Tuic {
+        uuid: Uuid,
+        reliable: bool,
+        congestion: Option<CongestionControl>,
+    },
     Trojan,
-    Shadowsocks { method: String },
+    Shadowsocks {
+        method: String,
+    },
 }
 impl Transport {
     pub fn name(&self) -> &'static str {
@@ -84,8 +92,16 @@ impl Client {
             .await
     }
     fn quic(&self) -> quic::QuicUpstreamSpec {
+        let mut tuning = bifrost_storage::QuicTuning::default();
         let (protocol, uuid, reliable) = match self.transport {
-            Transport::Tuic { uuid, reliable } => {
+            Transport::Tuic {
+                uuid,
+                reliable,
+                congestion,
+            } => {
+                if let Some(value) = congestion {
+                    tuning.congestion_control = value;
+                }
                 (quic::QuicUpstreamProtocol::Tuic, Some(uuid), reliable)
             }
             _ => (quic::QuicUpstreamProtocol::Hysteria2, None, false),
@@ -103,7 +119,7 @@ impl Client {
             } else {
                 quic::TuicUdpRelayMode::Native
             },
-            tuning: Default::default(),
+            tuning,
         }
     }
     async fn dial(&self) -> io::Result<Connection> {
@@ -247,3 +263,40 @@ impl Client {
 
 pub use bifrost_admin::policy::profile_sync;
 pub mod sync_packet;
+
+#[cfg(test)]
+mod vpn_transport_tests {
+    use super::*;
+    #[test]
+    fn tuic_controller_reaches_quinn_settings() {
+        for congestion in [
+            None,
+            Some(CongestionControl::Cubic),
+            Some(CongestionControl::NewReno),
+            Some(CongestionControl::Bbr),
+        ] {
+            let t = Transport::Tuic {
+                uuid: Uuid::nil(),
+                reliable: false,
+                congestion,
+            };
+            let client = Client::new(
+                "127.0.0.1:1234".parse().unwrap(),
+                "test".into(),
+                "test".into(),
+                None,
+                t,
+                Uplink {
+                    index: 1,
+                    bind: |_, _| Ok(()),
+                    tcp: |_, _, _| Ok(()),
+                },
+            );
+            assert_eq!(
+                client.quic().tuning.congestion_control,
+                congestion
+                    .unwrap_or_else(|| bifrost_storage::QuicTuning::default().congestion_control)
+            );
+        }
+    }
+}

@@ -141,6 +141,10 @@ def main():
                 cfg = copy.deepcopy(exits[b])
                 gateway(cfg)["detour"] = "entry"
                 cfg["outbounds"].append(dict(gateway(entries[a]), tag="entry"))
+                if b == "tuic":
+                    gateway(cfg)["congestion_control"] = "bbr"
+                if a == "tuic":
+                    cfg["outbounds"][-1]["congestion_control"] = "cubic"
                 (root / (name + ".json")).write_text(json.dumps(cfg))
                 run(root, 8888, "vpn", "import", name + ".json")
                 for test, args, field, expected in (
