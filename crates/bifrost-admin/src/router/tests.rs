@@ -833,6 +833,29 @@ async fn test_policy_devices_http_route_supports_desktop_origin_cors() {
     });
 
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let vpn = format!("http://{addr}{ADMIN_PATH_PREFIX}/api/vpn-client");
+    let options = client
+        .request(reqwest::Method::OPTIONS, &vpn)
+        .header("Origin", "tauri://localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        options.headers()["access-control-allow-origin"],
+        "tauri://localhost"
+    );
+    let get = client.get(&vpn).send().await.unwrap();
+    assert_eq!(get.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED);
+    let denied = client
+        .post(&vpn)
+        .header("Origin", "https://external.example")
+        .json(&serde_json::json!({"action":"state"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), reqwest::StatusCode::FORBIDDEN);
+    assert!(!denied.headers().contains_key("access-control-allow-origin"));
+
     let url = format!("http://{addr}{ADMIN_PATH_PREFIX}/api/policy/devices");
 
     let preflight = client
@@ -926,6 +949,12 @@ async fn test_policy_devices_allows_authenticated_remote_and_https_admin_only() 
             reply
         }
     };
+
+    // Even an authenticated gateway administrator cannot operate the local VPN client.
+    let denied = send(format!(
+        "POST /_bifrost/api/vpn-client HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: bifrost_admin_session={token}\r\nX-Bifrost-CSRF: {csrf}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{{}}"
+    ), remote, false).await;
+    assert!(denied.starts_with("HTTP/1.1 403"), "{denied}");
 
     // Unauthenticated remote request must still be rejected with 401.
     let unauth = send(

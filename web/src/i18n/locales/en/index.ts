@@ -17,6 +17,7 @@ import remoteInvoke from "./remoteInvoke";
 import shared from "./shared";
 import policy from "./policy";
 import toolbox from "./toolbox";
+import vpnClient from "./vpnClient";
 
 const messages = {
   common,
@@ -38,6 +39,7 @@ const messages = {
   shared,
   policy,
   toolbox,
+  vpnClient,
 };
 
 export default messages;

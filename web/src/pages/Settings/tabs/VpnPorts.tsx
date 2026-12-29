@@ -69,6 +69,7 @@ export default function VpnPorts({ onApplied }: { onApplied: () => void }) {
           <summary style={{ cursor: "pointer" }}>
             {t("settings.access.vpnClient")}
           </summary>
+          <Link to="/vpn-client">{t("toolbox.tool.vpnClient.title")}</Link>
           <Typography.Paragraph>{t("settings.access.vpnClientHint")}</Typography.Paragraph>
           <Typography.Text code copyable>
             bifrost vpn open

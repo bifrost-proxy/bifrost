@@ -413,6 +413,12 @@ async function mockRedesignApis(page: Page, options?: { syncEnabled?: boolean })
 test("6-tab sidebar, Toolbox hub with ion hover, Observe views, and slim 5-tab Settings", async ({
   page,
 }) => {
+  await page.addLocatorHandler(
+    page.getByRole("dialog").filter({ hasText: /Install Bifrost CA/ }),
+    async (dialog) => {
+      await dialog.getByRole("button", { name: "Not now" }).click();
+    },
+  );
   await mockRedesignApis(page, { syncEnabled: true });
   await page.setViewportSize({ width: 1400, height: 900 });
 
@@ -442,7 +448,7 @@ test("6-tab sidebar, Toolbox hub with ion hover, Observe views, and slim 5-tab S
   await expect(notifyBtn).toBeVisible();
   await expect(notifyBtn).toContainText("3");
 
-  // Toolbox groups and 8 cards
+  // Toolbox groups and 9 cards
   await expect(page.getByTestId("toolbox-group-proxy-debug")).toBeVisible();
   await expect(page.getByTestId("toolbox-group-remote-ai")).toBeVisible();
   for (const id of [
@@ -450,6 +456,7 @@ test("6-tab sidebar, Toolbox hub with ion hover, Observe views, and slim 5-tab S
     "scripts",
     "replay",
     "devtools",
+    "vpn-client",
     "policy",
     "remote-invoke",
     "automation",

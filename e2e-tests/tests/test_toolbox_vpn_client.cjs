@@ -1,0 +1,234 @@
+// Real embedded WebUI, personal store and CLI. Closed loopback gateway only.
+// Never authorize a system service or connect an actual adapter on the host.
+const { chromium, expect } = require("../../web/node_modules/@playwright/test");
+const { spawn, execFileSync } = require("node:child_process");
+const { once } = require("node:events");
+const fs = require("node:fs"),
+  net = require("node:net"),
+  path = require("node:path"),
+  assert = require("node:assert/strict");
+const { gzipSync } = require("node:zlib");
+const root = fs.mkdtempSync(path.resolve(".bifrost-e2e-toolbox-vpn-"));
+const exe = path.resolve(process.env.BIFROST_BIN || "target/debug/bifrost");
+const env = {
+  ...process.env,
+  BIFROST_DATA_DIR: root,
+  BIFROST_DISABLE_TRAY: "1",
+  BIFROST_SYSTEM_PROXY_DISABLE_LAUNCHD_INSTALL: "1",
+  BIFROST_SYSTEM_PROXY_DISABLE_LIFECYCLE_HELPER: "1",
+  BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT: "1",
+};
+const cli = (...args) =>
+  execFileSync(exe, ["vpn", ...args], {
+    env,
+    timeout: 20000,
+    encoding: "utf8",
+  });
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+async function main() {
+  let browser, child, page;
+  try {
+    const socket = net.createServer().listen(0, "127.0.0.1");
+    await once(socket, "listening");
+    const port = String(socket.address().port);
+    await new Promise((resolve) => socket.close(resolve));
+    const base = "http://127.0.0.1:" + port + "/_bifrost/";
+    child = spawn(
+      exe,
+      [
+        "-H",
+        "127.0.0.1",
+        "-p",
+        port,
+        "start",
+        "--access-mode",
+        "local_only",
+        "--no-system-proxy",
+        "--skip-cert-check",
+        "--no-intercept",
+      ],
+      { env, stdio: "ignore" },
+    );
+    for (let i = 0; i < 160; i++) {
+      if (child.exitCode !== null) throw Error("Core stopped");
+      if (
+        await fetch(base + "api/auth/status")
+          .then((r) => r.ok)
+          .catch(() => false)
+      )
+        break;
+      await wait(250);
+    }
+    assert.equal(
+      (await fetch(base + "api/config/vpn").then((r) => r.json())).mode,
+      null,
+    );
+    browser = await chromium.launch();
+    page = await browser.newPage({ viewport: { width: 1240, height: 850 } });
+    page.setDefaultTimeout(12000);
+    const id = (name) => page.getByTestId(name);
+    const errors = [];
+    page.on("pageerror", (err) => errors.push(err.message));
+    await page.addLocatorHandler(
+      page.getByRole("dialog").filter({ hasText: /Bifrost CA/ }),
+      async (dialog) => {
+        await dialog.getByRole("button", { name: /暂\s*不|Not now/ }).click();
+      },
+    );
+    await page.goto(base + "toolbox");
+    await id("toolbox-card-vpn-client").waitFor();
+    await expect(id("toolbox-card-policy")).toHaveAttribute(
+      "href",
+      /\/policy$/,
+    );
+    if (process.env.BIFROST_TOOLBOX_SHOTS) {
+      await id("toolbox-card-vpn-client").hover();
+      await wait(400);
+      await page.screenshot({
+        path: path.join(process.env.BIFROST_TOOLBOX_SHOTS, "toolbox.png"),
+      });
+    }
+    await id("toolbox-card-vpn-client").click();
+    await id("vpn-drop").waitFor();
+    await expect(page).toHaveURL(/\/vpn-client$/);
+    assert.equal(fs.existsSync(path.join(root, "vpn", "manager.json")), false);
+    const config = {
+      outbounds: [
+        {
+          type: "trojan",
+          tag: "gateway",
+          server: "127.0.0.1",
+          server_port: 1,
+          password: "fixture-only",
+          tls: { enabled: true, server_name: "localhost" },
+        },
+      ],
+    };
+    const raw = Buffer.from(JSON.stringify(config));
+    const bpf = Buffer.concat([
+      Buffer.from([3, 1]),
+      gzipSync(
+        Buffer.concat([
+          Buffer.from([
+            1,
+            88,
+            0,
+            0,
+            0,
+            0,
+            128 | (raw.length & 127),
+            raw.length >> 7,
+          ]),
+          raw,
+        ]),
+      ),
+    ]);
+    const upload = (buffer) =>
+      id("vpn-file").setInputFiles({
+        name: "studio.json",
+        mimeType: "application/json",
+        buffer,
+      });
+    await upload(Buffer.from("{}"));
+    await id("vpn-retry").waitFor();
+    assert.deepEqual(JSON.parse(cli("list")), []);
+    await upload(raw);
+    await id("vpn-save").waitFor();
+    await id("vpn-drop").evaluate((el, data) => {
+      const transfer = new DataTransfer();
+      transfer.items.add(new File([Uint8Array.from(data)], "studio.bpf"));
+      el.dispatchEvent(
+        new DragEvent("drop", {
+          dataTransfer: transfer,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    }, Array.from(bpf));
+    await id("vpn-name").fill("travel");
+    await id("vpn-retry").click();
+    await expect(id("vpn-profile")).toContainText("travel");
+    assert.deepEqual(
+      fs.readFileSync(path.join(root, "vpn", "profile-travel.bpf")),
+      bpf,
+    );
+    assert.deepEqual(
+      fs.readFileSync(path.join(root, "vpn", "profile-studio.bpf")),
+      raw,
+    );
+    await id("vpn-save").click();
+    await expect
+      .poll(() => JSON.parse(cli("state")).selection?.profile)
+      .toBe("travel");
+    cli("save", "studio", "--mode", "smart", "--direct", "192.0.2.0/24");
+    await expect(page.locator("#vpn-direct")).toHaveValue("192.0.2.0/24", {
+      timeout: 8000,
+    });
+    assert(!JSON.stringify(JSON.parse(cli("state"))).includes("fixture-only"));
+    await page.locator("#vpn-direct").fill("198.51.100.0/24");
+    await id("vpn-save").click();
+    await expect
+      .poll(() => JSON.parse(cli("state")).selection?.direct)
+      .toEqual(["198.51.100.0/24"]);
+    await page.reload();
+    await expect(page.locator("#vpn-direct")).toHaveValue("198.51.100.0/24", {
+      timeout: 12000,
+    });
+    await id("vpn-setup").click();
+    await page.locator(".ant-popconfirm:visible .ant-btn").first().click();
+    await page.locator(".ant-popconfirm:visible").waitFor({ state: "hidden" });
+    assert.equal(fs.existsSync(path.join(root, "vpn", "manager.json")), false);
+    await id("vpn-connect").click();
+    await page.locator(".ant-popconfirm:visible .ant-btn-primary").click();
+    await page.locator(".ant-popconfirm:visible").waitFor({ state: "hidden" });
+    await expect
+      .poll(() => Boolean(JSON.parse(cli("state")).error), { timeout: 16000 })
+      .toBe(true);
+    assert.equal(JSON.parse(cli("state")).running, false);
+    await id("vpn-connection-error").waitFor();
+    await id("vpn-remove").click();
+    await page.locator(".ant-popconfirm:visible .ant-btn-primary").click();
+    await page.locator(".ant-popconfirm:visible").waitFor({ state: "hidden" });
+    await expect(id("vpn-profile")).toContainText("travel");
+    await expect(id("vpn-connection-error")).toHaveCount(0);
+    const screenshots = process.env.BIFROST_TOOLBOX_SHOTS;
+    for (const [width, colorScheme] of [
+      [1240, "light"],
+      [390, "dark"],
+    ]) {
+      await page.emulateMedia({ colorScheme });
+      await page.setViewportSize({ width, height: 850 });
+      await wait(500);
+      assert(
+        await page.evaluate(
+          () => document.documentElement.scrollWidth <= innerWidth,
+        ),
+      );
+      if (screenshots)
+        await page.screenshot({
+          path: path.join(screenshots, "vpn-" + width + ".png"),
+        });
+    }
+    await id("toolbox-back-link").click();
+    await id("toolbox-card-vpn-client").waitFor();
+    await id("toolbox-card-policy").click();
+    await expect(page).toHaveURL(/\/policy$/);
+    assert.deepEqual(errors, []);
+    console.log(
+      "PASS regular proxy, separate Toolbox route, pick/drop, duplicate retry, CLI sync, save/reload, canceled setup, gateway failure, removal, light and dark/mobile",
+    );
+  } finally {
+    if (browser) await browser.close();
+    if (child && child.exitCode === null) {
+      child.kill("SIGTERM");
+      await Promise.race([once(child, "exit"), wait(4000)]);
+      if (child.exitCode === null && child.signalCode === null)
+        child.kill("SIGKILL");
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+main().catch((error) => {
+  console.error(error.stack);
+  process.exitCode = 1;
+});

@@ -17,6 +17,8 @@ const zhCN: Record<keyof typeof en, string> = {
   "tool.replay.description": "构造、调试、保存并批量重放 HTTP/HTTPS 请求。",
   "tool.devtools.title": "DevTools 开发工具",
   "tool.devtools.description": "远程检查页面 DOM、控制台、存储与桥接网络请求。",
+  "tool.vpnClient.title": "VPN 客户端",
+  "tool.vpnClient.description": "导入本机配置，选择路由模式，连接或切换 VPN。",
   "tool.policy.title": "VPN 路由策略",
   "tool.policy.description": "可视化编排路由规则、共享方案、出口与设备账号。",
   "tool.remoteInvoke.title": "远程调用 Remote Invoke",

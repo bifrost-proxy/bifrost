@@ -1,0 +1,310 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  Alert,
+  Badge,
+  Button,
+  Card,
+  Col,
+  Descriptions,
+  Empty,
+  Popconfirm,
+  Row,
+  Select,
+  Space,
+  Spin,
+  Typography,
+} from "antd";
+import { SafetyCertificateOutlined } from "@ant-design/icons";
+import ProfileImport from "./ProfileImport";
+import { post } from "../../api/client";
+import { useI18n } from "../../i18n";
+import { isDesktopShell } from "../../runtime";
+import Settings from "./Settings";
+import {
+  isLocal,
+  type ManagerState,
+  type Operation,
+  type Notice,
+} from "./model";
+
+export default function VpnClient() {
+  const { t } = useI18n();
+  if (!isDesktopShell() && !isLocal(location.hostname))
+    return (
+      <Alert
+        type="info"
+        showIcon
+        message={t("vpnClient.remote")}
+        data-testid="vpn-remote"
+      />
+    );
+  return <Manager />;
+}
+
+function Manager() {
+  const { t } = useI18n();
+  const [state, setState] = useState<ManagerState>();
+  const [unavailable, setUnavailable] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [selected, setSelected] = useState("");
+  const [notice, setNotice] = useState<Notice>();
+  const lock = useRef(false);
+  const revision = useRef(0);
+  const lastSelection = useRef<string | undefined>(undefined);
+
+  const refresh = useCallback(async (preferred?: string) => {
+    const request = ++revision.current;
+    try {
+      const next = await post<ManagerState>("/vpn-client", { action: "state" });
+      if (request !== revision.current) return;
+      const current = next.selection?.profile;
+      const changed = lastSelection.current !== current;
+      lastSelection.current = current;
+      setSelected((old) => {
+        if (next.running) return current || "";
+        if (preferred && next.profiles.some((p) => p.name === preferred))
+          return preferred;
+        if (!changed && next.profiles.some((p) => p.name === old)) return old;
+        return current || next.profiles[0]?.name || "";
+      });
+      setState(next);
+      setUnavailable(false);
+    } catch {
+      if (request === revision.current) setUnavailable(true);
+    }
+  }, []);
+  useEffect(() => {
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+    async function poll() {
+      if (!lock.current && !document.hidden) await refresh();
+      if (!stopped) timer = setTimeout(poll, 3000);
+    }
+    if (!unavailable) void poll();
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+      revision.current++;
+    };
+  }, [refresh, unavailable]);
+
+  const run = async (work: () => Promise<void>) => {
+    if (lock.current) return;
+    lock.current = true;
+    revision.current++;
+    setBusy(true);
+    setNotice(undefined);
+    try {
+      await work();
+    } finally {
+      lock.current = false;
+      setBusy(false);
+    }
+  };
+  const submit = (operation: Operation) =>
+    run(async () => {
+      const setup = operation.action === "setup";
+      try {
+        await post("/vpn-client", operation, {
+          timeout: setup ? 125000 : 15000,
+        });
+        if (setup || operation.action === "save")
+          setNotice({
+            type: "success",
+            message: t(setup ? "vpnClient.opened" : "vpnClient.saved"),
+          });
+      } catch {
+        setNotice({
+          type: "error",
+          message: t(setup ? "vpnClient.systemError" : "vpnClient.failed"),
+        });
+      }
+      await refresh();
+    });
+
+  if (unavailable)
+    return (
+      <Alert
+        type="warning"
+        showIcon
+        message={t("vpnClient.offline")}
+        action={
+          <Button onClick={() => setUnavailable(false)}>
+            {t("vpnClient.retry")}
+          </Button>
+        }
+      />
+    );
+  if (!state) return <Spin style={{ margin: 40 }} />;
+  const profile = state.profiles.find((p) => p.name === selected);
+  const active = state.status;
+  const connected = state.running && active?.state === "connected";
+  const status = !state.running
+    ? "vpnClient.disconnected"
+    : connected
+      ? "vpnClient.connected"
+      : active?.state === "reconnecting"
+        ? "vpnClient.reconnecting"
+        : "vpnClient.connecting";
+  return (
+    <div
+      style={{ width: "100%", maxWidth: 1080, margin: "0 auto" }}
+      data-testid="vpn-client-page"
+    >
+      <Typography.Title level={4} style={{ marginTop: 0 }}>
+        <SafetyCertificateOutlined /> {t("vpnClient.title")}
+      </Typography.Title>
+      <Typography.Paragraph type="secondary">
+        {t("vpnClient.subtitle")}
+      </Typography.Paragraph>
+      {notice && (
+        <Alert
+          style={{ marginBottom: 16 }}
+          showIcon
+          closable
+          afterClose={() => setNotice(undefined)}
+          type={notice.type}
+          message={notice.message}
+        />
+      )}
+      <Row gutter={[16, 16]}>
+        <Col xs={24} lg={14}>
+          <Space direction="vertical" size="middle" style={{ width: "100%" }}>
+            <ProfileImport
+              busy={busy}
+              running={state.running}
+              run={run}
+              refresh={refresh}
+              setNotice={setNotice}
+            />
+            <Card size="small" title={t("vpnClient.profiles")}>
+              {!profile ? (
+                <Empty
+                  image={Empty.PRESENTED_IMAGE_SIMPLE}
+                  description={t("vpnClient.empty")}
+                />
+              ) : (
+                <>
+                  <Select
+                    data-testid="vpn-profile"
+                    aria-label={t("vpnClient.profileLabel")}
+                    style={{ width: "100%", marginBottom: 16 }}
+                    value={selected}
+                    disabled={busy || state.running}
+                    onChange={setSelected}
+                    options={state.profiles.map((p) => ({
+                      value: p.name,
+                      label: p.name + " · " + (p.protocol || "WireGuard"),
+                    }))}
+                  />
+                  {!state.running ? (
+                    <Settings
+                      key={JSON.stringify([profile.name, profile.settings])}
+                      profile={profile}
+                      disabled={busy}
+                      submit={submit}
+                    />
+                  ) : (
+                    <Space wrap>
+                      <Button
+                        disabled={busy}
+                        onClick={() => submit({ action: "reconnect" })}
+                      >
+                        {t("vpnClient.reconnect")}
+                      </Button>
+                      <Button
+                        danger
+                        disabled={busy}
+                        onClick={() => submit({ action: "disconnect" })}
+                      >
+                        {t("vpnClient.disconnect")}
+                      </Button>
+                      {state.profiles
+                        .filter((p) => p.name !== selected)
+                        .map((p) => (
+                          <Popconfirm
+                            key={p.name}
+                            title={t("vpnClient.switchAsk", { name: p.name })}
+                            onConfirm={() =>
+                              submit({ action: "switch", name: p.name })
+                            }
+                          >
+                            <Button disabled={busy}>
+                              {t("vpnClient.switch")} · {p.name}
+                            </Button>
+                          </Popconfirm>
+                        ))}
+                    </Space>
+                  )}
+                </>
+              )}
+            </Card>
+          </Space>
+        </Col>
+        <Col xs={24} lg={10}>
+          <Space direction="vertical" size="middle" style={{ width: "100%" }}>
+            <Card
+              size="small"
+              title={t("vpnClient.status")}
+              extra={
+                <Badge
+                  status={
+                    connected
+                      ? "success"
+                      : state.running
+                        ? "processing"
+                        : "default"
+                  }
+                  text={t(status)}
+                />
+              }
+            >
+              <Descriptions column={1} size="small">
+                <Descriptions.Item label={t("vpnClient.protocol")}>
+                  {profile?.protocol || (profile?.private ? "WireGuard" : "—")}
+                </Descriptions.Item>
+                <Descriptions.Item label={t("vpnClient.adapter")}>
+                  {active?.interface || "—"}
+                </Descriptions.Item>
+                <Descriptions.Item label={t("vpnClient.address")}>
+                  {active?.ip || "—"}
+                </Descriptions.Item>
+              </Descriptions>
+              {state.error && state.selection?.profile === selected && (
+                <Alert
+                  type="error"
+                  showIcon
+                  data-testid="vpn-connection-error"
+                  message={
+                    state.error ===
+                    "Gateway preflight failed before route installation"
+                      ? t("vpnClient.gatewayError")
+                      : state.error
+                  }
+                  style={{ marginTop: 12 }}
+                />
+              )}
+            </Card>
+            <Card size="small" title={t("vpnClient.service")}>
+              <Typography.Paragraph type="secondary">
+                {t("vpnClient.serviceHelp")}
+              </Typography.Paragraph>
+              <Popconfirm
+                title={t("vpnClient.setupAsk")}
+                onConfirm={() => submit({ action: "setup" })}
+                disabled={busy || state.running}
+              >
+                <Button
+                  disabled={busy || state.running}
+                  data-testid="vpn-setup"
+                >
+                  {t("vpnClient.open")}
+                </Button>
+              </Popconfirm>
+            </Card>
+          </Space>
+        </Col>
+      </Row>
+    </div>
+  );
+}

@@ -7,6 +7,7 @@ export type ToolboxToolId =
   | "scripts"
   | "replay"
   | "devtools"
+  | "vpn-client"
   | "policy"
   | "remote-invoke"
   | "automation"
@@ -35,6 +36,7 @@ export const TOOLBOX_ROUTE_PREFIXES = [
   "/scripts",
   "/replay",
   "/devtools",
+  "/vpn-client",
   "/policy",
   "/remote-invoke",
   "/automation",
@@ -84,6 +86,14 @@ export const TOOLBOX_GROUPS: ToolboxGroup[] = [
         descriptionKey: "toolbox.tool.devtools.description",
         tag: "DOM",
         accent: "blue",
+      },
+      {
+        id: "vpn-client",
+        to: "/vpn-client",
+        titleKey: "toolbox.tool.vpnClient.title",
+        descriptionKey: "toolbox.tool.vpnClient.description",
+        tag: "TUN",
+        accent: "teal",
       },
       {
         id: "policy",
