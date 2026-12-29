@@ -618,6 +618,8 @@ async fn quic_upstream_hysteria2_and_tuic_tcp_udp_and_negative_cases() {
         .await
         .unwrap();
 
+        let hy_endpoint = listeners.quic[0].endpoint.clone();
+        let tuic_endpoint = listeners.quic[1].endpoint.clone();
         let hy_addr = listeners.quic[0].endpoint.local_addr().unwrap();
         let hy_ca = listeners.quic[0].identity.ca.certificate_pem().to_owned();
         let tuic_addr = listeners.quic[1].endpoint.local_addr().unwrap();
@@ -721,29 +723,59 @@ async fn quic_upstream_hysteria2_and_tuic_tcp_udp_and_negative_cases() {
             }
         }
 
-        // 2. UDP echo over HY2 (native), TUIC (native datagram), and TUIC (reliable quic uni-stream)
-        for spec in [&hy_spec, &tuic_spec, &tuic_quic_udp] {
-            let (tx_in, rx_in) = tokio::sync::mpsc::channel(4);
-            let (tx_out, mut rx_out) = tokio::sync::mpsc::channel(4);
-            let flow = UdpFlow {
-                rx: rx_in,
-                downstream: Downstream::Encrypted(tx_out, None),
-            };
-            let s = spec.clone();
-            let assoc = tokio::spawn(async move {
-                quic_client::associate_udp(&s, "127.0.0.1", udp_port, flow, None).await
-            });
-            tx_in
-                .send(b"udp-echo-quic-upstream".to_vec())
-                .await
-                .unwrap();
-            let (_from, reply) = timeout(Duration::from_secs(4), rx_out.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(reply, b"udp-echo-quic-upstream");
-            drop(tx_in);
-            let _ = timeout(Duration::from_secs(2), assoc).await;
+        // Keep six associations live on the original TCP connection. In mixed
+        // mode both kinds of TUIC replies must reach the right receiver.
+        for (endpoint, modes, cold_start) in [
+            (&hy_endpoint, [&hy_spec, &hy_spec], false),
+            (&tuic_endpoint, [&tuic_spec, &tuic_spec], false),
+            (&tuic_endpoint, [&tuic_quic_udp, &tuic_quic_udp], false),
+            (&tuic_endpoint, [&tuic_spec, &tuic_quic_udp], true),
+        ] {
+            if cold_start {
+                quic_client::clear_pool().await;
+            }
+            let mut flows = Vec::new();
+            for i in 0..6 {
+                let (tx, rx) = tokio::sync::mpsc::channel(4);
+                let (replies, received) = tokio::sync::mpsc::channel(4);
+                let flow = UdpFlow {
+                    rx,
+                    downstream: Downstream::Encrypted(replies, None),
+                };
+                let spec = modes[i % 2].clone();
+                let task = tokio::spawn(async move {
+                    quic_client::associate_udp(&spec, "127.0.0.1", udp_port, flow, None).await
+                });
+                flows.push((tx, received, task));
+            }
+            for size in [64, 3000, 128] {
+                for (i, (tx, _, _)) in flows.iter().enumerate() {
+                    tx.send(vec![i as u8; size]).await.unwrap();
+                }
+                for (i, (_, received, _)) in flows.iter_mut().enumerate() {
+                    let (_, reply) = timeout(Duration::from_secs(3), received.recv())
+                        .await
+                        .expect("missing pooled UDP reply")
+                        .unwrap();
+                    assert_eq!(reply, vec![i as u8; size]);
+                }
+            }
+            assert_eq!(
+                endpoint.stats().accepted_handshakes,
+                1 + u64::from(cold_start)
+            );
+            if cold_start {
+                quic_client::clear_pool().await;
+            }
+            for (tx, _, task) in flows {
+                if cold_start {
+                    task.await.unwrap().unwrap();
+                    drop(tx);
+                } else {
+                    drop(tx);
+                    task.await.unwrap().unwrap();
+                }
+            }
         }
 
         // 3. Negative cases: wrong password (HY2 rejected immediately), wrong SNI rejected by TLS,
@@ -868,8 +900,13 @@ async fn quic_upstream_hysteria2_and_tuic_tcp_udp_and_negative_cases() {
             .unwrap()
             .unwrap();
         assert_eq!(ureply, b"via-rule-udp");
+        hy_endpoint.close(1u32.into(), b"test upstream failure");
+        assert!(timeout(Duration::from_secs(2), ujob)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err());
         drop(utx);
-        let _ = timeout(Duration::from_secs(2), ujob).await;
         std::env::remove_var("BIFROST_PROXY_HYTEST_ENDPOINT");
         std::env::remove_var("BIFROST_PROXY_HYTEST_PASSWORD");
         std::env::remove_var("BIFROST_PROXY_HYTEST_CA_CERT");

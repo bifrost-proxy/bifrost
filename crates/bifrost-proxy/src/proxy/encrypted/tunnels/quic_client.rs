@@ -5,6 +5,8 @@
 //! credential_fingerprint, ca_fingerprint, tuning_fingerprint)` so changing credentials,
 //! TLS roots, or transport config immediately stops reusing old connections.
 
+mod udp;
+
 use super::{packet, quic::transport as quic_transport, HANDSHAKE};
 use crate::proxy::encrypted::{target as parse_target, UdpFlow};
 use crate::UpstreamFeedback;
@@ -19,10 +21,7 @@ use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     pin::Pin,
-    sync::{
-        atomic::{AtomicU32, Ordering},
-        Arc, LazyLock,
-    },
+    sync::{Arc, LazyLock, OnceLock},
     task::{Context, Poll},
     time::{Duration, Instant},
 };
@@ -162,7 +161,7 @@ struct PooledConnection {
     connection: Connection,
     _h3: Option<H3ClientKeepalive>,
     last_used: Mutex<Instant>,
-    next_assoc: AtomicU32,
+    udp: OnceLock<udp::Dispatcher>,
 }
 
 impl PooledConnection {
@@ -176,10 +175,6 @@ impl PooledConnection {
 
     async fn touch(&self) {
         *self.last_used.lock().await = Instant::now();
-    }
-
-    fn next_assoc_id(&self) -> u32 {
-        self.next_assoc.fetch_add(1, Ordering::Relaxed).max(1)
     }
 }
 
@@ -396,7 +391,7 @@ async fn dial_fresh(spec: &QuicUpstreamSpec) -> Result<Arc<PooledConnection>> {
         connection,
         _h3: h3,
         last_used: Mutex::new(Instant::now()),
-        next_assoc: AtomicU32::new(1),
+        udp: OnceLock::new(),
     }))
 }
 
@@ -427,7 +422,9 @@ async fn acquire_connection(
             }
             entry.conn = None;
             if let Some(notify) = entry.connecting.as_ref() {
-                Some(Arc::clone(notify))
+                // Subscribe while holding the pool lock so simultaneous UDP
+                // registrations cannot miss completion of the first dial.
+                Some(Arc::clone(notify).notified_owned())
             } else {
                 if let Some(until) = entry.backoff_until {
                     if Instant::now() < until {
@@ -442,8 +439,8 @@ async fn acquire_connection(
             }
         };
 
-        if let Some(notify) = waiter {
-            notify.notified().await;
+        if let Some(notified) = waiter {
+            notified.await;
             continue;
         }
 
@@ -576,20 +573,37 @@ pub(crate) async fn associate_udp(
 ) -> Result<()> {
     let dest = parse_target(host, port)
         .map_err(|e| BifrostError::Parse(format!("Invalid UDP target {host}:{port}: {e}")))?;
-    let pooled = acquire_connection(spec, feedback).await?;
-    let conn = pooled.connection.clone();
     let hy = matches!(spec.protocol, QuicUpstreamProtocol::Hysteria2);
     let reliable = !hy && matches!(spec.udp_relay_mode, TuicUdpRelayMode::Quic);
-    let assoc_id = pooled.next_assoc_id();
+    let (pooled, mut assoc) = loop {
+        let pooled = acquire_connection(spec, feedback).await?;
+        let dispatcher = pooled
+            .udp
+            .get_or_init(|| udp::Dispatcher::new(pooled.connection.clone(), hy));
+        if let Some(assoc) = dispatcher.register(reliable) {
+            break (pooled, assoc);
+        }
+        // Wire IDs are exhausted. Existing flows retain their Arc and reader.
+        invalidate_connection(spec, &pooled).await;
+    };
+    let conn = &pooled.connection;
+    let assoc_id = assoc.id;
     let mut seq = 0u16;
-    let mut reassembly = packet::Reassembly::default();
-    let mut uni_tasks = tokio::task::JoinSet::new();
 
-    let result: Result<()> = loop {
+    loop {
         tokio::select! {
-            _ = conn.closed() => {
+            error = conn.closed() => {
                 invalidate_connection(spec, &pooled).await;
-                break Ok(());
+                match error {
+                    quinn::ConnectionError::LocallyClosed => break Ok(()),
+                    quinn::ConnectionError::ApplicationClosed(ref close) if close.error_code == 0u32.into() => break Ok(()),
+                    _ => {
+                        if let Some(fb) = feedback {
+                            fb.failed();
+                        }
+                        break Err(BifrostError::Network(format!("QUIC UDP connection closed: {error}")));
+                    }
+                }
             }
             maybe_pkt = flow.rx.recv() => {
                 let Some(payload) = maybe_pkt else {
@@ -642,61 +656,16 @@ pub(crate) async fn associate_udp(
                     pooled.touch().await;
                 }
             }
-            incoming = conn.read_datagram(), if !reliable => {
-                match incoming {
-                    Ok(datagram) => {
-                        if let Ok(packet::Event::Packet(id, (from, data))) =
-                            reassembly.parse(&datagram, hy).await
-                        {
-                            if id == assoc_id {
-                                flow.reply(&from, &dest, &data).await?;
-                                pooled.touch().await;
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        invalidate_connection(spec, &pooled).await;
-                        break Err(BifrostError::Network(format!("QUIC UDP datagram read failed: {e}")));
-                    }
-                }
-            }
-            incoming_uni = conn.accept_uni(), if reliable && uni_tasks.len() < 32 => {
-                match incoming_uni {
-                    Ok(mut stream) => {
-                        uni_tasks.spawn(async move {
-                            timeout(HANDSHAKE, stream.read_to_end(MAX_TUIC_FRAME)).await
-                        });
-                    }
-                    Err(e) => {
-                        invalidate_connection(spec, &pooled).await;
-                        break Err(BifrostError::Network(format!("TUIC reliable UDP accept_uni failed: {e}")));
-                    }
-                }
-            }
-            Some(done) = uni_tasks.join_next(), if reliable => {
-                if let Ok(Ok(Ok(raw))) = done {
-                    if let Ok(packet::Event::Packet(id, (from, data))) =
-                        reassembly.parse(&raw, false).await
-                    {
-                        if id == (assoc_id & 0xffff) {
-                            flow.reply(&from, &dest, &data).await?;
-                            pooled.touch().await;
-                        }
-                    }
-                }
+            reply = assoc.replies.recv() => {
+                let Some((from, data)) = reply else { break Ok(()) };
+                flow.reply(&from, &dest, &data).await?;
+                pooled.touch().await;
             }
             _ = tokio::time::sleep(POOL_IDLE_TIMEOUT) => {
                 break Ok(());
             }
         }
-    };
-
-    if result.is_err() {
-        if let Some(fb) = feedback {
-            fb.failed();
-        }
     }
-    result
 }
 
 #[cfg(test)]

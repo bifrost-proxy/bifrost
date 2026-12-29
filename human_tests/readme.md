@@ -195,6 +195,7 @@
 | [proxy-performance-stress-test.md](./proxy-performance-stress-test.md) | 代理性能压力测试方案 | 15 | 压测方案覆盖代理转发、流量录制、转发策略和 macOS 应用识别四类性能目标，验证测试方法、采集器职责、评估阈值、分析路径、持续提升闭环、功能不变门禁、启动保护、既有代理隔离、binary fast path monitor 残留回归、10 万条流量存储读写、列表、批量详情、URL 搜索、response body 搜索压测、response body 搜索 ASCII fast path 与 BodyStore 文件读取优化，以及现有 loadtest 脚本语法和后续 `scripts/perf/` 报告结构 |
 | [listener-routing.md](./listener-routing.md) | 监听端口与选择节点 | 6 | 环境配置、主机改写与选择组、HTTPS 流量归属、临时端口进程识别、发布后的首次请求 |
 | [https-upstream-proxy.md](./https-upstream-proxy.md) | HTTPS 上游和管理入口 | 7 | 上游认证、证书指纹、WebUI 根证书下载、CLI 导出及重启验证 |
+| [quic-udp-dispatch.md](./quic-udp-dispatch.md) | Pooled QUIC UDP replies | 3 | Concurrent flows, TCP coexistence and link recovery |
 | [quic-tuning.md](./quic-tuning.md) | Hysteria 2 and TUIC transport settings | 3 | Live updates, conflicts, port changes and persistence |
 | [quic-health.md](./quic-health.md) | HTTP/3 页面和 QUIC 本机诊断 | 5 | 公开页面与鉴权边界、诊断分层、浏览器状态、真实 TCP/UDP、受控断线和重连 |
 | [vpn-inspection.md](./vpn-inspection.md) | Managed VPN listeners and HTTP inspection | 6 | HTTPS authentication, live ports, HTTP/1.1, HTTP/2, native HTTP/3, rule parity and verified downloads |
