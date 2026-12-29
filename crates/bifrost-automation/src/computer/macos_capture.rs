@@ -514,11 +514,12 @@ pub(crate) fn is_window_blocked(cfg: &ComputerUseConfig, w: &WindowSummary) -> b
     if enforce_app_policy(&blocked_only, Some(&w.app), w.bundle_id.as_deref()).is_err() {
         return true;
     }
-    crate::policy::enforce_window_privacy_policy(
+    crate::policy::enforce_window_privacy_policy_with_hint(
         &blocked_only,
         Some(&w.app),
         w.bundle_id.as_deref(),
         Some(&w.title),
+        w.is_private_browser,
     )
     .is_err()
 }
@@ -750,8 +751,10 @@ fn list_cg_windows_with_opts(opts: u32) -> Result<Vec<WindowSummary>> {
             width,
             height,
             minimized: None,
+            is_private_browser: None,
         });
     }
+    crate::computer::macos_privacy::detect_macos_private_browser_windows(&mut windows);
     Ok(windows)
 }
 
@@ -836,6 +839,7 @@ pub(crate) fn build_minimized_window_summary(
         width: b.width,
         height: b.height,
         minimized: Some(true),
+        is_private_browser: None,
     }
 }
 

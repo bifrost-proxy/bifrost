@@ -466,7 +466,8 @@ async fn extension_bridge_client_errors_and_status_branches() {
 
     // Branch B: extracted + registered, not connected
     extract_bifrost_extension(status_dir.path()).unwrap();
-    install_bifrost_native_host_in(status_dir.path(), Path::new("/bin/echo"), &host_dirs).unwrap();
+    let fake_bin = status_dir.path().join("bifrost");
+    install_bifrost_native_host_in(status_dir.path(), &fake_bin, &host_dirs).unwrap();
     let st_ready_to_load =
         probe_extension_bridge_status_with_dirs(status_dir.path(), &host_dirs).await;
     assert!(st_ready_to_load.bifrost_extension_extracted);

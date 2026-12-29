@@ -62,6 +62,7 @@ fn mk_win(
         width: w,
         height: h,
         minimized,
+        is_private_browser: None,
     }
 }
 
@@ -1173,7 +1174,7 @@ fn d8_host_launcher_detects_shims_and_probes_minimal_env() {
         let real_dir = dir.path().join("real-bin");
         std::fs::create_dir_all(&real_dir).unwrap();
         let real_bin = real_dir.join("bifrost");
-        std::fs::write(&real_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(&real_bin, "#!/bin/sh\necho \"bifrost 0.0.229\"\nexit 0\n").unwrap();
         std::fs::set_permissions(&real_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         // Symlink pointing to real_bin resolves to canonical path.
@@ -2088,7 +2089,7 @@ fn d8_and_d10_launcher_and_minimized_helpers_cover_remaining_branches() {
     {
         use std::os::unix::fs::PermissionsExt;
         let good = dir.path().join("good-bifrost");
-        std::fs::write(&good, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(&good, "#!/bin/sh\necho \"bifrost 0.0.229\"\nexit 0\n").unwrap();
         std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o755)).unwrap();
         let non_exec = dir.path().join("non-exec-bifrost");
         std::fs::write(&non_exec, "not executable").unwrap();

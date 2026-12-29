@@ -14,6 +14,8 @@ pub mod rate_limit;
 pub mod repl;
 #[cfg(test)]
 mod v226_fixes_tests;
+#[cfg(test)]
+mod v229_fixes_tests;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

@@ -521,13 +521,46 @@ pub fn is_private_browser_window_title(title: &str) -> bool {
         || t.contains("私密瀏覽")
 }
 
+/// Returns `true` when the given window belongs to a web browser in private/incognito mode,
+/// combining title heuristics with optional OS-level private-mode hints (argv / AX chrome).
+pub fn is_private_browser_window_with_hint(
+    app: Option<&str>,
+    bundle_id: Option<&str>,
+    title: Option<&str>,
+    is_private_hint: Option<bool>,
+) -> bool {
+    is_browser_app(app, bundle_id)
+        && (is_private_hint == Some(true) || title.is_some_and(is_private_browser_window_title))
+}
+
 /// Returns `true` when the given window belongs to a web browser in private/incognito mode.
 pub fn is_private_browser_window(
     app: Option<&str>,
     bundle_id: Option<&str>,
     title: Option<&str>,
 ) -> bool {
-    is_browser_app(app, bundle_id) && title.is_some_and(is_private_browser_window_title)
+    is_private_browser_window_with_hint(app, bundle_id, title, None)
+}
+
+/// Blocks interaction or capture on private/incognito browser windows when
+/// `ComputerUseConfig::block_private_browser_windows` is enabled, honoring OS-level
+/// private-window hints when a navigated tab title omits `"Incognito"` / `"InPrivate"` / `"无痕"`.
+pub fn enforce_window_privacy_policy_with_hint(
+    cfg: &ComputerUseConfig,
+    app: Option<&str>,
+    bundle_id: Option<&str>,
+    title: Option<&str>,
+    is_private_hint: Option<bool>,
+) -> Result<()> {
+    if cfg.block_private_browser_windows
+        && is_private_browser_window_with_hint(app, bundle_id, title, is_private_hint)
+    {
+        let label = app.or(bundle_id).unwrap_or("browser");
+        return Err(AutomationError::PolicyDenied(format!(
+            "private/incognito browser window for '{label}' is blocked by local computer_use.block_private_browser_windows policy"
+        )));
+    }
+    Ok(())
 }
 
 /// Blocks interaction or capture on private/incognito browser windows when
@@ -538,13 +571,7 @@ pub fn enforce_window_privacy_policy(
     bundle_id: Option<&str>,
     title: Option<&str>,
 ) -> Result<()> {
-    if cfg.block_private_browser_windows && is_private_browser_window(app, bundle_id, title) {
-        let label = app.or(bundle_id).unwrap_or("browser");
-        return Err(AutomationError::PolicyDenied(format!(
-            "private/incognito browser window for '{label}' is blocked by local computer_use.block_private_browser_windows policy"
-        )));
-    }
-    Ok(())
+    enforce_window_privacy_policy_with_hint(cfg, app, bundle_id, title, None)
 }
 
 /// Evaluates whether navigating or interacting with `target_url` is permitted by

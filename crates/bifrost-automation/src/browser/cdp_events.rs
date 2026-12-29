@@ -67,11 +67,18 @@ pub(crate) struct CdpEventStore {
     pub(crate) load_event_seq: u64,
     pub(crate) page_load_seq: u64,
     pub(crate) target_crashed: bool,
+    pub(crate) target_closed: bool,
     pub(crate) target_crash_reason: Option<String>,
+    pub(crate) reloaded_after_crash_seq: u64,
     pub(crate) network_tx: Option<tokio::sync::broadcast::Sender<NetworkResponseEvent>>,
 }
 
 impl CdpEventStore {
+    pub(crate) fn clear_target_crashed(&mut self) {
+        self.target_crashed = false;
+        self.target_crash_reason = None;
+    }
+
     pub(crate) fn record(&mut self, method: &str, params: &Value) {
         match method {
             "Runtime.consoleAPICalled" => {
@@ -328,6 +335,11 @@ impl CdpEventStore {
                 };
                 self.target_crash_reason = Some(reason);
             }
+            "Inspector.targetReloadedAfterCrash" => {
+                self.target_crashed = false;
+                self.target_crash_reason = None;
+                self.reloaded_after_crash_seq = self.reloaded_after_crash_seq.saturating_add(1);
+            }
             "Inspector.detached" => {
                 let reason = params
                     .get("reason")
@@ -336,6 +348,9 @@ impl CdpEventStore {
                 let lower = reason.to_ascii_lowercase();
                 if lower.contains("crash") || lower.contains("target_closed") {
                     self.target_crashed = true;
+                    if lower.contains("target_closed") {
+                        self.target_closed = true;
+                    }
                     self.target_crash_reason = Some(format!("target crashed ({reason})"));
                 }
             }

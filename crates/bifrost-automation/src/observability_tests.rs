@@ -79,6 +79,7 @@ impl ComputerBackend for ObsMockComputer {
             width: 800.0,
             height: 600.0,
             minimized: None,
+            is_private_browser: None,
         }])
     }
     fn list_displays(&self) -> Result<Vec<DisplayBounds>> {

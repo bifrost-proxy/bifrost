@@ -257,6 +257,7 @@ mod tests {
             width: 100.,
             height: 90.,
             minimized: None,
+            is_private_browser: None,
         };
         let windows = [
             WindowSummary {

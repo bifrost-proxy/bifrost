@@ -27,15 +27,15 @@ fi
 require_command cargo-udeps
 require_command rustup
 
-if ! rustup toolchain list | grep -q '^nightly'; then
-  echo "error: rust nightly toolchain is required for cargo-udeps" >&2
-  echo "hint: rustup toolchain install nightly --profile minimal" >&2
+toolchain="${CARGO_UDEPS_TOOLCHAIN:-nightly}"
+if ! nightly_rustc="$(rustup which --toolchain "$toolchain" rustc)"; then
+  echo "error: Rust $toolchain is required for cargo-udeps" >&2
+  echo "hint: rustup toolchain install $toolchain --profile minimal" >&2
   exit 1
 fi
 
 echo "==> Checking unused Rust dependencies with cargo-udeps"
-nightly_rustc="$(rustup which --toolchain nightly rustc)"
-RUSTUP_TOOLCHAIN=nightly \
+RUSTUP_TOOLCHAIN="$toolchain" \
   RUSTC="$nightly_rustc" \
   SKIP_FRONTEND_BUILD=1 \
   CARGO_BUILD_JOBS="${CARGO_UDEPS_JOBS:-2}" \

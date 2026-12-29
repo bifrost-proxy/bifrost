@@ -60,6 +60,7 @@ impl ComputerBackend for ReplMockComputerBackend {
             width: 800.0,
             height: 600.0,
             minimized: None,
+            is_private_browser: None,
         }])
     }
 

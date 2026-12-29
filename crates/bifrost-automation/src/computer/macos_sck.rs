@@ -2036,6 +2036,7 @@ mod tests {
                 width: 400.0,
                 height: 300.0,
                 minimized: None,
+                is_private_browser: None,
             },
             WindowSummary {
                 id: 202,
@@ -2048,6 +2049,7 @@ mod tests {
                 width: 200.0,
                 height: 200.0,
                 minimized: None,
+                is_private_browser: None,
             },
         ];
         assert_eq!(

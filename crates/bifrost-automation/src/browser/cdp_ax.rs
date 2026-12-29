@@ -98,6 +98,48 @@ pub fn is_password_ax_node(node: &Value, role: &str, subrole: Option<&str>) -> b
         || subrole.is_some_and(|s| s.eq_ignore_ascii_case("AXSecureTextField"))
 }
 
+fn is_text_input_ax_role(role: &str) -> bool {
+    matches!(
+        role.to_ascii_lowercase().as_str(),
+        "textbox" | "searchbox" | "input" | "textarea" | "password" | "axsecuretextfield"
+    )
+}
+
+/// Returns `true` when an editable text field value consists exclusively of Unicode
+/// password mask bullets (`•`, `●`, `∗`, `⦁`), as exposed by Chromium/Edge AX trees
+/// for `<input type="password">` nodes that omit `protected` / `inputType`.
+pub fn is_masked_password_value(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .chars()
+            .all(|c| matches!(c, '\u{2022}' | '\u{25CF}' | '\u{2217}' | '\u{2981}'))
+}
+
+fn is_effective_password_ax_node(
+    node: &Value,
+    role: &str,
+    subrole: Option<&str>,
+    password_backend_ids: &HashSet<i64>,
+) -> bool {
+    if is_password_ax_node(node, role, subrole) {
+        return true;
+    }
+    if node
+        .get("backendDOMNodeId")
+        .and_then(Value::as_i64)
+        .is_some_and(|id| password_backend_ids.contains(&id))
+    {
+        return true;
+    }
+    let editable_text = is_text_input_ax_role(role)
+        || ax_prop_bool(node, "editable")
+        || ax_prop_str(node, "editable").is_some();
+    editable_text
+        && ax_value_str(node, "value")
+            .as_deref()
+            .is_some_and(is_masked_password_value)
+}
+
 fn has_password_ancestor(
     node_id: &str,
     parent_by_id: &HashMap<&str, &str>,
@@ -299,6 +341,17 @@ pub fn parse_cdp_ax_nodes_with_stats(
     max_nodes: usize,
     start_index: usize,
 ) -> (Vec<AxElement>, usize) {
+    let empty = HashSet::new();
+    parse_cdp_ax_nodes_with_password_ids(nodes, frame_id, max_nodes, start_index, &empty)
+}
+
+pub fn parse_cdp_ax_nodes_with_password_ids(
+    nodes: &[Value],
+    frame_id: Option<&str>,
+    max_nodes: usize,
+    start_index: usize,
+    password_backend_ids: &HashSet<i64>,
+) -> (Vec<AxElement>, usize) {
     let mut depth_by_id: HashMap<String, usize> = HashMap::new();
     let mut parent_by_id: HashMap<&str, &str> = HashMap::new();
     let mut node_by_id: HashMap<&str, &Value> = HashMap::with_capacity(nodes.len());
@@ -318,7 +371,12 @@ pub fn parse_cdp_ax_nodes_with_stats(
         let pre_role = ax_value_str(node, "role").unwrap_or_else(|| "generic".to_string());
         let pre_subrole =
             ax_prop_str(node, "roledescription").or_else(|| ax_value_str(node, "subrole"));
-        if is_password_ax_node(node, &pre_role, pre_subrole.as_deref()) {
+        if is_effective_password_ax_node(
+            node,
+            &pre_role,
+            pre_subrole.as_deref(),
+            password_backend_ids,
+        ) {
             password_node_ids.insert(node_id);
         }
         if let Some(pid) = node.get("parentId").and_then(Value::as_str) {
@@ -358,7 +416,7 @@ pub fn parse_cdp_ax_nodes_with_stats(
         let subrole =
             ax_prop_str(node, "roledescription").or_else(|| ax_value_str(node, "subrole"));
         let is_password = password_node_ids.contains(node_id)
-            || is_password_ax_node(node, &role, subrole.as_deref());
+            || is_effective_password_ax_node(node, &role, subrole.as_deref(), password_backend_ids);
         // Suppress bullet-mask StaticText children inside password inputs so masked character
         // counts (e.g. "••••••••") never leak alongside the redacted parent textbox.
         if role == "StaticText" && has_password_ancestor(node_id, &parent_by_id, &password_node_ids)
@@ -443,6 +501,7 @@ pub struct DomSnapshotBounds {
     pub child_frame_ids: Vec<String>,
     pub bounds_by_backend_id: HashMap<i64, AxRect>,
     pub frame_origins_by_id: HashMap<String, (f64, f64)>,
+    pub password_backend_ids: HashSet<i64>,
 }
 
 fn resolve_snapshot_string<'a>(strings: &'a [Value], value: Option<&'a Value>) -> Option<&'a str> {
@@ -570,6 +629,7 @@ pub fn parse_dom_snapshot_bounds(snapshot: &Value) -> Option<DomSnapshotBounds> 
     }
     let mut bounds_by_backend_id = HashMap::new();
     let mut frame_origins_by_id = HashMap::new();
+    let mut password_backend_ids = HashSet::new();
 
     for (doc_idx, doc) in documents.iter().enumerate() {
         if let Some(fid) = resolve_snapshot_string(strings, doc.get("frameId")) {
@@ -587,6 +647,37 @@ pub fn parse_dom_snapshot_bounds(snapshot: &Value) -> Option<DomSnapshotBounds> 
         else {
             continue;
         };
+        if let (Some(node_names), Some(attrs_arr)) = (
+            doc.pointer("/nodes/nodeName").and_then(Value::as_array),
+            doc.pointer("/nodes/attributes").and_then(Value::as_array),
+        ) {
+            for (node_idx, name_val) in node_names.iter().enumerate() {
+                let Some(tag) = resolve_snapshot_string(strings, Some(name_val)) else {
+                    continue;
+                };
+                if !tag.eq_ignore_ascii_case("input") {
+                    continue;
+                }
+                let Some(attrs) = attrs_arr.get(node_idx).and_then(Value::as_array) else {
+                    continue;
+                };
+                let is_pw = attrs.chunks_exact(2).any(|pair| {
+                    resolve_snapshot_string(strings, Some(&pair[0]))
+                        .is_some_and(|k| k.eq_ignore_ascii_case("type"))
+                        && resolve_snapshot_string(strings, Some(&pair[1]))
+                            .is_some_and(|v| v.eq_ignore_ascii_case("password"))
+                });
+                if is_pw {
+                    if let Some(backend_id) = backend_ids
+                        .get(node_idx)
+                        .and_then(Value::as_i64)
+                        .filter(|id| *id > 0)
+                    {
+                        password_backend_ids.insert(backend_id);
+                    }
+                }
+            }
+        }
         let (ox, oy) = doc_origins[doc_idx];
         let (sx, sy) = scroll_offsets[doc_idx];
         if let (Some(node_indices), Some(bounds_arr)) = (
@@ -622,6 +713,7 @@ pub fn parse_dom_snapshot_bounds(snapshot: &Value) -> Option<DomSnapshotBounds> 
         child_frame_ids,
         bounds_by_backend_id,
         frame_origins_by_id,
+        password_backend_ids,
     })
 }
 
