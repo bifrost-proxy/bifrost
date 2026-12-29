@@ -67,7 +67,8 @@ pub fn normalize_provider_base_url(provider: &mut ImProviderConfig) {
 fn normalize_feishu_base_url(base_url: Option<&str>) -> String {
     normalize_feishu_base_url_with_loopback(
         base_url,
-        cfg!(debug_assertions)
+        // Unit tests need the same explicit mock opt-in under cargo test --release.
+        cfg!(any(test, debug_assertions))
             && std::env::var("BIFROST_E2E_ALLOW_FEISHU_LOOPBACK_BASE_URL").as_deref() == Ok("1"),
     )
 }

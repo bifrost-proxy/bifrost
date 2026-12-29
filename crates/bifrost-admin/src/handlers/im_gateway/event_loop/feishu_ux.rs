@@ -2623,6 +2623,15 @@ mod tests {
 
     #[tokio::test]
     async fn event_loop_owner_open_id_hot_reloads_from_provider_store() {
+        use crate::handlers::im_gateway::tests::{EnvVarGuard, IM_GATEWAY_TEST_ENV_LOCK};
+
+        // The provider store normalizes URLs on both writes and reads. Keep
+        // the mock reachable even when nextest runs this test in isolation.
+        let _env_lock = IM_GATEWAY_TEST_ENV_LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
+        let _loopback = EnvVarGuard::set("BIFROST_E2E_ALLOW_FEISHU_LOOPBACK_BASE_URL", "1");
         let server = spawn_ux_mock_server(0).await;
         let temp = tempfile::tempdir().unwrap();
         let service = Arc::new(ImGatewayService::new(temp.path()));
@@ -2700,6 +2709,12 @@ mod tests {
             .expect("owner hot-reload event loop timeout")
             .expect("owner hot-reload event loop panic");
 
+        assert!(server
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(method, path, _)| { method == "POST" && path.contains("/im/v1/messages") }));
         let logs = service.message_log_store.list();
         assert!(logs.iter().any(|l| {
             l.event_id.as_deref() == Some("ev_old") && l.status == MessageStatus::Rejected
