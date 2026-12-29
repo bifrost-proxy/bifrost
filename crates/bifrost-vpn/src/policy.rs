@@ -275,6 +275,7 @@ pub enum Decision {
     Gateway,
     Via(usize),
     OverridePort(u16),
+    Resolve(Option<usize>),
     Reject,
 }
 pub struct Plan {
@@ -440,7 +441,21 @@ impl Plan {
             }
             let action = match r["action"].as_str().unwrap_or("route") {
                 "sniff" | "hijack-dns" => continue,
-                "resolve" if r["server"] == "private-dns" => continue,
+                // Managed private names are resolved by the private tunnel.
+                "resolve"
+                    if r["server"] == "private-dns"
+                        && r["domain_suffix"] == serde_json::json!(["bifrost.internal"]) =>
+                {
+                    continue
+                }
+                "resolve" => {
+                    plan.inspect = true;
+                    let server = r
+                        .get("server")
+                        .map(|s| plan.dns.reference(s.as_str().ok_or_else(bad)?))
+                        .transpose()?;
+                    Decision::Resolve(server)
+                }
                 "route-options" => {
                     let port = r["override_port"]
                         .as_u64()
@@ -519,9 +534,20 @@ impl Plan {
         let mut target = *t;
         self.evaluate(s, &mut target, false)
     }
+    #[cfg(test)]
     pub fn evaluate(&self, s: &Snapshot, t: &mut Target, use_final: bool) -> Option<Decision> {
+        self.step(s, t, use_final, &mut 0)
+    }
+    pub fn step(
+        &self,
+        s: &Snapshot,
+        t: &mut Target,
+        use_final: bool,
+        cursor: &mut usize,
+    ) -> Option<Decision> {
         let off = self.paused.read().unwrap();
-        for (i, (rule, d)) in self.routes.iter().enumerate() {
+        for (i, (rule, d)) in self.routes.iter().enumerate().skip(*cursor) {
+            *cursor = i + 1;
             if off.contains(&i) || !rule.matches(t, &s.0) {
                 continue;
             }

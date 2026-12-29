@@ -192,6 +192,16 @@ def run(child, root):
             check(4483, False, payload=hello, pause=.7)
             print("PASS keyword, regex, fragmented HTTP and TLS, timeout preserves all bytes")
 
+        # The destination is in 203.0.113/24. Only the answer supplied by
+        # the named resolver can select the proxy via the 192.0.2/24 rule.
+        names = dict(type="hosts", tag="route-dns", predefined={"hit.test":"192.0.2.42","miss.test":"198.51.100.42"})
+        other = dict(type="hosts", tag="fallback", predefined={"hit.test":"198.51.100.1","miss.test":"192.0.2.1"})
+        rules = [dict(action="resolve",server="route-dns"), dict(ip_cidr="192.0.2.0/24", outbound="gate")]
+        with active(a, rules=rules, dns=dict(servers=[other,names], final="fallback")):
+            for name,matched in (("hit.test",True),("miss.test",False)):
+                check(4490,matched,payload=f"GET / HTTP/1.1\r\nHost: {name}\r\n\r\n".encode())
+            print("PASS named resolve selects subsequent CIDR and preserves original TCP destination")
+
     def dns_cases():
         import ssl
         import struct

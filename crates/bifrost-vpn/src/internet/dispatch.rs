@@ -20,15 +20,23 @@ impl Exit {
         Ok(self.destination(dst, network, name)?.is_none())
     }
     #[cfg(test)]
-    fn destination(
-        &self,
-        mut dst: SocketAddr,
-        network: &str,
-        name: &str,
-    ) -> io::Result<Option<usize>> {
-        self.select(&mut dst, network, name, None, "")
+    fn destination(&self, dst: SocketAddr, network: &str, name: &str) -> io::Result<Option<usize>> {
+        let mut target = Target {
+            addr: dst,
+            network,
+            name,
+            source: None,
+            protocol: "",
+            query: "",
+        };
+        let result = self.plan.evaluate(
+            &self.snapshot.read().unwrap(),
+            &mut target,
+            self.mode != "smart",
+        );
+        self.outbound(target.addr, name, result)
     }
-    fn select(
+    async fn select(
         &self,
         destination: &mut SocketAddr,
         network: &str,
@@ -44,10 +52,21 @@ impl Exit {
             source,
             protocol,
         };
-        let snapshot = self.snapshot.read().unwrap();
-        let result = self.plan.evaluate(&snapshot, &mut t, self.mode != "smart");
-        let dst = t.addr;
-        *destination = dst;
+        let result = self.evaluate(&mut t, self.mode != "smart").await?;
+        // A sniffed Host or SNI is routing metadata, not permission to
+        // redirect an existing IP connection. Only FakeIP needs a real IP.
+        destination.set_port(t.addr.port());
+        if synthetic(destination.ip()) {
+            destination.set_ip(t.addr.ip());
+        }
+        self.outbound(t.addr, name, result)
+    }
+    fn outbound(
+        &self,
+        dst: SocketAddr,
+        name: &str,
+        result: Option<Decision>,
+    ) -> io::Result<Option<usize>> {
         if result == Some(Decision::Reject) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
@@ -97,7 +116,99 @@ impl Exit {
         };
         policy::quic::query(endpoint, addr, name, ca, uri, data).await
     }
+    pub(super) async fn evaluate(
+        &self,
+        t: &mut Target<'_>,
+        use_final: bool,
+    ) -> io::Result<Option<Decision>> {
+        let mut cursor = 0;
+        loop {
+            let action = self
+                .plan
+                .step(&self.snapshot.read().unwrap(), t, use_final, &mut cursor);
+            let Some(Decision::Resolve(server)) = action else {
+                return Ok(action);
+            };
+            if !t.name.is_empty() && t.name.parse::<IpAddr>().is_err() {
+                let ip = timeout(
+                    Duration::from_secs(5),
+                    self.route_lookup(t.name, t.addr.is_ipv6(), server),
+                )
+                .await??;
+                t.addr.set_ip(ip);
+            }
+        }
+    }
+    async fn route_lookup(
+        &self,
+        name: &str,
+        v6: bool,
+        server: Option<usize>,
+    ) -> io::Result<IpAddr> {
+        use hickory_proto::{
+            op::Query,
+            rr::{Name, RData, RecordType},
+        };
+        let resolver = match server {
+            Some(i) => self.plan.dns.named(i),
+            None => self.plan.dns.select(
+                &self.snapshot.read().unwrap(),
+                name,
+                if v6 { "AAAA" } else { "A" },
+            ),
+        };
+        let allowed = |ip: &IpAddr| {
+            ip.is_ipv6() == v6
+                && !synthetic(*ip)
+                && profile::valid_gateway(*ip)
+                && !ip.to_canonical().is_loopback()
+        };
+        let missing = || invalid("Route resolution returned no usable address");
+        if resolver == Resolver::System {
+            return tokio::net::lookup_host((name, 0))
+                .await?
+                .map(|a| a.ip())
+                .find(allowed)
+                .ok_or_else(missing);
+        }
+        if matches!(resolver, Resolver::Fake | Resolver::Private) {
+            return Err(missing());
+        }
+        let mut query = Message::query();
+        query.metadata.id = rand::random();
+        query.metadata.recursion_desired = true;
+        query.add_query(Query::query(
+            Name::from_ascii(name).map_err(|_| missing())?,
+            if v6 { RecordType::AAAA } else { RecordType::A },
+        ));
+        let bytes = query.to_vec().map_err(io::Error::other)?;
+        let data = self.exchange_dns(None, bytes, Some(resolver)).await?;
+        let answer = Message::from_vec(&data).map_err(|_| missing())?;
+        if answer.metadata.response_code != hickory_proto::op::ResponseCode::NoError
+            || answer.metadata.truncation
+        {
+            return Err(missing());
+        }
+        answer
+            .answers
+            .into_iter()
+            .filter_map(|r| match r.data {
+                RData::A(a) => Some(IpAddr::V4(a.0)),
+                RData::AAAA(a) => Some(IpAddr::V6(a.0)),
+                _ => None,
+            })
+            .find(allowed)
+            .ok_or_else(missing)
+    }
     async fn resolve(&self, dst: SocketAddr, data: Vec<u8>) -> io::Result<Vec<u8>> {
+        self.exchange_dns(Some(dst), data, None).await
+    }
+    async fn exchange_dns(
+        &self,
+        dst: Option<SocketAddr>,
+        data: Vec<u8>,
+        selected: Option<Resolver>,
+    ) -> io::Result<Vec<u8>> {
         let q = Message::from_vec(&data).map_err(|_| invalid("Invalid DNS packet"))?;
         if q.queries.len() != 1
             || q.metadata.message_type != MessageType::Query
@@ -111,10 +222,11 @@ impl Exit {
             .trim_end_matches('.')
             .to_ascii_lowercase();
         let kind = q.queries[0].query_type().to_string();
-        let resolver = self
-            .plan
-            .dns
-            .select(&self.snapshot.read().unwrap(), &name, &kind);
+        let resolver = selected.unwrap_or_else(|| {
+            self.plan
+                .dns
+                .select(&self.snapshot.read().unwrap(), &name, &kind)
+        });
         let response = match resolver {
             Resolver::Fake | Resolver::Empty => {
                 return self.names.answer(&q, &name, resolver == Resolver::Fake)
@@ -176,7 +288,7 @@ impl Exit {
                 } else if let Resolver::Udp(addr) = resolver {
                     addr
                 } else {
-                    dst
+                    dst.ok_or_else(|| invalid("Missing DNS destination"))?
                 };
                 let socket = UdpSocket::bind(if dest.is_ipv4() {
                     "0.0.0.0:0"
@@ -282,7 +394,10 @@ impl Exit {
                 }
             }
         }
-        let mut path = self.path(self.select(&mut dst, "tcp", &name, source, protocol)?)?;
+        let mut path = self.path(
+            self.select(&mut dst, "tcp", &name, source, protocol)
+                .await?,
+        )?;
         let host = if synthetic(dst.ip()) {
             name
         } else {
@@ -354,7 +469,7 @@ impl Exit {
         }
         let name = self.names.lookup(dst.ip()).unwrap_or_default();
         let mut dst = dst;
-        let mut path = self.path(self.select(&mut dst, "udp", &name, source, "")?)?;
+        let mut path = self.path(self.select(&mut dst, "udp", &name, source, "").await?)?;
         if !path.path.is_empty() {
             let gateway = self.plan.paths.client(&path).await?;
             return tokio::select! {

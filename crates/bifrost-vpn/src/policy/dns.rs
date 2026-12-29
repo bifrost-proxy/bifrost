@@ -73,6 +73,8 @@ fn authority(tls: &Value) -> io::Result<Option<String>> {
     Ok(Some(pem))
 }
 pub struct Config {
+    named: Vec<(String, Resolver)>,
+    referenced: HashSet<usize>,
     rules: Vec<(Matcher, Resolver)>,
     fallback: Resolver,
     pub enabled: bool,
@@ -130,12 +132,16 @@ impl Config {
         Self {
             fallback,
             rules: vec![],
+            named: vec![],
+            referenced: HashSet::new(),
             enabled: true,
         }
     }
     pub(super) fn parse(d: &Value, tags: &HashSet<String>) -> io::Result<Self> {
         let mut config = Self {
             rules: vec![],
+            named: vec![],
+            referenced: HashSet::new(),
             fallback: Resolver::System,
             enabled: !d.is_null(),
         };
@@ -315,7 +321,27 @@ impl Config {
             };
             config.rules.push((m, answer))
         }
+        config.named = servers
+            .into_iter()
+            .map(|(tag, v)| (tag.to_owned(), v))
+            .collect();
+        config.named.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(config)
+    }
+    pub(super) fn reference(&mut self, tag: &str) -> io::Result<usize> {
+        let i = self
+            .named
+            .iter()
+            .position(|(t, _)| t == tag)
+            .ok_or_else(bad)?;
+        if matches!(self.named[i].1, Resolver::Fake | Resolver::Private) {
+            return Err(bad());
+        }
+        self.referenced.insert(i);
+        Ok(i)
+    }
+    pub fn named(&self, i: usize) -> Resolver {
+        self.named[i].1.clone()
     }
     pub fn supports_direct(&self) -> bool {
         std::iter::once(&self.fallback)
@@ -323,7 +349,10 @@ impl Config {
             .all(|r| !matches!(r, Resolver::Private | Resolver::Fake))
     }
     pub async fn prepare(&self) -> io::Result<()> {
-        for r in std::iter::once(&self.fallback).chain(self.rules.iter().map(|(_, r)| r)) {
+        for r in std::iter::once(&self.fallback)
+            .chain(self.rules.iter().map(|(_, r)| r))
+            .chain(self.referenced.iter().map(|&i| &self.named[i].1))
+        {
             if let Resolver::Https {
                 addr: Endpoint::Bootstrap(host, port, slot),
                 ..

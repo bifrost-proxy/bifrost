@@ -20,3 +20,4 @@
 11. **DoQ 和 HTTP/3 出口**。在隔离的 Linux 来宾中，设置 `BIFROST_VPN_TEST_BIN` 为同一版本的 VPN 单元测试可执行文件，运行 `test_vpn_tun_routes.py`。必须看到 quic、h3 各两条 PASS。解析器核对直连源 192.0.2.2 与代理源 192.0.2.1，校验 DoQ 的零编号和返回原编号、HTTP/3 的请求路径、域名、端口及分块响应。任何 SKIP 均不算通过。
 12. **TUIC 拥塞控制**。以本次构建的 CLI 和 VPN 测试程序运行 `test_vpn_chains.py`，入口 TUIC 配置 cubic，出口 TUIC 配置 bbr。检查 16 种组合各自的 preview 和 probe，确认规则集数为 15 且私网 DNS 成功。用不带该选项的原始导出配置复测。
 13. **WireGuard 握手与 MTU**。在独立 Linux 网络命名空间启用 lo，运行 VPN 测试二进制的 `--ignored --exact tests::platform_adapter_round_trip --nocapture`。对比默认 1280 无预共享密钥和 1400 有预共享密钥时的系统 MTU、满长度 UDP 回显和 Ping。退出后路由应恢复。另运行 `preshared_key_controls_authenticated_dns`，确认错误密钥无法建立已认证会话。
+14. **解析后分流**。在隔离 Linux 虚拟机运行 `test_vpn_tun_routes.py`。为 hit.test 和 miss.test 配置返回相反结果的两个 hosts 解析器，路由指定其中一个。检查后续 CIDR 选中不同出口，服务端始终为原来的 203.0.113.40，核对 HTTP 数据逐字节返回。

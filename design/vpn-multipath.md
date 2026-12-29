@@ -184,3 +184,13 @@ For TUIC, the optional outbound `congestion_control` selects `bbr`,
 the existing Bifrost tuning. The connection pool already includes tuning
 in its identity. Unknown controllers and use on unrelated protocols fail
 import. A TUIC controller does not enable early data.
+
+A route `resolve` action continues at the next rule after looking up the
+domain using the requested DNS server or the DNS policy. Without a domain
+there is nothing to resolve. A and AAAA lookups follow the original
+address family. Only the first usable result participates in subsequent
+CIDR matching. A sniffed host never replaces a real destination IP.
+A synthetic destination needs a non-synthetic answer before direct use.
+A missing reference, timeout, or unusable answer fails closed. The
+managed private DNS path remains separate. Preview follows the same
+resolution steps and reports the address used for matching.

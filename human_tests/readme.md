@@ -207,7 +207,7 @@
 | [vpn-profile-sync.md](./vpn-profile-sync.md) | VPN 全量配置同步 | 4 | 真实 TUN 五协议、组合连接、在线升级、回滚和策略发布 |
 | [vpn-client-manager.md](./vpn-client-manager.md) | 原生 VPN 管理 | 5 | 文件导入、CLI 与浏览器联动、隔离网关和虚拟机系统服务 |
 | [toolbox-vpn-client.md](./toolbox-vpn-client.md) | 工具箱 VPN 客户端 | 4 | 独立入口、导入、CLI 联动、连接失败与恢复 |
-| [vpn-multipath.md](./vpn-multipath.md) | 多节点与规则刷新 | 13 | 网关分发、多跳回滚、真实订阅刷新、工具箱、UDP 改写与撤权、HY2 容量与 TUN 路由、匹配与 DNS |
+| [vpn-multipath.md](./vpn-multipath.md) | 多节点与规则刷新 | 14 | 网关分发、多跳回滚、真实订阅刷新、工具箱、UDP 改写与撤权、HY2 容量与 TUN 路由、匹配与 DNS |
 | [native-private-vpn.md](./native-private-vpn.md) | 三平台原生私网客户端 | 5 | 直连握手、私网 DNS、管理端互通、热撤权、网卡收发、Ping 和释放 |
 | [private-dns-retry.md](./private-dns-retry.md) | 私网 DNS 丢包恢复 | 2 | 首包丢失、重试上限、实时撤权 |
 | [wireguard-private-network.md](./wireguard-private-network.md) | WireGuard private network | 7 | Per-device ACL, peer routing, revocation, client and isolated gateway acceptance |

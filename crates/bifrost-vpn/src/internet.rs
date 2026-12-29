@@ -239,7 +239,6 @@ pub async fn preview(
     network: &str,
 ) -> io::Result<String> {
     let exit = Exit::open(p, routes::Split::new(false, vec![])?, "profile").await?;
-    let s = exit.snapshot.read().unwrap();
     let mut target = policy::Target {
         name: domain,
         addr: dst,
@@ -249,13 +248,14 @@ pub async fn preview(
         protocol: "",
     };
     let decision = exit
-        .plan
-        .evaluate(&s, &mut target, true)
+        .evaluate(&mut target, true)
+        .await?
         .unwrap_or(if exit.gateway.is_none() {
             policy::Decision::Direct
         } else {
             policy::Decision::Gateway
         });
+    let s = exit.snapshot.read().unwrap();
     let route = match decision {
         policy::Decision::Via(i) => exit.plan.paths.route(i)?,
         policy::Decision::Gateway => exit.plan.paths.route(exit.plan.default_index())?,

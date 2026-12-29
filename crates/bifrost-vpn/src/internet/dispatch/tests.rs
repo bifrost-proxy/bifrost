@@ -652,3 +652,56 @@ async fn doh_bootstrap_and_certificate_errors_never_fall_back() {
     }
 }
 mod quic_dns;
+
+#[tokio::test]
+async fn resolve_then_route_by_address_without_redirecting_sniffed_ips() {
+    let mut cfg = json!({
+        "outbounds":[{"type":"direct","tag":"local"},{"type":"trojan","tag":"gate"}],
+        "dns":{"servers":[{"type":"hosts","tag":"names","predefined":{"hit.test":["192.0.2.42","2001:db8::42"],"local.test":"127.0.0.1"}},{"type":"local","tag":"sys"}],"final":"names"},
+        "route":{"rules":[{"action":"resolve","server":"names"},{"action":"route-options","override_port":9090},{"ip_cidr":["192.0.2.0/24","2001:db8::/32"],"outbound":"local"},{"action":"reject"}]}
+    });
+    let mut exit = fixture("profile", Value::Null).await;
+    exit.plan = Arc::new(policy::Plan::parse(&cfg).unwrap());
+    for net in ["tcp", "udp"] {
+        for (before, after) in [
+            ("203.0.113.1:80", "203.0.113.1:9090"),
+            ("198.19.0.3:80", "192.0.2.42:9090"),
+            ("[2001:2::3]:80", "[2001:db8::42]:9090"),
+        ] {
+            let mut dst = before.parse().unwrap();
+            assert_eq!(
+                exit.select(&mut dst, net, "hit.test", None, "")
+                    .await
+                    .unwrap(),
+                None
+            );
+            assert_eq!(dst, after.parse().unwrap());
+        }
+    }
+    let mut dst = "203.0.113.1:443".parse().unwrap();
+    for name in ["", "invalid.test", "local.test", "127.0.0.1"] {
+        assert!(exit.select(&mut dst, "tcp", name, None, "").await.is_err());
+    }
+    exit.plan.change("/rules/rule/0/false").unwrap();
+    assert!(exit
+        .select(&mut dst, "tcp", "hit.test", None, "")
+        .await
+        .is_err());
+    exit.plan.change("/rules/rule/0/true").unwrap();
+    cfg["route"]["rules"][0] = json!({"action":"resolve"});
+    exit.plan = Arc::new(policy::Plan::parse(&cfg).unwrap());
+    assert_eq!(
+        exit.select(&mut dst, "tcp", "hit.test", None, "")
+            .await
+            .unwrap(),
+        None
+    );
+    cfg["route"]["rules"][0]["server"] = json!("sys");
+    exit.plan = Arc::new(policy::Plan::parse(&cfg).unwrap());
+    assert!(exit
+        .select(&mut dst, "tcp", "localhost", None, "")
+        .await
+        .is_err());
+    cfg["route"]["rules"][0]["server"] = json!("missing");
+    assert!(policy::Plan::parse(&cfg).is_err());
+}
