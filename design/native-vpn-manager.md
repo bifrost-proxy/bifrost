@@ -12,6 +12,6 @@ Profile mode uses ordered rules and the configured final action. Global mode sen
 
 ## Compatibility limits
 
-One Hysteria2, TUIC, Trojan or Shadowsocks gateway is supported with a restricted option set. Managed WireGuard expects one private peer, MTU 1280 and a configurable keepalive (default 25 seconds, zero disables it). General WireGuard default routes, selectors, VMess, VLESS, plugins, scripts and extensions are outside this implementation. DNS and binary rule sets support a subset of sing-box semantics. Do not assume arbitrary profiles are equivalent. Profile mode does not reproduce OS-level route exclusions.
+One Hysteria2, TUIC, Trojan or Shadowsocks gateway is supported with a restricted option set. Managed WireGuard expects one private peer, MTU 1280 and a configurable keepalive (default 25 seconds, zero disables it). Both managed system-interface and userspace exports use the native TUN when connected. Importing a profile does not create an adapter or grant access. General WireGuard default routes, selectors, VMess, VLESS, plugins, scripts and extensions are outside this implementation. DNS and binary rule sets support a subset of sing-box semantics. Do not assume arbitrary profiles are equivalent. Profile mode does not reproduce OS-level route exclusions.
 
 Use isolated loopback gateway and browser tests on a workstation with an active VPN. Reserve privileged adapter, default route, DNS leak and boot service tests for dedicated hosts.

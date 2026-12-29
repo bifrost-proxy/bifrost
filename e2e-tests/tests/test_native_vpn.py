@@ -60,6 +60,7 @@ def main():
                 print("PASS authenticated policy feeds",name)
             studio = json.loads(run("device", "add", "studio", "--private", "--system-interface"))
             run("device", "export", "studio", "--host", HOST, "--output", "studio.bpf")
+            run("vpn", "check", "studio.bpf")
             run("device", "advertise", "studio", "sill:tcp:7455")
             first = probe()
             assert first["private_dns"] and first["state"] == "connected"
@@ -80,6 +81,10 @@ def main():
             assert not probe()["resolved"]
             print("PASS bidirectional full grant, conflicting flags and reverse revoke")
             if test_bin := os.environ.get("BIFROST_VPN_TEST_BIN"):
+                # The default userspace export rejects unsolicited inbound packets.
+                # Keep that file for the denial assertion and export both native peers.
+                run("device", "update", "laptop", "--system-interface")
+                run("device", "export", "laptop", "--host", HOST, "--output", "laptop-system.bpf")
                 subprocess.run(
                     [str(Path(test_bin).resolve()), "--ignored", "--exact",
                      "tests::two_native_clients", "--nocapture"],

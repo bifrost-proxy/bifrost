@@ -21,8 +21,10 @@ struct Envelope {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Endpoint {
-    #[serde(default)]
-    system: bool,
+    // Both managed exports use our native TUN. This sing-box backend
+    // selector never grants inbound access or changes private ACLs.
+    #[serde(default, rename = "system")]
+    _system: bool,
     mtu: Option<u16>,
     #[serde(rename = "type")]
     kind: String,
@@ -143,10 +145,8 @@ pub fn parse(bytes: &[u8]) -> io::Result<Profile> {
         .and_then(|ip| ip.parse().ok())
         .filter(|ip| device(*ip))
         .ok_or_else(bad)?;
-    if ep.system || ep.mtu.is_some_and(|m| m != 1280) {
-        return Err(invalid(
-            "Managed WireGuard requires userspace mode and MTU 1280",
-        ));
+    if ep.mtu.is_some_and(|m| m != 1280) {
+        return Err(invalid("Managed WireGuard requires MTU 1280"));
     }
     let [peer]: [Peer; 1] = ep.peers.try_into().map_err(|_| bad())?;
     if peer.port == 0

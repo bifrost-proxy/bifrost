@@ -82,10 +82,24 @@ fn tcp(src: Ipv4Addr, dst: Ipv4Addr, from: u16, to: u16, syn: bool) -> Vec<u8> {
 }
 
 #[test]
+fn managed_exports_accept_both_system_interface_modes() {
+    for system in [true, false] {
+        let mut cfg = conf(1024);
+        cfg["endpoints"][0]["system"] = json!(system);
+        cfg["endpoints"][0]["mtu"] = json!(1280);
+        let p = profile::parse(&bpf(&cfg)).unwrap();
+        assert_eq!((p.ip, p.port), (LOCAL, 1024));
+        assert!(p.keys.is_some());
+        cfg["endpoints"][0]["peers"][0]["allowed_ips"] = json!(["0.0.0.0/0"]);
+        assert!(profile::parse(&bpf(&cfg)).is_err());
+    }
+}
+
+#[test]
 fn strict_profiles_and_nonsecret_errors() {
     for (path, key, val) in [
         ("/endpoints/0", "script", json!("ignored")),
-        ("/endpoints/0", "system", json!(true)),
+        ("/endpoints/0", "system", json!("true")),
         ("/endpoints/0", "mtu", json!(9000)),
         ("/endpoints/0/peers/0", "extension", json!({})),
         (
@@ -693,7 +707,17 @@ fn echo_only_full_or_matched_reply() {
 #[ignore = "requires an isolated Bifrost test gateway"]
 async fn two_native_clients() {
     let load = |name| profile::parse(&profile::bytes(Path::new(name)).unwrap()).unwrap();
-    let (a, b) = (load("laptop.bpf"), load("studio.bpf"));
+    let restricted = load("laptop.bpf");
+    let (a, b) = (load("laptop-system.bpf"), load("studio.bpf"));
+    assert_eq!(restricted.ip, a.ip);
+    let incoming = packets::Flow {
+        peer: b.ip,
+        local: 54782,
+        remote: 9347,
+        protocol: 17,
+    };
+    assert!(!restricted.plan.allows(&incoming));
+    assert!(a.plan.allows(&incoming));
     let (ta, mut ra) = watch::channel(tunnel::Status::new(&a, "a"));
     let (tb, mut rb) = watch::channel(tunnel::Status::new(&b, "b"));
     let (left, app_a) = memory().await;
