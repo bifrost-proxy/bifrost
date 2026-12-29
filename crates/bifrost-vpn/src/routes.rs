@@ -31,7 +31,10 @@ pub fn bind(socket: &Socket, index: u32, v6: bool) -> io::Result<()> {
 #[cfg(windows)]
 pub fn bind(socket: &Socket, index: u32, v6: bool) -> io::Result<()> {
     use std::os::windows::io::AsRawSocket;
-    use windows_sys::Win32::Networking::WinSock::*;
+    use windows_sys::Win32::Networking::WinSock::{
+        setsockopt, WSAGetLastError, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF, IP_UNICAST_IF,
+        SOCKET_ERROR,
+    };
     let (level, opt, value) = if v6 {
         (IPPROTO_IPV6, IPV6_UNICAST_IF, index)
     } else {
@@ -173,6 +176,26 @@ impl Split {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn windows_pinned_udp_loopback() {
+        use std::net::UdpSocket;
+        for local in ["127.0.0.1:0", "[::1]:0"] {
+            let receiver = UdpSocket::bind(local).unwrap();
+            receiver
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let dst = receiver.local_addr().unwrap();
+            let sender = UdpSocket::bind(local).unwrap();
+            pin_udp(&sender, uplink(dst).unwrap()).unwrap();
+            sender.send_to(b"pinned", dst).unwrap();
+            let mut buf = [0; 32];
+            let (size, source) = receiver.recv_from(&mut buf).unwrap();
+            assert_eq!(source, sender.local_addr().unwrap());
+            assert_eq!(&buf[..size], b"pinned");
+        }
+    }
+
     #[test]
     fn split_default_and_rollback() {
         static EVENTS: std::sync::Mutex<Vec<(String, bool)>> = std::sync::Mutex::new(vec![]);
