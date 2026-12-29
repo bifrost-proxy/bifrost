@@ -744,7 +744,8 @@ jobs:
         run: |
           python3 e2e-tests/tests/test_policy_devices.py
           python3 e2e-tests/tests/test_managed_devices.py
-          cargo test -p bifrost-vpn --lib --locked --no-run --message-format=json > vpn-tests.json
+          # Only the test harness needs compiling. The release CLI already embeds the WebUI.
+          SKIP_FRONTEND_BUILD=1 cargo test -p bifrost-vpn --lib --locked --no-run --message-format=json > vpn-tests.json
           BIFROST_VPN_TEST_BIN=$(python3 -c 'import json,sys; [exe] = [x["executable"] for x in map(json.loads, sys.stdin) if x.get("executable") and x["target"]["name"] == "bifrost_vpn"]; print(exe)' < vpn-tests.json)
           test -x "$BIFROST_VPN_TEST_BIN"
           BIFROST_VPN_TEST_BIN="$BIFROST_VPN_TEST_BIN" python3 e2e-tests/tests/test_native_vpn.py
