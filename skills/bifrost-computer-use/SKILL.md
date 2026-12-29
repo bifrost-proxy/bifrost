@@ -28,10 +28,10 @@ bifrost install-mcp
 1. **先观察状态与窗口，再执行控制动作**
    - 先调用 `bifrost computer status`、`bifrost computer apps` 与 `bifrost computer windows` 确认权限就绪与目标应用/窗口 ID，再读取 `state` 或截图。
 2. **多步桌面编排首选持久化 JS REPL（`bifrost repl` / MCP `automation_repl`）**
-   - 多步 GUI 流程（激活应用 → 查 AX 树 → 点击/设值 → `sleep()` 等待动画 → `emitImage(computer.screenshot())` 校验）优先用 `bifrost repl --session <name> --code '...'` 或 MCP `automation_repl`，减少往返延迟并保留会话状态。
+   - 多步 GUI 流程（激活应用 → `computer.waitForElement({ app, query })` 等待控件 → 带 `snapshot_id` 点击/设值 → `emitImage(computer.screenshot())` 校验）优先用 `bifrost repl --session <name> --code '...'` 或 MCP `automation_repl`，减少往返延迟并保留会话状态（`automation_repl` 还会按 `session_id` 自动记忆已绑定的远端 `device`）。
    - 随时按需查阅 API：`bifrost repl --docs computer` 或 MCP `automation_docs({ topic: "computer" })`。
 3. **优先使用 AX `element_index` 与原生动作，其次才是坐标**
-   - 优先通过 `state --app <App> --query "<词>"` 获取 `element_index`，使用 `click --element-index`、`set-value`、`perform-action`、`select-text`。
+   - 优先通过 `state --app <App> --interactive-only --query "<词>"` 获取 `element_index` 与 `snapshot_id`（`--interactive-only` 过滤静态布局噪点并保留原始 1-based 索引），在 `click --element-index --snapshot-id`、`set-value`、`perform-action`、`select-text` 中携带 `snapshot_id` 防止界面重排后误点（若过期会返回可重试 `STALE_SNAPSHOT`）。
    - 若必须依据截图中的像素位置点击/拖拽，务必传 `--coordinate-space image`（或 `coordinate_space: "image"`），由引擎结合 `scale_x`/`scale_y` 与 `origin_x`/`origin_y` 自动换算为逻辑坐标。
    - 全屏预览看不清细节时，用 `--region x,y,width,height`（REPL/MCP 用 `region: { x, y, width, height }`）指定全局逻辑矩形。引擎从已遮盖敏感窗口的原图裁剪，再按输出限制缩放。点击时使用最新截图的比例和原点，缩略图与裁剪图的比例可能不同。
 4. **破坏性或高影响操作必须先向用户确认**
@@ -47,7 +47,7 @@ bifrost install-mcp
 bifrost computer status [--verbose]
 bifrost computer apps [--include-installed]
 bifrost computer windows [--app <App>]
-bifrost computer state --app <App> [--query <text>] [--max-depth 6] [--include-screenshot] [--include-snapshot] [--include-document-text]
+bifrost computer state --app <App> [--interactive-only] [--query <text>] [--max-depth 6] [--include-screenshot] [--include-snapshot] [--include-document-text]
 bifrost computer screenshot [--app <App> | --window-id <id> | --display-index 1 | --all-displays] [--max-width 1920] [--region x,y,width,height] [--format jpeg|png] [--output shot.jpg]
 # 注：--display-index 为 1-based（主屏为 1，详见 `bifrost computer status`）；默认格式为 image/jpeg，传 `--output *.png` 或 `--format png` 输出 PNG；指定 `--output` 时自动写文件并省略 stdout 中的 raw `data_base64`。
 bifrost computer clipboard-get
@@ -56,14 +56,14 @@ bifrost computer clipboard-get
 bifrost computer activate <App或BundleID>
 bifrost computer launch-app <App或BundleID>
 bifrost computer window-manage --app <App> --focus [--x 100 --y 100 --width 1200 --height 800] [--action minimize|fullscreen|close]
-bifrost computer click --element-index 4 [--app <App>] [--modifiers Super]
+bifrost computer click --element-index 4 [--snapshot-id <id>] [--prefer-ax true|false] [--app <App>] [--modifiers Super]
 bifrost computer click --x 320 --y 240 --coordinate-space image
 bifrost computer set-value --element-index 5 --value "hello" --app <App>
 bifrost computer perform-action --element-index 4 --action AXPress --app <App>
 bifrost computer type-text "hello" [--app <App>]
 bifrost computer press-key "Super+c" [--app <App>]
 bifrost computer paste "hello" [--html "<b>hello</b>"] [--app <App>]
-bifrost computer scroll --direction down --unit page --pages 1
+bifrost computer scroll --app <App> --direction down --unit page --pages 1 --coordinate-space logical
 bifrost computer drag-start --x 200 --y 200 && bifrost computer drag-move --x 300 --y 240 && bifrost computer drag-end --x 400 --y 280
 
 # 审批与急停治理
@@ -74,5 +74,6 @@ bifrost computer abort [--reset] [--reason "<说明>"]
 
 ## 跨设备与 MCP 使用
 
-- **MCP 统一入口**：注册一次 `bifrost mcp --mode repl` 后，先调用 `list_devices` 查看本机权限就绪态与已配对的在线远端设备；所有工具默认操作本机，传入 `device: "<设备名或前缀>"`（或 `target`）即可无缝切换至远端桌面，传入 `device: "local"` 强制切回本机。
-- **CLI 切换远端**：顶层命令传 `bifrost computer --target <设备名或前缀> windows` 或继续使用 `bifrost remote --client-id <前缀> computer windows`。
+- **MCP 统一入口**：注册一次 `bifrost mcp`（默认精简 8 工具 `repl` 模式，含 `list_devices`/`automation_repl`/`automation_docs`/`computer_status`/`browser_status`/`remote_file`/`remote_exec`/`remote_job`）后，先调用 `list_devices` 查看本机与已配对远端设备的在线态及 `scopes` 权限矩阵；所有工具统一传入 `device: "<设备名或前缀>"` 切换远端（服务端静默兼容旧 `target` 别名），`automation_repl` 同一 `session_id` 会自动复用已绑定的 `device`，传入 `device: "local"` 切回本机。
+- **REPL 高阶用法**：`computer.waitForElement({ app, query, timeout_ms: 3000 })`（及 `await computer.async.waitForElement(...)`）自动轮询并返回 `{ found, element, snapshot_id }`；`computer.drag({ from: { x: 200, y: 200 }, to: { x: 400, y: 280 }, coordinate_space: 'image' })` 支持结构化坐标；远端配合任务时可直接在同 MCP 会话内调用 `remote_file`（`read`/`write`/`list`/`scratch-dir`）、`remote_exec`（`program`+`args` 或 `shell_text` + `detach: true`）与 `remote_job`（`list`/`status`/`logs`/`watch`）。
+- **CLI 切换远端**：顶层命令统一支持 `bifrost computer --device <设备名或前缀> windows`（别名 `--target` / `--client-id`），兼容 `bifrost remote --device <前缀> computer windows`。

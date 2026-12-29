@@ -30,12 +30,12 @@ bifrost install-mcp
    - 执行任何浏览器任务前，先运行 `bifrost browser tabs`（或在 REPL 中调用 `browser.tabs()`）查看当前打开的页面。
    - 若目标站点已登录并打开，优先通过 `--tab-id` 直接复用或先 `claim-tab <tab_id>` 认领，避免盲目新开未登录浏览器或重复登录。
 2. **多步交互与文件下载首选持久化 JS REPL（`bifrost repl` / MCP `automation_repl`）**
-   - 需要连续执行“查标签 → 读状态 → 点击/输入 → 等待响应 → 截图”或“设置下载目录 → 点击下载链接 → 等待下载完成（`browser.downloads({ download_dir, wait_ms })`）”时，优先使用 `bifrost repl --session <name> --code '...'` 或 MCP `automation_repl`，在单个长连接 CDP 会话内完成编排与 `try/catch` 重试，避免跨 CLI 短连接进程切换时浏览器重置 CDP 下载行为或丢失下载进度事件。
+   - 需要连续执行“查标签 → `browser.waitForElement({ query })` → 点击/输入 → 等待响应 → 截图”或“设置下载目录 → 点击下载链接 → 等待下载完成（`browser.downloads({ download_dir, wait_ms })`）”时，优先使用 `bifrost repl --session <name> --code '...'` 或 MCP `automation_repl`，在单个长连接 CDP 会话内完成编排与 `try/catch` 重试，避免跨 CLI 短连接进程切换时浏览器重置 CDP 下载行为或丢失下载进度事件（`automation_repl` 还会按 `session_id` 自动记忆已绑定的远端 `device`）。
    - 随时按需查阅 API：`bifrost repl --docs browser` 或 MCP `automation_docs({ topic: "browser" })`。
 3. **优先用结构化 AX 树与正文提取，减少盲目坐标点击**
-   - 用 `bifrost browser state --query "<关键词>"` 定位 `element_index`，或使用 `--selector "<css>"`（快路径穿透 Open Shadow DOM 与同源 iframe，未命中时自动通过 CDP 穿透 Closed Shadow DOM；AX 状态同时穿透跨进程 OOPIF iframe，自带可操作性与遮挡校验）。
+   - 用 `bifrost browser state --interactive-only --query "<关键词>"` 定位 `element_index` 与 `snapshot_id`（过滤静态布局节点并保留原始 1-based 索引，操作时传 `--snapshot-id` 防 DOM 重排误点），或使用 `--selector "<css>"`（快路径穿透 Open Shadow DOM 与同源 iframe，未命中时自动通过 CDP 穿透 Closed Shadow DOM；AX 状态同时穿透跨进程 OOPIF iframe，自带可操作性与遮挡校验）。
    - 普通文本沿用默认输入。控件依赖键盘事件时才传 `--dispatch-key-events`（REPL/MCP 用 `dispatch_key_events: true`）。ASCII 按美式键位发送，Unicode 字符不模拟输入法组合。收到 `status: partial` 和 `pending_dialog` 时先处理弹窗并检查输入框，避免重输。
-   - 需要放大局部细节时，先按需用 `--max-width` 限制预览大小，再用 `--region x,y,width,height` 裁剪。各轴用 `origin + pixel / scale` 换算。`css_viewport` 可直接用于点击，`--full-page` 的 `css_document` 坐标还要减去 `scroll_x`、`scroll_y`。若目标在视口外或页面已滚动，滚动到目标后重新定位。
+   - 需要放大局部细节时，先按需用 `--max-width` 限制预览大小，再用 `--region x,y,width,height` 裁剪。截图会返回 `screenshot_id` 与坐标映射元数据，按像素点击/悬停/拖拽/滚动时直接传 `--coordinate-space image`（可选 `--screenshot-id`），由引擎自动完成 `origin + pixel / scale` 以及 `--full-page` 滚动偏移换算（文档坐标也可传 `--coordinate-space document`）。若目标在视口外或页面已滚动，滚动到目标后重新定位。
    - 阅读文章/文档页优先用 `bifrost browser extract-content`（默认 Readability 正文提纯 + Markdown 表格），需要整页再加 `--full-page`。
 4. **破坏性或不可逆操作必须先向用户确认**
    - 涉及提交支付/下单、删除数据、发布内容、发送消息/邮件、修改账号安全配置或清理 Cookie/Storage（`cookies --action clear`、`storage --action clear`）前，先说明目标页面与动作并征得用户确认。
@@ -49,7 +49,7 @@ bifrost install-mcp
 # 观察与只读诊断
 bifrost browser status [--verbose]
 bifrost browser tabs [--claimed-only]
-bifrost browser state [--tab-id <id>] [--query <text>] [--include-screenshot] [--include-snapshot]
+bifrost browser state [--tab-id <id>] [--interactive-only] [--query <text>] [--include-screenshot] [--include-snapshot]
 bifrost browser extract-content [--tab-id <id>] [--selector <css>] [--max-chars 8000] [--full-page] [--format markdown|text|both]
 bifrost browser screenshot [--tab-id <id>] [--full-page] [--max-width 1920] [--region x,y,width,height] [--output page.png]  # 输出 PNG + image/viewport/logical/scale/origin/region 元数据；传 --output 时写文件并省略 stdout 中的 raw data_base64
 bifrost browser console [--tab-id <id>] [--level error] [--clear]
@@ -66,7 +66,7 @@ bifrost browser reload --tab-id <tab_id> --ignore-cache
 bifrost browser release-tab <tab_id>
 
 # 交互、等待与高级能力
-bifrost browser click --tab-id <tab_id> --element-index 12   # 或 --selector "#submit" [--force]
+bifrost browser click --tab-id <tab_id> --element-index 12 [--snapshot-id <id>]   # 或 --selector "#submit" / --x 320 --y 240 --coordinate-space image [--screenshot-id <id>]
 bifrost browser set-value --tab-id <tab_id> --selector "#q" --value "bifrost"
 bifrost browser type-text "hello" --tab-id <tab_id> --selector "#q" [--dispatch-key-events]
 bifrost browser select-option --tab-id <tab_id> --selector "#env" --value "prod"
@@ -74,13 +74,14 @@ bifrost browser upload-file --tab-id <tab_id> --selector "input[type=file]" --fi
 bifrost browser downloads --tab-id <tab_id> --download-dir ./downloads --wait-ms 5000  # 跨 CLI 进程会自动持久化并重放浏览器级下载目录；多步触发+监听下载完成推荐改用 `bifrost repl`
 bifrost browser wait-for --tab-id <tab_id> --selector "#done" --timeout-ms 5000
 bifrost browser wait-for-response --tab-id <tab_id> --url-pattern "/api/" --status 200 --include-body
-bifrost browser handle-dialog --tab-id <tab_id> [--dismiss] [--prompt-text "ok"]
+bifrost browser handle-dialog --tab-id <tab_id> [--accept true|false | --dismiss] [--prompt-text "ok"]
 bifrost browser print-pdf --tab-id <tab_id> --output ./page.pdf
 bifrost browser eval "document.title" --tab-id <tab_id>
 ```
 
 ## 跨设备与 MCP 使用
 
-- **MCP 统一入口**：注册一次 `bifrost mcp --mode repl` 后，先调用 `list_devices` 查看本机浏览器就绪态与已配对的在线远端设备；所有工具默认操作本机，传入 `device: "<设备名或前缀>"`（或 `target`）即可无缝切换至远端设备，传入 `device: "local"` 强制切回本机。
-- **CLI 切换远端**：顶层命令传 `bifrost browser --target <设备名或前缀> tabs` 或继续使用 `bifrost remote --client-id <前缀> browser tabs`。
+- **MCP 统一入口**：注册一次 `bifrost mcp`（默认精简 8 工具 `repl` 模式，含 `list_devices`/`automation_repl`/`automation_docs`/`computer_status`/`browser_status`/`remote_file`/`remote_exec`/`remote_job`）后，先调用 `list_devices` 查看本机与已配对远端设备的在线态及 `scopes` 权限矩阵；所有工具统一传入 `device: "<设备名或前缀>"` 切换远端（服务端静默兼容旧 `target` 别名），`automation_repl` 同一 `session_id` 会自动复用已绑定的 `device`，传入 `device: "local"` 切回本机。
+- **REPL 高阶用法**：`browser.waitForElement({ tab_id, query, timeout_ms: 3000 })`（及 `await browser.async.waitForElement(...)`）返回 `{ found, element, snapshot_id }`；`browser.click({ target: { element_index, snapshot_id } })` 与 `browser.drag({ from: { selector: '#a' }, to: { selector: '#b' } })` 支持结构化定位；`browser.selectOption({ selector: '#s', value: ['a', 'b'] })` 支持单值与数组多态；同 MCP 会话内还可用 `remote_file`（`read`/`write`/`list`/`scratch-dir`）、`remote_exec`（含 `detach: true`）与 `remote_job`（`list`/`status`/`logs`/`watch`）操作远端机器。
+- **CLI 切换远端**：顶层命令统一支持 `bifrost browser --device <设备名或前缀> tabs`（别名 `--target` / `--client-id`），兼容 `bifrost remote --device <前缀> browser tabs`。
 - **指定自定义 CDP 端点**：`bifrost browser --endpoint http://127.0.0.1:9222 tabs` 或在 MCP/REPL 参数中传 `endpoint`。

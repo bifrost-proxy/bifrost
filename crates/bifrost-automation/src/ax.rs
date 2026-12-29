@@ -122,6 +122,48 @@ impl AxElement {
         )
     }
 
+    /// Returns true when the element is directly interactive (clickable, editable, toggleable,
+    /// focusable, or exposes native accessibility actions). Used by `state(interactive_only=true)`
+    /// to drop pure static layout/container noise while keeping original 1-based `index` values.
+    pub fn is_interactive(&self) -> bool {
+        if self.focused || !self.actions.is_empty() {
+            return true;
+        }
+        let role = self.role.trim().to_ascii_lowercase();
+        let role = role.strip_prefix("ax").unwrap_or(&role);
+        matches!(
+            role,
+            "button"
+                | "link"
+                | "textfield"
+                | "textarea"
+                | "textbox"
+                | "searchbox"
+                | "combobox"
+                | "checkbox"
+                | "radio"
+                | "radiobutton"
+                | "switch"
+                | "slider"
+                | "spinbutton"
+                | "tab"
+                | "menuitem"
+                | "menuitemcheckbox"
+                | "menuitemradio"
+                | "option"
+                | "listbox"
+                | "popupbutton"
+                | "menubutton"
+                | "incrementor"
+                | "disclosuretriangle"
+                | "segmentedcontrol"
+                | "treeitem"
+                | "gridcell"
+                | "select"
+                | "input"
+        )
+    }
+
     /// Semantic state signature excluding transient 1-based `index` so inserting or removing
     /// an early node does not mark every shifted sibling as modified and force a full fallback.
     fn diff_state_signature(&self) -> String {
@@ -167,6 +209,29 @@ pub struct AxSnapshot {
 impl AxSnapshot {
     pub fn find_by_index(&self, index: usize) -> Option<&AxElement> {
         self.elements.iter().find(|el| el.index == index)
+    }
+
+    /// Returns a view containing only interactive elements, preserving original 1-based `index`
+    /// values so callers can pass `element_index` directly to follow-up control actions.
+    pub fn filter_interactive(&self) -> AxSnapshot {
+        let elements = self
+            .elements
+            .iter()
+            .filter(|el| el.is_interactive())
+            .cloned()
+            .collect();
+        AxSnapshot {
+            title: self.title.clone(),
+            url: self.url.clone(),
+            app: self.app.clone(),
+            focused_element: self.focused_element,
+            elements,
+            truncated: self.truncated,
+            truncated_reason: self.truncated_reason.clone(),
+            omitted_nodes: self.omitted_nodes,
+            bounds_omitted: self.bounds_omitted,
+            skipped_frames: self.skipped_frames.clone(),
+        }
     }
 
     /// Returns a filtered view preserving original 1-based `index` values so callers
@@ -506,5 +571,34 @@ mod tests {
         let long = "a".repeat(200);
         let out = truncate_inline(&long, 10);
         assert_eq!(out, "aaaaaaaaaa...");
+    }
+
+    #[test]
+    fn filter_interactive_keeps_controls_and_preserves_indices() {
+        let mut static_text = sample_el(1, "StaticText", "Hello", None);
+        static_text.actions.clear();
+        let mut group = sample_el(2, "AXGroup", "Container", None);
+        group.actions.clear();
+        let btn = sample_el(3, "AXButton", "Submit", None);
+        let input = sample_el(4, "textbox", "Email", None);
+        let mut focused_node = sample_el(5, "generic", "Active", None);
+        focused_node.focused = true;
+        let mut action_node = sample_el(6, "AXCell", "Row 1", None);
+        action_node.actions = vec!["AXPress".to_string()];
+
+        let snap = AxSnapshot {
+            title: Some("Demo".to_string()),
+            url: Some("https://example.com".to_string()),
+            app: Some("Safari".to_string()),
+            focused_element: Some(5),
+            elements: vec![static_text, group, btn, input, focused_node, action_node],
+            ..Default::default()
+        };
+
+        let filtered = snap.filter_interactive();
+        let indices: Vec<usize> = filtered.elements.iter().map(|e| e.index).collect();
+        assert_eq!(indices, vec![3, 4, 5, 6]);
+        assert_eq!(filtered.focused_element, Some(5));
+        assert_eq!(filtered.title.as_deref(), Some("Demo"));
     }
 }

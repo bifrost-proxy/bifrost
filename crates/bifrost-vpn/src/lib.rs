@@ -296,6 +296,9 @@ async fn execute(cmd: Command, dir: &Path) -> io::Result<String> {
             options.validate()?;
             let _lock = control::lock(dir)?;
             let conf = profile::load(dir, &profile)?;
+            if let Some(sync) = internet::sync::State::open(dir, &profile, &conf)? {
+                return sync.connect(dir, &options, &mode, direct).await;
+            }
             if mode != "private" {
                 return internet::connect(dir, conf, &options, &mode, direct).await;
             }

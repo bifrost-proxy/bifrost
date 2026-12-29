@@ -14,6 +14,7 @@ mod private_ha;
 mod private_identity;
 mod private_policy;
 mod private_services;
+mod sync;
 pub use private_ha::{PrivateHaGuard, PrivateHaProjection, PrivateHaRow};
 pub use private_identity::PrivateIdentity;
 pub(crate) use private_policy::handle_private_network_policy;

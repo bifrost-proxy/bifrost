@@ -27,6 +27,11 @@ export type ManagerState = {
     state: string;
     interface?: string;
     ip?: string;
+    profile_sync?: {
+      phase: string;
+      active: number;
+      target: number | null;
+    } | null;
     handshake_age_seconds?: number | null;
     private_dns?: boolean;
     tx_bytes?: number;

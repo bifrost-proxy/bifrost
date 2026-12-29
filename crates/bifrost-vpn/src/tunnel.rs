@@ -126,6 +126,7 @@ impl Link for Probe {
 
 #[derive(Serialize, Clone)]
 pub struct Status {
+    profile_sync: crate::internet::sync::Status,
     pub state: &'static str,
     ip: Ipv4Addr,
     interface: String,
@@ -142,6 +143,7 @@ pub struct Status {
 impl Status {
     pub fn new(p: &Profile, interface: &str) -> Self {
         Self {
+            profile_sync: p.sync_status.clone(),
             state: "connecting",
             ip: p.ip,
             interface: interface.into(),
@@ -232,6 +234,8 @@ pub async fn session<L: Link>(
     tx: &watch::Sender<Status>,
     retry: u64,
 ) -> io::Result<()> {
+    p.private_ready
+        .store(false, std::sync::atomic::Ordering::Release);
     if p.keys.is_none() {
         if L::PROBE {
             return Err(invalid("Probe requires a WireGuard endpoint"));
@@ -288,11 +292,13 @@ async fn exchange<L: Link>(
         Tick,
         Local(usize),
         Network(usize),
+        Sync(Vec<u8>),
     }
     loop {
         let mut queries = vec![];
         let event = tokio::select! {
             _ = tick.tick() => Event::Tick,
+            Some(packet) = async {match &p.channel{Some(pipe)=>pipe.next().await,None=>std::future::pending().await}}, if tunnel.time_since_last_handshake().is_some()=>Event::Sync(packet),
             n = dev.read(&mut frame) => Event::Local(n?),
             n = socket.recv(&mut incoming) => Event::Network(n?),
         };
@@ -326,6 +332,7 @@ async fn exchange<L: Link>(
                     next_publish = now + Duration::from_secs(1);
                 }
             }
+            Event::Sync(packet) => queries.push(packet),
             Event::Local(n) => {
                 if n == 0 {
                     return Err(io::ErrorKind::UnexpectedEof.into());
@@ -350,9 +357,17 @@ async fn exchange<L: Link>(
                         }
                         TunnResult::WriteToTunnelV4(bytes, _) => {
                             last = Instant::now();
+                            if bifrost_proxy::vpn_egress::sync_packet::is_reply(bytes, p.ip) {
+                                if let Some(pipe) = &p.channel {
+                                    pipe.accept(bytes)
+                                }
+                                break;
+                            }
                             if let Some(packet) = Packet::parse(bytes, p.ip, true) {
                                 if dir.owns(&packet.flow) {
                                     queries = dir.answer(&bytes[28..])?;
+                                    p.private_ready
+                                        .store(dir.responded, std::sync::atomic::Ordering::Release);
                                     if dir.done() {
                                         tx.send_modify(|s| s.update(&tunnel, &dir, &seen));
                                         if L::PROBE {

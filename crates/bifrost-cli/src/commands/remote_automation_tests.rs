@@ -146,6 +146,8 @@ async fn handle_local_computer_and_browser_cover_status_abort_and_errors() {
                 click_count: 1,
                 app: Some("Notes".into()),
                 coordinate_space: None,
+                snapshot_id: None,
+                prefer_ax: None,
                 no_ax_press: false,
                 modifiers: Vec::new(),
                 duration_ms: None,

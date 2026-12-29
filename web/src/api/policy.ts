@@ -18,17 +18,34 @@ export interface AccountRule {
   ipv4_only?: boolean | null;
   no_quic?: boolean | null;
 }
+export interface ProfileSync {
+  mode: "off" | "rules_only" | "full";
+  interval_seconds: number;
+  template?: {
+    gateway_port?: number;
+    wireguard_port?: number;
+    keepalive?: number;
+    final_outbound?: string;
+    final_dns?: string;
+    route_rules?: unknown[];
+    dns_rules?: unknown[];
+    route_exclude_address?: string[];
+  };
+}
 export interface Plan {
+  profile_sync?: ProfileSync;
   id: string;
   rules: AccountRule[];
 }
 export interface Assignment {
+  profile_sync?: ProfileSync;
   protocol: string;
   user: string;
   plan?: string | null;
   rules: AccountRule[];
 }
 export type Policy = Record<Collection, Entity[]> & {
+  profile_sync?: ProfileSync;
   plans?: Plan[];
   assignments?: Assignment[];
 };
@@ -105,6 +122,10 @@ export function move(rows: Entity[], index: number, offset: number) {
 }
 
 export interface Observed {
+  profile_sync?: Record<
+    string,
+    { target: number; active: number; outcome: string }
+  >;
   fetches?: Record<string, Record<string, { revision: number; time: number }>>;
   revision: number;
   accounts: Record<

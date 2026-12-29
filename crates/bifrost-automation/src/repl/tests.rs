@@ -2193,3 +2193,91 @@ fn top_level_await_detector_covers_escapes_unicode_concise_arrows_and_comments()
     // Empty/EOF after `await` in object literal returns true (not followed by `:`).
     assert!(code_has_top_level_await("const o = { await"));
 }
+
+async fn eval_ctrl(mgr: &AutomationManager, sid: &str, code: &str) -> Result<Value> {
+    mgr.execute_repl(
+        &json!({ "session_id": sid, "code": code }),
+        AutomationScope::Control,
+        AutomationScope::Control,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn repl_wait_for_element_and_signature_hints_work_sync_and_async() {
+    let (_dir, mgr, _backend) = make_test_manager();
+
+    // Sync computer.waitForElement finds existing button and returns snapshot_id
+    let sync_res = eval_ctrl(
+        &mgr,
+        "wfe-1",
+        "computer.waitForElement({ app: 'Notes', query: 'Save', timeout_ms: 500, poll_ms: 50 })",
+    )
+    .await
+    .expect("sync waitForElement");
+    assert_eq!(sync_res["value"]["found"], true);
+    assert!(sync_res["value"]["snapshot_id"]
+        .as_str()
+        .unwrap()
+        .starts_with("cs_"));
+    assert_eq!(sync_res["value"]["attempts"], 1);
+
+    // Async computer.async.waitForElement timeout returns found=false cleanly
+    let timeout_res = eval_ctrl(
+        &mgr,
+        "wfe-2",
+        "await computer.async.waitForElement({ app: 'Notes', query: 'NonExistentButtonXYZ', timeout_ms: 150, poll_ms: 50 })",
+    )
+    .await
+    .expect("async waitForElement timeout");
+    assert_eq!(timeout_res["value"]["found"], false);
+
+    // InvalidArgument carries inline method signature hint & retryable flag
+    let hint_res = eval_ctrl(
+        &mgr,
+        "wfe-3",
+        r#"
+        try {
+          computer.click({ button: 'invalid_btn' });
+          ({ threw: false });
+        } catch (e) {
+          ({ threw: true, code: e.code, hint: e.hint || '', retryable: e.retryable });
+        }
+        "#,
+    )
+    .await
+    .expect("invalid arg catch");
+    assert_eq!(hint_res["value"]["threw"], true);
+    assert_eq!(hint_res["value"]["code"], "invalid_argument");
+    assert!(hint_res["value"]["hint"]
+        .as_str()
+        .unwrap()
+        .contains("Expected: computer.click("));
+    assert_eq!(hint_res["value"]["retryable"], false);
+
+    // Verify repl_method_signature_hint covers key browser & computer ops
+    for (surface, op) in [
+        ("computer", "state"),
+        ("computer", "screenshot"),
+        ("computer", "scroll"),
+        ("computer", "drag"),
+        ("computer", "set_value"),
+        ("computer", "press_key"),
+        ("browser", "state"),
+        ("browser", "screenshot"),
+        ("browser", "click"),
+        ("browser", "hover"),
+        ("browser", "drag"),
+        ("browser", "scroll"),
+        ("browser", "storage"),
+        ("browser", "cookies"),
+        ("browser", "select_option"),
+        ("browser", "handle_dialog"),
+    ] {
+        assert!(
+            super::repl_method_signature_hint(surface, op).is_some(),
+            "missing hint for {surface}.{op}"
+        );
+    }
+    assert!(super::repl_method_signature_hint("unknown", "noop").is_none());
+}

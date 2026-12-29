@@ -20,6 +20,8 @@ pub const ROLES: [&str; 10] = [
 #[serde(deny_unknown_fields)]
 pub struct Plan {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_sync: Option<profile_sync::Settings>,
     #[serde(default)]
     pub rules: Vec<Override>,
 }
@@ -30,6 +32,8 @@ pub struct Assignment {
     pub user: String,
     #[serde(default)]
     pub plan: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_sync: Option<profile_sync::Settings>,
     #[serde(default)]
     pub rules: Vec<Override>,
 }

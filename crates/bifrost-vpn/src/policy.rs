@@ -309,11 +309,14 @@ impl Plan {
     }
     pub async fn load(&self, client: &Client) -> io::Result<Snapshot> {
         let mut sets = HashMap::new();
+        let mut cache = Vec::new();
         for set in &self.sources {
             let tag = set["tag"].as_str().ok_or_else(bad)?;
-            sets.insert(tag.to_owned(), remote::fetch(client, set).await?);
+            let (compiled, source) = remote::fetch(client, set).await?;
+            sets.insert(tag.to_owned(), compiled);
+            cache.push(source);
         }
-        Ok(Snapshot(sets))
+        Ok(Snapshot(sets, Value::Array(cache)))
     }
     pub fn decide(&self, s: &Snapshot, t: &Target) -> Option<Decision> {
         self.matched(s, t).or(self.final_route)
@@ -325,7 +328,7 @@ impl Plan {
             .map(|(_, d)| *d)
     }
 }
-pub struct Snapshot(Sets);
+pub struct Snapshot(Sets, pub Value);
 
 impl Snapshot {
     pub fn len(&self) -> usize {
@@ -439,6 +442,7 @@ mod tests {
                     )
                 })
                 .collect(),
+            Value::Null,
         );
         assert_eq!(snap.len(), 2);
         let unmatched = Target {

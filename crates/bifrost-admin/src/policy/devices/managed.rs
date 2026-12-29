@@ -23,7 +23,7 @@ pub(super) struct Pair {
 }
 
 impl Store {
-    fn owner(&self, id: &str) -> Option<&String> {
+    pub(super) fn owner(&self, id: &str) -> Option<&String> {
         self.pairs
             .iter()
             .find(|(_, pair)| pair.id == id)

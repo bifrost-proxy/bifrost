@@ -710,7 +710,7 @@ fn install_host_bindings<'js>(
                 let cfg = svc.reload_config();
                 match svc.computer.execute_command(&op, &args, scope, &cfg) {
                     Ok(val) => serde_json::to_string(&val).unwrap_or_else(|_| "null".to_string()),
-                    Err(err) => automation_err_to_host_json(&err),
+                    Err(err) => automation_err_to_host_json_for("computer", &op, &err),
                 }
             },
         )
@@ -758,6 +758,7 @@ fn install_host_bindings<'js>(
                 handle.spawn(async move {
                     let cfg = svc.reload_config();
                     let remaining_ms = deadline_ms.saturating_sub(now_epoch_ms()).max(50);
+                    let op_name = op.clone();
                     let mut blocking = tokio::task::spawn_blocking(move || {
                         svc.computer.execute_command(&op, &args, scope, &cfg)
                     });
@@ -769,7 +770,7 @@ fn install_host_bindings<'js>(
                         }
                         res = &mut blocking => match res {
                             Ok(Ok(val)) => Some(serde_json::to_string(&val).unwrap_or_else(|_| "null".to_string())),
-                            Ok(Err(err)) => Some(automation_err_to_host_json(&err)),
+                            Ok(Err(err)) => Some(automation_err_to_host_json_for("computer", &op_name, &err)),
                             Err(join_err) => Some(host_err_json("execution_error", &format!("computer task failed: {join_err}"))),
                         },
                         _ = tokio::time::sleep(Duration::from_millis(remaining_ms)) => {
@@ -836,6 +837,7 @@ fn install_host_bindings<'js>(
                 let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Value>>(1);
                 let svc_spawn = svc.clone();
                 let intr_spawn = intr.clone();
+                let op_for_err = op.clone();
                 handle.spawn(async move {
                     let res = match tokio::time::timeout(
                         Duration::from_millis(remaining_ms),
@@ -868,7 +870,7 @@ fn install_host_bindings<'js>(
                 });
                 match res {
                     Ok(val) => serde_json::to_string(&val).unwrap_or_else(|_| "null".to_string()),
-                    Err(err) => automation_err_to_host_json(&err),
+                    Err(err) => automation_err_to_host_json_for("browser", &op_for_err, &err),
                 }
             },
         )
@@ -941,7 +943,7 @@ fn install_host_bindings<'js>(
                         }
                         res = exec_fut => match res {
                             Ok(val) => Some(serde_json::to_string(&val).unwrap_or_else(|_| "null".to_string())),
-                            Err(err) => Some(automation_err_to_host_json(&err)),
+                            Err(err) => Some(automation_err_to_host_json_for("browser", &op, &err)),
                         },
                         _ = tokio::time::sleep(Duration::from_millis(remaining_ms)) => {
                             intr.timed_out.store(true, Ordering::SeqCst);
@@ -1846,7 +1848,35 @@ fn host_err_json(kind: &str, message: &str) -> String {
     .to_string()
 }
 
+pub(crate) fn repl_method_signature_hint(surface: &str, op: &str) -> Option<&'static str> {
+    match (surface, op) {
+        ("computer", "state") => Some("Expected: computer.state({ app?, pid?, window_id?, query?, interactive_only?, max_depth?, max_nodes?, disable_diff?, include_snapshot?, include_screenshot?, include_document_text? })"),
+        ("computer", "screenshot") => Some("Expected: computer.screenshot({ app?, window_id?, display_index?, all_displays?, format?: 'jpeg'|'png', max_width?, region?: {x,y,width,height}|'x,y,w,h' })"),
+        ("computer", "click") => Some("Expected: computer.click({ element_index?, snapshot_id?, x?, y?, target?, coordinate_space?: 'logical'|'image', button?: 'left'|'right'|'middle', click_count?, modifiers?, prefer_ax?, app? })"),
+        ("computer", "scroll") => Some("Expected: computer.scroll({ direction?: 'up'|'down'|'left'|'right', amount?, unit?: 'line'|'pixel'|'page', pages?, element_index?, x?, y?, coordinate_space?: 'logical'|'image', app? })"),
+        ("computer", "drag") => Some("Expected: computer.drag({ from_x, from_y, to_x, to_y } or { from: {x,y}, to: {x,y}, coordinate_space?: 'logical'|'image', steps?, duration_ms? })"),
+        ("computer", "set_value") => Some("Expected: computer.setValue({ element_index, value, snapshot_id?, app? })"),
+        ("computer", "press_key") => Some("Expected: computer.pressKey(key, { action?: 'press'|'down'|'up', duration_ms?, app? })"),
+        ("browser", "state") => Some("Expected: browser.state({ tab_id?, query?, interactive_only?, max_depth?, max_nodes?, disable_diff?, include_snapshot?, include_screenshot? })"),
+        ("browser", "screenshot") => Some("Expected: browser.screenshot({ tab_id?, full_page?, max_width?, region?: {x,y,width,height}|'x,y,w,h' })"),
+        ("browser", "click") => Some("Expected: browser.click({ element_index?, selector?, x?, y?, target?, snapshot_id?, coordinate_space?: 'viewport'|'document'|'image', screenshot_id?, button?, click_count?, force?, tab_id? })"),
+        ("browser", "hover") => Some("Expected: browser.hover({ element_index?, selector?, x?, y?, target?, snapshot_id?, coordinate_space?: 'viewport'|'document'|'image', screenshot_id?, force?, tab_id? })"),
+        ("browser", "drag") => Some("Expected: browser.drag({ from: {index|selector|x,y}, to: {index|selector|x,y}, coordinate_space?: 'viewport'|'document'|'image', screenshot_id?, steps?, duration_ms?, tab_id? })"),
+        ("browser", "scroll") => Some("Expected: browser.scroll({ direction?: 'up'|'down'|'left'|'right', amount?, element_index?, selector?, x?, y?, coordinate_space?: 'viewport'|'document'|'image', screenshot_id?, tab_id? })"),
+        ("browser", "storage") => Some("Expected: browser.storage({ kind: 'local'|'session', action: 'get'|'set'|'remove'|'clear', key?, value?, tab_id? })"),
+        ("browser", "cookies") => Some("Expected: browser.cookies({ action: 'get'|'set'|'clear', url?, domain?, name?, value?, all?, tab_id? })"),
+        ("browser", "select_option") => Some("Expected: browser.selectOption({ element_index?|selector?, value|label|index|values|labels|indices, additive?, force?, tab_id? })"),
+        ("browser", "handle_dialog") => Some("Expected: browser.handleDialog({ accept?: true|false, prompt_text?, tab_id? })"),
+        _ => None,
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn automation_err_to_host_json(err: &AutomationError) -> String {
+    automation_err_to_host_json_for("", "", err)
+}
+
+fn automation_err_to_host_json_for(surface: &str, op: &str, err: &AutomationError) -> String {
     let structured = err.to_structured();
     let kind = match err {
         AutomationError::PolicyDenied(_) => "policy_denied",
@@ -1861,11 +1891,25 @@ fn automation_err_to_host_json(err: &AutomationError) -> String {
             "execution_error"
         }
     };
+    let hint = if matches!(err, AutomationError::InvalidArgument(_)) {
+        match (
+            structured.hint.as_deref(),
+            repl_method_signature_hint(surface, op),
+        ) {
+            (Some(h), Some(sig)) => Some(format!("{h} {sig}")),
+            (None, Some(sig)) => Some(sig.to_string()),
+            (Some(h), None) => Some(h.to_string()),
+            (None, None) => None,
+        }
+    } else {
+        structured.hint
+    };
     json!({
         "__bifrost_err": structured.message,
         "__bifrost_err_kind": kind,
         "__bifrost_err_code": structured.error_code,
-        "__bifrost_err_hint": structured.hint,
+        "__bifrost_err_hint": hint,
+        "__bifrost_err_retryable": structured.retryable,
         "__bifrost_err_details": structured.details,
     })
     .to_string()

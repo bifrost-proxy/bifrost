@@ -1,6 +1,18 @@
 import type en from "../en/vpnClient";
 
 const messages: Record<keyof typeof en, string> = {
+  sync: "配置同步 · 运行 / 目标",
+  sync_checking: "检查中",
+  sync_off: "关闭",
+  sync_rules_only: "仅规则",
+  sync_testing: "试运行",
+  sync_applied: "已应用",
+  sync_rejected: "已拒绝",
+  sync_rolled_back: "已回滚",
+  sync_retrying: "稍后重试",
+  sync_legacy: "兼容模式",
+  sync_failed: "失败",
+  sync_unchanged: "未变更",
   gatewayError: "无法连接网关，未安装新的系统路由。请检查网关地址和网络连接。",
   title: "本机 VPN 客户端",
   subtitle: "管理此设备的个人配置。导入文件不会更改当前连接。",

@@ -1,4 +1,16 @@
 const messages = {
+  sync: "Profile sync · active / target",
+  sync_checking: "Checking",
+  sync_off: "Off",
+  sync_rules_only: "Rules only",
+  sync_testing: "Testing",
+  sync_applied: "Applied",
+  sync_rejected: "Rejected",
+  sync_rolled_back: "Rolled back",
+  sync_retrying: "Retrying",
+  sync_legacy: "Legacy",
+  sync_failed: "Failed",
+  sync_unchanged: "Unchanged",
   gatewayError:
     "The gateway is unreachable. No routes were installed. Check the address and network.",
   title: "Local VPN client",

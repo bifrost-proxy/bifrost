@@ -6,6 +6,7 @@ import {
   Flex,
   Form,
   Input,
+  InputNumber,
   Modal,
   Popconfirm,
   Select,
@@ -29,6 +30,7 @@ import {
   type Observed,
   type Plan,
   type Policy,
+  type ProfileSync,
 } from "../../api/policy";
 import { useI18n } from "../../i18n";
 import { getApiErrorPayload } from "../../api/client";
@@ -38,7 +40,12 @@ import { AttentionPill, renderRuleActions } from "./helpers";
 type Kind = "plans" | "assignments" | "delivery";
 const identity = (row: Plan | Assignment) =>
   "id" in row ? row.id : row.protocol + "/" + row.user;
-type Draft = { id: string; plan?: string; rules: AccountRule[] };
+type Draft = {
+  profile_sync?: ProfileSync;
+  id: string;
+  plan?: string;
+  rules: AccountRule[];
+};
 
 export default function AccountPolicies({
   kind,
@@ -95,6 +102,7 @@ export default function AccountPolicies({
       ...options.keys(),
       ...(doc.assignments ?? []).map(identity),
       ...Object.keys(entries),
+      ...Object.keys(observed?.profile_sync ?? {}),
     ]);
     const accountByKey = new Map<string, Device>();
     for (const acc of accounts) {
@@ -104,6 +112,24 @@ export default function AccountPolicies({
     const activeRev = observed?.revision ?? 0;
     return (
       <Flex vertical gap={14}>
+        <Card
+          size="small"
+          title={l("Native VPN profile sync", "原生 VPN 配置同步")}
+        >
+          <Flex vertical gap={8}>
+            <SyncSettings
+              global
+              value={doc.profile_sync}
+              onChange={(profile_sync) => onChange({ ...doc, profile_sync })}
+            />
+            <Typography.Text type="secondary">
+              {l(
+                "Account settings override shared plans and the default. Publish changes to apply them on the next check. Credentials stay on the device.",
+                "账号设置优先于共享方案和全局默认值。发布后，客户端将在下次检查时应用修改，凭据保留在设备上。",
+              )}
+            </Typography.Text>
+          </Flex>
+        </Card>
         <Flex wrap align="center" gap={10} justify="space-between">
           <Typography.Text type="secondary">
             {l(
@@ -179,6 +205,36 @@ export default function AccountPolicies({
               ),
             },
             {
+              title: l(
+                "Profile receipt · active / target",
+                "配置回执 · 运行 / 目标",
+              ),
+              render: (_, r) => {
+                const report = observed?.profile_sync?.[r.id];
+                if (!report) return "—";
+                return (
+                  <Space>
+                    <Tag
+                      color={
+                        report.outcome === "applied"
+                          ? "green"
+                          : report.outcome === "unchanged"
+                            ? "blue"
+                            : "orange"
+                      }
+                    >
+                      {t(
+                        `vpnClient.sync_${report.outcome}` as Parameters<
+                          typeof t
+                        >[0],
+                      )}
+                    </Tag>
+                    {report.active} / {report.target}
+                  </Space>
+                );
+              },
+            },
+            {
               title: l("Last fetch", "最近拉取"),
               render: (_, r) =>
                 r.summary.latestTime
@@ -222,6 +278,7 @@ export default function AccountPolicies({
       id: row ? identity(row) : undefined,
       plan: row && "plan" in row ? (row.plan ?? undefined) : undefined,
       rules: row ? structuredClone(row.rules) : [],
+      profile_sync: row?.profile_sync,
     });
     setEditing(i);
   }
@@ -230,7 +287,11 @@ export default function AccountPolicies({
     const rules = values.rules ?? [];
     if (group) {
       const plans = [...(doc.plans ?? [])];
-      plans[editing] = { id: values.id, rules };
+      plans[editing] = {
+        id: values.id,
+        rules,
+        profile_sync: values.profile_sync,
+      };
       onChange({ ...doc, plans });
     } else {
       const [protocol, user] = values.id.split("/");
@@ -238,6 +299,7 @@ export default function AccountPolicies({
       assignments[editing] = {
         protocol,
         user,
+        profile_sync: values.profile_sync,
         plan: values.plan ?? null,
         rules,
       };
@@ -390,6 +452,12 @@ export default function AccountPolicies({
               />
             </Form.Item>
           )}
+          <Form.Item
+            name="profile_sync"
+            label={l("VPN profile sync", "VPN 配置同步")}
+          >
+            <SyncSettings />
+          </Form.Item>
           <Typography.Paragraph type="secondary">
             {l(
               "Use domain suffixes or IP/CIDR. DNS and IPv4 apply to domains only. A fixed account exit overrides node selection.",
@@ -507,6 +575,126 @@ export default function AccountPolicies({
           </Form.List>
         </Form>
       </Modal>
+    </Flex>
+  );
+}
+
+function SyncSettings({
+  global = false,
+  value,
+  onChange,
+}: {
+  global?: boolean;
+  value?: ProfileSync;
+  onChange?: (v?: ProfileSync) => void;
+}) {
+  const { locale } = useI18n();
+  const l = (en: string, zh: string) => (locale === "zh-CN" ? zh : en);
+  const modeLabel = l("Sync mode", "同步模式");
+  const periodLabel = l("Check interval (s)", "检查间隔（秒）");
+  const template = value?.template;
+  const setField = (key: string, field?: number | string | null) => {
+    if (value)
+      onChange?.({
+        ...value,
+        template: { ...template, [key]: field ?? undefined },
+      });
+  };
+  return (
+    <Flex
+      wrap
+      gap={12}
+      align="center"
+      data-testid={global ? "profile-sync-default" : "profile-sync-override"}
+    >
+      <Select
+        aria-label={modeLabel}
+        style={{ minWidth: 156 }}
+        value={value?.mode ?? "inherit"}
+        onChange={(mode: ProfileSync["mode"] | "inherit") =>
+          onChange?.(
+            mode === "inherit"
+              ? undefined
+              : { mode, interval_seconds: value?.interval_seconds ?? 900 },
+          )
+        }
+        options={[
+          {
+            value: "inherit",
+            label: global
+              ? l("Default · rules only", "默认 · 仅规则")
+              : l("Inherit", "继承上级"),
+          },
+          { value: "off", label: l("Off", "关闭刷新") },
+          { value: "rules_only", label: l("Rules only", "仅刷新规则") },
+          { value: "full", label: l("Full profile", "全量配置") },
+        ]}
+      />
+      {value && (
+        <Space>
+          <Typography.Text>{periodLabel}</Typography.Text>
+          <InputNumber
+            aria-label={periodLabel}
+            min={60}
+            max={86400}
+            precision={0}
+            value={value.interval_seconds}
+            onChange={(n) =>
+              onChange?.({ ...value, interval_seconds: n ?? 900 })
+            }
+          />
+        </Space>
+      )}
+      {value?.mode === "full" && (
+        <>
+          <Select
+            aria-label={l("Default route", "默认出口")}
+            allowClear
+            style={{ minWidth: 140 }}
+            placeholder={l("Default route", "默认出口")}
+            value={template?.final_outbound ?? undefined}
+            onChange={(v) => setField("final_outbound", v)}
+            options={[
+              { value: "gateway", label: l("Gateway", "网关") },
+              { value: "DIRECT", label: l("Direct", "直连") },
+            ]}
+          />
+          <Select
+            aria-label={l("Default DNS", "默认 DNS")}
+            allowClear
+            style={{ minWidth: 140 }}
+            placeholder={l("Default DNS", "默认 DNS")}
+            value={template?.final_dns ?? undefined}
+            onChange={(v) => setField("final_dns", v)}
+            options={["System-DNS", "CN-DNS", "Global-DNS", "Domain-IP"].map(
+              (value) => ({ value, label: value }),
+            )}
+          />
+          {(["gateway_port", "wireguard_port", "keepalive"] as const).map(
+            (key, i) => {
+              const label = [
+                l("Proxy port", "代理端口"),
+                l("WireGuard port", "WireGuard 端口"),
+                l("Keepalive (s)", "保活间隔（秒）"),
+              ][i];
+              return (
+                <Space key={key}>
+                  <Typography.Text>{label}</Typography.Text>
+                  <InputNumber
+                    aria-label={label}
+                    min={i === 2 ? 0 : 1}
+                    max={65535}
+                    precision={0}
+                    value={template?.[key]}
+                    placeholder={l("Original", "原值")}
+                    onChange={(v) => setField(key, v)}
+                  />
+                </Space>
+              );
+            },
+          )}
+        </>
+      )}
     </Flex>
   );
 }
