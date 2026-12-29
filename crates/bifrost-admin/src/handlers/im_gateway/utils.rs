@@ -480,8 +480,75 @@ fn inline_status_value(value: &str) -> String {
             model_config.reasoning_effort = Some(effort.to_string());
         }
     }
-    let status_context = bifrost_agent::StatusRuntimeContext { agent_type: Some("External Runner Agent".to_string()), runner_type: Some(effective.settings.adapter), runner_id: Some(effective.runner_id), model: model_config.model, model_provider: model_config.model_provider.or(model_config.model_source), model_reasoning_effort: model_config.reasoning_effort, model_reasoning_summary: model_config.reasoning_summary, external_conversation_id: state.as_ref().and_then(|state| state.external_conversation_id.clone()), external_thread_id: state.and_then(|state| state.external_thread_id) };
-    status_context
+    bifrost_agent::StatusRuntimeContext { agent_type: Some("External Runner Agent".to_string()), runner_type: Some(effective.settings.adapter), runner_id: Some(effective.runner_id), model: model_config.model, model_provider: model_config.model_provider.or(model_config.model_source), model_reasoning_effort: model_config.reasoning_effort, model_reasoning_summary: model_config.reasoning_summary, external_conversation_id: state.as_ref().and_then(|state| state.external_conversation_id.clone()), external_thread_id: state.and_then(|state| state.external_thread_id) }
+}
+
+pub(super) fn resolve_im_status_runtime_context_for_provider(
+    agent_config: &crate::im_gateway::agent::ImAgentConfig,
+    external_cli_config: &crate::im_gateway::external_cli::ExternalCliGatewayConfig,
+    provider: &ImProviderConfig,
+    session_key: &str,
+    runner_id_override: Option<&str>,
+) -> bifrost_agent::StatusRuntimeContext {
+    let configured_runner_id = runner_id_override.or_else(|| {
+        agent_config
+            .runner
+            .as_ref()
+            .and_then(|runner| runner.custom_runner_id())
+    });
+    let effective = crate::im_gateway::external_cli::effective_config_for_provider_and_runner(
+        external_cli_config,
+        Some(provider.id.as_str()),
+        configured_runner_id,
+    );
+    let mut model_config =
+        crate::im_gateway::external_cli::resolve_external_cli_status_model_config(
+            &effective.settings.adapter,
+            &effective.settings.adapter_config,
+        );
+    let own_state = crate::im_gateway::session_state::load_session_state(
+        session_key,
+        &effective.settings.adapter,
+        Some(&effective.runner_id),
+    );
+    let override_state = load_effective_session_override_state(
+        provider,
+        session_key,
+        &effective.settings.adapter,
+        Some(&effective.runner_id),
+    );
+    if let Some(state) = override_state.as_ref() {
+        if let Some(model) = state
+            .model_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            model_config.model = Some(model.to_string());
+            model_config.model_provider = state.model_override_source.clone();
+        }
+        if let Some(effort) = state
+            .reasoning_effort_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            model_config.reasoning_effort = Some(effort.to_string());
+        }
+    }
+    bifrost_agent::StatusRuntimeContext {
+        agent_type: Some("External Runner Agent".to_string()),
+        runner_type: Some(effective.settings.adapter),
+        runner_id: Some(effective.runner_id),
+        model: model_config.model,
+        model_provider: model_config.model_provider.or(model_config.model_source),
+        model_reasoning_effort: model_config.reasoning_effort,
+        model_reasoning_summary: model_config.reasoning_summary,
+        external_conversation_id: own_state
+            .as_ref()
+            .and_then(|state| state.external_conversation_id.clone()),
+        external_thread_id: own_state.and_then(|state| state.external_thread_id),
+    }
 }
 
 pub(super) fn status_context_from_agent_runner(

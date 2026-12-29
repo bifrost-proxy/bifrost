@@ -342,15 +342,12 @@ async fn handle_concurrent_event_during_chat_inner(
         };
         let images = resolve_event_images(client, &provider, event, &message.images).await;
         let files = resolve_event_files(client, &provider, event, &message.files).await;
-        let context = Some(crate::im_gateway::queue_manager::QueueItemContext {
-            event_id: event.event_id.clone(),
-            message_id: event.source.message_id.clone(),
-            user_id: event.source.user_id.clone(),
-            user_name: event.source.user_name.clone(),
-            group_turn_id: group_turn_id.clone(),
-            thread_id: message.thread_id.clone(),
-            root_id: message.root_id.clone(),
-        });
+        let context = Some(
+            crate::im_gateway::queue_manager::QueueItemContext::from_event(
+                event,
+                group_turn_id.clone(),
+            ),
+        );
         let queued = queue_manager.push_queue_with_attachments_and_context(
             &session_key,
             message_text,

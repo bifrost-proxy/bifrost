@@ -1327,6 +1327,7 @@ async fn owner_takeover_in_group_thread_covers_scenario_a_and_scenario_b() {
         thread_id: Some("omt_1".to_string()),
         root_id: Some("om_root_1".to_string()),
         group_turn_id: None,
+        ..Default::default()
     };
     let restored_owner_event =
         event_loop::event_for_queue_item(&guest_event, Some(&queued_owner_ctx));

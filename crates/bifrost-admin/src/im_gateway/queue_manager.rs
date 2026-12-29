@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use crate::im_gateway::external_cli::ExternalCliFileInput;
-use crate::im_gateway::types::ImEvent;
+use crate::im_gateway::types::{ImDocCommentContext, ImEvent};
 use bifrost_agent::session::{GuideChannel, GuideMessageChannel};
 
 /// IM reply and group-turn state that must follow a queued message.
@@ -29,6 +29,52 @@ pub struct QueueItemContext {
     pub group_turn_id: Option<String>,
     pub thread_id: Option<String>,
     pub root_id: Option<String>,
+    /// Originating channel / reply-route metadata so queued items from a
+    /// different IM surface (P2P vs group vs thread vs Feishu doc comment)
+    /// always preserve their exact outbound target when dequeued.
+    pub event_type: Option<String>,
+    pub chat_id: Option<String>,
+    pub chat_type: Option<String>,
+    pub sender_type: Option<String>,
+    pub parent_id: Option<String>,
+    pub raw_type: Option<String>,
+    pub doc_comment: Option<ImDocCommentContext>,
+}
+
+impl QueueItemContext {
+    pub fn from_event(event: &ImEvent, group_turn_id: Option<String>) -> Self {
+        Self {
+            event_id: event.event_id.clone(),
+            message_id: event.source.message_id.clone(),
+            user_id: event.source.user_id.clone(),
+            user_name: event.source.user_name.clone(),
+            group_turn_id,
+            thread_id: event
+                .message
+                .as_ref()
+                .and_then(|message| message.thread_id.clone()),
+            root_id: event
+                .message
+                .as_ref()
+                .and_then(|message| message.root_id.clone()),
+            event_type: Some(event.event_type.clone()),
+            chat_id: event.source.chat_id.clone(),
+            chat_type: event.source.chat_type.clone(),
+            sender_type: event.source.sender_type.clone(),
+            parent_id: event
+                .message
+                .as_ref()
+                .and_then(|message| message.parent_id.clone()),
+            raw_type: event
+                .message
+                .as_ref()
+                .and_then(|message| message.raw_type.clone()),
+            doc_comment: event
+                .message
+                .as_ref()
+                .and_then(|message| message.doc_comment.clone()),
+        }
+    }
 }
 
 /// A queued message with a sequence number.
@@ -117,6 +163,12 @@ pub struct SessionQueueManager {
     /// belonging to the currently executing turn for each session. Used to prevent
     /// live-steering a follow-up from a different thread into the wrong reply route.
     active_turn_thread_ids: DashMap<String, Option<String>>,
+
+    /// Full originating reply-route key (e.g. `p2p:<chat>`, `group:<chat>`,
+    /// `group:<chat>:thread:<tid>`, `doc:<type>:<token>:<comment>`) belonging to
+    /// the currently executing turn for each session. Prevents live-steering a
+    /// message from a different channel/source into an active Manager turn.
+    active_turn_route_keys: DashMap<String, String>,
 }
 
 /// Maximum number of queued messages per session.
@@ -140,6 +192,7 @@ impl SessionQueueManager {
             max_global_attachment_bytes: MAX_GLOBAL_QUEUE_ATTACHMENT_BYTES,
             pending_turn_events: DashMap::new(),
             active_turn_thread_ids: DashMap::new(),
+            active_turn_route_keys: DashMap::new(),
         }
     }
 
@@ -468,6 +521,7 @@ impl SessionQueueManager {
 
     pub fn clear_active_turn_thread_id(&self, session_key: &str) {
         self.active_turn_thread_ids.remove(session_key);
+        self.active_turn_route_keys.remove(session_key);
     }
 
     #[cfg(test)]
@@ -494,6 +548,42 @@ impl SessionQueueManager {
         active.value().as_deref() != incoming
     }
 
+    pub fn set_active_turn_route_key(&self, session_key: &str, route_key: impl Into<String>) {
+        let normalized = route_key.into();
+        let trimmed = normalized.trim();
+        if trimmed.is_empty() {
+            self.active_turn_route_keys.remove(session_key);
+        } else {
+            self.active_turn_route_keys
+                .insert(session_key.to_string(), trimmed.to_string());
+        }
+    }
+
+    pub fn clear_active_turn_route_key(&self, session_key: &str) {
+        self.active_turn_route_keys.remove(session_key);
+    }
+
+    #[cfg(test)]
+    pub fn active_turn_route_key(&self, session_key: &str) -> Option<String> {
+        self.active_turn_route_keys
+            .get(session_key)
+            .map(|entry| entry.value().clone())
+    }
+
+    /// Returns `true` when `session_key` has an active turn whose originating
+    /// channel/reply route differs from `incoming_route_key` (e.g. P2P vs doc
+    /// comment, P2P vs group, or doc comment A vs doc comment B).
+    pub fn is_cross_route_message(&self, session_key: &str, incoming_route_key: &str) -> bool {
+        let Some(active) = self.active_turn_route_keys.get(session_key) else {
+            return false;
+        };
+        let incoming = incoming_route_key.trim();
+        if incoming.is_empty() {
+            return false;
+        }
+        active.value().as_str() != incoming
+    }
+
     /// Clear user-visible guide and queue state for a session. Live group-turn
     /// tracking deliberately survives until the active runner reports its
     /// terminal outcome, including when an API request stops/deletes a session.
@@ -515,10 +605,14 @@ impl SessionQueueManager {
     /// retaining these queues would let a replacement account inherit work
     /// from the deleted event pipeline.
     pub fn clear_provider(&self, provider_id: &str) {
-        let direct_prefix = format!("{}:", provider_id.trim());
-        let group_prefix = format!("im:{}:group:", provider_id.trim());
+        let trimmed_provider_id = provider_id.trim();
+        let manager_prefix = format!("{trimmed_provider_id}:");
+        let direct_prefix = format!("direct:{trimmed_provider_id}:");
+        let im_prefix = format!("im:{trimmed_provider_id}:");
         let belongs_to_provider = |session_key: &str| {
-            session_key.starts_with(&direct_prefix) || session_key.starts_with(&group_prefix)
+            session_key.starts_with(&manager_prefix)
+                || session_key.starts_with(&direct_prefix)
+                || session_key.starts_with(&im_prefix)
         };
         self.guide_slots
             .retain(|session_key, _| !belongs_to_provider(session_key));
@@ -538,6 +632,8 @@ impl SessionQueueManager {
         self.pending_turn_events
             .retain(|session_key, _| !belongs_to_provider(session_key));
         self.active_turn_thread_ids
+            .retain(|session_key, _| !belongs_to_provider(session_key));
+        self.active_turn_route_keys
             .retain(|session_key, _| !belongs_to_provider(session_key));
     }
 
@@ -1083,6 +1179,7 @@ mod tests {
             group_turn_id: Some("turn-2".to_string()),
             thread_id: Some("omt_q_1".to_string()),
             root_id: Some("message-1".to_string()),
+            ..Default::default()
         };
         mgr.push_queue_with_images_and_context(
             "s1",
@@ -1222,5 +1319,93 @@ mod tests {
         mgr.set_active_turn_thread_id(sk, Some("omt_A"));
         mgr.clear_active_turn_thread_id(sk);
         assert_eq!(mgr.active_turn_thread_id(sk), None);
+    }
+
+    #[test]
+    fn active_turn_route_tracking_isolates_cross_channel_messages_and_clears_all_namespaces() {
+        let mgr = SessionQueueManager::new();
+        let sk = "feishu-main:ou_owner";
+
+        assert_eq!(mgr.active_turn_route_key(sk), None);
+        assert!(!mgr.is_cross_route_message(sk, "p2p:oc_p2p"));
+
+        mgr.set_active_turn_route_key(sk, "p2p:oc_p2p");
+        assert_eq!(mgr.active_turn_route_key(sk).as_deref(), Some("p2p:oc_p2p"));
+        assert!(!mgr.is_cross_route_message(sk, "p2p:oc_p2p"));
+        assert!(mgr.is_cross_route_message(sk, "doc:docx:tok1:cmt1"));
+        assert!(mgr.is_cross_route_message(sk, "group:oc_grp"));
+        assert!(!mgr.is_cross_route_message(sk, "   "));
+
+        mgr.set_active_turn_route_key(sk, "doc:docx:tok1:cmt1");
+        assert!(!mgr.is_cross_route_message(sk, "doc:docx:tok1:cmt1"));
+        assert!(mgr.is_cross_route_message(sk, "doc:docx:tok1:cmt2"));
+        assert!(mgr.is_cross_route_message(sk, "p2p:oc_p2p"));
+
+        mgr.clear_active_turn_route_key(sk);
+        assert_eq!(mgr.active_turn_route_key(sk), None);
+
+        // clear_provider must also clear `im:{pid}:doc:...` and `direct:{pid}:...` namespaces
+        mgr.push_queue("feishu-a:ou_owner", "mgr".into()).unwrap();
+        mgr.push_queue("direct:feishu-a:ou_owner", "direct".into())
+            .unwrap();
+        mgr.push_queue("im:feishu-a:doc:docx:tok:cmt", "doc".into())
+            .unwrap();
+        mgr.push_queue("feishu-b:ou_owner", "keep".into()).unwrap();
+        mgr.set_active_turn_route_key("feishu-a:ou_owner", "p2p:oc_a");
+        mgr.set_active_turn_route_key("feishu-b:ou_owner", "p2p:oc_b");
+
+        mgr.clear_provider("feishu-a");
+        assert!(mgr.queue_status("feishu-a:ou_owner").is_empty());
+        assert!(mgr.queue_status("direct:feishu-a:ou_owner").is_empty());
+        assert!(mgr.queue_status("im:feishu-a:doc:docx:tok:cmt").is_empty());
+        assert_eq!(mgr.active_turn_route_key("feishu-a:ou_owner"), None);
+        assert_eq!(mgr.queue_status("feishu-b:ou_owner").len(), 1);
+        assert_eq!(
+            mgr.active_turn_route_key("feishu-b:ou_owner").as_deref(),
+            Some("p2p:oc_b")
+        );
+    }
+
+    #[test]
+    fn queue_item_context_from_event_preserves_doc_comment_and_channel_route_fields() {
+        let doc_event = ImEvent {
+            event_id: "ev_doc_ctx".to_string(),
+            provider_id: "feishu-main".to_string(),
+            provider_type: crate::im_gateway::types::ImProviderType::Feishu,
+            event_type: "doc.comment.notice".to_string(),
+            source: crate::im_gateway::types::ImEventSource {
+                chat_id: Some("doc:docx:tok_a:cmt_1".to_string()),
+                chat_type: Some("doc_comment".to_string()),
+                user_id: Some("ou_owner".to_string()),
+                user_name: Some("Owner".to_string()),
+                sender_type: Some("user".to_string()),
+                message_id: Some("rep_1".to_string()),
+            },
+            message: Some(crate::im_gateway::types::ImEventMessage {
+                text: "check doc".to_string(),
+                raw_type: Some("doc_comment".to_string()),
+                doc_comment: Some(ImDocCommentContext {
+                    file_token: "tok_a".to_string(),
+                    file_type: "docx".to_string(),
+                    comment_id: "cmt_1".to_string(),
+                    reply_id: Some("rep_1".to_string()),
+                    is_mentioned: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            received_at: 100,
+            raw_digest: None,
+        };
+        let ctx = QueueItemContext::from_event(&doc_event, None);
+        assert_eq!(ctx.event_type.as_deref(), Some("doc.comment.notice"));
+        assert_eq!(ctx.chat_id.as_deref(), Some("doc:docx:tok_a:cmt_1"));
+        assert_eq!(ctx.chat_type.as_deref(), Some("doc_comment"));
+        assert_eq!(ctx.sender_type.as_deref(), Some("user"));
+        assert_eq!(ctx.raw_type.as_deref(), Some("doc_comment"));
+        assert_eq!(
+            ctx.doc_comment.as_ref().map(|d| d.comment_id.as_str()),
+            Some("cmt_1")
+        );
     }
 }

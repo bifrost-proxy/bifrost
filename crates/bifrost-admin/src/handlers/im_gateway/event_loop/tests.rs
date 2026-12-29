@@ -409,6 +409,7 @@ fn queued_event_restores_the_triggering_reply_target() {
         group_turn_id: Some("turn-m2".to_string()),
         thread_id: Some("omt_queue_thread".to_string()),
         root_id: Some("m1".to_string()),
+        ..Default::default()
     };
 
     let queued = event_for_queue_item(&base, Some(&context));
@@ -1390,4 +1391,243 @@ pub(super) fn recorder_test_request(
         inject_bifrost_tools: false,
         skill_paths: Vec::new(),
     }
+}
+
+#[test]
+fn event_for_queue_item_restores_full_channel_route_across_doc_comment_p2p_and_group() {
+    use crate::im_gateway::queue_manager::QueueItemContext;
+    use crate::im_gateway::types::{ImDocCommentContext, ImEventMessage, ImEventSource};
+
+    let p2p_base = ImEvent {
+        event_id: "ev_p2p_base".to_string(),
+        provider_id: "feishu-main".to_string(),
+        provider_type: ImProviderType::Feishu,
+        event_type: "message.receive".to_string(),
+        source: ImEventSource {
+            chat_id: Some("oc_p2p".to_string()),
+            chat_type: Some("p2p".to_string()),
+            user_id: Some("ou_owner".to_string()),
+            user_name: Some("Owner".to_string()),
+            sender_type: Some("user".to_string()),
+            message_id: Some("om_p2p_1".to_string()),
+        },
+        message: Some(ImEventMessage {
+            text: "hello from p2p".to_string(),
+            raw_type: Some("text".to_string()),
+            ..Default::default()
+        }),
+        received_at: 1,
+        raw_digest: None,
+    };
+    let doc_event = ImEvent {
+        event_id: "ev_doc_queued".to_string(),
+        provider_id: "feishu-main".to_string(),
+        provider_type: ImProviderType::Feishu,
+        event_type: crate::im_gateway::feishu::DOC_COMMENT_NOTICE_EVENT_TYPE.to_string(),
+        source: ImEventSource {
+            chat_id: Some("doc:docx:Z7EL:7724".to_string()),
+            chat_type: Some("doc_comment".to_string()),
+            user_id: Some("ou_owner".to_string()),
+            user_name: None,
+            sender_type: Some("user".to_string()),
+            message_id: Some("rep_7724".to_string()),
+        },
+        message: Some(ImEventMessage {
+            text: "doc comment".to_string(),
+            raw_type: Some("doc_comment".to_string()),
+            doc_comment: Some(ImDocCommentContext {
+                file_token: "Z7EL".to_string(),
+                file_type: "docx".to_string(),
+                comment_id: "7724".to_string(),
+                reply_id: Some("rep_7724".to_string()),
+                is_mentioned: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        received_at: 2,
+        raw_digest: None,
+    };
+    let group_event = ImEvent {
+        event_id: "ev_grp_queued".to_string(),
+        provider_id: "feishu-main".to_string(),
+        provider_type: ImProviderType::Feishu,
+        event_type: "message.receive".to_string(),
+        source: ImEventSource {
+            chat_id: Some("oc_grp_9".to_string()),
+            chat_type: Some("group".to_string()),
+            user_id: Some("ou_owner".to_string()),
+            user_name: Some("Owner".to_string()),
+            sender_type: Some("user".to_string()),
+            message_id: Some("om_grp_9".to_string()),
+        },
+        message: Some(ImEventMessage {
+            text: "group msg".to_string(),
+            raw_type: Some("text".to_string()),
+            thread_id: Some("omt_9".to_string()),
+            root_id: Some("om_root_9".to_string()),
+            parent_id: Some("om_parent_9".to_string()),
+            ..Default::default()
+        }),
+        received_at: 3,
+        raw_digest: None,
+    };
+
+    // P2P turn -> queued doc_comment restores doc_comment completely
+    let doc_ctx = QueueItemContext::from_event(&doc_event, None);
+    let restored_doc = event_for_queue_item(&p2p_base, Some(&doc_ctx));
+    assert_eq!(
+        restored_doc.event_type,
+        crate::im_gateway::feishu::DOC_COMMENT_NOTICE_EVENT_TYPE
+    );
+    assert_eq!(
+        restored_doc.source.chat_type.as_deref(),
+        Some("doc_comment")
+    );
+    assert_eq!(
+        restored_doc.source.chat_id.as_deref(),
+        Some("doc:docx:Z7EL:7724")
+    );
+    assert_eq!(
+        restored_doc
+            .message
+            .as_ref()
+            .and_then(|m| m.doc_comment.as_ref())
+            .map(|d| d.comment_id.as_str()),
+        Some("7724")
+    );
+    assert!(is_feishu_doc_comment_event(&restored_doc));
+
+    // Doc comment turn -> queued P2P CLEARS doc_comment and restores p2p route!
+    let p2p_ctx = QueueItemContext::from_event(&p2p_base, None);
+    let restored_p2p = event_for_queue_item(&doc_event, Some(&p2p_ctx));
+    assert_eq!(restored_p2p.event_type, "message.receive");
+    assert_eq!(restored_p2p.source.chat_type.as_deref(), Some("p2p"));
+    assert_eq!(restored_p2p.source.chat_id.as_deref(), Some("oc_p2p"));
+    assert!(restored_p2p
+        .message
+        .as_ref()
+        .and_then(|m| m.doc_comment.as_ref())
+        .is_none());
+    assert!(!is_feishu_doc_comment_event(&restored_p2p));
+
+    // Doc comment turn -> queued group thread restores group + thread_id + parent_id and clears doc_comment!
+    let grp_ctx = QueueItemContext::from_event(&group_event, Some("turn_9".to_string()));
+    let restored_grp = event_for_queue_item(&doc_event, Some(&grp_ctx));
+    assert_eq!(restored_grp.source.chat_type.as_deref(), Some("group"));
+    assert_eq!(restored_grp.source.chat_id.as_deref(), Some("oc_grp_9"));
+    assert_eq!(
+        restored_grp
+            .message
+            .as_ref()
+            .and_then(|m| m.thread_id.as_deref()),
+        Some("omt_9")
+    );
+    assert_eq!(
+        restored_grp
+            .message
+            .as_ref()
+            .and_then(|m| m.parent_id.as_deref()),
+        Some("om_parent_9")
+    );
+    assert!(!is_feishu_doc_comment_event(&restored_grp));
+}
+
+#[test]
+fn multi_provider_manager_sessions_and_reply_route_isolation_keys_stay_strictly_isolated() {
+    use crate::im_gateway::types::{ImDocCommentContext, ImEventMessage, ImEventSource};
+
+    let mut provider_a = crate::handlers::im_gateway::tests::test_provider();
+    provider_a.id = "feishu-a".to_string();
+    provider_a.owner_open_id = Some("ou_owner".to_string());
+    let mut provider_b = provider_a.clone();
+    provider_b.id = "feishu-b".to_string();
+
+    let doc_a = ImEvent {
+        event_id: "ev_a".to_string(),
+        provider_id: "feishu-a".to_string(),
+        provider_type: ImProviderType::Feishu,
+        event_type: crate::im_gateway::feishu::DOC_COMMENT_NOTICE_EVENT_TYPE.to_string(),
+        source: ImEventSource {
+            chat_id: Some("doc:docx:tok1:cmt1".to_string()),
+            chat_type: Some("doc_comment".to_string()),
+            user_id: Some("ou_owner".to_string()),
+            ..Default::default()
+        },
+        message: Some(ImEventMessage {
+            doc_comment: Some(ImDocCommentContext {
+                file_token: "tok1".to_string(),
+                file_type: "docx".to_string(),
+                comment_id: "cmt1".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        received_at: 1,
+        raw_digest: None,
+    };
+    let mut doc_b = doc_a.clone();
+    doc_b.provider_id = "feishu-b".to_string();
+
+    assert_eq!(
+        session_key_for_provider_event(&provider_a, &doc_a),
+        "feishu-a:ou_owner"
+    );
+    assert_eq!(
+        session_key_for_provider_event(&provider_b, &doc_b),
+        "feishu-b:ou_owner"
+    );
+    assert_ne!(
+        session_key_for_provider_event(&provider_a, &doc_a),
+        session_key_for_provider_event(&provider_b, &doc_b)
+    );
+
+    let p2p_a = ImEvent {
+        event_id: "ev_p2p_a".to_string(),
+        provider_id: "feishu-a".to_string(),
+        provider_type: ImProviderType::Feishu,
+        event_type: "message.receive".to_string(),
+        source: ImEventSource {
+            chat_id: Some("oc_p2p".to_string()),
+            chat_type: Some("p2p".to_string()),
+            user_id: Some("ou_owner".to_string()),
+            message_id: Some("om_1".to_string()),
+            ..Default::default()
+        },
+        message: Some(ImEventMessage::default()),
+        received_at: 2,
+        raw_digest: None,
+    };
+    let grp_a_1 = ImEvent {
+        event_id: "ev_g1".to_string(),
+        provider_id: "feishu-a".to_string(),
+        provider_type: ImProviderType::Feishu,
+        event_type: "message.receive".to_string(),
+        source: ImEventSource {
+            chat_id: Some("oc_grp".to_string()),
+            chat_type: Some("group".to_string()),
+            user_id: Some("ou_owner".to_string()),
+            message_id: Some("om_g1".to_string()),
+            ..Default::default()
+        },
+        message: Some(ImEventMessage::default()),
+        received_at: 3,
+        raw_digest: None,
+    };
+    let mut grp_a_2 = grp_a_1.clone();
+    grp_a_2.source.message_id = Some("om_g2".to_string());
+
+    assert_ne!(
+        reply_route_isolation_key(&provider_a, &doc_a),
+        reply_route_isolation_key(&provider_a, &p2p_a)
+    );
+    assert_ne!(
+        reply_route_isolation_key(&provider_a, &p2p_a),
+        reply_route_isolation_key(&provider_a, &grp_a_1)
+    );
+    // Auto-thread mode isolates distinct group main-chat mentions onto separate turns
+    assert_ne!(
+        reply_route_isolation_key(&provider_a, &grp_a_1),
+        reply_route_isolation_key(&provider_a, &grp_a_2)
+    );
 }

@@ -1123,13 +1123,38 @@ pub(in crate::handlers::im_gateway) fn event_for_queue_item(
     event.source.message_id = context.message_id.clone();
     event.source.user_id = context.user_id.clone();
     event.source.user_name = context.user_name.clone();
+    let has_full_route_context = context.event_type.is_some()
+        || context.chat_id.is_some()
+        || context.chat_type.is_some()
+        || context.doc_comment.is_some();
+    if let Some(event_type) = context.event_type.as_deref() {
+        event.event_type = event_type.to_string();
+    }
+    if has_full_route_context {
+        event.source.chat_id = context.chat_id.clone();
+        event.source.chat_type = context.chat_type.clone();
+        event.source.sender_type = context.sender_type.clone();
+    }
     if let Some(message) = event.message.as_mut() {
         message.thread_id = context.thread_id.clone();
         message.root_id = context.root_id.clone();
-    } else if context.thread_id.is_some() || context.root_id.is_some() {
+        if has_full_route_context {
+            message.parent_id = context.parent_id.clone();
+            message.raw_type = context.raw_type.clone();
+            message.doc_comment = context.doc_comment.clone();
+        }
+    } else if context.thread_id.is_some()
+        || context.root_id.is_some()
+        || context.parent_id.is_some()
+        || context.raw_type.is_some()
+        || context.doc_comment.is_some()
+    {
         event.message = Some(crate::im_gateway::types::ImEventMessage {
             thread_id: context.thread_id.clone(),
             root_id: context.root_id.clone(),
+            parent_id: context.parent_id.clone(),
+            raw_type: context.raw_type.clone(),
+            doc_comment: context.doc_comment.clone(),
             ..Default::default()
         });
     }
@@ -1689,28 +1714,13 @@ pub(super) async fn run_external_cli_agent_chat(
         &settings.adapter,
         Some(&effective.runner_id),
     );
-    let is_doc_comment = is_feishu_doc_comment_event(ctx.event);
+    let effective_override_state = load_effective_session_override_state(
+        ctx.provider,
+        &input.session_key,
+        &settings.adapter,
+        Some(&effective.runner_id),
+    );
     let is_manager_natural_chat = ctx.provider.is_manager_mode() && ctx.manager_context.is_some();
-    let delivery_mode = if is_doc_comment {
-        // Feishu cloud doc / Base comments receive direct text replies inside the comment thread
-        // and do not support streaming interactive CardKit progress cards.
-        crate::im_gateway::external_cli::ExternalCliDeliveryMode::FinalReply
-    } else if is_manager_natural_chat && input.delivery_override.is_none() {
-        // In Agent Manager mode, the Manager itself converses with concise
-        // natural-language replies (supporting multiple replies per turn), while
-        // only background Workers render Feishu progress cards.
-        crate::im_gateway::external_cli::ExternalCliDeliveryMode::FinalReply
-    } else {
-        resolve_external_cli_delivery_mode(
-            ctx.client
-                .channel_capabilities(ctx.provider)
-                .interaction
-                .progress,
-            &settings,
-            &effective.sources,
-            input.delivery_override,
-        )
-    };
     let mut resolved_model_config =
         crate::im_gateway::external_cli::resolve_external_cli_model_config(
             &settings.adapter,
@@ -1718,7 +1728,7 @@ pub(super) async fn run_external_cli_agent_chat(
         );
     crate::im_gateway::external_cli::apply_external_cli_session_overrides_to_model_config(
         &settings.adapter,
-        persisted_state.as_ref(),
+        effective_override_state.as_ref(),
         &mut resolved_model_config,
     );
     let mut status_context =
@@ -1817,6 +1827,8 @@ pub(super) async fn run_external_cli_agent_chat(
         fn drop(&mut self) {
             self.queue_manager
                 .clear_active_turn_thread_id(&self.session_key);
+            self.queue_manager
+                .clear_active_turn_route_key(&self.session_key);
         }
     }
     let _active_turn_thread_guard = ActiveTurnThreadGuard {
@@ -1832,6 +1844,31 @@ pub(super) async fn run_external_cli_agent_chat(
                 .as_ref()
                 .and_then(|message| message.thread_id.as_deref()),
         );
+        ctx.queue_manager.set_active_turn_route_key(
+            &input.session_key,
+            reply_route_isolation_key(ctx.provider, &current_event),
+        );
+        let is_doc_comment = is_feishu_doc_comment_event(&current_event);
+        let delivery_mode = if is_doc_comment {
+            // Feishu cloud doc / Base comments receive direct text replies inside the comment thread
+            // and do not support streaming interactive CardKit progress cards.
+            crate::im_gateway::external_cli::ExternalCliDeliveryMode::FinalReply
+        } else if is_manager_natural_chat && input.delivery_override.is_none() {
+            // In Agent Manager mode, the Manager itself converses with concise
+            // natural-language replies (supporting multiple replies per turn), while
+            // only background Workers render Feishu progress cards.
+            crate::im_gateway::external_cli::ExternalCliDeliveryMode::FinalReply
+        } else {
+            resolve_external_cli_delivery_mode(
+                ctx.client
+                    .channel_capabilities(ctx.provider)
+                    .interaction
+                    .progress,
+                &settings,
+                &effective.sources,
+                input.delivery_override,
+            )
+        };
         if let Some(command) = parse_im_cwd_command(&current_message) {
             let reply = match command {
                 Ok(path) => apply_im_cwd_switch_to_session(
@@ -1927,11 +1964,20 @@ pub(super) async fn run_external_cli_agent_chat(
                             .map(str::trim)
                             .filter(|v| !v.is_empty())
                     });
+                let owner_group_allowed = !crate::im_gateway::owner_auth::is_non_owner_group_event(
+                    ctx.provider,
+                    &current_event,
+                );
                 let priority_worker = current_priority_worker_task_id
                     .as_deref()
                     .and_then(|task_id| mctx.manager_store.get_task(task_id).ok().flatten())
                     .filter(|task| match current_group_chat_id {
-                        Some(Some(cid)) => manager::manager_task_belongs_to_group_chat(task, cid),
+                        Some(Some(cid)) => {
+                            manager::manager_task_belongs_to_group_chat(task, cid)
+                                || (owner_group_allowed
+                                    && task.im_receive_id_type.as_deref() == Some("chat_id")
+                                    && task.im_receive_id.as_deref().map(str::trim) == Some(cid))
+                        }
                         Some(None) => false,
                         None => true,
                     })
@@ -1947,7 +1993,7 @@ pub(super) async fn run_external_cli_agent_chat(
                 let thread_target = resolve_event_thread_reply_target(ctx.provider, &current_event);
                 let thread_id = thread_target.and_then(|target| target.existing_thread_id);
                 let thread_reply_to = thread_target.map(|target| target.reply_to_message_id);
-                manager::render_manager_runtime_context(
+                manager::render_manager_runtime_context_for_source(
                     &mctx.data_dir,
                     mctx.proxy_port,
                     &mctx.manager_store,
@@ -1960,6 +2006,7 @@ pub(super) async fn run_external_cli_agent_chat(
                     thread_id,
                     default_target_work_dir.as_deref(),
                     priority_worker.as_ref(),
+                    current_event.source.chat_type.as_deref() == Some("group"),
                 )
             })
         } else {
@@ -1990,7 +2037,8 @@ pub(super) async fn run_external_cli_agent_chat(
                 _ => override_block.to_string(),
             });
         }
-        let latest_persisted_state = crate::im_gateway::session_state::load_session_state(
+        let latest_persisted_state = load_effective_session_override_state(
+            ctx.provider,
             &input.session_key,
             &settings.adapter,
             Some(&effective.runner_id),

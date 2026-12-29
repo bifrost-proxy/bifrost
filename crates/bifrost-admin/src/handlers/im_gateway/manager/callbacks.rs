@@ -514,7 +514,13 @@ fn build_synthetic_callback_event(
                 .filter(|v| !v.is_empty())
         })
         .map(ToString::to_string);
-    let is_group = parent_session_key.contains(":group:");
+    let is_group = parent_session_key.contains(":group:")
+        || route.im_reply_in_thread
+        || route
+            .im_thread_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|v| !v.is_empty());
     let chat_type = if is_group { "group" } else { "p2p" }.to_string();
     let user_id = provider.owner_open_id.clone().or_else(|| {
         if route.im_receive_id_type.as_deref() == Some("open_id") {
@@ -704,7 +710,29 @@ pub(super) async fn dispatch_manager_callback_turn(
                     .map(str::trim)
                     .filter(|v| !v.is_empty())
             });
-            super::render_manager_runtime_context(
+            let callback_is_group = key.parent_session_key.contains(":group:")
+                || current_route.im_reply_in_thread
+                || thread_id.is_some()
+                || (current_route.im_receive_id_type.as_deref() == Some("chat_id")
+                    && current_route
+                        .im_receive_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .is_some_and(|cid| {
+                            service
+                                .group_context_store
+                                .binding_by_session(
+                                    &crate::im_gateway::group_context::build_group_session_key(
+                                        &provider.id,
+                                        cid,
+                                    ),
+                                )
+                                .ok()
+                                .flatten()
+                                .is_some()
+                        }));
+            super::render_manager_runtime_context_for_source(
                 &service.data_dir,
                 service.proxy_port,
                 &service.manager_store,
@@ -718,6 +746,7 @@ pub(super) async fn dispatch_manager_callback_turn(
                 thread_id,
                 default_target.as_deref(),
                 priority_worker.as_ref(),
+                callback_is_group,
             )
         } else {
             None
@@ -972,7 +1001,13 @@ fn callback_expected_receive_ids(
     route: &CallbackRoute,
     parent_session_key: &str,
 ) -> (Vec<String>, bool) {
-    let is_group_session = parent_session_key.contains(":group:");
+    let is_group_session = parent_session_key.contains(":group:")
+        || route.im_reply_in_thread
+        || route
+            .im_thread_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|v| !v.is_empty());
     let route_receive_id = route
         .im_receive_id
         .as_deref()
@@ -1315,7 +1350,18 @@ pub(in crate::handlers::im_gateway) async fn deliver_manager_callback_to_im(
             );
         }
     }
-    let is_group_session = parent_session_key.contains(":group:");
+    let is_group_session = parent_session_key.contains(":group:")
+        || route.im_reply_in_thread
+        || (route.im_receive_id_type.as_deref() == Some("chat_id")
+            && service
+                .group_context_store
+                .binding_by_session(&crate::im_gateway::group_context::build_group_session_key(
+                    &provider.id,
+                    receive_id,
+                ))
+                .ok()
+                .flatten()
+                .is_some());
     let is_thread_reply = route.thread_reply_target().is_some()
         || route
             .im_thread_id
