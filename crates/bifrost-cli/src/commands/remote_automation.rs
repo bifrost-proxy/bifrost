@@ -1177,18 +1177,21 @@ pub async fn handle_remote_setup_in(data_dir: &Path, args: &RemoteSetupArgs) -> 
         mgr.set_codex_compat_bridge(false, &exe)
             .map_err(|e| BifrostError::Config(e.to_string()))?;
     }
-    // One fresh helper per setup invocation, even when several grants are missing.
+    // Reuse an already-installed protocol-compatible helper in `data_dir/helpers/` so ad-hoc
+    // CDHash and granted macOS TCC permissions stay intact; only replace when missing, corrupted,
+    // protocol-incompatible, or explicitly requested via `--force-reinstall-helper`.
     let authorize = cfg!(target_os = "macos")
         && args.open
         && std::env::var("BIFROST_AUTOMATION_DRY_RUN_OPEN").as_deref() != Ok("1");
-    if args.install_helper || authorize {
+    if args.install_helper || args.force_reinstall_helper || authorize {
         let exe = std::env::current_exe().map_err(|e| BifrostError::Config(e.to_string()))?;
         use bifrost_automation::computer::helper_protocol;
-        if args.launch_helper || authorize {
-            helper_protocol::reinstall_and_launch_cua_helper(data_dir, &exe)
-        } else {
-            helper_protocol::install_cua_helper_app(data_dir, &exe)
-        }
+        helper_protocol::ensure_cua_helper_app(
+            data_dir,
+            &exe,
+            args.launch_helper || authorize,
+            args.force_reinstall_helper,
+        )
         .map_err(|e| BifrostError::Config(e.to_string()))?;
     } else if args.launch_helper {
         bifrost_automation::computer::helper_protocol::launch_cua_helper_app(data_dir)

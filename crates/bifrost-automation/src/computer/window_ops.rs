@@ -78,8 +78,8 @@ impl ComputerService {
         });
         let opts = AxQueryOptions {
             max_depth: opt_u64(args, "max_depth")
-                .map(|v| (v as usize).clamp(1, 32))
-                .unwrap_or(16),
+                .map(|v| (v as usize).clamp(1, macos_capture::MAX_AX_DEPTH_LIMIT))
+                .unwrap_or(macos_capture::DEFAULT_AX_MAX_DEPTH),
             max_nodes: opt_u64(args, "max_nodes")
                 .map(|v| (v as usize).clamp(10, 3000))
                 .unwrap_or(1200),
@@ -216,67 +216,83 @@ pub(super) fn resolve_target_policy_identities(
     backend: &dyn ComputerBackend,
     t: Target<'_>,
 ) -> Vec<(Option<String>, Option<String>)> {
-    let app_needle = t
-        .app
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase);
-    let bundle_needle = t
-        .bundle
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase);
-    let matches_pair = |name: &str, bundle: Option<&str>| -> bool {
-        let name_l = name.trim().to_ascii_lowercase();
-        let bundle_l = bundle.map(|b| b.trim().to_ascii_lowercase());
-        app_needle.as_deref().is_some_and(|n| {
-            (!name_l.is_empty() && name_l.contains(n))
-                || bundle_l
-                    .as_deref()
-                    .is_some_and(|b| !b.is_empty() && b.contains(n))
-        }) || bundle_needle.as_deref().is_some_and(|n| {
-            bundle_l
-                .as_deref()
-                .is_some_and(|b| !b.is_empty() && b.contains(n))
-        })
+    let app_q = t.app.map(str::trim).filter(|s| !s.is_empty());
+    let bundle_q = t.bundle.map(str::trim).filter(|s| !s.is_empty());
+    let match_pair = |name: &str, bundle: Option<&str>| -> Option<super::app_match::AppMatchRank> {
+        let a = app_q.and_then(|q| super::app_match::match_app_rank(q, Some(name), bundle, None));
+        let b = bundle_q.and_then(|q| super::app_match::match_bundle_filter_rank(q, bundle));
+        match (a, b) {
+            (Some(ar), Some(br)) => Some(ar.min(br)),
+            (Some(ar), None) => Some(ar),
+            (None, Some(br)) => Some(br),
+            (None, None) => None,
+        }
     };
 
-    let mut resolved: Vec<(Option<String>, Option<String>)> = Vec::new();
-    let push_unique = |list: &mut Vec<(Option<String>, Option<String>)>,
+    let mut ranked: Vec<(
+        super::app_match::AppMatchRank,
+        Option<String>,
+        Option<String>,
+    )> = Vec::new();
+    let push_unique = |list: &mut Vec<(
+        super::app_match::AppMatchRank,
+        Option<String>,
+        Option<String>,
+    )>,
+                       rank: super::app_match::AppMatchRank,
                        name: Option<String>,
                        bundle: Option<String>| {
-        let pair = (name, bundle);
-        if !list.contains(&pair) {
-            list.push(pair);
+        if !list.iter().any(|(_, n, b)| *n == name && *b == bundle) {
+            list.push((rank, name, bundle));
         }
     };
 
     if let Ok(windows) = backend.list_windows() {
         for w in windows {
-            if matches_pair(&w.app, w.bundle_id.as_deref()) {
-                push_unique(&mut resolved, Some(w.app), w.bundle_id);
+            if let Some(rank) = match_pair(&w.app, w.bundle_id.as_deref()) {
+                push_unique(&mut ranked, rank, Some(w.app), w.bundle_id);
             }
         }
     }
-    if let Ok(apps) = backend.list_apps() {
-        for a in apps {
-            let bid = (!a.id.trim().is_empty()).then_some(a.id);
-            if matches_pair(&a.name, bid.as_deref()) {
-                push_unique(&mut resolved, Some(a.name), bid);
-            }
-        }
-    }
-    if resolved.is_empty() {
-        if let Ok(installed) = backend.list_installed_apps() {
-            for a in installed {
+    if ranked.is_empty() {
+        if let Ok(apps) = backend.list_apps() {
+            for a in apps {
                 let bid = (!a.id.trim().is_empty()).then_some(a.id);
-                if matches_pair(&a.name, bid.as_deref()) {
-                    push_unique(&mut resolved, Some(a.name), bid);
+                if let Some(rank) = match_pair(&a.name, bid.as_deref()) {
+                    push_unique(&mut ranked, rank, Some(a.name), bid);
                 }
             }
         }
     }
-    resolved
+    if ranked.is_empty() {
+        if let Ok(installed) = backend.list_installed_apps() {
+            for a in installed {
+                let bid = (!a.id.trim().is_empty()).then_some(a.id);
+                if let Some(rank) = match_pair(&a.name, bid.as_deref()) {
+                    push_unique(&mut ranked, rank, Some(a.name), bid);
+                }
+            }
+        }
+    }
+    let has_exact = ranked.iter().any(|(r, _, _)| {
+        matches!(
+            r,
+            super::app_match::AppMatchRank::ExactBundleId
+                | super::app_match::AppMatchRank::ExactName
+        )
+    });
+    ranked
+        .into_iter()
+        .filter(|(r, _, _)| {
+            !has_exact
+                || matches!(
+                    r,
+                    super::app_match::AppMatchRank::ExactBundleId
+                        | super::app_match::AppMatchRank::ExactName
+                )
+        })
+        .map(|(_, n, b)| (n, b))
+        .collect()
 }
 
 #[cfg(test)]
@@ -965,6 +981,78 @@ mod cua_regression_tests {
         assert_eq!(
             batch_res["results"][0]["result"]["clicked"]["target"]["name"],
             "7"
+        );
+
+        // Policy identity resolution covers bundle-only match, exact-over-prefix filtering,
+        // and fallback to running apps when no matching window exists.
+        let pb = TestComputerBackend::new();
+        pb.windows.lock().push(WindowSummary {
+            id: 1,
+            app: "Code".into(),
+            bundle_id: Some("com.microsoft.VSCode".into()),
+            title: "Main".into(),
+            pid: 10,
+            x: 0.0,
+            y: 0.0,
+            width: 800.0,
+            height: 600.0,
+            minimized: None,
+            is_private_browser: None,
+        });
+        pb.windows.lock().push(WindowSummary {
+            id: 2,
+            app: "Code Helper".into(),
+            bundle_id: Some("com.microsoft.VSCode.helper".into()),
+            title: "Helper".into(),
+            pid: 11,
+            x: 0.0,
+            y: 0.0,
+            width: 400.0,
+            height: 300.0,
+            minimized: None,
+            is_private_browser: None,
+        });
+        pb.apps.lock().push(AppSummary {
+            name: "WindowlessTool".into(),
+            id: "com.example.windowless".into(),
+            pid: 42,
+            active: false,
+        });
+        let exact = resolve_target_policy_identities(
+            &pb,
+            Target {
+                app: Some("Code"),
+                bundle: None,
+            },
+        );
+        assert_eq!(
+            exact,
+            vec![(Some("Code".into()), Some("com.microsoft.VSCode".into()))]
+        );
+        let by_bundle = resolve_target_policy_identities(
+            &pb,
+            Target {
+                app: None,
+                bundle: Some("com.microsoft.VSCode"),
+            },
+        );
+        assert_eq!(
+            by_bundle,
+            vec![(Some("Code".into()), Some("com.microsoft.VSCode".into()))]
+        );
+        let running_only = resolve_target_policy_identities(
+            &pb,
+            Target {
+                app: Some("WindowlessTool"),
+                bundle: None,
+            },
+        );
+        assert_eq!(
+            running_only,
+            vec![(
+                Some("WindowlessTool".into()),
+                Some("com.example.windowless".into())
+            )]
         );
     }
 }

@@ -11,8 +11,8 @@ use serde_json::{json, Value};
 use tracing::warn;
 
 use super::helper_protocol::{
-    find_installed_cua_helper_app, launch_cua_helper_app, remove_cua_helper_endpoint, rpc_deadline,
-    CuaHelperClient,
+    find_installed_cua_helper_app, launch_cua_helper_app_at, remove_cua_helper_endpoint,
+    rpc_deadline, CuaHelperClient,
 };
 use crate::config::{AutomationConfig, AutomationError, Result};
 
@@ -66,11 +66,11 @@ pub(super) fn recover_cua_helper_without_resign(data_dir: &Path) -> Result<()> {
     if CuaHelperClient::connect(data_dir).is_some() {
         return Ok(());
     }
-    if find_installed_cua_helper_app(data_dir).is_none() {
+    let Some(app_path) = find_installed_cua_helper_app(data_dir) else {
         return Err(not_running_error());
-    }
+    };
     remove_cua_helper_endpoint(data_dir);
-    let status = launch_cua_helper_app(data_dir)?;
+    let status = launch_cua_helper_app_at(data_dir, app_path)?;
     if status.running && CuaHelperClient::connect(data_dir).is_some() {
         return Ok(());
     }

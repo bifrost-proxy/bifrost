@@ -280,19 +280,23 @@ fn bundled_helper_from_exe(exe: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Returns the single canonical runtime path for `Bifrost Computer Use.app` under `data_dir`.
+/// Desktop-app embedded bundles (e.g. `/Applications/Bifrost.app/Contents/Helpers/...`) are
+/// treated strictly as release template sources rather than runtime launch locations so DMG
+/// replacements never churn the ad-hoc CDHash and invalidate macOS TCC grants.
+pub fn managed_cua_helper_app_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("helpers").join(CUA_HELPER_APP_NAME)
+}
+
+/// Returns `true` when `app_path` is a structurally valid helper bundle whose ABI
+/// `protocol_version` satisfies `required_protocol_version`.
+pub fn is_helper_bundle_compatible(app_path: &Path, required_protocol_version: u32) -> bool {
+    read_helper_bundle_protocol_version(app_path)
+        .is_some_and(|version| version >= required_protocol_version)
+}
+
 pub fn cua_helper_search_paths(data_dir: &Path) -> Vec<PathBuf> {
-    let mut out = vec![data_dir.join("helpers").join(CUA_HELPER_APP_NAME)];
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(bundled) = bundled_helper_from_exe(&exe) {
-            out.push(bundled);
-        }
-    }
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        out.push(home.join("Applications").join(CUA_HELPER_APP_NAME));
-    }
-    out.push(PathBuf::from("/Applications/Bifrost.app/Contents/Helpers").join(CUA_HELPER_APP_NAME));
-    out.push(PathBuf::from("/Applications").join(CUA_HELPER_APP_NAME));
-    out
+    vec![managed_cua_helper_app_path(data_dir)]
 }
 
 pub(crate) fn parse_helper_protocol_version_from_plist(plist_xml: &str) -> u32 {
@@ -396,40 +400,26 @@ pub fn is_helper_version_stale(observed: Option<&str>, target: &str) -> bool {
     obs < tgt
 }
 
-type HelperBundleRank = (u32, Option<(u64, u64, u64, bool)>);
-
-fn helper_bundle_rank(candidate: &Path) -> Option<HelperBundleRank> {
-    let proto = read_helper_bundle_protocol_version(candidate)?;
-    let ver = read_helper_bundle_short_version(candidate)
-        .as_deref()
-        .and_then(parse_helper_semver);
-    Some((proto, ver))
-}
-
+/// Selects the first valid candidate whose `protocol_version >= required_protocol_version`
+/// (preserving candidate priority and existing macOS TCC grants regardless of semver).
+/// Only falls back to the highest-protocol legacy candidate when none satisfies the protocol.
 pub fn find_installed_cua_helper_app_for_protocol_in(
     candidates: &[PathBuf],
     required_protocol_version: u32,
 ) -> Option<PathBuf> {
-    let mut best_compatible: Option<(HelperBundleRank, &PathBuf)> = None;
-    let mut best_legacy: Option<(HelperBundleRank, &PathBuf)> = None;
+    let mut best_legacy: Option<(u32, &PathBuf)> = None;
     for candidate in candidates {
-        let Some(rank) = helper_bundle_rank(candidate) else {
+        let Some(proto) = read_helper_bundle_protocol_version(candidate) else {
             continue;
         };
-        if rank.0 >= required_protocol_version {
-            // Strictly greater rank wins so a newer `/Applications/Bifrost.app/Contents/Helpers`
-            // bundle is never shadowed by a stale `~/.bifrost/helpers` copy; ties keep earlier
-            // candidate order to preserve existing macOS TCC grants on same-version runs.
-            if best_compatible.is_none_or(|(best_rank, _)| rank > best_rank) {
-                best_compatible = Some((rank, candidate));
-            }
-        } else if best_legacy.is_none_or(|(best_rank, _)| rank > best_rank) {
-            best_legacy = Some((rank, candidate));
+        if proto >= required_protocol_version {
+            return Some(candidate.clone());
+        }
+        if best_legacy.is_none_or(|(best_proto, _)| proto > best_proto) {
+            best_legacy = Some((proto, candidate));
         }
     }
-    best_compatible
-        .or(best_legacy)
-        .map(|(_, path)| path.clone())
+    best_legacy.map(|(_, path)| path.clone())
 }
 
 pub fn find_installed_cua_helper_app_in(candidates: &[PathBuf]) -> Option<PathBuf> {
@@ -471,8 +461,8 @@ fn codesign_helper_bundle(app_path: &Path) -> Result<()> {
     Ok(())
 }
 
-// Reinstall only from the sidecar's own desktop bundle. Never copy a candidate
-// from a user-wide search path into a newly signed managed app.
+// Release only from the current app bundle's embedded helper template (if any) or the
+// standalone CLI binary itself. Never copy from an unrelated user-wide search path.
 fn helper_install_source(exe: &Path) -> PathBuf {
     if exe.ends_with("Contents/Resources/resources/bin/bifrost") {
         if let Some(app) = bundled_helper_from_exe(exe) {
@@ -543,11 +533,61 @@ pub fn install_cua_helper_app_in(
     Ok(probe_cua_helper_status_with_path(data_dir, Some(app_path)))
 }
 
-pub fn install_cua_helper_app(data_dir: &Path, bifrost_exe: &Path) -> Result<CuaHelperStatus> {
-    super::helper_install::replace(data_dir, bifrost_exe, false)
+/// Ensures a protocol-compatible `Bifrost Computer Use.app` exists at
+/// `data_dir/helpers/Bifrost Computer Use.app` and optionally launches it.
+///
+/// - When `!force` and an existing managed bundle (or already-running helper) satisfies
+///   `CUA_HELPER_PROTOCOL_VERSION`, reuses it in place without deleting, copying, or re-signing
+///   so macOS TCC permissions bound to its ad-hoc CDHash remain intact.
+/// - Only replaces/signs the managed bundle when missing, corrupted, protocol-incompatible
+///   (`< CUA_HELPER_PROTOCOL_VERSION`), or when `force == true`.
+pub fn ensure_cua_helper_app(
+    data_dir: &Path,
+    bifrost_exe: &Path,
+    launch: bool,
+    force: bool,
+) -> Result<CuaHelperStatus> {
+    let managed = managed_cua_helper_app_path(data_dir);
+    let managed_compatible = is_helper_bundle_compatible(&managed, CUA_HELPER_PROTOCOL_VERSION);
+
+    if !force {
+        let probe_path = managed_compatible
+            .then(|| managed.clone())
+            .or_else(|| read_helper_bundle_protocol_version(&managed).map(|_| managed.clone()));
+        let status = probe_cua_helper_status_with_path(data_dir, probe_path);
+        let running_compatible = status.running
+            && status
+                .protocol_version
+                .unwrap_or(CUA_HELPER_LEGACY_PROTOCOL_VERSION)
+                >= CUA_HELPER_PROTOCOL_VERSION;
+        if running_compatible {
+            if !launch {
+                return Ok(status);
+            }
+            if managed_compatible {
+                return launch_cua_helper_app_at(data_dir, managed);
+            }
+            return Ok(status);
+        }
+        if managed_compatible {
+            return if launch {
+                launch_cua_helper_app_at(data_dir, managed)
+            } else {
+                Ok(probe_cua_helper_status_with_path(data_dir, Some(managed)))
+            };
+        }
+    }
+
+    super::helper_install::replace(data_dir, bifrost_exe, launch)
 }
 
-/// Stage, sign and launch a fresh managed copy, rolling back on launch failure.
+/// Ensures a protocol-compatible managed helper is installed under `data_dir/helpers/`,
+/// reusing an existing compatible bundle without re-signing.
+pub fn install_cua_helper_app(data_dir: &Path, bifrost_exe: &Path) -> Result<CuaHelperStatus> {
+    ensure_cua_helper_app(data_dir, bifrost_exe, false, false)
+}
+
+/// Explicitly forces staging, signing, and launching a fresh managed copy, rolling back on failure.
 pub fn reinstall_and_launch_cua_helper(
     data_dir: &Path,
     bifrost_exe: &Path,
@@ -578,22 +618,16 @@ fn wait_for_helper(data_dir: &Path, timeout: Duration) -> Result<CuaHelperStatus
 ///   binary to refresh macOS per-PID TCC caches without altering its CDHash), OR
 /// - The running helper's `protocol_version` is strictly below `required_protocol_version`.
 ///
-/// - The running helper's reported semver `version` is strictly older than `CARGO_PKG_VERSION`.
-///
-/// Matching or newer versions with a compatible protocol and granted permissions are reused
-/// without restarting to preserve macOS TCC grants.
+/// Semver differences (e.g. helper `0.0.230` under CLI `0.0.231`) do NOT trigger a restart or
+/// reinstall as long as `protocol_version >= required_protocol_version`.
 pub(crate) fn should_restart_running_helper(ping: &Value, required_protocol_version: u32) -> bool {
-    should_restart_running_helper_for_version(
-        ping,
-        required_protocol_version,
-        Some(env!("CARGO_PKG_VERSION")),
-    )
+    should_restart_running_helper_for_version(ping, required_protocol_version, None)
 }
 
 pub(crate) fn should_restart_running_helper_for_version(
     ping: &Value,
     required_protocol_version: u32,
-    target_version: Option<&str>,
+    _target_version: Option<&str>,
 ) -> bool {
     let ax_ok = ping
         .get("accessibility_trusted")
@@ -606,12 +640,7 @@ pub(crate) fn should_restart_running_helper_for_version(
     if !ax_ok || !sr_ok {
         return true;
     }
-    if helper_ping_protocol_version(ping) < required_protocol_version {
-        return true;
-    }
-    target_version.is_some_and(|tgt| {
-        is_helper_version_stale(ping.get("version").and_then(Value::as_str), tgt)
-    })
+    helper_ping_protocol_version(ping) < required_protocol_version
 }
 
 /// Refreshes or restarts `Bifrost Computer Use.app` after a `bifrost upgrade` completes,
@@ -666,103 +695,45 @@ pub(crate) fn refresh_cua_helper_after_upgrade_with_candidates(
     )
 }
 
-fn find_best_compatible_non_managed_helper(
-    managed: &Path,
-    candidates: &[PathBuf],
-    required_protocol_version: u32,
-    target_version: &str,
-) -> Option<PathBuf> {
-    let mut best: Option<(HelperBundleRank, &PathBuf)> = None;
-    for candidate in candidates {
-        if candidate == managed {
-            continue;
-        }
-        let Some(rank) = helper_bundle_rank(candidate) else {
-            continue;
-        };
-        let ver = read_helper_bundle_short_version(candidate);
-        if rank.0 >= required_protocol_version
-            && !is_helper_version_stale(ver.as_deref(), target_version)
-            && best.is_none_or(|(best_rank, _)| rank > best_rank)
-        {
-            best = Some((rank, candidate));
-        }
-    }
-    best.map(|(_, p)| p.clone())
-}
-
 pub(crate) fn refresh_cua_helper_after_upgrade_with_version(
     data_dir: &Path,
     bifrost_exe: &Path,
     required_protocol_version: u32,
-    target_version: &str,
-    candidates: &[PathBuf],
+    _target_version: &str,
+    _candidates: &[PathBuf],
 ) -> Result<Option<CuaHelperUpgradeAction>> {
-    let managed = data_dir.join("helpers").join(CUA_HELPER_APP_NAME);
+    let managed = managed_cua_helper_app_path(data_dir);
     let managed_protocol = read_helper_bundle_protocol_version(&managed);
-    let managed_version = read_helper_bundle_short_version(&managed);
     let status = probe_cua_helper_status(data_dir);
     let running_compatible = !status.running
-        || (status
+        || status
             .protocol_version
             .unwrap_or(CUA_HELPER_LEGACY_PROTOCOL_VERSION)
-            >= required_protocol_version
-            && !is_helper_version_stale(status.bundle_version.as_deref(), target_version));
-
-    let compatible_non_managed = find_best_compatible_non_managed_helper(
-        &managed,
-        candidates,
-        required_protocol_version,
-        target_version,
-    );
+            >= required_protocol_version;
 
     if let Some(installed_protocol) = managed_protocol {
-        let managed_compatible = installed_protocol >= required_protocol_version
-            && !is_helper_version_stale(managed_version.as_deref(), target_version);
+        let managed_compatible = installed_protocol >= required_protocol_version;
         if managed_compatible {
             if running_compatible {
                 return Ok(Some(CuaHelperUpgradeAction::Reused(status)));
             }
-            // Managed bundle already satisfies the required protocol and version; restart the
-            // unmodified bundle without copying or re-signing so its CDHash stays intact.
+            // Managed bundle already satisfies the required protocol; restart the unmodified
+            // bundle without copying or re-signing so its CDHash stays intact.
             stop_previous_unless_dry_run(data_dir);
             return Ok(Some(CuaHelperUpgradeAction::Refreshed(
-                launch_cua_helper_app(data_dir)?,
+                launch_cua_helper_app_at(data_dir, managed)?,
             )));
         }
 
-        // Managed copy lags behind required protocol or current version.
-        // If a newer compatible desktop-app bundle (e.g. `/Applications/Bifrost.app/Contents/Helpers`)
-        // already exists, prefer it directly instead of overwriting with an ad-hoc re-signed copy.
-        if let Some(app_path) = compatible_non_managed {
-            if status.running {
-                stop_previous_unless_dry_run(data_dir);
-                return Ok(Some(CuaHelperUpgradeAction::Refreshed(
-                    launch_cua_helper_app_at(data_dir, app_path)?,
-                )));
-            }
-            return Ok(Some(CuaHelperUpgradeAction::Refreshed(
-                probe_cua_helper_status_with_path(data_dir, Some(app_path)),
-            )));
-        }
-
-        let updated = if status.running {
-            reinstall_and_launch_cua_helper(data_dir, bifrost_exe)?
-        } else {
-            install_cua_helper_app(data_dir, bifrost_exe)?
-        };
+        // Managed copy lags behind required protocol: release and replace into
+        // `data_dir/helpers/Bifrost Computer Use.app` (never switching runtime dir to /Applications).
+        let updated = super::helper_install::replace(data_dir, bifrost_exe, status.running)?;
         return Ok(Some(CuaHelperUpgradeAction::Refreshed(updated)));
     }
 
     if status.running {
         if running_compatible {
             return Ok(Some(CuaHelperUpgradeAction::Reused(status)));
-        }
-        if let Some(app_path) = compatible_non_managed {
-            stop_previous_unless_dry_run(data_dir);
-            return Ok(Some(CuaHelperUpgradeAction::Refreshed(
-                launch_cua_helper_app_at(data_dir, app_path)?,
-            )));
         }
         return Ok(Some(CuaHelperUpgradeAction::Refreshed(
             reinstall_and_launch_cua_helper(data_dir, bifrost_exe)?,
@@ -772,16 +743,35 @@ pub(crate) fn refresh_cua_helper_after_upgrade_with_version(
     Ok(None)
 }
 
+/// Launches the canonical managed helper under `data_dir/helpers/Bifrost Computer Use.app`.
+/// - If the managed bundle is already protocol-compatible, launches/reuses it without modifying
+///   or re-signing the bundle.
+/// - If a running helper is already protocol-compatible and permissions are granted, reuses it
+///   in place without killing or overwriting.
+/// - If the managed bundle is missing, broken, or protocol-incompatible, automatically releases
+///   a fresh copy from the current Bifrost executable/app bundle into `data_dir/helpers/` and
+///   launches it.
 pub fn launch_cua_helper_app(data_dir: &Path) -> Result<CuaHelperStatus> {
-    let app_path = find_installed_cua_helper_app(data_dir).ok_or_else(|| {
-        AutomationError::NotFound(format!(
-            "{CUA_HELPER_APP_NAME} is not installed; run `bifrost remote setup --install-helper` first"
-        ))
-    })?;
-    launch_cua_helper_app_at(data_dir, app_path)
+    let managed = managed_cua_helper_app_path(data_dir);
+    if is_helper_bundle_compatible(&managed, CUA_HELPER_PROTOCOL_VERSION) {
+        return launch_cua_helper_app_at(data_dir, managed);
+    }
+    if let Some(client) = CuaHelperClient::connect(data_dir) {
+        if let Ok(ping) = client.ping() {
+            if !should_restart_running_helper(&ping, CUA_HELPER_PROTOCOL_VERSION) {
+                let path = read_helper_bundle_protocol_version(&managed).map(|_| managed);
+                return Ok(probe_cua_helper_status_with_path(data_dir, path));
+            }
+        }
+    }
+    let exe = std::env::current_exe()?;
+    ensure_cua_helper_app(data_dir, &exe, true, false)
 }
 
-fn launch_cua_helper_app_at(data_dir: &Path, app_path: PathBuf) -> Result<CuaHelperStatus> {
+pub(super) fn launch_cua_helper_app_at(
+    data_dir: &Path,
+    app_path: PathBuf,
+) -> Result<CuaHelperStatus> {
     if let Some(client) = CuaHelperClient::connect(data_dir) {
         if let Ok(ping) = client.ping() {
             if !should_restart_running_helper(&ping, CUA_HELPER_PROTOCOL_VERSION) {
@@ -1111,8 +1101,7 @@ pub fn probe_cua_helper_status_with_path(
                 .get("frontmost_app")
                 .cloned()
                 .and_then(|v| serde_json::from_value::<crate::computer::AppSummary>(v).ok());
-            let upgrade_required = running_protocol_version < CUA_HELPER_PROTOCOL_VERSION
-                || is_helper_version_stale(running_version.as_deref(), env!("CARGO_PKG_VERSION"));
+            let upgrade_required = running_protocol_version < CUA_HELPER_PROTOCOL_VERSION;
             return CuaHelperStatus {
                 installed,
                 app_path,
@@ -1134,12 +1123,8 @@ pub fn probe_cua_helper_status_with_path(
         }
     }
 
-    let upgrade_required = installed_protocol_version
-        .is_some_and(|version| version < CUA_HELPER_PROTOCOL_VERSION)
-        || is_helper_version_stale(
-            installed_bundle_version.as_deref(),
-            env!("CARGO_PKG_VERSION"),
-        );
+    let upgrade_required =
+        installed_protocol_version.is_some_and(|version| version < CUA_HELPER_PROTOCOL_VERSION);
     CuaHelperStatus {
         installed,
         app_path,
@@ -2461,8 +2446,9 @@ mod tests {
             }),
             CUA_HELPER_PROTOCOL_VERSION
         ));
-        // Stale bundle version (e.g. 0.0.226 < current) triggers restart even if protocol matched.
-        assert!(should_restart_running_helper(
+        // Older semver (e.g. 0.0.226 < current) with compatible protocol_version must NOT
+        // restart so ad-hoc TCC grants survive routine CLI upgrades.
+        assert!(!should_restart_running_helper(
             &json!({
                 "accessibility_trusted": true,
                 "screen_recording_granted": true,
@@ -2710,41 +2696,8 @@ mod tests {
         assert!(matches!(outcome, CuaHelperUpgradeAction::Reused(_)));
         assert!(!managed.exists());
 
-        // 7. Non-managed running helper below required protocol with a compatible bundled candidate
-        //    restarts from that bundled candidate without creating a duplicate managed copy.
-        let bundled_dir = tempfile::tempdir().unwrap();
-        let bundled_app = bundled_dir.path().join(CUA_HELPER_APP_NAME);
-        std::fs::create_dir_all(bundled_app.join("Contents/MacOS")).unwrap();
-        std::fs::write(
-            bundled_app
-                .join("Contents/MacOS")
-                .join(CUA_HELPER_EXECUTABLE_NAME),
-            b"bin",
-        )
-        .unwrap();
-        std::fs::write(
-            bundled_app.join("Contents/Info.plist"),
-            format!(
-                "<plist><dict><key>{CUA_HELPER_PROTOCOL_VERSION_PLIST_KEY}</key><integer>{}</integer></dict></plist>",
-                CUA_HELPER_PROTOCOL_VERSION + 1
-            ),
-        )
-        .unwrap();
-        let outcome_bundled = refresh_cua_helper_after_upgrade_with_candidates(
-            dir.path(),
-            &exe,
-            CUA_HELPER_PROTOCOL_VERSION + 1,
-            std::slice::from_ref(&bundled_app),
-        )
-        .unwrap()
-        .expect("non-managed outdated helper should relaunch compatible bundled candidate");
-        assert!(matches!(
-            outcome_bundled,
-            CuaHelperUpgradeAction::Refreshed(_)
-        ));
-        assert!(!managed.exists());
-
-        // 8. Non-managed running helper below required protocol with no compatible candidate falls back to managed install.
+        // 7. Running helper below required protocol refreshes into the single canonical managed
+        //    directory `data_dir/helpers/Bifrost Computer Use.app` (never switching runtime dir).
         let outcome_upgrade = refresh_cua_helper_after_upgrade_with_candidates(
             dir.path(),
             &exe,
@@ -2752,13 +2705,73 @@ mod tests {
             &[],
         )
         .unwrap()
-        .expect("non-managed outdated helper refreshed");
+        .expect("outdated running helper refreshed into managed helpers dir");
         assert!(matches!(
             outcome_upgrade,
-            CuaHelperUpgradeAction::Refreshed(_)
+            CuaHelperUpgradeAction::Refreshed(ref st)
+                if st.app_path == managed.display().to_string()
         ));
+        assert!(managed.exists());
         stop.store(true, Ordering::SeqCst);
         let _ = srv.join();
+
+        // 8. ensure_cua_helper_app reuses a compatible managed bundle on repeat calls and only
+        //    replaces when protocol lags or force=true.
+        let keep = managed.join("Contents/Resources/ensure-sentinel");
+        std::fs::write(&keep, b"preserve").unwrap();
+        let reused_install = install_cua_helper_app(dir.path(), &exe).unwrap();
+        assert!(reused_install.installed && !reused_install.upgrade_required);
+        assert!(
+            keep.exists(),
+            "repeat install_cua_helper_app must reuse compatible bundle"
+        );
+        let forced = ensure_cua_helper_app(dir.path(), &exe, false, true).unwrap();
+        assert!(forced.installed);
+        assert!(!keep.exists(), "force=true must replace the managed bundle");
+
+        // 9. launch_cua_helper_app auto-releases into data_dir/helpers/ when missing.
+        let empty_dir = tempfile::tempdir().unwrap();
+        let auto_launched = launch_cua_helper_app(empty_dir.path()).unwrap();
+        assert!(auto_launched.installed);
+        assert_eq!(
+            auto_launched.app_path,
+            managed_cua_helper_app_path(empty_dir.path())
+                .display()
+                .to_string()
+        );
+
+        // 10. ensure_cua_helper_app and launch_cua_helper_app reuse an already-running
+        //     protocol-compatible helper (with and without managed bundle on disk).
+        let live_dir = tempfile::tempdir().unwrap();
+        let (port_l, stop_l, srv_l) =
+            spawn_mock_ping(9880, true, Some(CUA_HELPER_PROTOCOL_VERSION));
+        write_cua_helper_endpoint(
+            live_dir.path(),
+            &CuaHelperEndpoint {
+                port: port_l,
+                token: "live-reuse-tok".into(),
+                pid: 9880,
+                bundle_id: CUA_HELPER_BUNDLE_ID.into(),
+                protocol_version: CUA_HELPER_PROTOCOL_VERSION,
+                accessibility_trusted: true,
+                screen_recording_granted: true,
+                automation_permission: PermissionState::Granted,
+            },
+        )
+        .unwrap();
+        let st_no_launch = ensure_cua_helper_app(live_dir.path(), &exe, false, false).unwrap();
+        assert!(st_no_launch.running);
+        let st_with_launch = ensure_cua_helper_app(live_dir.path(), &exe, true, false).unwrap();
+        assert!(st_with_launch.running);
+        let st_launch_only = launch_cua_helper_app(live_dir.path()).unwrap();
+        assert!(st_launch_only.running);
+        assert!(!managed_cua_helper_app_path(live_dir.path()).exists());
+        // Now install managed bundle too and verify ensure(launch=true, force=false) reuses it.
+        let _ = install_cua_helper_app_in(live_dir.path(), &exe, None, true).unwrap();
+        let st_managed_live = ensure_cua_helper_app(live_dir.path(), &exe, true, false).unwrap();
+        assert!(st_managed_live.running && st_managed_live.installed);
+        stop_l.store(true, Ordering::SeqCst);
+        let _ = srv_l.join();
     }
 
     #[test]

@@ -1205,7 +1205,8 @@ fn f4_stale_v226_helper_detected_and_refreshed_while_same_version_stays_idempote
         Some(bundled_cur.clone())
     );
 
-    // 2. Stale managed v0.0.226 even with matching protocol vs newer bundled v0.0.229 -> bundled wins.
+    // 2. Older semver v0.0.226 with COMPATIBLE protocol v3 vs newer bundled v0.0.230 (proto v3)
+    //    -> first compatible candidate (managed) MUST win to preserve ad-hoc CDHash & TCC grants.
     let managed_v226_p3 = make_bundle(
         &dir.path().join("m2"),
         "0.0.226",
@@ -1213,7 +1214,7 @@ fn f4_stale_v226_helper_detected_and_refreshed_while_same_version_stays_idempote
     );
     assert_eq!(
         find_installed_cua_helper_app_in(&[managed_v226_p3.clone(), bundled_cur.clone()]),
-        Some(bundled_cur.clone())
+        Some(managed_v226_p3.clone())
     );
 
     // 3. Same version & protocol -> managed wins on tie to preserve macOS TCC grants.
@@ -1227,10 +1228,20 @@ fn f4_stale_v226_helper_detected_and_refreshed_while_same_version_stays_idempote
         Some(managed_cur.clone())
     );
 
-    // 4. Probe marks stale v0.0.226 bundle with upgrade_required = true and reports bundle_version.
-    let stale_status = probe_cua_helper_status_with_path(dir.path(), Some(managed_v226_p3));
-    assert_eq!(stale_status.bundle_version.as_deref(), Some("0.0.226"));
-    assert!(stale_status.upgrade_required);
+    // 4. Probe reports bundle_version for observability but gates upgrade_required strictly on
+    //    protocol_version (NOT semver).
+    let older_semver_compat =
+        probe_cua_helper_status_with_path(dir.path(), Some(managed_v226_p3.clone()));
+    assert_eq!(
+        older_semver_compat.bundle_version.as_deref(),
+        Some("0.0.226")
+    );
+    assert!(!older_semver_compat.upgrade_required);
+
+    let older_proto_status =
+        probe_cua_helper_status_with_path(dir.path(), Some(managed_v226_p2.clone()));
+    assert_eq!(older_proto_status.protocol_version, Some(2));
+    assert!(older_proto_status.upgrade_required);
 
     let fresh_status = probe_cua_helper_status_with_path(dir.path(), Some(bundled_cur.clone()));
     assert_eq!(
@@ -1239,8 +1250,10 @@ fn f4_stale_v226_helper_detected_and_refreshed_while_same_version_stays_idempote
     );
     assert!(!fresh_status.upgrade_required);
 
-    // 5. Upgrade refresh: stale v0.0.226 managed bundle + newer compatible bundled helper
-    //    selects bundled helper directly without re-signing managed copy.
+    // 5. Upgrade refresh with protocol-incompatible (v2 < v3) managed bundle refreshes into the
+    //    canonical `data_dir/helpers/Bifrost Computer Use.app` directory (never switching runtime
+    //    location to /Applications/Bifrost.app/Contents/Helpers), while an older-semver v3 bundle
+    //    is strictly Reused untouched.
     let data = dir.path().join("data-bundled");
     let exe = dir.path().join("bifrost");
     #[cfg(target_os = "macos")]
@@ -1248,8 +1261,31 @@ fn f4_stale_v226_helper_detected_and_refreshed_while_same_version_stays_idempote
     #[cfg(not(target_os = "macos"))]
     std::fs::write(&exe, b"exe").unwrap();
 
+    let compat_older_semver = make_bundle(
+        &data.join("helpers"),
+        "0.0.226",
+        CUA_HELPER_PROTOCOL_VERSION,
+    );
+    let sentinel_compat = compat_older_semver.join("Contents/Resources/keep-tcc");
+    std::fs::create_dir_all(sentinel_compat.parent().unwrap()).unwrap();
+    std::fs::write(&sentinel_compat, b"unchanged").unwrap();
+    let outcome_reused = refresh_cua_helper_after_upgrade_with_version(
+        &data,
+        &exe,
+        CUA_HELPER_PROTOCOL_VERSION,
+        "0.0.999",
+        &[compat_older_semver.clone(), bundled_cur.clone()],
+    )
+    .unwrap()
+    .expect("compatible older-semver helper must be reused");
+    assert!(matches!(outcome_reused, CuaHelperUpgradeAction::Reused(_)));
+    assert!(
+        sentinel_compat.exists(),
+        "compatible helper must not be overwritten or switched away from data_dir/helpers"
+    );
+
     let stale_managed = make_bundle(&data.join("helpers"), "0.0.226", 2);
-    let outcome_bundled = refresh_cua_helper_after_upgrade_with_version(
+    let outcome_refreshed = refresh_cua_helper_after_upgrade_with_version(
         &data,
         &exe,
         CUA_HELPER_PROTOCOL_VERSION,
@@ -1257,17 +1293,14 @@ fn f4_stale_v226_helper_detected_and_refreshed_while_same_version_stays_idempote
         &[stale_managed.clone(), bundled_cur.clone()],
     )
     .unwrap()
-    .expect("stale managed helper should switch to newer bundled helper");
-    match outcome_bundled {
+    .expect("protocol-incompatible v2 managed helper should refresh in-place");
+    match outcome_refreshed {
         CuaHelperUpgradeAction::Refreshed(st) => {
-            assert_eq!(st.app_path, bundled_cur.display().to_string());
-            assert_eq!(
-                st.bundle_version.as_deref(),
-                Some(env!("CARGO_PKG_VERSION"))
-            );
+            assert_eq!(st.app_path, stale_managed.display().to_string());
+            assert_eq!(st.protocol_version, Some(CUA_HELPER_PROTOCOL_VERSION));
             assert!(!st.upgrade_required);
         }
-        other => panic!("expected Refreshed selecting bundled helper, got {other:?}"),
+        other => panic!("expected Refreshed in canonical managed dir, got {other:?}"),
     }
 
     // 6. Upgrade refresh without bundled candidate: stale v0.0.226 managed bundle is refreshed

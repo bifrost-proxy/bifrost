@@ -17,10 +17,13 @@ pub struct RemoteSetupArgs {
     /// Restore original Codex Chrome/Edge Native Messaging Host manifest from backup
     #[arg(long)]
     pub restore_codex_host: bool,
-    /// Install and sign the macOS Bifrost Computer Use.app TCC & overlay helper bundle
+    /// Ensure a protocol-compatible macOS Bifrost Computer Use.app TCC & overlay helper bundle is installed (reuses compatible bundle)
     #[arg(long)]
     pub install_helper: bool,
-    /// Launch the installed macOS Bifrost Computer Use.app helper bundle
+    /// Force reinstall and re-sign Bifrost Computer Use.app even when an existing helper is protocol-compatible
+    #[arg(long)]
+    pub force_reinstall_helper: bool,
+    /// Launch the installed macOS Bifrost Computer Use.app helper bundle (auto-installs if missing or protocol-incompatible)
     #[arg(long)]
     pub launch_helper: bool,
     /// Auto-detect local coding agents (Codex, TraeX, TRAE IDE, Claude Code, Cursor, OpenCode) and register the Bifrost MCP server
