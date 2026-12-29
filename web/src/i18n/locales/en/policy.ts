@@ -378,6 +378,7 @@ const policy = {
 
   "config.subnavAria": "Configuration sections",
   "config.accounts": "Accounts",
+  "config.profile_sync": "VPN profile sync",
   "config.assignments": "Account policies",
   "config.plans": "Shared plans",
   "config.routes": "Routes",

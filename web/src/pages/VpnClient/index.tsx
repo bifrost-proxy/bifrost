@@ -269,6 +269,17 @@ function Manager() {
                 <Descriptions.Item label={t("vpnClient.address")}>
                   {active?.ip || "—"}
                 </Descriptions.Item>
+                {active?.profile_sync && (
+                  <Descriptions.Item label={t("vpnClient.sync")}>
+                    {t(
+                      `vpnClient.sync_${active.profile_sync.phase}` as Parameters<
+                        typeof t
+                      >[0],
+                    )}{" "}
+                    · {active.profile_sync.active} /{" "}
+                    {active.profile_sync.target ?? "—"}
+                  </Descriptions.Item>
+                )}
               </Descriptions>
               {state.error && state.selection?.profile === selected && (
                 <Alert

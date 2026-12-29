@@ -23,6 +23,7 @@ pub struct TuicRuleFeed {
     center: Arc<Center>,
     protocol: &'static str,
     user: Arc<str>,
+    account: Option<super::devices::Account>,
 }
 
 #[derive(serde::Deserialize, Default)]
@@ -105,7 +106,7 @@ impl Entries {
     }
 }
 
-fn render(
+pub(super) fn render(
     doc: &Document,
     uri: &hyper::Uri,
     protocol: &str,
@@ -189,10 +190,30 @@ impl TuicRuleFeed {
             protocol,
             center,
             user: Arc::from(user),
+            account: None,
         }
     }
 
+    pub fn authenticated(mut self, account: &super::devices::Account) -> Self {
+        if !account.rules_only && account.id == self.user.as_ref() {
+            self.account = Some(account.clone());
+        }
+        self
+    }
     fn response<B>(&self, req: &Request<B>) -> Response<Full<Bytes>> {
+        if req.uri().path().starts_with("/v1/profile/") {
+            let body = self.account.as_ref().and_then(|a| {
+                super::profile_sync::Request::from_http(req)
+                    .and_then(|query| self.center.sync_response(self.protocol, a, &query))
+            });
+            let status = if body.is_some() { 200 } else { 404 };
+            return Response::builder()
+                .status(status)
+                .header(header::CACHE_CONTROL, "no-store")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(body.unwrap_or_default())))
+                .unwrap();
+        }
         let view = self.center.view();
         let doc = &view.document;
         let allowed = !view.broken

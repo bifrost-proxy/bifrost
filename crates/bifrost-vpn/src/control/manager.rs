@@ -260,6 +260,7 @@ impl Manager {
                     self.selected = None;
                     self.failure = None;
                 }
+                crate::internet::sync::remove(&dest)?;
                 fs::remove_file(dest)?;
             }
             _ => return Err(invalid("Unknown action")),

@@ -1,5 +1,6 @@
 //! One adapter, two independent data paths. WireGuard retries must not stall HY2.
 mod dispatch;
+pub(crate) mod sync;
 use super::*;
 use bifrost_proxy::vpn_egress::{Client, Uplink};
 use futures_util::{SinkExt, StreamExt};
@@ -80,7 +81,10 @@ impl Exit {
         .await??
         .find(|s| profile::valid_gateway(s.ip()))
         .ok_or_else(|| invalid("No gateway address"))?;
-        let index = routes::uplink(server)?;
+        let index = match p.uplink {
+            Some(i) => i,
+            None => routes::uplink(server)?,
+        };
         if !p.detour && p.keys.is_some() {
             if p.host != g.host {
                 return Err(invalid("Combined profiles require a shared gateway host"));

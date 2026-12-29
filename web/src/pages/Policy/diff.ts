@@ -15,10 +15,7 @@ function stableJson(value: unknown): string {
   return JSON.stringify(value);
 }
 
-function indexByKey<T>(
-  list: T[],
-  keyFn: (item: T) => string,
-): Map<string, T> {
+function indexByKey<T>(list: T[], keyFn: (item: T) => string): Map<string, T> {
   const map = new Map<string, T>();
   for (const item of list) {
     map.set(keyFn(item), item);
@@ -32,6 +29,21 @@ export function computePolicyDiff(
   deviceViews: DeviceView[],
 ): PolicyDiffResult {
   const items: SemanticDiffItem[] = [];
+  if (stableJson(fromDoc.profile_sync) !== stableJson(toDoc.profile_sync)) {
+    items.push({
+      id: "profile_sync:default",
+      section: "profile_sync",
+      entityId: "default",
+      changeKind: !fromDoc.profile_sync
+        ? "added"
+        : !toDoc.profile_sync
+          ? "removed"
+          : "modified",
+      summary: `VPN · ${fromDoc.profile_sync?.mode ?? "rules_only"} → ${toDoc.profile_sync?.mode ?? "rules_only"}`,
+      before: fromDoc.profile_sync,
+      after: toDoc.profile_sync,
+    });
+  }
   const droppedCandidates: Array<{
     pattern: string;
     sourceSection: DroppedPatternWarning["sourceSection"];
@@ -195,7 +207,9 @@ export function computePolicyDiff(
         summary: `- ${setId} -> ${String(removedRoute.group ?? "")}`,
         before: removedRoute,
       });
-      const oldSet = fromDoc.sets.find((item) => String(item.id ?? "") === setId);
+      const oldSet = fromDoc.sets.find(
+        (item) => String(item.id ?? "") === setId,
+      );
       if (oldSet) {
         for (const removed of getSetEntries(oldSet)) {
           droppedCandidates.push({
@@ -447,6 +461,24 @@ export function computePolicyDiff(
     const autoInEither =
       (beforeGate.enabled && beforeGate.target === "auto") ||
       (afterGate.enabled && afterGate.target === "auto");
+    const syncChanged = (item: SemanticDiffItem) => {
+      if (item.section === "profile_sync") return true;
+      if (item.section !== "plans" && item.section !== "assignments")
+        return false;
+      if (
+        item.section === "assignments"
+          ? item.entityId !== device.identityKey
+          : ![
+              fromAssignments.get(device.identityKey)?.plan,
+              toAssignments.get(device.identityKey)?.plan,
+            ].includes(item.entityId)
+      )
+        return false;
+      return (
+        stableJson((item.before as Assignment | undefined)?.profile_sync) !==
+        stableJson((item.after as Assignment | undefined)?.profile_sync)
+      );
+    };
     if (!autoInEither) {
       const bindingChanged = items.some(
         (item) =>
@@ -458,13 +490,14 @@ export function computePolicyDiff(
           (item.entityId === beforeGate.target ||
             item.entityId === afterGate.target),
       );
-      if (bindingChanged || pinnedNodeChanged) {
+      if (bindingChanged || pinnedNodeChanged || items.some(syncChanged)) {
         return {
           device,
           status: "affected",
           changedItems: items
             .filter(
               (item) =>
+                syncChanged(item) ||
                 (item.section === "bindings" &&
                   item.entityId === device.identityKey) ||
                 (item.section === "nodes" &&
@@ -485,6 +518,7 @@ export function computePolicyDiff(
 
     const relevantChanges = items.filter((item) => {
       if (
+        item.section === "profile_sync" ||
         item.section === "routes" ||
         item.section === "sets" ||
         item.section === "groups" ||

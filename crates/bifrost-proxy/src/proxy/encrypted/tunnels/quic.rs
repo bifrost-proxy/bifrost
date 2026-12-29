@@ -376,6 +376,7 @@ async fn session(
             bifrost_admin::policy::TuicRuleFeed::for_protocol(routes.policies, "wireguard", &user);
         return super::super::device::run(&account, serve_rules(c, feed)).await;
     }
+    ctx.feed = ctx.feed.authenticated(&account);
     ctx.private_identity = routes
         .policies
         .devices
