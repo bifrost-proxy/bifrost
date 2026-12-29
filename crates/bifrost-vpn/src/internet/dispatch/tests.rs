@@ -570,3 +570,81 @@ async fn direct_preview_reports_transport_without_records_or_certificates() {
         assert_eq!(result["route"], "Direct");
     }
 }
+
+#[tokio::test]
+async fn global_dns_sends_encrypted_datagrams_only_to_the_configured_gateway() {
+    let gateway = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let resolver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let dest = resolver.local_addr().unwrap();
+    let cfg = json!({"outbounds":[{"type":"shadowsocks","tag":"proxy","server":"127.0.0.1","server_port":gateway.local_addr().unwrap().port(),"method":"aes-256-gcm","password":"fixture"}],"route":{"final":"proxy"}});
+    let mut exit = fixture("global", Value::Null).await;
+    let mut plan = profile::parse(cfg.to_string().as_bytes()).unwrap().plan;
+    plan.paths.prepare().await.unwrap();
+    Arc::get_mut(&mut plan).unwrap().dns = policy::dns::Config::for_test(Resolver::Udp(dest));
+    exit.plan = plan;
+    let q = question();
+    let mut buffer = [0; 2048];
+    let mut clear = [0; 2048];
+    tokio::select! {
+        result=exit.resolve(dest,q.clone())=>panic!("unexpected reply {result:?}"),
+        _=resolver.recv_from(&mut clear)=>panic!("direct DNS leak"),
+        packet=gateway.recv_from(&mut buffer)=>{
+            let (n,_)=packet.unwrap();
+            assert!(n>q.len());
+            assert!(!buffer[..n].windows(q.len()).any(|part|part==q));
+        },
+        _=tokio::time::sleep(Duration::from_secs(3))=>panic!("missing datagram"),
+    }
+}
+
+#[tokio::test]
+async fn doh_bootstrap_and_certificate_errors_never_fall_back() {
+    use policy::dns::{Config, Endpoint};
+    let mut exit = fixture("profile", Value::Null).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let setup = |endpoint, ca, detour: Option<String>| {
+        Config::for_test(Resolver::Https {
+            addr: endpoint,
+            name: "resolver.test".into(),
+            path: "/dns-query".into(),
+            ca,
+            proxy: detour.is_some(),
+            detour,
+        })
+    };
+    let slot = Arc::new(std::sync::OnceLock::new());
+    let blocked = Endpoint::Bootstrap("localhost".into(), 443, slot);
+    assert!(setup(blocked.clone(), None, None).prepare().await.is_err());
+    assert!(blocked.resolved().is_err());
+    let valid = Endpoint::Bootstrap("192.0.2.1".into(), 8443, Default::default());
+    let config = setup(valid.clone(), None, None);
+    config.prepare().await.unwrap();
+    config.prepare().await.unwrap();
+    assert_eq!(valid.resolved().unwrap(), "192.0.2.1:8443".parse().unwrap());
+    Arc::get_mut(&mut exit.plan).unwrap().dns =
+        setup(Endpoint::Ip(addr), None, Some("missing".into()));
+    assert!(exit.resolve(addr, question()).await.is_err());
+    for pem in [
+        "",
+        "-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----",
+    ] {
+        Arc::get_mut(&mut exit.plan).unwrap().dns =
+            setup(Endpoint::Ip(addr), Some(pem.into()), None);
+        assert!(exit.resolve(addr, question()).await.is_err());
+        let (mut stream, _) = timeout(Duration::from_secs(1), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut buf = [0; 32];
+        assert_eq!(stream.read(&mut buf).await.unwrap(), 0);
+    }
+    for (resolver, label) in [
+        (Resolver::Empty, "Empty"),
+        (Resolver::Refused, "Refused"),
+        (Resolver::Private, "Private"),
+        (Resolver::Fake, "Fake"),
+    ] {
+        assert_eq!(resolver.label(), label);
+    }
+}
