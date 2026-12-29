@@ -384,7 +384,7 @@ pub async fn run(dir: &Path, system: bool) -> io::Result<String> {
     let lock = manager_lock(dir)?;
     lock.try_lock()
         .map_err(|_| invalid("Use vpn dashboard to access the running manager"))?;
-    serve_locked(dir, system, lock, None).await
+    serve_locked(dir, system, lock, None, Default::default()).await
 }
 
 // An embedded manager starts only on an explicit connection request. It must
@@ -394,6 +394,7 @@ async fn serve_locked(
     system: bool,
     _lock: fs::File,
     ready: Option<tokio::sync::oneshot::Sender<Local>>,
+    journal: flows::Journal,
 ) -> io::Result<String> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let local = Local {
@@ -418,7 +419,7 @@ async fn serve_locked(
         println!("{}", url(dir)?)
     }
     let mut state = Manager {
-        journal: Default::default(),
+        journal,
         root: dir.into(),
         selected: selected.clone(),
         running: None,
@@ -449,6 +450,17 @@ async fn serve_locked(
         shared.lock().await.stop().await;
         Ok(String::new())
     }).await
+}
+
+#[cfg(test)]
+pub(crate) async fn serve_journal(dir: &Path, journal: flows::Journal) {
+    profile::prepare(dir).unwrap();
+    let lock = manager_lock(dir).unwrap();
+    lock.try_lock().unwrap();
+    let (tx, _rx) = tokio::sync::oneshot::channel();
+    serve_locked(dir, false, lock, Some(tx), journal)
+        .await
+        .unwrap();
 }
 
 #[cfg(test)]

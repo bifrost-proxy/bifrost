@@ -351,3 +351,72 @@ async fn logical_rules_match_ipv6_private_ranges() {
         .decision("[2001:db8::1]:443".parse().unwrap(), "tcp", "")
         .unwrap());
 }
+
+// Driven by test_native_vpn.py. Only the adapter side is in memory. Use the
+// exported profile, encrypted transport, real echo targets and manager API.
+#[tokio::test]
+#[ignore = "requires the isolated Bifrost gateway and collector"]
+async fn encrypted_flow_accounting() {
+    let mut profile = profile::parse(&std::fs::read("flow.bpf").unwrap()).unwrap();
+    let exit = Arc::new(
+        Exit::open(
+            &mut profile,
+            routes::Split::new(false, vec![]).unwrap(),
+            "global",
+        )
+        .await
+        .unwrap(),
+    );
+    let journal = flows::Journal::default();
+    let src = "10.77.0.2:34567".parse().unwrap();
+    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = tcp.local_addr().unwrap();
+    let exercise = async {
+        let (mut app, stream) = duplex(512);
+        let flow = flows::Meter::start(src, addr, "TCP", exit.protocol);
+        let client = async {
+            app.write_all(&[3; 3073]).await.unwrap();
+            let mut data = [0; 8193];
+            app.read_exact(&mut data).await.unwrap();
+            assert_eq!(data, [4; 8193]);
+            app.shutdown().await.unwrap();
+        };
+        let server = async {
+            let (mut io, _) = tcp.accept().await.unwrap();
+            let mut data = [0; 3073];
+            io.read_exact(&mut data).await.unwrap();
+            assert_eq!(data, [3; 3073]);
+            io.write_all(&[4; 8193]).await.unwrap();
+            io.shutdown().await.unwrap();
+        };
+        let (result, _, _) = tokio::join!(exit.tcp(stream, addr, &flow), client, server);
+        result.unwrap();
+        drop(flow);
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = sock.local_addr().unwrap();
+        let (tx, rx) = mpsc::channel(1);
+        let (send, mut replies) = mpsc::channel(1);
+        let flow = flows::Meter::start(src, target, "UDP", exit.protocol);
+        let worker = tokio::spawn(relay(exit, src, target, rx, send, flow));
+        for i in [1, 2] {
+            tx.send(vec![i; 37]).await.unwrap();
+            let mut buf = [0; 128];
+            let (n, peer) = sock.recv_from(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], &[i; 37]);
+            sock.send_to(&[i; 91], peer).await.unwrap();
+            let (data, from, to) = replies.recv().await.unwrap();
+            assert_eq!((data, from, to), (vec![i; 91], target, src));
+        }
+        drop(tx);
+        worker.await.unwrap().unwrap();
+        std::fs::write("ports.tmp", format!("{} {}", addr.port(), target.port())).unwrap();
+        std::fs::rename("ports.tmp", "ports").unwrap();
+        while !Path::new("verified").exists() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::select! {
+        _=control::manager::serve_journal(Path::new("data/vpn"),journal.clone())=>panic!("collector exited"),
+        r=timeout(Duration::from_secs(30),flows::CURRENT.scope(journal, exercise))=>r.unwrap()
+    }
+}

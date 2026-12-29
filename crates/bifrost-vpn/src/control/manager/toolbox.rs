@@ -242,7 +242,13 @@ pub(super) async fn launch(dir: PathBuf, lock: fs::File) -> io::Result<Local> {
     std::thread::Builder::new()
         .name("vpn-manager".into())
         .spawn(move || {
-            let _ = rt.block_on(serve_locked(&dir, false, lock, Some(tx)));
+            let _ = rt.block_on(serve_locked(
+                &dir,
+                false,
+                lock,
+                Some(tx),
+                Default::default(),
+            ));
         })?;
     timeout(Duration::from_secs(5), rx)
         .await?
