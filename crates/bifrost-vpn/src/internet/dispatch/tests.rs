@@ -737,6 +737,66 @@ async fn resolve_then_route_by_address_without_redirecting_sniffed_ips() {
     assert!(policy::Plan::parse(&cfg).is_err());
 }
 
+#[tokio::test]
+async fn observe_path_reports_actual_selected_outbound_protocol() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let cfg = json!({
+        "outbounds": [
+            {"type":"direct","tag":"local"},
+            {"type":"shadowsocks","tag":"primary","server":"127.0.0.1","server_port":port,"method":"aes-256-gcm","password":"secret"},
+            {"type":"trojan","tag":"secondary","server":"127.0.0.1","server_port":port,"password":"secret","tls":{"enabled":true}}
+        ],
+        "route": {
+            "final": "primary",
+            "rules": [
+                {"domain":"alt.test","outbound":"secondary"},
+                {"domain":"direct.test","outbound":"local"},
+                {"domain":"deny.test","action":"reject"}
+            ]
+        }
+    });
+    let mut p = profile::parse(&serde_json::to_vec(&cfg).unwrap()).unwrap();
+    let exit = Exit::open(
+        &mut p,
+        routes::Split::new(false, vec![]).unwrap(),
+        "profile",
+    )
+    .await
+    .unwrap();
+    assert_eq!(exit.protocol, "shadowsocks");
+    let journal = flows::Journal::default();
+    let src: SocketAddr = "198.18.0.1:12345".parse().unwrap();
+    flows::CURRENT
+        .scope(journal.clone(), async {
+            let mut dst: SocketAddr = "203.0.113.10:443".parse().unwrap();
+            let secondary = flows::Meter::start(src, dst, "TCP", exit.protocol);
+            assert!(exit
+                .observe_path(&mut dst, "tcp", "alt.test", None, "", &secondary)
+                .await
+                .is_ok());
+            let direct = flows::Meter::start(src, dst, "TCP", exit.protocol);
+            assert!(exit
+                .observe_path(&mut dst, "tcp", "direct.test", None, "", &direct)
+                .await
+                .is_ok());
+            let denied = flows::Meter::start(src, dst, "TCP", exit.protocol);
+            assert!(exit
+                .observe_path(&mut dst, "tcp", "deny.test", None, "", &denied)
+                .await
+                .is_err());
+        })
+        .await;
+    let rows = journal.snapshot();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].host, "alt.test");
+    assert_eq!(rows[0].route, "trojan");
+    assert_eq!(rows[1].host, "direct.test");
+    assert_eq!(rows[1].route, "Direct");
+    assert_eq!(rows[2].host, "deny.test");
+    assert_eq!(rows[2].route, "Rejected");
+}
+
 // Driven by test_native_vpn.py. Only the adapter side is in memory. Use the
 // exported profile, encrypted transport, real echo targets and manager API.
 #[tokio::test]

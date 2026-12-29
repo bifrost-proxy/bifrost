@@ -16,7 +16,16 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-pub fn lock(dir: &Path) -> io::Result<fs::File> {
+// A concurrent process launch can briefly retain a duplicate of the open
+// descriptor. Release the lock explicitly on every exit.
+pub struct Lock(fs::File);
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+pub fn lock(dir: &Path) -> io::Result<Lock> {
     profile::prepare(dir)?;
     let file = fs::File::options()
         .read(true)
@@ -26,7 +35,7 @@ pub fn lock(dir: &Path) -> io::Result<fs::File> {
         .open(dir.join("session.lock"))?;
     file.try_lock()
         .map_err(|_| invalid("Another VPN session is active in this data directory"))?;
-    Ok(file)
+    Ok(Lock(file))
 }
 #[derive(Serialize, Deserialize, Clone)]
 struct Local {
@@ -346,5 +355,17 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn session_lock_unlocks_even_when_a_descriptor_is_retained() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("vpn");
+        let guard = lock(&dir).unwrap();
+        let duplicate = guard.0.try_clone().unwrap();
+        assert!(lock(&dir).is_err());
+        drop(guard);
+        let _reacquired = lock(&dir).unwrap();
+        drop(duplicate);
     }
 }

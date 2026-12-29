@@ -362,7 +362,7 @@ impl Exit {
             name,
             match &resolved {
                 Ok(path) if path.path.is_empty() => Some("Direct"),
-                Ok(_) => None,
+                Ok(path) => self.plan.paths.protocol(path),
                 Err(_) => Some("Rejected"),
             },
         );

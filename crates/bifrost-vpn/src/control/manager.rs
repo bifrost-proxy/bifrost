@@ -233,36 +233,13 @@ impl Manager {
             "/setup" if !self.system && self.running.is_none() && data.is_empty() => {
                 startup::open().await?;
             }
-            "/refresh-rules" if self.running.is_some() => {
-                request(
-                    dir,
-                    Command::Rules {
-                        action: crate::RulesAction::Refresh,
-                    },
-                )
-                .await?;
-            }
-            _ if self.running.is_some() && path.starts_with("/rules/") => {
-                let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
-                let parse_index =
-                    |s: &str| s.parse::<usize>().map_err(|_| invalid("Invalid index"));
-                let parse_bool = |s: &str| s.parse::<bool>().map_err(|_| invalid("Invalid flag"));
-                let action = match parts.as_slice() {
-                    ["rules", "refresh"] => crate::RulesAction::Refresh,
-                    ["rules", "test"] => crate::RulesAction::Test,
-                    ["rules", "rule", i, on] => crate::RulesAction::Rule {
-                        index: parse_index(i)?,
-                        enabled: parse_bool(on)?,
-                    },
-                    ["rules", "node", i, on] => crate::RulesAction::Node {
-                        index: parse_index(i)?,
-                        enabled: parse_bool(on)?,
-                    },
-                    ["rules", "select", g, m] => crate::RulesAction::Select {
-                        group: parse_index(g)?,
-                        member: parse_index(m)?,
-                    },
-                    _ => return Err(invalid("Unknown rules action")),
+            _ if self.running.is_some()
+                && (path == "/refresh-rules" || path.starts_with("/rules/")) =>
+            {
+                let action = if path == "/refresh-rules" {
+                    crate::RulesAction::Refresh
+                } else {
+                    parse_rules_path(path)?
                 };
                 let raw = request(dir, Command::Rules { action }).await?;
                 return Ok(serde_json::from_str(&raw)?);
@@ -310,6 +287,28 @@ impl Manager {
         }
         Ok(json!({"ok":true}))
     }
+}
+fn parse_rules_path(path: &str) -> io::Result<crate::RulesAction> {
+    let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    let idx = |s: &str| s.parse::<usize>().map_err(|_| invalid("Invalid index"));
+    let flag = |s: &str| s.parse::<bool>().map_err(|_| invalid("Invalid flag"));
+    Ok(match parts.as_slice() {
+        ["rules", "refresh"] => crate::RulesAction::Refresh,
+        ["rules", "test"] => crate::RulesAction::Test,
+        ["rules", "rule", i, on] => crate::RulesAction::Rule {
+            index: idx(i)?,
+            enabled: flag(on)?,
+        },
+        ["rules", "node", i, on] => crate::RulesAction::Node {
+            index: idx(i)?,
+            enabled: flag(on)?,
+        },
+        ["rules", "select", g, m] => crate::RulesAction::Select {
+            group: idx(g)?,
+            member: idx(m)?,
+        },
+        _ => return Err(invalid("Unknown rules action")),
+    })
 }
 type Shared = Rc<tokio::sync::Mutex<Manager>>;
 fn response(code: u16, mime: &str, body: impl Into<Bytes>) -> Response<Full<Bytes>> {
@@ -633,5 +632,68 @@ mod tests {
             }
         };
         tokio::select! {r=run(&dir,true)=>panic!("{r:?}"),r=timeout(Duration::from_secs(5),check)=>r.unwrap()}
+    }
+
+    #[tokio::test]
+    async fn manager_forwards_live_rule_requests_to_active_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("vpn");
+        profile::prepare(&dir).unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let local = Local {
+            port: listener.local_addr().unwrap().port(),
+            token: uuid::Uuid::new_v4().to_string(),
+        };
+        profile::persist(
+            &dir,
+            &dir.join("session.json"),
+            &serde_json::to_vec(&local).unwrap(),
+        )
+        .unwrap();
+        let serve = async {
+            for expected in ["/rules/refresh", "/rules/select/2/1"] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let svc = hyper::service::service_fn(
+                    move |r: Request<hyper::body::Incoming>| async move {
+                        assert_eq!(r.uri().path(), expected);
+                        Ok::<_, Infallible>(response(
+                            200,
+                            "application/json",
+                            json!({"path":expected}).to_string(),
+                        ))
+                    },
+                );
+                hyper::server::conn::http1::Builder::new()
+                    .keep_alive(false)
+                    .serve_connection(TokioIo::new(socket), svc)
+                    .await
+                    .unwrap();
+            }
+        };
+        let mut manager = Manager {
+            journal: Default::default(),
+            root: dir,
+            selected: None,
+            running: Some(tokio::spawn(std::future::pending())),
+            failure: None,
+            system: true,
+        };
+        let check = async {
+            assert_eq!(
+                manager.action("/refresh-rules", &[]).await.unwrap()["path"],
+                "/rules/refresh"
+            );
+            assert_eq!(
+                manager.action("/rules/select/2/1", &[]).await.unwrap()["path"],
+                "/rules/select/2/1"
+            );
+            assert!(manager.action("/rules/invalid", &[]).await.is_err());
+            manager.stop().await;
+        };
+        timeout(Duration::from_secs(5), async {
+            tokio::join!(serve, check);
+        })
+        .await
+        .unwrap();
     }
 }

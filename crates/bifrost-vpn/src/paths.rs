@@ -274,6 +274,12 @@ impl Graph {
             .map(|&i| self.items[i].tag.as_str())
             .collect()
     }
+    pub fn protocol(&self, route: &Route) -> Option<&'static str> {
+        route.path.last().and_then(|&i| match &self.items[i].kind {
+            Kind::Proxy(g, _) => Some(g.protocol.name()),
+            _ => None,
+        })
+    }
     pub fn default_index(&self) -> usize {
         self.items
             .iter()

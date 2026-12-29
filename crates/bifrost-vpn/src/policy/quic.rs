@@ -59,8 +59,7 @@ pub(crate) async fn query(
     } else {
         // RFC 9250 uses the stream for correlation. Restore the caller's ID
         // only after checking the reply's length, FIN and zero wire ID.
-        let id = [data[0], data[1]];
-        data[..2].fill(0);
+        let id = zero_id(&mut data)?;
         let (mut send, mut recv) = conn.open_bi().await?;
         send.write_all(&u16::try_from(data.len()).map_err(|_| bad())?.to_be_bytes())
             .await?;
@@ -71,6 +70,14 @@ pub(crate) async fn query(
     };
     conn.close(0u32.into(), b"");
     result
+}
+fn zero_id(data: &mut [u8]) -> io::Result<[u8; 2]> {
+    if data.len() < 12 {
+        return Err(bad());
+    }
+    let id = [data[0], data[1]];
+    data[..2].fill(0);
+    Ok(id)
 }
 fn decode(mut frame: Vec<u8>, id: [u8; 2]) -> io::Result<Vec<u8>> {
     if frame.len() < 14
@@ -127,6 +134,10 @@ mod tests {
     use super::*;
     #[test]
     fn reject_malformed_doq_frames() {
+        assert!(zero_id(&mut [1, 2]).is_err());
+        let mut valid = [0x12, 0x34, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        assert_eq!(zero_id(&mut valid).unwrap(), [0x12, 0x34]);
+        assert_eq!(&valid[..2], &[0, 0]);
         for frame in [
             vec![],
             vec![0; 13],
