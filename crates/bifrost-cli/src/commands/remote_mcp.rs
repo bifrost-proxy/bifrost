@@ -21,7 +21,8 @@ pub(crate) use payload::{enforce_mcp_image_budget_with_cap, MAX_MCP_INLINE_IMAGE
 pub(crate) use payload::{format_mcp_tool_content_with_pdf, truncate_mcp_text_block};
 
 use crate::commands::remote::{
-    execute_remote_automation_json, list_paired_remote_devices, lookup_saved_connection_relay_url,
+    execute_remote_automation_json, execute_remote_exec_json, execute_remote_file_json,
+    execute_remote_job_json, list_paired_remote_devices, lookup_saved_connection_relay_url,
     CommandKind, RemoteOptions,
 };
 
@@ -80,6 +81,40 @@ pub trait McpExecutor: Send + Sync {
     ) -> McpExecFuture<'a> {
         self.execute_repl_docs(args)
     }
+
+    fn execute_remote_file_on<'a>(
+        &'a self,
+        _device: Option<&'a str>,
+        _args: &'a Value,
+    ) -> McpExecFuture<'a> {
+        Box::pin(async {
+            Err(
+                "remote_file requires a paired remote device target (pass `device: '<name-or-id>'`)"
+                    .to_string(),
+            )
+        })
+    }
+
+    fn execute_remote_exec_on<'a>(
+        &'a self,
+        _device: Option<&'a str>,
+        _args: &'a Value,
+    ) -> McpExecFuture<'a> {
+        Box::pin(async {
+            Err(
+                "remote_exec requires a paired remote device target (pass `device: '<name-or-id>'`)"
+                    .to_string(),
+            )
+        })
+    }
+
+    fn execute_remote_job_on<'a>(
+        &'a self,
+        _device: Option<&'a str>,
+        _args: &'a Value,
+    ) -> McpExecFuture<'a> {
+        Box::pin(async { Err("remote_job is unavailable on this executor".to_string()) })
+    }
 }
 
 pub struct LocalMcpExecutor(pub AutomationManager);
@@ -96,6 +131,10 @@ impl LocalMcpExecutor {
             "browser_connected": report.browser.connected,
             "browser_connection_mode": report.browser.connection_mode,
             "browser_open_tabs": report.browser.open_tabs,
+            "scopes": {
+                "computer_use": if report.permissions.computer_use_ready { "control" } else { "unavailable" },
+                "browser_use": if report.browser.connected { "control" } else { "disconnected" },
+            },
             "setup_guidance": report.browser.setup_guidance,
         })
     }
@@ -277,6 +316,7 @@ pub struct UnifiedMcpExecutor {
     local: LocalMcpExecutor,
     default_remote: Option<RemoteOptions>,
     default_relay_url: String,
+    repl_session_devices: parking_lot::RwLock<HashMap<String, String>>,
 }
 
 impl UnifiedMcpExecutor {
@@ -289,7 +329,42 @@ impl UnifiedMcpExecutor {
             local: LocalMcpExecutor(manager),
             default_remote,
             default_relay_url,
+            repl_session_devices: parking_lot::RwLock::new(HashMap::new()),
         }
+    }
+
+    pub(crate) fn resolve_repl_device_selector(
+        &self,
+        explicit_device: Option<&str>,
+        args: &Value,
+    ) -> Option<String> {
+        let session_id = args
+            .get("session_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default")
+            .to_string();
+        let closing = args.get("close").and_then(Value::as_bool).unwrap_or(false);
+        let cleaned = explicit_device
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let mut bindings = self.repl_session_devices.write();
+        if let Some(dev) = cleaned {
+            if closing {
+                bindings.remove(&session_id);
+            } else {
+                bindings.insert(session_id, dev.clone());
+            }
+            return Some(dev);
+        }
+        let existing = bindings.get(&session_id).cloned();
+        if closing {
+            bindings.remove(&session_id);
+        }
+        existing
     }
 
     pub(crate) fn resolve_remote_for_device(&self, device: Option<&str>) -> Option<RemoteOptions> {
@@ -403,7 +478,8 @@ impl McpExecutor for UnifiedMcpExecutor {
         device: Option<&'a str>,
         args: &'a Value,
     ) -> McpExecFuture<'a> {
-        if let Some(remote) = self.resolve_remote_for_device(device) {
+        let effective = self.resolve_repl_device_selector(device, args);
+        if let Some(remote) = self.resolve_remote_for_device(effective.as_deref()) {
             Box::pin(async move { execute_remote_repl_routed(&remote, "repl", args).await })
         } else {
             self.local.execute_repl(args)
@@ -421,9 +497,74 @@ impl McpExecutor for UnifiedMcpExecutor {
             self.local.execute_repl_docs(args)
         }
     }
+
+    fn execute_remote_file_on<'a>(
+        &'a self,
+        device: Option<&'a str>,
+        args: &'a Value,
+    ) -> McpExecFuture<'a> {
+        let Some(remote) = self.resolve_remote_for_device(device) else {
+            return Box::pin(async {
+                Err(
+                    "remote_file requires a paired remote device target (received local target).\nNext step: Call `list_devices` to find paired remote device names/IDs and pass `device: '<name-or-id>'`."
+                        .to_string(),
+                )
+            });
+        };
+        Box::pin(async move {
+            execute_remote_file_json(&remote, args)
+                .await
+                .map_err(map_remote_mcp_err)
+        })
+    }
+
+    fn execute_remote_exec_on<'a>(
+        &'a self,
+        device: Option<&'a str>,
+        args: &'a Value,
+    ) -> McpExecFuture<'a> {
+        let Some(remote) = self.resolve_remote_for_device(device) else {
+            return Box::pin(async {
+                Err(
+                    "remote_exec requires a paired remote device target (received local target).\nNext step: Call `list_devices` to find paired remote device names/IDs and pass `device: '<name-or-id>'`."
+                        .to_string(),
+                )
+            });
+        };
+        Box::pin(async move {
+            execute_remote_exec_json(&remote, args)
+                .await
+                .map_err(map_remote_mcp_err)
+        })
+    }
+
+    fn execute_remote_job_on<'a>(
+        &'a self,
+        device: Option<&'a str>,
+        args: &'a Value,
+    ) -> McpExecFuture<'a> {
+        let remote = self
+            .resolve_remote_for_device(device)
+            .unwrap_or_else(|| RemoteOptions {
+                relay_url: self.default_relay_url.clone(),
+                client_id: None,
+                allow_insecure_http: self
+                    .default_remote
+                    .as_ref()
+                    .is_some_and(|r| r.allow_insecure_http),
+                action: crate::cli::RemoteCommands::Automation(
+                    crate::cli::RemoteAutomationCommands::Mcp(Box::default()),
+                ),
+            });
+        Box::pin(async move {
+            execute_remote_job_json(&remote, args)
+                .await
+                .map_err(map_remote_mcp_err)
+        })
+    }
 }
 
-#[derive(Args, Clone, Debug, Default)]
+#[derive(Args, Clone, Debug)]
 pub struct RemoteMcpArgs {
     #[arg(
         long,
@@ -433,13 +574,59 @@ pub struct RemoteMcpArgs {
     #[arg(
         long,
         conflicts_with = "local",
-        help = "Run MCP in Remote Invoke mode against the default connected remote target (or --target / --client-id)"
+        help = "Run MCP in Remote Invoke mode against the default connected remote target (or --target / --device / --client-id)"
     )]
     pub remote: bool,
+    #[arg(skip)]
+    pub target: Option<String>,
+    #[arg(
+        long,
+        help = "Optional explicit CDP HTTP endpoint override (e.g. http://127.0.0.1:9222)"
+    )]
+    pub endpoint: Option<String>,
+    #[arg(
+        long,
+        default_value = "repl",
+        value_parser = ["full", "repl"],
+        help = "Tool exposure mode: 'repl' (default lean 8-tool schema: list_devices + REPL + status + remote_file/exec/job) or 'full' (all atomic computer_* + browser_* + remote_* + REPL)"
+    )]
+    pub mode: String,
+}
+
+impl Default for RemoteMcpArgs {
+    fn default() -> Self {
+        Self {
+            local: false,
+            remote: false,
+            target: None,
+            endpoint: None,
+            mode: "repl".to_string(),
+        }
+    }
+}
+
+/// Top-level `bifrost mcp` arguments (adds `--device` alias without colliding with
+/// `bifrost remote`'s global `--client-id` / `--device` flag).
+#[derive(Args, Clone, Debug)]
+pub struct LocalMcpArgs {
+    #[arg(
+        long,
+        help = "Force local Bifrost automation runtime even when --client-id or BIFROST_REMOTE_CLIENT_ID is set"
+    )]
+    pub local: bool,
     #[arg(
         long,
         conflicts_with = "local",
-        help = "Target remote client ID (or prefix / device name) to execute MCP tools over Remote Invoke"
+        help = "Run MCP in Remote Invoke mode against the default connected remote target (or --device / --target)"
+    )]
+    pub remote: bool,
+    #[arg(
+        long = "device",
+        alias = "target",
+        alias = "client-id",
+        value_name = "DEVICE",
+        conflicts_with = "local",
+        help = "Target remote device name or client ID prefix for Remote Invoke (aliases: --target, --client-id)"
     )]
     pub target: Option<String>,
     #[arg(
@@ -449,11 +636,23 @@ pub struct RemoteMcpArgs {
     pub endpoint: Option<String>,
     #[arg(
         long,
-        default_value = "full",
+        default_value = "repl",
         value_parser = ["full", "repl"],
-        help = "Tool exposure mode: 'full' (list_devices + all computer_* + browser_* + REPL) or 'repl' (lean 5-tool schema)"
+        help = "Tool exposure mode: 'repl' (default lean 8-tool schema: list_devices + REPL + status + remote_file/exec/job) or 'full' (all atomic computer_* + browser_* + remote_* + REPL)"
     )]
     pub mode: String,
+}
+
+impl From<LocalMcpArgs> for RemoteMcpArgs {
+    fn from(args: LocalMcpArgs) -> Self {
+        Self {
+            local: args.local,
+            remote: args.remote,
+            target: args.target,
+            endpoint: args.endpoint,
+            mode: args.mode,
+        }
+    }
 }
 
 /// Resolves whether `bifrost mcp` / `bifrost remote mcp` should default to Remote Invoke or Local mode.
@@ -496,8 +695,10 @@ pub fn mcp_tools_schema_for_mode(mode: &str) -> Value {
         if let Some(bs) = browser.into_iter().find(|t| t["name"] == "browser_status") {
             tools.push(bs);
         }
+        tools.extend(remote_device_mcp_tools_schema());
         return Value::Array(tools);
     }
+    tools.extend(remote_device_mcp_tools_schema());
     tools.extend(computer_mcp_tools_schema());
     tools.extend(browser_mcp_tools_schema());
     Value::Array(tools)
@@ -506,13 +707,13 @@ pub fn mcp_tools_schema_for_mode(mode: &str) -> Value {
 fn list_devices_tool_schema() -> Value {
     json!({
         "name": "list_devices",
-        "description": "List local machine automation readiness (Computer Use permissions + Browser Use CDP/extension status) and paired online remote devices. Pass any returned remote device name or id via the optional 'device' / 'target' parameter on automation tools (or 'local' for this machine).",
+        "description": "List local machine automation readiness (Computer Use permissions, Browser Use CDP/extension status, and scopes) plus paired remote devices with their granted permission scopes (`grant_scope`, `file_access`, `computer_use`, `browser_use`). Pass any returned remote device name or id via `device` on subsequent tool calls (or `'local'` for this machine).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "probe_remote": {
                     "type": "boolean",
-                    "description": "Probe the relay to verify whether paired remote devices are currently online (default: true)"
+                    "description": "Probe the relay to verify whether paired remote devices are currently online and refresh grant scopes (default: true)."
                 }
             }
         }
@@ -524,7 +725,7 @@ fn repl_mcp_tools_schema() -> Vec<Value> {
     build_tool_schemas(&[
         (
             "automation_repl",
-            "Execute JavaScript in a persistent async QuickJS Computer Use + Browser Use VM session (globals: computer.*, computer.async.*, browser.*, browser.async.*, sleep(), asyncSleep(), parallel(), emitImage(), console.log). Supports top-level await and concurrent multi-tab Promise.all. Works directly on local Chrome/Edge & desktop without proxy/Relay, or pass 'device' / 'target' for a paired remote device.",
+            "Execute JavaScript in a persistent async QuickJS Computer Use + Browser Use VM session (globals: computer.*, computer.async.*, browser.*, browser.async.*, sleep(), asyncSleep(), parallel(), emitImage(), console.log). Supports top-level await, waitForElement(), coordinate_space:'image', snapshot_id guards, and session-level device binding (once a session_id is called with `device`, subsequent turns reuse that device automatically until overridden or closed).",
             &[],
             &[
                 ("code", "string"),
@@ -539,10 +740,86 @@ fn repl_mcp_tools_schema() -> Vec<Value> {
         ),
         (
             "automation_docs",
-            "Return concise on-demand API docs and examples for automation_repl globals (computer.*, browser.*, emitImage).",
+            "Return concise on-demand API docs and examples for automation_repl globals (computer.*, browser.*, waitForElement, emitImage).",
             &[],
             &[],
             &[("topic", DOC_TOPIC)],
+        ),
+    ])
+}
+
+fn remote_device_mcp_tools_schema() -> Vec<Value> {
+    const FILE_ACTION: &[&str] = &[
+        "read",
+        "read_many",
+        "scratch-dir",
+        "list",
+        "stat",
+        "glob",
+        "find",
+        "hash",
+        "outline",
+        "write",
+        "edit",
+        "mkdir",
+        "move",
+        "delete",
+        "patch",
+    ];
+    const JOB_ACTION: &[&str] = &["list", "status", "logs", "watch"];
+
+    build_tool_schemas(&[
+        (
+            "remote_file",
+            "Run policy-gated file operations on a paired remote device over Remote Invoke (requires `device` or a remote default target, plus remote `file_access` grant).",
+            &["action"],
+            &[
+                ("path", "string"),
+                ("paths", "array:string"),
+                ("name", "string"),
+                ("cwd", "string"),
+                ("pattern", "string"),
+                ("from", "string"),
+                ("to", "string"),
+                ("content", "string"),
+                ("edits", "array:object"),
+                ("patch", "string"),
+                ("base_sha256", "string"),
+                ("allow_overwrite", "boolean"),
+                ("create_parents", "boolean"),
+                ("recursive", "boolean"),
+                ("max_bytes", "integer"),
+                ("offset", "integer"),
+                ("limit", "integer"),
+            ],
+            &[("action", FILE_ACTION)],
+        ),
+        (
+            "remote_exec",
+            "Execute a command on a paired remote device over Remote Invoke (requires `device` or a remote default target, plus remote `shell` grant). Prefer `program` + `args` over `shell_text`; set `detach: true` for long-running builds.",
+            &[],
+            &[
+                ("program", "string"),
+                ("args", "array:string"),
+                ("shell_text", "string"),
+                ("cwd", "string"),
+                ("env", "object"),
+                ("timeout_ms", "integer"),
+                ("login", "boolean"),
+                ("detach", "boolean"),
+            ],
+            &[],
+        ),
+        (
+            "remote_job",
+            "Inspect or rejoin locally remembered detached remote jobs (`list`, `status`, `logs`, or `watch`).",
+            &[],
+            &[
+                ("call_id", "string"),
+                ("wait_ms", "integer"),
+                ("no_verify_digest", "boolean"),
+            ],
+            &[("action", JOB_ACTION)],
         ),
     ])
 }
@@ -555,23 +832,100 @@ type ToolSpec<'a> = (
     &'a [(&'a str, &'a [&'a str])],
 );
 
+fn mcp_property_description(tool_name: &str, key: &str) -> Option<&'static str> {
+    match (tool_name, key) {
+        ("automation_repl", "code") => Some("JavaScript source to evaluate in the persistent QuickJS session (supports top-level `await`)."),
+        ("automation_repl", "session_id") => Some("Persistent session identifier (default: 'default'). Remembers JS bindings and bound `device` across turns."),
+        ("automation_repl", "reset") => Some("Reset the session's QuickJS VM state before evaluating `code` (default: false)."),
+        ("automation_repl", "close") => Some("Close and release the session VM and clear its device binding (default: false)."),
+        ("automation_repl", "timeout_ms") => Some("Execution timeout in milliseconds (default: 30000, range: 100..=120000)."),
+        ("automation_repl", "include_docs") => Some("Include concise REPL API docs alongside the evaluation response (default: false)."),
+        ("automation_repl", "endpoint") => Some("Optional explicit CDP HTTP endpoint override (e.g. 'http://127.0.0.1:9222')."),
+        ("automation_docs", "topic") => Some("Documentation slice to return: 'all' (default), 'computer', 'browser', or 'examples'."),
+        ("remote_file", "action") => Some("File operation: read, read_many, scratch-dir, list, stat, glob, find, hash, outline, write, edit, mkdir, move, delete, or patch."),
+        ("remote_file", "path") => Some("Target file or directory path on the remote device (absolute or relative to `cwd`)."),
+        ("remote_file", "paths") => Some("List of remote file paths (for `action: 'read_many'`)."),
+        ("remote_file", "name") => Some("Scratch directory name under `cwd` (for `action: 'scratch-dir'`, default: '.bifrost-scratch')."),
+        ("remote_file", "cwd") => Some("Remote working directory used to resolve relative paths."),
+        ("remote_file", "pattern") => Some("Glob or regex pattern (for `glob` / `find`)."),
+        ("remote_file", "from") => Some("Source path (for `action: 'move'`)."),
+        ("remote_file", "to") => Some("Destination path (for `action: 'move'`)."),
+        ("remote_file", "content") => Some("UTF-8 content to write (automatically base64-encoded for `action: 'write'`)."),
+        ("remote_file", "edits") => Some("Array of anchored/line-range edit objects (for `action: 'edit'`)."),
+        ("remote_file", "patch") => Some("Unified diff string (for `action: 'patch'`)."),
+        ("remote_file", "base_sha256") => Some("Expected current SHA-256 hex digest for optimistic concurrency checks."),
+        ("remote_file", "allow_overwrite") => Some("Allow overwriting an existing target file on `write` or `move` (default: false)."),
+        ("remote_file", "create_parents") => Some("Create missing parent directories automatically on `write` or `mkdir` (default: false)."),
+        ("remote_file", "recursive") => Some("Recursively delete a directory on `action: 'delete'` (default: false)."),
+        ("remote_file", "max_bytes") => Some("Maximum byte budget to read for `read`, `read_many`, or `outline`."),
+        ("remote_file", "offset") => Some("Optional 1-based starting line or byte offset for `read`."),
+        ("remote_file", "limit") => Some("Optional maximum number of lines or items to return."),
+        ("remote_exec", "program") => Some("Executable name or path for direct argv execution (preferred over `shell_text`)."),
+        ("remote_exec", "args") => Some("Argument list passed to `program` without shell interpolation."),
+        ("remote_exec", "shell_text") => Some("Raw shell command string (used when policy permits shell execution)."),
+        ("remote_exec", "cwd") => Some("Working directory on the remote host."),
+        ("remote_exec", "env") => Some("Optional map of environment variables (KEY -> VALUE)."),
+        ("remote_exec", "timeout_ms") => Some("Remote process timeout in milliseconds."),
+        ("remote_exec", "login") => Some("Run `shell_text` inside the remote user's login shell when permitted (default: false)."),
+        ("remote_exec", "detach") => Some("Start as a background job and immediately return `{ call_id, status: 'running' }` (default: false)."),
+        ("remote_job", "action") => Some("Job operation: 'list' (default), 'status', 'logs', or 'watch'."),
+        ("remote_job", "call_id") => Some("Detached job call_id returned by `remote_exec` with `detach: true`."),
+        ("remote_job", "wait_ms") => Some("Optional wait duration in milliseconds while polling terminal status (default: 0)."),
+        ("remote_job", "no_verify_digest") => Some("Allow inspecting an already-finished job without an authenticated terminal digest frame (default: false)."),
+        ("browser_drag", "steps") | ("computer_drag", "steps") | ("computer_drag_move", "steps") => Some("Number of intermediate interpolation steps during the drag gesture."),
+        (_, "verbose") => Some("Include full diagnostic details in the status report (default: false)."),
+        (_, "tab_id") => Some("Target browser tab ID from `browser_tabs` (defaults to the active tab)."),
+        (_, "app") => Some("Target desktop application name or bundle ID (defaults to frontmost app)."),
+        (_, "element_index") => Some("1-based AX element index returned by the latest `state` call."),
+        (_, "snapshot_id") => Some("Optional snapshot_id from `state`; rejects with retryable STALE_SNAPSHOT if the AX tree has changed."),
+        (_, "screenshot_id") => Some("Optional screenshot_id from a recent `screenshot` call when using `coordinate_space: 'image'`."),
+        (_, "coordinate_space") => Some("Coordinate system for pointer coordinates ('logical'|'image' for desktop; 'viewport'|'document'|'image' for browser)."),
+        (_, "interactive_only") => Some("Filter AX output to interactive controls only while preserving original 1-based element indices (default: false)."),
+        (_, "query") => Some("Case-insensitive substring filter applied to AX element role, name, value, placeholder, or description."),
+        (_, "max_depth") => Some("Maximum AX tree traversal depth."),
+        (_, "max_nodes") => Some("Maximum number of AX nodes to capture."),
+        (_, "disable_diff") => Some("Return the full AX tree instead of an incremental diff against the previous capture (default: false)."),
+        (_, "include_screenshot") => Some("Also capture and attach a screenshot alongside the AX state (default: false)."),
+        (_, "include_snapshot") => Some("Include the full structured JSON `snapshot.elements` array in addition to compact `ax_text` (default: false)."),
+        (_, "include_document_text") => Some("Extract AX document text from the focused desktop document (default: false)."),
+        (_, "selector") => Some("CSS selector (pierces Open/Closed Shadow DOM and same-origin iframes)."),
+        (_, "force") => Some("Bypass hit-test occlusion checks before interacting (default: false)."),
+        (_, "timeout_ms") => Some("Operation timeout in milliseconds."),
+        (_, "max_width") => Some("Maximum output screenshot width in pixels after cropping (0 = native resolution)."),
+        (_, "full_page") => Some("Capture the entire scrollable document instead of only the visible viewport (default: false)."),
+        (_, "format") => Some("Output image/text format."),
+        (_, "stop_on_error") => Some("Stop executing remaining batch steps when a step fails (default: true)."),
+        (_, "accept") => Some("True to accept the dialog (default), false to dismiss it."),
+        (_, "prefer_ax") => Some("Prefer native Accessibility AXPress before falling back to pointer click (default: true)."),
+        (_, "level") => Some("Filter console messages by severity level."),
+        (_, "selection_type") => Some("Selection mode: 'select', 'cursor_before', or 'cursor_after'."),
+        (_, "kind") => Some("Storage area: 'local' (localStorage) or 'session' (sessionStorage)."),
+        _ => None,
+    }
+}
+
 fn build_tool_schemas(specs: &[ToolSpec<'_>]) -> Vec<Value> {
     specs
         .iter()
         .map(|(name, desc, req, fields, enums)| {
             let mut map = serde_json::Map::new();
             for (k, ty) in *fields {
-                let schema = if *ty == "array:batch_step" {
+                let mut schema = if *ty == "array:batch_step" {
+                    let example = if name.starts_with("computer_") {
+                        "e.g. 'activate', 'click', 'type_text', 'press_key'"
+                    } else {
+                        "e.g. 'navigate', 'hover', 'click', 'eval'"
+                    };
                     json!({
                         "type": "array",
-                        "description": "Ordered list of step objects, each with required 'command' (operation name without prefix, e.g. 'navigate', 'hover', 'click', 'eval') and optional 'args' object.",
+                        "description": format!("Ordered list of step objects, each with required 'command' (operation name without prefix, {example}) and optional 'args' object."),
                         "items": {
                             "type": "object",
                             "required": ["command"],
                             "properties": {
                                 "command": {
                                     "type": "string",
-                                    "description": "Operation name without prefix (e.g. 'navigate', 'hover', 'click', 'eval')."
+                                    "description": format!("Operation name without prefix ({example}).")
                                 },
                                 "args": {
                                     "type": "object",
@@ -615,19 +969,29 @@ fn build_tool_schemas(specs: &[ToolSpec<'_>]) -> Vec<Value> {
                 } else {
                     json!({ "type": ty })
                 };
+                if schema.get("description").is_none() {
+                    if let Some(prop_desc) = mcp_property_description(name, k) {
+                        if let Some(obj) = schema.as_object_mut() {
+                            obj.insert("description".to_string(), json!(prop_desc));
+                        }
+                    }
+                }
                 map.insert((*k).to_string(), schema);
             }
             for (k, variants) in *enums {
-                map.insert(
-                    (*k).to_string(),
-                    json!({ "type": "string", "enum": variants }),
-                );
+                let mut schema = json!({ "type": "string", "enum": variants });
+                if let Some(prop_desc) = mcp_property_description(name, k) {
+                    if let Some(obj) = schema.as_object_mut() {
+                        obj.insert("description".to_string(), json!(prop_desc));
+                    }
+                }
+                map.insert((*k).to_string(), schema);
             }
             map.entry("device".to_string()).or_insert_with(|| {
-                json!({ "type": "string", "description": "Target device ('local' or remote name/id)" })
-            });
-            map.entry("target".to_string()).or_insert_with(|| {
-                json!({ "type": "string", "description": "Alias for 'device'" })
+                json!({
+                    "type": "string",
+                    "description": "Target device ('local' for this machine, or a paired remote device name/ID from list_devices)."
+                })
             });
             let mut input_schema = json!({ "type": "object", "properties": Value::Object(map) });
             if !req.is_empty() {
@@ -647,27 +1011,28 @@ fn computer_mcp_tools_schema() -> Vec<Value> {
     const SCROLL_UNIT: &[&str] = &["line", "pixel", "page"];
     const APPROVE_MODE: &[&str] = &["session", "always"];
     const WIN_ACT: &[&str] = &["minimize", "fullscreen", "close"];
+    const IMG_FMT: &[&str] = &["jpeg", "png"];
 
     build_tool_schemas(&[
         ("computer_status", "Check Computer Use OS permission readiness (Accessibility, Screen Recording), carrier app, approvals, and abort status.", &[], &[("verbose", "boolean")], &[]),
         ("computer_apps", "List running desktop applications, optionally including installed applications.", &[], &[("include_installed", "boolean")], &[]),
         ("computer_windows", "List visible desktop windows, optionally filtered by app name.", &[], &[("app", "string")], &[]),
-        ("computer_state", "Capture structured Accessibility tree (AX Tree with diff, optional query/depth/node limits, optional document text) and optional PNG screenshot.", &[], &[("app", "string"), ("pid", "integer"), ("disable_diff", "boolean"), ("include_screenshot", "boolean"), ("include_document_text", "boolean"), ("include_snapshot", "boolean"), ("window_id", "integer"), ("query", "string"), ("max_depth", "integer"), ("max_nodes", "integer")], &[]),
-        ("computer_screenshot", "Capture a screenshot of the screen, all displays, a display_index, a specific app, or a window_id (crops region at native resolution before applying max_width; returns coordinate mapping metadata).", &[], &[("window_id", "integer"), ("app", "string"), ("display_index", "integer"), ("all_displays", "boolean"), ("format", "string"), ("max_width", "integer"), ("region", "region")], &[]),
+        ("computer_state", "Capture structured Accessibility tree (AX Tree with diff, snapshot_id, interactive_only/query/depth/node filters, optional document text) and optional screenshot.", &[], &[("app", "string"), ("pid", "integer"), ("disable_diff", "boolean"), ("interactive_only", "boolean"), ("include_screenshot", "boolean"), ("include_document_text", "boolean"), ("include_snapshot", "boolean"), ("window_id", "integer"), ("query", "string"), ("max_depth", "integer"), ("max_nodes", "integer")], &[]),
+        ("computer_screenshot", "Capture a screenshot of the screen, all displays, a display_index, a specific app, or a window_id (JPEG by default; crops region at native resolution before applying max_width; returns coordinate mapping metadata).", &[], &[("window_id", "integer"), ("app", "string"), ("display_index", "integer"), ("all_displays", "boolean"), ("max_width", "integer"), ("region", "region")], &[("format", IMG_FMT)]),
         ("computer_activate", "Bring a desktop application to the foreground by name or bundle ID (auto-launches if installed).", &["app"], &[("app", "string")], &[]),
         ("computer_launch_app", "Launch a desktop application by name or bundle ID.", &["app"], &[("app", "string")], &[]),
-        ("computer_mouse_move", "Move the mouse cursor to an AX element_index, absolute (x, y), or relative (dx, dy) offset.", &[], &[("element_index", "integer"), ("x", "number"), ("y", "number"), ("dx", "number"), ("dy", "number"), ("relative", "boolean")], &[("coordinate_space", COORD)]),
+        ("computer_mouse_move", "Move the mouse cursor to an AX element_index, absolute (x, y), or relative (dx, dy) offset.", &[], &[("element_index", "integer"), ("snapshot_id", "string"), ("x", "number"), ("y", "number"), ("dx", "number"), ("dy", "number"), ("relative", "boolean")], &[("coordinate_space", COORD)]),
         ("computer_window_manage", "Focus, move, resize, minimize, fullscreen, or close a desktop window by window_id or app name.", &[], &[("window_id", "integer"), ("app", "string"), ("focus", "boolean"), ("x", "number"), ("y", "number"), ("width", "number"), ("height", "number")], &[("action", WIN_ACT)]),
-        ("computer_click", "Click an AX element_index or (x, y) coordinates (supports coordinate_space, prefer_ax, modifier keys, and hold duration_ms).", &[], &[("element_index", "integer"), ("x", "number"), ("y", "number"), ("click_count", "integer"), ("app", "string"), ("prefer_ax", "boolean"), ("modifiers", "array:string"), ("duration_ms", "integer")], &[("button", BTN), ("coordinate_space", COORD)]),
-        ("computer_set_value", "Set the AXValue of a desktop UI element directly by element_index.", &["element_index", "value"], &[("element_index", "integer"), ("value", "string"), ("app", "string")], &[]),
-        ("computer_perform_action", "Invoke a native macOS Accessibility action (e.g. AXPress, AXShowMenu, AXConfirm) on an element_index.", &["element_index", "action"], &[("element_index", "integer"), ("action", "string"), ("app", "string")], &[]),
-        ("computer_perform_secondary_action", "Invoke a secondary Accessibility action (e.g. AXShowMenu) on an element_index.", &["element_index"], &[("element_index", "integer"), ("action", "string"), ("app", "string")], &[]),
-        ("computer_select_text", "Select a range of text or place the caret (select, cursor_before, cursor_after) inside an AX element.", &["element_index"], &[("element_index", "integer"), ("text", "string"), ("prefix", "string"), ("suffix", "string"), ("start", "integer"), ("length", "integer"), ("app", "string")], &[("selection_type", SEL_TYPE)]),
+        ("computer_click", "Click an AX element_index (with optional snapshot_id stale guard) or (x, y) coordinates (supports coordinate_space, prefer_ax, modifier keys, and hold duration_ms).", &[], &[("element_index", "integer"), ("snapshot_id", "string"), ("x", "number"), ("y", "number"), ("click_count", "integer"), ("app", "string"), ("prefer_ax", "boolean"), ("modifiers", "array:string"), ("duration_ms", "integer")], &[("button", BTN), ("coordinate_space", COORD)]),
+        ("computer_set_value", "Set the AXValue of a desktop UI element directly by element_index.", &["element_index", "value"], &[("element_index", "integer"), ("snapshot_id", "string"), ("value", "string"), ("app", "string")], &[]),
+        ("computer_perform_action", "Invoke a native macOS Accessibility action (e.g. AXPress, AXShowMenu, AXConfirm) on an element_index.", &["element_index", "action"], &[("element_index", "integer"), ("snapshot_id", "string"), ("action", "string"), ("app", "string")], &[]),
+        ("computer_perform_secondary_action", "Invoke a secondary Accessibility action (e.g. AXShowMenu) on an element_index.", &["element_index"], &[("element_index", "integer"), ("snapshot_id", "string"), ("action", "string"), ("app", "string")], &[]),
+        ("computer_select_text", "Select a range of text or place the caret (select, cursor_before, cursor_after) inside an AX element.", &["element_index"], &[("element_index", "integer"), ("snapshot_id", "string"), ("text", "string"), ("prefix", "string"), ("suffix", "string"), ("start", "integer"), ("length", "integer"), ("app", "string")], &[("selection_type", SEL_TYPE)]),
         ("computer_type_text", "Type text into the currently focused desktop control.", &["text"], &[("text", "string"), ("app", "string")], &[]),
         ("computer_press_key", "Press, hold, or release a key chord such as Return, Tab, Escape, Super+c, Ctrl+Shift+p.", &["key"], &[("key", "string"), ("app", "string"), ("duration_ms", "integer")], &[("action", KEY_ACT)]),
         ("computer_key_down", "Press and hold a key down without releasing it.", &["key"], &[("key", "string"), ("app", "string")], &[]),
         ("computer_key_up", "Release a previously held key.", &["key"], &[("key", "string"), ("app", "string")], &[]),
-        ("computer_scroll", "Scroll up/down/left/right over an element_index or coordinates using line, pixel, or page units.", &[], &[("amount", "integer"), ("element_index", "integer"), ("x", "number"), ("y", "number"), ("pages", "number")], &[("direction", DIR), ("unit", SCROLL_UNIT)]),
+        ("computer_scroll", "Scroll up/down/left/right over an element_index or coordinates using line, pixel, or page units.", &[], &[("amount", "integer"), ("element_index", "integer"), ("snapshot_id", "string"), ("x", "number"), ("y", "number"), ("pages", "number"), ("app", "string")], &[("direction", DIR), ("unit", SCROLL_UNIT), ("coordinate_space", COORD)]),
         ("computer_drag", "Drag the mouse from (from_x, from_y) to (to_x, to_y) with optional step interpolation and coordinate_space.", &["from_x", "from_y", "to_x", "to_y"], &[("from_x", "number"), ("from_y", "number"), ("to_x", "number"), ("to_y", "number"), ("steps", "integer"), ("duration_ms", "integer")], &[("coordinate_space", COORD)]),
         ("computer_drag_start", "Begin a staged mouse drag by pressing and holding at (x, y).", &["x", "y"], &[("x", "number"), ("y", "number"), ("modifiers", "array:string")], &[("coordinate_space", COORD)]),
         ("computer_drag_move", "Continue an active staged mouse drag toward (x, y) with optional step interpolation.", &["x", "y"], &[("x", "number"), ("y", "number"), ("steps", "integer"), ("duration_ms", "integer"), ("modifiers", "array:string")], &[("coordinate_space", COORD)]),
@@ -687,12 +1052,15 @@ fn browser_mcp_tools_schema() -> Vec<Value> {
     const WAIT_UNTIL: &[&str] = &["load", "domcontentloaded", "none"];
     const BTN: &[&str] = &["left", "right", "middle"];
     const DIR: &[&str] = &["up", "down", "left", "right"];
+    const BROWSER_COORD: &[&str] = &["viewport", "document", "image"];
     const COOKIE_ACT: &[&str] = &["get", "set", "clear"];
     const STORAGE_KIND: &[&str] = &["local", "session"];
     const STORAGE_ACT: &[&str] = &["get", "set", "remove", "clear"];
     const COLOR_SCHEME: &[&str] = &["light", "dark"];
     const HISTORY_SCOPE: &[&str] = &["tab", "browser", "all"];
     const EXTRACT_FMT: &[&str] = &["markdown", "text", "both"];
+    const SEL_TYPE: &[&str] = &["select", "cursor_before", "cursor_after"];
+    const CONSOLE_LEVEL: &[&str] = &["error", "warn", "info", "log", "debug"];
 
     build_tool_schemas(&[
         ("browser_status", "Check Browser Use CDP connectivity, installed Chromium browsers, and open tab count.", &[], &[("verbose", "boolean")], &[]),
@@ -712,26 +1080,26 @@ fn browser_mcp_tools_schema() -> Vec<Value> {
         ("browser_reload", "Reload the active or specified browser tab with optional cache bypass and load wait.", &[], &[("ignore_cache", "boolean"), ("tab_id", "string")], &[("wait_until", WAIT_UNTIL)]),
         ("browser_set_viewport", "Configure or reset viewport width/height, DPR, mobile emulation, and light/dark color scheme.", &[], &[("width", "integer"), ("height", "integer"), ("device_scale_factor", "number"), ("mobile", "boolean"), ("reset", "boolean"), ("tab_id", "string")], &[("color_scheme", COLOR_SCHEME)]),
         ("browser_print_pdf", "Render the active or specified browser tab to a PDF file (saves to disk and returns path + byte_length to avoid context bloat).", &[], &[("landscape", "boolean"), ("print_background", "boolean"), ("paper_width", "number"), ("paper_height", "number"), ("output", "string"), ("inline_base64", "boolean"), ("tab_id", "string")], &[]),
-        ("browser_state", "Capture structured page Accessibility tree (with element_index, bounds, iframe/OOPIF & Shadow DOM traversal, diff, query/depth/node limits) and optional PNG screenshot.", &[], &[("tab_id", "string"), ("disable_diff", "boolean"), ("include_screenshot", "boolean"), ("include_snapshot", "boolean"), ("query", "string"), ("max_depth", "integer"), ("max_nodes", "integer")], &[]),
+        ("browser_state", "Capture structured page Accessibility tree (with element_index, snapshot_id, interactive_only filter, bounds, iframe/OOPIF & Shadow DOM traversal, diff, query/depth/node limits) and optional PNG screenshot.", &[], &[("tab_id", "string"), ("disable_diff", "boolean"), ("interactive_only", "boolean"), ("include_screenshot", "boolean"), ("include_snapshot", "boolean"), ("query", "string"), ("max_depth", "integer"), ("max_nodes", "integer")], &[]),
         ("browser_extract_content", "Extract clean readable Markdown content (Readability main-content by default; full_page=true for whole doc; format=markdown|text|both).", &[], &[("selector", "string"), ("max_chars", "integer"), ("full_page", "boolean"), ("tab_id", "string")], &[("format", EXTRACT_FMT)]),
         ("browser_downloads", "Configure download directory and list or wait for disk-verified browser downloads.", &[], &[("download_dir", "string"), ("wait_ms", "integer"), ("tab_id", "string")], &[]),
         ("browser_cookies", "Read, set, or clear browser cookies (clear scopes by name/url/domain, or requires explicit all=true to clear all browser cookies).", &[], &[("name", "string"), ("value", "string"), ("url", "string"), ("domain", "string"), ("all", "boolean"), ("tab_id", "string")], &[("action", COOKIE_ACT)]),
         ("browser_storage", "Inspect, set, remove, or clear localStorage or sessionStorage entries in a browser tab.", &[], &[("key", "string"), ("value", "string"), ("tab_id", "string")], &[("kind", STORAGE_KIND), ("action", STORAGE_ACT)]),
-        ("browser_screenshot", "Capture a PNG screenshot of a browser tab (region/clip in CSS viewport coordinates, document coordinates for full_page. Map each axis as origin + pixel / scale, subtract scroll_x/scroll_y for css_document before clicking. Returns image_width/image_height/viewport_width/viewport_height/scale_x/scale_y/origin_x/origin_y metadata).", &[], &[("tab_id", "string"), ("full_page", "boolean"), ("max_width", "integer"), ("region", "region"), ("clip", "clip")], &[]),
-        ("browser_click", "Click an AX element_index, CSS selector (with Shadow DOM/OOPIF piercing & actionability wait), or viewport (x, y) coordinate.", &[], &[("tab_id", "string"), ("element_index", "integer"), ("selector", "string"), ("x", "number"), ("y", "number"), ("click_count", "integer"), ("force", "boolean")], &[("button", BTN)]),
-        ("browser_type_text", "Insert text into the focused element or target element_index/selector (pass dispatch_key_events=true to dispatch per-character keyDown/keyUp events using US ASCII key positions, without IME composition. Check status and pending_dialog for interruption).", &["text"], &[("text", "string"), ("tab_id", "string"), ("element_index", "integer"), ("selector", "string"), ("dispatch_key_events", "boolean")], &[]),
-        ("browser_select_text", "Select unique text in an editable field. Use prefix and suffix to disambiguate, selection_type select, cursor_before or cursor_after.", &["text"], &[("tab_id","string"), ("element_index","integer"), ("selector","string"), ("text","string"), ("prefix","string"), ("suffix","string"), ("selection_type","string")], &[]),
-        ("browser_set_value", "Replace the value of an editable DOM input (including React/contenteditable) by element_index or CSS selector and dispatch input/change events.", &["value"], &[("element_index", "integer"), ("selector", "string"), ("value", "string"), ("tab_id", "string"), ("force", "boolean")], &[]),
-        ("browser_hover", "Move the pointer over an element_index, CSS selector, or viewport (x, y) coordinate.", &[], &[("tab_id", "string"), ("element_index", "integer"), ("selector", "string"), ("x", "number"), ("y", "number"), ("force", "boolean")], &[]),
-        ("browser_drag", "Drag from a source element/selector/coordinate to a target element/selector/coordinate.", &[], &[("tab_id", "string"), ("from_element_index", "integer"), ("from_selector", "string"), ("from_x", "number"), ("from_y", "number"), ("to_element_index", "integer"), ("to_selector", "string"), ("to_x", "number"), ("to_y", "number"), ("steps", "integer"), ("duration_ms", "integer")], &[]),
-        ("browser_select_option", "Select one or more options in a <select> (including <select multiple>) by value/label/index or values/labels/indices.", &[], &[("tab_id", "string"), ("element_index", "integer"), ("selector", "string"), ("value", "string"), ("label", "string"), ("index", "integer"), ("values", "array:string"), ("labels", "array:string"), ("indices", "array:integer"), ("additive", "boolean"), ("force", "boolean")], &[]),
-        ("browser_upload_file", "Attach one or more local file paths to an <input type='file'> by element_index or CSS selector.", &["files"], &[("tab_id", "string"), ("element_index", "integer"), ("selector", "string"), ("files", "array:string")], &[]),
+        ("browser_screenshot", "Capture a PNG screenshot of a browser tab (returns screenshot_id + coordinate mapping metadata; pass coordinate_space='image' on click/hover/drag/scroll to let Bifrost map screenshot pixels automatically).", &[], &[("tab_id", "string"), ("full_page", "boolean"), ("max_width", "integer"), ("region", "region"), ("clip", "clip")], &[]),
+        ("browser_click", "Click an AX element_index (with optional snapshot_id guard), CSS selector (with Shadow DOM/OOPIF piercing & actionability wait), or (x, y) coordinate (supports coordinate_space: viewport|document|image).", &[], &[("tab_id", "string"), ("element_index", "integer"), ("snapshot_id", "string"), ("selector", "string"), ("x", "number"), ("y", "number"), ("screenshot_id", "string"), ("click_count", "integer"), ("force", "boolean")], &[("button", BTN), ("coordinate_space", BROWSER_COORD)]),
+        ("browser_type_text", "Insert text into the focused element or target element_index/selector (pass dispatch_key_events=true to dispatch per-character keyDown/keyUp events using US ASCII key positions, without IME composition. Check status and pending_dialog for interruption).", &["text"], &[("text", "string"), ("tab_id", "string"), ("element_index", "integer"), ("snapshot_id", "string"), ("selector", "string"), ("dispatch_key_events", "boolean")], &[]),
+        ("browser_select_text", "Select unique text in an editable field. Use prefix and suffix to disambiguate, selection_type select, cursor_before or cursor_after.", &["text"], &[("tab_id", "string"), ("element_index", "integer"), ("snapshot_id", "string"), ("selector", "string"), ("text", "string"), ("prefix", "string"), ("suffix", "string")], &[("selection_type", SEL_TYPE)]),
+        ("browser_set_value", "Replace the value of an editable DOM input (including React/contenteditable) by element_index or CSS selector and dispatch input/change events.", &["value"], &[("element_index", "integer"), ("snapshot_id", "string"), ("selector", "string"), ("value", "string"), ("tab_id", "string"), ("force", "boolean")], &[]),
+        ("browser_hover", "Move the pointer over an element_index, CSS selector, or (x, y) coordinate (supports coordinate_space: viewport|document|image).", &[], &[("tab_id", "string"), ("element_index", "integer"), ("snapshot_id", "string"), ("selector", "string"), ("x", "number"), ("y", "number"), ("screenshot_id", "string"), ("force", "boolean")], &[("coordinate_space", BROWSER_COORD)]),
+        ("browser_drag", "Drag from a source element/selector/coordinate to a target element/selector/coordinate (supports coordinate_space: viewport|document|image and structured from/to objects).", &[], &[("tab_id", "string"), ("snapshot_id", "string"), ("screenshot_id", "string"), ("from_element_index", "integer"), ("from_selector", "string"), ("from_x", "number"), ("from_y", "number"), ("to_element_index", "integer"), ("to_selector", "string"), ("to_x", "number"), ("to_y", "number"), ("steps", "integer"), ("duration_ms", "integer")], &[("coordinate_space", BROWSER_COORD)]),
+        ("browser_select_option", "Select one or more options in a <select> (including <select multiple>) by value/label/index or values/labels/indices.", &[], &[("tab_id", "string"), ("element_index", "integer"), ("snapshot_id", "string"), ("selector", "string"), ("value", "string"), ("label", "string"), ("index", "integer"), ("values", "array:string"), ("labels", "array:string"), ("indices", "array:integer"), ("additive", "boolean"), ("force", "boolean")], &[]),
+        ("browser_upload_file", "Attach one or more local file paths to an <input type='file'> by element_index or CSS selector.", &["files"], &[("tab_id", "string"), ("element_index", "integer"), ("snapshot_id", "string"), ("selector", "string"), ("files", "array:string")], &[]),
         ("browser_handle_dialog", "Accept or dismiss an active JavaScript alert/confirm/prompt dialog.", &[], &[("tab_id", "string"), ("accept", "boolean"), ("prompt_text", "string")], &[]),
         ("browser_wait_for", "Wait for a CSS selector, text content, or network idle condition in a browser tab.", &[], &[("tab_id", "string"), ("selector", "string"), ("text", "string"), ("network_idle", "boolean"), ("timeout_ms", "integer")], &[]),
         ("browser_wait_for_response", "Wait for a matching HTTP network response in a browser tab, optionally returning the response body.", &["url_pattern"], &[("url_pattern", "string"), ("status", "integer"), ("include_body", "boolean"), ("timeout_ms", "integer"), ("tab_id", "string")], &[]),
-        ("browser_console", "Read captured browser console and page error messages, optionally filtered by level or cleared.", &[], &[("tab_id", "string"), ("level", "string"), ("clear", "boolean")], &[]),
-        ("browser_press_key", "Dispatch a key chord (e.g. Return, Tab, Super+a) to a tab.", &["key"], &[("key", "string"), ("tab_id", "string"), ("element_index", "integer"), ("selector", "string")], &[]),
-        ("browser_scroll", "Scroll a browser tab.", &[], &[("amount", "number"), ("tab_id", "string"), ("element_index", "integer"), ("selector", "string"), ("x", "number"), ("y", "number")], &[("direction", DIR)]),
+        ("browser_console", "Read captured browser console and page error messages, optionally filtered by level or cleared.", &[], &[("tab_id", "string"), ("clear", "boolean")], &[("level", CONSOLE_LEVEL)]),
+        ("browser_press_key", "Dispatch a key chord (e.g. Return, Tab, Super+a) to a tab.", &["key"], &[("key", "string"), ("tab_id", "string"), ("element_index", "integer"), ("snapshot_id", "string"), ("selector", "string")], &[]),
+        ("browser_scroll", "Scroll a browser tab (supports coordinate_space: viewport|document|image).", &[], &[("amount", "number"), ("tab_id", "string"), ("element_index", "integer"), ("snapshot_id", "string"), ("selector", "string"), ("x", "number"), ("y", "number"), ("screenshot_id", "string")], &[("direction", DIR), ("coordinate_space", BROWSER_COORD)]),
         ("browser_eval", "Evaluate JavaScript inside the browser tab.", &["expression"], &[("expression", "string"), ("tab_id", "string")], &[]),
         ("browser_batch", "Execute multiple Browser Use operations sequentially in a single round trip.", &["steps"], &[("steps", "array:batch_step"), ("stop_on_error", "boolean"), ("tab_id", "string")], &[]),
         ("browser_cdp", "Send a raw Chrome DevTools Protocol command to the tab.", &["method"], &[("method", "string"), ("params", "object"), ("tab_id", "string")], &[]),
@@ -902,6 +1270,18 @@ pub async fn handle_mcp_request_with_mode(
             } else if name == "automation_docs" {
                 executor
                     .execute_repl_docs_on(device.as_deref(), &arguments)
+                    .await
+            } else if name == "remote_file" {
+                executor
+                    .execute_remote_file_on(device.as_deref(), &arguments)
+                    .await
+            } else if name == "remote_exec" {
+                executor
+                    .execute_remote_exec_on(device.as_deref(), &arguments)
+                    .await
+            } else if name == "remote_job" {
+                executor
+                    .execute_remote_job_on(device.as_deref(), &arguments)
                     .await
             } else if let Some(op) = name.strip_prefix("computer_") {
                 executor

@@ -507,6 +507,7 @@ fn build_computer_remote_args_forwards_region_max_width_menu_bar_and_scroll_spac
             include_document_text: false,
             include_snapshot: false,
             include_menu_bar: true,
+            interactive_only: false,
         })));
     assert_eq!(op, "state");
     assert_eq!(state_payload["include_menu_bar"], true);
@@ -605,4 +606,255 @@ fn build_browser_remote_args_forwards_dispatch_key_events_and_screenshot_region_
     assert_eq!(op, "screenshot");
     assert_eq!(payload["max_width"], 1920);
     assert_eq!(payload["region"], "100,200,320,240");
+}
+
+#[test]
+fn cli_supports_device_alias_interactive_only_snapshot_id_browser_coordinate_space_and_positive_flags(
+) {
+    use crate::cli::{Cli, Commands};
+    use clap::Parser;
+
+    // --device alias across computer, browser, repl, mcp, and remote
+    let c = Cli::try_parse_from([
+        "bifrost",
+        "computer",
+        "--device",
+        "mac-1",
+        "state",
+        "--interactive-only",
+    ])
+    .unwrap();
+    match c.command {
+        Some(Commands::Computer(args)) => {
+            assert_eq!(args.target.as_deref(), Some("mac-1"));
+            let (op, payload) = build_computer_remote_args(&args.action);
+            assert_eq!(op, "state");
+            assert_eq!(payload["interactive_only"], true);
+        }
+        _ => panic!("expected Computer"),
+    }
+
+    let c2 = Cli::try_parse_from([
+        "bifrost",
+        "computer",
+        "click",
+        "--element-index",
+        "3",
+        "--snapshot-id",
+        "cs_9",
+        "--prefer-ax",
+        "false",
+    ])
+    .unwrap();
+    match c2.command {
+        Some(Commands::Computer(args)) => {
+            let (op, payload) = build_computer_remote_args(&args.action);
+            assert_eq!(op, "click");
+            assert_eq!(payload["snapshot_id"], "cs_9");
+            assert_eq!(payload["prefer_ax"], false);
+        }
+        _ => panic!("expected Computer"),
+    }
+
+    let b1 = Cli::try_parse_from([
+        "bifrost",
+        "browser",
+        "--device",
+        "mac-2",
+        "state",
+        "--interactive-only",
+    ])
+    .unwrap();
+    match b1.command {
+        Some(Commands::Browser(args)) => {
+            assert_eq!(args.target.as_deref(), Some("mac-2"));
+            let (op, payload) = build_browser_remote_args(&args.action, None).unwrap();
+            assert_eq!(op, "state");
+            assert_eq!(payload["interactive_only"], true);
+        }
+        _ => panic!("expected Browser"),
+    }
+
+    let b2 = Cli::try_parse_from([
+        "bifrost",
+        "browser",
+        "click",
+        "--x",
+        "100",
+        "--y",
+        "200",
+        "--coordinate-space",
+        "image",
+        "--screenshot-id",
+        "bs_4",
+        "--snapshot-id",
+        "bs_snap_4",
+    ])
+    .unwrap();
+    match b2.command {
+        Some(Commands::Browser(args)) => {
+            let (op, payload) = build_browser_remote_args(&args.action, None).unwrap();
+            assert_eq!(op, "click");
+            assert_eq!(payload["coordinate_space"], "image");
+            assert_eq!(payload["screenshot_id"], "bs_4");
+            assert_eq!(payload["snapshot_id"], "bs_snap_4");
+        }
+        _ => panic!("expected Browser"),
+    }
+
+    let b3 =
+        Cli::try_parse_from(["bifrost", "browser", "handle-dialog", "--accept", "false"]).unwrap();
+    match b3.command {
+        Some(Commands::Browser(args)) => {
+            let (op, payload) = build_browser_remote_args(&args.action, None).unwrap();
+            assert_eq!(op, "handle_dialog");
+            assert_eq!(payload["accept"], false);
+        }
+        _ => panic!("expected Browser"),
+    }
+
+    let m = Cli::try_parse_from(["bifrost", "mcp", "--device", "mac-3"]).unwrap();
+    match m.command {
+        Some(Commands::Mcp(args)) => {
+            assert_eq!(args.mode, "repl");
+            assert_eq!(args.target.as_deref(), Some("mac-3"));
+        }
+        _ => panic!("expected Mcp"),
+    }
+
+    let r =
+        Cli::try_parse_from(["bifrost", "remote", "--device", "mac-4", "conn", "status"]).unwrap();
+    match r.command {
+        Some(Commands::Remote { client_id, .. }) => {
+            assert_eq!(client_id.as_deref(), Some("mac-4"));
+        }
+        _ => panic!("expected Remote"),
+    }
+
+    for (sub_args, expected_op) in [
+        (
+            vec![
+                "bifrost",
+                "browser",
+                "hover",
+                "--x",
+                "10",
+                "--y",
+                "20",
+                "--coordinate-space",
+                "image",
+                "--screenshot-id",
+                "bs_5",
+                "--snapshot-id",
+                "bs_snap_5",
+            ],
+            "hover",
+        ),
+        (
+            vec![
+                "bifrost",
+                "browser",
+                "drag",
+                "--from-x",
+                "1",
+                "--from-y",
+                "2",
+                "--to-x",
+                "3",
+                "--to-y",
+                "4",
+                "--coordinate-space",
+                "document",
+                "--screenshot-id",
+                "bs_6",
+                "--snapshot-id",
+                "bs_snap_6",
+            ],
+            "drag",
+        ),
+        (
+            vec![
+                "bifrost",
+                "browser",
+                "scroll",
+                "--x",
+                "5",
+                "--y",
+                "6",
+                "--coordinate-space",
+                "image",
+                "--screenshot-id",
+                "bs_7",
+                "--snapshot-id",
+                "bs_snap_7",
+            ],
+            "scroll",
+        ),
+    ] {
+        let parsed = Cli::try_parse_from(sub_args).unwrap();
+        match parsed.command {
+            Some(Commands::Browser(args)) => {
+                let (op, payload) = build_browser_remote_args(&args.action, None).unwrap();
+                assert_eq!(op, expected_op);
+                assert!(payload["snapshot_id"].is_string());
+                assert!(payload["coordinate_space"].is_string());
+                assert!(payload["screenshot_id"].is_string());
+            }
+            _ => panic!("expected Browser"),
+        }
+    }
+}
+
+#[test]
+fn cli_accepts_device_target_and_client_id_uniformly_across_all_surfaces() {
+    use crate::cli::{Cli, Commands};
+    use clap::Parser;
+    for flag in ["--device", "--target", "--client-id"] {
+        let p_remote =
+            Cli::try_parse_from(["bifrost", "remote", flag, "mac-mini", "conn", "status"])
+                .unwrap_or_else(|e| panic!("remote {flag}: {e}"));
+        match p_remote.command {
+            Some(Commands::Remote { client_id, .. }) => {
+                assert_eq!(client_id.as_deref(), Some("mac-mini"))
+            }
+            _ => panic!("expected Remote for {flag}"),
+        }
+
+        let p_comp = Cli::try_parse_from(["bifrost", "computer", flag, "mac-mini", "status"])
+            .unwrap_or_else(|e| panic!("computer {flag}: {e}"));
+        match p_comp.command {
+            Some(Commands::Computer(args)) => assert_eq!(args.target.as_deref(), Some("mac-mini")),
+            _ => panic!("expected Computer for {flag}"),
+        }
+
+        let p_br = Cli::try_parse_from(["bifrost", "browser", flag, "mac-mini", "status"])
+            .unwrap_or_else(|e| panic!("browser {flag}: {e}"));
+        match p_br.command {
+            Some(Commands::Browser(args)) => assert_eq!(args.target.as_deref(), Some("mac-mini")),
+            _ => panic!("expected Browser for {flag}"),
+        }
+
+        let p_repl = Cli::try_parse_from(["bifrost", "repl", flag, "mac-mini", "--code", "1+1"])
+            .unwrap_or_else(|e| panic!("repl {flag}: {e}"));
+        match p_repl.command {
+            Some(Commands::Repl(args)) => assert_eq!(args.target.as_deref(), Some("mac-mini")),
+            _ => panic!("expected Repl for {flag}"),
+        }
+
+        let p_mcp = Cli::try_parse_from(["bifrost", "mcp", flag, "mac-mini"])
+            .unwrap_or_else(|e| panic!("mcp {flag}: {e}"));
+        match p_mcp.command {
+            Some(Commands::Mcp(args)) => assert_eq!(args.target.as_deref(), Some("mac-mini")),
+            _ => panic!("expected Mcp for {flag}"),
+        }
+
+        let p_rmcp = Cli::try_parse_from(["bifrost", "remote", "mcp", flag, "mac-mini"])
+            .unwrap_or_else(|e| panic!("remote mcp {flag}: {e}"));
+        match p_rmcp.command {
+            Some(Commands::Remote { client_id, .. }) => {
+                assert_eq!(client_id.as_deref(), Some("mac-mini"))
+            }
+            _ => panic!("expected Remote Mcp for {flag}"),
+        }
+    }
 }

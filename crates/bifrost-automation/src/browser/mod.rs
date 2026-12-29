@@ -146,12 +146,101 @@ fn ownership_conflict_error(tab_id: &str, owner: &str, caller: &str) -> Automati
     )
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct CachedBrowserScreenshot {
+    pub screenshot_id: String,
+    pub origin_x: f64,
+    pub origin_y: f64,
+    pub scale_x: f64,
+    pub scale_y: f64,
+    pub scroll_x: f64,
+    pub scroll_y: f64,
+    pub is_document_space: bool,
+}
+
+impl CachedBrowserScreenshot {
+    pub(crate) fn from_value(screenshot_id: String, val: &Value) -> Option<Self> {
+        let scale_x = val
+            .get("scale_x")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .or_else(|| {
+                val.get("device_pixel_ratio")
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite() && *v > 0.0)
+            })
+            .unwrap_or(1.0);
+        let scale_y = val
+            .get("scale_y")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(scale_x);
+        let origin_x = val
+            .get("origin_x")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+        let origin_y = val
+            .get("origin_y")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+        let scroll_x = val
+            .get("scroll_x")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+        let scroll_y = val
+            .get("scroll_y")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+        let is_document_space = val
+            .get("coordinate_space")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("css_document"));
+        Some(Self {
+            screenshot_id,
+            origin_x,
+            origin_y,
+            scale_x,
+            scale_y,
+            scroll_x,
+            scroll_y,
+            is_document_space,
+        })
+    }
+
+    pub(crate) fn map_image_to_css(&self, px: f64, py: f64) -> (f64, f64) {
+        (
+            self.origin_x + px / self.scale_x,
+            self.origin_y + py / self.scale_y,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn map_image_to_viewport(&self, px: f64, py: f64) -> (f64, f64) {
+        let (mut x, mut y) = self.map_image_to_css(px, py);
+        if self.is_document_space {
+            x -= self.scroll_x;
+            y -= self.scroll_y;
+        }
+        (x, y)
+    }
+}
+
+const MAX_CACHED_SCREENSHOTS_PER_TAB: usize = 8;
+
 pub struct BrowserService {
     pub(crate) http: CdpHttpClient,
     pub(crate) abort_switch: AbortSwitch,
     pub(crate) rate_limiter: Arc<ActionRateLimiter>,
     pub(crate) managed_child: Mutex<Option<Child>>,
     pub(crate) tab_snapshots: RwLock<HashMap<String, AxSnapshot>>,
+    pub(crate) tab_snapshot_ids: RwLock<HashMap<String, String>>,
+    pub(crate) tab_screenshots: RwLock<HashMap<String, Vec<CachedBrowserScreenshot>>>,
+    pub(crate) snapshot_seq: std::sync::atomic::AtomicU64,
+    pub(crate) screenshot_seq: std::sync::atomic::AtomicU64,
     // A claim grants control, not permission to discard an existing page.
     pub(crate) claimed_tabs: RwLock<HashMap<(String, String), TabLease>>,
     pub(crate) configured_download_dirs: RwLock<HashMap<String, String>>,
@@ -174,6 +263,10 @@ impl BrowserService {
             rate_limiter: Arc::default(),
             managed_child: Mutex::new(None),
             tab_snapshots: RwLock::new(HashMap::new()),
+            tab_snapshot_ids: RwLock::new(HashMap::new()),
+            tab_screenshots: RwLock::new(HashMap::new()),
+            snapshot_seq: std::sync::atomic::AtomicU64::new(0),
+            screenshot_seq: std::sync::atomic::AtomicU64::new(0),
             claimed_tabs: RwLock::new(HashMap::new()),
             configured_download_dirs: RwLock::new(HashMap::new()),
             sessions: tokio::sync::Mutex::new(HashMap::new()),
@@ -647,6 +740,8 @@ impl BrowserService {
         data_dir: &Path,
         proxy_port: Option<u16>,
     ) -> Result<Value> {
+        let normalized_args = normalize_browser_args(op, args);
+        let args = &normalized_args;
         let tier = browser_action_tier(op);
         enforce_scope(scope, tier, "browser_use", op)?;
 
@@ -957,6 +1052,8 @@ impl BrowserService {
                     .write()
                     .remove(&(endpoint.clone(), tab_id.into()));
                 self.tab_snapshots.write().remove(tab_id);
+                self.tab_snapshot_ids.write().remove(tab_id);
+                self.tab_screenshots.write().remove(tab_id);
                 remove_persisted_tab_download_dir(data_dir, tab_id);
                 self.remove_tab_sessions(&endpoint, tab_id).await;
                 Ok(closed)
@@ -996,6 +1093,17 @@ impl BrowserService {
                 let op_owned = op.to_string();
                 let tab_id = target.id.clone();
                 let mut args_owned = args.clone();
+                let cached_tab_shots = self
+                    .tab_screenshots
+                    .read()
+                    .get(&tab_id)
+                    .cloned()
+                    .unwrap_or_default();
+                let needs_live_doc_scroll = apply_cached_browser_coordinate_space(
+                    &op_owned,
+                    &mut args_owned,
+                    &cached_tab_shots,
+                )?;
                 let mut replay_download_dir: Option<String> = None;
                 if op == "downloads" {
                     let explicit_dir = args_owned
@@ -1087,8 +1195,16 @@ impl BrowserService {
                                     }
                                 }
                             }
+                            let mut dispatch_args = a;
+                            if needs_live_doc_scroll {
+                                let viewport = session.read_viewport_metrics_full().await;
+                                let (sx, sy) = viewport
+                                    .map(|v| (v.scroll_x, v.scroll_y))
+                                    .unwrap_or((0.0, 0.0));
+                                apply_document_scroll_offset(&op_s, &mut dispatch_args, sx, sy);
+                            }
                             let cmd_res =
-                                dispatch_tab_command(session, &op_s, &tid, &a, &idx).await?;
+                                dispatch_tab_command(session, &op_s, &tid, &dispatch_args, &idx).await?;
                             if allow_crashed_recovery {
                                 if let Some(ref dir_str) = replay_dir {
                                     if !session.is_broken()
@@ -1104,6 +1220,12 @@ impl BrowserService {
                     },
                 ))
                 .await;
+                let mut res = res;
+                if op == "screenshot" {
+                    if let Ok(ref mut val) = res {
+                        self.record_tab_screenshot(&target.id, val);
+                    }
+                }
                 if op == "navigate" {
                     if let Ok(ref val) = res {
                         if let Some(final_url) = val.get("url").and_then(Value::as_str) {
@@ -1157,6 +1279,10 @@ impl BrowserService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let interactive_only = args
+            .get("interactive_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let opts = AxCaptureOptions {
             max_depth: args
                 .get("max_depth")
@@ -1215,31 +1341,49 @@ impl BrowserService {
             )
             .await?;
 
-        let (view_snapshot, ax_text, is_diff) = {
+        let (view_snapshot, total_element_count, snapshot_id, ax_text, is_diff) = {
             let mut cache = self.tab_snapshots.write();
+            let mut id_cache = self.tab_snapshot_ids.write();
             let prev = cache.get(&target.id).cloned();
             // A modal prevents fresh AX capture. Keep the same page's tree
             // visible so incremental clients retain the correct diff baseline.
-            let snapshot = if pending_dialog.is_some() {
-                prev.as_ref()
+            let (snapshot, sid) = if pending_dialog.is_some() {
+                let existing = prev
+                    .as_ref()
                     .filter(|s| s.url.as_deref() == Some(&target.url))
                     .cloned()
-                    .unwrap_or(snapshot)
+                    .unwrap_or(snapshot);
+                let existing_id = id_cache
+                    .get(&target.id)
+                    .cloned()
+                    .unwrap_or_else(|| self.next_snapshot_id());
+                (existing, existing_id)
             } else {
+                let next_id = self.next_snapshot_id();
                 cache.insert(target.id.clone(), snapshot.clone());
-                snapshot
+                id_cache.insert(target.id.clone(), next_id.clone());
+                (snapshot, next_id)
+            };
+            let total_count = snapshot.elements.len();
+            let base_view = if interactive_only {
+                snapshot.filter_interactive()
+            } else {
+                snapshot.clone()
             };
             if let Some(q) = query.as_deref() {
-                let filtered = snapshot.filter_query(q);
+                let filtered = base_view.filter_query(q);
                 let text = filtered.render_full();
-                (filtered, text, false)
+                (filtered, total_count, sid, text, false)
+            } else if interactive_only {
+                let text = base_view.render_full();
+                (base_view, total_count, sid, text, false)
             } else {
                 let (text, diffed) = if disable_diff || pending_dialog.is_some() {
                     (snapshot.render_full(), false)
                 } else {
                     snapshot.render_diff(prev.as_ref())
                 };
-                (snapshot, text, diffed)
+                (snapshot, total_count, sid, text, diffed)
             }
         };
 
@@ -1247,17 +1391,22 @@ impl BrowserService {
         let emit_snapshot = include_snapshot.unwrap_or(false);
         let mut payload = json!({
             "tab_id": target.id,
+            "snapshot_id": snapshot_id,
             "title": target.title,
             "url": target.url,
             "ax_text": ax_text,
             "is_diff": is_diff,
+            "interactive_only": interactive_only,
             "element_count": view_snapshot.elements.len(),
+            "total_element_count": total_element_count,
             "focused_element": view_snapshot.focused_element,
             "pending_dialog": pending_dialog,
             "console_error_count": console_error_count,
         });
         if let Some(shot) = screenshot {
-            payload["screenshot"] = serde_json::to_value(shot)?;
+            let mut shot_val = serde_json::to_value(shot)?;
+            self.record_tab_screenshot(&target.id, &mut shot_val);
+            payload["screenshot"] = shot_val;
         }
         if view_snapshot.truncated {
             payload["truncated"] = json!(true);
@@ -1665,7 +1814,81 @@ impl BrowserService {
         })
     }
 
+    pub(crate) fn next_snapshot_id(&self) -> String {
+        let seq = self
+            .snapshot_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        format!("bs_snap_{seq}")
+    }
+
+    pub(crate) fn next_screenshot_id(&self) -> String {
+        let seq = self
+            .screenshot_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        format!("bs_{seq}")
+    }
+
+    pub(crate) fn record_tab_screenshot(&self, tab_id: &str, shot_val: &mut Value) {
+        let sid = self.next_screenshot_id();
+        if let Some(cached) = CachedBrowserScreenshot::from_value(sid.clone(), shot_val) {
+            let mut map = self.tab_screenshots.write();
+            let list = map.entry(tab_id.to_string()).or_default();
+            list.push(cached);
+            if list.len() > MAX_CACHED_SCREENSHOTS_PER_TAB {
+                let overflow = list.len() - MAX_CACHED_SCREENSHOTS_PER_TAB;
+                list.drain(0..overflow);
+            }
+        }
+        if let Some(obj) = shot_val.as_object_mut() {
+            obj.insert("screenshot_id".to_string(), json!(sid));
+        }
+    }
+
+    pub(crate) fn validate_tab_snapshot_id(&self, tab_id: &str, args: &Value) -> Result<()> {
+        let Some(expected) = args
+            .get("snapshot_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(());
+        };
+        let current = self.tab_snapshot_ids.read().get(tab_id).cloned();
+        if current.as_deref() != Some(expected) {
+            return Err(AutomationError::coded(
+                "STALE_SNAPSHOT",
+                "conflict",
+                format!(
+                    "stale snapshot_id '{expected}' for tab '{tab_id}' (current: '{}'); AX element indices may have shifted",
+                    current.as_deref().unwrap_or("none")
+                ),
+                "Call `browser state` to refresh the accessibility tree and retry with the new snapshot_id and element_index.",
+                true,
+                Some(json!({
+                    "tab_id": tab_id,
+                    "expected_snapshot_id": expected,
+                    "current_snapshot_id": current,
+                })),
+            ));
+        }
+        Ok(())
+    }
+
     fn resolve_tab_indices(&self, tab_id: &str, args: &Value) -> Result<ResolvedTabIndices> {
+        let uses_index = args.get("element_index").and_then(Value::as_u64).is_some()
+            || args
+                .get("from_element_index")
+                .and_then(Value::as_u64)
+                .is_some()
+            || args
+                .get("to_element_index")
+                .and_then(Value::as_u64)
+                .is_some();
+        if uses_index {
+            self.validate_tab_snapshot_id(tab_id, args)?;
+        }
         let element = match args.get("element_index").and_then(Value::as_u64) {
             Some(idx) => Some(self.resolve_backend_node_ref(tab_id, idx as usize)?),
             None => None,
@@ -1683,6 +1906,275 @@ impl BrowserService {
             from_element,
             to_element,
         })
+    }
+}
+
+/// Normalizes structured locator objects (`target`, `from`, `to`) and polymorphic single/array
+/// selection inputs (`values`/`labels`/`indices`) into canonical flat keys while keeping all
+/// legacy flat parameters 100% compatible.
+pub(crate) fn normalize_browser_args(op: &str, args: &Value) -> Value {
+    let Some(obj) = args.as_object() else {
+        return args.clone();
+    };
+    let has_target = obj.get("target").is_some_and(Value::is_object);
+    let has_from_to = op == "drag"
+        && (obj.get("from").is_some_and(Value::is_object)
+            || obj.get("to").is_some_and(Value::is_object));
+    let has_poly_select = op == "select_option"
+        && (obj.get("values").is_some_and(Value::is_string)
+            || obj.get("labels").is_some_and(Value::is_string)
+            || obj.get("indices").is_some_and(Value::is_number)
+            || obj.get("value").is_some_and(Value::is_array)
+            || obj.get("label").is_some_and(Value::is_array)
+            || obj.get("index").is_some_and(Value::is_array));
+    if !has_target && !has_from_to && !has_poly_select {
+        return args.clone();
+    }
+    let mut out = obj.clone();
+    if let Some(target_obj) = out.remove("target").and_then(|v| match v {
+        Value::Object(m) => Some(m),
+        _ => None,
+    }) {
+        if !out.contains_key("element_index") {
+            if let Some(idx) = target_obj
+                .get("element_index")
+                .or_else(|| target_obj.get("index"))
+            {
+                out.insert("element_index".to_string(), idx.clone());
+            }
+        }
+        if !out.contains_key("selector") {
+            if let Some(sel) = target_obj.get("selector") {
+                out.insert("selector".to_string(), sel.clone());
+            }
+        }
+        if !out.contains_key("x") {
+            if let Some(x) = target_obj.get("x") {
+                out.insert("x".to_string(), x.clone());
+            }
+        }
+        if !out.contains_key("y") {
+            if let Some(y) = target_obj.get("y") {
+                out.insert("y".to_string(), y.clone());
+            }
+        }
+        if !out.contains_key("coordinate_space") {
+            if let Some(cs) = target_obj
+                .get("coordinate_space")
+                .or_else(|| target_obj.get("space"))
+            {
+                out.insert("coordinate_space".to_string(), cs.clone());
+            }
+        }
+        if !out.contains_key("screenshot_id") {
+            if let Some(sid) = target_obj.get("screenshot_id") {
+                out.insert("screenshot_id".to_string(), sid.clone());
+            }
+        }
+        if !out.contains_key("snapshot_id") {
+            if let Some(sid) = target_obj.get("snapshot_id") {
+                out.insert("snapshot_id".to_string(), sid.clone());
+            }
+        }
+    }
+    if op == "drag" {
+        for (key, prefix) in [("from", "from_"), ("to", "to_")] {
+            if let Some(loc) = out.remove(key).and_then(|v| match v {
+                Value::Object(m) => Some(m),
+                _ => None,
+            }) {
+                if !out.contains_key(&format!("{prefix}element_index")) {
+                    if let Some(idx) = loc.get("element_index").or_else(|| loc.get("index")) {
+                        out.insert(format!("{prefix}element_index"), idx.clone());
+                    }
+                }
+                if !out.contains_key(&format!("{prefix}selector")) {
+                    if let Some(sel) = loc.get("selector") {
+                        out.insert(format!("{prefix}selector"), sel.clone());
+                    }
+                }
+                if !out.contains_key(&format!("{prefix}x")) {
+                    if let Some(x) = loc.get("x") {
+                        out.insert(format!("{prefix}x"), x.clone());
+                    }
+                }
+                if !out.contains_key(&format!("{prefix}y")) {
+                    if let Some(y) = loc.get("y") {
+                        out.insert(format!("{prefix}y"), y.clone());
+                    }
+                }
+                if !out.contains_key("coordinate_space") {
+                    if let Some(cs) = loc.get("coordinate_space").or_else(|| loc.get("space")) {
+                        out.insert("coordinate_space".to_string(), cs.clone());
+                    }
+                }
+                if !out.contains_key("screenshot_id") {
+                    if let Some(sid) = loc.get("screenshot_id") {
+                        out.insert("screenshot_id".to_string(), sid.clone());
+                    }
+                }
+                if !out.contains_key("snapshot_id") {
+                    if let Some(sid) = loc.get("snapshot_id") {
+                        out.insert("snapshot_id".to_string(), sid.clone());
+                    }
+                }
+            }
+        }
+    }
+    if op == "select_option" {
+        for (singular, plural) in [
+            ("value", "values"),
+            ("label", "labels"),
+            ("index", "indices"),
+        ] {
+            if out.get(singular).is_some_and(Value::is_array) {
+                if let Some(arr) = out.remove(singular) {
+                    if !out.contains_key(plural) {
+                        out.insert(plural.to_string(), arr);
+                    }
+                }
+            }
+        }
+        for key in ["values", "labels", "indices"] {
+            if let Some(val) = out.get(key) {
+                if val.is_string() || val.is_number() {
+                    let wrapped = Value::Array(vec![val.clone()]);
+                    out.insert(key.to_string(), wrapped);
+                }
+            }
+        }
+    }
+    Value::Object(out)
+}
+
+/// Applies `coordinate_space` (`viewport` | `document` | `image`) to browser pointer operations.
+/// Returns `Ok(true)` when `document` space needs live viewport scroll offsets inside the CDP session.
+pub(crate) fn apply_cached_browser_coordinate_space(
+    op: &str,
+    args: &mut Value,
+    cached_shots: &[CachedBrowserScreenshot],
+) -> Result<bool> {
+    if !matches!(op, "click" | "hover" | "drag" | "scroll") {
+        return Ok(false);
+    }
+    let Some(raw_space) = args
+        .get("coordinate_space")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(false);
+    };
+    let space = raw_space.to_ascii_lowercase();
+    match space.as_str() {
+        "viewport" | "css_viewport" => Ok(false),
+        "document" | "css_document" => {
+            let has_points = has_pointer_coords(op, args);
+            Ok(has_points)
+        }
+        "image" => {
+            if !has_pointer_coords(op, args) {
+                return Ok(false);
+            }
+            let req_sid = args
+                .get("screenshot_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let shot = match req_sid {
+                Some(sid) => cached_shots
+                    .iter()
+                    .rev()
+                    .find(|s| s.screenshot_id == sid)
+                    .ok_or_else(|| {
+                        AutomationError::InvalidArgument(format!(
+                            "screenshot_id '{sid}' not found in recent tab screenshots; capture a fresh screenshot first"
+                        ))
+                    })?,
+                None => cached_shots.last().ok_or_else(|| {
+                    AutomationError::InvalidArgument(
+                        "coordinate_space 'image' requires a prior browser screenshot for this tab"
+                            .to_string(),
+                    )
+                })?,
+            };
+            if let Some(obj) = args.as_object_mut() {
+                if op == "drag" {
+                    if let (Some(fx), Some(fy)) = (
+                        obj.get("from_x").and_then(Value::as_f64),
+                        obj.get("from_y").and_then(Value::as_f64),
+                    ) {
+                        let (mx, my) = shot.map_image_to_css(fx, fy);
+                        obj.insert("from_x".to_string(), json!(mx));
+                        obj.insert("from_y".to_string(), json!(my));
+                    }
+                    if let (Some(tx), Some(ty)) = (
+                        obj.get("to_x").and_then(Value::as_f64),
+                        obj.get("to_y").and_then(Value::as_f64),
+                    ) {
+                        let (mx, my) = shot.map_image_to_css(tx, ty);
+                        obj.insert("to_x".to_string(), json!(mx));
+                        obj.insert("to_y".to_string(), json!(my));
+                    }
+                } else if let (Some(x), Some(y)) = (
+                    obj.get("x").and_then(Value::as_f64),
+                    obj.get("y").and_then(Value::as_f64),
+                ) {
+                    let (mx, my) = shot.map_image_to_css(x, y);
+                    obj.insert("x".to_string(), json!(mx));
+                    obj.insert("y".to_string(), json!(my));
+                }
+            }
+            Ok(shot.is_document_space)
+        }
+        other => Err(AutomationError::InvalidArgument(format!(
+            "invalid browser coordinate_space '{other}' (expected 'viewport', 'document', or 'image')"
+        ))),
+    }
+}
+
+fn has_pointer_coords(op: &str, args: &Value) -> bool {
+    if op == "drag" {
+        (args.get("from_x").and_then(Value::as_f64).is_some()
+            && args.get("from_y").and_then(Value::as_f64).is_some())
+            || (args.get("to_x").and_then(Value::as_f64).is_some()
+                && args.get("to_y").and_then(Value::as_f64).is_some())
+    } else {
+        args.get("x").and_then(Value::as_f64).is_some()
+            && args.get("y").and_then(Value::as_f64).is_some()
+    }
+}
+
+pub(crate) fn apply_document_scroll_offset(
+    op: &str,
+    args: &mut Value,
+    scroll_x: f64,
+    scroll_y: f64,
+) {
+    let Some(obj) = args.as_object_mut() else {
+        return;
+    };
+    if op == "drag" {
+        if let (Some(fx), Some(fy)) = (
+            obj.get("from_x").and_then(Value::as_f64),
+            obj.get("from_y").and_then(Value::as_f64),
+        ) {
+            obj.insert("from_x".to_string(), json!(fx - scroll_x));
+            obj.insert("from_y".to_string(), json!(fy - scroll_y));
+        }
+        if let (Some(tx), Some(ty)) = (
+            obj.get("to_x").and_then(Value::as_f64),
+            obj.get("to_y").and_then(Value::as_f64),
+        ) {
+            obj.insert("to_x".to_string(), json!(tx - scroll_x));
+            obj.insert("to_y".to_string(), json!(ty - scroll_y));
+        }
+    } else if let (Some(x), Some(y)) = (
+        obj.get("x").and_then(Value::as_f64),
+        obj.get("y").and_then(Value::as_f64),
+    ) {
+        obj.insert("x".to_string(), json!(x - scroll_x));
+        obj.insert("y".to_string(), json!(y - scroll_y));
     }
 }
 

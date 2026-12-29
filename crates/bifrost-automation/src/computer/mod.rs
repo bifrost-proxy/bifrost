@@ -400,8 +400,11 @@ pub struct ComputerService {
     pub(crate) backend: Arc<dyn ComputerBackend>,
     pub(crate) abort_switch: AbortSwitch,
     last_snapshot: Arc<RwLock<Option<AxSnapshot>>>,
+    last_snapshot_id: Arc<RwLock<Option<String>>>,
     scoped_snapshots: Arc<RwLock<ax_scope::ScopedAxStore<AxSnapshot>>>,
+    scoped_snapshot_ids: Arc<RwLock<ax_scope::ScopedAxStore<String>>>,
     snapshot_baselines: Arc<RwLock<std::collections::HashMap<String, AxSnapshot>>>,
+    snapshot_seq: Arc<std::sync::atomic::AtomicU64>,
     last_screenshot_frame: Arc<RwLock<Option<CachedScreenshotFrame>>>,
     rate_limiter: Arc<ActionRateLimiter>,
     pub(crate) desktop_mutation_lock: Arc<parking_lot::Mutex<()>>,
@@ -428,8 +431,11 @@ impl ComputerService {
             backend,
             abort_switch,
             last_snapshot: Arc::default(),
+            last_snapshot_id: Arc::default(),
             scoped_snapshots: Arc::default(),
+            scoped_snapshot_ids: Arc::default(),
             snapshot_baselines: Arc::default(),
+            snapshot_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             last_screenshot_frame: Arc::default(),
             rate_limiter: Arc::default(),
             desktop_mutation_lock: Arc::default(),
@@ -552,9 +558,10 @@ impl ComputerService {
         scope: AutomationScope,
         config: &AutomationConfig,
     ) -> Result<Value> {
-        let ax_scope = ax_scope::AxScopeContext::from_args(args);
+        let normalized = normalize_computer_args(op, args);
+        let ax_scope = ax_scope::AxScopeContext::from_args(&normalized);
         ax_scope::with_ax_scope(ax_scope, || {
-            self.execute_command_scoped(op, args, scope, config)
+            self.execute_command_scoped(op, &normalized, scope, config)
         })
     }
 
@@ -642,6 +649,9 @@ impl ComputerService {
         }
 
         debug!(op = %op, target_app = ?target.app, "executing computer use operation");
+        if args.get("element_index").is_some_and(|v| !v.is_null()) {
+            self.validate_snapshot_id(args)?;
+        }
         match op {
             "apps" => self.exec_apps(args),
             "windows" => self.exec_windows(target.app),
@@ -1774,6 +1784,52 @@ impl ComputerService {
         "logical"
     }
 
+    pub(super) fn next_snapshot_id(&self) -> String {
+        let seq = self
+            .snapshot_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        format!("cs_{seq}")
+    }
+
+    pub(super) fn validate_snapshot_id(&self, args: &Value) -> Result<()> {
+        let Some(expected) = opt_str(args, "snapshot_id")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(());
+        };
+        let scope = ax_scope::current_ax_scope();
+        let current = {
+            let scoped = self.scoped_snapshot_ids.read();
+            scoped.get(&scope).cloned()
+        }
+        .or_else(|| {
+            if scope.is_unscoped() {
+                self.last_snapshot_id.read().clone()
+            } else {
+                None
+            }
+        });
+        if current.as_deref() != Some(expected) {
+            return Err(AutomationError::coded(
+                "STALE_SNAPSHOT",
+                "conflict",
+                format!(
+                    "stale snapshot_id '{expected}' (current: '{}'); AX element indices may have shifted",
+                    current.as_deref().unwrap_or("none")
+                ),
+                "Call `state` to refresh the accessibility tree and retry with the new snapshot_id and element_index.",
+                true,
+                Some(json!({
+                    "expected_snapshot_id": expected,
+                    "current_snapshot_id": current,
+                })),
+            ));
+        }
+        Ok(())
+    }
+
     fn lookup_element(&self, idx: usize) -> Result<AxElement> {
         let scope = ax_scope::current_ax_scope();
         {
@@ -1834,4 +1890,81 @@ impl ComputerService {
             )),
         }
     }
+}
+
+/// Normalizes structured locator objects (`target`, `from`, `to`) into flat canonical keys
+/// while preserving all existing flat parameters for full backward compatibility.
+pub(crate) fn normalize_computer_args(op: &str, args: &Value) -> Value {
+    let Some(obj) = args.as_object() else {
+        return args.clone();
+    };
+    let has_target = obj.get("target").is_some_and(Value::is_object);
+    let has_from_to = op == "drag"
+        && (obj.get("from").is_some_and(Value::is_object)
+            || obj.get("to").is_some_and(Value::is_object));
+    if !has_target && !has_from_to {
+        return args.clone();
+    }
+    let mut out = obj.clone();
+    if let Some(target_obj) = out.remove("target").and_then(|v| match v {
+        Value::Object(m) => Some(m),
+        _ => None,
+    }) {
+        if !out.contains_key("element_index") {
+            if let Some(idx) = target_obj
+                .get("element_index")
+                .or_else(|| target_obj.get("index"))
+            {
+                out.insert("element_index".to_string(), idx.clone());
+            }
+        }
+        if !out.contains_key("x") {
+            if let Some(x) = target_obj.get("x") {
+                out.insert("x".to_string(), x.clone());
+            }
+        }
+        if !out.contains_key("y") {
+            if let Some(y) = target_obj.get("y") {
+                out.insert("y".to_string(), y.clone());
+            }
+        }
+        if !out.contains_key("coordinate_space") {
+            if let Some(cs) = target_obj
+                .get("coordinate_space")
+                .or_else(|| target_obj.get("space"))
+            {
+                out.insert("coordinate_space".to_string(), cs.clone());
+            }
+        }
+        if !out.contains_key("snapshot_id") {
+            if let Some(sid) = target_obj.get("snapshot_id") {
+                out.insert("snapshot_id".to_string(), sid.clone());
+            }
+        }
+    }
+    if op == "drag" {
+        for (key, prefix) in [("from", "from_"), ("to", "to_")] {
+            if let Some(loc) = out.remove(key).and_then(|v| match v {
+                Value::Object(m) => Some(m),
+                _ => None,
+            }) {
+                if !out.contains_key(&format!("{prefix}x")) {
+                    if let Some(x) = loc.get("x") {
+                        out.insert(format!("{prefix}x"), x.clone());
+                    }
+                }
+                if !out.contains_key(&format!("{prefix}y")) {
+                    if let Some(y) = loc.get("y") {
+                        out.insert(format!("{prefix}y"), y.clone());
+                    }
+                }
+                if !out.contains_key("coordinate_space") {
+                    if let Some(cs) = loc.get("coordinate_space").or_else(|| loc.get("space")) {
+                        out.insert("coordinate_space".to_string(), cs.clone());
+                    }
+                }
+            }
+        }
+    }
+    Value::Object(out)
 }

@@ -484,7 +484,7 @@ fn detect_registered_mode(args: &[String]) -> String {
             return "custom".to_string();
         }
     }
-    "full".to_string()
+    "repl".to_string()
 }
 
 fn read_existing_entry(
