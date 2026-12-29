@@ -224,3 +224,80 @@ fn startup_feeds_require_published_protocol_and_user() {
     c.publish(1, d).unwrap();
     assert_eq!(status("trojan", "phone"), 404);
 }
+
+#[tokio::test]
+async fn profile_sync_requires_explicit_authenticated_transport() {
+    use crate::policy::{
+        devices::Endpoint,
+        profile_sync::{Outcome, Receipt, Request as Query, HOST},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let c = Arc::new(Center::open(dir.path()));
+    c.devices.attach(
+        "tuic",
+        8088,
+        Endpoint::Tls {
+            name: "vpn.test".into(),
+            ca: "ca".into(),
+        },
+        vec![],
+    );
+    let create = Request::post("/")
+        .body(Full::new(Bytes::from(
+            json!({"revision":0,"action":"create","name":"test","protocol":"tuic","target":"auto"})
+                .to_string(),
+        )))
+        .unwrap();
+    assert_eq!(
+        crate::policy::devices::handle(create, c.clone())
+            .await
+            .status(),
+        200
+    );
+    c.publish(
+        0,
+        serde_json::from_value(json!({"profile_sync":{"mode":"full"}})).unwrap(),
+    )
+    .unwrap();
+    let a = c.devices.accounts("tuic").pop().unwrap();
+    let f = TuicRuleFeed::new(c, &a.id);
+    let req = Request::get(Query::Manifest.path())
+        .header("host", HOST)
+        .body(())
+        .unwrap();
+    assert_eq!(f.response(&req).status(), 404);
+    let f = f.authenticated(&a);
+    let res = f.response(&req);
+    assert_eq!(res.headers()["cache-control"], "no-store");
+    let g = body(res).await["generation"].as_u64().unwrap();
+    let req = Request::get(Query::Snapshot(g).path())
+        .header("host", HOST)
+        .header("bifrost-generation", g)
+        .body(())
+        .unwrap();
+    assert_eq!(f.response(&req).status(), 200);
+    let r = Receipt {
+        client: 1,
+        sequence: 1,
+        target: g,
+        active: g,
+        outcome: Outcome::Applied,
+    };
+    let req = Request::post(Query::Receipt(r.clone()).path())
+        .header("host", HOST)
+        .header("bifrost-receipt", serde_json::to_string(&r).unwrap())
+        .body(())
+        .unwrap();
+    assert_eq!(f.response(&req).status(), 200);
+    for url in [
+        "/v1/profile/manifest?user=alice",
+        "/v1/profile/snapshot",
+        "/v1/profile/receipt",
+    ] {
+        assert_eq!(
+            f.response(&Request::get(url).header("host", HOST).body(()).unwrap())
+                .status(),
+            404
+        );
+    }
+}

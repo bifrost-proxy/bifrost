@@ -1966,3 +1966,151 @@ fn valid_pairs_rejects_out_of_pool_or_duplicate_addresses_and_reserves_namespace
     center.seed_private_network_policy(None, false).unwrap();
     assert!(center.devices.state.read().store.private_namespace_reserved);
 }
+
+#[tokio::test]
+async fn profile_sync_managed_snapshot_generation_and_receipts() {
+    use crate::policy::profile_sync::{
+        Manifest, Mode, Outcome, Receipt, Request as Query, Snapshot,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let center = setup(dir.path());
+    for protocol in ["trojan", "ss", "tuic", "hysteria2"] {
+        apply(
+            &center,
+            json!({"action":"create","protocol":protocol,"name":protocol,"target":"auto"}),
+        )
+        .unwrap();
+        let mut accounts = center.devices.accounts(protocol);
+        let account = accounts.pop().unwrap();
+        let mut doc = super::super::tests::fixture();
+        doc.profile_sync = Some(serde_json::from_value(json!({"mode":"off"})).unwrap());
+        doc.plans =
+            serde_json::from_value(json!([{"id":"plan","profile_sync":{"mode":"rules_only"}}]))
+                .unwrap();
+        doc.assignments =
+            serde_json::from_value(json!([{"user":account.id,"protocol":protocol,"plan":"plan"}]))
+                .unwrap();
+        assert_eq!(
+            doc.sync_for(protocol, &account.id).unwrap().mode,
+            Mode::RulesOnly
+        );
+        assert_eq!(doc.sync_for(protocol, "different").unwrap().mode, Mode::Off);
+        doc.assignments[0].profile_sync=Some(serde_json::from_value(json!({"mode":"full","template":{"final_outbound":"gateway","final_dns":"System-DNS","route_rules":[{"action":"reject","domain":["allowed.example"]}],"dns_rules":[],"route_exclude_address":["10.0.0.0/8"]}})).unwrap());
+        center.publish(center.view().revision, doc.clone()).unwrap();
+        let request = |q| center.sync_response(protocol, &account, &q);
+        let m: Manifest = serde_json::from_slice(&request(Query::Manifest).unwrap()).unwrap();
+        assert_eq!(m.mode, Mode::Full);
+        let g = m.generation;
+        let raw = request(Query::Snapshot(g)).unwrap();
+        assert_eq!(m.digest, super::super::profile_sync::digest(&raw));
+        assert!(!std::str::from_utf8(&raw).unwrap().contains(&account.secret));
+        let snap: Snapshot = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(snap.profile["route"]["final"], "gateway");
+        assert_eq!(snap.profile["dns"]["final"], "System-DNS");
+        assert_eq!(
+            snap.profile["route"]["rule_set"].as_array().unwrap().len(),
+            15
+        );
+        assert!(request(Query::Snapshot(g + 1)).is_none());
+        assert!(center
+            .sync_response(protocol, &accounts[0], &Query::Manifest)
+            .is_none());
+        let mut alias = account.clone();
+        alias.rules_only = true;
+        assert!(center
+            .sync_response(protocol, &alias, &Query::Manifest)
+            .is_none());
+        for sequence in [4, 2] {
+            assert!(request(Query::Receipt(Receipt {
+                client: 1,
+                sequence,
+                active: g,
+                target: g,
+                outcome: Outcome::Applied
+            }))
+            .is_some());
+        }
+        assert_eq!(center.stats()["profile_sync"][&m.instance]["sequence"], 4);
+        doc.assignments.clear();
+        center.publish(center.view().revision, doc).unwrap();
+        assert!(request(Query::Snapshot(g)).is_none());
+        assert_eq!(
+            serde_json::from_slice::<Manifest>(&request(Query::Manifest).unwrap())
+                .unwrap()
+                .mode,
+            Mode::Off
+        );
+        apply(&center, json!({"action":"rotate","id":account.id})).unwrap();
+        assert!(request(Query::Manifest).is_none());
+    }
+}
+
+#[test]
+fn profile_sync_private_key_is_never_exported() {
+    use crate::policy::profile_sync::{Manifest, Request as Query, Snapshot};
+    let dir = tempfile::tempdir().unwrap();
+    let c = Center::open(dir.path());
+    c.seed_private_network_policy(
+        Some(PrivateNetworkPolicySpec {
+            enabled: true,
+            ..Default::default()
+        }),
+        false,
+    )
+    .unwrap();
+    c.devices.set_private_policy_runtime(true);
+    c.devices.attach(
+        "wireguard",
+        8000,
+        Endpoint::Wireguard {
+            public_key: STANDARD.encode([12; 32]),
+            reserved: vec![],
+            private_network: true,
+        },
+        vec![],
+    );
+    c.devices.attach(
+        "trojan",
+        8001,
+        Endpoint::Tls {
+            name: "vpn.test".into(),
+            ca: "ca".into(),
+        },
+        vec![],
+    );
+    c.publish(
+        0,
+        serde_json::from_value(json!({"profile_sync":{"mode":"full","template":{"keepalive":15}}}))
+            .unwrap(),
+    )
+    .unwrap();
+    apply(&c, json!({"action":"create_private_wireguard","name":"wg"})).unwrap();
+    apply(&c,json!({"action":"create","name":"pair","target":"auto","protocol":"trojan","network":{"via_proxy":true}})).unwrap();
+    for a in c.devices.accounts("wireguard") {
+        let m: Manifest =
+            serde_json::from_slice(&c.sync_response("wireguard", &a, &Query::Manifest).unwrap())
+                .unwrap();
+        let raw = c
+            .sync_response("wireguard", &a, &Query::Snapshot(m.generation))
+            .unwrap();
+        let snapshot: Snapshot = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(snapshot.keepalive, Some(15));
+        assert!(snapshot.peer.is_some());
+        assert_eq!(snapshot.profile.is_null(), a.private_only());
+        assert!(!std::str::from_utf8(&raw).unwrap().contains(&a.secret));
+    }
+}
+
+#[test]
+fn profile_sync_template_boundary() {
+    for value in [
+        json!({"mode":"full","interval_seconds":59}),
+        json!({"mode":"full","template":{"gateway_port":0}}),
+        json!({"mode":"rules_only","template":{}}),
+        json!({"mode":"full","template":{"route_rules":[{"inbound":"private-network"}]}}),
+        json!({"mode":"full","template":{"dns_rules":[{"rules":[{"command":"unknown"}]}]}}),
+    ] {
+        let doc: Document = serde_json::from_value(json!({"profile_sync":value})).unwrap();
+        assert!(doc.validate().is_err())
+    }
+}

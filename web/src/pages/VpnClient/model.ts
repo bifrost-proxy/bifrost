@@ -21,7 +21,16 @@ export type ManagerState = {
   selection: Selection | null;
   profiles: Profile[];
   error: string | null;
-  status: { state: string; interface?: string; ip?: string } | null;
+  status: {
+    state: string;
+    interface?: string;
+    ip?: string;
+    profile_sync?: {
+      phase: string;
+      active: number;
+      target: number | null;
+    } | null;
+  } | null;
 };
 export type Notice = { type: "error" | "success"; message: string };
 export type Operation =

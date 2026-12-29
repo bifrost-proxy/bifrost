@@ -61,7 +61,7 @@ pub(super) fn is_unresolvable_sing_box_host(host: &str) -> bool {
         || normalized.ends_with(".localhost")
 }
 
-fn private_routes(config: &mut Value, endpoint: &str) {
+pub(super) fn private_routes(config: &mut Value, endpoint: &str) {
     config["dns"]["servers"]
         .as_array_mut()
         .unwrap()
@@ -235,6 +235,11 @@ fn profile_inner(
         private_routes(&mut config, "gateway");
     }
     config["outbounds"].as_array_mut().unwrap().push(out);
+    attach_feeds(&mut config);
+    let bytes = encode(&r.name, &config)?;
+    Ok(json!({"config":config,"bpf":STANDARD.encode(&bytes),"frames":frames(&bytes)}))
+}
+pub(super) fn attach_feeds(config: &mut Value) {
     config["route"]["rule_set"]=json!(["gateway","local","tcp","fakeip","ipv4"].map(|rule|json!({
         "type":"remote","tag":format!("policy-{rule}"),"format":"source","http_client":"rules-gateway","update_interval":"15m",
         "url":format!("http://rules.bifrost.invalid/v1/rules?client=sing-box&format=source&rule={rule}")
@@ -243,8 +248,6 @@ fn profile_inner(
         "type":"remote","tag":format!("account-{role}"),"format":"source","http_client":"rules-gateway","update_interval":"15m",
         "url":format!("http://rules.bifrost.invalid/v1/rules?client=sing-box&format=source&policy={role}")
     })));
-    let bytes = encode(&r.name, &config)?;
-    Ok(json!({"config":config,"bpf":STANDARD.encode(&bytes),"frames":frames(&bytes)}))
 }
 
 /// Scope-limited local static export; never derived from a general profile.

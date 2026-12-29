@@ -87,10 +87,10 @@ pub(super) async fn http(
     tokio::pin!(request);
     tokio::select! {v=&mut request=>v,r=conn=>{r.map_err(io::Error::other)?;request.await}}
 }
-pub(super) async fn fetch(client: &Client, set: &Value) -> io::Result<Set> {
+pub(super) async fn fetch(client: &Client, set: &Value) -> io::Result<(Set, Value)> {
     validate(set)?;
     if set["type"] == "inline" {
-        return Set::source(&set["rules"]);
+        return Ok((Set::source(&set["rules"])?, set.clone()));
     }
     let uri = set["url"]
         .as_str()
@@ -112,10 +112,13 @@ pub(super) async fn fetch(client: &Client, set: &Value) -> io::Result<Set> {
     })
     .await??;
     if tls {
-        Ok(Set::Geo(srs::Geo::parse(&data)?))
+        Ok((Set::Geo(srs::Geo::parse(&data)?), set.clone()))
     } else {
         let v: Value = serde_json::from_slice(&data)?;
-        Set::source(&v["rules"])
+        Ok((
+            Set::source(&v["rules"])?,
+            serde_json::json!({"tag":set["tag"],"type":"inline","rules":v["rules"]}),
+        ))
     }
 }
 
