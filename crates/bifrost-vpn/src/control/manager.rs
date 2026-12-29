@@ -204,7 +204,7 @@ where
     let path = r.uri().path().to_owned();
     let h = r.headers();
     let no = || Ok(response(403, "text/plain", "Forbidden"));
-    if !h.get(HOST).is_some_and(|v| v == local.host().as_str())
+    if h.get(HOST).is_none_or(|v| v != local.host().as_str())
         || h.get(ORIGIN).is_some_and(|v| v != local.url().as_str())
     {
         return no();
@@ -217,9 +217,8 @@ where
         ));
     }
     if r.method() != "POST"
-        || !h
-            .get(AUTHORIZATION)
-            .is_some_and(|v| v == local.auth().as_str())
+        || h.get(AUTHORIZATION)
+            .is_none_or(|v| v != local.auth().as_str())
     {
         return no();
     }

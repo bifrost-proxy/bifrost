@@ -131,9 +131,9 @@ pub fn parse(bytes: &[u8]) -> io::Result<Profile> {
     }
     let detour = ep.detour.is_some();
     if detour
-        && !proxy
+        && proxy
             .as_ref()
-            .is_some_and(|g| Some(&g.tag) == ep.detour.as_ref())
+            .is_none_or(|g| Some(&g.tag) != ep.detour.as_ref())
     {
         return Err(invalid(
             "WireGuard detour must reference a single encrypted outbound",
