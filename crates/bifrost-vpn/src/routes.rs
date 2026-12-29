@@ -59,7 +59,7 @@ pub fn pin_udp(s: &std::net::UdpSocket, index: u32) -> io::Result<()> {
     bind(&socket2::SockRef::from(s), index, s.local_addr()?.is_ipv6())
 }
 const NETWORKS: [&str; 4] = ["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"];
-fn change(dev: &str, net: &str, add: bool) -> io::Result<()> {
+pub(crate) fn change(dev: &str, net: &str, add: bool) -> io::Result<()> {
     let (program, args) = command(std::env::consts::OS, dev, net, add);
     if !Process::new(program).args(args).output()?.status.success() {
         let action = if add { "add" } else { "delete" };
@@ -119,29 +119,41 @@ fn command<'a>(os: &str, dev: &'a str, net: &'a str, add: bool) -> (&'static str
 }
 pub struct Routes {
     dev: String,
-    count: usize,
+    installed: Vec<String>,
     apply: fn(&str, &str, bool) -> io::Result<()>,
 }
 impl Routes {
-    pub fn install(dev: String) -> io::Result<Self> {
-        Self::with(dev, change)
+    pub fn install(
+        dev: String,
+        plan: Option<&crate::policy::adapters::Adapter>,
+        apply: fn(&str, &str, bool) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        let networks = match plan {
+            Some(a) => a.routes.iter().map(ToString::to_string).collect(),
+            None => NETWORKS.map(String::from).to_vec(),
+        };
+        Self::with(dev, networks, apply)
     }
-    fn with(dev: String, apply: fn(&str, &str, bool) -> io::Result<()>) -> io::Result<Self> {
+    fn with(
+        dev: String,
+        networks: Vec<String>,
+        apply: fn(&str, &str, bool) -> io::Result<()>,
+    ) -> io::Result<Self> {
         let mut guard = Self {
             dev,
-            count: 0,
+            installed: vec![],
             apply,
         };
-        for net in NETWORKS {
-            apply(&guard.dev, net, true)?;
-            guard.count += 1;
+        for net in networks {
+            apply(&guard.dev, &net, true)?;
+            guard.installed.push(net);
         }
         Ok(guard)
     }
 }
 impl Drop for Routes {
     fn drop(&mut self) {
-        for net in NETWORKS[..self.count].iter().rev() {
+        for net in self.installed.iter().rev() {
             if let Err(e) = (self.apply)(&self.dev, net, false) {
                 eprintln!("{e}")
             }
@@ -255,14 +267,18 @@ mod tests {
     #[test]
     fn split_default_and_rollback() {
         static EVENTS: std::sync::Mutex<Vec<(String, bool)>> = std::sync::Mutex::new(vec![]);
-        let r = Routes::with("mock".into(), |_, net, add| {
-            EVENTS.lock().unwrap().push((net.into(), add));
-            if net == "::/1" {
-                Err(invalid("conflict"))
-            } else {
-                Ok(())
-            }
-        });
+        let r = Routes::with(
+            "mock".into(),
+            NETWORKS.map(String::from).to_vec(),
+            |_, net, add| {
+                EVENTS.lock().unwrap().push((net.into(), add));
+                if net == "::/1" {
+                    Err(invalid("conflict"))
+                } else {
+                    Ok(())
+                }
+            },
+        );
         assert!(r.is_err());
         assert_eq!(
             *EVENTS.lock().unwrap(),

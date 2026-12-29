@@ -250,7 +250,7 @@ async fn userspace_stack_separates_private_and_dns_frames() {
         assert_eq!(buf[33] & 0x12, 0x12);
     };
     tokio::select! {
-        r=super::super::forward(&dev,exit,tx)=>panic!("unexpected exit {r:?}"),
+        r=super::super::forward(&dev,exit,tx,crate::MTU)=>panic!("unexpected exit {r:?}"),
         r=timeout(Duration::from_secs(5),scenario)=>r.unwrap()
     }
 }
@@ -371,4 +371,84 @@ async fn encrypted_exit_and_wireguard_detour_stop_when_disabled() {
     assert_eq!(b.unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
     cfg["outbounds"][0]["detour"] = json!("main");
     assert!(profile::parse(&serde_json::to_vec(&cfg).unwrap()).is_err());
+}
+
+#[tokio::test]
+async fn provisioning_is_transactional_and_every_stack_is_polled() {
+    use crate::tunnel::Device;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex as StdMutex,
+    };
+    static OPEN: AtomicUsize = AtomicUsize::new(0);
+    static EVENTS: StdMutex<Vec<(String, String, bool)>> = StdMutex::new(vec![]);
+    struct TestLink(usize);
+    impl Link for TestLink {
+        async fn read(&self, _: &mut [u8]) -> io::Result<usize> {
+            if self.0 == 0 {
+                std::future::pending().await
+            } else {
+                Err(io::ErrorKind::ConnectionReset.into())
+            }
+        }
+        async fn write(&self, _: &[u8]) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    impl Device for TestLink {
+        fn create(_: tun_rs::DeviceBuilder) -> io::Result<Self> {
+            Ok(Self(OPEN.fetch_add(1, Ordering::SeqCst)))
+        }
+        fn add_private(&self, _: Ipv4Addr) -> io::Result<()> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+        fn inspect(&self) -> io::Result<(String, u16, Vec<IpAddr>)> {
+            Ok(match self.0 {
+                0 => (
+                    "bfrTestA".into(),
+                    1380,
+                    vec!["172.19.1.1".parse().unwrap(), "fd11::1".parse().unwrap()],
+                ),
+                _ => ("bfrTestB".into(), 1400, vec!["172.20.1.1".parse().unwrap()]),
+            })
+        }
+    }
+    fn apply(dev: &str, net: &str, add: bool) -> io::Result<()> {
+        EVENTS
+            .lock()
+            .unwrap()
+            .push((dev.to_owned(), net.to_owned(), add));
+        Ok(())
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut p = crate::tests::test_profile();
+    p.keys = None;
+    p.ip = "172.19.1.1".parse().unwrap();
+    p.uplink = Some(1);
+    let v = json!({"inbounds":[
+        {"type":"tun","interface_name":"bfrTestA","address":["172.19.1.1/30","fd11::1/126"],"mtu":1380,"auto_route":true,"route_address":"203.0.113.40/32"},
+        {"type":"tun","interface_name":"bfrTestB","address":"172.20.1.1/30","mtu":1400,"auto_route":true,"route_address":"203.0.113.44/32"}
+    ]});
+    p.plan = Arc::new(policy::Plan::parse(&v).unwrap());
+    let exit = Arc::new(fixture("profile", fake()).await);
+    let result = timeout(
+        Duration::from_secs(3),
+        super::super::run_adapters::<TestLink>(dir.path(), &p, &Options::default(), exit, apply),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::ConnectionReset);
+    assert!(!dir.path().join("session.json").exists());
+    let events = EVENTS.lock().unwrap().clone();
+    assert_eq!(events.len(), 4);
+    for (name, net, add) in &events[..2] {
+        assert!(*add);
+        assert!(events[2..].contains(&(name.clone(), net.clone(), false)));
+    }
+    let first = &p.plan.adapters[0];
+    assert!(tunnel::adapter_for::<TestLink>(p.ip, true, Some(first))
+        .await
+        .is_err());
+    drop(routes::Routes::install("test".into(), None, apply).unwrap());
+    assert_eq!(EVENTS.lock().unwrap().len(), 12);
 }

@@ -24,6 +24,8 @@ describe("QuicConnectionsPanel sanitized export", () => {
       reused_streams: 3,
       active_udp_flows: 1,
       udp_queue_overflows: 0,
+      udp_reclaims: 42,
+      udp_capacity_drops: 2,
       datagram_drops: 0,
       latest: {
         ts_ms: 1700000002000,
@@ -42,6 +44,8 @@ describe("QuicConnectionsPanel sanitized export", () => {
         active_streams: 1,
         active_udp_flows: 1,
         udp_queue_overflows: 0,
+        udp_reclaims: 42,
+        udp_capacity_drops: 2,
         datagram_drops: 0,
         tx_data_blocked_frames: 0,
         rx_data_blocked_frames: 0,
@@ -76,6 +80,8 @@ describe("QuicConnectionsPanel sanitized export", () => {
     expect(exported.primary.summary.id).toBe("qc-000001");
     expect(exported.primary.summary.latest?.bytes_in_flight).toBeNull();
     expect(exported.primary.summary.latest?.flow_control_blocked_ms).toBeNull();
+    expect(exported.primary.summary.udp_reclaims).toBe(42);
+    expect(exported.primary.summary.udp_capacity_drops).toBe(2);
     expect(exported.compare).toBeNull();
   });
 });

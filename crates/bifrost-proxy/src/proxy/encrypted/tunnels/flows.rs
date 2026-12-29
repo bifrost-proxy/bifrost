@@ -1,0 +1,266 @@
+//! HY2 has no per-association close frame. Retire the oldest answered
+//! single exchange under pressure, but never an unanswered or reused flow.
+use super::*;
+use tokio::task::{AbortHandle, Id};
+
+#[derive(PartialEq, Debug)]
+pub(super) enum Admission {
+    Accepted,
+    Reclaimed,
+    Busy,
+    Full,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum State {
+    Waiting,
+    Answered(std::time::Instant),
+    Persistent,
+}
+
+struct Flow {
+    tx: mpsc::Sender<Vec<u8>>,
+    task: AbortHandle,
+    state: State,
+}
+
+pub(super) struct Flows<K> {
+    map: HashMap<(K, Address), Flow>,
+    tasks: JoinSet<io::Result<()>>,
+    tx: ReplyQueue<K>,
+    rx: mpsc::Receiver<(Id, K, FlowReply)>,
+    hy: bool,
+    limit: usize,
+}
+
+fn limit(value: Option<&str>) -> usize {
+    value
+        .and_then(|v| v.parse().ok())
+        .filter(|v| (8..=512).contains(v))
+        .unwrap_or(MAX_FLOWS)
+}
+
+impl<K: Copy + Eq + Hash + Send + 'static> Flows<K> {
+    pub(super) fn new(hy: bool) -> Self {
+        let (tx, rx) = mpsc::channel(256);
+        Self {
+            map: HashMap::new(),
+            tasks: JoinSet::new(),
+            tx,
+            rx,
+            hy,
+            limit: if hy {
+                limit(std::env::var("BIFROST_HY2_UDP_FLOWS").ok().as_deref())
+            } else {
+                MAX_FLOWS
+            },
+        }
+    }
+
+    pub(super) fn remove(&mut self, key: K) {
+        self.map.retain(|(id, _), f| {
+            if *id == key {
+                f.task.abort();
+                false
+            } else {
+                true
+            }
+        });
+    }
+    pub(super) fn active_len(&self) -> u32 {
+        self.map.values().filter(|f| !f.tx.is_closed()).count() as u32
+    }
+    // Queued replies may outlive a close and subsequent reuse of the tuple.
+    pub(super) async fn receive(&mut self) -> Option<(K, FlowReply)> {
+        while let Some((generation, key, reply)) = self.rx.recv().await {
+            if self
+                .map
+                .get(&(key, reply.0.clone()))
+                .is_some_and(|f| f.task.id() == generation)
+            {
+                return Some((key, reply));
+            }
+        }
+        None
+    }
+    pub(super) fn delivered(&mut self, key: K, addr: Address) {
+        if let Some(f) = self.map.get_mut(&(key, addr)) {
+            f.state = match f.state {
+                State::Waiting => State::Answered(std::time::Instant::now()),
+                _ => State::Persistent,
+            };
+        }
+    }
+    fn make_room(&mut self) -> Admission {
+        self.map.retain(|_, f| !f.tx.is_closed());
+        // Bound the number of cancelled tasks still waiting to be polled.
+        if self.tasks.len() >= self.limit * 2 {
+            return Admission::Full;
+        }
+        if self.map.len() < self.limit {
+            return Admission::Accepted;
+        }
+        let oldest = self
+            .map
+            .iter()
+            .filter_map(|(key, f)| match f.state {
+                State::Answered(t) => Some((key.clone(), t)),
+                _ => None,
+            })
+            .min_by_key(|(_, time)| *time);
+        let Some((key, _)) = oldest else {
+            return Admission::Full;
+        };
+        if let Some(f) = self.map.remove(&key) {
+            f.task.abort();
+        }
+        Admission::Reclaimed
+    }
+    pub(super) fn forward(
+        &mut self,
+        s: &Session,
+        key: K,
+        addr: Address,
+        data: Vec<u8>,
+    ) -> Admission {
+        while let Some(result) = self.tasks.try_join_next() {
+            if matches!(result, Ok(Err(_))) {
+                tracing::debug!(protocol = s.protocol, "UDP flow stopped");
+            }
+        }
+        let tuple = (key, addr.clone());
+        if let Some(f) = self.map.get_mut(&tuple).filter(|f| !f.tx.is_closed()) {
+            f.state = State::Persistent;
+            return if f.tx.try_send(data).is_ok() {
+                Admission::Accepted
+            } else {
+                Admission::Busy
+            };
+        }
+        let admission = self.make_room();
+        if admission == Admission::Full {
+            return admission;
+        }
+        let (tx, rx) = mpsc::channel(64);
+        if tx.try_send(data).is_err() {
+            return Admission::Busy;
+        }
+        let state = if self.hy && !routing::is_private_overlay_host(&addr.host()) {
+            State::Waiting
+        } else {
+            State::Persistent
+        };
+        let task = self
+            .tasks
+            .spawn(relay(s.clone(), key, addr, rx, self.tx.clone()));
+        self.map.insert(tuple, Flow { tx, task, state });
+        admission
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn bounded_admission_preserves_busy_flows_and_rejects_stale_replies() {
+        assert_eq!(limit(Some("0")), 128);
+        assert_eq!(limit(Some("129")), 129);
+        assert_eq!(limit(Some("513")), 128);
+        let mut flows = Flows::new(true);
+        flows.limit = 3;
+        let addr = Address::SocketAddress("127.0.0.1:53".parse().unwrap());
+        for i in 0..3 {
+            let (tx, mut rx) = mpsc::channel(1);
+            let task = flows.tasks.spawn(async move {
+                rx.recv().await;
+                Ok(())
+            });
+            flows.map.insert(
+                (i, addr.clone()),
+                Flow {
+                    tx,
+                    task,
+                    state: State::Waiting,
+                },
+            );
+        }
+        assert_eq!(flows.make_room(), Admission::Full);
+        flows.delivered(0, addr.clone());
+        flows.delivered(0, addr.clone());
+        flows.delivered(1, addr.clone());
+        let stale = flows.map[&(1, addr.clone())].task.id();
+        assert_eq!(flows.make_room(), Admission::Reclaimed);
+        assert_eq!(flows.active_len(), 2);
+        let live = flows.map[&(0, addr.clone())].task.id();
+        for id in [stale, live] {
+            flows
+                .tx
+                .send((id, 0, (addr.clone(), vec![], None)))
+                .await
+                .unwrap();
+        }
+        assert_eq!(flows.receive().await.unwrap().0, 0);
+        assert!(flows.rx.is_empty());
+        flows.remove(0);
+        assert_eq!(flows.active_len(), 1);
+        assert_eq!(flows.make_room(), Admission::Accepted);
+    }
+    #[tokio::test]
+    async fn pressure_keeps_active_socket_and_blocks_if_no_slot_is_reusable() {
+        let dir = tempfile::tempdir().unwrap();
+        let routes = Routes {
+            inspection: None,
+            rules: Arc::new(crate::server::NoOpRulesResolver),
+            dns: Arc::default(),
+            policies: Arc::new(bifrost_admin::policy::Center::open(dir.path())),
+            private_network: wireguard::private_network::NetworkSlot::default(),
+        };
+        let session = routes.session("hysteria2", "test", "127.0.0.1:1234".parse().unwrap());
+        let mut flows = Flows::new(true);
+        flows.limit = 2;
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = Address::SocketAddress(echo.local_addr().unwrap());
+        let mut original = None;
+        timeout(Duration::from_secs(10), async {
+            for (id, expect) in [
+                (0, Admission::Accepted),
+                (0, Admission::Accepted),
+                (1, Admission::Accepted),
+                (2, Admission::Reclaimed),
+                (0, Admission::Accepted),
+                (2, Admission::Accepted),
+            ] {
+                assert_eq!(flows.forward(&session, id, addr.clone(), vec![id]), expect);
+                let mut packet = [0u8; 2];
+                let (n, peer) = echo.recv_from(&mut packet).await.unwrap();
+                assert_eq!(&packet[..n], &[id]);
+                if id == 0 {
+                    assert_eq!(*original.get_or_insert(peer), peer);
+                }
+                echo.send_to(&packet[..n], peer).await.unwrap();
+                let (received, (target, bytes, _)) = flows.receive().await.unwrap();
+                assert_eq!((received, &target, bytes), (id, &addr, vec![id]));
+                flows.delivered(id, target);
+            }
+            assert_eq!(
+                flows.forward(&session, 3, addr.clone(), vec![3]),
+                Admission::Full
+            );
+            for _ in 0..64 {
+                assert_eq!(
+                    flows.forward(&session, 0, addr.clone(), vec![0]),
+                    Admission::Accepted
+                );
+            }
+            assert_eq!(
+                flows.forward(&session, 0, addr.clone(), vec![0]),
+                Admission::Busy
+            );
+            flows.remove(0);
+            flows.remove(2);
+            assert_eq!(flows.active_len(), 0);
+        })
+        .await
+        .unwrap();
+    }
+}

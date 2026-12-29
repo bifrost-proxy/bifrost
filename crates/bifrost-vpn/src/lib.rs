@@ -252,11 +252,12 @@ async fn execute_inner(cmd: Command, dir: &Path) -> io::Result<String> {
         Check { file } => {
             let conf = profile::parse(&profile::bytes(&file)?)?;
             Ok(format!(
-                "Valid profile · {} · WireGuard={} · gateway={} · detour={} · MTU {MTU}",
+                "Valid profile · {} · WireGuard={} · gateway={} · detour={} · MTU {}",
                 conf.ip,
                 conf.keys.is_some(),
                 conf.gateway.as_ref().map_or("none", |g| g.protocol.name()),
-                conf.detour
+                conf.detour,
+                conf.plan.adapters.first().map_or(MTU, |a| a.mtu)
             ))
         }
         Import {

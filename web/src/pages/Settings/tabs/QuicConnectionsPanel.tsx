@@ -342,6 +342,16 @@ export default function QuicConnectionsPanel() {
             {formatLoss(latest?.estimated_loss_rate, unavailable)} (
             {latest ? `${latest.lost_packets}/${latest.sent_packets}` : unavailable})
           </Descriptions.Item>
+          <Descriptions.Item
+            label={l(
+              "Active UDP flows / Reclaimed / Capacity drops",
+              "活跃 UDP 流 / 已回收 / 容量丢弃",
+            )}
+          >
+            {target.summary.active_udp_flows} /{" "}
+            {target.summary.udp_reclaims ?? unavailable} /{" "}
+            {target.summary.udp_capacity_drops ?? unavailable}
+          </Descriptions.Item>
           <Descriptions.Item label={l("App Datagram Drops / UDP Overflow", "应用数据报丢弃 / 队列溢出")}>
             {target.summary.datagram_drops} / {target.summary.udp_queue_overflows}
           </Descriptions.Item>

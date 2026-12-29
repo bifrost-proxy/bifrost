@@ -113,8 +113,11 @@ pub fn parse(bytes: &[u8]) -> io::Result<Profile> {
         let gateway = proxy.ok_or_else(bad)?;
         return Ok(Profile {
             keepalive: None,
+            ip: plan
+                .adapters
+                .first()
+                .map_or(Ipv4Addr::new(198, 18, 0, 1), |a| a.v4.addr()),
             plan,
-            ip: Ipv4Addr::new(198, 18, 0, 1),
             host: gateway.host.clone(),
             port: 0,
             gateway: Some(gateway),

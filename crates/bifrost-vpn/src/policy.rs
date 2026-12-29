@@ -9,6 +9,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     sync::Arc,
 };
+pub(crate) mod adapters;
 pub mod dns;
 pub(crate) mod remote;
 mod srs;
@@ -185,7 +186,7 @@ pub struct Plan {
     feeds: HashMap<String, usize>,
     routes: Vec<(Matcher, Decision)>,
     pub dns: dns::Config,
-    pub exclude: Vec<IpNet>,
+    pub adapters: Vec<adapters::Adapter>,
     final_route: Option<Decision>,
     pub inbound: Vec<(Vec<IpNet>, String, Vec<u16>)>,
     pub restricted: bool,
@@ -199,17 +200,7 @@ impl Plan {
         if let Some(e) = v.get("experimental") {
             fields(e, "cache_file")?
         }
-        let mut exclude = vec![];
-        for x in items(&v["inbounds"]) {
-            fields(
-                x,
-                "type tag mtu address auto_route route_address route_exclude_address",
-            )?;
-            if x["type"] != "tun" || x["auto_route"] != true {
-                return Err(bad());
-            }
-            exclude.extend(nets(&x["route_exclude_address"])?)
-        }
+        let adapters = adapters::compile(&v["inbounds"])?;
         let route = &v["route"];
         if !route.is_null() {
             fields(
@@ -304,7 +295,7 @@ impl Plan {
             feeds,
             routes: vec![],
             dns,
-            exclude,
+            adapters,
             final_route: route["final"].as_str().map(decision).transpose()?,
             inbound: vec![],
             restricted: false,
