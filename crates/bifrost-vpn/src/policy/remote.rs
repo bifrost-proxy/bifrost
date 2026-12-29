@@ -40,6 +40,13 @@ pub(crate) async fn tls_stream(
     alpn: Vec<Vec<u8>>,
     ca: Option<&str>,
 ) -> io::Result<tokio_rustls::client::TlsStream<Connection>> {
+    let cfg = tls_config(alpn, ca)?;
+    let name = ServerName::try_from(host.to_owned()).map_err(|_| bad())?;
+    tokio_rustls::TlsConnector::from(Arc::new(cfg))
+        .connect(name, stream)
+        .await
+}
+pub(super) fn tls_config(alpn: Vec<Vec<u8>>, ca: Option<&str>) -> io::Result<rustls::ClientConfig> {
     let mut roots = rustls::RootCertStore::empty();
     if let Some(pem) = ca {
         use rustls::pki_types::{pem::PemObject, CertificateDer};
@@ -60,11 +67,7 @@ pub(crate) async fn tls_stream(
     .with_root_certificates(roots)
     .with_no_client_auth();
     cfg.alpn_protocols = alpn;
-    let name = ServerName::try_from(host.to_owned()).map_err(|_| bad())?;
-    let connected = tokio_rustls::TlsConnector::from(Arc::new(cfg))
-        .connect(name, stream)
-        .await?;
-    Ok(connected)
+    Ok(cfg)
 }
 pub(crate) async fn http(
     stream: Connection,

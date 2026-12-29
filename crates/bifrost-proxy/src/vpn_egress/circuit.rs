@@ -27,15 +27,18 @@ fn closed() -> io::Error {
 impl Pipe {
     pub(crate) fn current() -> Option<Self> {
         let (_, parent, remote) = PARENT.try_with(Clone::clone).ok()??;
+        Some(Self::via(parent, remote))
+    }
+    pub(super) fn via(parent: Arc<Client>, remote: SocketAddr) -> Self {
         let (send, rx) = mpsc::channel(128);
         let (tx, recv) = mpsc::channel(128);
         let worker = tokio::spawn(run(parent, remote, rx, tx));
-        Some(Self {
+        Self {
             send,
             remote,
             recv: std::sync::Mutex::new(recv),
             worker,
-        })
+        }
     }
     pub(crate) async fn send(&self, data: &[u8]) -> io::Result<()> {
         self.send.send(data.to_vec()).await.map_err(|_| closed())

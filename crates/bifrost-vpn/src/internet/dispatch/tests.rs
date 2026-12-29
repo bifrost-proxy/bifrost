@@ -605,6 +605,7 @@ async fn doh_bootstrap_and_certificate_errors_never_fall_back() {
     let addr = listener.local_addr().unwrap();
     let setup = |endpoint, ca, detour: Option<String>| {
         Config::for_test(Resolver::Https {
+            h3: false,
             addr: endpoint,
             name: "resolver.test".into(),
             path: "/dns-query".into(),
@@ -648,3 +649,4 @@ async fn doh_bootstrap_and_certificate_errors_never_fall_back() {
         assert_eq!(resolver.label(), label);
     }
 }
+mod quic_dns;

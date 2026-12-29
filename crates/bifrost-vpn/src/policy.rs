@@ -11,6 +11,7 @@ use std::{
 };
 pub(crate) mod adapters;
 pub mod dns;
+pub(crate) mod quic;
 pub(crate) mod remote;
 mod srs;
 

@@ -72,6 +72,31 @@ impl Exit {
             _ => Some(self.plan.default_index()),
         })
     }
+    async fn quic_dns(
+        &self,
+        path: &paths::Route,
+        addr: SocketAddr,
+        name: &str,
+        ca: Option<&str>,
+        uri: Option<&str>,
+        data: Vec<u8>,
+    ) -> io::Result<Vec<u8>> {
+        let endpoint = if path.path.is_empty() {
+            if self.mode == "global" {
+                return Err(invalid("No proxy for global DNS"));
+            }
+            policy::quic::direct(addr, self.index)?
+        } else {
+            let socket = self.plan.paths.client(path).await?.quic_socket(addr);
+            quinn::Endpoint::new_with_abstract_socket(
+                Default::default(),
+                None,
+                socket,
+                Arc::new(quinn::TokioRuntime),
+            )?
+        };
+        policy::quic::query(endpoint, addr, name, ca, uri, data).await
+    }
     async fn resolve(&self, dst: SocketAddr, data: Vec<u8>) -> io::Result<Vec<u8>> {
         let q = Message::from_vec(&data).map_err(|_| invalid("Invalid DNS packet"))?;
         if q.queries.len() != 1
@@ -169,7 +194,13 @@ impl Exit {
                 buf.truncate(n);
                 buf
             }
+            Resolver::Quic(addr, name, ca) => {
+                let path = self.path((self.mode == "global").then(|| self.plan.default_index()))?;
+                self.quic_dns(&path, addr, &name, ca.as_deref(), None, data)
+                    .await?
+            }
             Resolver::Https {
+                h3,
                 addr,
                 path: uri,
                 ca,
@@ -190,8 +221,13 @@ impl Exit {
                     None
                 };
                 let path = self.path(choice)?;
-                let stream = self.open_tcp(&path, addr, &addr.ip().to_string()).await?;
-                policy::dns::doh(stream, &name, &uri, data, ca.as_deref()).await?
+                if h3 {
+                    self.quic_dns(&path, addr, &name, ca.as_deref(), Some(&uri), data)
+                        .await?
+                } else {
+                    let stream = self.open_tcp(&path, addr, &addr.ip().to_string()).await?;
+                    policy::dns::doh(stream, &name, &uri, data, ca.as_deref()).await?
+                }
             }
         };
         self.names.observe(&q, &name, &response)?;

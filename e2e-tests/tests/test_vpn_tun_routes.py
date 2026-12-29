@@ -53,7 +53,7 @@ def run(child, root):
         return subprocess.check_output([*ns, binary, "vpn", *args], env=env, timeout=12)
 
     @contextmanager
-    def active(*adapters, conflict=False, rules=None, dns=None, direct=None):
+    def active(*adapters, conflict=False, rules=None, dns=None, direct=None, mode="profile"):
         tag = secrets.token_hex(6)
         outbound = dict(type="shadowsocks", tag="gate", server=wan, server_port=port,
                         method="aes-256-gcm", password=secret)
@@ -68,7 +68,7 @@ def run(child, root):
             profile["dns"] = dns
         path.write_text(json.dumps(profile))
         client("import", path, "--name", tag)
-        proc = subprocess.Popen([*ns, binary, "vpn", "connect", tag, "--mode", "profile"],
+        proc = subprocess.Popen([*ns, binary, "vpn", "connect", tag, "--mode", mode],
                                 env=env, stderr=subprocess.PIPE)
         try:
             if conflict:
@@ -298,6 +298,35 @@ def run(child, root):
                     assert collect(proc, packet) == socket.inet_aton("203.0.113.73")
                     print("PASS DNS", kind)
         print("PASS hosts fallthrough, refused, FakeIP /16, TLS and DoH bootstrap, SNI, path")
+        resolver_bin = os.environ.get("BIFROST_VPN_TEST_BIN")
+        if not resolver_bin:
+            print("SKIP DoQ and HTTP/3 fixtures require BIFROST_VPN_TEST_BIN")
+            return
+        for kind in ("quic", "h3"):
+            for mode, peer in (("profile", "192.0.2.2"), ("global", wan)):
+                ready = root / f"{kind}-{mode}.json"
+                resolver_env = dict(os.environ, QUIC_KIND=kind, QUIC_PEER=peer, QUIC_READY=str(ready))
+                with subprocess.Popen([resolver_bin, "isolated_quic_resolver", "--ignored", "--nocapture"],
+                                      env=resolver_env) as resolver:
+                    try:
+                        for _ in range(100):
+                            if ready.exists() or resolver.poll() is not None:
+                                break
+                            time.sleep(.05)
+                        server = json.loads(ready.read_text())
+                        provider = dict(type=kind, tag="r", server=wan, server_port=server["port"],
+                                        tls=dict(enabled=True, server_name="resolver.test", certificate=server["ca"]))
+                        if kind == "h3":
+                            provider["path"] = "/alt"
+                        with active(a, dns=dict(servers=[provider]), mode=mode):
+                            packet, proc = ask("server.test", 5)
+                            assert collect(proc, packet) == socket.inet_aton("203.0.113.73")
+                            assert resolver.wait(timeout=5) == 0
+                            print("PASS DNS", kind, mode, "peer", peer)
+                    finally:
+                        if resolver.poll() is None:
+                            resolver.kill()
+
 
     with bifrost(root, binary, free_port(), BIFROST_SS_LISTEN=f"{wan}:{port}",
                  BIFROST_SS_PASSWORD=secret, BIFROST_SS_METHOD="aes-256-gcm"):

@@ -15,11 +15,13 @@ pub enum Resolver {
     Hosts(Arc<HashMap<String, Vec<IpAddr>>>),
     Udp(SocketAddr),
     Tcp(SocketAddr),
+    Quic(SocketAddr, String, Option<String>),
     Tls(SocketAddr, String, Option<String>),
     Fake,
     System,
     Private,
     Https {
+        h3: bool,
         addr: Endpoint,
         ca: Option<String>,
         path: String,
@@ -41,6 +43,8 @@ impl Resolver {
             Self::Fake => "Fake",
             Self::System => "System",
             Self::Private => "Private",
+            Self::Quic(..) => "Quic",
+            Self::Https { h3: true, .. } => "H3",
             Self::Https { .. } => "Https",
         }
     }
@@ -168,26 +172,38 @@ impl Config {
                     }
                     Resolver::Hosts(Arc::new(records))
                 }
-                Some(transport @ ("udp" | "tcp" | "tls")) => {
+                Some(transport @ ("udp" | "tcp" | "tls" | "quic")) => {
                     fields(
                         s,
-                        if transport == "tls" {
+                        if matches!(transport, "tls" | "quic") {
                             "type tag server server_port tls"
                         } else {
                             "type tag server server_port"
                         },
                     )?;
-                    let addr = address(s, if transport == "tls" { 853 } else { 53 })?;
+                    let addr = address(
+                        s,
+                        if matches!(transport, "tls" | "quic") {
+                            853
+                        } else {
+                            53
+                        },
+                    )?;
                     match transport {
                         "tcp" => Resolver::Tcp(addr),
-                        "tls" => {
+                        "tls" | "quic" => {
                             if let Some(t) = s.get("tls") {
                                 fields(t, "enabled server_name certificate")?;
                                 if t.get("enabled").is_some_and(|v| v != true) {
                                     return Err(bad());
                                 }
                             }
-                            Resolver::Tls(addr, tls_name(s, addr)?, authority(&s["tls"])?)
+                            let make = if transport == "quic" {
+                                Resolver::Quic
+                            } else {
+                                Resolver::Tls
+                            };
+                            make(addr, tls_name(s, addr)?, authority(&s["tls"])?)
                         }
                         _ => Resolver::Udp(addr),
                     }
@@ -200,12 +216,14 @@ impl Config {
                 {
                     Resolver::Fake
                 }
-                Some("https") => {
+                Some(kind @ ("https" | "h3")) => {
                     fields(
                         s,
                         "type tag server server_port tls detour path domain_resolver",
                     )?;
-                    fields(&s["tls"], "server_name enabled certificate")?;
+                    if let Some(t) = s.get("tls") {
+                        fields(t, "server_name enabled certificate")?;
+                    }
                     if s["tls"].get("enabled").is_some_and(|v| v != true) {
                         return Err(bad());
                     }
@@ -256,6 +274,7 @@ impl Config {
                         )
                     };
                     Resolver::Https {
+                        h3: kind == "h3",
                         addr,
                         ca: authority(&s["tls"])?,
                         path: path.into(),
@@ -459,6 +478,32 @@ mod tests {
     use serde_json::json;
     fn parse(v: Value) -> io::Result<Config> {
         Config::parse(&v, &HashSet::new())
+    }
+    #[test]
+    fn encrypted_udp_defaults_and_validations() {
+        for (kind, port) in [("quic", 853), ("h3", 443)] {
+            let mut server = json!({"type":kind,"tag":"one","server":"192.0.2.1"});
+            let get = |s: &Value| parse(json!({"servers":[s]}));
+            let resolver = get(&server).unwrap().fallback;
+            assert_eq!(resolver.label().to_ascii_lowercase(), kind);
+            match resolver {
+                Resolver::Quic(addr, _, _) => assert_eq!(addr.port(), port),
+                Resolver::Https { addr, h3, path, .. } => {
+                    assert!(h3);
+                    assert_eq!(path, "/dns-query");
+                    assert_eq!(addr.resolved().unwrap().port(), port);
+                }
+                _ => panic!("wrong resolver"),
+            }
+            for tls in [
+                json!({"enabled":false}),
+                json!({"server_name":"bad name"}),
+                json!({"certificate":"non-PEM"}),
+            ] {
+                server["tls"] = tls;
+                assert!(get(&server).is_err());
+            }
+        }
     }
     #[test]
     fn validate_resolvers_and_bootstrap_references() {

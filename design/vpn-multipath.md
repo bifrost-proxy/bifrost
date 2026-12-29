@@ -162,3 +162,13 @@ the configured name against public roots or an explicit PEM trust store.
 A failed handshake never downgrades to plaintext. The supported IPv4
 FakeIP pool allocates from 198.19.0.0/16 for that prefix and its existing
 198.18.0.0/15 parent. Other custom pools remain unsupported.
+
+Native DNS also accepts IP-based DoQ (`quic`, port 853) and HTTP/3
+(`h3`, port 443, same bootstrap and path rules as DoH). Both use the
+configured trust store and SNI without fallback. DoQ carries one
+length-prefixed DNS message per bidirectional stream with a zero ID.
+Check the length, wire ID and FIN before restoring the caller ID. HTTP/3
+requires a 200 DNS message response and limits the body to 65535 bytes.
+Profile mode binds the socket to the original uplink. Global mode and
+HTTP/3 detours send datagrams through the selected proxy transport.
+Each exchange owns its QUIC connection and shares the DNS timeout.

@@ -50,6 +50,12 @@ pub struct Client {
     ca: Option<String>,
 }
 impl Client {
+    /// A connected datagram transport for a single QUIC destination.
+    /// Dropping the transport cancels its forwarding worker.
+    pub fn quic_socket(self: Arc<Self>, remote: SocketAddr) -> Arc<dyn quinn::AsyncUdpSocket> {
+        Arc::new(circuit::Pipe::via(self, remote))
+    }
+
     pub fn new(
         server: SocketAddr,
         name: String,
