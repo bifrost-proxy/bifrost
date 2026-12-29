@@ -535,6 +535,7 @@ fn log_startup_phase(phase: &'static str, started_at: Instant) {
 }
 
 mod system_proxy_reconcile;
+mod vpn_flows;
 use system_proxy_reconcile::*;
 
 #[cfg(target_os = "macos")]
@@ -2203,6 +2204,7 @@ pub fn run_foreground(
             let admin_state = admin_state.with_im_gateway_service(im_gateway_service);
 
             let admin_state = Arc::new(admin_state);
+            vpn_flows::start(&admin_state, &bifrost_dir);
 
             let remote_invoke_admin_host = if config.host == "0.0.0.0" {
                 "127.0.0.1".to_string()
@@ -3584,6 +3586,7 @@ pub fn run_daemon(
                         .admin_state()
                         .cloned()
                         .expect("admin_state should be set");
+                    vpn_flows::start(&admin_state_arc, &bifrost_dir);
                     admin_state_arc.set_remote_invoke_admin_endpoint(
                         system_proxy_host.clone(),
                         system_proxy_port,

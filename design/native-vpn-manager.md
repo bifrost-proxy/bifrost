@@ -6,7 +6,9 @@ Run `bifrost vpn manage` and open the printed loopback URL locally. Treat the fr
 
 Open **Toolbox → VPN Client** at `/_bifrost/vpn-client` on the local loopback WebUI, including when no VPN listener is configured. VPN routing policies remain a separate server tool. The page shares the current user's profile store and selection with the CLI. Visiting it, importing without Connect, and saving do not start a tunnel. Connect can start the personal manager inside Bifrost. Auto-connect applies at standalone manager startup, never when browsing the toolbox. Disconnect before closing the process.
 
-The local-only POST endpoint accepts named actions and bounded profile bytes. It rejects remote administration even after login. The page does not expose stored profile contents or accept server filesystem paths. If the adapter requires elevation, use the explicit system manager action and approve the OS prompt. Import separately in that manager because the system and personal stores are isolated.
+The local-only POST endpoint accepts named actions and bounded profile bytes. It rejects remote administration even after login. The page does not expose stored profile contents or accept server filesystem paths. If personal adapter creation is denied, the Connect button offers to enable the system service and resume in place. The confirmation names the selected profile and copies only that profile with its current settings, preserving the personal copy. Duplicate names are rejected. Users may also choose existing service profiles without copying. Import, save, connect, disconnect and status use the same controls in either scope.
+
+The native helper authorizes the invoking OS account. The service publishes its loopback descriptor for that account in an administrator-controlled directory, renews it on restart and removes the grant on service removal. A healthy authorized service is reused without a prompt. Only the native process reads the descriptor. The browser receives neither the manager token nor a second URL. The personal store remembers the chosen scope. Mutations include the expected scope and are serialized across tabs. If the system service is offline, the page offers explicit repair or a return to personal profiles and never silently redirects writes. Standalone CLI launchers retain their own browser flow.
 
 ## Setup and import
 
@@ -44,6 +46,16 @@ The importer decodes JSON or BPF into a managed WireGuard identity, an encrypted
 Private mode restricts forwarding to the managed subnet. A peer may use the gateway UDP relay. Internet modes add IPv4 and IPv6 split defaults on a temporary adapter. A guard removes successful additions in reverse order. Uplink sockets are pinned to the previous interface. The userspace stack dispatches TCP and UDP separately from private packets.
 
 Profile mode uses ordered rules and the configured final action. Global mode sends accepted public flows to the gateway. Smart mode honors explicit rules first and uses IP ranges for unmatched traffic. Synthetic addresses require a cached domain. The bundled CN list uses APNIC delegated allocations, not measured location. Regenerate with data/update.py using the [APNIC delegated file](https://ftp.apnic.net/stats/apnic/delegated-apnic-latest) on standard input.
+
+## VPN flow accounting
+
+The foreground or daemon Core reads the selected local manager every second over its authenticated loopback connection. The manager starts a separate in-memory journal per instance. Its internal `/flows` operation requires the same capability and origin checks as `/state`. Opening a WebUI page is unnecessary. Existing system managers need the updated executable for this operation.
+
+Both client and gateway use the admin VPN usage meter and protocol counters. Upload means bytes from the client toward the target. Download means bytes in the reverse direction. Public TCP counts upstream writes and reads, including any replayed prefix. UDP counts payloads accepted by the relay queues. Private WireGuard flows count inner IP packets including headers, expire after 60 seconds of inactivity and exclude tunnel handshakes. These measurements describe different points in the path. Avoid summing both endpoints or combining a separate explicit proxy hop with its underlying tunnel as if they were unique traffic.
+
+Network shows an in-memory connection record with transport, destination, route, duration and byte counts. Observe uses the existing host, app and protocol aggregates. The client label `Bifrost VPN · <route>` identifies the forwarding path, without inferring an originating process. The client records metadata in both performance modes. Existing gateway capture behavior remains unchanged. The collector neither decrypts TLS nor stores payloads, URLs or credentials from the tunnel.
+
+The journal holds up to 1,024 entries, prefers live flows and drops excess observations under load. A single reader receives cumulative totals while a flow is live and consumes its final snapshot on close. Core applies only positive deltas within the collector lifetime. Restarting Core during a live flow can count its previous bytes again. This is best-effort observability, unsuitable for billing.
 
 ## Compatibility limits
 

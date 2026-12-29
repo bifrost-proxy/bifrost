@@ -11,6 +11,9 @@ use tokio::sync::watch;
 mod control;
 pub use control::manager::toolbox;
 mod directory;
+mod flows;
+pub use control::manager::client_flows;
+pub use flows::Flow;
 mod gateway;
 mod internet;
 mod packets;
@@ -39,6 +42,8 @@ pub enum Command {
     Manage,
     /// Authorize the local system service and open its WebUI
     Open,
+    #[command(hide = true)]
+    Pair { owner: String },
     /// List installed profiles without credentials (JSON)
     List,
     /// Remove a profile and its saved selection, never the original file
@@ -206,6 +211,7 @@ async fn execute(cmd: Command, dir: &Path) -> io::Result<String> {
     use Command::*;
     match cmd {
         Manage => control::manager::run(dir, false).await,
+        Pair { owner } => startup::access::grant(&owner).await,
         Open => startup::open().await.map(|()| String::new()),
         List | State | Save(_) | Start { .. } | Switch { .. } | Remove { .. } => {
             control::manager::cli(cmd, dir).await

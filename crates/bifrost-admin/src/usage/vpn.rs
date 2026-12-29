@@ -18,6 +18,12 @@ use std::{
 pub enum Transport {
     Tcp(u16),
     Udp(u16),
+    /// Local adapter flows bypass HTTP capture. They only have metadata.
+    Client {
+        network: &'static str,
+        port: u16,
+        elapsed: Duration,
+    },
 }
 
 pub(super) struct ProtocolMeter {
@@ -55,7 +61,10 @@ impl AdminState {
         transport: Transport,
     ) -> Meter {
         let mut meter = self.usage.flow(identity);
-        if let Some(traffic_type) = TrafficType::from_vpn_protocol(ingress) {
+        let client = matches!(transport, Transport::Client { .. });
+        if let Some(traffic_type) = TrafficType::from_vpn_protocol(ingress)
+            .or_else(|| client.then_some(TrafficType::Tunnel))
+        {
             self.metrics_collector
                 .increment_requests_by_type(traffic_type);
             self.metrics_collector
@@ -68,13 +77,14 @@ impl AdminState {
         let Some(store) = self
             .traffic_db_store
             .as_ref()
-            .filter(|_| self.get_super_performance_mode())
+            .filter(|_| client || self.get_super_performance_mode())
         else {
             return meter;
         };
         let (network, target_port) = match transport {
             Transport::Tcp(port) => ("tcp", port),
             Transport::Udp(port) => ("udp", port),
+            Transport::Client { network, port, .. } => (network, port),
         };
         let host = identity.host.trim_end_matches('.').to_ascii_lowercase();
         let authority = if host.contains(':') {
@@ -88,6 +98,12 @@ impl AdminState {
             ingress.to_ascii_uppercase(),
             format!("{network}://{authority}:{target_port}"),
         );
+        let mut start = Instant::now();
+        if let Transport::Client { elapsed, .. } = transport {
+            r.client_app = Some(format!("Bifrost VPN · {ingress}"));
+            r.timestamp = r.timestamp.saturating_sub(elapsed.as_millis() as u64);
+            start = start.checked_sub(elapsed).unwrap_or(start);
+        }
         r.protocol = network.to_ascii_uppercase();
         r.host = host;
         r.path = format!(":{target_port}");
@@ -108,7 +124,7 @@ impl AdminState {
         meter.live = Some(Arc::new(Live {
             store: Arc::downgrade(store),
             id,
-            start: Instant::now(),
+            start,
             up: AtomicU64::new(0),
             down: AtomicU64::new(0),
             pending: AtomicBool::new(false),
@@ -199,6 +215,33 @@ mod tests {
             device: Some("Home Phone"),
             host: "EXAMPLE.test.",
             client_ip: "127.0.0.1",
+        }
+    }
+
+    #[tokio::test]
+    async fn client_and_gateway_share_upload_direction_and_metadata() {
+        for performance in [false, true] {
+            let (_dir, state, store) = fixture();
+            state.set_super_performance_mode(performance);
+            for transport in [
+                Transport::Client {
+                    network: "tcp",
+                    port: 443,
+                    elapsed: Duration::from_secs(1),
+                },
+                Transport::Tcp(443),
+            ] {
+                let meter = state.vpn_flow(identity(), "hysteria2", 0, 1234, None, transport);
+                meter.add(1024, 4096);
+            }
+            let rows = store.query(&Default::default()).records;
+            assert_eq!(rows.len(), if performance { 2 } else { 1 });
+            for row in rows {
+                assert_eq!((row.up, row.down), (1024, 4096));
+                assert!(!row.ss.unwrap().is_open);
+            }
+            let m = state.metrics_collector.get_current();
+            assert_eq!((m.bytes_sent, m.bytes_received), (2048, 8192));
         }
     }
 
