@@ -113,10 +113,19 @@ async fn handle_concurrent_event_during_chat_inner(
     }
     let is_group_event = crate::im_gateway::group_context::is_feishu_group_event(event);
     let is_doc_comment_event = is_feishu_doc_comment_event(event);
-    if provider.provider_type == ImProviderType::Feishu && !is_group_event && !is_doc_comment_event
+    if provider.provider_type == ImProviderType::Feishu
+        && !is_group_event
+        && !is_doc_comment_event
+        && provider.effective_non_owner_dm_policy()
+            != crate::im_gateway::types::NonOwnerDmPolicy::Allow
     {
-        if let Some(ref owner_id) = provider.owner_open_id {
-            if event.source.user_id.as_deref().unwrap_or("") != owner_id {
+        if let Some(owner_id) = provider
+            .owner_open_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            if event.source.user_id.as_deref().map(str::trim).unwrap_or("") != owner_id {
                 return;
             }
         }
@@ -162,6 +171,8 @@ async fn handle_concurrent_event_during_chat_inner(
             error!(error = %error, "failed to store concurrent Feishu doc comment event");
         }
         prepared
+    } else if is_group_event && event_loop::is_non_owner_dm_auto_group_event(event) {
+        event_loop::prepare_auto_group_inbound_dispatch(&provider, event, group_context_store)
     } else if is_group_event {
         if let Some((ref worker_anchor, ref worker_task)) = matched_worker_anchor {
             match prepare_group_worker_anchor_dispatch(

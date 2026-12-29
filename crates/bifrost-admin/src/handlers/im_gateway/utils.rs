@@ -674,6 +674,7 @@ pub(super) fn sanitize_provider(provider: &ImProviderConfig) -> serde_json::Valu
         "secret_configured": provider.secret_ref.is_some(),
         "owner_open_id": provider.owner_open_id,
         "owner_auth_enabled": provider.owner_auth_enabled,
+        "non_owner_dm_policy": provider.non_owner_dm_policy,
         "event_connection_enabled": provider.event_connection_enabled,
         "event_types": provider.event_types,
         "agent_config": provider.agent_config,
@@ -716,6 +717,25 @@ pub(super) fn parse_provider_create_payload(
     Ok(config)
 }
 
+pub(super) fn validate_provider_patch(patch: &serde_json::Value) -> Result<(), String> {
+    if let Some(value) = patch.get("non_owner_dm_policy") {
+        if !value.is_null() {
+            let Some(raw) = value.as_str() else {
+                return Err(
+                    "invalid non_owner_dm_policy: expected string ('deny', 'allow', or 'create_group')"
+                        .to_string(),
+                );
+            };
+            if crate::im_gateway::types::NonOwnerDmPolicy::parse(raw).is_none() {
+                return Err(format!(
+                    "invalid non_owner_dm_policy '{raw}': expected one of 'deny', 'allow', 'create_group'"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn apply_provider_patch(provider: &mut ImProviderConfig, patch: &serde_json::Value) {
     if let Some(name) = patch.get("display_name").and_then(|v| v.as_str()) {
         provider.display_name = name.to_string();
@@ -749,6 +769,15 @@ pub(super) fn apply_provider_patch(provider: &mut ImProviderConfig, patch: &serd
     }
     if let Some(owner_auth_enabled) = patch.get("owner_auth_enabled").and_then(|v| v.as_bool()) {
         provider.owner_auth_enabled = owner_auth_enabled;
+    }
+    if let Some(policy_val) = patch.get("non_owner_dm_policy") {
+        if policy_val.is_null() {
+            provider.non_owner_dm_policy = crate::im_gateway::types::NonOwnerDmPolicy::default();
+        } else if let Some(raw) = policy_val.as_str() {
+            if let Some(parsed) = crate::im_gateway::types::NonOwnerDmPolicy::parse(raw) {
+                provider.non_owner_dm_policy = parsed;
+            }
+        }
     }
     if let Some(agent_config_value) = patch.get("agent_config") {
         if agent_config_value.is_null() {

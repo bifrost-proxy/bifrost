@@ -2155,3 +2155,65 @@ fn store_thread_queries_and_bare_group_prompt_handle_ambient_and_empty_context()
         .prompt
         .contains(FEISHU_GROUP_BARE_MENTION_NO_CONTEXT_INSTRUCTION));
 }
+
+#[test]
+fn non_owner_dm_group_store_persists_lookup_burst_window_and_isolation_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ImGroupContextStore::new(dir.path());
+
+    assert!(!store.is_non_owner_dm_group("feishu-main", "oc_auto_1"));
+    assert!(!store.is_non_owner_dm_group("", "oc_auto_1"));
+    assert!(!store.is_non_owner_dm_group("feishu-main", ""));
+    assert_eq!(
+        store
+            .non_owner_dm_group_by_source_message("feishu-main", "")
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .recent_non_owner_dm_group("feishu-main", "", 0)
+            .unwrap(),
+        None
+    );
+
+    let record = NonOwnerDmGroupRecord {
+        provider_id: "feishu-main".to_string(),
+        chat_id: "oc_auto_1".to_string(),
+        requester_open_id: "ou_alice".to_string(),
+        owner_open_id: "ou_owner".to_string(),
+        source_message_id: "om_dm_1".to_string(),
+        group_name: "协作任务 · Alice".to_string(),
+        created_at: 1_000,
+        updated_at: 1_000,
+    };
+    store.save_non_owner_dm_group(&record).unwrap();
+
+    assert!(store.is_non_owner_dm_group("feishu-main", "oc_auto_1"));
+    assert!(!store.is_non_owner_dm_group("other-provider", "oc_auto_1"));
+
+    let by_msg = store
+        .non_owner_dm_group_by_source_message("feishu-main", "om_dm_1")
+        .unwrap()
+        .expect("lookup by source_message_id");
+    assert_eq!(by_msg.chat_id, "oc_auto_1");
+    assert_eq!(by_msg.requester_open_id, "ou_alice");
+
+    assert!(store
+        .recent_non_owner_dm_group("feishu-main", "ou_alice", 900)
+        .unwrap()
+        .is_some());
+    assert!(store
+        .recent_non_owner_dm_group("feishu-main", "ou_alice", 1_500)
+        .unwrap()
+        .is_none());
+
+    store
+        .touch_non_owner_dm_group("feishu-main", "oc_auto_1", 2_000)
+        .unwrap();
+    let touched = store
+        .recent_non_owner_dm_group("feishu-main", "ou_alice", 1_500)
+        .unwrap()
+        .expect("touched record within window");
+    assert_eq!(touched.updated_at, 2_000);
+}

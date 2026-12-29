@@ -252,6 +252,27 @@ pub fn requires_owner_authorization_gate(provider: &ImProviderConfig, event: &Im
     resolve_caller_role(provider, event.source.user_id.as_deref()) == CallerRole::NonOwner
 }
 
+/// Returns true when `provider` is a Feishu provider with an explicit
+/// `owner_open_id` configured and the inbound event sender is not that Owner
+/// (regardless of whether `owner_auth_enabled` is true or whether the message
+/// arrived via P2P or group chat). Used to guarantee non-owner turns never
+/// route into or read from the Owner's private primary Manager session.
+pub fn is_confirmed_feishu_non_owner_event(provider: &ImProviderConfig, event: &ImEvent) -> bool {
+    if provider.provider_type != ImProviderType::Feishu {
+        return false;
+    }
+    let Some(owner_id) = provider
+        .owner_open_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return false;
+    };
+    let sender_id = event.source.user_id.as_deref().map(str::trim).unwrap_or("");
+    sender_id != owner_id
+}
+
 /// Returns true when this inbound event is a non-owner group (or shared doc comment)
 /// turn under an owner-auth-enabled Feishu provider, where private Owner context,
 /// local non-workspace image uploads, and raw credential echoes must be strictly isolated.

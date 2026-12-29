@@ -22,6 +22,7 @@ fn feishu_provider(owner_open_id: Option<&str>, owner_auth_enabled: bool) -> ImP
         secret_ref: Some("secret_test".to_string()),
         owner_open_id: owner_open_id.map(str::to_string),
         owner_auth_enabled,
+        non_owner_dm_policy: Default::default(),
         event_connection_enabled: true,
         event_types: vec!["message.receive".to_string()],
         agent_config: None,

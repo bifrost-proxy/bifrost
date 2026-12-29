@@ -321,6 +321,42 @@ impl GroupThreadAutoFollowConfig {
     }
 }
 
+/// Policy governing Feishu P2P direct messages initiated by non-owner users.
+///
+/// Defaults to `Deny` so non-owner direct messages are blocked unless explicitly
+/// allowed or redirected to an isolated auto-created group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NonOwnerDmPolicy {
+    /// Reject non-owner direct messages with a concise explanation (default).
+    #[default]
+    Deny,
+    /// Allow non-owner users to chat directly with the bot in an isolated session.
+    Allow,
+    /// Automatically create an isolated private group containing the Owner, bot,
+    /// and requester, then run the task inside that group.
+    CreateGroup,
+}
+
+impl NonOwnerDmPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Deny => "deny",
+            Self::Allow => "allow",
+            Self::CreateGroup => "create_group",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "deny" => Some(Self::Deny),
+            "allow" => Some(Self::Allow),
+            "create_group" => Some(Self::CreateGroup),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImProviderConfig {
     pub id: String,
@@ -345,6 +381,10 @@ pub struct ImProviderConfig {
     /// and existing configs.
     #[serde(default = "default_owner_auth_enabled")]
     pub owner_auth_enabled: bool,
+    /// Policy for Feishu P2P direct messages from non-owner users.
+    /// Defaults to `deny` (block non-owner DMs with a polite reply).
+    #[serde(default)]
+    pub non_owner_dm_policy: NonOwnerDmPolicy,
     #[serde(default)]
     pub event_connection_enabled: bool,
     #[serde(default)]
@@ -410,6 +450,12 @@ impl ImProviderConfig {
         let mut cfg = self.group_thread_auto_follow.clone().unwrap_or_default();
         cfg.normalize();
         cfg
+    }
+
+    /// Effective Feishu non-owner P2P direct-message policy.
+    /// Defaults to `deny` when omitted in legacy configs.
+    pub fn effective_non_owner_dm_policy(&self) -> NonOwnerDmPolicy {
+        self.non_owner_dm_policy
     }
 }
 
@@ -1505,6 +1551,7 @@ mod tests {
             secret_ref: None,
             owner_open_id: None,
             owner_auth_enabled: true,
+            non_owner_dm_policy: Default::default(),
             event_connection_enabled: false,
             event_types: Vec::new(),
             agent_config: None,

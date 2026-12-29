@@ -71,6 +71,7 @@ fn config(base_url: String) -> ImProviderConfig {
         secret_ref: Some("secret".to_string()),
         owner_open_id: None,
         owner_auth_enabled: true,
+        non_owner_dm_policy: Default::default(),
         event_connection_enabled: true,
         event_types: Vec::new(),
         agent_config: None,

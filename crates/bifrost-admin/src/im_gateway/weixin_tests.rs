@@ -11,6 +11,7 @@ fn test_provider() -> ImProviderConfig {
         secret_ref: Some("mock-token".to_string()),
         owner_open_id: Some("owner@im.wechat".to_string()),
         owner_auth_enabled: true,
+        non_owner_dm_policy: Default::default(),
         event_connection_enabled: true,
         event_types: vec!["message.receive".to_string()],
         agent_config: None,

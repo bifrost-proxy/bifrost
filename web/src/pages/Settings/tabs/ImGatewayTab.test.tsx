@@ -405,4 +405,87 @@ describe("ImGatewayTab group_reply_in_thread switch", () => {
       }),
     );
   });
+
+  it("defaults Feishu non-owner DM policy to deny and saves create_group with scope and missing-owner hints", async () => {
+    vi.mocked(imGatewayApi.listProviders).mockResolvedValue([
+      {
+        id: "feishu-dm-ui",
+        provider_type: "feishu",
+        display_name: "Feishu DM UI",
+        enabled: true,
+        app_id: "cli_dm_ui",
+        event_connection_enabled: true,
+        event_types: ["message.receive"],
+        created_at: 1,
+        updated_at: 1,
+      },
+    ]);
+
+    await act(async () => {
+      root.render(
+        <MemoryRouter>
+          <ConfigProvider>
+            <ImGatewayTab visibleSections={["connections"]} />
+          </ConfigProvider>
+        </MemoryRouter>,
+      );
+    });
+    await flush();
+
+    // Open edit modal for the Feishu provider
+    const editButtons = Array.from(container.querySelectorAll<HTMLButtonElement>("button")).filter(
+      (btn) => btn.querySelector(".anticon-edit") !== null,
+    );
+    await act(async () => {
+      editButtons[0].click();
+    });
+    await flush();
+
+    // Default policy is `deny`
+    const denyRadio = document.body.querySelector<HTMLInputElement>(
+      '[data-testid="settings-im-provider-non-owner-dm-policy-deny"] input[type="radio"]',
+    ) ?? document.body.querySelector<HTMLInputElement>(
+      'input[type="radio"][value="deny"]',
+    );
+    expect(denyRadio).not.toBeNull();
+    expect(denyRadio?.checked).toBe(true);
+
+    // Switch to `create_group`
+    const createGroupRadio = document.body.querySelector<HTMLInputElement>(
+      '[data-testid="settings-im-provider-non-owner-dm-policy-create-group"] input[type="radio"]',
+    ) ?? document.body.querySelector<HTMLInputElement>(
+      'input[type="radio"][value="create_group"]',
+    );
+    expect(createGroupRadio).not.toBeNull();
+    await act(async () => {
+      createGroupRadio?.click();
+    });
+    await flush();
+
+    // Scope hint and missing-owner warning are shown when owner_open_id is unset
+    expect(
+      document.body.querySelector('[data-testid="settings-im-provider-create-group-scope-hint"]'),
+    ).not.toBeNull();
+    expect(
+      document.body.querySelector(
+        '[data-testid="settings-im-provider-create-group-missing-owner-warning"]',
+      ),
+    ).not.toBeNull();
+
+    // Save modal -> sends non_owner_dm_policy: "create_group"
+    const okButton = document.body.querySelector<HTMLButtonElement>(
+      ".ant-modal-footer .ant-btn-primary",
+    );
+    await act(async () => {
+      okButton?.click();
+    });
+    await flush();
+
+    expect(imGatewayApi.updateProvider).toHaveBeenCalledWith(
+      "feishu-dm-ui",
+      expect.objectContaining({
+        non_owner_dm_policy: "create_group",
+      }),
+    );
+  });
 });

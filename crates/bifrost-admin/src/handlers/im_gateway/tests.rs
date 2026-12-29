@@ -21,6 +21,7 @@ async fn runtime_config_reload_keeps_matching_transport_and_contains_invalid_rep
         secret_ref: Some("secret".to_string()),
         owner_open_id: None,
         owner_auth_enabled: true,
+        non_owner_dm_policy: Default::default(),
         event_connection_enabled: true,
         event_types: vec!["message".to_string()],
         agent_config: None,
@@ -110,6 +111,7 @@ async fn runtime_config_reload_starts_and_reconnects_only_changed_transport() {
         secret_ref: Some("secret".to_string()),
         owner_open_id: Some("ou-owner".to_string()),
         owner_auth_enabled: true,
+        non_owner_dm_policy: Default::default(),
         event_connection_enabled: true,
         event_types: vec!["message".to_string()],
         agent_config: None,
@@ -264,13 +266,13 @@ async fn spawn_im_gateway_http(
     (address, handle)
 }
 
-struct EnvVarGuard {
+pub(in crate::handlers::im_gateway) struct EnvVarGuard {
     key: &'static str,
     old_value: Option<String>,
 }
 
 impl EnvVarGuard {
-    fn set(key: &'static str, value: &str) -> Self {
+    pub(in crate::handlers::im_gateway) fn set(key: &'static str, value: &str) -> Self {
         let old_value = std::env::var(key).ok();
         std::env::set_var(key, value);
         Self { key, old_value }
@@ -1611,6 +1613,7 @@ pub(super) fn test_provider() -> ImProviderConfig {
         secret_ref: None,
         owner_open_id: None,
         owner_auth_enabled: true,
+        non_owner_dm_policy: Default::default(),
         event_connection_enabled: true,
         event_types: Vec::new(),
         agent_config: None,

@@ -827,9 +827,10 @@ async fn owner_approval_settlement_callbacks_event_loop_p2p_toggle_and_feishu_me
         .any(|l| l.event_id.as_deref() == Some("evt_p2p_guest_1")
             && l.status == MessageStatus::Rejected));
 
-    // Disable owner_auth_enabled -> P2P non-owner is no longer rejected!
+    // Allow non-owner P2P via non_owner_dm_policy=allow -> P2P non-owner is no longer rejected!
     let mut open_provider = provider.clone();
     open_provider.owner_auth_enabled = false;
+    open_provider.non_owner_dm_policy = crate::im_gateway::types::NonOwnerDmPolicy::Allow;
     service.provider_store.update(open_provider).unwrap();
     let mut p2p_guest_2 = p2p_guest;
     p2p_guest_2.event_id = "evt_p2p_guest_2".to_string();

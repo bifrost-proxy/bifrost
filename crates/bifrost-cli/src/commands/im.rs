@@ -85,7 +85,24 @@ fn handle_im_provider(host: &str, port: u16, args: &[String]) -> Result<()> {
         Some("list") => {
             let url = api_url(host, port, "/providers");
             let resp = http_get(&url)?;
-            print_provider_list(&resp);
+            if args[1..].iter().any(|a| a == "--json") {
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            } else {
+                print_provider_list(&resp);
+            }
+            Ok(())
+        }
+        Some("get") => {
+            let name = args.get(1).ok_or_else(|| {
+                bifrost_core::BifrostError::Config("provider name required".to_string())
+            })?;
+            let url = api_url(host, port, &format!("/providers/{}", name));
+            let resp = http_get(&url)?;
+            if args[2..].iter().any(|a| a == "--json") {
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            } else {
+                print_provider_detail(&resp);
+            }
             Ok(())
         }
         Some("add") => {
@@ -168,7 +185,7 @@ fn handle_im_provider(host: &str, port: u16, args: &[String]) -> Result<()> {
         Some("scopes") => handle_im_provider_scopes(host, port, &args[1..]),
         _ => {
             eprintln!(
-                "Usage: bifrost im provider <list|add|update|delete|status|capabilities|scopes>"
+                "Usage: bifrost im provider <list|get|add|update|delete|status|capabilities|scopes>"
             );
             Ok(())
         }
@@ -185,6 +202,7 @@ struct ProviderAddArgs {
     enabled: Option<bool>,
     owner_open_id: Option<String>,
     owner_auth_enabled: Option<bool>,
+    non_owner_dm_policy: Option<String>,
     event_connection_enabled: Option<bool>,
     runner: Option<String>,
     mode: Option<String>,
@@ -243,6 +261,9 @@ impl ProviderAddArgs {
         if let Some(value) = self.owner_auth_enabled {
             body["owner_auth_enabled"] = json!(value);
         }
+        if let Some(value) = self.non_owner_dm_policy {
+            body["non_owner_dm_policy"] = json!(value);
+        }
         if let Some(value) = self.event_connection_enabled {
             body["event_connection_enabled"] = json!(value);
         }
@@ -293,6 +314,7 @@ fn parse_provider_add_args(name: &str, args: &[String]) -> Result<ProviderAddArg
         enabled: None,
         owner_open_id: None,
         owner_auth_enabled: None,
+        non_owner_dm_policy: None,
         event_connection_enabled: None,
         runner: None,
         mode: None,
@@ -351,6 +373,16 @@ fn parse_provider_add_args(name: &str, args: &[String]) -> Result<ProviderAddArg
                     })?;
                     parsed.owner_auth_enabled = Some(flag);
                 }
+            }
+            "--non-owner-dm-policy" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    return Err(bifrost_core::BifrostError::Config(
+                        "--non-owner-dm-policy requires a value: deny, allow, or create_group"
+                            .to_string(),
+                    ));
+                };
+                parsed.non_owner_dm_policy = Some(parse_non_owner_dm_policy_arg(v)?);
             }
             "--enable-long-connection" => {
                 i += 1;
@@ -447,6 +479,9 @@ fn build_setup_provider_body(
     }
     if let Some(owner_auth_enabled) = args.owner_auth_enabled {
         body["owner_auth_enabled"] = json!(owner_auth_enabled);
+    }
+    if let Some(policy) = args.non_owner_dm_policy.as_deref() {
+        body["non_owner_dm_policy"] = json!(policy);
     }
     if let Some(group_reply_in_thread) = args.group_reply_in_thread {
         body["agent_config"]["group_reply_in_thread"] = json!(group_reply_in_thread);
@@ -870,6 +905,16 @@ fn parse_provider_update_args(args: &[String]) -> Result<Value> {
                     body["owner_auth_enabled"] = json!(flag);
                 }
             }
+            "--non-owner-dm-policy" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    return Err(bifrost_core::BifrostError::Config(
+                        "--non-owner-dm-policy requires a value: deny, allow, or create_group"
+                            .to_string(),
+                    ));
+                };
+                body["non_owner_dm_policy"] = json!(parse_non_owner_dm_policy_arg(v)?);
+            }
             "--mode" => {
                 i += 1;
                 if let Some(v) = args.get(i) {
@@ -942,6 +987,16 @@ fn parse_provider_update_args(args: &[String]) -> Result<Value> {
     Ok(body)
 }
 
+fn parse_non_owner_dm_policy_arg(raw: &str) -> Result<String> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "deny" | "allow" | "create_group" => Ok(normalized),
+        _ => Err(bifrost_core::BifrostError::Config(format!(
+            "invalid --non-owner-dm-policy '{raw}': must be 'deny', 'allow', or 'create_group'"
+        ))),
+    }
+}
+
 fn print_provider_list(resp: &Value) {
     let empty = vec![];
     let providers = resp.as_array().unwrap_or(&empty);
@@ -951,20 +1006,26 @@ fn print_provider_list(resp: &Value) {
     }
 
     println!(
-        "{:<20} {:<10} {:<10} {:<10} {:<15} {}",
+        "{:<20} {:<10} {:<10} {:<14} {:<10} {:<15} {}",
         "ID".bold(),
         "TYPE".bold(),
         "MODE".bold(),
+        "DM_POLICY".bold(),
         "ENABLED".bold(),
         "CONNECTION".bold(),
         "APP_ID".bold()
     );
-    println!("{}", "─".repeat(84));
+    println!("{}", "─".repeat(98));
 
     for p in providers {
         let id = p["id"].as_str().unwrap_or("-");
         let ptype = p["provider_type"].as_str().unwrap_or("-");
         let mode = p["agent_config"]["mode"].as_str().unwrap_or("manager");
+        let dm_policy = if ptype == "feishu" {
+            p["non_owner_dm_policy"].as_str().unwrap_or("deny")
+        } else {
+            "-"
+        };
         let enabled = p["enabled"].as_bool().unwrap_or(false);
         let conn = if p["event_connection_enabled"].as_bool().unwrap_or(false) {
             "long-conn"
@@ -985,9 +1046,46 @@ fn print_provider_list(resp: &Value) {
         };
 
         println!(
-            "{:<20} {:<10} {:<10} {:<10} {:<15} {}",
-            id, ptype, mode, enabled_str, conn, masked_app_id
+            "{:<20} {:<10} {:<10} {:<14} {:<10} {:<15} {}",
+            id, ptype, mode, dm_policy, enabled_str, conn, masked_app_id
         );
+    }
+}
+
+fn print_provider_detail(p: &Value) {
+    let id = p["id"].as_str().unwrap_or("-");
+    let ptype = p["provider_type"].as_str().unwrap_or("-");
+    let display_name = p["display_name"].as_str().unwrap_or("-");
+    let mode = p["agent_config"]["mode"].as_str().unwrap_or("manager");
+    let enabled = p["enabled"].as_bool().unwrap_or(false);
+    let conn = if p["event_connection_enabled"].as_bool().unwrap_or(false) {
+        "long-conn"
+    } else {
+        "webhook"
+    };
+    let owner = p["owner_open_id"].as_str().unwrap_or("-");
+    let owner_auth = p["owner_auth_enabled"].as_bool().unwrap_or(true);
+    let dm_policy = p["non_owner_dm_policy"].as_str().unwrap_or("deny");
+    let app_id = p["app_id"].as_str().unwrap_or("-");
+
+    println!(
+        "{} Provider: {}",
+        "●".bright_cyan(),
+        id.bright_white().bold()
+    );
+    println!("  Display Name:        {}", display_name);
+    println!("  Type:                {}", ptype);
+    println!("  Mode:                {}", mode);
+    println!(
+        "  Enabled:             {}",
+        if enabled { "yes" } else { "no" }
+    );
+    println!("  Connection:          {}", conn);
+    println!("  App ID:              {}", app_id);
+    println!("  Owner Open ID:       {}", owner);
+    if ptype == "feishu" {
+        println!("  Owner Auth Enabled:  {}", owner_auth);
+        println!("  Non-Owner DM Policy: {}", dm_policy);
     }
 }
 
@@ -2600,6 +2698,8 @@ fn print_im_help() {
     println!("    bifrost im provider add feishu-main --type feishu --runner traex");
     println!("    bifrost im provider add weixin-main --type weixin --runner codex");
     println!("    bifrost im provider add feishu-main --type feishu --app-id cli_xxx --secret env:FEISHU_APP_SECRET --owner-open-id ou_xxx --runner 'Claude Code'");
+    println!("    bifrost im provider get feishu-main");
+    println!("    bifrost im provider update feishu-main --non-owner-dm-policy create_group");
     println!("    bifrost im provider capabilities feishu-main --format json-pretty");
     println!("    bifrost im target add oncall --provider feishu-main --receive-id-type chat_id --receive-id oc_xxx");
     println!("    bifrost im send weixin-main --text 'hello owner'");

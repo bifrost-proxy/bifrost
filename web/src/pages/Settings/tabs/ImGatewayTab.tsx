@@ -15,6 +15,7 @@ import {
   Modal,
   Popconfirm,
   QRCode,
+  Radio,
   Select,
   Space,
   Spin,
@@ -417,6 +418,10 @@ function ConnectionsPanel({
   const [externalCliConfig, setExternalCliConfig] =
     useState<ExternalCliGatewayConfig | null>(null);
   const [form] = Form.useForm();
+  const selectedNonOwnerDmPolicy =
+    (Form.useWatch("non_owner_dm_policy", form) as imGatewayApi.NonOwnerDmPolicy | undefined) ||
+    "deny";
+  const watchedOwnerOpenId = Form.useWatch("owner_open_id", form) as string | undefined;
   const selectedProviderType =
     (Form.useWatch("provider_type", form) as string | undefined) ||
     editingProvider?.provider_type ||
@@ -681,6 +686,7 @@ function ConnectionsPanel({
       provider_type: "weixin",
       enabled: true,
       owner_auth_enabled: true,
+      non_owner_dm_policy: "deny",
       event_connection_enabled: true,
       agent_config: {
         mode: "manager",
@@ -704,6 +710,7 @@ function ConnectionsPanel({
     form.setFieldsValue({
       ...provider,
       owner_auth_enabled: imGatewayApi.effectiveOwnerAuthEnabled(provider),
+      non_owner_dm_policy: imGatewayApi.effectiveNonOwnerDmPolicy(provider),
       app_secret: undefined,
       agent_config: {
         mode: imGatewayApi.effectiveProviderMode(provider),
@@ -761,6 +768,7 @@ function ConnectionsPanel({
       provider_type: nextType,
       enabled: true,
       owner_auth_enabled: true,
+      non_owner_dm_policy: "deny",
       event_connection_enabled: true,
       agent_config: {
         group_reply_in_thread: true,
@@ -824,6 +832,7 @@ function ConnectionsPanel({
       form.setFieldsValue({
         ...provider,
         owner_auth_enabled: imGatewayApi.effectiveOwnerAuthEnabled(provider),
+        non_owner_dm_policy: imGatewayApi.effectiveNonOwnerDmPolicy(provider),
         app_secret: undefined,
         agent_config: {
           mode: imGatewayApi.effectiveProviderMode(provider),
@@ -879,6 +888,9 @@ function ConnectionsPanel({
             ...(typeof values.owner_auth_enabled === "boolean"
               ? { owner_auth_enabled: values.owner_auth_enabled }
               : {}),
+            ...(values.non_owner_dm_policy
+              ? { non_owner_dm_policy: values.non_owner_dm_policy }
+              : {}),
             agent_config: values.agent_config,
             ...(editingProvider.provider_type === "feishu" && values.group_thread_auto_follow
               ? { group_thread_auto_follow: values.group_thread_auto_follow }
@@ -901,6 +913,9 @@ function ConnectionsPanel({
             owner_open_id: values.owner_open_id,
             ...(typeof values.owner_auth_enabled === "boolean"
               ? { owner_auth_enabled: values.owner_auth_enabled }
+              : {}),
+            ...(values.non_owner_dm_policy
+              ? { non_owner_dm_policy: values.non_owner_dm_policy }
               : {}),
             agent_config: values.agent_config,
             ...(createdProvider.provider_type === "feishu" && values.group_thread_auto_follow
@@ -1465,6 +1480,47 @@ function ConnectionsPanel({
                                   />
                                 ),
                               },
+                              {
+                                label: t("imGateway.nonOwnerDmPolicy.label"),
+                                value: (
+                                  <Select<imGatewayApi.NonOwnerDmPolicy>
+                                    size="small"
+                                    style={{ minWidth: 168 }}
+                                    value={imGatewayApi.effectiveNonOwnerDmPolicy(p)}
+                                    data-testid={`settings-im-provider-${p.id}-non-owner-dm-policy-select-mobile`}
+                                    options={[
+                                      {
+                                        value: "deny",
+                                        label: t("imGateway.nonOwnerDmPolicy.optionDeny"),
+                                      },
+                                      {
+                                        value: "allow",
+                                        label: t("imGateway.nonOwnerDmPolicy.optionAllow"),
+                                      },
+                                      {
+                                        value: "create_group",
+                                        label: t("imGateway.nonOwnerDmPolicy.optionCreateGroup"),
+                                      },
+                                    ]}
+                                    onChange={(policy) => {
+                                      void imGatewayApi
+                                        .updateProvider(p.id, { non_owner_dm_policy: policy })
+                                        .then(() => {
+                                          message.success(t("imGateway.nonOwnerDmPolicy.updated"));
+                                          onRefresh();
+                                        })
+                                        .catch((err) => {
+                                          message.error(
+                                            normalizeApiErrorMessage(
+                                              err,
+                                              t("imGateway.nonOwnerDmPolicy.updateFailed"),
+                                            ),
+                                          );
+                                        });
+                                    }}
+                                  />
+                                ),
+                              },
                             ]
                           : []),
                       ]}
@@ -1684,6 +1740,47 @@ function ConnectionsPanel({
                                         : t("imGateway.ownerAuth.badgeDisabled")}
                                     </Tag>
                                   </Space>
+                                ),
+                              },
+                              {
+                                label: t("imGateway.nonOwnerDmPolicy.label"),
+                                value: (
+                                  <Select<imGatewayApi.NonOwnerDmPolicy>
+                                    size="small"
+                                    style={{ minWidth: 210 }}
+                                    value={imGatewayApi.effectiveNonOwnerDmPolicy(p)}
+                                    data-testid={`settings-im-provider-${p.id}-non-owner-dm-policy-select`}
+                                    options={[
+                                      {
+                                        value: "deny",
+                                        label: t("imGateway.nonOwnerDmPolicy.optionDeny"),
+                                      },
+                                      {
+                                        value: "allow",
+                                        label: t("imGateway.nonOwnerDmPolicy.optionAllow"),
+                                      },
+                                      {
+                                        value: "create_group",
+                                        label: t("imGateway.nonOwnerDmPolicy.optionCreateGroup"),
+                                      },
+                                    ]}
+                                    onChange={(policy) => {
+                                      void imGatewayApi
+                                        .updateProvider(p.id, { non_owner_dm_policy: policy })
+                                        .then(() => {
+                                          message.success(t("imGateway.nonOwnerDmPolicy.updated"));
+                                          onRefresh();
+                                        })
+                                        .catch((err) => {
+                                          message.error(
+                                            normalizeApiErrorMessage(
+                                              err,
+                                              t("imGateway.nonOwnerDmPolicy.updateFailed"),
+                                            ),
+                                          );
+                                        });
+                                    }}
+                                  />
                                 ),
                               },
                             ]
@@ -2137,6 +2234,71 @@ function ConnectionsPanel({
             >
               <Switch data-testid="settings-im-provider-owner-auth-switch" />
             </Form.Item>
+          )}
+          {selectedProviderType === "feishu" && (
+            <>
+              <Form.Item
+                name="non_owner_dm_policy"
+                label={t("imGateway.nonOwnerDmPolicy.label")}
+                extra={<Text type="secondary">{t("imGateway.nonOwnerDmPolicy.hint")}</Text>}
+              >
+                <Radio.Group data-testid="settings-im-provider-non-owner-dm-policy">
+                  <Space direction="vertical" size={8} style={{ width: "100%" }}>
+                    <Radio
+                      value="deny"
+                      data-testid="settings-im-provider-non-owner-dm-policy-deny"
+                    >
+                      <Space direction="vertical" size={0}>
+                        <Text strong>{t("imGateway.nonOwnerDmPolicy.optionDeny")}</Text>
+                        <Text type="secondary" style={{ fontSize: 12 }}>
+                          {t("imGateway.nonOwnerDmPolicy.optionDenyDesc")}
+                        </Text>
+                      </Space>
+                    </Radio>
+                    <Radio
+                      value="allow"
+                      data-testid="settings-im-provider-non-owner-dm-policy-allow"
+                    >
+                      <Space direction="vertical" size={0}>
+                        <Text strong>{t("imGateway.nonOwnerDmPolicy.optionAllow")}</Text>
+                        <Text type="secondary" style={{ fontSize: 12 }}>
+                          {t("imGateway.nonOwnerDmPolicy.optionAllowDesc")}
+                        </Text>
+                      </Space>
+                    </Radio>
+                    <Radio
+                      value="create_group"
+                      data-testid="settings-im-provider-non-owner-dm-policy-create-group"
+                    >
+                      <Space direction="vertical" size={0}>
+                        <Text strong>{t("imGateway.nonOwnerDmPolicy.optionCreateGroup")}</Text>
+                        <Text type="secondary" style={{ fontSize: 12 }}>
+                          {t("imGateway.nonOwnerDmPolicy.optionCreateGroupDesc")}
+                        </Text>
+                      </Space>
+                    </Radio>
+                  </Space>
+                </Radio.Group>
+              </Form.Item>
+              {selectedNonOwnerDmPolicy === "create_group" && (
+                <Space direction="vertical" size={8} style={{ width: "100%", marginBottom: 14 }}>
+                  <Alert
+                    type="info"
+                    showIcon
+                    data-testid="settings-im-provider-create-group-scope-hint"
+                    message={t("imGateway.nonOwnerDmPolicy.createGroupScopeHint")}
+                  />
+                  {!watchedOwnerOpenId?.trim() && (
+                    <Alert
+                      type="warning"
+                      showIcon
+                      data-testid="settings-im-provider-create-group-missing-owner-warning"
+                      message={t("imGateway.nonOwnerDmPolicy.missingOwnerWarning")}
+                    />
+                  )}
+                </Space>
+              )}
+            </>
           )}
           {editingProvider && (
             <>
