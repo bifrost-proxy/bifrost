@@ -296,6 +296,31 @@ pub(in crate::handlers::im_gateway) fn should_route_to_primary_manager_session(
 ) -> bool {
     provider.is_manager_mode()
         && !crate::im_gateway::owner_auth::is_non_owner_group_event(provider, event)
+        && !crate::im_gateway::owner_auth::is_confirmed_feishu_non_owner_event(provider, event)
+}
+
+/// Store-aware primary Manager routing check. In addition to blocking non-owner
+/// turns, keeps auto-created non-owner DM collaboration groups strictly isolated
+/// from the Owner's private primary Agent Manager session even when the Owner
+/// later follows up inside that group.
+pub(in crate::handlers::im_gateway) fn should_route_to_primary_manager_session_with_store(
+    provider: &ImProviderConfig,
+    event: &ImEvent,
+    store: &ImGroupContextStore,
+) -> bool {
+    if !should_route_to_primary_manager_session(provider, event) {
+        return false;
+    }
+    if provider.provider_type == ImProviderType::Feishu
+        && crate::im_gateway::group_context::is_feishu_group_event(event)
+    {
+        if let Some(chat_id) = event.source.chat_id.as_deref() {
+            if store.is_non_owner_dm_group(&provider.id, chat_id) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Canonical primary Agent Manager session key for `provider`.
@@ -479,7 +504,7 @@ pub(super) fn group_dispatch_session_key_with_store(
     event: &ImEvent,
     store: &ImGroupContextStore,
 ) -> Option<String> {
-    if should_route_to_primary_manager_session(provider, event) {
+    if should_route_to_primary_manager_session_with_store(provider, event, store) {
         return Some(manager_primary_session_key(
             provider,
             event.source.user_id.as_deref(),
@@ -702,14 +727,16 @@ pub(super) async fn prepare_group_worker_anchor_dispatch(
             )
         };
     }
-    let session_key = if should_route_to_primary_manager_session(provider, event) {
-        manager_primary_session_key(provider, event.source.user_id.as_deref())
-    } else if worker_anchor.manager_session_key.contains(":group:") {
-        worker_anchor.manager_session_key.clone()
-    } else {
-        group_dispatch_session_key_with_store(provider, event, group_context_store)
-            .unwrap_or_else(|| session_key_for_provider_event(provider, event))
-    };
+    let session_key =
+        if should_route_to_primary_manager_session_with_store(provider, event, group_context_store)
+        {
+            manager_primary_session_key(provider, event.source.user_id.as_deref())
+        } else if worker_anchor.manager_session_key.contains(":group:") {
+            worker_anchor.manager_session_key.clone()
+        } else {
+            group_dispatch_session_key_with_store(provider, event, group_context_store)
+                .unwrap_or_else(|| session_key_for_provider_event(provider, event))
+        };
     GroupInboundDispatch::Dispatch(Box::new(PreparedInboundDispatch {
         message_text: rendered_text,
         session_key,
@@ -1067,6 +1094,12 @@ pub(super) async fn run_event_loop_with_options(
 
     let mut dedup = EventDedup::new();
     let mut session_mailboxes = SessionMailboxRegistry::new();
+    let non_owner_dm_locks = options
+        .manager_context
+        .as_ref()
+        .and_then(|mctx| mctx.service.as_ref())
+        .map(|svc| Arc::clone(&svc.non_owner_dm_locks))
+        .unwrap_or_else(|| Arc::new(NonOwnerDmLocks::default()));
     let mut thread_debouncer = super::thread_auto_follow::ThreadAutoFollowDebouncer::new();
     let triage_evaluator: Arc<dyn super::thread_auto_follow::ThreadTriageEvaluator> = options
         .thread_triage_evaluator
@@ -1270,6 +1303,15 @@ pub(super) async fn run_event_loop_with_options(
         }
 
         if event.event_type == crate::im_gateway::feishu_group_permission::BOT_JOINED_EVENT_TYPE {
+            if event
+                .source
+                .chat_id
+                .as_deref()
+                .is_some_and(|cid| group_context_store.is_non_owner_dm_group(&provider.id, cid))
+            {
+                pending_completion.complete();
+                continue;
+            }
             let outcome = handle_feishu_group_permission_check_detailed(
                 &client,
                 &provider,
@@ -1312,6 +1354,15 @@ pub(super) async fn run_event_loop_with_options(
         }
 
         if event.event_type == crate::im_gateway::feishu::GROUP_MEMBER_ADDED_EVENT_TYPE {
+            if event
+                .source
+                .chat_id
+                .as_deref()
+                .is_some_and(|cid| group_context_store.is_non_owner_dm_group(&provider.id, cid))
+            {
+                pending_completion.complete();
+                continue;
+            }
             feishu_ux::handle_feishu_group_member_added_event(
                 &client,
                 &provider,
@@ -1424,6 +1475,33 @@ pub(super) async fn run_event_loop_with_options(
                 &message_log_store,
             )
             .await;
+            pending_completion.complete();
+            continue;
+        }
+
+        // Enforce Feishu non-owner P2P DM policy BEFORE command handlers and
+        // mailbox dispatch so denied or fail-closed messages never touch Owner's
+        // session, and `create_group` rewrites the event into its isolated group.
+        let latest_provider_for_dm = provider_store
+            .get(&event.provider_id)
+            .unwrap_or_else(|| provider.clone());
+        let dm_policy_outcome = handle_non_owner_dm_policy(
+            &NonOwnerDmRoutingContext {
+                client: &client,
+                provider: &latest_provider_for_dm,
+                group_context_store: &group_context_store,
+                feishu_group_permission_store: &feishu_group_permission_store,
+                message_log_store: &message_log_store,
+                locks: &non_owner_dm_locks,
+                burst_reuse_window_ms: AUTO_GROUP_BURST_REUSE_WINDOW_MS,
+            },
+            &mut event,
+        )
+        .await;
+        if dm_policy_outcome == NonOwnerDmOutcome::Blocked {
+            if !dedup_key.is_empty() {
+                dedup.record(&dedup_key);
+            }
             pending_completion.complete();
             continue;
         }
@@ -1719,8 +1797,12 @@ pub(super) async fn run_event_loop_with_options(
         } else {
             None
         };
-        let mailbox_session_key = if should_route_to_primary_manager_session(&provider, &event) {
-            manager_primary_session_key(&provider, event.source.user_id.as_deref())
+        let mailbox_session_key = if should_route_to_primary_manager_session_with_store(
+            &latest_provider_for_dm,
+            &event,
+            &group_context_store,
+        ) {
+            manager_primary_session_key(&latest_provider_for_dm, event.source.user_id.as_deref())
         } else {
             matched_worker_anchor
                 .as_ref()
@@ -1848,12 +1930,16 @@ pub(super) async fn run_event_loop_with_options(
             dedup.record(&dedup_key);
         }
 
-        // Feishu bots use owner_open_id as a safety boundary. Weixin ClawBot is
-        // an inbound IM channel, so owner_open_id only records the login user
-        // and must not filter inbound messages.
         let is_group_event = crate::im_gateway::group_context::is_feishu_group_event(&event);
         let is_doc_comment_event = is_feishu_doc_comment_event(&event);
-        if is_group_event {
+        let is_auto_dm_group_event = is_non_owner_dm_auto_group_event(&event);
+        if is_group_event
+            && !event
+                .source
+                .chat_id
+                .as_deref()
+                .is_some_and(|cid| group_context_store.is_non_owner_dm_group(&provider.id, cid))
+        {
             handle_feishu_group_permission_check(
                 &client,
                 &provider,
@@ -1864,56 +1950,9 @@ pub(super) async fn run_event_loop_with_options(
             )
             .await;
         }
-        if provider.provider_type == crate::im_gateway::types::ImProviderType::Feishu
-            && !is_group_event
-            && !is_doc_comment_event
-        {
-            let latest_provider = provider_store
-                .get(&event.provider_id)
-                .unwrap_or_else(|| provider.clone());
-            if latest_provider.owner_auth_enabled {
-                if let Some(owner_id) = latest_provider
-                    .owner_open_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                {
-                    let sender_id = event.source.user_id.as_deref().map(str::trim).unwrap_or("");
-                    if sender_id != owner_id {
-                        info!(
-                            provider_id = %event.provider_id,
-                            event_id = %event.event_id,
-                            sender_open_id = %sender_id,
-                            owner_open_id = %owner_id,
-                            "rejecting message from non-owner user"
-                        );
-                        let log = ImMessageLog {
-                            id: uuid_short(),
-                            provider_id: event.provider_id.clone(),
-                            direction: MessageDirection::Inbound,
-                            status: MessageStatus::Rejected,
-                            timestamp: now_ms(),
-                            target_id: None,
-                            target_name: None,
-                            message_id: event.source.message_id.clone(),
-                            msg_type: event.message.as_ref().and_then(|m| m.raw_type.clone()),
-                            content_preview: event.message.as_ref().map(inbound_message_preview),
-                            content: event.message.as_ref().map(|message| message.text.clone()),
-                            trigger: Some("websocket".to_string()),
-                            error: Some(format!("rejected: sender {} is not owner", sender_id)),
-                            sender_open_id: Some(sender_id.to_string()),
-                            event_id: Some(event.event_id.clone()),
-                            reaction_added: None,
-                        };
-                        let _ = message_log_store.add(log);
-                        pending_completion.complete();
-                        continue;
-                    }
-                }
-            }
+        if !is_auto_dm_group_event {
+            expand_inbound(&client, &provider, &mut event).await;
         }
-
-        expand_inbound(&client, &provider, &mut event).await;
         info!(
             provider_id = %event.provider_id,
             event_id = %event.event_id,
@@ -1939,6 +1978,15 @@ pub(super) async fn run_event_loop_with_options(
                     continue;
                 }
             }
+        } else if is_group_event && is_auto_dm_group_event {
+            if let Err(error) = event_store.add(event.clone()) {
+                error!(error = %error, "failed to store auto-group routed non-owner DM event");
+            }
+            prepare_auto_group_inbound_dispatch(
+                &latest_provider_for_dm,
+                &event,
+                &group_context_store,
+            )
         } else if is_group_event {
             // Priority check: when a user replies or starts a thread under a Manager Worker's
             // Feishu progress card in a group, route to the Manager session with Priority Worker
@@ -3310,7 +3358,8 @@ pub(super) async fn prepare_group_inbound_dispatch(
                     rendered
                 }
             };
-            let route_to_manager = should_route_to_primary_manager_session(provider, event);
+            let route_to_manager =
+                should_route_to_primary_manager_session_with_store(provider, event, store);
             let dispatch_session_key = if route_to_manager {
                 manager_primary_session_key(provider, event.source.user_id.as_deref())
             } else {
@@ -3341,19 +3390,20 @@ pub(super) async fn prepare_group_inbound_dispatch(
             .filter(|anchor| anchor.chat_id == chat_id && anchor.is_derivable());
         if let Some((command, reset_context)) = topic_command {
             store.record_event(event, "event")?;
-            let command_session_key = if should_route_to_primary_manager_session(provider, event) {
-                manager_primary_session_key(provider, event.source.user_id.as_deref())
-            } else {
-                anchor
-                    .as_ref()
-                    .map(|anchor| anchor.source_session_key.clone())
-                    .unwrap_or_else(|| {
-                        crate::im_gateway::group_context::build_group_session_key(
-                            &event.provider_id,
-                            chat_id,
-                        )
-                    })
-            };
+            let command_session_key =
+                if should_route_to_primary_manager_session_with_store(provider, event, store) {
+                    manager_primary_session_key(provider, event.source.user_id.as_deref())
+                } else {
+                    anchor
+                        .as_ref()
+                        .map(|anchor| anchor.source_session_key.clone())
+                        .unwrap_or_else(|| {
+                            crate::im_gateway::group_context::build_group_session_key(
+                                &event.provider_id,
+                                chat_id,
+                            )
+                        })
+                };
             return Ok(GroupInboundDispatch::Dispatch(Box::new(
                 PreparedInboundDispatch {
                     message_text: command,
@@ -3510,7 +3560,8 @@ pub(super) async fn prepare_group_inbound_dispatch(
         )?;
         let (referenced_images, referenced_files, attachment_notices) =
             hydrate_quote(client, provider, resources, &mut message_text).await;
-        let route_to_manager = should_route_to_primary_manager_session(provider, event);
+        let route_to_manager =
+            should_route_to_primary_manager_session_with_store(provider, event, store);
         let dispatch_session_key = if route_to_manager {
             manager_primary_session_key(provider, event.source.user_id.as_deref())
         } else {
@@ -3659,7 +3710,9 @@ pub(super) async fn prepare_group_inbound_dispatch(
         } => Ok(GroupInboundDispatch::Dispatch(Box::new(
             PreparedInboundDispatch {
                 message_text: command,
-                session_key: if should_route_to_primary_manager_session(provider, event) {
+                session_key: if should_route_to_primary_manager_session_with_store(
+                    provider, event, store,
+                ) {
                     manager_primary_session_key(provider, event.source.user_id.as_deref())
                 } else {
                     crate::im_gateway::group_context::build_group_session_key(
@@ -3701,7 +3754,8 @@ pub(super) async fn prepare_group_inbound_dispatch(
                 .ok_or_else(|| "group event is missing message_id".to_string())?;
             let resources =
                 store.referenced_attachments_for_trigger(&event.provider_id, trigger_message_id)?;
-            let route_to_manager = should_route_to_primary_manager_session(provider, event);
+            let route_to_manager =
+                should_route_to_primary_manager_session_with_store(provider, event, store);
             let turn_session_key_override = if route_to_manager {
                 Some(manager_primary_session_key(
                     provider,
@@ -3761,6 +3815,8 @@ pub(super) async fn prepare_group_inbound_dispatch(
 pub(super) use external_runner::should_inject_manager_runtime_context;
 mod external_runner;
 use external_runner::*;
+mod non_owner_dm;
+pub(super) use non_owner_dm::*;
 mod session_dispatch;
 #[allow(unused_imports)]
 pub(super) use external_runner::{

@@ -151,6 +151,20 @@ impl ImProviderClient {
         }
     }
 
+    pub(super) async fn create_feishu_chat(
+        &self,
+        config: &ImProviderConfig,
+        request: &crate::im_gateway::feishu::FeishuCreateChatRequest,
+    ) -> bifrost_core::Result<crate::im_gateway::feishu::FeishuCreatedChat> {
+        match self {
+            Self::Feishu(provider) => provider.create_chat(config, request).await,
+            Self::Weixin(_) => Err(bifrost_core::BifrostError::Config(
+                "create_chat is only supported by Feishu providers".to_string(),
+            )),
+            Self::Unsupported(provider_type) => Self::unsupported(*provider_type),
+        }
+    }
+
     pub(super) fn feishu(&self) -> Option<Arc<crate::im_gateway::feishu::FeishuProvider>> {
         match self {
             Self::Feishu(provider) => Some(provider.clone()),
@@ -539,6 +553,7 @@ pub struct ImGatewayService {
     pub(super) mock_event_sinks: Arc<RwLock<HashMap<String, mpsc::UnboundedSender<ImEvent>>>>,
     pub(super) weixin_login_pending: Arc<RwLock<HashMap<String, PendingWeixinLogin>>>,
     pub(super) feishu_setup_pending: Arc<RwLock<HashMap<String, PendingFeishuSetup>>>,
+    pub(super) non_owner_dm_locks: Arc<super::event_loop::NonOwnerDmLocks>,
 }
 
 impl ImGatewayService {
@@ -620,6 +635,7 @@ impl ImGatewayService {
             mock_event_sinks: Arc::new(RwLock::new(HashMap::new())),
             weixin_login_pending: Arc::new(RwLock::new(HashMap::new())),
             feishu_setup_pending: Arc::new(RwLock::new(load_pending_feishu_setups(data_dir))),
+            non_owner_dm_locks: Arc::new(super::event_loop::NonOwnerDmLocks::default()),
         }
     }
 
@@ -1202,6 +1218,7 @@ mod provider_event_connection_tests {
             secret_ref: Some("secret".to_string()),
             owner_open_id: None,
             owner_auth_enabled: true,
+            non_owner_dm_policy: Default::default(),
             event_connection_enabled: true,
             event_types: vec!["message.receive".to_string()],
             agent_config: None,

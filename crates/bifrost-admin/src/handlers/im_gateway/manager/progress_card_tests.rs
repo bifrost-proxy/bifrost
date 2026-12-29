@@ -249,6 +249,7 @@ fn add_feishu_provider(service: &ImGatewayService, id: &str, base_url: &str) -> 
         secret_ref: Some("sec_test_rollover".to_string()),
         owner_open_id: Some("ou_owner".to_string()),
         owner_auth_enabled: true,
+        non_owner_dm_policy: Default::default(),
         event_connection_enabled: false,
         event_types: Vec::new(),
         agent_config: Some(ImProviderAgentConfig {

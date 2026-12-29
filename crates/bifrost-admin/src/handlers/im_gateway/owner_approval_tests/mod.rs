@@ -166,7 +166,9 @@ async fn start_mock_feishu_server(state: Arc<Mutex<MockFeishuServerState>>) -> S
     format!("http://127.0.0.1:{}", addr.port())
 }
 
-async fn start_im_gateway_test_server(service: SharedImGatewayService) -> String {
+pub(in crate::handlers::im_gateway) async fn start_im_gateway_test_server(
+    service: SharedImGatewayService,
+) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
     tokio::spawn(async move {
@@ -216,6 +218,7 @@ fn mock_feishu_provider(
         secret_ref: Some("test_app_secret".to_string()),
         owner_open_id: owner_open_id.map(str::to_string),
         owner_auth_enabled: enabled,
+        non_owner_dm_policy: Default::default(),
         event_connection_enabled: true,
         event_types: vec!["message.receive".to_string()],
         agent_config: None,

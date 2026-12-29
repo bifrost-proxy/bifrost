@@ -2482,3 +2482,152 @@ fn im_send_sanitizes_disallowed_c0_control_chars_and_preserves_whitespace_utf8_m
     let body = build_send_body("feishu-main", &parsed, parts).expect("build send body");
     assert_eq!(body["follow_ups"], json!(["追问建议"]));
 }
+
+#[test]
+fn provider_cli_parses_and_validates_non_owner_dm_policy_and_prints_detail() {
+    let added = parse_provider_add_args(
+        "feishu-dm",
+        &[
+            "--type".into(),
+            "feishu".into(),
+            "--app-id".into(),
+            "cli_dm".into(),
+            "--secret".into(),
+            "sec_dm".into(),
+            "--owner-open-id".into(),
+            "ou_owner".into(),
+            "--non-owner-dm-policy".into(),
+            "create_group".into(),
+        ],
+    )
+    .expect("parse add with non-owner-dm-policy");
+    assert_eq!(added.non_owner_dm_policy.as_deref(), Some("create_group"));
+    let setup_body = build_setup_provider_body(&added, "feishu", "codex");
+    assert_eq!(setup_body["non_owner_dm_policy"], json!("create_group"));
+    let create_body = added.into_create_body();
+    assert_eq!(create_body["non_owner_dm_policy"], json!("create_group"));
+
+    for valid in ["deny", "ALLOW", "Create_Group"] {
+        let updated = parse_provider_update_args(&["--non-owner-dm-policy".into(), valid.into()])
+            .expect("parse valid update policy");
+        assert_eq!(
+            updated["non_owner_dm_policy"],
+            json!(valid.to_ascii_lowercase())
+        );
+    }
+
+    assert!(
+        parse_provider_add_args("bad", &["--non-owner-dm-policy".into(), "bogus".into()],).is_err()
+    );
+    assert!(parse_provider_add_args("bad", &["--non-owner-dm-policy".into()]).is_err());
+    assert!(
+        parse_provider_update_args(&["--non-owner-dm-policy".into(), "unknown".into(),]).is_err()
+    );
+    assert!(parse_provider_update_args(&["--non-owner-dm-policy".into()]).is_err());
+
+    assert!(help::is_im_context_help_request(&[
+        "provider".into(),
+        "get".into(),
+        "--help".into(),
+    ]));
+    assert!(!help::is_im_context_help_request(&[
+        "provider".into(),
+        "update".into(),
+        "feishu-main".into(),
+        "--non-owner-dm-policy".into(),
+        "deny".into(),
+    ]));
+
+    print_provider_detail(&json!({
+        "id": "feishu-main",
+        "provider_type": "feishu",
+        "display_name": "Feishu Main",
+        "enabled": true,
+        "event_connection_enabled": true,
+        "app_id": "cli_test123456",
+        "owner_open_id": "ou_owner",
+        "owner_auth_enabled": true,
+        "non_owner_dm_policy": "create_group",
+        "agent_config": { "mode": "manager" }
+    }));
+}
+
+#[test]
+fn provider_get_list_json_and_scopes_warning_roundtrip_over_http() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock admin");
+    let port = listener.local_addr().unwrap().port();
+    let handle = std::thread::spawn(move || {
+        for _ in 0..5 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let path = req
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("/");
+            let body = if path.ends_with("/providers/feishu-main/scopes") {
+                json!({
+                    "status": "success",
+                    "provider_id": "feishu-main",
+                    "app_id": "cli_mock",
+                    "non_owner_dm_policy": "create_group",
+                    "create_group_scope_required": true,
+                    "create_group_scope_granted": false,
+                    "granted": [{"scope_name": "im:message"}],
+                    "ungranted": [{"scope_name": "im:chat:create"}]
+                })
+            } else if path.ends_with("/providers/feishu-main") {
+                json!({
+                    "id": "feishu-main",
+                    "provider_type": "feishu",
+                    "display_name": "Feishu Main",
+                    "enabled": true,
+                    "event_connection_enabled": true,
+                    "app_id": "cli_mock",
+                    "owner_open_id": "ou_owner",
+                    "owner_auth_enabled": true,
+                    "non_owner_dm_policy": "create_group",
+                    "agent_config": { "mode": "manager" }
+                })
+            } else {
+                json!([{
+                    "id": "feishu-main",
+                    "provider_type": "feishu",
+                    "display_name": "Feishu Main",
+                    "enabled": true,
+                    "event_connection_enabled": true,
+                    "app_id": "cli_mock",
+                    "owner_open_id": "ou_owner",
+                    "non_owner_dm_policy": "deny",
+                    "agent_config": { "mode": "manager" }
+                }])
+            };
+            let payload = body.to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    handle_im_provider("127.0.0.1", port, &["list".into(), "--json".into()]).unwrap();
+    handle_im_provider("127.0.0.1", port, &["get".into(), "feishu-main".into()]).unwrap();
+    handle_im_provider(
+        "127.0.0.1",
+        port,
+        &["get".into(), "feishu-main".into(), "--json".into()],
+    )
+    .unwrap();
+    handle_im_provider("127.0.0.1", port, &["scopes".into(), "feishu-main".into()]).unwrap();
+    assert!(handle_im_provider("127.0.0.1", port, &["get".into()]).is_err());
+    let _ = handle_im_provider("127.0.0.1", port, &["list".into()]);
+    handle.join().unwrap();
+}

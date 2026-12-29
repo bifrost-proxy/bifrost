@@ -24,7 +24,10 @@ pub owner_auth_enabled: bool, // defaults to true
 - **Default (`true`)**: Applies automatically to both newly created providers and existing configs deserialized from disk without the field.
 - **Disabled (`false`)**: Explicitly turns off Owner authorization gating for that provider.
 - **Enabled (`true`)**:
-  - **P2P boundary**: Preserves strict P2P non-owner rejection when `owner_open_id` is configured.
+  - **P2P boundary (`non_owner_dm_policy`)**: Controlled explicitly by `ImProviderConfig::non_owner_dm_policy` (defaults to `deny` for new and legacy configs, editable via Admin API, CLI `--non-owner-dm-policy`, and Web UI):
+    - `deny` (default): Rejects confirmed non-owner Feishu P2P DMs with a polite Chinese reply without invoking any Agent/Worker or touching the primary session (unbound first-time setup where `owner_open_id` is `None` remains unblocked).
+    - `allow`: Allows non-owner Feishu P2P DMs in an isolated per-sender session (`im:{provider_id}:{sender_open_id}`), never routing into the Owner's primary Manager session, while preserving `CallerRole::NonOwner` and runtime Owner approval gating.
+    - `create_group`: Fails closed if `owner_open_id` is missing or Feishu `POST /open-apis/im/v1/chats` fails (requires `im:chat:create` or `im:chat`). On success, creates an isolated private group with Owner + bot + requester (with per-sender async lock + short-window burst dedup), persists the group in `im_feishu_non_owner_dm_groups` so both non-owner and Owner messages in that group stay isolated from Owner's private Manager session, auto-allows the group in `feishu_group_permission`, posts an opening handoff card and P2P guidance notice, and immediately starts the task inside the new group without requiring a manual `@bot` mention.
   - **Group / Thread / Doc Comment boundary**: Authoritatively computes `CallerRole` in Rust on every inbound turn by comparing `event.source.user_id` against `provider.owner_open_id`:
     - `CallerRole::Owner` when `sender_open_id == owner_open_id`.
     - `CallerRole::NonOwner` otherwise.

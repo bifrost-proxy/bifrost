@@ -386,6 +386,7 @@ mod tests {
             secret_ref: Some("env:NEVER_RENDER_THIS_SECRET".to_string()),
             owner_open_id: Some("owner-open-id".to_string()),
             owner_auth_enabled: true,
+            non_owner_dm_policy: Default::default(),
             event_connection_enabled: false,
             event_types: Vec::new(),
             agent_config: None,

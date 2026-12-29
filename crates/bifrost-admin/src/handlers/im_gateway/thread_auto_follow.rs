@@ -506,8 +506,11 @@ pub(super) fn evaluate_l0_auto_follow(
             }
         });
 
-    let session_key = if super::event_loop::should_route_to_primary_manager_session(provider, event)
-    {
+    let session_key = if super::event_loop::should_route_to_primary_manager_session_with_store(
+        provider,
+        event,
+        group_context_store,
+    ) {
         super::event_loop::manager_primary_session_key(provider, event.source.user_id.as_deref())
     } else {
         binding.derived_session_key

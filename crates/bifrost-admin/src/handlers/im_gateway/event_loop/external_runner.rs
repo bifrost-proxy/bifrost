@@ -1197,6 +1197,27 @@ pub(in crate::handlers::im_gateway) fn should_inject_manager_runtime_context(
 ) -> bool {
     provider.is_manager_mode()
         && !crate::im_gateway::owner_auth::is_non_owner_group_event(provider, event)
+        && !crate::im_gateway::owner_auth::is_confirmed_feishu_non_owner_event(provider, event)
+}
+
+pub(in crate::handlers::im_gateway) fn should_inject_manager_runtime_context_with_store(
+    provider: &ImProviderConfig,
+    event: &ImEvent,
+    store: &ImGroupContextStore,
+) -> bool {
+    if !should_inject_manager_runtime_context(provider, event) {
+        return false;
+    }
+    if provider.provider_type == ImProviderType::Feishu
+        && crate::im_gateway::group_context::is_feishu_group_event(event)
+    {
+        if let Some(chat_id) = event.source.chat_id.as_deref() {
+            if store.is_non_owner_dm_group(&provider.id, chat_id) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 pub(super) fn is_im_progress_card_external_adapter(adapter: &str) -> bool {
@@ -1951,8 +1972,11 @@ pub(super) async fn run_external_cli_agent_chat(
         );
         let default_target_work_dir =
             effective_agent_work_dir_for_provider(&ctx.agent_config_store.load(), ctx.provider);
-        let allow_manager_context =
-            should_inject_manager_runtime_context(ctx.provider, &current_event);
+        let allow_manager_context = should_inject_manager_runtime_context_with_store(
+            ctx.provider,
+            &current_event,
+            ctx.group_context_store,
+        );
         let manager_runtime_block = if allow_manager_context {
             ctx.manager_context.and_then(|mctx| {
                 let current_group_chat_id =

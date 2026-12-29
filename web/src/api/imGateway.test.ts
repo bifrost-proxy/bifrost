@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   effectiveGroupReplyInThread,
   effectiveGroupThreadAutoFollow,
+  effectiveNonOwnerDmPolicy,
   effectiveOwnerAuthEnabled,
   effectiveProviderMode,
   selectableRunnerIds,
@@ -87,5 +88,18 @@ describe("effectiveGroupThreadAutoFollow", () => {
       idle_ttl_hours: 1,
       allow_non_owner_worker_relay: true,
     });
+  });
+});
+
+
+describe("effectiveNonOwnerDmPolicy", () => {
+  it("defaults to deny and honors explicit policy values", () => {
+    expect(effectiveNonOwnerDmPolicy(undefined)).toBe("deny");
+    expect(effectiveNonOwnerDmPolicy({})).toBe("deny");
+    expect(effectiveNonOwnerDmPolicy({ non_owner_dm_policy: "deny" })).toBe("deny");
+    expect(effectiveNonOwnerDmPolicy({ non_owner_dm_policy: "allow" })).toBe("allow");
+    expect(effectiveNonOwnerDmPolicy({ non_owner_dm_policy: "create_group" })).toBe(
+      "create_group",
+    );
   });
 });

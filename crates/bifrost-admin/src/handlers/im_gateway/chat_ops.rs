@@ -145,15 +145,25 @@ pub(super) async fn handle_provider_scopes(
     };
     let feishu = service.connection_manager.feishu_provider().clone();
     match feishu.list_application_scopes(&provider).await {
-        Ok(scopes) => json_response(&serde_json::json!({
-            "status": "success",
-            "provider_id": provider.id,
-            "app_id": provider.app_id,
-            "granted_count": scopes.granted.len(),
-            "ungranted_count": scopes.ungranted.len(),
-            "granted": scopes.granted,
-            "ungranted": scopes.ungranted,
-        })),
+        Ok(scopes) => {
+            let dm_policy = provider.effective_non_owner_dm_policy();
+            let create_group_scope_required =
+                dm_policy == crate::im_gateway::types::NonOwnerDmPolicy::CreateGroup;
+            let create_group_scope_granted = scopes.has_chat_create_scope();
+            json_response(&serde_json::json!({
+                "status": "success",
+                "provider_id": provider.id,
+                "app_id": provider.app_id,
+                "non_owner_dm_policy": dm_policy,
+                "create_group_scope_required": create_group_scope_required,
+                "create_group_scope_granted": create_group_scope_granted,
+                "required_create_group_scopes": crate::im_gateway::feishu::REQUIRED_CHAT_CREATE_SCOPES,
+                "granted_count": scopes.granted.len(),
+                "ungranted_count": scopes.ungranted.len(),
+                "granted": scopes.granted,
+                "ungranted": scopes.ungranted,
+            }))
+        }
         Err(error) => map_bifrost_error(error),
     }
 }

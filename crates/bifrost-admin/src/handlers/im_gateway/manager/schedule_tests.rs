@@ -187,6 +187,7 @@ fn make_feishu_provider(id: &str, base_url: &str, mode: ImProviderAgentMode) -> 
         secret_ref: Some("secret-test".to_string()),
         owner_open_id: Some("ou_owner_sched".to_string()),
         owner_auth_enabled: true,
+        non_owner_dm_policy: Default::default(),
         event_connection_enabled: false,
         event_types: Vec::new(),
         agent_config: Some(ImProviderAgentConfig {
@@ -2117,6 +2118,7 @@ sys.stdout.buffer.write((json.dumps({"type": "assistant_final", "content": "ok"}
         secret_ref: None,
         owner_open_id: Some("owner-1".to_string()),
         owner_auth_enabled: true,
+        non_owner_dm_policy: Default::default(),
         event_connection_enabled: false,
         event_types: Vec::new(),
         agent_config: None,
