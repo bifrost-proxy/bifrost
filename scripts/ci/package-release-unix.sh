@@ -13,6 +13,11 @@ cp "target/${TARGET}/release/bifrost" "${STAGE}/${ARCHIVE_NAME}/"
 strip "${STAGE}/${ARCHIVE_NAME}/bifrost" 2>/dev/null || true
 cp README.md "${STAGE}/${ARCHIVE_NAME}/" 2>/dev/null || true
 cp LICENSE "${STAGE}/${ARCHIVE_NAME}/" 2>/dev/null || true
+case "$TARGET" in
+  *-apple-darwin) launcher=Bifrost-VPN.command ;;
+  *) launcher=Bifrost-VPN.sh ;;
+esac
+install -m 755 scripts/vpn/open.sh "${STAGE}/${ARCHIVE_NAME}/$launcher"
 cd "${OUTPUT}"
 tar -czf "${ARCHIVE_NAME}.tar.gz" -C "${STAGE}" "${ARCHIVE_NAME}" &
 pid_gz=$!

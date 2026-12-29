@@ -1,4 +1,8 @@
+mod cli;
+#[cfg(test)]
+mod cli_tests;
 use super::*;
+pub(crate) use cli::cli;
 use serde_json::{json, Value};
 use std::{io::Write, rc::Rc};
 use tokio::task::JoinHandle;
@@ -14,13 +18,20 @@ struct Selection {
     listen_tcp: Vec<u16>,
     listen_udp: Vec<u16>,
 }
+fn default_mode(dir: &Path, name: &str) -> io::Result<&'static str> {
+    Ok(if profile::load(dir, name)?.keys.is_some() {
+        "private"
+    } else {
+        "profile"
+    })
+}
 impl Selection {
     fn command(&self, dir: &Path) -> io::Result<Command> {
         let p = profile::load(dir, &self.profile)?;
-        if !matches!(&*self.mode, "global" | "private" | "smart" | "profile")
+        if (self.mode != "smart" && !self.direct.is_empty())
+            || !matches!(&*self.mode, "global" | "private" | "smart" | "profile")
             || (self.mode != "private" && p.gateway.is_none())
             || (self.mode == "private" && p.keys.is_none())
-            || (self.mode != "smart" && !self.direct.is_empty())
             || self.direct.len() > 128
             || self.listen_tcp.len() + self.listen_udp.len() > 128
             || self
@@ -53,8 +64,33 @@ impl Selection {
         })
     }
 }
+fn options_path(dir: &Path, name: &str) -> io::Result<PathBuf> {
+    Ok(profile::path(dir, name)?.with_extension("settings.json"))
+}
+
+fn saved_options(dir: &Path, name: &str) -> io::Result<Option<Selection>> {
+    let file = options_path(dir, name)?;
+    if !file.try_exists()? {
+        return Ok(None);
+    }
+    let settings: Selection = serde_json::from_slice(&profile::bytes(&file)?)?;
+    if settings.profile != name {
+        return Err(invalid("Mismatched saved profile"));
+    }
+    Ok(Some(settings))
+}
+
+fn write_settings(dir: &Path, dest: PathBuf, config: &Selection) -> io::Result<()> {
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    temp.write_all(&serde_json::to_vec(config)?)?;
+    temp.as_file().sync_all()?;
+    temp.persist(dest).map_err(|e| e.error)?;
+    Ok(())
+}
+
 fn profiles(dir: &Path) -> io::Result<Vec<Value>> {
     let mut list = Vec::new();
+    let current = read_selection(dir)?;
     for file in fs::read_dir(dir)? {
         let file = file?;
         let file_name = file.file_name();
@@ -65,7 +101,11 @@ fn profiles(dir: &Path) -> io::Result<Vec<Value>> {
         {
             if file.file_type()?.is_file() {
                 if let Ok(p) = profile::load(dir, name) {
-                    list.push(json!({"name":name,"ip":p.ip,"protocol":p.gateway.as_ref().map(|g|g.protocol.name()),"private":p.keys.is_some(),"detour":p.detour}));
+                    let settings = match current.as_ref().filter(|c| c.profile == name) {
+                        Some(c) => Some(c.clone()),
+                        None => saved_options(dir, name)?,
+                    };
+                    list.push(json!({"name":name,"settings":settings,"ip":p.ip,"protocol":p.gateway.as_ref().map(|g|g.protocol.name()),"private":p.keys.is_some(),"detour":p.detour}));
                 }
             }
         }
@@ -131,24 +171,55 @@ impl Manager {
                     None
                 };
                 return Ok(
-                    json!({"profiles":profiles(dir)?,"selection":self.selected,"running":self.running.is_some(),"status":status,"error":self.failure,"system":self.system}),
+                    json!({"manager_online":true,"profiles":profiles(dir)?,"selection":self.selected,"running":self.running.is_some(),"status":status,"error":self.failure,"system":self.system}),
                 );
             }
-            "/save" | "/connect" => {
-                if self.running.is_some() {
+            "/save" | "/connect" | "/start" | "/switch" => {
+                if self.running.is_some() && path != "/switch" {
                     return Err(invalid("Disconnect before editing"));
                 }
-                let config: Selection = serde_json::from_slice(data)?;
+                let config: Selection = if matches!(path, "/start" | "/switch") {
+                    let requested: Option<String> = serde_json::from_slice(data)?;
+                    match requested {
+                        Some(name) if self.selected.as_ref().is_none_or(|c| c.profile != name) => {
+                            match saved_options(dir, &name)? {
+                                Some(saved) => saved,
+                                None => Selection {
+                                    mode: default_mode(dir, &name)?.into(),
+                                    profile: name,
+                                    ..Default::default()
+                                },
+                            }
+                        }
+                        _ => self
+                            .selected
+                            .clone()
+                            .ok_or_else(|| invalid("No saved profile"))?,
+                    }
+                } else {
+                    serde_json::from_slice(data)?
+                };
                 config.command(dir)?;
-                let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-                temp.write_all(&serde_json::to_vec(&config)?)?;
-                temp.as_file().sync_all()?;
-                temp.persist(dir.join("connection.json"))
-                    .map_err(|e| e.error)?;
+                // connection.json is the only startup selection. Remember the previous
+                // profile's routing and inbound restrictions independently on switch.
+                if let Some(old) = self
+                    .selected
+                    .as_ref()
+                    .filter(|c| c.profile != config.profile)
+                {
+                    write_settings(dir, options_path(dir, &old.profile)?, old)?;
+                }
+                write_settings(dir, dir.join("connection.json"), &config)?;
                 self.selected = Some(config.clone());
-                if path == "/connect" {
+                if path == "/switch" {
+                    self.stop().await;
+                }
+                if path != "/save" {
                     self.start(&config)?
                 }
+            }
+            "/setup" if !self.system && self.running.is_none() && data.is_empty() => {
+                startup::open().await?;
             }
             "/disconnect" => self.stop().await,
             "/reconnect" => {
@@ -169,6 +240,13 @@ impl Manager {
                 let dest = profile::path(dir, name)?;
                 if self.running.is_some() {
                     return Err(invalid("Disconnect first"));
+                }
+                if !dest.is_file() {
+                    return Err(invalid("Missing profile"));
+                }
+                let saved = options_path(dir, name)?;
+                if saved.try_exists()? {
+                    fs::remove_file(saved)?;
                 }
                 if self
                     .selected
@@ -233,14 +311,22 @@ where
     else {
         return Ok(response(413, "text/plain", "Invalid upload"));
     };
-    let mut guard = manager.lock().await;
+    let Ok(mut guard) = timeout(Duration::from_secs(3), manager.lock()).await else {
+        return Ok(response(409, "text/plain", "Manager busy. Retry shortly."));
+    };
     Ok(match guard.action(&path, &data.to_bytes()).await {
         Ok(v) => response(200, "application/json", v.to_string()),
         Err(e) => response(
             400,
             "text/plain; charset=utf-8",
             match e.kind() {
-                io::ErrorKind::AlreadyExists => "Profile already exists",
+                _ if path == "/setup" => {
+                    "系统授权已取消，或服务未能启动。请检查系统授权和服务状态。"
+                }
+                io::ErrorKind::AlreadyExists => "同名配置已存在。请更换本地名称后重试。",
+                io::ErrorKind::InvalidInput if path.starts_with("/import/") => {
+                    "配置不兼容，请检查协议、WireGuard、路由和 DNS 设置。暂不支持脚本和扩展。"
+                }
                 io::ErrorKind::InvalidInput => "Check profile, mode and access settings",
                 _ => "Operation failed. Check file and permissions.",
             },
@@ -252,14 +338,17 @@ pub fn url(dir: &Path) -> io::Result<String> {
     let local: Local = serde_json::from_slice(&profile::bytes(&dir.join("manager.json"))?)?;
     Ok(format!("{}/#{}", local.url(), local.token))
 }
-pub async fn run(dir: &Path, system: bool) -> io::Result<String> {
-    profile::prepare(dir)?;
-    let lock = fs::File::options()
+fn manager_lock(dir: &Path) -> io::Result<fs::File> {
+    fs::File::options()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(dir.join("manager.lock"))?;
+        .open(dir.join("manager.lock"))
+}
+pub async fn run(dir: &Path, system: bool) -> io::Result<String> {
+    profile::prepare(dir)?;
+    let lock = manager_lock(dir)?;
     lock.try_lock()
         .map_err(|_| invalid("Use vpn dashboard to access the running manager"))?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
@@ -299,7 +388,7 @@ pub async fn run(dir: &Path, system: bool) -> io::Result<String> {
                 let local=local.clone();
                 clients.spawn_local(async move{
                     let serve=hyper::service::service_fn(move|r|handle(local.clone(),shared.clone(),r));
-                    let _=timeout(Duration::from_secs(8),hyper::server::conn::http1::Builder::new()
+                    let _=timeout(Duration::from_secs(120),hyper::server::conn::http1::Builder::new()
                         .keep_alive(false).serve_connection(TokioIo::new(socket),serve)).await;
                 });
             }
@@ -312,7 +401,8 @@ pub async fn run(dir: &Path, system: bool) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn proxy() -> Value {
+
+    pub(super) fn proxy() -> Value {
         json!({"outbounds":[{"type":"trojan","tag":"gateway","server":"127.0.0.1","server_port":1,"password":"secret-for-test","tls":{"enabled":true,"server_name":"localhost"}}]})
     }
     #[tokio::test]

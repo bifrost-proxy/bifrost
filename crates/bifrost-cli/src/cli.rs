@@ -627,6 +627,9 @@ pub enum Commands {
     },
     /// Manage local VPN profiles, private networking and public proxy routes
     Vpn {
+        /// Use the machine VPN service and its separate store (requires administrator rights)
+        #[arg(long, global = true)]
+        system: bool,
         #[command(subcommand)]
         action: bifrost_vpn::Command,
     },

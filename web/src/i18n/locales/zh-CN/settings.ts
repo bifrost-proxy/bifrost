@@ -415,7 +415,8 @@ const zhCN: Record<keyof typeof en, string> = {
   "access.requireLocalhostAuth": "本机连接也需认证",
   "access.requireLocalhostAuthHint": "启用后，回环地址（127.0.0.1）的连接也需要用户名/密码认证。",
   "access.vpnClient": "本机 VPN 客户端",
-  "access.vpnClientHint": "在客户端以管理员权限运行以下命令，打开输出的本机管理链接，导入配置、设置路由和管理连接。请勿分享链接。",
+  "access.vpnClientHint":
+    "在客户端运行 bifrost vpn open，按系统提示授权后选择或拖入 .bpf、.json 文件。前台管理用 manage，已安装的系统服务用管理员权限执行 vpn --system 子命令。请勿分享管理链接。",
   "access.vpnClientService": "已安装开机服务时，用以下命令获取系统服务的管理链接。",
   "access.vpnPorts": "代理监听端口",
   "access.vpnApply": "应用端口",

@@ -36,18 +36,35 @@ fn invalid(s: &'static str) -> io::Error {
 pub enum Command {
     /// Start the loopback VPN client WebUI. Run elevated for TUN access.
     Manage,
+    /// Authorize the local system service and open its WebUI
+    Open,
+    /// List installed profiles without credentials (JSON)
+    List,
+    /// Remove a profile and its saved selection, never the original file
+    Remove { profile: String },
+    /// Show manager state, saved settings and connection status (JSON)
+    State,
+    /// Replace the saved connection and startup settings while disconnected
+    Save(Settings),
+    /// Ask the running manager to connect a profile or the saved selection
+    Start { profile: Option<String> },
+    /// Validate the target and switch the running manager to it
+    Switch { profile: String },
     /// Install, locate or remove the machine's boot-time VPN manager
     Service {
-        #[arg(value_parser=["install","remove","dashboard","run"])]
+        #[arg(value_parser=["install","remove","dashboard","run","setup"])]
         action: String,
     },
     /// Check a sing-box JSON or BPF profile without connecting
     Check { file: PathBuf },
-    /// Save an independent .bpf under a local name (never overwrites)
+    /// Import a sing-box JSON or BPF file under a local name (never overwrites)
     Import {
         file: PathBuf,
         #[arg(long)]
         name: Option<String>,
+        /// Request connection from the running manager after import
+        #[arg(long)]
+        connect: bool,
     },
     /// Check WireGuard and private DNS without creating an adapter (use an idle identity)
     Probe {
@@ -92,10 +109,33 @@ pub enum Command {
     Services,
     /// Print a private browser link for this user's active session
     Dashboard,
-    /// Refresh the WireGuard connection without dropping the private route
+    /// Restart the managed session or refresh the foreground WireGuard connection
     Reconnect,
-    /// Stop the foreground client and release its network interface
+    /// Stop the managed or foreground connection and release its network interface
     Disconnect,
+}
+
+#[derive(Args)]
+pub struct Settings {
+    profile: String,
+    /// Default to private for WireGuard or profile for a gateway
+    #[arg(long,value_parser=["private","profile","global","smart"])]
+    mode: Option<String>,
+    /// Connect automatically when the manager starts
+    #[arg(long)]
+    auto: bool,
+    /// Comma-separated networks to route directly in smart mode
+    #[arg(long, value_delimiter = ',')]
+    direct: Vec<ipnet::IpNet>,
+    /// Reject incoming private connections
+    #[arg(long, conflicts_with_all=["listen_tcp","listen_udp"])]
+    outbound_only: bool,
+    /// Comma-separated private TCP receiver ports
+    #[arg(long, value_delimiter = ',')]
+    listen_tcp: Vec<u16>,
+    /// Comma-separated private UDP receiver ports
+    #[arg(long, value_delimiter = ',')]
+    listen_udp: Vec<u16>,
 }
 
 #[derive(Args, Default)]
@@ -131,6 +171,26 @@ impl Options {
 }
 
 pub fn run(cmd: Command, root: PathBuf) -> io::Result<()> {
+    run_scoped(cmd, root, false)
+}
+
+pub fn run_scoped(cmd: Command, root: PathBuf, system: bool) -> io::Result<()> {
+    if system && matches!(cmd, Command::Manage | Command::Connect { .. }) {
+        return Err(invalid(
+            "Use vpn --system start to control the installed manager",
+        ));
+    }
+    let root = if system {
+        let root = startup::root();
+        if !matches!(cmd, Command::Service { .. } | Command::Open) && !root.join("vpn").is_dir() {
+            return Err(invalid(
+                "Install the VPN service first or check administrator rights",
+            ));
+        }
+        root
+    } else {
+        root
+    };
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -145,6 +205,10 @@ async fn execute(cmd: Command, dir: &Path) -> io::Result<String> {
     use Command::*;
     match cmd {
         Manage => control::manager::run(dir, false).await,
+        Open => startup::open().await.map(|()| String::new()),
+        List | State | Save(_) | Start { .. } | Switch { .. } | Remove { .. } => {
+            control::manager::cli(cmd, dir).await
+        }
         Service { action } => startup::service(&action).await,
         Dashboard if dir.join("manager.json").is_file() => control::manager::url(dir),
         Check { file } => {
@@ -157,13 +221,32 @@ async fn execute(cmd: Command, dir: &Path) -> io::Result<String> {
                 conf.detour
             ))
         }
-        Import { file, name } => {
+        Import {
+            file,
+            name,
+            connect,
+        } => {
             profile::prepare(dir)?;
             let name = name
                 .as_deref()
                 .or_else(|| file.file_stem()?.to_str())
                 .ok_or_else(|| invalid("Provide --name"))?;
             let conf = profile::store(dir, &file, name)?;
+            if connect {
+                return control::manager::cli(
+                    Start {
+                        profile: Some(name.to_string()),
+                    },
+                    dir,
+                )
+                .await
+                .map_err(|e| {
+                    io::Error::new(
+                        e.kind(),
+                        format!("Imported {name}, connection not started: {e}"),
+                    )
+                });
+            }
             Ok(format!("Imported {name} · {}", conf.ip))
         }
         Preview {
@@ -223,6 +306,9 @@ async fn execute(cmd: Command, dir: &Path) -> io::Result<String> {
             eprintln!("Private VPN · {name} · {}/24 · Ctrl+C to stop", conf.ip);
             control::serve(dir, &conf, &options, &tun, &name).await?;
             Ok(String::new())
+        }
+        Disconnect | Reconnect if dir.join("manager.json").is_file() => {
+            control::manager::cli(cmd, dir).await
         }
         other => control::request(dir, other).await,
     }

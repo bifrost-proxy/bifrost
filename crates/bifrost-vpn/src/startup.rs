@@ -1,11 +1,13 @@
 //! Install a dedicated, machine-owned manager. Never run a user-writable
 //! executable or read a user's home directory from a privileged boot job.
+mod launcher;
 use super::*;
+pub(crate) use launcher::open;
 use std::{fs, process::Command as Process};
 const ID: &str = "io.bifrost.vpn";
 const LABEL: &str = "/Library/LaunchDaemons/io.bifrost.vpn.plist";
 const UNIT: &str = "/etc/systemd/system/bifrost-vpn.service";
-fn root() -> PathBuf {
+pub(crate) fn root() -> PathBuf {
     PathBuf::from(if cfg!(windows) {
         r"C:\Program Files\BifrostVPN"
     } else {
@@ -59,7 +61,14 @@ fn stage(root: &Path, source: &Path) -> io::Result<()> {
         "bifrost"
     });
     let mut tmp = tempfile::NamedTempFile::new_in(root)?;
-    fs::copy(source, tmp.path())?;
+    // Copy bytes only. The system copy must not inherit the caller's ownership.
+    io::copy(&mut fs::File::open(source)?, tmp.as_file_mut())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o700))?;
+    }
     tmp.flush()?;
     tmp.persist(target).map_err(|e| e.error)?;
     Ok(())
@@ -142,6 +151,7 @@ fn unregister(
 pub async fn service(action: &str) -> io::Result<String> {
     let dir = root().join("vpn");
     match action {
+        "setup" => return launcher::setup().await,
         "dashboard" => return control::manager::url(&dir),
         "run" => return control::manager::run(&dir, true).await,
         "install" => install(&root())?,

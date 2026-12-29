@@ -1,7 +1,10 @@
 # Native VPN manager verification
 
-Run from the worktree with a freshly built debug CLI, Playwright Chromium and an isolated temporary directory. Leave the workstation VPN connected. Never install a service or open a real adapter during these checks.
+Run from the worktree with a freshly built debug CLI, Playwright Chromium and an isolated temporary directory. Leave the workstation VPN connected. Never install a service or open a real adapter on the workstation. Case 5 requires a fresh disposable guest.
 
 1. Run `node e2e-tests/tests/test_vpn_manager.cjs`. Verify the real local manager rejects anonymous requests and unsupported imports, persists the selected mode across refresh, reports a closed loopback gateway, and deletes the profile. Check light and dark layouts.
 2. Run `BIFROST_BIN="$PWD/target/debug/bifrost" python3 e2e-tests/tests/test_native_vpn.py` against its disposable loopback gateway. Verify private DNS over all four encrypted transports, 15 policy sets per preview, discovery permissions and revocation. The exported studio profile with system enabled must pass the CLI check. Set `BIFROST_VPN_TEST_BIN` to the VPN unit-test binary to verify two clients exchanging UDP, TCP SYN and ICMP before and after permission changes with simulated adapters.
 3. Run `bifrost vpn check FILE` on exported gateway-only and combined profiles. Expect successful validation without a connection. Check that the original VPN remains connected.
+
+4. In the browser test above, pick a JSON file, drop a binary BPF, reject wrong extensions and multiple files, retry a duplicate with a new name and verify optional immediate connection. Use CLI list, import, save, state and remove against this manager. Verify changes in the browser and keep the source file intact.
+5. In a clean macOS VM only, open the packaged Bifrost-VPN.command. Approve the system dialog and check the dashboard opens. Verify the installed copy belongs to root and matches the supplied binary. With an isolated loopback gateway, import HY2 and TUIC private exports using elevated `bifrost vpn --system`. Save private mode and receiver TCP 7455, list both, start HY2, reject a switch to a missing profile, switch to TUIC and reconnect. Check `state` reports connected each time. Disconnect, remove both, unregister the test service and check the default interface is unchanged.

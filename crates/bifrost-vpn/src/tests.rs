@@ -191,6 +191,7 @@ fn strict_profiles_and_nonsecret_errors() {
         Command::Import {
             file: f.clone(),
             name: None,
+            connect: false,
         },
         dir.path().into(),
     )

@@ -203,7 +203,7 @@
 | [udp-endpoints.md](./udp-endpoints.md) | Hysteria 2, TUIC v5 and WireGuard | 6 | Listener opt-in, certificate export, sing-box TCP/UDP routing, source filtering and device bindings |
 | [managed-devices.md](./managed-devices.md) | 设备管理与私网配置导出 | 4 | 新建、增删改、配置下载、私网授权与撤销 |
 | [private-discovery.md](./private-discovery.md) | 私网服务发现 | 3 | 在线登记、撤权、系统网卡配置、管理端与本机 Bonjour |
-| [vpn-client-manager.md](./vpn-client-manager.md) | 原生 VPN 管理 | 3 | 本机浏览器、隔离网关和配置兼容性 |
+| [vpn-client-manager.md](./vpn-client-manager.md) | 原生 VPN 管理 | 5 | 文件导入、CLI 与浏览器联动、隔离网关和虚拟机系统服务 |
 | [native-private-vpn.md](./native-private-vpn.md) | 三平台原生私网客户端 | 5 | 直连握手、私网 DNS、管理端互通、热撤权、网卡收发、Ping 和释放 |
 | [wireguard-private-network.md](./wireguard-private-network.md) | WireGuard private network | 7 | Per-device ACL, peer routing, revocation, client and isolated gateway acceptance |
 | [encrypted-proxy-interop.md](./encrypted-proxy-interop.md) | Shadowsocks and Trojan | 13 | Multi-process TCP and UDP routing, account certificates, Bifrost pairs and sing-box interoperability, absolute HTTPS, UDP recording, multi-user authentication, large transfers and reconnects |

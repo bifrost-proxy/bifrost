@@ -70,6 +70,9 @@ export default function VpnPorts({ onApplied }: { onApplied: () => void }) {
             {t("settings.access.vpnClient")}
           </summary>
           <Typography.Paragraph>{t("settings.access.vpnClientHint")}</Typography.Paragraph>
+          <Typography.Text code copyable>
+            bifrost vpn open
+          </Typography.Text>
           <Typography.Text code copyable>bifrost vpn manage</Typography.Text>
           <Typography.Paragraph>{t("settings.access.vpnClientService")}</Typography.Paragraph>
           <Typography.Text code copyable>bifrost vpn service dashboard</Typography.Text>

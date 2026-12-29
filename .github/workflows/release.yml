@@ -441,6 +441,7 @@ jobs:
           $ARCHIVE_NAME = "bifrost-v${VERSION}-${{ matrix.target }}"
           New-Item -ItemType Directory -Force -Path "dist/${ARCHIVE_NAME}"
           Copy-Item "target/${{ matrix.target }}/release/bifrost.exe" "dist/${ARCHIVE_NAME}/"
+          Copy-Item "scripts/vpn/Bifrost-VPN.cmd" "dist/${ARCHIVE_NAME}/"
           Copy-Item "README.md" "dist/${ARCHIVE_NAME}/" -ErrorAction SilentlyContinue
           Copy-Item "LICENSE" "dist/${ARCHIVE_NAME}/" -ErrorAction SilentlyContinue
           Copy-Item "$env:RUNNER_TEMP/bifrost-driver/wintun/LICENSE.txt" "dist/${ARCHIVE_NAME}/WINTUN-LICENSE.txt"
