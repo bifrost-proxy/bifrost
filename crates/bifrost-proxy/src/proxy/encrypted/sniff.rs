@@ -62,7 +62,7 @@ async fn tcp_name(
         .await?
         .map(|(name, _)| name))
 }
-pub(super) async fn tcp_hint(
+pub async fn tcp_hint(
     reader: &mut (impl AsyncRead + Unpin),
     prefix: &mut Vec<u8>,
     standard_port: bool,

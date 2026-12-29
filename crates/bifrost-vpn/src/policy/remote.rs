@@ -1,0 +1,160 @@
+//! Policy feeds only use the authenticated proxy stream. Never send the
+//! virtual service name to a host resolver or follow redirects.
+use super::*;
+use bifrost_proxy::vpn_egress::Connection;
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::{body::Bytes, Request};
+use hyper_util::rt::TokioIo;
+use tokio_rustls::rustls::{self, pki_types::ServerName};
+
+const FEED: &str = "http://rules.bifrost.invalid/v1/rules?";
+const GEO: &str = "https://raw.githubusercontent.com/SagerNet/";
+pub(super) fn validate(s: &Value) -> io::Result<()> {
+    fields(s, "type tag format url http_client update_interval rules")?;
+    if s["type"] == "inline" {
+        Set::source(&s["rules"])?;
+        return Ok(());
+    }
+    if s["type"] != "remote" {
+        return Err(bad());
+    }
+    let url = s["url"].as_str().ok_or_else(bad)?;
+    if url.starts_with(FEED)
+        && s["format"] == "source"
+        && url.len() <= 2048
+        && url.bytes().all(|b| b.is_ascii_graphic())
+    {
+        return Ok(());
+    }
+    match url.strip_prefix(GEO){
+        Some("sing-geosite/rule-set/geosite-geolocation-cn.srs"|"sing-geosite/rule-set/geosite-geolocation-!cn.srs"|"sing-geoip/rule-set/geoip-cn.srs")=>Ok(()),
+        _=>Err(invalid("Unsupported remote rule set. Use a Bifrost source feed or a supported geosite/geoip set."))
+    }
+}
+pub(super) async fn http(
+    mut stream: Connection,
+    host: &str,
+    path: &str,
+    tls: bool,
+    dns: Option<Vec<u8>>,
+) -> io::Result<Bytes> {
+    if tls {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(io::Error::other)?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        let name = ServerName::try_from(host.to_owned()).map_err(|_| bad())?;
+        stream = Box::new(
+            tokio_rustls::TlsConnector::from(Arc::new(cfg))
+                .connect(name, stream)
+                .await?,
+        );
+    }
+    let (mut tx, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .map_err(io::Error::other)?;
+    let request = async {
+        let (req, data) = if let Some(b) = dns {
+            (
+                Request::post(path)
+                    .header("Content-Type", "application/dns-message")
+                    .header("Accept", "application/dns-message"),
+                b,
+            )
+        } else {
+            (Request::get(path), vec![])
+        };
+        let req = req
+            .header("Host", host)
+            .header("Connection", "close")
+            .body(Full::new(Bytes::from(data)))
+            .map_err(|_| bad())?;
+        let res = tx.send_request(req).await.map_err(io::Error::other)?;
+        if !res.status().is_success() {
+            return Err(invalid("Gateway policy or DNS request failed"));
+        }
+        Ok(Limited::new(res.into_body(), 4 * 1024 * 1024)
+            .collect()
+            .await
+            .map_err(|_| bad())?
+            .to_bytes())
+    };
+    tokio::pin!(request);
+    tokio::select! {v=&mut request=>v,r=conn=>{r.map_err(io::Error::other)?;request.await}}
+}
+pub(super) async fn fetch(client: &Client, set: &Value) -> io::Result<Set> {
+    validate(set)?;
+    if set["type"] == "inline" {
+        return Set::source(&set["rules"]);
+    }
+    let uri = set["url"]
+        .as_str()
+        .unwrap()
+        .parse::<hyper::Uri>()
+        .map_err(|_| bad())?;
+    let host = uri.host().ok_or_else(bad)?;
+    let tls = uri.scheme_str() == Some("https");
+    let data = tokio::time::timeout(Duration::from_secs(20), async {
+        let s = client.tcp(host, if tls { 443 } else { 80 }).await?;
+        http(
+            s,
+            host,
+            uri.path_and_query().ok_or_else(bad)?.as_str(),
+            tls,
+            None,
+        )
+        .await
+    })
+    .await??;
+    if tls {
+        Ok(Set::Geo(srs::Geo::parse(&data)?))
+    } else {
+        let v: Value = serde_json::from_slice(&data)?;
+        Set::source(&v["rules"])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
+    #[tokio::test]
+    async fn isolated_http_checks_the_dns_body_and_rejects_redirects() {
+        let (stream, mut peer) = duplex(4096);
+        let server = async {
+            let mut bytes = vec![];
+            while !bytes.ends_with(b"\r\n\r\n") {
+                bytes.push(peer.read_u8().await.unwrap());
+            }
+            let headers = String::from_utf8(bytes).unwrap().to_ascii_lowercase();
+            assert!(headers.starts_with("post /dns-query http/1.1"));
+            assert!(headers.contains("content-type: application/dns-message"));
+            assert!(headers.contains("host: resolver.test"));
+            let mut body = [0; 3];
+            peer.read_exact(&mut body).await.unwrap();
+            assert_eq!(body, b"dns"[..]);
+            peer.write_all(b"HTTP/1.1 302 Found\r\nLocation: https://example.org/\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+        };
+        let (result, _) = tokio::join!(
+            http(
+                Box::new(stream),
+                "resolver.test",
+                "/dns-query",
+                false,
+                Some(b"dns".to_vec())
+            ),
+            server
+        );
+        assert!(result.unwrap_err().to_string().contains("request failed"));
+        let (stream, peer) = duplex(4096);
+        drop(peer);
+        assert!(dns::doh(Box::new(stream), "resolver.test", vec![1, 2])
+            .await
+            .is_err());
+    }
+}

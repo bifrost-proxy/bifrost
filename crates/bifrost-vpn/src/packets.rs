@@ -7,7 +7,7 @@ pub struct Flow {
     pub peer: Ipv4Addr,
     pub local: u16,
     pub remote: u16,
-    protocol: u8,
+    pub(super) protocol: u8,
 }
 pub struct Packet {
     pub flow: Flow,
@@ -111,9 +111,21 @@ impl Filter {
                 }
         });
     }
+    #[cfg(test)]
     pub fn permit(&mut self, packet: &Packet, ports: &Options, now: Instant, full: bool) -> bool {
+        self.permit_scoped(packet, ports, now, full, true)
+    }
+    pub fn permit_scoped(
+        &mut self,
+        packet: &Packet,
+        ports: &Options,
+        now: Instant,
+        full: bool,
+        allowed: bool,
+    ) -> bool {
         let key = packet.flow;
-        let unrestricted = full
+        let unrestricted = allowed
+            && full
             && !ports.outbound_only
             && ports.listen_tcp.is_empty()
             && ports.listen_udp.is_empty();
@@ -132,7 +144,8 @@ impl Filter {
                 return true;
             }
         }
-        key.peer != DNS
+        allowed
+            && key.peer != DNS
             && (unrestricted
                 || if key.protocol == 17 {
                     ports.listen_udp.contains(&key.local)

@@ -625,8 +625,11 @@ pub enum Commands {
         #[command(subcommand)]
         action: PortCommands,
     },
-    /// Connect this computer to a private Bifrost network (direct WireGuard)
+    /// Manage local VPN profiles, private networking and public proxy routes
     Vpn {
+        /// Use the machine VPN service and its separate store (requires administrator rights)
+        #[arg(long, global = true)]
+        system: bool,
         #[command(subcommand)]
         action: bifrost_vpn::Command,
     },

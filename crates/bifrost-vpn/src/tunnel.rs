@@ -16,8 +16,21 @@ use tokio::{
 
 /// Interface lifetime is bound to this process. No global route or resolver writes.
 pub async fn adapter(ip: Ipv4Addr) -> io::Result<tun_rs::AsyncDevice> {
-    ensure_free(getifaddrs::getifaddrs()?.filter_map(|i| i.address.ip_addr()))?;
-    let builder = tun_rs::DeviceBuilder::new().mtu(MTU).ipv4(ip, 24, None);
+    adapter_for(ip, false).await
+}
+pub async fn adapter_for(ip: Ipv4Addr, public: bool) -> io::Result<tun_rs::AsyncDevice> {
+    if in_net(ip) {
+        ensure_free(getifaddrs::getifaddrs()?.filter_map(|i| i.address.ip_addr()))?;
+    }
+    let builder =
+        tun_rs::DeviceBuilder::new()
+            .mtu(MTU)
+            .ipv4(ip, if in_net(ip) { 24 } else { 30 }, None);
+    let builder = if public {
+        builder.ipv6("fd77:bf::2", 128)
+    } else {
+        builder
+    };
     open(builder, ip).await
 }
 
@@ -30,8 +43,22 @@ fn ensure_free(mut addresses: impl Iterator<Item = IpAddr>) -> io::Result<()> {
     Ok(())
 }
 async fn open(builder: tun_rs::DeviceBuilder, ip: Ipv4Addr) -> io::Result<tun_rs::AsyncDevice> {
+    #[cfg(embedded_wintun)]
+    let driver = tempfile::Builder::new()
+        .prefix("bifrost-driver-")
+        .tempdir()?;
     #[cfg(target_os = "windows")]
     let builder = {
+        #[cfg(embedded_wintun)]
+        let dll = {
+            let dll = driver.path().join("wintun.dll");
+            std::fs::write(
+                &dll,
+                include_bytes!(concat!(env!("OUT_DIR"), "/wintun.dll")),
+            )?;
+            dll
+        };
+        #[cfg(not(embedded_wintun))]
         let dll = std::env::current_exe()?.with_file_name("wintun.dll");
         if !dll.is_file() {
             return Err(invalid("Install the signed Wintun DLL beside bifrost.exe"));
@@ -45,7 +72,9 @@ async fn open(builder: tun_rs::DeviceBuilder, ip: Ipv4Addr) -> io::Result<tun_rs
     let dev = builder.build_async()?;
     // Allow time for Windows duplicate address detection.
     for _ in 0..30 {
-        if route_ready(ip, source_for) {
+        if (!in_net(ip) && source_for(Ipv4Addr::new(198, 18, 0, 2)) == Some(ip))
+            || (in_net(ip) && route_ready(ip, source_for))
+        {
             return Ok(dev);
         }
         sleep(Duration::from_millis(200)).await;
@@ -173,6 +202,9 @@ async fn udp(p: &Profile, retry: u64) -> io::Result<UdpSocket> {
         "[::]:0"
     };
     let socket = UdpSocket::bind(bind).await?;
+    if let Some(index) = p.uplink {
+        crate::routes::bind(&socket2::SockRef::from(&socket), index, target.is_ipv6())?;
+    }
     socket.connect(target).await?;
     Ok(socket)
 }
@@ -200,13 +232,42 @@ pub async fn session<L: Link>(
     tx: &watch::Sender<Status>,
     retry: u64,
 ) -> io::Result<()> {
-    let socket = udp(p, retry).await?;
+    if p.keys.is_none() {
+        if L::PROBE {
+            return Err(invalid("Probe requires a WireGuard endpoint"));
+        }
+        tx.send_modify(|s| s.state = "connected");
+        return std::future::pending().await;
+    }
+    if p.detour {
+        let client = UdpSocket::bind("127.0.0.1:0").await?;
+        let bridge = UdpSocket::bind("127.0.0.1:0").await?;
+        client.connect(bridge.local_addr()?).await?;
+        bridge.connect(client.local_addr()?).await?;
+        return tokio::select! {
+            r=exchange(p,options,dev,tx,client)=>r,
+            r=crate::internet::detour(p,bridge)=>r
+        };
+    }
+    exchange(p, options, dev, tx, udp(p, retry).await?).await
+}
+async fn exchange<L: Link>(
+    p: &Profile,
+    options: &Options,
+    dev: &L,
+    tx: &watch::Sender<Status>,
+    socket: UdpSocket,
+) -> io::Result<()> {
+    let (private, public) = p
+        .keys
+        .as_ref()
+        .ok_or_else(|| invalid("Missing WireGuard keys"))?;
     let remote: SocketAddr = socket.peer_addr()?;
     let mut tunnel = Tunn::new(
-        p.private.clone(),
-        p.public,
+        private.clone(),
+        *public,
         None,
-        Some(25),
+        p.keepalive,
         rand::random::<u32>() >> 8,
         None,
     );
@@ -298,12 +359,13 @@ pub async fn session<L: Link>(
                                             return Ok(());
                                         }
                                     }
-                                } else if filter.permit(
+                                } else if filter.permit_scoped(
                                     &packet,
                                     options,
                                     last,
                                     dir.peers.current(last)
                                         && dir.peers.full.contains(&packet.flow.peer),
+                                    p.plan.allows(&packet.flow),
                                 ) {
                                     if device(packet.flow.peer) {
                                         seen.insert(packet.flow.peer, last);

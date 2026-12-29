@@ -130,7 +130,11 @@ fn context(role: ServerType) -> SharedContext {
 
 static CLIENT: LazyLock<SharedContext> = LazyLock::new(|| context(ServerType::Local));
 
-fn config(addr: impl Into<ServerAddr>, method: &str, password: &str) -> io::Result<ServerConfig> {
+pub(crate) fn config(
+    addr: impl Into<ServerAddr>,
+    method: &str,
+    password: &str,
+) -> io::Result<ServerConfig> {
     if password.is_empty()
         || !matches!(
             method,
@@ -274,6 +278,13 @@ async fn connected_udp(endpoint: impl tokio::net::ToSocketAddrs) -> io::Result<U
         "[::]:0"
     })
     .await?;
+    let socket = if let Ok(uplink) = crate::vpn_egress::UPLINK.try_with(|u| *u) {
+        let raw = socket.into_std()?;
+        (uplink.bind)(&raw, uplink.index)?;
+        UdpSocket::from_std(raw)?
+    } else {
+        socket
+    };
     socket.connect(address).await?;
     Ok(socket)
 }

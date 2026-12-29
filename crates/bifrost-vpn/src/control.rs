@@ -1,3 +1,4 @@
+pub(crate) mod manager;
 use super::*;
 use crate::{profile::Profile, tunnel::Status};
 use http_body_util::{BodyExt, Full};

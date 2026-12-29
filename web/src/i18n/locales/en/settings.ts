@@ -411,6 +411,10 @@ const en = {
   "access.enableUserPass": "Enable User/Password Auth",
   "access.requireLocalhostAuth": "Require Auth for Localhost",
   "access.requireLocalhostAuthHint": "When enabled, loopback (127.0.0.1) connections also need username/password authentication.",
+  "access.vpnClient": "VPN client on this computer",
+  "access.vpnClientHint":
+    "Run bifrost vpn open on the client, authorize locally and select or drop a .bpf or .json file. Use manage for a foreground manager or run vpn --system commands as administrator for the installed service. Never share the private link.",
+  "access.vpnClientService": "If the boot service is installed, open its dedicated manager instead.",
   "access.vpnPorts": "Listener ports",
   "access.vpnApply": "Apply ports",
   "access.vpnInvalid": "Use a whole number from 1 to 65535. Listeners sharing a transport need different ports.",

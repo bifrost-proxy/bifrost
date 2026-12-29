@@ -1,0 +1,743 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8" /><meta
+    name="viewport"
+    content="width=device-width, initial-scale=1"
+  />
+  <title>Bifrost · VPN 客户端</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f5f7fa;
+      --card: white;
+      --text: #192537;
+      --muted: #58677a;
+      --line: #dce2e9;
+      --accent: #076657;
+      --tint: #dff6ea;
+      --bad: #b13b1e;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #10171f;
+        --card: #18222f;
+        --text: #e0eaf6;
+        --muted: #afbed0;
+        --line: #344252;
+        --accent: #77d9c7;
+        --tint: #173e39;
+        --bad: #ffb795;
+      }
+    }
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: auto;
+      max-width: 1060px;
+      background: var(--bg);
+      color: var(--text);
+      font: 15px/1.6 system-ui;
+      padding: 28px 20px;
+    }
+    header,
+    footer,
+    .row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    header {
+      border-bottom: 1px solid var(--line);
+      padding-bottom: 18px;
+    }
+    strong {
+      font-size: 19px;
+    }
+    small,
+    p,
+    footer {
+      color: var(--muted);
+      font-size: 13px;
+    }
+    h1 {
+      font-size: 30px;
+      margin: 24px 0 4px;
+    }
+    h2 {
+      font-size: 17px;
+      margin: 0 0 15px;
+    }
+    main {
+      display: grid;
+      grid-template-columns: 1.15fr 1fr;
+      gap: 18px;
+      margin: 22px 0;
+    }
+    section {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 16px;
+      padding: 22px;
+      margin-bottom: 16px;
+    }
+    input,
+    select,
+    button {
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      font: inherit;
+      color: inherit;
+      background: var(--card);
+      padding: 9px 12px;
+      max-width: 100%;
+    }
+    button {
+      cursor: pointer;
+      font-weight: 550;
+    }
+    button:hover:not(:disabled) {
+      border-color: var(--accent);
+    }
+    :disabled {
+      opacity: 0.55;
+      cursor: default;
+    }
+    label {
+      display: block;
+      margin: 12px 0 5px;
+      font-size: 14px;
+    }
+    input:not([type="checkbox"]),
+    select {
+      width: 100%;
+      display: block;
+    }
+    input[type="checkbox"] {
+      accent-color: var(--accent);
+    }
+    fieldset {
+      border: 0;
+      margin: 0;
+      padding: 0;
+      min-width: 0;
+    }
+    .primary {
+      background: #096c60;
+      color: white;
+      border-color: transparent;
+    }
+    summary {
+      cursor: pointer;
+      font-weight: 550;
+    }
+    details {
+      padding: 16px 0;
+    }
+    .row > * {
+      flex: 1;
+    }
+    #badge {
+      font-size: 13px;
+      padding: 4px 14px;
+      border-radius: 99px;
+      background: var(--bg);
+      border: 1px solid var(--line);
+    }
+    #badge.live {
+      background: var(--tint);
+      color: var(--accent);
+    }
+    #error,
+    #remove {
+      color: var(--bad);
+    }
+    #error:empty {
+      display: none;
+    }
+    dl {
+      margin: 0;
+    }
+    dd {
+      margin: 0;
+      font:
+        14px ui-monospace,
+        monospace;
+    }
+    dt {
+      color: var(--muted);
+    }
+    dl div,
+    #services div {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 10px 0;
+      border-bottom: 1px solid var(--line);
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    code {
+      overflow-wrap: anywhere;
+    }
+    #notice {
+      color: var(--accent);
+    }
+    @media (max-width: 740px) {
+      main {
+        display: block;
+      }
+      body {
+        padding: 14px;
+      }
+      section {
+        padding: 16px;
+      }
+    }
+
+    [hidden] {
+      display: none !important;
+    }
+    main > div {
+      min-width: 0;
+    }
+    #drop {
+      position: relative;
+      display: grid;
+      justify-items: center;
+      gap: 7px;
+      margin: 0;
+      padding: 22px 12px;
+      border: 1.5px dashed var(--accent);
+      border-radius: 12px;
+      text-align: center;
+      background: var(--bg);
+      cursor: pointer;
+    }
+    #drop:hover,
+    #drop.active,
+    #drop:focus-within {
+      background: var(--tint);
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+    #drop input {
+      position: absolute;
+      inset: 0;
+      height: 100%;
+      opacity: 0;
+      cursor: pointer;
+    }
+    #drop b {
+      font-size: 16px;
+    }
+    #drop span {
+      font-weight: 600;
+      color: var(--accent);
+    }
+    #notice,
+    #error,
+    #picked {
+      overflow-wrap: anywhere;
+    }
+    #notice:not(:empty) {
+      margin: 12px 0;
+      padding: 10px 14px;
+      border-radius: 9px;
+      background: var(--tint);
+    }
+    #setup {
+      color: var(--accent);
+      margin-top: 10px;
+    }
+    .quiet {
+      font-size: 13px;
+      padding: 5px 9px;
+    }
+  </style>
+  <header>
+    <strong>Bifrost　/　VPN 客户端</strong><span id="badge">读取中</span>
+  </header>
+  <h1>本机连接</h1>
+  <small id="scope">仅本机可访问</small>
+  <p id="error" role="alert"></p>
+  <div id="notice" role="status"></div>
+  <main>
+    <div>
+      <section id="imports">
+        <h2>导入配置</h2>
+        <label id="drop"
+          ><b>拖入文件或点击选择</b>
+          <small>Sing-box · .bpf 或 .json · 单个文件不超过 1 MiB</small>
+          <span>选择文件</span
+          ><input
+            id="file"
+            type="file"
+            accept=".json,.bpf"
+            aria-label="选择 BPF 或 JSON 文件"
+            disabled
+        /></label>
+        <label><input type="checkbox" id="immediate" /> 导入后立即连接</label>
+        <small id="importHint"
+          >自动校验并保存，不覆盖同名配置。含 WireGuard
+          时默认仅连接私网，其余按配置策略连接。</small
+        >
+        <div id="retry" hidden>
+          <p id="picked"></p>
+          <label
+            >本地名称<input id="name" maxlength="64" placeholder="SG-Studio"
+          /></label>
+          <div class="row">
+            <button id="cancel">取消</button
+            ><button id="import">重新导入</button>
+          </div>
+        </div>
+      </section>
+      <section>
+        <div class="row">
+          <h2>已安装配置</h2>
+          <div style="text-align: right">
+            <button class="quiet" id="remove" disabled>移除所选配置</button>
+          </div>
+        </div>
+        <fieldset id="settings">
+          <label for="profile">设备配置</label
+          ><select id="profile"></select
+          ><small id="meta"></small> <label for="mode">路由模式</label
+          ><select id="mode">
+            <option value="private">仅私网</option>
+            <option value="profile">按配置策略</option>
+            <option value="smart">智能分流</option>
+            <option value="global">全局代理</option>
+          </select>
+          <p id="hint"></p>
+          <label id="networks"
+            >附加直连网段（CIDR，以逗号分隔）<input
+              id="direct"
+              placeholder="例如 192.0.2.0/24"
+          /></label>
+          <details id="acl">
+            <summary>私网入站权限</summary>
+            <label
+              ><input type="checkbox" id="only" /> 仅允许本机主动发起连接</label
+            >
+            <label
+              >允许的 TCP 端口<input id="tcp" placeholder="例如 22, 7455"
+            /></label>
+            <label
+              >允许的 UDP 端口<input id="udp" placeholder="例如 5353"
+            /></label>
+            <small
+              >全部留空时，只有获得双向完全授权的设备可发起连接。系统防火墙仍然生效。</small
+            >
+          </details>
+          <label
+            ><input type="checkbox" id="auto" /> 管理器启动后自动连接</label
+          >
+          <div class="row">
+            <button id="save">保存</button
+            ><button class="primary" id="connect">连接</button>
+          </div>
+        </fieldset>
+        <div id="actions" hidden>
+          <div id="alternatives"></div>
+          <div class="row">
+            <button id="reconnect">重新连接</button
+            ><button id="disconnect">断开</button>
+          </div>
+        </div>
+      </section>
+    </div>
+    <div>
+      <section>
+        <h2>连接状态</h2>
+        <dl id="stats"></dl>
+        <p id="failure" role="alert"></p>
+      </section>
+      <section>
+        <h2>私网服务</h2>
+        <div id="services"></div>
+        <p id="peers"></p>
+      </section>
+      <section>
+        <h2>系统启动</h2>
+        <p id="startup"></p>
+        <button id="setup" hidden>授权并打开系统管理器</button>
+      </section>
+    </div>
+  </main>
+  <footer>
+    仅在可信设备上使用。请妥善保管管理链接，避免分享其中的访问凭据。
+  </footer>
+  <script>
+    const $ = (id) => document.getElementById(id),
+      text = (id, value) => ($(id).textContent = value);
+    const key = location.hash.slice(1) || sessionStorage.getItem("bifrost-vpn");
+    if (key) {
+      sessionStorage.setItem("bifrost-vpn", key);
+      history.replaceState(null, "", "/");
+    }
+    let state,
+      busy = false,
+      refreshing = false,
+      pending = null,
+      revision = 0;
+    async function api(path, body) {
+      const r = await fetch("/" + path, {
+        method: "POST",
+        headers: { Authorization: "Bearer " + key },
+        body,
+      });
+      if (!r.ok)
+        throw Error(
+          r.status === 403
+            ? "请使用本机命令生成的新管理链接。"
+            : await r.text(),
+        );
+      return r.json();
+    }
+    const list = (id) =>
+      $(id)
+        .value.split(/[,，\s]+/)
+        .filter(Boolean);
+    function input() {
+      const active = $("mode").value === "smart",
+        allow = !$("only").checked && !$("acl").hidden;
+      return {
+        profile: $("profile").value,
+        mode: $("mode").value,
+        direct: active ? list("direct") : [],
+        listen_tcp: allow ? list("tcp").map(Number) : [],
+        listen_udp: allow ? list("udp").map(Number) : [],
+        outbound_only: !$("acl").hidden && $("only").checked,
+        auto: $("auto").checked,
+      };
+    }
+    function mode() {
+      const p = state.profiles.find((x) => x.name === $("profile").value);
+      for (const opt of $("mode").options)
+        opt.disabled = !(opt.value === "private" ? p?.private : p?.protocol);
+      if ($("mode").selectedOptions[0]?.disabled)
+        $("mode").value = p?.private ? "private" : "profile";
+      $("networks").hidden = $("mode").value !== "smart";
+      $("acl").hidden = !p?.private;
+      $("tcp").disabled = $("udp").disabled = $("only").checked;
+      text(
+        "meta",
+        p
+          ? [
+              p.protocol,
+              p.private ? "WireGuard " + p.ip : "",
+              p.detour ? "经代理接入" : "",
+            ]
+              .filter(Boolean)
+              .join(" · ")
+          : "请先导入设备配置",
+      );
+      text(
+        "hint",
+        {
+          profile:
+            "按配置文件中的规则顺序和默认出站执行，连接前通过网关更新规则集。",
+          private: "仅接管 10.77.0.0/24，公网沿用本机网络。",
+          global: "通过网关转发公网 TCP 和 UDP，保留私网及更具体的系统路由。",
+          smart: "大陆分配地址与局域网默认直连，其他公网流量经网关转发。",
+        }[$("mode").value],
+      );
+    }
+    function row(parent, a, b) {
+      const el = document.createElement("div");
+      for (const [tag, label] of [
+        ["dt", a],
+        ["dd", b],
+      ]) {
+        const item = document.createElement(parent === "stats" ? tag : "span");
+        item.textContent = label;
+        el.append(item);
+      }
+      $(parent).append(el);
+    }
+    async function refresh(reset = false) {
+      const current = ++revision,
+        next = await api("state");
+      if (current !== revision) return;
+      const s = next.status || {},
+        changed =
+          !state ||
+          next.running !== state.running ||
+          JSON.stringify(next.selection) !== JSON.stringify(state.selection) ||
+          JSON.stringify(next.profiles) !== JSON.stringify(state.profiles);
+      const saved = JSON.stringify(state?.selection);
+      state = next;
+      if (reset || changed) {
+        const previous = $("profile").value;
+        $("profile").replaceChildren(
+          ...next.profiles.map((p) => new Option(p.name, p.name)),
+        );
+        const chosen =
+          !reset &&
+          !next.running &&
+          JSON.stringify(next.selection) === saved &&
+          next.profiles.some((p) => p.name === previous)
+            ? previous
+            : next.selection?.profile;
+        select(chosen || $("profile").value);
+        if (!next.profiles.length) {
+          $("auto").checked = false;
+          $("direct").value = "";
+          $("tcp").value = "";
+          $("udp").value = "";
+          $("only").checked = false;
+          text("meta", "请先导入设备配置");
+          text("hint", "");
+          $("acl").hidden = true;
+          $("networks").hidden = true;
+        }
+      }
+      $("file").disabled = false;
+      $("immediate").disabled = next.running;
+      if (next.running) $("immediate").checked = false;
+      $("setup").hidden = next.system;
+      $("setup").disabled = next.running;
+      $("settings").disabled = next.running || !next.profiles.length;
+      $("remove").disabled = $("settings").disabled;
+      $("actions").hidden = !next.running;
+      if (reset || changed) {
+        $("alternatives").replaceChildren();
+        for (const p of next.profiles.filter(
+          (p) => next.running && p.name !== next.selection?.profile,
+        )) {
+          const btn = document.createElement("button");
+          btn.className = "quiet";
+          btn.textContent = "切换至 " + p.name;
+          btn.onclick = () =>
+            perform(async () => {
+              if (!confirm("切换至 " + p.name + " 会断开当前连接，继续吗？"))
+                return;
+              await api("switch", JSON.stringify(p.name));
+              await refresh(true);
+            });
+          $("alternatives").append(btn);
+        }
+      }
+      text(
+        "scope",
+        next.system ? "系统服务 · 仅限本机" : "前台管理器 · 仅限本机",
+      );
+      text(
+        "startup",
+        next.system
+          ? "系统管理器已安装。勾选自动连接后保存即可随系统启动。"
+          : "如需开机启动，请先授权安装或打开系统服务，再在新页面导入。系统服务与当前个人配置分开保存。",
+      );
+      text(
+        "badge",
+        next.running
+          ? { connected: "已连接", reconnecting: "重新连接中" }[s.state] ||
+              "正在连接"
+          : "未连接",
+      );
+      $("badge").classList.toggle("live", s.state === "connected");
+      text("failure", next.error || "");
+      $("stats").replaceChildren();
+      for (const [label, value] of [
+        ["虚拟网卡", s.interface],
+        ["本机地址", s.ip],
+        [
+          "最近握手",
+          s.handshake_age_seconds != null
+            ? s.handshake_age_seconds + " 秒前"
+            : null,
+        ],
+        ["私网 DNS", s.private_dns ? "正常" : null],
+        [
+          "私网上传 / 下载",
+          s.ip
+            ? [s.tx_bytes, s.rx_bytes]
+                .map((n) => (n / 1024).toFixed(1) + " KiB")
+                .join(" / ")
+            : null,
+        ],
+        ["重新连接次数", s.reconnects],
+      ])
+        row("stats", label, value ?? "—");
+      $("services").replaceChildren();
+      if (!s.services?.length) text("services", "暂无可见服务");
+      for (const x of s.services || [])
+        row("services", x.kind, x.ip + ":" + x.port);
+      text("peers", s.peers?.length ? "可见设备　" + s.peers.join(" · ") : "");
+    }
+    function select(name) {
+      const p = state.profiles.find((x) => x.name === name);
+      if (!p) return;
+      const c =
+        state.selection?.profile === name ? state.selection : p.settings || {};
+      $("profile").value = name;
+      $("mode").value = c.mode || (p.private ? "private" : "profile");
+      $("auto").checked = !!c.auto;
+      $("only").checked = !!c.outbound_only;
+      for (const [id, k] of [
+        ["direct", "direct"],
+        ["tcp", "listen_tcp"],
+        ["udp", "listen_udp"],
+      ])
+        $(id).value = (c[k] || []).join(", ");
+      mode();
+    }
+    $("profile").onchange = () => select($("profile").value);
+    for (const id of ["mode", "only"]) $(id).onchange = mode;
+    async function perform(action) {
+      if (busy) return;
+      busy = true;
+      revision++;
+      text("error", "");
+      text("notice", "");
+      $("file").disabled = true;
+      try {
+        await action();
+      } catch (e) {
+        text("error", e.message);
+      } finally {
+        busy = false;
+        $("file").disabled = !state;
+      }
+    }
+    function clearFile() {
+      pending = null;
+      $("file").value = "";
+      $("name").value = "";
+      $("retry").hidden = true;
+      text("picked", "");
+    }
+    function upload(files) {
+      if (busy || !state) return;
+      const incoming = files && Array.from(files);
+      return perform(async () => {
+        if (incoming) {
+          clearFile();
+          if (incoming.length !== 1) throw Error("每次只能导入一个文件。");
+          const f = incoming[0];
+          if (!/\.(bpf|json)$/i.test(f.name))
+            throw Error("请选择 .bpf 或 .json 文件。");
+          if (!f.size || f.size > 1048576)
+            throw Error("文件不能为空或超过 1 MiB。");
+          pending = f;
+          $("name").value = f.name
+            .replace(/\.(bpf|json)$/i, "")
+            .replace(/[^a-z0-9_-]+/gi, "-")
+            .slice(0, 64);
+        }
+        if (!pending) return;
+        const name = $("name").value,
+          connect = $("immediate").checked && !state.running;
+        try {
+          if (!/^[a-zA-Z0-9_-]{1,64}$/.test(name))
+            throw Error("名称请使用英文字母、数字、下划线或短横线。");
+          await api("import/" + name, pending);
+        } catch (e) {
+          $("retry").hidden = false;
+          text("picked", pending.name);
+          throw e;
+        }
+        clearFile();
+        $("immediate").checked = false;
+        text("notice", "已导入 " + name);
+        await refresh(true);
+        if (state.running) {
+          text("notice", "已导入 " + name + "，当前连接保持不变。");
+          return;
+        }
+        select(name);
+        if (connect) {
+          await api("start", JSON.stringify(name));
+          text("notice", "已导入 " + name + "，已提交连接请求。");
+          await refresh(true);
+        }
+      });
+    }
+    $("file").onchange = () => upload($("file").files);
+    $("import").onclick = () => upload();
+    $("cancel").onclick = () => {
+      if (!busy) {
+        clearFile();
+        text("error", "");
+      }
+    };
+    for (const type of ["dragover", "drop"])
+      document.addEventListener(type, (event) => event.preventDefault());
+    const drop = $("drop");
+    drop.ondragover = (e) => {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "copy";
+      drop.classList.add("active");
+    };
+    drop.ondragleave = () => drop.classList.remove("active");
+    drop.ondrop = (e) => {
+      e.preventDefault();
+      drop.classList.remove("active");
+      upload(e.dataTransfer.files);
+    };
+    for (const id of [
+      "save",
+      "connect",
+      "disconnect",
+      "reconnect",
+      "remove",
+      "setup",
+    ])
+      $(id).onclick = () =>
+        perform(async () => {
+          let path = id,
+            body;
+          if (id === "setup") {
+            if (
+              !confirm(
+                "将请求系统管理员授权，安装或打开本机 VPN 服务。服务独立保存配置，不会迁移个人配置。",
+              )
+            )
+              return;
+            text("notice", "请在系统授权窗口中确认…");
+            try {
+              await api("setup");
+            } catch (e) {
+              text("notice", "");
+              throw e;
+            }
+            text("notice", "已请求打开系统管理页，请在新页面中导入配置。");
+            return;
+          }
+          if (id === "remove") {
+            if (
+              !confirm(
+                "移除本机配置 " + $("profile").value + "？请确保已保留原文件。",
+              )
+            )
+              return;
+            path = "remove/" + $("profile").value;
+          } else if (id === "connect" || id === "save")
+            body = JSON.stringify(input());
+          await api(path, body);
+          await refresh(true);
+          text(
+            "notice",
+            { save: "设置已保存", remove: "配置已移除" }[id] || "",
+          );
+        });
+    async function poll() {
+      if (busy || refreshing) return;
+      refreshing = true;
+      try {
+        await refresh();
+      } catch (e) {
+        text("error", e.message);
+        text("badge", "管理器不可用");
+      } finally {
+        refreshing = false;
+      }
+    }
+    poll();
+    setInterval(poll, 2500);
+  </script>
+</html>

@@ -82,7 +82,48 @@ fn tcp(src: Ipv4Addr, dst: Ipv4Addr, from: u16, to: u16, syn: bool) -> Vec<u8> {
 }
 
 #[test]
+fn managed_exports_accept_both_system_interface_modes() {
+    for system in [true, false] {
+        let mut cfg = conf(1024);
+        cfg["endpoints"][0]["system"] = json!(system);
+        cfg["endpoints"][0]["mtu"] = json!(1280);
+        let p = profile::parse(&bpf(&cfg)).unwrap();
+        assert_eq!((p.ip, p.port), (LOCAL, 1024));
+        assert!(p.keys.is_some());
+        cfg["endpoints"][0]["peers"][0]["allowed_ips"] = json!(["0.0.0.0/0"]);
+        assert!(profile::parse(&bpf(&cfg)).is_err());
+    }
+}
+
+#[test]
 fn strict_profiles_and_nonsecret_errors() {
+    for (path, key, val) in [
+        ("/endpoints/0", "script", json!("ignored")),
+        ("/endpoints/0", "system", json!("true")),
+        ("/endpoints/0", "mtu", json!(9000)),
+        ("/endpoints/0/peers/0", "extension", json!({})),
+        (
+            "/endpoints/0/peers/0",
+            "persistent_keepalive_interval",
+            json!(65536),
+        ),
+    ] {
+        let mut cfg = conf(1024);
+        cfg.pointer_mut(path).unwrap()[key] = val;
+        assert!(profile::parse(&bpf(&cfg)).is_err(), "{key}");
+    }
+    for (seconds, expected) in [(0, None), (20, Some(20)), (50, Some(50))] {
+        let mut cfg = conf(1024);
+        cfg["endpoints"][0]["peers"][0]["persistent_keepalive_interval"] = json!(seconds);
+        assert_eq!(profile::parse(&bpf(&cfg)).unwrap().keepalive, expected);
+    }
+    let mut direct_cfg = conf(1024);
+    direct_cfg["route"] = json!({"default_domain_resolver":"default"});
+    direct_cfg["dns"] = json!({"servers":[{"type":"local","tag":"local"},{"type":"local","tag":"default"}],"final":"default"});
+    direct_cfg["outbounds"] = json!([{"type":"direct","tag":"direct","domain_resolver":"local"}]);
+    profile::parse(&bpf(&direct_cfg)).unwrap();
+    direct_cfg["outbounds"][0]["domain_resolver"] = json!("other");
+    assert!(profile::parse(&bpf(&direct_cfg)).is_err());
     let cfg = conf(1024);
     let p = profile::parse(&bpf(&cfg)).unwrap();
     assert_eq!((p.ip, p.port), (LOCAL, 1024));
@@ -135,7 +176,7 @@ fn strict_profiles_and_nonsecret_errors() {
     assert!(profile::parse(&bpf(&direct)).is_err());
     for line in [
         "connect n --listen-tcp 0",
-        "connect n --mode global",
+        "connect n --mode invalid",
         "probe n --service bad",
         "probe n --service a:ftp",
         "probe n --service a.b:udp",
@@ -150,6 +191,7 @@ fn strict_profiles_and_nonsecret_errors() {
         Command::Import {
             file: f.clone(),
             name: None,
+            connect: false,
         },
         dir.path().into(),
     )
@@ -482,7 +524,20 @@ async fn live_control_and_data_path() {
     profile::prepare(dir).unwrap();
     let (mem, app) = memory().await;
     let scenario = async {
-        let status = wait_state(dir, "connected").await;
+        // The handshake can finish before the directory response arrives.
+        let status = timeout(WAIT, async {
+            loop {
+                let status = wait_state(dir, "connected").await;
+                if status["full_access"] == json!([OTHER])
+                    && status["services"].as_array().is_some_and(|s| !s.is_empty())
+                {
+                    break status;
+                }
+                sleep(Duration::from_millis(40)).await;
+            }
+        })
+        .await
+        .unwrap();
         assert_eq!(status["interface"], "fixture");
         assert_eq!(status["full_access"], json!([OTHER]));
         assert!(execute(Command::Peers, dir)
@@ -738,7 +793,17 @@ fn echo_only_full_or_matched_reply() {
 #[ignore = "requires an isolated Bifrost test gateway"]
 async fn two_native_clients() {
     let load = |name| profile::parse(&profile::bytes(Path::new(name)).unwrap()).unwrap();
-    let (a, b) = (load("laptop.bpf"), load("studio.bpf"));
+    let restricted = load("laptop.bpf");
+    let (a, b) = (load("laptop-system.bpf"), load("studio.bpf"));
+    assert_eq!(restricted.ip, a.ip);
+    let incoming = packets::Flow {
+        peer: b.ip,
+        local: 54782,
+        remote: 9347,
+        protocol: 17,
+    };
+    assert!(!restricted.plan.allows(&incoming));
+    assert!(a.plan.allows(&incoming));
     let (ta, mut ra) = watch::channel(tunnel::Status::new(&a, "a"));
     let (tb, mut rb) = watch::channel(tunnel::Status::new(&b, "b"));
     let (left, app_a) = memory().await;
@@ -819,4 +884,116 @@ async fn two_native_clients() {
         result=tunnel::session(&b,&opts,&right,&tb,0)=>panic!("{result:?}"),
         result=timeout(Duration::from_secs(30),scenario)=>result.unwrap(),
     }
+}
+
+#[test]
+fn policy_inbound_scope_and_bad_references() {
+    let rule = json!({"inbound":["private-network"],"source_ip_cidr":["10.77.0.0/24"],"ip_cidr":["127.0.0.1/32"],"network":"tcp","port":[7455],"action":"route","outbound":"local"});
+    let mut cfg = conf(1224);
+    cfg["outbounds"] = json!([{"type":"direct","tag":"local"}]);
+    cfg["route"] = json!({"rules":[rule,{"inbound":["private-network"],"action":"reject"}],"final":"private-network"});
+    let p = profile::parse(&bpf(&cfg)).unwrap();
+    let flow = packets::Flow {
+        peer: OTHER,
+        local: 7455,
+        remote: 57321,
+        protocol: 6,
+    };
+    assert!(p.plan.allows(&flow));
+    assert!(!p.plan.allows(&packets::Flow {
+        protocol: 17,
+        ..flow
+    }));
+    assert!(!p.plan.allows(&packets::Flow { local: 22, ..flow }));
+    assert!(!p.plan.allows(&packets::Flow {
+        peer: Ipv4Addr::LOCALHOST,
+        ..flow
+    }));
+    for (key, v) in [
+        ("inbound", json!("missing")),
+        ("outbound", json!("missing")),
+        ("ip_cidr", json!("0.0.0.0/0")),
+        ("port", json!(-1)),
+    ] {
+        let mut bad = cfg.clone();
+        bad["route"]["rules"][0][key] = v;
+        assert!(profile::parse(&bpf(&bad)).is_err(), "{key}");
+    }
+    let set = json!({"type":"inline","tag":"x","rules":[]});
+    for invalid in [
+        json!({"inbounds":[{"type":"http"}]}),
+        json!({"route":{"rule_set":[set,set]}}),
+        json!({"route":{"rule_set":[{"tag":"x","type":"unknown"}]}}),
+        json!({"route":{"rule_set":[{"tag":"x","type":"remote","url":"https://example.org/custom"}]}}),
+        json!({"route":{"rules":[{"action":"reject","type":"logical","rules":[]}]}}),
+        json!({"route":{"rules":[{"action":"script"}]}}),
+        json!({"dns":{"servers":[{"type":"local","tag":"x"},{"type":"local","tag":"x"}]}}),
+        json!({"dns":{"rules":[{"action":"reject"}]}}),
+        json!({"dns":{"servers":[{"type":"https","tag":"x","server":"127.0.0.1","tls":{}}]}}),
+        json!({"dns":{"servers":[{"type":"https","tag":"x","path":"/custom","tls":{}}]}}),
+    ] {
+        assert!(policy::Plan::parse(&invalid).is_err(), "{invalid}");
+    }
+}
+
+#[tokio::test]
+async fn proxy_only_preflight_and_invalid_transports() {
+    let outbound = json!({"type":"trojan","tag":"gateway","server":"127.0.0.1","server_port":12345,"tls":{"enabled":true,"server_name":"localhost","certificate":["a","b"]},"password":"test"});
+    let config = json!({"outbounds":[outbound]});
+    let p = profile::parse(&bpf(&config)).unwrap();
+    assert_eq!(p.gateway.as_ref().unwrap().ca.as_deref(), Some("a\nb"));
+    assert!(p.keys.is_none());
+    let (tx, mut rx) = watch::channel(tunnel::Status::new(&p, "test"));
+    let opt = options();
+    assert!(tunnel::session(&p, &opt, &tunnel::Probe, &tx, 0)
+        .await
+        .is_err());
+    let (mem, _) = memory().await;
+    tokio::select! {
+        _=tunnel::session(&p,&opt,&mem,&tx,0)=>panic!("session closed"),
+        s=timeout(WAIT,rx.wait_for(|s|s.state=="connected"))=>{s.unwrap().unwrap();}
+    }
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("vpn");
+    profile::prepare(&dir).unwrap();
+    assert!(execute(
+        Command::Service {
+            action: "invalid".into()
+        },
+        &dir
+    )
+    .await
+    .is_err());
+    let src = root.path().join("proxy.bpf");
+    fs::write(&src, bpf(&config)).unwrap();
+    profile::store(&dir, &src, "proxy").unwrap();
+    for command in [
+        "connect proxy",
+        "connect proxy --direct 192.0.2.0/24",
+        "connect proxy --mode global --direct 192.0.2.0/24",
+    ] {
+        assert!(execute(cmd(command), &dir).await.is_err());
+    }
+    for (key, val) in [
+        ("server_port", json!(0)),
+        ("plugin", json!("x")),
+        ("tls", json!({"enabled":true,"insecure":true})),
+        ("tls", json!({"enabled":true,"extension":{}})),
+        ("tls", json!({"enabled":true,"certificate":false})),
+        ("type", json!("vmess")),
+    ] {
+        let mut g = outbound.clone();
+        g[key] = val;
+        assert!(gateway::Gateway::extract(&[g]).is_none(), "{key}");
+    }
+    let mut g = outbound;
+    g["type"] = json!("tuic");
+    g["uuid"] = json!("317a839d-1026-4824-85e3-44489b571c79");
+    g["udp_relay_mode"] = json!("other");
+    assert!(gateway::Gateway::extract(&[g.clone()]).is_none());
+    g["udp_relay_mode"] = json!("quic");
+    assert_eq!(
+        gateway::Gateway::extract(&[g]).unwrap().protocol.name(),
+        "tuic"
+    );
 }

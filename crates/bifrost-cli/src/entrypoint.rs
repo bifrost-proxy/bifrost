@@ -319,7 +319,10 @@ pub(crate) fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
 
     let is_client_mode =
         matches!(&cli.command, Some(Commands::Client(_))) || commands::client::is_active();
-    let _log_guard = if is_daemon_mode || is_client_mode {
+    // Elevated VPN service operations must never create root-owned log files in
+    // the invoking user's directory or depend on a writable proxy log directory.
+    let is_vpn = matches!(&cli.command, Some(Commands::Vpn { .. }));
+    let _log_guard = if is_daemon_mode || is_client_mode || is_vpn {
         None
     } else {
         let log_dir = cli
@@ -489,8 +492,10 @@ pub(crate) fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
         Some(Commands::Rule { action }) => handle_rule_command(action),
         Some(Commands::Group { action }) => handle_group_command(action),
         Some(Commands::Port { action }) => handle_port_command(action),
-        Some(Commands::Vpn { action }) => bifrost_vpn::run(action, data_dir())
-            .map_err(|err| BifrostError::Config(format!("Private VPN: {err}"))),
+        Some(Commands::Vpn { action, system }) => {
+            bifrost_vpn::run_scoped(action, data_dir(), system)
+                .map_err(|err| BifrostError::Config(format!("Private VPN: {err}")))
+        }
         Some(Commands::Device { action }) => {
             commands::device::run(action, get_effective_port(cli.port))
         }

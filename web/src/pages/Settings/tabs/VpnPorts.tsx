@@ -65,6 +65,18 @@ export default function VpnPorts({ onApplied }: { onApplied: () => void }) {
       data-testid="vpn-ports"
     >
       <Space direction="vertical" style={{ width: "100%" }} size="middle">
+        <details data-testid="vpn-client">
+          <summary style={{ cursor: "pointer" }}>
+            {t("settings.access.vpnClient")}
+          </summary>
+          <Typography.Paragraph>{t("settings.access.vpnClientHint")}</Typography.Paragraph>
+          <Typography.Text code copyable>
+            bifrost vpn open
+          </Typography.Text>
+          <Typography.Text code copyable>bifrost vpn manage</Typography.Text>
+          <Typography.Paragraph>{t("settings.access.vpnClientService")}</Typography.Paragraph>
+          <Typography.Text code copyable>bifrost vpn service dashboard</Typography.Text>
+        </details>
         <Row gutter={[20, 12]}>
           {active.map(([key, label, network]) => (
             <Col key={key} xs={24} md={12} xl={8}>

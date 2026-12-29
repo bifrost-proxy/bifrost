@@ -67,6 +67,7 @@ pub(crate) struct QuicUpstreamSpec {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct PoolKey {
+    uplink: Option<u32>,
     protocol: QuicUpstreamProtocol,
     host: String,
     port: u16,
@@ -96,6 +97,7 @@ impl QuicUpstreamSpec {
         }
 
         PoolKey {
+            uplink: crate::vpn_egress::UPLINK.try_with(|v| v.index).ok(),
             protocol: self.protocol,
             host: self.host.clone(),
             port: self.port,
@@ -396,6 +398,10 @@ async fn dial_fresh(spec: &QuicUpstreamSpec) -> Result<Arc<PooledConnection>> {
         last_used: Mutex::new(Instant::now()),
         next_assoc: AtomicU32::new(1),
     }))
+}
+
+pub(crate) async fn authenticate(spec: &QuicUpstreamSpec) -> Result<()> {
+    acquire_connection(spec, None).await.map(|_| ())
 }
 
 async fn acquire_connection(
