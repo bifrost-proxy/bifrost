@@ -349,3 +349,106 @@ fn full_access_echo_and_online_peers_follow_live_grants() {
     net.consume(&b, &datagram, &center);
     assert!(br.try_recv().is_err() && ar.try_recv().is_err());
 }
+
+#[test]
+fn short_connections_release_peer_capacity_for_tcp_and_udp_under_pressure() {
+    let (_dir, center, a, b, _) = setup_three_peers();
+    let acl = format!(
+        r#"{{"rules":[{{"from":"{}","to":"{}","tcp":[7455],"udp":[7455]}}]}}"#,
+        a.id, b.id
+    );
+    let network = Network::new(&acl).unwrap();
+    let (_ra, mut a_rx) = network.register(&a).unwrap();
+    let (_rb, mut b_rx) = network.register(&b).unwrap();
+    for i in 0..(2 * MAX_FLOWS_PER_PEER) {
+        let local = (A, 40000 + i as u16);
+        let remote = (B, 7455);
+        for (source, rx, packet) in [
+            (
+                &a,
+                &mut b_rx,
+                tcp_packet(local, remote, true, None, false, &[]),
+            ),
+            (
+                &b,
+                &mut a_rx,
+                tcp_packet(remote, local, true, Some(101), false, &[]),
+            ),
+        ] {
+            network.consume_member(source, &packet, &center, &None);
+            assert!(rx.try_recv().is_ok(), "connection {i}");
+        }
+        // Keep one established and one half-closed socket across the burst.
+        if i > 0 {
+            let fin = tcp_packet(local, remote, false, Some(101), true, &[]);
+            network.consume_member(&a, &fin, &center, &None);
+            b_rx.try_recv().unwrap();
+        }
+        if i > 1 {
+            let fin = tcp_packet(remote, local, false, Some(102), true, &[]);
+            network.consume_member(&b, &fin, &center, &None);
+            a_rx.try_recv().unwrap();
+        }
+    }
+    let mut udp = Vec::new();
+    PacketBuilder::ipv4(A, B, 64)
+        .udp(53000, 7455)
+        .write(&mut udp, b"ping")
+        .unwrap();
+    network.consume_member(&a, &udp, &center, &None);
+    b_rx.try_recv().unwrap();
+    let state = network.state.lock();
+    assert_eq!(state.flows.len(), MAX_FLOWS_PER_PEER);
+    for port in [40000, 40001, 40000 + 2 * MAX_FLOWS_PER_PEER as u16 - 1] {
+        assert!(state.flows.keys().any(|key| key.sport == port));
+    }
+}
+
+#[test]
+fn global_pressure_reclaims_only_after_delivery_has_been_queued() {
+    let (_dir, center, a, b, c) = setup_three_peers();
+    let acl = format!(
+        r#"{{"rules":[{{"from":"{}","to":"{}","tcp":[7455]}},{{"from":"{}","to":"{}","tcp":[7455]}}]}}"#,
+        a.id, b.id, a.id, c.id
+    );
+    let network = Network::new(&acl).unwrap();
+    let (_ra, _a_rx) = network.register(&a).unwrap();
+    let (_rb, mut b_rx) = network.register(&b).unwrap();
+    let (_rc, mut c_rx) = network.register(&c).unwrap();
+    let syn = tcp_packet((A, 40000), (B, 7455), true, None, false, &[]);
+    network.consume_member(&a, &syn, &center, &None);
+    b_rx.try_recv().unwrap();
+    let closed = {
+        let mut state = network.state.lock();
+        let (&key, flow) = state.flows.iter().next().unwrap();
+        let (revision, to) = (flow.policy_revision, flow.to);
+        for i in 1..MAX_FLOWS {
+            state.flows.insert(
+                Tuple {
+                    sport: i as u16,
+                    ..key
+                },
+                Flow {
+                    from: 100 + (i / MAX_FLOWS_PER_PEER) as u64,
+                    to,
+                    policy_revision: revision,
+                    ha: None,
+                    last: Instant::now(),
+                    fin: if i == 1 { 3 } else { 0 },
+                    seen_reply: true,
+                },
+            );
+        }
+        Tuple { sport: 1, ..key }
+    };
+    b_rx.close();
+    let next = tcp_packet((A, 40001), (B, 7455), true, None, false, &[]);
+    network.consume_member(&a, &next, &center, &None);
+    assert!(network.state.lock().flows.contains_key(&closed));
+    let allowed = tcp_packet((A, 40002), (C, 7455), true, None, false, &[]);
+    network.consume_member(&a, &allowed, &center, &None);
+    c_rx.try_recv().unwrap();
+    let state = network.state.lock();
+    assert_eq!(state.flows.len(), MAX_FLOWS);
+    assert!(!state.flows.contains_key(&closed));
+}

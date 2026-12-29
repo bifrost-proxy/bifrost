@@ -420,3 +420,52 @@ async fn encrypted_flow_accounting() {
         r=timeout(Duration::from_secs(30),flows::CURRENT.scope(journal, exercise))=>r.unwrap()
     }
 }
+
+#[tokio::test]
+async fn blocked_tun_write_does_not_stall_ingress() {
+    struct Blocked {
+        rx: Mutex<mpsc::Receiver<Vec<u8>>>,
+        writing: tokio::sync::Notify,
+    }
+    impl Link for Blocked {
+        async fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+            let packet = self.rx.lock().await.recv().await.unwrap();
+            buf[..packet.len()].copy_from_slice(&packet);
+            Ok(packet.len())
+        }
+        async fn write(&self, _: &[u8]) -> io::Result<()> {
+            self.writing.notify_one();
+            std::future::pending().await
+        }
+    }
+    let exit = Arc::new(fixture("profile", fake()).await);
+    let (send, rx) = mpsc::channel(1);
+    let dev = Blocked {
+        rx: Mutex::new(rx),
+        writing: Default::default(),
+    };
+    let (tx, mut private) = mpsc::channel(1);
+    let scenario = async {
+        let mut dns = vec![];
+        PacketBuilder::ipv4([198, 18, 0, 1], [192, 0, 2, 1], 64)
+            .udp(20000, 53)
+            .write(&mut dns, &question())
+            .unwrap();
+        send.send(dns).await.unwrap();
+        dev.writing.notified().await;
+        let mut packet = vec![];
+        PacketBuilder::ipv4([10, 77, 0, 2], [10, 77, 0, 4], 64)
+            .udp(20001, 7455)
+            .write(&mut packet, b"private")
+            .unwrap();
+        send.send(packet.clone()).await.unwrap();
+        assert_eq!(private.recv().await.unwrap(), packet);
+        send.send(Vec::new()).await.unwrap();
+    };
+    let (result, ()) = timeout(Duration::from_secs(2), async {
+        tokio::join!(super::super::forward(&dev, exit, tx), scenario)
+    })
+    .await
+    .expect("blocked output stalled the adapter reader or shutdown");
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+}
