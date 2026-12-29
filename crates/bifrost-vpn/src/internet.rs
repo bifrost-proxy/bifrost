@@ -1,4 +1,4 @@
-//! One adapter, two independent data paths. WireGuard retries must not stall HY2.
+//! One public stack per adapter and one shared private path. WireGuard retries must not stall HY2.
 mod dispatch;
 pub(crate) mod sync;
 use super::*;
@@ -164,11 +164,12 @@ async fn forward(
     dev: &impl Link,
     exit: Arc<Exit>,
     private: mpsc::Sender<Vec<u8>>,
+    mtu: u16,
 ) -> io::Result<()> {
     let (stack, runner, udp, tcp) = netstack_smoltcp::StackBuilder::default()
         .enable_tcp(true)
         .enable_udp(true)
-        .mtu(MTU as usize)
+        .mtu(mtu as usize)
         .build()?;
     let (mut feed, mut frames) = stack.split();
     let mut runner = runner.unwrap();
@@ -249,23 +250,48 @@ pub async fn connect(
     mode: &str,
     direct: Vec<ipnet::IpNet>,
 ) -> io::Result<String> {
-    let mut networks = direct;
-    if mode == "smart" {
-        networks.extend(&p.plan.exclude)
-    }
     let exit =
-        Arc::new(Exit::open(&mut p, routes::Split::new(mode == "smart", networks)?, mode).await?);
-    let dev = tunnel::adapter_for(p.ip, true).await?;
-    let name = dev.name()?;
-    let _guard = routes::Routes::install(name.clone())?;
+        Arc::new(Exit::open(&mut p, routes::Split::new(mode == "smart", direct)?, mode).await?);
+    run_adapters::<tun_rs::AsyncDevice>(dir, &p, opts, exit, routes::change).await
+}
+
+async fn run_adapters<D: tunnel::Device>(
+    dir: &Path,
+    p: &profile::Profile,
+    opts: &Options,
+    exit: Arc<Exit>,
+    apply: fn(&str, &str, bool) -> io::Result<()>,
+) -> io::Result<String> {
+    let mut devices = vec![];
+    let mut guards = vec![];
+    let mut names = vec![];
+    let plans = &p.plan.adapters;
+    for i in 0..plans.len().max(1) {
+        let a = plans.get(i);
+        let ip = if i == 0 { p.ip } else { plans[i].v4.addr() };
+        let (dev, name) = tunnel::adapter_for::<D>(ip, true, a).await?;
+        guards.push(routes::Routes::install(name.clone(), a, apply)?);
+        names.push(name);
+        devices.push(dev);
+    }
+    let name = names.join(",");
     let (tx, rx) = mpsc::channel(256);
     let link = Private {
-        dev: &dev,
+        dev: &devices[0],
         rx: Mutex::new(rx),
     };
+    let mut stacks = futures_util::stream::FuturesUnordered::new();
+    for (i, dev) in devices.iter().enumerate() {
+        stacks.push(forward(
+            dev,
+            exit.clone(),
+            tx.clone(),
+            plans.get(i).map_or(MTU, |a| a.mtu),
+        ));
+    }
     tokio::select! {
-        r=control::serve(dir,&p,opts,&link,&name)=>r?,
-        r=forward(&dev,exit.clone(),tx)=>r?,
+        r=control::serve(dir,p,opts,&link,&name)=>r?,
+        Some(r)=stacks.next()=>r?,
         _=exit.test_groups()=>unreachable!(),
         _=exit.refresh()=>unreachable!(),
     }

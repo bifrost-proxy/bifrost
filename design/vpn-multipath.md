@@ -110,3 +110,32 @@ A zero weight drains new requests without terminating existing TCP streams.
 Publishing an explicit account deny closes pooled TCP streams for that
 protocol and user, including streams opened before the drain. This guarantee
 does not cover arbitrary edits to domain rules or existing direct connections.
+
+## UDP flow pressure and TUN ownership
+
+A HY2 session does not notify the gateway when a client stops using a UDP
+association. Each connection defaults to 128 flows. A server may set
+`BIFROST_HY2_UDP_FLOWS` to 8–512. Missing or invalid values use 128.
+At capacity, the gateway can retire the oldest association with exactly one
+request and one forwarded reply. Multiple requests or replies, unanswered
+requests and private overlay flows stay protected until normal expiration.
+This is a heuristic. A later packet on a retired association may receive
+a new upstream source port. Replies queued by an old task are discarded
+on tuple reuse. TUIC and WireGuard retain their existing limits. QUIC details
+report active flows, reclaims, capacity drops and queue overflow separately.
+
+A TUN inbound defines one IPv4 and optionally one IPv6 interface address,
+an optional OS-compatible name, and an MTU between 1280 and 65535. Up to
+16 non-overlapping adapters share the egress policy and run separate IP
+stacks. A profile with no explicit TUN keeps the built-in adapter and routes.
+In combined mode the first adapter also owns the managed private IPv4 address.
+WireGuard retains its separate MTU requirement.
+
+With auto_route enabled, install the requested prefixes minus exclusions,
+or the configured address families when no prefixes were specified.
+Represent a full default by two /1 routes to preserve the system default.
+The first adapter owns identical prefixes. Distinct prefixes use ordinary
+longest-prefix routing. With auto_route disabled, only connected routes are
+created by the OS. No host firewall changes are made. strict_route=true
+and alternative network stacks are rejected. Failed setup or shutdown
+releases only the routes successfully installed by this session.

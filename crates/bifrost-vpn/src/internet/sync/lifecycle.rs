@@ -33,11 +33,7 @@ impl ModeConfig<'_> {
             p.gateway.as_mut().ok_or_else(bad)?.host =
                 old.gateway.as_ref().ok_or_else(bad)?.host.clone();
         }
-        let mut networks = self.direct.clone();
-        if self.mode == "smart" {
-            networks.extend(&p.plan.exclude)
-        }
-        let split = routes::Split::new(self.mode == "smart", networks)?;
+        let split = routes::Split::new(self.mode == "smart", self.direct.clone())?;
         let exit = Exit::open(&mut p, split, self.mode).await?;
         Ok(Runtime {
             p,
@@ -60,12 +56,14 @@ impl State {
     ) -> io::Result<String> {
         let config = ModeConfig { mode, direct };
         let current = self.start(&config).await?;
-        let dev = tunnel::adapter_for(current.p.ip, current.exit.is_some()).await?;
-        let name = dev.name()?;
+        let plan = current.p.plan.adapters.first();
+        let (dev, name) =
+            tunnel::adapter_for::<tun_rs::AsyncDevice>(current.p.ip, current.exit.is_some(), plan)
+                .await?;
         let _routes = current
             .exit
             .as_ref()
-            .map(|_| routes::Routes::install(name.clone()))
+            .map(|_| routes::Routes::install(name.clone(), plan, routes::change))
             .transpose()?;
         self.run(config, current, dir, opts, &dev, &name).await
     }
@@ -120,9 +118,10 @@ impl State {
                     dev,
                     rx: Mutex::new(rx),
                 };
+                let mtu = p.plan.adapters.first().map_or(MTU, |a| a.mtu);
                 tokio::select! {
                 r=control::serve(dir,p,opts,&link,name)=>return r.map(|_|String::new()),
-                r=forward(dev,exit.clone(),tx)=>return r.map(|_|String::new()),
+                r=forward(dev,exit.clone(),tx,mtu)=>return r.map(|_|String::new()),
                 _=exit.test_groups()=>unreachable!(),
                 _=exit.refresh()=>unreachable!(),
                 r=self.watch(&config,p,Some(exit),Transport::Proxy(&exit.gateway),&mut trial)=>r

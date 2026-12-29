@@ -14,24 +14,83 @@ use tokio::{
     time::{interval, sleep, timeout},
 };
 
+/// OS boundary for provisioning and verifying a TUN. The packet path only
+/// needs Link. Route ownership stays with the caller until all stacks stop.
+pub(crate) trait Device: Link + Sized {
+    fn create(builder: tun_rs::DeviceBuilder) -> io::Result<Self>;
+    fn add_private(&self, ip: Ipv4Addr) -> io::Result<()>;
+    fn inspect(&self) -> io::Result<(String, u16, Vec<IpAddr>)>;
+}
+impl Device for tun_rs::AsyncDevice {
+    fn create(builder: tun_rs::DeviceBuilder) -> io::Result<Self> {
+        open(builder)
+    }
+    fn add_private(&self, ip: Ipv4Addr) -> io::Result<()> {
+        self.add_address_v4(ip, 24)
+    }
+    fn inspect(&self) -> io::Result<(String, u16, Vec<IpAddr>)> {
+        Ok((self.name()?, self.mtu()?, self.addresses()?))
+    }
+}
+
 /// Interface lifetime is bound to this process. No global route or resolver writes.
 pub async fn adapter(ip: Ipv4Addr) -> io::Result<tun_rs::AsyncDevice> {
-    adapter_for(ip, false).await
+    Ok(adapter_for(ip, false, None).await?.0)
 }
-pub async fn adapter_for(ip: Ipv4Addr, public: bool) -> io::Result<tun_rs::AsyncDevice> {
+pub async fn adapter_for<D: Device>(
+    ip: Ipv4Addr,
+    public: bool,
+    plan: Option<&policy::adapters::Adapter>,
+) -> io::Result<(D, String)> {
     if in_net(ip) {
         ensure_free(getifaddrs::getifaddrs()?.filter_map(|i| i.address.ip_addr()))?;
     }
-    let builder =
-        tun_rs::DeviceBuilder::new()
-            .mtu(MTU)
-            .ipv4(ip, if in_net(ip) { 24 } else { 30 }, None);
-    let builder = if public {
-        builder.ipv6("fd77:bf::2", 128)
+    let mtu = plan.map_or(MTU, |a| a.mtu);
+    let mut builder = tun_rs::DeviceBuilder::new().mtu(mtu);
+    if let Some(a) = plan {
+        if let Some(name) = &a.name {
+            if getifaddrs::getifaddrs()?.any(|i| i.name == *name) {
+                return Err(invalid("TUN interface already exists"));
+            }
+            builder = builder.name(name);
+        }
+        builder = builder.ipv4(a.v4.addr(), a.v4.prefix_len(), None);
+        if let Some(ip6) = a.v6 {
+            builder = builder.ipv6(ip6.addr(), ip6.prefix_len());
+        }
     } else {
-        builder
-    };
-    open(builder, ip).await
+        builder = builder.ipv4(ip, if in_net(ip) { 24 } else { 30 }, None);
+        if public {
+            builder = builder.ipv6("fd77:bf::2", 128);
+        }
+    }
+    let dev = D::create(builder)?;
+    if plan.is_some() && in_net(ip) {
+        dev.add_private(ip)?;
+    }
+    for _ in 0..30 {
+        let (name, actual_mtu, actual) = dev.inspect()?;
+        if plan
+            .and_then(|p| p.name.as_ref())
+            .is_some_and(|n| *n != name)
+        {
+            return Err(invalid("System did not honor requested TUN interface name"));
+        }
+        if actual_mtu == mtu
+            && actual.contains(&ip.into())
+            && plan.is_none_or(|a| {
+                actual.contains(&a.v4.addr().into())
+                    && a.v6.is_none_or(|v| actual.contains(&v.addr().into()))
+            })
+            && (!in_net(ip) || route_ready(ip, source_for))
+        {
+            return Ok((dev, name));
+        }
+        sleep(Duration::from_millis(200)).await;
+    }
+    Err(invalid(
+        "Cannot verify TUN addresses, private routes and MTU",
+    ))
 }
 
 fn ensure_free(mut addresses: impl Iterator<Item = IpAddr>) -> io::Result<()> {
@@ -42,7 +101,7 @@ fn ensure_free(mut addresses: impl Iterator<Item = IpAddr>) -> io::Result<()> {
     }
     Ok(())
 }
-async fn open(builder: tun_rs::DeviceBuilder, ip: Ipv4Addr) -> io::Result<tun_rs::AsyncDevice> {
+fn open(builder: tun_rs::DeviceBuilder) -> io::Result<tun_rs::AsyncDevice> {
     #[cfg(embedded_wintun)]
     let driver = tempfile::Builder::new()
         .prefix("bifrost-driver-")
@@ -69,19 +128,7 @@ async fn open(builder: tun_rs::DeviceBuilder, ip: Ipv4Addr) -> io::Result<tun_rs
                 .to_owned(),
         )
     };
-    let dev = builder.build_async()?;
-    // Allow time for Windows duplicate address detection.
-    for _ in 0..30 {
-        if (!in_net(ip) && source_for(Ipv4Addr::new(198, 18, 0, 2)) == Some(ip))
-            || (in_net(ip) && route_ready(ip, source_for))
-        {
-            return Ok(dev);
-        }
-        sleep(Duration::from_millis(200)).await;
-    }
-    Err(invalid(
-        "Cannot verify the private interface route. Check competing VPN routes.",
-    ))
+    builder.build_async()
 }
 fn route_ready(ip: Ipv4Addr, source: impl Fn(Ipv4Addr) -> Option<Ipv4Addr>) -> bool {
     let sample = if ip.octets()[3] == 254 { 253 } else { 254 };

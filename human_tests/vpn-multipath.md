@@ -11,3 +11,6 @@
 
 5. **地址改写和三跳回滚**。运行 `python3 e2e-tests/tests/test_vpn_routing_acceptance.py`。Trojan 与 Shadowsocks 各做 40 次 TCP 和 40 次 UDP，核对原目标地址、端口及完整载荷。验证三跳身份和收发计数，拒绝中间跳后目标不能收到数据，回滚后恢复。
 6. **分发与撤权**。同一次运行分别建立 100 条 TCP 和 100 条 UDP，3 比 2 的池各分到 60 和 40。最少连接模式下保留长连接并检查短连接流向。排空原节点后旧 TCP 仍可发送，发布账户拒绝后对端收到关闭，所有节点排空时禁止绕行。
+
+7. **HY2 会话回收**。设置 `SING_BOX_BIN` 指向 sing-box 1.14.11。运行 `python3 e2e-tests/tests/test_hy2_udp_capacity.py`。两轮分别新建 1200 和 10000 个 UDP 会话，核对每个回包和常驻会话的上游端口。检查回收计数增加、容量丢弃和队列溢出均为零。在设置的 QUIC 连接详情中核对这三个计数，检查亮暗主题。
+8. **多网卡与回滚**。在有 iproute2、unshare、nsenter 的 Linux 测试虚拟机中，使用管理员权限设置 `BIFROST_BIN` 并运行 `python3 e2e-tests/tests/test_vpn_tun_routes.py`。用两个独立网络命名空间核对 1380 和 1400 的实际 MTU、地址、IPv4 和 IPv6 包含及排除路由、两条路径的 TCP 和 UDP 回显。关闭自动路由后验证手动添加路由。第二张网卡名称冲突时，第一张网卡及新增路由均应撤销。
