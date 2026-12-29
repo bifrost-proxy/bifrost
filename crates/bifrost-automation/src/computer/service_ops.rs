@@ -255,19 +255,9 @@ impl ComputerService {
 
     pub(crate) fn exec_windows(&self, app_filter: Option<&str>) -> Result<Value> {
         let windows = self.backend.list_windows()?;
-        let filtered: Vec<WindowSummary> = match app_filter {
-            Some(f) => {
-                let n = f.to_ascii_lowercase();
-                windows
-                    .into_iter()
-                    .filter(|w| {
-                        w.app.to_ascii_lowercase().contains(&n)
-                            || w.bundle_id
-                                .as_deref()
-                                .is_some_and(|b| b.to_ascii_lowercase().contains(&n))
-                    })
-                    .collect()
-            }
+        let filtered: Vec<WindowSummary> = match app_filter.map(str::trim).filter(|s| !s.is_empty())
+        {
+            Some(f) => super::app_match::filter_windows_by_app(windows, f),
             None => windows,
         };
         Ok(json!({ "windows": filtered }))

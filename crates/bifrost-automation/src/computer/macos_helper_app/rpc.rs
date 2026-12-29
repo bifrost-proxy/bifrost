@@ -432,8 +432,12 @@ pub(crate) fn handle_helper_rpc_request(
             } else {
                 None
             };
-            match window_target::with_destination(destination, || {
-                computer.execute_command(op, &args, AutomationScope::Control, &cfg)
+            let read_only_window_cache =
+                (op == "state" && !windows.is_empty()).then(|| windows.clone());
+            match window_target::with_cached_windows(read_only_window_cache, || {
+                window_target::with_destination(destination, || {
+                    computer.execute_command(op, &args, AutomationScope::Control, &cfg)
+                })
             }) {
                 Ok(val) => {
                     cursor::after_input(state, computer, marker, op, &args, &val);

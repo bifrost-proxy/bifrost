@@ -18,6 +18,33 @@ pub(super) struct Destination {
 
 thread_local! {
     static DESTINATION: Cell<Option<Destination>> = const { Cell::new(None) };
+    #[cfg(target_os = "macos")]
+    static REQUEST_WINDOWS: std::cell::RefCell<Option<Vec<WindowSummary>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn cached_request_windows() -> Option<Vec<WindowSummary>> {
+    REQUEST_WINDOWS.with(|slot| slot.borrow().clone())
+}
+
+/// Binds a pre-fetched window list for the duration of a single read-only request (e.g. `state`)
+/// so policy checks and AX root resolution do not re-enumerate CoreGraphics & offscreen AXWindows
+/// multiple times within the same RPC.
+#[cfg(target_os = "macos")]
+pub(crate) fn with_cached_windows<T>(
+    windows: Option<Vec<WindowSummary>>,
+    execute: impl FnOnce() -> T,
+) -> T {
+    struct Reset(Option<Vec<WindowSummary>>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            REQUEST_WINDOWS.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = REQUEST_WINDOWS.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), windows));
+    let _reset = Reset(prev);
+    execute()
 }
 
 // The overlay follows its window. Persist the virtual input point in the
@@ -66,21 +93,27 @@ pub(super) fn resolve<'a>(args: &Value, windows: &'a [WindowSummary]) -> Option<
     if app.is_none() && bundle.is_none() && id.is_none() && pid.is_none() {
         return None;
     }
-    windows.iter().find(|w| {
-        let matches_bundle = |s: &str| {
-            w.bundle_id
-                .as_deref()
-                .is_some_and(|b| b.eq_ignore_ascii_case(s))
-        };
-        w.pid > 0
-            && w.pid <= i32::MAX as u32
-            && w.width > 0.
-            && w.height > 0.
-            && app.is_none_or(|s| w.app.eq_ignore_ascii_case(s) || matches_bundle(s))
-            && bundle.is_none_or(matches_bundle)
-            && id.is_none_or(|id| w.id == id)
-            && pid.is_none_or(|pid| u64::from(w.pid) == pid)
-    })
+    windows
+        .iter()
+        .enumerate()
+        .filter_map(|(z_order, w)| {
+            if w.pid == 0 || w.pid > i32::MAX as u32 || w.width <= 0. || w.height <= 0. {
+                return None;
+            }
+            if id.is_some_and(|target_id| w.id != target_id)
+                || pid.is_some_and(|target_pid| u64::from(w.pid) != target_pid)
+            {
+                return None;
+            }
+            let rank = if app.is_some() || bundle.is_some() {
+                super::app_match::match_window_rank(w, app, bundle, None)?
+            } else {
+                super::app_match::AppMatchRank::ExactBundleId
+            };
+            Some(((rank, z_order), w))
+        })
+        .min_by_key(|(key, _)| *key)
+        .map(|(_, w)| w)
 }
 
 pub(super) fn frame(w: &WindowSummary) -> DisplayBounds {

@@ -150,6 +150,7 @@ pub struct RunningAppInfo {
     pub pid: u32,
     pub name: Option<String>,
     pub bundle_id: Option<String>,
+    pub executable_name: Option<String>,
     pub active: bool,
 }
 
@@ -330,11 +331,18 @@ unsafe fn extract_running_app(app_obj: ObjcId) -> Option<RunningAppInfo> {
     }
     let name = nsstring_to_rust(msg_send_id0(app_obj, get_sel("localizedName")));
     let bundle_id = nsstring_to_rust(msg_send_id0(app_obj, get_sel("bundleIdentifier")));
+    let exec_url = msg_send_id0(app_obj, get_sel("executableURL"));
+    let executable_name = if exec_url.is_null() {
+        None
+    } else {
+        nsstring_to_rust(msg_send_id0(exec_url, get_sel("lastPathComponent")))
+    };
     let active = msg_send_bool0(app_obj, get_sel("isActive"));
     Some(RunningAppInfo {
         pid: pid_raw as u32,
         name,
         bundle_id,
+        executable_name,
         active,
     })
 }
@@ -387,6 +395,30 @@ pub fn running_application_bundle_path(pid: u32) -> Option<PathBuf> {
             return None;
         }
         nsstring_to_rust(msg_send_id0(url, get_sel("path"))).map(PathBuf::from)
+    }
+}
+
+/// O(1) lookup for a single running process's bundle identifier without enumerating all apps.
+pub fn running_application_bundle_id(pid: u32) -> Option<String> {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return None;
+    }
+    let _pool = AutoreleasePool::new();
+    let cls = get_class("NSRunningApplication");
+    if cls.is_null() {
+        return None;
+    }
+    // SAFETY: Standard AppKit +[NSRunningApplication runningApplicationWithProcessIdentifier:].
+    unsafe {
+        let app = msg_send_id_i32(
+            cls,
+            get_sel("runningApplicationWithProcessIdentifier:"),
+            pid as i32,
+        );
+        if app.is_null() {
+            return None;
+        }
+        nsstring_to_rust(msg_send_id0(app, get_sel("bundleIdentifier")))
     }
 }
 
@@ -464,51 +496,30 @@ pub fn activate_running_application_by_bundle_id(bundle_id: &str) -> bool {
     false
 }
 
-/// Activates an already-running macOS application by matching `bundle_id` first, then `localizedName`.
+/// Activates an already-running macOS application using prioritized matching:
+/// exact bundle ID > exact localized/executable name > exact token/segment > word-boundary prefix.
 pub fn activate_running_application(app_or_bundle: &str) -> bool {
-    let target = app_or_bundle.trim().to_ascii_lowercase();
+    let target = app_or_bundle.trim();
     if target.is_empty() {
         return false;
     }
-    if activate_running_application_by_bundle_id(&target) {
+    if activate_running_application_by_bundle_id(target) {
         return true;
     }
-    let _pool = AutoreleasePool::new();
-    let ws_cls = get_class("NSWorkspace");
-    if ws_cls.is_null() {
-        return false;
-    }
-    // SAFETY: Standard AppKit NSWorkspace runningApplications traversal + activateWithOptions:.
-    unsafe {
-        let ws = msg_send_id0(ws_cls, get_sel("sharedWorkspace"));
-        if ws.is_null() {
-            return false;
-        }
-        let arr = msg_send_id0(ws, get_sel("runningApplications"));
-        if arr.is_null() {
-            return false;
-        }
-        let count = msg_send_usize0(arr, get_sel("count"));
-        let sel_obj_at = get_sel("objectAtIndex:");
-        let sel_name = get_sel("localizedName");
-        let sel_activate = get_sel("activateWithOptions:");
-        for i in 0..count {
-            let app_obj = msg_send_id_usize(arr, sel_obj_at, i);
-            if app_obj.is_null() {
-                continue;
-            }
-            if let Some(name) = nsstring_to_rust(msg_send_id0(app_obj, sel_name)) {
-                if name.to_ascii_lowercase() == target {
-                    return msg_send_bool_usize(
-                        app_obj,
-                        sel_activate,
-                        NS_APPLICATION_ACTIVATE_IGNORING_OTHER_APPS,
-                    );
-                }
-            }
-        }
-    }
-    false
+    let best_pid = running_applications()
+        .into_values()
+        .filter_map(|info| {
+            let rank = super::app_match::match_app_rank(
+                target,
+                info.name.as_deref(),
+                info.bundle_id.as_deref(),
+                info.executable_name.as_deref(),
+            )?;
+            Some((rank, !info.active, info.pid))
+        })
+        .min()
+        .map(|(_, _, pid)| pid);
+    best_pid.is_some_and(activate_running_application_by_pid)
 }
 
 /// Activates a running macOS application by PID using `NSRunningApplication.activateWithOptions:`.

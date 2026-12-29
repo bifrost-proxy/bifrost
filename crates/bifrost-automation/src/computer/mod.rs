@@ -1,3 +1,4 @@
+pub(crate) mod app_match;
 mod approval_channel;
 mod ax_scope;
 #[cfg(test)]

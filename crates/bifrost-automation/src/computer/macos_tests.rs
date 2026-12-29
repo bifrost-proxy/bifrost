@@ -654,3 +654,245 @@ fn collect_ax_tree_and_ime_strategy_and_synthetic_mouse_tap_callback_execute_cle
         assert!(sw.is_aborted());
     }
 }
+
+#[test]
+fn prioritized_pid_selection_chromium_retry_count_and_cached_window_list_work() {
+    use std::collections::HashMap;
+
+    let mut running = HashMap::new();
+    running.insert(
+        100,
+        macos_objc::RunningAppInfo {
+            pid: 100,
+            name: Some("ChatGPT".into()),
+            bundle_id: Some("com.openai.codex".into()),
+            executable_name: Some("ChatGPT".into()),
+            active: true,
+        },
+    );
+    let chatgpt_win = WindowSummary {
+        id: 1,
+        app: "ChatGPT".into(),
+        bundle_id: Some("com.openai.codex".into()),
+        pid: 100,
+        title: "ChatGPT".into(),
+        x: 0.0,
+        y: 0.0,
+        width: 900.0,
+        height: 700.0,
+        minimized: None,
+        is_private_browser: None,
+    };
+
+    // Empty query and --app Code when only ChatGPT (com.openai.codex) is running -> None.
+    assert_eq!(
+        select_best_app_pid("   ", std::slice::from_ref(&chatgpt_win), &running),
+        None
+    );
+    assert_eq!(
+        select_best_app_pid("Code", std::slice::from_ref(&chatgpt_win), &running),
+        None
+    );
+
+    // Add VS Code windowless running app -> resolved via running apps even without window.
+    running.insert(
+        200,
+        macos_objc::RunningAppInfo {
+            pid: 200,
+            name: Some("Code".into()),
+            bundle_id: Some("com.microsoft.VSCode".into()),
+            executable_name: Some("Code".into()),
+            active: false,
+        },
+    );
+    assert_eq!(
+        select_best_app_pid("Code", std::slice::from_ref(&chatgpt_win), &running),
+        Some(200)
+    );
+
+    // Exact running app outranks token-matched window; exact window beats running app on tie.
+    let vs_insiders_win = WindowSummary {
+        id: 2,
+        app: "Visual Studio Code".into(),
+        bundle_id: Some("com.microsoft.VSCodeInsiders".into()),
+        pid: 201,
+        title: "Insiders".into(),
+        x: 0.0,
+        y: 0.0,
+        width: 1000.0,
+        height: 800.0,
+        minimized: None,
+        is_private_browser: None,
+    };
+    assert_eq!(
+        select_best_app_pid(
+            "Code",
+            &[chatgpt_win.clone(), vs_insiders_win.clone()],
+            &running
+        ),
+        Some(200)
+    );
+    assert_eq!(
+        select_best_app_pid(
+            "Visual Studio Code",
+            std::slice::from_ref(&vs_insiders_win),
+            &running
+        ),
+        Some(201)
+    );
+    let vs_code_win = WindowSummary {
+        id: 3,
+        app: "Code".into(),
+        bundle_id: Some("com.microsoft.VSCode".into()),
+        pid: 200,
+        title: "bg_target.txt".into(),
+        x: 0.0,
+        y: 0.0,
+        width: 1200.0,
+        height: 800.0,
+        minimized: None,
+        is_private_browser: None,
+    };
+    assert_eq!(
+        select_best_app_pid("Code", &[chatgpt_win, vs_code_win.clone()], &running),
+        Some(200)
+    );
+
+    // Effective AX walk count treats hollow Electron chrome (<=8 without AXWebArea) as 0.
+    let chrome_el = AxElement {
+        index: 1,
+        depth: 0,
+        role: "AXWindow".into(),
+        subrole: None,
+        name: None,
+        value: None,
+        placeholder: None,
+        description: None,
+        focused: false,
+        disabled: false,
+        selected: false,
+        expanded: None,
+        selected_text: None,
+        actions: vec![],
+        bounds: None,
+        backend_id: None,
+        frame_id: None,
+    };
+    assert_eq!(
+        effective_ax_walk_count(true, std::slice::from_ref(&chrome_el)),
+        0
+    );
+    assert_eq!(
+        effective_ax_walk_count(false, std::slice::from_ref(&chrome_el)),
+        1
+    );
+    let mut web_el = chrome_el.clone();
+    web_el.role = "AXWebArea".into();
+    assert_eq!(effective_ax_walk_count(true, &[chrome_el, web_el]), 2);
+
+    // Request-scoped cached window list short-circuits MacOsComputerBackend::list_windows.
+    let backend = MacOsComputerBackend::new();
+    let cached = crate::computer::window_target::with_cached_windows(
+        Some(vec![vs_code_win.clone()]),
+        || backend.list_windows().unwrap(),
+    );
+    assert_eq!(cached.len(), 1);
+    assert_eq!(cached[0].id, 3);
+
+    // Adaptive depth + CG window bounds + O(1) bundle ID lookup.
+    assert_eq!(macos_capture::effective_ax_max_depth(16, true), 36);
+    assert_eq!(macos_capture::effective_ax_max_depth(16, false), 16);
+    assert_eq!(macos_capture::effective_ax_max_depth(40, true), 40);
+    assert_eq!(macos_capture::effective_ax_max_depth(100, false), 64);
+    assert!(macos_capture::cg_window_bounds(0).is_none());
+    if let Ok(wins) = macos_capture::list_on_screen_windows_checked() {
+        if let Some(w) = wins.first() {
+            let _ = macos_capture::cg_window_bounds(w.id);
+        }
+    }
+    assert!(macos_objc::running_application_bundle_id(0).is_none());
+    let _ = macos_objc::running_application_bundle_id(std::process::id());
+
+    // Null OwnedAxRef clone & live resolve_app_pid on nonexistent app.
+    let null_ax = OwnedAxRef(std::ptr::null_mut());
+    assert!(null_ax.clone().0.is_null());
+    assert!(backend
+        .resolve_app_pid("__bifrost_nonexistent_test_app_xyz__")
+        .is_none());
+
+    // macos_window settle timeout, multi-step animation drift, and post-resize set_pos error.
+    assert!(
+        !crate::computer::macos_window::wait_for_window_fullscreen_state(
+            true,
+            &mut || Some(false),
+            &mut |_| {},
+        )
+    );
+    let before_rect = crate::ax::AxRect {
+        x: 100.0,
+        y: 100.0,
+        width: 500.0,
+        height: 400.0,
+    };
+    let mut drift_step = 0usize;
+    let drifted = crate::computer::macos_window::wait_for_window_pos_settle(
+        Some(&before_rect),
+        300.0,
+        200.0,
+        &mut || {
+            drift_step += 1;
+            let x = match drift_step {
+                1 => 150.0,
+                2 => 210.0,
+                _ => 240.0,
+            };
+            Some(crate::ax::AxRect {
+                x,
+                y: 160.0,
+                width: 500.0,
+                height: 400.0,
+            })
+        },
+        &mut |_| {},
+    );
+    assert_eq!(drifted.unwrap().x, 240.0);
+
+    let pos_attempts = std::cell::Cell::new(0usize);
+    let size_called = std::cell::Cell::new(false);
+    let post_err = crate::computer::macos_window::apply_window_geometry_with(
+        Some((2800.0, 140.0)),
+        Some((600.0, 420.0)),
+        |_, _| {
+            size_called.set(true);
+            0
+        },
+        |_, _| {
+            let n = pos_attempts.get() + 1;
+            pos_attempts.set(n);
+            if n == 1 {
+                0
+            } else {
+                -25204
+            }
+        },
+        || {
+            if !size_called.get() {
+                Some(crate::ax::AxRect {
+                    x: 2400.0,
+                    y: 140.0,
+                    width: 1100.0,
+                    height: 800.0,
+                })
+            } else {
+                Some(crate::ax::AxRect {
+                    x: 2740.0,
+                    y: 140.0,
+                    width: 600.0,
+                    height: 420.0,
+                })
+            }
+        },
+        |_| {},
+    );
+    assert!(post_err.is_err());
+}

@@ -3,9 +3,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use super::helper_protocol::{
-    cua_helper_endpoint_path, install_cua_helper_app_in, launch_cua_helper_app,
-    open_cua_helper_permission_settings, probe_cua_helper_status, CuaHelperClient, CuaHelperStatus,
-    CUA_HELPER_APP_NAME,
+    cua_helper_endpoint_path, install_cua_helper_app_in, launch_cua_helper_app_at,
+    managed_cua_helper_app_path, open_cua_helper_permission_settings,
+    probe_cua_helper_status_with_path, CuaHelperClient, CuaHelperStatus, CUA_HELPER_APP_NAME,
 };
 use crate::config::{AutomationError, Result};
 use crate::permissions::{require_permission_settings_url, PermissionState};
@@ -32,11 +32,15 @@ fn wait_for_exit(data_dir: &Path, timeout: Duration) -> Result<()> {
 }
 
 pub(super) fn replace(data_dir: &Path, exe: &Path, launch: bool) -> Result<CuaHelperStatus> {
+    let dest = managed_cua_helper_app_path(data_dir);
     replace_with(data_dir, exe, || {
         if launch {
-            launch_cua_helper_app(data_dir)
+            launch_cua_helper_app_at(data_dir, dest.clone())
         } else {
-            Ok(probe_cua_helper_status(data_dir))
+            Ok(probe_cua_helper_status_with_path(
+                data_dir,
+                Some(dest.clone()),
+            ))
         }
     })
 }
@@ -110,6 +114,15 @@ fn prepare_authorization(
     if granted(live, id) {
         return Ok(false);
     }
+    let protocol_compatible = live
+        .protocol_version
+        .is_some_and(|v| v >= live.required_protocol_version)
+        && !live.upgrade_required;
+    if protocol_compatible {
+        // Never overwrite or re-sign a running protocol-compatible helper while authorizing a
+        // missing permission, or macOS will invalidate all already-granted TCC entries for its CDHash.
+        return Ok(true);
+    }
     let fresh = reinstall()?;
     Ok(!granted(&fresh, id))
 }
@@ -119,7 +132,7 @@ pub(crate) fn authorize(data_dir: &Path, id: &str) -> Result<String> {
     if cfg!(target_os = "macos")
         && std::env::var("BIFROST_AUTOMATION_DRY_RUN_OPEN").as_deref() != Ok("1")
     {
-        let live = probe_cua_helper_status(data_dir);
+        let live = super::helper_protocol::probe_cua_helper_status(data_dir);
         let needs_consent = prepare_authorization(&live, id, || {
             replace(data_dir, &std::env::current_exe()?, true)
         })?;
@@ -234,21 +247,33 @@ mod tests {
     }
 
     #[test]
-    fn authorization_rechecks_the_selected_permission_after_reinstall() {
+    fn authorization_reuses_compatible_running_helper_and_only_reinstalls_when_protocol_lags() {
         let dir = tempfile::tempdir().unwrap();
-        let mut live = probe_cua_helper_status(dir.path());
+        let mut live = super::super::helper_protocol::probe_cua_helper_status(dir.path());
         live.accessibility_trusted = true;
         assert!(!granted(&live, "accessibility"));
         live.running = true;
+        live.protocol_version = Some(live.required_protocol_version);
+        live.upgrade_required = false;
         assert!(granted(&live, "accessibility"));
         assert!(!granted(&live, "screen_recording"));
         live.automation_permission = PermissionState::Granted;
         assert!(granted(&live, "automation"));
+        // Already granted -> no reinstall, no consent prompt.
         assert!(!prepare_authorization(&live, "accessibility", || unreachable!()).unwrap());
+        // Missing permission on a protocol-compatible running helper -> NEVER reinstall (must
+        // preserve already-granted Accessibility/Automation TCC entries bound to CDHash).
+        assert!(prepare_authorization(&live, "screen_recording", || unreachable!()).unwrap());
+
+        // Legacy protocol-incompatible running helper -> reinstalls and rechecks permission.
+        let mut legacy = live.clone();
+        legacy.protocol_version = Some(live.required_protocol_version.saturating_sub(1));
+        legacy.upgrade_required = true;
         let mut fresh = live.clone();
         fresh.screen_recording_granted = true;
-        assert!(!prepare_authorization(&live, "screen_recording", || Ok(fresh)).unwrap());
-        assert!(prepare_authorization(&live, "screen_recording", || Ok(live.clone())).unwrap());
+        assert!(!prepare_authorization(&legacy, "screen_recording", || Ok(fresh)).unwrap());
+        assert!(prepare_authorization(&legacy, "screen_recording", || Ok(legacy.clone())).unwrap());
+
         assert!(!granted(&live, "unknown"));
         live.running = false;
         assert!(prepare_authorization(&live, "accessibility", || unreachable!()).is_err());

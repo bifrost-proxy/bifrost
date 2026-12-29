@@ -1,5 +1,344 @@
 //! Bounded AX document lookup and snapshot traversal.
 use super::*;
+use core_foundation_sys::array::{CFArrayGetTypeID, CFArrayRef};
+use core_foundation_sys::base::{CFGetTypeID, CFTypeID};
+
+#[link(name = "ApplicationServices", kind = "framework")]
+extern "C" {
+    fn AXUIElementCopyMultipleAttributeValues(
+        element: AXUIElementRef,
+        attributes: CFArrayRef,
+        options: u32,
+        values: *mut CFArrayRef,
+    ) -> i32;
+    fn AXValueGetTypeID() -> CFTypeID;
+}
+
+const K_AX_COPY_MULTIPLE_ATTR_OPTION_NONE: u32 = 0;
+
+const WALK_BATCH_ATTR_NAMES: [&str; 14] = [
+    "AXRole",
+    "AXSubrole",
+    "AXTitle",
+    "AXDescription",
+    "AXValue",
+    "AXPlaceholderValue",
+    "AXSelectedText",
+    "AXFocused",
+    "AXEnabled",
+    "AXSelected",
+    "AXExpanded",
+    "AXPosition",
+    "AXSize",
+    "AXChildren",
+];
+
+const FOCUS_PROBE_ATTR_NAMES: [&str; 3] = ["AXRole", "AXFocused", "AXChildren"];
+
+fn make_cf_attr_array(names: &[&str]) -> CFArray<CFString> {
+    let strings: Vec<CFString> = names.iter().map(|s| CFString::new(s)).collect();
+    CFArray::from_CFTypes(&strings)
+}
+
+fn cf_as_string(cf: &CFType) -> Option<String> {
+    if let Some(s) = cf.downcast::<CFString>() {
+        return Some(s.to_string());
+    }
+    if let Some(b) = cf.downcast::<CFBoolean>() {
+        return Some(bool::from(b).to_string());
+    }
+    if let Some(n) = cf.downcast::<CFNumber>() {
+        return n
+            .to_i64()
+            .map(|i| i.to_string())
+            .or_else(|| n.to_f64().map(|f| f.to_string()));
+    }
+    None
+}
+
+fn cf_as_bool(cf: &CFType) -> Option<bool> {
+    cf.downcast::<CFBoolean>().map(bool::from).or_else(|| {
+        cf.downcast::<CFNumber>()
+            .and_then(|n| n.to_i64())
+            .map(|v| v != 0)
+    })
+}
+
+fn cf_as_ax_value<T: Default>(cf: &CFType, value_type: i32) -> Option<T> {
+    let raw = cf.as_CFTypeRef();
+    if raw.is_null() {
+        return None;
+    }
+    // SAFETY: Verifies CoreFoundation type ID is AXValue before calling AXValueGetValue.
+    unsafe {
+        if CFGetTypeID(raw) != AXValueGetTypeID() {
+            return None;
+        }
+        let mut out = T::default();
+        AXValueGetValue(raw as AXValueRef, value_type, (&mut out as *mut T).cast()).then_some(out)
+    }
+}
+
+fn cf_as_children_array(cf: &CFType) -> Option<CFArray<CFType>> {
+    let raw = cf.as_CFTypeRef();
+    if raw.is_null() {
+        return None;
+    }
+    // SAFETY: Verifies CoreFoundation type ID is CFArray before retaining under Get rule.
+    unsafe {
+        if CFGetTypeID(raw) != CFArrayGetTypeID() {
+            return None;
+        }
+        Some(CFArray::wrap_under_get_rule(raw.cast()))
+    }
+}
+
+fn ax_copy_multiple_attrs(
+    element: AXUIElementRef,
+    attrs: &CFArray<CFString>,
+) -> Option<CFArray<CFType>> {
+    let mut out: CFArrayRef = std::ptr::null();
+    // SAFETY: Valid AXUIElementRef and CFArray<CFString>; non-null output follows Create rule.
+    let rc = unsafe {
+        AXUIElementCopyMultipleAttributeValues(
+            element,
+            attrs.as_concrete_TypeRef(),
+            K_AX_COPY_MULTIPLE_ATTR_OPTION_NONE,
+            &mut out,
+        )
+    };
+    if rc != 0 || out.is_null() {
+        return None;
+    }
+    // SAFETY: Ownership transferred from AXUIElementCopyMultipleAttributeValues.
+    let arr: CFArray<CFType> = unsafe { CFArray::wrap_under_create_rule(out.cast()) };
+    (arr.len() == attrs.len()).then_some(arr)
+}
+
+struct BatchedNodeAttrs {
+    role: String,
+    subrole: Option<String>,
+    raw_title: Option<String>,
+    raw_desc: Option<String>,
+    raw_value: Option<String>,
+    placeholder: Option<String>,
+    raw_selected_text: Option<String>,
+    focused: bool,
+    disabled: bool,
+    selected: bool,
+    expanded: Option<bool>,
+    bounds: Option<AxRect>,
+    children: Option<CFArray<CFType>>,
+}
+
+fn parse_batched_node_attrs(vals: &CFArray<CFType>) -> BatchedNodeAttrs {
+    let get = |idx: isize| vals.get(idx);
+    let role = get(0)
+        .and_then(|v| cf_as_string(&v))
+        .unwrap_or_else(|| "AXUnknown".to_string());
+    let subrole = get(1).and_then(|v| cf_as_string(&v));
+    let is_secure = is_secure_text_field(&role, subrole.as_deref());
+    let raw_title = if is_secure {
+        None
+    } else {
+        get(2).and_then(|v| cf_as_string(&v))
+    };
+    let raw_desc = get(3).and_then(|v| cf_as_string(&v));
+    let raw_value = get(4).and_then(|v| cf_as_string(&v));
+    let placeholder = get(5).and_then(|v| cf_as_string(&v));
+    let raw_selected_text = if is_secure {
+        None
+    } else {
+        get(6).and_then(|v| cf_as_string(&v))
+    };
+    let focused = get(7).and_then(|v| cf_as_bool(&v)).unwrap_or(false);
+    let disabled = get(8).and_then(|v| cf_as_bool(&v)).is_some_and(|e| !e);
+    let selected = get(9).and_then(|v| cf_as_bool(&v)).unwrap_or(false);
+    let expanded = get(10).and_then(|v| cf_as_bool(&v));
+    let bounds = get(11)
+        .and_then(|v| cf_as_ax_value::<CGPoint>(&v, K_AX_VALUE_CGPOINT_TYPE))
+        .zip(get(12).and_then(|v| cf_as_ax_value::<CGSize>(&v, K_AX_VALUE_CGSIZE_TYPE)))
+        .and_then(|(pt, sz)| {
+            (sz.width > 0.0 && sz.height > 0.0).then_some(AxRect {
+                x: pt.x,
+                y: pt.y,
+                width: sz.width,
+                height: sz.height,
+            })
+        });
+    let children = get(13).and_then(|v| cf_as_children_array(&v));
+    BatchedNodeAttrs {
+        role,
+        subrole,
+        raw_title,
+        raw_desc,
+        raw_value,
+        placeholder,
+        raw_selected_text,
+        focused,
+        disabled,
+        selected,
+        expanded,
+        bounds,
+        children,
+    }
+}
+
+fn read_batched_node_attrs(
+    element: AXUIElementRef,
+    batch_attrs: &CFArray<CFString>,
+) -> BatchedNodeAttrs {
+    if let Some(vals) = ax_copy_multiple_attrs(element, batch_attrs) {
+        return parse_batched_node_attrs(&vals);
+    }
+
+    // Fallback for legacy accessibility providers that do not support multi-attribute copy.
+    let role = ax_string_attr(element, "AXRole").unwrap_or_else(|| "AXUnknown".to_string());
+    let subrole = ax_string_attr(element, "AXSubrole");
+    let is_secure = is_secure_text_field(&role, subrole.as_deref());
+    let raw_title = if is_secure {
+        None
+    } else {
+        ax_string_attr(element, "AXTitle")
+    };
+    let raw_desc = ax_string_attr(element, "AXDescription");
+    let raw_value = ax_string_attr(element, "AXValue");
+    let placeholder = ax_string_attr(element, "AXPlaceholderValue");
+    let raw_selected_text = if is_secure {
+        None
+    } else {
+        ax_string_attr(element, "AXSelectedText")
+    };
+    let focused = ax_bool_attr(element, "AXFocused").unwrap_or(false);
+    let disabled = ax_bool_attr(element, "AXEnabled").is_some_and(|e| !e);
+    let selected = ax_bool_attr(element, "AXSelected").unwrap_or(false);
+    let expanded = ax_bool_attr(element, "AXExpanded");
+    let bounds = ax_bounds(element);
+    let children = ax_copy_attr(element, "AXChildren")
+        .map(|raw| unsafe { CFArray::wrap_under_create_rule(raw.cast()) });
+    BatchedNodeAttrs {
+        role,
+        subrole,
+        raw_title,
+        raw_desc,
+        raw_value,
+        placeholder,
+        raw_selected_text,
+        focused,
+        disabled,
+        selected,
+        expanded,
+        bounds,
+        children,
+    }
+}
+
+/// Pure, bounded, cycle-safe DFS for locating the single focused `AXTextField` or `AXTextArea`.
+fn find_focused_text_field_with<N, F>(
+    root: N,
+    max_depth: usize,
+    max_visited: usize,
+    mut read_node: F,
+) -> Option<N>
+where
+    N: Eq + Hash + Clone,
+    F: FnMut(&N) -> (Option<String>, bool, Vec<N>),
+{
+    struct Probe<N> {
+        max_depth: usize,
+        max_visited: usize,
+        visited: HashSet<N>,
+        found: Option<N>,
+        ambiguous: bool,
+    }
+    fn dfs<N, F>(probe: &mut Probe<N>, node: N, depth: usize, read_node: &mut F)
+    where
+        N: Eq + Hash + Clone,
+        F: FnMut(&N) -> (Option<String>, bool, Vec<N>),
+    {
+        if probe.ambiguous || depth > probe.max_depth || probe.visited.len() >= probe.max_visited {
+            return;
+        }
+        if !probe.visited.insert(node.clone()) {
+            return;
+        }
+        let (role, focused, children) = read_node(&node);
+        if let Some(ref r) = role {
+            if (depth > 0 && r == "AXApplication")
+                || matches!(r.as_str(), "AXMenuBar" | "AXMenuBarItem")
+            {
+                return;
+            }
+            if focused && matches!(r.as_str(), "AXTextField" | "AXTextArea") {
+                if probe.found.is_some() {
+                    probe.ambiguous = true;
+                    return;
+                }
+                probe.found = Some(node);
+            }
+        }
+        if depth >= probe.max_depth {
+            return;
+        }
+        for child in children {
+            if probe.ambiguous || probe.visited.len() >= probe.max_visited {
+                break;
+            }
+            dfs(probe, child, depth + 1, read_node);
+        }
+    }
+
+    let mut probe = Probe {
+        max_depth,
+        max_visited,
+        visited: HashSet::new(),
+        found: None,
+        ambiguous: false,
+    };
+    dfs(&mut probe, root, 0, &mut read_node);
+    (!probe.ambiguous).then_some(probe.found).flatten()
+}
+
+/// Fast, bounded, cycle-safe DFS for locating the single focused `AXTextField` or `AXTextArea`
+/// inside a target window (reaching deep Electron/Chromium trees such as VS Code at depth 31+).
+pub(super) fn find_focused_text_field_in_tree(
+    root: AXUIElementRef,
+    max_depth: usize,
+    max_visited: usize,
+) -> Option<OwnedAxRef> {
+    if root.is_null() {
+        return None;
+    }
+    let probe_attrs = make_cf_attr_array(&FOCUS_PROBE_ATTR_NAMES);
+    // SAFETY: Retaining non-null root AXUIElementRef for OwnedAxRef graph traversal.
+    let owned_root = unsafe { OwnedAxRef::retain(root) };
+    find_focused_text_field_with(owned_root, max_depth, max_visited, |node| {
+        let (role, focused, children_arr) =
+            if let Some(vals) = ax_copy_multiple_attrs(node.0, &probe_attrs) {
+                (
+                    vals.get(0).and_then(|v| cf_as_string(&v)),
+                    vals.get(1).and_then(|v| cf_as_bool(&v)).unwrap_or(false),
+                    vals.get(2).and_then(|v| cf_as_children_array(&v)),
+                )
+            } else {
+                (
+                    ax_string_attr(node.0, "AXRole"),
+                    ax_bool_attr(node.0, "AXFocused").unwrap_or(false),
+                    ax_copy_attr(node.0, "AXChildren")
+                        .map(|raw| unsafe { CFArray::wrap_under_create_rule(raw.cast()) }),
+                )
+            };
+        let children = children_arr
+            .map(|arr| {
+                arr.iter()
+                    .filter(|c| !c.as_CFTypeRef().is_null())
+                    .map(|c| unsafe { OwnedAxRef::retain(c.as_CFTypeRef() as AXUIElementRef) })
+                    .collect()
+            })
+            .unwrap_or_default();
+        (role, focused, children)
+    })
+}
 
 pub(crate) const SECURE_FIELD_REDACTED: &str = "[REDACTED]";
 
@@ -138,6 +477,16 @@ pub(super) fn find_target_ax_window(
 }
 
 pub(super) fn walk_ax(element: AXUIElementRef, depth: usize, state: &mut AxWalkState) {
+    let batch_attrs = make_cf_attr_array(&WALK_BATCH_ATTR_NAMES);
+    walk_ax_with_attrs(element, depth, state, &batch_attrs);
+}
+
+fn walk_ax_with_attrs(
+    element: AXUIElementRef,
+    depth: usize,
+    state: &mut AxWalkState,
+    batch_attrs: &CFArray<CFString>,
+) {
     if element.is_null() {
         return;
     }
@@ -157,46 +506,28 @@ pub(super) fn walk_ax(element: AXUIElementRef, depth: usize, state: &mut AxWalkS
         return;
     }
 
-    let role = ax_string_attr(element, "AXRole").unwrap_or_else(|| "AXUnknown".to_string());
+    let node = read_batched_node_attrs(element, batch_attrs);
     // Chromium/Edge can expose nested AXApplication proxies inside AXChildren even when their
     // underlying CF references differ; an AXApplication is only valid as the depth-0 root.
-    if depth > 0 && role == "AXApplication" {
+    if depth > 0 && node.role == "AXApplication" {
         return;
     }
-    if should_skip_ax_subtree(&role, state.include_menu_bar) {
+    if should_skip_ax_subtree(&node.role, state.include_menu_bar) {
         return;
     }
-    let is_app_root = depth == 0 && role == "AXApplication";
-    let subrole = ax_string_attr(element, "AXSubrole");
-    let is_secure = is_secure_text_field(&role, subrole.as_deref());
-    let raw_title = if is_secure {
-        None
-    } else {
-        ax_string_attr(element, "AXTitle")
-    };
-    let raw_desc = ax_string_attr(element, "AXDescription");
-    let raw_value = ax_string_attr(element, "AXValue");
-    let placeholder = ax_string_attr(element, "AXPlaceholderValue");
-    let raw_selected_text = if is_secure {
-        None
-    } else {
-        ax_string_attr(element, "AXSelectedText")
-    };
+    let is_app_root = depth == 0 && node.role == "AXApplication";
+    let is_secure = is_secure_text_field(&node.role, node.subrole.as_deref());
     let (title, desc, value, selected_text) = redact_secure_ax_fields(
-        &role,
-        subrole.as_deref(),
-        raw_title,
-        raw_desc,
-        raw_value,
-        raw_selected_text,
+        &node.role,
+        node.subrole.as_deref(),
+        node.raw_title,
+        node.raw_desc,
+        node.raw_value,
+        node.raw_selected_text,
     );
-    let mut focused = ax_bool_attr(element, "AXFocused").unwrap_or(false);
-    let disabled = ax_bool_attr(element, "AXEnabled").is_some_and(|e| !e);
-    let selected = ax_bool_attr(element, "AXSelected").unwrap_or(false);
-    let expanded = ax_bool_attr(element, "AXExpanded");
+    let mut focused = node.focused;
     let name = title.or_else(|| desc.clone());
     let actions = ax_actions(element);
-    let bounds = ax_bounds(element);
 
     let matches_focused_root = state
         .focused_ref
@@ -210,7 +541,7 @@ pub(super) fn walk_ax(element: AXUIElementRef, depth: usize, state: &mut AxWalkS
         || !actions.is_empty()
         || non_empty(&name)
         || non_empty(&value)
-        || non_empty(&placeholder)
+        || non_empty(&node.placeholder)
         || non_empty(&selected_text)
         || depth <= 1;
 
@@ -224,28 +555,25 @@ pub(super) fn walk_ax(element: AXUIElementRef, depth: usize, state: &mut AxWalkS
         state.elements.push(AxElement {
             index,
             depth,
-            role,
-            subrole,
+            role: node.role,
+            subrole: node.subrole,
             name,
             value,
-            placeholder,
+            placeholder: node.placeholder,
             description: desc,
             focused,
-            disabled,
-            selected,
-            expanded,
+            disabled: node.disabled,
+            selected: node.selected,
+            expanded: node.expanded,
             selected_text,
             actions,
-            bounds,
+            bounds: node.bounds,
             backend_id: None,
             frame_id: None,
         });
     }
 
-    if let Some(children_raw) = ax_copy_attr(element, "AXChildren") {
-        // SAFETY: Owned CFArray of AXUIElementRef.
-        let children: CFArray<CFType> =
-            unsafe { CFArray::wrap_under_create_rule(children_raw.cast()) };
+    if let Some(children) = node.children {
         if !children.is_empty() {
             if depth >= state.max_depth {
                 state.truncated_by_depth = true;
@@ -260,7 +588,12 @@ pub(super) fn walk_ax(element: AXUIElementRef, depth: usize, state: &mut AxWalkS
                         .saturating_add((children.len() as usize).saturating_sub(idx));
                     break;
                 }
-                walk_ax(child.as_CFTypeRef() as AXUIElementRef, depth + 1, state);
+                walk_ax_with_attrs(
+                    child.as_CFTypeRef() as AXUIElementRef,
+                    depth + 1,
+                    state,
+                    batch_attrs,
+                );
             }
         }
     }
@@ -278,7 +611,12 @@ pub(super) fn walk_ax(element: AXUIElementRef, depth: usize, state: &mut AxWalkS
                         .saturating_add((windows.len() as usize).saturating_sub(idx));
                     break;
                 }
-                walk_ax(win.as_CFTypeRef() as AXUIElementRef, depth + 1, state);
+                walk_ax_with_attrs(
+                    win.as_CFTypeRef() as AXUIElementRef,
+                    depth + 1,
+                    state,
+                    batch_attrs,
+                );
             }
         }
     }
@@ -346,5 +684,157 @@ mod tests {
         assert_eq!(d3.as_deref(), Some("Search box"));
         assert_eq!(v3.as_deref(), Some("hello"));
         assert_eq!(s3.as_deref(), Some("ell"));
+    }
+
+    #[test]
+    fn batched_cf_attr_converters_and_parser_cover_all_types_and_secure_redaction() {
+        let cf_str = CFString::new("AXTextArea").as_CFType();
+        let cf_true = CFBoolean::true_value().as_CFType();
+        let cf_false = CFBoolean::false_value().as_CFType();
+        let cf_int = CFNumber::from(42i64).as_CFType();
+        let cf_float = CFNumber::from(3.5f64).as_CFType();
+        let cf_zero = CFNumber::from(0i64).as_CFType();
+        let empty_children = CFArray::<CFType>::from_CFTypes(&[]).as_CFType();
+
+        assert_eq!(cf_as_string(&cf_str).as_deref(), Some("AXTextArea"));
+        assert_eq!(cf_as_string(&cf_true).as_deref(), Some("true"));
+        assert_eq!(cf_as_string(&cf_int).as_deref(), Some("42"));
+        assert_eq!(cf_as_string(&cf_float).as_deref(), Some("3.5"));
+        assert_eq!(cf_as_string(&empty_children), None);
+
+        assert_eq!(cf_as_bool(&cf_true), Some(true));
+        assert_eq!(cf_as_bool(&cf_false), Some(false));
+        assert_eq!(cf_as_bool(&cf_int), Some(true));
+        assert_eq!(cf_as_bool(&cf_zero), Some(false));
+        assert_eq!(cf_as_bool(&cf_str), None);
+
+        let pt = CGPoint { x: 10.0, y: 20.0 };
+        let sz = CGSize {
+            width: 300.0,
+            height: 200.0,
+        };
+        let pt_cf = unsafe {
+            let raw = AXValueCreate(K_AX_VALUE_CGPOINT_TYPE, (&pt as *const CGPoint).cast());
+            CFType::wrap_under_create_rule(raw.cast())
+        };
+        let sz_cf = unsafe {
+            let raw = AXValueCreate(K_AX_VALUE_CGSIZE_TYPE, (&sz as *const CGSize).cast());
+            CFType::wrap_under_create_rule(raw.cast())
+        };
+        assert!(cf_as_ax_value::<CGPoint>(&cf_str, K_AX_VALUE_CGPOINT_TYPE).is_none());
+        let parsed_pt = cf_as_ax_value::<CGPoint>(&pt_cf, K_AX_VALUE_CGPOINT_TYPE).unwrap();
+        assert_eq!((parsed_pt.x, parsed_pt.y), (10.0, 20.0));
+        assert!(cf_as_children_array(&cf_str).is_none());
+        assert_eq!(cf_as_children_array(&empty_children).unwrap().len(), 0);
+
+        // Full 14-element batch array for a regular AXTextArea.
+        let batch_regular = CFArray::from_CFTypes(&[
+            CFString::new("AXTextArea").as_CFType(),
+            CFString::new("AXStandard").as_CFType(),
+            CFString::new("Title").as_CFType(),
+            CFString::new("bg_target.txt").as_CFType(),
+            CFString::new("hello").as_CFType(),
+            CFString::new("placeholder").as_CFType(),
+            CFString::new("hel").as_CFType(),
+            CFBoolean::true_value().as_CFType(),
+            CFBoolean::false_value().as_CFType(),
+            CFBoolean::true_value().as_CFType(),
+            CFBoolean::false_value().as_CFType(),
+            pt_cf.clone(),
+            sz_cf.clone(),
+            empty_children.clone(),
+        ]);
+        let parsed = parse_batched_node_attrs(&batch_regular);
+        assert_eq!(parsed.role, "AXTextArea");
+        assert_eq!(parsed.subrole.as_deref(), Some("AXStandard"));
+        assert_eq!(parsed.raw_title.as_deref(), Some("Title"));
+        assert_eq!(parsed.raw_desc.as_deref(), Some("bg_target.txt"));
+        assert_eq!(parsed.raw_value.as_deref(), Some("hello"));
+        assert_eq!(parsed.placeholder.as_deref(), Some("placeholder"));
+        assert_eq!(parsed.raw_selected_text.as_deref(), Some("hel"));
+        assert!(parsed.focused && parsed.disabled && parsed.selected);
+        assert_eq!(parsed.expanded, Some(false));
+        assert_eq!(
+            parsed.bounds,
+            Some(AxRect {
+                x: 10.0,
+                y: 20.0,
+                width: 300.0,
+                height: 200.0
+            })
+        );
+        assert_eq!(parsed.children.unwrap().len(), 0);
+
+        // Secure field omits raw_title and raw_selected_text even in batched parsing.
+        let batch_secure = CFArray::from_CFTypes(&[
+            CFString::new("AXTextField").as_CFType(),
+            CFString::new("AXSecureTextField").as_CFType(),
+            CFString::new("secret-title").as_CFType(),
+            CFString::new("Password").as_CFType(),
+            CFString::new("p@ss").as_CFType(),
+            CFString::new("Enter").as_CFType(),
+            CFString::new("p@").as_CFType(),
+            CFBoolean::false_value().as_CFType(),
+            CFBoolean::true_value().as_CFType(),
+            CFBoolean::false_value().as_CFType(),
+            CFBoolean::true_value().as_CFType(),
+            pt_cf,
+            sz_cf,
+            empty_children,
+        ]);
+        let sec = parse_batched_node_attrs(&batch_secure);
+        assert_eq!(sec.raw_title, None);
+        assert_eq!(sec.raw_selected_text, None);
+        assert!(!sec.disabled);
+    }
+
+    #[test]
+    fn focused_text_field_dfs_finds_depth_31_electron_editor_and_guards_cycles_and_ambiguity() {
+        // Deep 31-level Electron tree with a cycle back to root and skipped AXMenuBar / nested AXApplication.
+        let found = find_focused_text_field_with(0usize, 40, 2500, |&id| match id {
+            0 => (Some("AXWindow".into()), false, vec![99, 98, 1]),
+            99 => (Some("AXMenuBar".into()), false, vec![100]),
+            98 => (Some("AXApplication".into()), false, vec![101]),
+            100 | 101 => (Some("AXTextArea".into()), true, vec![]),
+            n if (1..31).contains(&n) => (Some("AXGroup".into()), false, vec![0, n + 1]),
+            31 => (Some("AXTextArea".into()), true, vec![]),
+            _ => (None, false, vec![]),
+        });
+        assert_eq!(found, Some(31));
+
+        // Depth limit 24 misses depth 31.
+        let missed = find_focused_text_field_with(0usize, 24, 2500, |&id| {
+            if id < 31 {
+                (Some("AXGroup".into()), false, vec![id + 1])
+            } else {
+                (Some("AXTextArea".into()), true, vec![])
+            }
+        });
+        assert_eq!(missed, None);
+
+        // Two focused fields -> ambiguous -> None.
+        let ambig = find_focused_text_field_with(0usize, 10, 100, |&id| match id {
+            0 => (Some("AXWindow".into()), false, vec![1, 2]),
+            1 | 2 => (Some("AXTextField".into()), true, vec![]),
+            _ => (None, false, vec![]),
+        });
+        assert_eq!(ambig, None);
+
+        // max_visited cap terminates traversal mid-children and at depth entry.
+        let capped = find_focused_text_field_with(0usize, 10, 2, |&id| match id {
+            0 => (Some("AXWindow".into()), false, vec![1, 2, 3]),
+            1 => (Some("AXGroup".into()), false, vec![4]),
+            _ => (Some("AXTextField".into()), true, vec![]),
+        });
+        assert_eq!(capped, None);
+        let zero_cap = find_focused_text_field_with(0usize, 10, 0, |_| {
+            (Some("AXTextField".into()), true, vec![])
+        });
+        assert_eq!(zero_cap, None);
+
+        // Null AX root safely returns None; real self-app PID runs cleanly without panic.
+        assert!(find_focused_text_field_in_tree(std::ptr::null_mut(), 40, 100).is_none());
+        let app = OwnedAxRef(unsafe { AXUIElementCreateApplication(std::process::id() as i32) });
+        let _ = find_focused_text_field_in_tree(app.0, 2, 10);
     }
 }

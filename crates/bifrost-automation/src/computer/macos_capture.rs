@@ -40,70 +40,51 @@ use crate::permissions::macos_has_screen_recording_permission;
 use crate::policy::enforce_app_policy;
 
 /// Resolves the primary (frontmost in z-order) on-screen window matching `app` and/or `bundle_id`.
-/// Prefers exact case-insensitive matches over substring matches, and prefers substantial windows
-/// (`width >= 50 && height >= 50`) over tiny invisible helper windows.
+/// Enforces prioritized matching (`ExactBundleId > ExactName > ExactToken > NamePrefix`),
+/// never mid-word substrings, and prefers visible substantial windows (`width >= 50 && height >= 50`).
 pub fn resolve_app_primary_window<'a>(
     windows: &'a [WindowSummary],
     app: Option<&str>,
     bundle_id: Option<&str>,
 ) -> Option<&'a WindowSummary> {
-    let app_needle = app
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase);
-    let bundle_needle = bundle_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase);
-    if app_needle.is_none() && bundle_needle.is_none() {
+    let app_q = app.map(str::trim).filter(|s| !s.is_empty());
+    let bundle_q = bundle_id.map(str::trim).filter(|s| !s.is_empty());
+    if app_q.is_none() && bundle_q.is_none() {
         return None;
     }
 
-    let is_substantial = |w: &&WindowSummary| w.width >= 50.0 && w.height >= 50.0;
-    let exact_match = |w: &&WindowSummary| {
-        app_needle.as_deref().is_some_and(|n| {
-            w.app.eq_ignore_ascii_case(n)
-                || w.bundle_id
-                    .as_deref()
-                    .is_some_and(|b| b.eq_ignore_ascii_case(n))
-        }) || bundle_needle.as_deref().is_some_and(|n| {
-            w.bundle_id
-                .as_deref()
-                .is_some_and(|b| b.eq_ignore_ascii_case(n))
-        })
-    };
-    let contains_match = |w: &&WindowSummary| {
-        app_needle.as_deref().is_some_and(|n| {
-            w.app.to_ascii_lowercase().contains(n)
-                || w.bundle_id
-                    .as_deref()
-                    .is_some_and(|b| b.to_ascii_lowercase().contains(n))
-        }) || bundle_needle.as_deref().is_some_and(|n| {
-            w.bundle_id
-                .as_deref()
-                .is_some_and(|b| b.to_ascii_lowercase().contains(n))
-        })
-    };
-
-    let is_visible = |w: &&WindowSummary| w.minimized != Some(true);
     windows
         .iter()
-        .find(|w| is_visible(w) && exact_match(w) && is_substantial(w))
-        .or_else(|| windows.iter().find(|w| is_visible(w) && exact_match(w)))
-        .or_else(|| {
-            windows
-                .iter()
-                .find(|w| is_visible(w) && contains_match(w) && is_substantial(w))
+        .enumerate()
+        .filter_map(|(z_order, w)| {
+            let rank = super::app_match::match_window_rank(w, app_q, bundle_q, None)?;
+            let is_minimized = w.minimized == Some(true);
+            let is_tiny = !(w.width >= 50.0 && w.height >= 50.0);
+            Some(((is_minimized, rank, is_tiny, z_order), w))
         })
-        .or_else(|| windows.iter().find(|w| is_visible(w) && contains_match(w)))
-        .or_else(|| windows.iter().find(|w| exact_match(w) && is_substantial(w)))
-        .or_else(|| windows.iter().find(|w| exact_match(w)))
-        .or_else(|| {
-            windows
-                .iter()
-                .find(|w| contains_match(w) && is_substantial(w))
-        })
-        .or_else(|| windows.iter().find(|w| contains_match(w)))
+        .min_by_key(|(key, _)| *key)
+        .map(|(_, w)| w)
+}
+
+pub const DEFAULT_AX_MAX_DEPTH: usize = 16;
+#[cfg(target_os = "macos")]
+pub const CHROMIUM_DEFAULT_AX_MAX_DEPTH: usize = 36;
+pub const MAX_AX_DEPTH_LIMIT: usize = 64;
+
+/// Computes the effective AX traversal depth ceiling.
+/// Chromium/Electron applications (e.g. VS Code / Electron 43, where Monaco editors sit at
+/// depth ~31) automatically receive a deeper default traversal ceiling when the caller left
+/// `max_depth` at the default, while explicit caller limits stay strictly respected up to 64.
+#[cfg(target_os = "macos")]
+pub(crate) fn effective_ax_max_depth(
+    requested_max_depth: usize,
+    is_chromium_or_electron: bool,
+) -> usize {
+    if is_chromium_or_electron && requested_max_depth == DEFAULT_AX_MAX_DEPTH {
+        CHROMIUM_DEFAULT_AX_MAX_DEPTH
+    } else {
+        requested_max_depth.clamp(1, MAX_AX_DEPTH_LIMIT)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,7 +105,7 @@ pub struct AxQueryOptions {
 impl Default for AxQueryOptions {
     fn default() -> Self {
         Self {
-            max_depth: 16,
+            max_depth: DEFAULT_AX_MAX_DEPTH,
             max_nodes: 1200,
             auto_launch: false,
             include_menu_bar: false,
@@ -697,7 +678,11 @@ fn dict_f64(dict: &CFDictionary<CFString, CFType>, key: &str) -> Option<f64> {
 }
 
 #[cfg(target_os = "macos")]
-fn list_cg_windows_with_opts(opts: u32) -> Result<Vec<WindowSummary>> {
+fn list_cg_windows_with_opts(
+    opts: u32,
+    running: &std::collections::HashMap<u32, crate::computer::macos_objc::RunningAppInfo>,
+    detect_privacy: bool,
+) -> Result<Vec<WindowSummary>> {
     // SAFETY: CoreGraphics returns an owned CFArrayRef of CFDictionaryRef or null.
     let raw = unsafe { CGWindowListCopyWindowInfo(opts, 0) };
     if raw.is_null() {
@@ -708,7 +693,6 @@ fn list_cg_windows_with_opts(opts: u32) -> Result<Vec<WindowSummary>> {
     // SAFETY: Ownership transferred under Copy rule.
     let list: CFArray<CFDictionary<CFString, CFType>> =
         unsafe { CFArray::wrap_under_create_rule(raw.cast()) };
-    let running = crate::computer::macos_objc::running_applications();
     let bounds_key = CFString::new("kCGWindowBounds");
 
     let mut windows = Vec::new();
@@ -754,14 +738,52 @@ fn list_cg_windows_with_opts(opts: u32) -> Result<Vec<WindowSummary>> {
             is_private_browser: None,
         });
     }
-    crate::computer::macos_privacy::detect_macos_private_browser_windows(&mut windows);
+    if detect_privacy {
+        crate::computer::macos_privacy::detect_macos_private_browser_windows(&mut windows);
+    }
     Ok(windows)
+}
+
+/// Reads the true WindowServer composited frame (`kCGWindowBounds`) for a single `CGWindowID`.
+/// Unlike `AXPosition`/`AXSize` (which on macOS 26 AppKit immediately report the target frame
+/// while WindowServer is still animating for ~150-220ms), `CGWindowListCopyWindowInfo` reflects
+/// the actual on-screen animated position and size frame by frame.
+#[cfg(target_os = "macos")]
+pub(crate) fn cg_window_bounds(window_id: u64) -> Option<crate::ax::AxRect> {
+    let wid = u32::try_from(window_id).ok().filter(|&id| id > 0)?;
+    // SAFETY: CoreGraphics returns an owned CFArrayRef of CFDictionaryRef or null.
+    let raw = unsafe { CGWindowListCopyWindowInfo(K_CG_WINDOW_LIST_OPTION_INCLUDING_WINDOW, wid) };
+    if raw.is_null() {
+        return None;
+    }
+    // SAFETY: Ownership transferred under Copy rule.
+    let list: CFArray<CFDictionary<CFString, CFType>> =
+        unsafe { CFArray::wrap_under_create_rule(raw.cast()) };
+    let entry = list.get(0)?;
+    let bounds_key = CFString::new("kCGWindowBounds");
+    let bdict = entry.find(&bounds_key)?.downcast::<CFDictionary>()?;
+    // SAFETY: kCGWindowBounds is a CFDictionary<CFString, CFNumber>.
+    let typed: CFDictionary<CFString, CFType> =
+        unsafe { CFDictionary::wrap_under_get_rule(bdict.as_concrete_TypeRef()) };
+    let x = dict_f64(&typed, "X")?;
+    let y = dict_f64(&typed, "Y")?;
+    let width = dict_f64(&typed, "Width")?;
+    let height = dict_f64(&typed, "Height")?;
+    (width > 0.0 && height > 0.0).then_some(crate::ax::AxRect {
+        x,
+        y,
+        width,
+        height,
+    })
 }
 
 #[cfg(target_os = "macos")]
 pub fn list_on_screen_windows_checked() -> Result<Vec<WindowSummary>> {
+    let running = crate::computer::macos_objc::running_applications();
     list_cg_windows_with_opts(
         K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+        &running,
+        true,
     )
 }
 
@@ -852,8 +874,14 @@ pub fn list_windows_including_minimized_checked() -> Result<Vec<WindowSummary>> 
     use crate::permissions::macos_is_accessibility_trusted;
     use core_foundation::base::CFRelease;
 
-    let on_screen = list_on_screen_windows_checked()?;
-    let all_windows = list_cg_windows_with_opts(K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS)?;
+    let running = crate::computer::macos_objc::running_applications();
+    let on_screen = list_cg_windows_with_opts(
+        K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+        &running,
+        true,
+    )?;
+    let all_windows =
+        list_cg_windows_with_opts(K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS, &running, false)?;
     let on_screen_ids: HashSet<u64> = on_screen.iter().map(|w| w.id).collect();
     let offscreen =
         filter_offscreen_window_candidates(all_windows, &on_screen_ids, std::process::id());

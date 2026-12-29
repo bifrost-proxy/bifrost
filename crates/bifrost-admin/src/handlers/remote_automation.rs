@@ -284,13 +284,28 @@ pub async fn handle_remote_automation_with_manager(
             }
         }
         (&Method::POST, "/helper/install" | "/helper/launch") => {
+            #[derive(Deserialize, Default)]
+            #[serde(default)]
+            struct HelperInstallBody {
+                force: bool,
+            }
             let install = sub == "/helper/install";
+            let force = if install {
+                match read_optional_json_body::<HelperInstallBody>(req).await {
+                    Ok(body) => body.force,
+                    Err(resp) => return resp,
+                }
+            } else {
+                false
+            };
             match blocking(move || {
                 use bifrost_automation::computer::helper_protocol;
                 if install {
-                    helper_protocol::install_cua_helper_app(
+                    helper_protocol::ensure_cua_helper_app(
                         manager.data_dir(),
                         &std::env::current_exe()?,
+                        false,
+                        force,
                     )
                 } else {
                     helper_protocol::launch_cua_helper_app(manager.data_dir())
@@ -1253,6 +1268,16 @@ mod tests {
             send_test_req(mgr.clone(), Method::GET, "/automation/helper/status", None).await;
         assert_eq!(st, StatusCode::OK);
         assert!(helper_status.is_object());
+
+        // POST /automation/helper/install rejects malformed JSON before running helper install.
+        let (st_bad_install, _) = send_raw_test_req(
+            mgr.clone(),
+            Method::POST,
+            "/automation/helper/install",
+            Bytes::from_static(b"{bad-json"),
+        )
+        .await;
+        assert_eq!(st_bad_install, StatusCode::BAD_REQUEST);
 
         // POST /automation/helper/install & /helper/launch (macOS dry-run returns 200; non-macOS returns 501)
         let (st_install, install_body) = send_test_req(

@@ -229,14 +229,18 @@ pub(crate) fn manage_window_with_action_macos(
         }
     }
 
+    let effective_wid = resolved_wid.or(window_id);
     let requested_pos = x.zip(y);
     let requested_size = width.zip(height);
-    if let Err(err) = apply_ax_window_geometry(win_ref, requested_pos, requested_size) {
+    if let Err(err) =
+        apply_ax_window_geometry(win_ref, effective_wid, requested_pos, requested_size)
+    {
         drop(ax_windows);
         unsafe { CFRelease(app_ref.cast()) };
         return Err(err);
     }
 
+    let mut fullscreen_state: Option<bool> = None;
     match action {
         Some("minimize") => {
             let rc = ax_set_bool_attr_rc(win_ref, "AXMinimized", true);
@@ -247,12 +251,20 @@ pub(crate) fn manage_window_with_action_macos(
             }
         }
         Some("fullscreen") => {
-            let rc = ax_set_bool_attr_rc(win_ref, "AXFullScreen", true);
+            let currently_fullscreen = ax_bool_attr(win_ref, "AXFullScreen");
+            let desired_fullscreen = target_fullscreen_state(currently_fullscreen);
+            let rc = ax_set_bool_attr_rc(win_ref, "AXFullScreen", desired_fullscreen);
             if rc != 0 {
                 drop(ax_windows);
                 unsafe { CFRelease(app_ref.cast()) };
                 return Err(ax_err("window_manage", "AXFullScreen", rc));
             }
+            let settled = wait_for_window_fullscreen_state(
+                desired_fullscreen,
+                &mut || ax_bool_attr(win_ref, "AXFullScreen"),
+                &mut std::thread::sleep,
+            );
+            fullscreen_state = Some(settled);
         }
         Some("close") => {
             let Some(btn_raw) = ax_copy_attr(win_ref, "AXCloseButton") else {
@@ -286,6 +298,7 @@ pub(crate) fn manage_window_with_action_macos(
             pid: target_pid,
             focused: focus_applied,
             unminimized,
+            fullscreen: fullscreen_state,
             action,
             requested_pos,
             requested_size,
@@ -340,15 +353,25 @@ fn set_ax_size(win_ref: AXUIElementRef, w: f64, h: f64) -> i32 {
 
 const WINDOW_MOVE_TOLERANCE_PX: f64 = 20.0;
 const WINDOW_SIZE_TOLERANCE_PX: f64 = 10.0;
+/// Tight single-call convergence target (<= 2px) used when polling/reconciling geometry.
+const WINDOW_SETTLE_CONVERGENCE_PX: f64 = 2.0;
+const POS_SETTLE_POLL_STEP: Duration = Duration::from_millis(20);
+/// Continuous stability window for clamped position detection (~3.6 frames at 60Hz).
+const POS_SETTLE_STABLE_DURATION: Duration = Duration::from_millis(60);
+/// Bounded 500ms ceiling for macOS 26 AppKit animated moves (~150-220ms typical); non-animated
+/// Cocoa windows exit on the very first read with zero sleep.
+const POS_SETTLE_MAX_POLLS: usize = 25;
 /// 60Hz frame-aware poll step (>16.67ms) so consecutive reads cross display frame boundaries
 /// instead of mistaking two samples within the same animation frame for a settled/clamped size.
 const SIZE_SETTLE_POLL_STEP: Duration = Duration::from_millis(20);
 /// Continuous stability window required before declaring a non-target size clamped (~3.6 frames at 60Hz).
 const SIZE_SETTLE_STABLE_DURATION: Duration = Duration::from_millis(60);
-/// Bounded 240ms ceiling between `AXSize` and `AXPosition` for AppKit animated resizes.
-const SIZE_SETTLE_MAX_POLLS: usize = 12;
+/// Bounded 500ms ceiling for AppKit animated resizes (exits immediately once <= 2px converged).
+const SIZE_SETTLE_MAX_POLLS: usize = 25;
 const UNMINIMIZE_SETTLE_POLL_STEP: Duration = Duration::from_millis(20);
 const UNMINIMIZE_SETTLE_MAX_POLLS: usize = 10; // bounded 200ms wait for Dock restore
+const FULLSCREEN_SETTLE_POLL_STEP: Duration = Duration::from_millis(50);
+const FULLSCREEN_SETTLE_MAX_POLLS: usize = 16; // bounded 800ms wait for macOS Space transition
 
 pub(crate) struct WindowGeometryReconcile {
     pub bounds: Option<crate::ax::AxRect>,
@@ -387,11 +410,64 @@ pub(crate) fn window_size_mismatch(
     }
 }
 
-/// Applies `AXSize` before `AXPosition` with a bounded size-settle wait when both are requested,
-/// preventing AppKit windows from discarding a pending `AXSize` when `AXPosition` arrives
-/// back-to-back in the same run-loop turn.
+pub(crate) fn window_pos_converged(
+    requested_x: f64,
+    requested_y: f64,
+    actual: Option<&crate::ax::AxRect>,
+) -> bool {
+    actual.is_some_and(|b| {
+        (b.x - requested_x).abs() <= WINDOW_SETTLE_CONVERGENCE_PX
+            && (b.y - requested_y).abs() <= WINDOW_SETTLE_CONVERGENCE_PX
+    })
+}
+
+pub(crate) fn window_size_converged(
+    requested_w: f64,
+    requested_h: f64,
+    actual: Option<&crate::ax::AxRect>,
+) -> bool {
+    actual.is_some_and(|b| {
+        (b.width - requested_w).abs() <= WINDOW_SETTLE_CONVERGENCE_PX
+            && (b.height - requested_h).abs() <= WINDOW_SETTLE_CONVERGENCE_PX
+    })
+}
+
+/// Computes the target `AXFullScreen` boolean for a bidirectional `--action fullscreen` toggle.
+pub(crate) fn target_fullscreen_state(currently_fullscreen: Option<bool>) -> bool {
+    !currently_fullscreen.unwrap_or(false)
+}
+
+/// Polls `AXFullScreen` until the Space transition reflects `desired` or the bounded ceiling elapses.
+pub(crate) fn wait_for_window_fullscreen_state(
+    desired: bool,
+    read_fullscreen: &mut impl FnMut() -> Option<bool>,
+    sleep: &mut impl FnMut(Duration),
+) -> bool {
+    for _ in 0..FULLSCREEN_SETTLE_MAX_POLLS {
+        if read_fullscreen() == Some(desired) {
+            return desired;
+        }
+        sleep(FULLSCREEN_SETTLE_POLL_STEP);
+    }
+    read_fullscreen().unwrap_or(desired)
+}
+
+/// Applies `AXPosition` before `AXSize` (with bounded settle polling and post-resize position
+/// correction only if macOS clamped the initial move against display bounds).
+/// Ordering `AXPosition` before `AXSize` avoids interrupting macOS 26 AppKit animated resizes
+/// (such as TextEdit), which otherwise cancel mid-flight and strand `actual_y + actual_h == target_y + target_h`.
+fn live_window_bounds(
+    win_ref: AXUIElementRef,
+    window_id: Option<u64>,
+) -> Option<crate::ax::AxRect> {
+    window_id
+        .and_then(crate::computer::macos_capture::cg_window_bounds)
+        .or_else(|| ax_bounds(win_ref))
+}
+
 fn apply_ax_window_geometry(
     win_ref: AXUIElementRef,
+    window_id: Option<u64>,
     requested_pos: Option<(f64, f64)>,
     requested_size: Option<(f64, f64)>,
 ) -> Result<()> {
@@ -400,13 +476,14 @@ fn apply_ax_window_geometry(
         requested_size,
         |w, h| set_ax_size(win_ref, w, h),
         |px, py| set_ax_position_point(win_ref, px, py),
-        || ax_bounds(win_ref),
+        || live_window_bounds(win_ref, window_id),
         std::thread::sleep,
     )
 }
 
 fn reconcile_ax_window_geometry(
     win_ref: AXUIElementRef,
+    window_id: Option<u64>,
     requested_pos: Option<(f64, f64)>,
     requested_size: Option<(f64, f64)>,
     initial_bounds: Option<crate::ax::AxRect>,
@@ -418,7 +495,7 @@ fn reconcile_ax_window_geometry(
         std::thread::sleep,
         |w, h| set_ax_size(win_ref, w, h),
         |px, py| set_ax_position_point(win_ref, px, py),
-        || ax_bounds(win_ref),
+        || live_window_bounds(win_ref, window_id),
     )
 }
 
@@ -427,6 +504,7 @@ struct WindowManageMeta<'a> {
     pid: u32,
     focused: bool,
     unminimized: bool,
+    fullscreen: Option<bool>,
     action: Option<&'a str>,
     requested_pos: Option<(f64, f64)>,
     requested_size: Option<(f64, f64)>,
@@ -437,25 +515,29 @@ fn finalize_ax_window_manage(
     meta: WindowManageMeta<'_>,
     warnings: Vec<String>,
 ) -> Value {
+    let initial = live_window_bounds(win_ref, meta.window_id);
     let reconciled = reconcile_ax_window_geometry(
         win_ref,
+        meta.window_id,
         meta.requested_pos,
         meta.requested_size,
-        ax_bounds(win_ref),
+        initial,
     );
     let title = ax_string_attr(win_ref, "AXTitle");
-    build_window_manage_response(
+    build_window_manage_response_with_fullscreen(
         meta.window_id,
         meta.pid,
         title,
         meta.focused,
         meta.unminimized,
+        meta.fullscreen,
         meta.action,
         reconciled,
         warnings,
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_window_manage_response(
     window_id: Option<u64>,
@@ -463,6 +545,31 @@ pub(crate) fn build_window_manage_response(
     title: Option<String>,
     focused: bool,
     unminimized: bool,
+    action: Option<&str>,
+    reconciled: WindowGeometryReconcile,
+    warnings: Vec<String>,
+) -> Value {
+    build_window_manage_response_with_fullscreen(
+        window_id,
+        pid,
+        title,
+        focused,
+        unminimized,
+        None,
+        action,
+        reconciled,
+        warnings,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_window_manage_response_with_fullscreen(
+    window_id: Option<u64>,
+    pid: u32,
+    title: Option<String>,
+    focused: bool,
+    unminimized: bool,
+    fullscreen: Option<bool>,
     action: Option<&str>,
     reconciled: WindowGeometryReconcile,
     mut warnings: Vec<String>,
@@ -478,6 +585,9 @@ pub(crate) fn build_window_manage_response(
     });
     if unminimized {
         win_obj["unminimized"] = json!(true);
+    }
+    if let Some(fs) = fullscreen {
+        win_obj["fullscreen"] = json!(fs);
     }
     if let Some(m) = reconciled.moved {
         win_obj["moved"] = json!(m);
@@ -516,8 +626,57 @@ pub(crate) fn wait_for_window_unminimize(
     read_minimized() != Some(true)
 }
 
-/// Polls `read_bounds` with bounded short steps after `AXSize` so AppKit commits the resized
-/// frame before a subsequent `AXPosition` arrives. Stops early as soon as the size converges,
+/// Polls `read_bounds` (WindowServer composited frame) after `AXPosition` until the window
+/// origin lands within `<= 2px` or stabilizes at a clamped position away from `before`.
+/// Returns immediately with zero sleep when `AXPosition` applies synchronously.
+pub(crate) fn wait_for_window_pos_settle(
+    before: Option<&crate::ax::AxRect>,
+    target_x: f64,
+    target_y: f64,
+    read_bounds: &mut impl FnMut() -> Option<crate::ax::AxRect>,
+    sleep: &mut impl FnMut(Duration),
+) -> Option<crate::ax::AxRect> {
+    let mut latest = read_bounds();
+    if latest.is_none() || window_pos_converged(target_x, target_y, latest.as_ref()) {
+        return latest;
+    }
+    let mut last_changed: Option<(f64, f64)> = None;
+    let mut stable_elapsed = Duration::ZERO;
+    for _ in 0..POS_SETTLE_MAX_POLLS {
+        sleep(POS_SETTLE_POLL_STEP);
+        let Some(cur) = read_bounds() else {
+            latest = None;
+            break;
+        };
+        latest = Some(cur.clone());
+        if window_pos_converged(target_x, target_y, Some(&cur)) {
+            break;
+        }
+        if let Some(b) = before {
+            let changed_from_before = (cur.x - b.x).abs() >= 1.0 || (cur.y - b.y).abs() >= 1.0;
+            if changed_from_before {
+                if let Some((lx, ly)) = last_changed {
+                    if (cur.x - lx).abs() < 1.0 && (cur.y - ly).abs() < 1.0 {
+                        stable_elapsed += POS_SETTLE_POLL_STEP;
+                        if stable_elapsed >= POS_SETTLE_STABLE_DURATION {
+                            break;
+                        }
+                    } else {
+                        last_changed = Some((cur.x, cur.y));
+                        stable_elapsed = Duration::ZERO;
+                    }
+                } else {
+                    last_changed = Some((cur.x, cur.y));
+                    stable_elapsed = Duration::ZERO;
+                }
+            }
+        }
+    }
+    latest
+}
+
+/// Polls `read_bounds` with bounded short steps after `AXSize` so AppKit finishes committing
+/// the resized frame to within `<= 2px`. Stops immediately as soon as the size converges,
 /// stabilizes at a clamped size away from `before`, or bounds become unreadable.
 pub(crate) fn wait_for_window_size_settle(
     before: Option<&crate::ax::AxRect>,
@@ -540,8 +699,8 @@ pub(crate) fn wait_for_window_size_settle(
             break;
         };
         latest = Some(cur.clone());
-        // Target reached -> exit immediately without waiting out stability window.
-        if window_size_mismatch(target_w, target_h, Some(&cur)).is_none() {
+        // Target reached tightly (<= 2px) -> exit immediately without waiting out stability window.
+        if window_size_converged(target_w, target_h, Some(&cur)) {
             break;
         }
         if let Some(b) = before {
@@ -576,25 +735,42 @@ pub(crate) fn apply_window_geometry_with(
     mut read_bounds: impl FnMut() -> Option<crate::ax::AxRect>,
     mut sleep: impl FnMut(Duration),
 ) -> Result<()> {
+    let mut pos_after_move = None;
+    if let Some((px, py)) = requested_pos {
+        let before_pos = read_bounds();
+        let rc = set_pos(px, py);
+        if rc != 0 {
+            return Err(ax_err("window_manage move", "AXPosition", rc));
+        }
+        pos_after_move =
+            wait_for_window_pos_settle(before_pos.as_ref(), px, py, &mut read_bounds, &mut sleep);
+    }
     if let Some((w, h)) = requested_size {
-        let before = if requested_pos.is_some() {
-            read_bounds()
-        } else {
-            None
-        };
+        let before = pos_after_move.or_else(&mut read_bounds);
         let rc = set_size(w, h);
         if rc != 0 {
             return Err(ax_err("window_manage resize", "AXSize", rc));
         }
-        if requested_pos.is_some() {
-            let _ =
-                wait_for_window_size_settle(before.as_ref(), w, h, &mut read_bounds, &mut sleep);
-        }
-    }
-    if let Some((px, py)) = requested_pos {
-        let rc = set_pos(px, py);
-        if rc != 0 {
-            return Err(ax_err("window_manage move", "AXPosition", rc));
+        let settled =
+            wait_for_window_size_settle(before.as_ref(), w, h, &mut read_bounds, &mut sleep);
+        // Only issue a post-resize AXPosition correction if macOS clamped the initial move
+        // (e.g. moving a larger window across displays before shrinking) or shifted the origin
+        // during resize. Now that AXSize has finished settling, AXPosition will not cancel it.
+        if let Some((px, py)) = requested_pos {
+            let current = settled.or_else(&mut read_bounds);
+            if current.is_some() && !window_pos_converged(px, py, current.as_ref()) {
+                let rc = set_pos(px, py);
+                if rc != 0 {
+                    return Err(ax_err("window_manage move", "AXPosition", rc));
+                }
+                let _ = wait_for_window_pos_settle(
+                    current.as_ref(),
+                    px,
+                    py,
+                    &mut read_bounds,
+                    &mut sleep,
+                );
+            }
         }
     }
     Ok(())
@@ -625,25 +801,42 @@ pub(crate) fn reconcile_window_geometry_with_hooks(
             sleep(Duration::from_millis(30));
             let current = read_bounds();
             let ref_bounds = current.as_ref().or(initial_bounds.as_ref());
-            let size_mismatched = requested_size
-                .is_some_and(|(w, h)| window_size_mismatch(w, h, ref_bounds).is_some());
-            let pos_mismatched = requested_pos
-                .is_some_and(|(px, py)| window_move_mismatch(px, py, ref_bounds).is_some());
-            if !size_mismatched && !pos_mismatched && current.is_some() {
+            let pos_unconverged =
+                requested_pos.is_some_and(|(px, py)| !window_pos_converged(px, py, ref_bounds));
+            let size_unconverged =
+                requested_size.is_some_and(|(w, h)| !window_size_converged(w, h, ref_bounds));
+            if !size_unconverged && !pos_unconverged && current.is_some() {
                 return current;
             }
-            if size_mismatched {
+            if pos_unconverged {
+                if let Some((px, py)) = requested_pos {
+                    let _ = set_pos(px, py);
+                    let _ = wait_for_window_pos_settle(
+                        ref_bounds,
+                        px,
+                        py,
+                        &mut read_bounds,
+                        &mut sleep,
+                    );
+                }
+            }
+            if size_unconverged {
                 if let Some((w, h)) = requested_size {
                     let _ = set_size(w, h);
-                    let _ =
+                    let settled =
                         wait_for_window_size_settle(ref_bounds, w, h, &mut read_bounds, &mut sleep);
-                }
-                if let Some((px, py)) = requested_pos {
-                    let _ = set_pos(px, py);
-                }
-            } else if pos_mismatched {
-                if let Some((px, py)) = requested_pos {
-                    let _ = set_pos(px, py);
+                    if let Some((px, py)) = requested_pos {
+                        if settled.is_some() && !window_pos_converged(px, py, settled.as_ref()) {
+                            let _ = set_pos(px, py);
+                            let _ = wait_for_window_pos_settle(
+                                settled.as_ref(),
+                                px,
+                                py,
+                                &mut read_bounds,
+                                &mut sleep,
+                            );
+                        }
+                    }
                 }
             }
             read_bounds()
@@ -826,20 +1019,15 @@ mod window_move_tests {
         assert!(failed.warnings[0].contains("600.0x390.0"));
         assert!(failed.warnings[0].contains("560.0x360.0"));
 
-        // Verify AXSize is applied strictly before AXPosition with bounded settle polling.
+        // Verify AXPosition is applied before AXSize with bounded settle polling so AppKit
+        // animated resizes (e.g. macOS 26 TextEdit) are never cancelled mid-flight by AXPosition.
         let order = std::cell::RefCell::new(Vec::new());
         let poll_idx = std::cell::Cell::new(0usize);
-        let initial_old = AxRect {
-            x: 242.0,
-            y: 107.0,
+        let moved_old_size = AxRect {
+            x: 180.0,
+            y: 140.0,
             width: 656.0,
             height: 422.0,
-        };
-        let resized_not_moved = AxRect {
-            x: 242.0,
-            y: 107.0,
-            width: 560.0,
-            height: 360.0,
         };
         apply_window_geometry_with(
             Some((180.0, 140.0)),
@@ -855,11 +1043,11 @@ mod window_move_tests {
             || {
                 let idx = poll_idx.get();
                 poll_idx.set(idx + 1);
-                // 0 = before size, 1 = still old size (async AppKit), 2 = converged!
-                if idx < 2 {
-                    Some(initial_old.clone())
+                // 0 = before_pos, 1 = pos already landed at (180,140) with old size, 2 = still resizing, 3 = converged!
+                if idx < 3 {
+                    Some(moved_old_size.clone())
                 } else {
-                    Some(resized_not_moved.clone())
+                    Some(target.clone())
                 }
             },
             |d| {
@@ -871,7 +1059,7 @@ mod window_move_tests {
         .unwrap();
         assert_eq!(
             *order.borrow(),
-            vec!["size:560x360", "sleep:20ms", "sleep:20ms", "pos:180,140"]
+            vec!["pos:180,140", "size:560x360", "sleep:20ms", "sleep:20ms"]
         );
         assert!(apply_window_geometry_with(
             None,
@@ -904,7 +1092,7 @@ mod window_move_tests {
         );
         assert!(noop.moved.is_none() && noop.resized.is_none() && noop.warnings.is_empty());
 
-        // Hooks reconcile: size+pos mismatch sleeps 30ms, re-applies size -> settle -> pos, reads final bounds.
+        // Hooks reconcile: size+pos mismatch sleeps 30ms, re-applies pos -> size -> settle, reads final bounds.
         let retry_steps = std::cell::RefCell::new(Vec::new());
         let retry_reads = std::cell::Cell::new(0usize);
         let retried_res = reconcile_window_geometry_with_hooks(
@@ -937,22 +1125,25 @@ mod window_move_tests {
         );
         assert_eq!(
             *retry_steps.borrow(),
-            vec!["sleep:30", "size", "sleep:20", "pos"]
+            vec!["sleep:30", "pos", "size", "sleep:20"]
         );
         assert_eq!(retried_res.moved, Some(true));
         assert_eq!(retried_res.resized, Some(true));
         assert!(retried_res.warnings.is_empty());
 
         // Exercise AX wrapper helpers safely with a null AXUIElementRef.
-        assert!(apply_ax_window_geometry(std::ptr::null_mut(), None, None).is_ok());
+        assert!(apply_ax_window_geometry(std::ptr::null_mut(), None, None, None).is_ok());
         assert!(
-            apply_ax_window_geometry(std::ptr::null_mut(), None, Some((560.0, 360.0))).is_err()
+            apply_ax_window_geometry(std::ptr::null_mut(), None, None, Some((560.0, 360.0)))
+                .is_err()
         );
         assert!(
-            apply_ax_window_geometry(std::ptr::null_mut(), Some((180.0, 140.0)), None).is_err()
+            apply_ax_window_geometry(std::ptr::null_mut(), None, Some((180.0, 140.0)), None)
+                .is_err()
         );
         let null_rec = reconcile_ax_window_geometry(
             std::ptr::null_mut(),
+            None,
             Some((180.0, 140.0)),
             Some((560.0, 360.0)),
             Some(AxRect {
@@ -982,6 +1173,7 @@ mod window_move_tests {
                 window_id: Some(42),
                 pid: 1234,
                 unminimized: false,
+                fullscreen: None,
                 focused: false,
                 action: None,
                 requested_pos: None,
@@ -1121,5 +1313,187 @@ mod window_move_tests {
         assert_eq!(early_res.moved, Some(true));
         assert_eq!(early_res.resized, Some(true));
         assert!(early_res.warnings.is_empty());
+
+        // 7. Edge-clamped initial move while shrinking triggers post-resize AXPosition correction
+        //    only AFTER AXSize settles tightly.
+        let clamped_steps = std::cell::RefCell::new(Vec::new());
+        let clamped_reads = std::cell::Cell::new(0usize);
+        let edge_clamped_big = AxRect {
+            x: 2240.0,
+            y: 140.0,
+            width: 1600.0,
+            height: 900.0,
+        };
+        let edge_clamped_shrunk = AxRect {
+            x: 2240.0,
+            y: 140.0,
+            width: 600.0,
+            height: 420.0,
+        };
+        let edge_final = AxRect {
+            x: 2800.0,
+            y: 140.0,
+            width: 600.0,
+            height: 420.0,
+        };
+        apply_window_geometry_with(
+            Some((2800.0, 140.0)),
+            Some((600.0, 420.0)),
+            |w, h| {
+                clamped_steps.borrow_mut().push(format!("size:{w}x{h}"));
+                0
+            },
+            |x, y| {
+                clamped_steps.borrow_mut().push(format!("pos:{x},{y}"));
+                0
+            },
+            || {
+                let n = clamped_reads.get();
+                clamped_reads.set(n + 1);
+                // 0 = initial on D1, 1..=5 = clamped at x=2240 (stabilizes after 60ms),
+                // 6 = shrunk at x=2240, 7+ = post-resize AXPosition lands at x=2800.
+                if n == 0 {
+                    Some(AxRect {
+                        x: 120.0,
+                        y: 100.0,
+                        width: 1600.0,
+                        height: 900.0,
+                    })
+                } else if n <= 5 {
+                    Some(edge_clamped_big.clone())
+                } else if n == 6 {
+                    Some(edge_clamped_shrunk.clone())
+                } else {
+                    Some(edge_final.clone())
+                }
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(
+            *clamped_steps.borrow(),
+            vec!["pos:2800,140", "size:600x420", "pos:2800,140"]
+        );
+
+        // 8. Fullscreen bidirectional toggle helper and settle polling.
+        assert!(target_fullscreen_state(None));
+        assert!(target_fullscreen_state(Some(false)));
+        assert!(!target_fullscreen_state(Some(true)));
+
+        let mut fs_polls = 0usize;
+        let entered = wait_for_window_fullscreen_state(
+            true,
+            &mut || {
+                fs_polls += 1;
+                Some(fs_polls >= 2)
+            },
+            &mut |_| {},
+        );
+        assert!(entered);
+        assert_eq!(fs_polls, 2);
+
+        let mut exit_polls = 0usize;
+        let exited = wait_for_window_fullscreen_state(
+            false,
+            &mut || {
+                exit_polls += 1;
+                Some(exit_polls < 2)
+            },
+            &mut |_| {},
+        );
+        assert!(!exited);
+        assert_eq!(exit_polls, 2);
+
+        let fs_resp = build_window_manage_response_with_fullscreen(
+            Some(99),
+            1234,
+            Some("Doc".into()),
+            false,
+            false,
+            Some(false),
+            Some("fullscreen"),
+            WindowGeometryReconcile {
+                bounds: Some(edge_final.clone()),
+                moved: None,
+                resized: None,
+                warnings: vec![],
+            },
+            vec![],
+        );
+        assert_eq!(fs_resp["window"]["fullscreen"], false);
+        assert_eq!(fs_resp["window"]["action"], "fullscreen");
+
+        // 9. wait_for_window_pos_settle covers unreadable bounds, moving->converging, and clamped stability.
+        let mut pos_reads = 0usize;
+        let none_pos = wait_for_window_pos_settle(
+            Some(&edge_clamped_big),
+            2800.0,
+            140.0,
+            &mut || {
+                pos_reads += 1;
+                if pos_reads == 1 {
+                    Some(edge_clamped_big.clone())
+                } else {
+                    None
+                }
+            },
+            &mut |_| {},
+        );
+        assert!(none_pos.is_none());
+
+        let mut anim_reads = 0usize;
+        let anim_pos = wait_for_window_pos_settle(
+            Some(&edge_clamped_big),
+            2800.0,
+            140.0,
+            &mut || {
+                anim_reads += 1;
+                match anim_reads {
+                    1 => Some(edge_clamped_big.clone()),
+                    2 => Some(AxRect {
+                        x: 2500.0,
+                        y: 140.0,
+                        width: 600.0,
+                        height: 420.0,
+                    }),
+                    _ => Some(edge_final.clone()),
+                }
+            },
+            &mut |_| {},
+        );
+        assert_eq!(anim_pos, Some(edge_final.clone()));
+
+        // Reconcile retry where size settles while position is still shifted -> issues post-resize AXPosition.
+        let rec_calls = std::cell::RefCell::new(Vec::new());
+        let rec_shifted = reconcile_window_geometry_with_hooks(
+            Some((2800.0, 140.0)),
+            Some((600.0, 420.0)),
+            Some(edge_clamped_big.clone()),
+            |_| {},
+            |_, _| {
+                rec_calls.borrow_mut().push("size");
+                0
+            },
+            |_, _| {
+                rec_calls.borrow_mut().push("pos");
+                0
+            },
+            || {
+                let calls = rec_calls.borrow();
+                let pos_count = calls.iter().filter(|&&c| c == "pos").count();
+                let size_count = calls.iter().filter(|&&c| c == "size").count();
+                if size_count == 0 {
+                    Some(edge_clamped_big.clone())
+                } else if pos_count < 2 {
+                    Some(edge_clamped_shrunk.clone())
+                } else {
+                    Some(edge_final.clone())
+                }
+            },
+        );
+        assert!(rec_calls.borrow().iter().filter(|&&c| c == "pos").count() >= 2);
+        assert_eq!(rec_shifted.moved, Some(true));
+        assert_eq!(rec_shifted.resized, Some(true));
+        assert!(live_window_bounds(std::ptr::null_mut(), Some(0)).is_none());
     }
 }

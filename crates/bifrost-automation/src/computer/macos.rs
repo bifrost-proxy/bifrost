@@ -76,6 +76,17 @@ impl OwnedAxRef {
     }
 }
 
+impl Clone for OwnedAxRef {
+    fn clone(&self) -> Self {
+        if self.0.is_null() {
+            Self(std::ptr::null_mut())
+        } else {
+            // SAFETY: Retaining valid non-null CoreFoundation AXUIElementRef.
+            unsafe { Self::retain(self.0) }
+        }
+    }
+}
+
 impl PartialEq for OwnedAxRef {
     fn eq(&self, other: &Self) -> bool {
         if self.0 == other.0 {
@@ -196,7 +207,7 @@ fn walk_ax_once(root: AXUIElementRef, opts: AxQueryOptions) -> AxWalkState {
         .and_then(|wid| find_target_ax_window(root, wid));
     let walk_root = target_window.as_ref().map_or(root, |w| w.0);
     let mut walk_state = AxWalkState {
-        max_depth: opts.max_depth.clamp(1, 32),
+        max_depth: opts.max_depth.clamp(1, macos_capture::MAX_AX_DEPTH_LIMIT),
         max_nodes: opts.max_nodes.clamp(10, 3000),
         include_menu_bar: opts.include_menu_bar,
         focused_ref,
@@ -214,6 +225,75 @@ fn walk_ax_once(root: AXUIElementRef, opts: AxQueryOptions) -> AxWalkState {
         unsafe { CFRelease(f) };
     }
     walk_state
+}
+
+/// Electron windows initially expose 5 chrome nodes (AXWindow + AXGroup + 3 traffic-light
+/// AXButtons) before `AXWebArea` expands; treat those hollow Chromium/Electron snapshots as
+/// 0 elements so `run_ax_walk_with_retries` retries after `AXManualAccessibility` activates.
+pub(crate) fn effective_ax_walk_count(
+    is_chromium_or_electron: bool,
+    elements: &[AxElement],
+) -> usize {
+    if is_chromium_or_electron
+        && elements.len() <= 8
+        && !elements.iter().any(|e| e.role == "AXWebArea")
+    {
+        0
+    } else {
+        elements.len()
+    }
+}
+
+pub(crate) fn select_best_app_pid(
+    app: &str,
+    windows: &[WindowSummary],
+    running: &std::collections::HashMap<u32, macos_objc::RunningAppInfo>,
+) -> Option<u32> {
+    let query = app.trim();
+    if query.is_empty() {
+        return None;
+    }
+    let best_window = windows
+        .iter()
+        .enumerate()
+        .filter_map(|(z_order, w)| {
+            let exec = running
+                .get(&w.pid)
+                .and_then(|r| r.executable_name.as_deref());
+            let rank = super::app_match::match_app_rank(
+                query,
+                Some(&w.app),
+                w.bundle_id.as_deref(),
+                exec,
+            )?;
+            let is_minimized = w.minimized == Some(true);
+            Some(((rank, is_minimized, z_order), w.pid))
+        })
+        .min_by_key(|(key, _)| *key);
+    let best_running = running
+        .values()
+        .filter_map(|r| {
+            let rank = super::app_match::match_app_rank(
+                query,
+                r.name.as_deref(),
+                r.bundle_id.as_deref(),
+                r.executable_name.as_deref(),
+            )?;
+            Some(((rank, !r.active, r.pid), r.pid))
+        })
+        .min_by_key(|(key, _)| *key);
+    match (best_window, best_running) {
+        (Some(((w_rank, _, _), w_pid)), Some(((r_rank, _, _), r_pid))) => {
+            if r_rank < w_rank {
+                Some(r_pid)
+            } else {
+                Some(w_pid)
+            }
+        }
+        (Some((_, w_pid)), None) => Some(w_pid),
+        (None, Some((_, r_pid))) => Some(r_pid),
+        (None, None) => None,
+    }
 }
 
 pub(crate) fn should_retry_ax_walk(
@@ -399,11 +479,7 @@ impl MacOsComputerBackend {
         let resolved_pid = pid
             .or_else(|| app.and_then(|a| self.resolve_app_pid(a)))
             .or_else(|| macos_objc::frontmost_application().map(|fm| fm.pid));
-        let bundle = resolved_pid.and_then(|p| {
-            macos_objc::running_applications()
-                .get(&p)
-                .and_then(|info| info.bundle_id.clone())
-        });
+        let bundle = resolved_pid.and_then(macos_objc::running_application_bundle_id);
         (resolved_pid, bundle)
     }
 
@@ -428,26 +504,35 @@ impl MacOsComputerBackend {
         root: AXUIElementRef,
         app: Option<&str>,
         pid: Option<u32>,
-        opts: AxQueryOptions,
+        mut opts: AxQueryOptions,
         scope: super::ax_scope::AxScopeContext,
     ) -> AxSnapshot {
-        let manual_newly_enabled = enable_ax_accessibility_for_app(root);
-        let app_title = ax_string_attr(root, "AXTitle").or_else(|| app.map(str::to_string));
         let (resolved_pid, resolved_bundle) = self.resolve_target_pid_and_bundle(app, pid);
         let is_chromium_or_electron = super::window_target::is_chromium_or_electron_process(
             resolved_pid,
             resolved_bundle.as_deref(),
         );
+        let already_activated =
+            resolved_pid.is_some_and(|p| self.ax_manual_activated_pids.lock().contains(&p));
+        let manual_newly_enabled = if already_activated {
+            false
+        } else {
+            enable_ax_accessibility_for_app(root)
+        };
+        let app_title = ax_string_attr(root, "AXTitle").or_else(|| app.map(str::to_string));
         let first_activation = manual_newly_enabled
             || resolved_pid.is_some_and(|p| {
-                is_chromium_or_electron && self.ax_manual_activated_pids.lock().insert(p)
+                let inserted = self.ax_manual_activated_pids.lock().insert(p);
+                is_chromium_or_electron && inserted
             });
+        opts.max_depth =
+            macos_capture::effective_ax_max_depth(opts.max_depth, is_chromium_or_electron);
 
         let mut walk_state = run_ax_walk_with_retries(
             first_activation,
             &[100, 150],
             || walk_ax_once(root, opts),
-            |s| s.elements.len(),
+            |s| effective_ax_walk_count(is_chromium_or_electron, &s.elements),
             |delay| std::thread::sleep(Duration::from_millis(delay)),
         );
 
@@ -475,33 +560,9 @@ impl MacOsComputerBackend {
     }
 
     fn resolve_app_pid(&self, app: &str) -> Option<u32> {
-        let needle = app.trim().to_ascii_lowercase();
-        if needle.is_empty() {
-            return None;
-        }
-        self.list_windows()
-            .ok()?
-            .into_iter()
-            .find(|w| {
-                w.app.to_ascii_lowercase().contains(&needle)
-                    || w.bundle_id
-                        .as_deref()
-                        .is_some_and(|b| b.to_ascii_lowercase().contains(&needle))
-            })
-            .map(|w| w.pid)
-            .or_else(|| {
-                macos_objc::running_applications()
-                    .into_values()
-                    .find(|r| {
-                        r.name
-                            .as_deref()
-                            .is_some_and(|n| n.to_ascii_lowercase().contains(&needle))
-                            || r.bundle_id
-                                .as_deref()
-                                .is_some_and(|b| b.to_ascii_lowercase().contains(&needle))
-                    })
-                    .map(|r| r.pid)
-            })
+        let windows = self.list_windows().unwrap_or_default();
+        let running = macos_objc::running_applications();
+        select_best_app_pid(app, &windows, &running)
     }
 }
 
@@ -1031,6 +1092,9 @@ impl ComputerBackend for MacOsComputerBackend {
     }
 
     fn list_windows(&self) -> Result<Vec<WindowSummary>> {
+        if let Some(cached) = super::window_target::cached_request_windows() {
+            return Ok(cached);
+        }
         let mut windows = macos_capture::list_windows_including_minimized_checked()?;
         // Window-scoped markers are normal-level, click-through windows.
         windows.retain(|w| w.pid != std::process::id());
@@ -1528,10 +1592,12 @@ impl ComputerBackend for MacOsComputerBackend {
     fn type_text(&self, text: &str) -> Result<()> {
         require_accessibility()?;
         if let Some((pid, window)) = super::window_target::chromium_target() {
-            if chromium::insert(pid, window, text)? {
-                return Ok(());
+            if !chromium::is_foreground_window(pid, window)? {
+                if chromium::insert(pid, window, text)? {
+                    return Ok(());
+                }
+                chromium::ensure_foreground(pid, window)?;
             }
-            chromium::ensure_foreground(pid, window)?;
         }
         dispatch_typed_key_steps(&plan_typed_key_steps(text), post_key_event)
     }

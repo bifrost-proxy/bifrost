@@ -6,15 +6,17 @@ use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 use std::time::Duration;
 
-use bifrost_automation::computer::helper_protocol::{CUA_HELPER_APP_NAME, CUA_HELPER_BUNDLE_ID};
+use bifrost_automation::computer::helper_protocol::{
+    CUA_HELPER_APP_NAME, CUA_HELPER_BUNDLE_ID, CUA_HELPER_PROTOCOL_VERSION,
+};
 use serde_json::{json, Value};
 
 #[test]
-fn setup_open_replaces_the_bundle_and_requests_only_missing_helper_permissions() {
+fn setup_open_reuses_compatible_bundle_and_requests_only_missing_helper_permissions() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path();
     let app = data.join("helpers").join(CUA_HELPER_APP_NAME);
-    let marker = app.join("Contents/Resources/obsolete");
+    let marker = app.join("Contents/Resources/tcc-sentinel");
     // Redirect only this child's LaunchServices invocation. No real TCC request
     // or change to a user's running helper is permitted during this test.
     let open = data.join("open");
@@ -25,7 +27,7 @@ set -eu
 test "$4" = "$BIFROST_DATA_DIR/helpers/Bifrost Computer Use.app"
 test "$6" = "__cua-helper"
 test "$8" = "$BIFROST_DATA_DIR"
-test ! -e "$4/Contents/Resources/obsolete"
+test -e "$4/Contents/Resources/tcc-sentinel"
 mkdir -p "$8/run"
 mv "$8/fresh.json" "$8/run/cua-helper.json"
 "#,
@@ -52,12 +54,17 @@ mv "$8/fresh.json" "$8/run/cua-helper.json"
     };
     let installed = setup("--install-helper");
     assert_eq!(installed["cua_helper"]["running"], false);
-    std::fs::write(&marker, "old build").unwrap();
+    std::fs::write(&marker, "preserve-cdhash").unwrap();
+    // Repeated --install-helper on a protocol-compatible bundle must reuse it untouched.
+    let repeat = setup("--install-helper");
+    assert_eq!(repeat["cua_helper"]["installed"], true);
+    assert!(marker.exists());
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = json!({
         "port":listener.local_addr().unwrap().port(), "pid":std::process::id(),
         "token":"test-token", "bundle_id":CUA_HELPER_BUNDLE_ID,
+        "protocol_version":CUA_HELPER_PROTOCOL_VERSION,
         "accessibility_trusted":true, "screen_recording_granted":false,
         "automation_permission":"granted",
     });
@@ -87,6 +94,7 @@ mv "$8/fresh.json" "$8/run/cua-helper.json"
         let result = match request["method"].as_str().unwrap() {
             "abort.poll" => json!({ "aborted": true }),
             "ping" => json!({
+                "protocol_version":CUA_HELPER_PROTOCOL_VERSION,
                 "accessibility_trusted":true, "screen_recording_granted":!requested.is_empty(),
                 "automation_permission":"granted",
             }),
@@ -102,6 +110,28 @@ mv "$8/fresh.json" "$8/run/cua-helper.json"
     assert_eq!(requested, [json!("screen_recording")]);
     assert_eq!(report["permissions"]["computer_use_ready"], true);
     assert_eq!(report["abort"]["aborted"], true);
-    assert!(!marker.exists());
+    assert!(
+        marker.exists(),
+        "--open must reuse compatible helper bundle without replacing or re-signing"
+    );
     assert!(app.join("Contents/Resources/bifrost.icns").is_file());
+
+    // Explicit --force-reinstall-helper replaces the bundle and removes the sentinel.
+    let _ = std::fs::remove_file(data.join("run/cua-helper.json"));
+    let forced_out = Command::new(env!("CARGO_BIN_EXE_bifrost"))
+        .env("BIFROST_DATA_DIR", data)
+        .env("APPLE_SIGNING_IDENTITY", "-")
+        .env_remove("BIFROST_AUTOMATION_DRY_RUN_OPEN")
+        .args(["remote", "setup", "--force-reinstall-helper", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        forced_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&forced_out.stderr)
+    );
+    assert!(
+        !marker.exists(),
+        "--force-reinstall-helper must replace the managed helper bundle"
+    );
 }
