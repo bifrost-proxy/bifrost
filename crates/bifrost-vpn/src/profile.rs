@@ -112,12 +112,19 @@ pub fn decode(bytes: &[u8]) -> io::Result<serde_json::Value> {
 pub fn parse(bytes: &[u8]) -> io::Result<Profile> {
     let value = decode(bytes)?;
     let mut plan = policy::Plan::parse(&value)?;
+    let explicit = value["outbounds"].is_array();
     let config: Envelope = serde_json::from_value(value).map_err(|_| bad())?;
     plan.paths = paths::Graph::parse(&config.outbounds)?;
     let proxy = plan.paths.primary(plan.default_index());
     let plan = std::sync::Arc::new(plan);
     if config.endpoints.is_empty() {
-        let gateway = proxy.ok_or_else(bad)?;
+        if proxy.is_none()
+            && (!explicit
+                || !config.outbounds.iter().all(|o| o["type"] == "direct")
+                || !plan.local_only())
+        {
+            return Err(bad());
+        }
         return Ok(Profile {
             private_ready: Default::default(),
             channel: None,
@@ -128,9 +135,9 @@ pub fn parse(bytes: &[u8]) -> io::Result<Profile> {
                 .first()
                 .map_or(Ipv4Addr::new(198, 18, 0, 1), |a| a.v4.addr()),
             plan,
-            host: gateway.host.clone(),
+            host: proxy.as_ref().map(|g| g.host.clone()).unwrap_or_default(),
             port: 0,
-            gateway: Some(gateway),
+            gateway: proxy,
             uplink: None,
             keys: None,
             detour: false,

@@ -86,6 +86,7 @@ export function defaults(profile: Profile): Selection {
 
 export function modes(profile: Profile): Mode[] {
   const choices: Mode[] = profile.private ? ["private"] : [];
+  if (profile.protocol === "direct") return ["profile"];
   if (profile.protocol) choices.push("profile", "smart", "global");
   return choices;
 }

@@ -9,7 +9,7 @@ impl Exit {
     pub(super) async fn refresh(&self) {
         loop {
             let ticket = self.plan.updates.next().await;
-            let result = self.plan.load(&self.gateway).await;
+            let result = self.plan.load_from(self.gateway.as_deref()).await;
             self.plan.updates.finish(ticket, result, |next| {
                 *self.snapshot.write().unwrap() = next
             });
@@ -19,19 +19,35 @@ impl Exit {
     fn decision(&self, dst: SocketAddr, network: &str, name: &str) -> io::Result<bool> {
         Ok(self.destination(dst, network, name)?.is_none())
     }
-    fn destination(&self, dst: SocketAddr, network: &str, name: &str) -> io::Result<Option<usize>> {
-        let t = Target {
+    #[cfg(test)]
+    fn destination(
+        &self,
+        mut dst: SocketAddr,
+        network: &str,
+        name: &str,
+    ) -> io::Result<Option<usize>> {
+        self.select(&mut dst, network, name, None, "")
+    }
+    fn select(
+        &self,
+        destination: &mut SocketAddr,
+        network: &str,
+        name: &str,
+        source: Option<IpAddr>,
+        protocol: &str,
+    ) -> io::Result<Option<usize>> {
+        let mut t = Target {
             name,
-            addr: dst,
+            addr: *destination,
             network,
             query: "",
+            source,
+            protocol,
         };
         let snapshot = self.snapshot.read().unwrap();
-        let result = if self.mode == "smart" {
-            self.plan.matched(&snapshot, &t)
-        } else {
-            self.plan.decide(&snapshot, &t)
-        };
+        let result = self.plan.evaluate(&snapshot, &mut t, self.mode != "smart");
+        let dst = t.addr;
+        *destination = dst;
         if result == Some(Decision::Reject) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
@@ -50,6 +66,7 @@ impl Exit {
             return Ok(None);
         }
         Ok(match result {
+            None if self.gateway.is_none() => None,
             Some(Decision::Direct) => None,
             Some(Decision::Via(i)) => Some(i),
             _ => Some(self.plan.default_index()),
@@ -77,13 +94,62 @@ impl Exit {
             Resolver::Fake | Resolver::Empty => {
                 return self.names.answer(&q, &name, resolver == Resolver::Fake)
             }
-            Resolver::Private | Resolver::System => {
+            Resolver::Refused => policy::dns::local(&q, &[], true)?,
+            Resolver::Hosts(ref records) => {
+                policy::dns::local(&q, records.get(&name).map_or(&[], Vec::as_slice), false)?
+            }
+            Resolver::Tcp(addr) | Resolver::Tls(addr, _, _) => {
+                let path = self.path((self.mode == "global").then(|| self.plan.default_index()))?;
+                let mut stream = self.open_tcp(&path, addr, &addr.ip().to_string()).await?;
+                if let Resolver::Tls(_, host, ca) = resolver {
+                    stream = Box::new(
+                        policy::remote::tls_stream(
+                            stream,
+                            &host,
+                            vec![b"dot".to_vec()],
+                            ca.as_deref(),
+                        )
+                        .await?,
+                    );
+                }
+                stream
+                    .write_u16(
+                        data.len()
+                            .try_into()
+                            .map_err(|_| invalid("Large DNS query"))?,
+                    )
+                    .await?;
+                stream.write_all(&data).await?;
+                stream.flush().await?;
+                let mut reply = vec![0; usize::from(stream.read_u16().await?)];
+                stream.read_exact(&mut reply).await?;
+                reply
+            }
+            Resolver::Udp(addr) if self.mode == "global" => {
+                let path = self.path(Some(self.plan.default_index()))?;
+                if path.path.is_empty() {
+                    return Err(invalid("No proxy for global DNS"));
+                }
+                let gateway = self.plan.paths.client(&path).await?;
+                let (tx, rx) = mpsc::channel(1);
+                let (back, mut replies) = mpsc::channel(1);
+                tx.send(data)
+                    .await
+                    .map_err(|_| invalid("DNS request lost"))?;
+                tokio::select! {
+                    result=gateway.udp(addr,rx,back)=>{result?;return Err(invalid("No DNS reply"))},
+                    response=replies.recv()=>response.ok_or_else(||invalid("No DNS reply"))?
+                }
+            }
+            Resolver::Private | Resolver::System | Resolver::Udp(_) => {
                 let private = resolver == Resolver::Private;
                 if private && !self.has_private {
                     return Err(invalid("No private DNS"));
                 }
                 let dest = if private {
                     SocketAddr::from((DNS, 53))
+                } else if let Resolver::Udp(addr) = resolver {
+                    addr
                 } else {
                     dst
                 };
@@ -105,10 +171,13 @@ impl Exit {
             }
             Resolver::Https {
                 addr,
+                path: uri,
+                ca,
                 name,
                 proxy,
                 detour,
             } => {
+                let addr = addr.resolved()?;
                 let choice = if proxy || self.mode == "global" {
                     Some(
                         detour
@@ -122,14 +191,23 @@ impl Exit {
                 };
                 let path = self.path(choice)?;
                 let stream = self.open_tcp(&path, addr, &addr.ip().to_string()).await?;
-                policy::dns::doh(stream, &name, data).await?
+                policy::dns::doh(stream, &name, &uri, data, ca.as_deref()).await?
             }
         };
         self.names.observe(&q, &name, &response)?;
         Ok(response)
     }
-    pub(super) async fn tcp(
+    #[cfg(test)]
+    async fn tcp(
         &self,
+        stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+        dst: SocketAddr,
+    ) -> io::Result<()> {
+        self.tcp_from(None, stream, dst).await
+    }
+    pub(super) async fn tcp_from(
+        &self,
+        source: Option<IpAddr>,
         mut stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
         dst: SocketAddr,
     ) -> io::Result<()> {
@@ -149,16 +227,26 @@ impl Exit {
                 stream.write_all(&r).await?;
             }
         }
+        let mut dst = dst;
+        let mut protocol = "";
         let mut prefix = vec![];
         let mut name = self.names.lookup(dst.ip()).unwrap_or_default();
-        if !synthetic(dst.ip()) && matches!(dst.port(), 80 | 443) {
+        let standard = matches!(dst.port(), 80 | 443);
+        if self.plan.inspect || (!synthetic(dst.ip()) && standard) {
             if let Some((host, _)) =
-                bifrost_proxy::vpn_egress::tcp_hint(&mut stream, &mut prefix, true).await?
+                bifrost_proxy::vpn_egress::tcp_hint(&mut stream, &mut prefix, standard).await?
             {
-                name = host.to_ascii_lowercase()
+                protocol = if prefix.first() == Some(&22) {
+                    "tls"
+                } else {
+                    "http"
+                };
+                if !synthetic(dst.ip()) {
+                    name = host.to_ascii_lowercase()
+                }
             }
         }
-        let mut path = self.path(self.destination(dst, "tcp", &name)?)?;
+        let mut path = self.path(self.select(&mut dst, "tcp", &name, source, protocol)?)?;
         let host = if synthetic(dst.ip()) {
             name
         } else {
@@ -200,8 +288,18 @@ impl Exit {
                 .await
         }
     }
-    pub(super) async fn udp(
+    #[cfg(test)]
+    async fn udp(
         &self,
+        dst: SocketAddr,
+        rx: mpsc::Receiver<Vec<u8>>,
+        tx: mpsc::Sender<Vec<u8>>,
+    ) -> io::Result<()> {
+        self.udp_from(None, dst, rx, tx).await
+    }
+    pub(super) async fn udp_from(
+        &self,
+        source: Option<IpAddr>,
         dst: SocketAddr,
         mut rx: mpsc::Receiver<Vec<u8>>,
         tx: mpsc::Sender<Vec<u8>>,
@@ -219,7 +317,8 @@ impl Exit {
             return Ok(());
         }
         let name = self.names.lookup(dst.ip()).unwrap_or_default();
-        let mut path = self.path(self.destination(dst, "udp", &name)?)?;
+        let mut dst = dst;
+        let mut path = self.path(self.select(&mut dst, "udp", &name, source, "")?)?;
         if !path.path.is_empty() {
             let gateway = self.plan.paths.client(&path).await?;
             return tokio::select! {

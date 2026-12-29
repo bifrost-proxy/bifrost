@@ -39,7 +39,7 @@ pub async fn detour(p: &profile::Profile, bridge: UdpSocket) -> io::Result<()> {
     }
 }
 struct Exit {
-    gateway: Arc<Client>,
+    gateway: Option<Arc<Client>>,
     plan: Arc<policy::Plan>,
     snapshot: std::sync::RwLock<policy::Snapshot>,
     mode: String,
@@ -53,6 +53,25 @@ impl Exit {
         self.plan.paths.probes(self.index, &self.plan.updates).await;
     }
     async fn open(p: &mut profile::Profile, policy: routes::Split, mode: &str) -> io::Result<Self> {
+        if p.gateway.is_none() && p.keys.is_none() && mode == "profile" {
+            // The datagram socket is connected only to select the existing
+            // uplink; no traffic is sent during this route lookup.
+            let index = routes::uplink(SocketAddr::from(([192, 0, 2, 1], 53)))?;
+            p.uplink = Some(index);
+            p.plan.dns.prepare().await?;
+            let initial = p.plan.load_from(None).await?;
+            p.plan.updates.initialized();
+            return Ok(Self {
+                gateway: None,
+                plan: p.plan.clone(),
+                mode: mode.into(),
+                index,
+                policy,
+                has_private: false,
+                names: Default::default(),
+                snapshot: std::sync::RwLock::new(initial),
+            });
+        }
         let g = p
             .gateway
             .clone()
@@ -77,6 +96,7 @@ impl Exit {
         p.gateway.as_mut().unwrap().host = server.ip().to_string();
         p.uplink = Some(index);
         p.plan.paths.prepare().await?;
+        p.plan.dns.prepare().await?;
         let primary = p.plan.paths.index(&g.tag)?;
         let hy = p.plan.paths.client(&p.plan.paths.route(primary)?).await?;
         hy.ready()
@@ -90,7 +110,7 @@ impl Exit {
             has_private: p.keys.is_some(),
             names: Default::default(),
             mode: mode.into(),
-            gateway: hy,
+            gateway: Some(hy),
             index,
             policy,
         })
@@ -139,7 +159,7 @@ async fn relay(
 ) -> io::Result<()> {
     let (tx, rx) = mpsc::channel(32);
     let (back, mut replies) = mpsc::channel(32);
-    let worker = exit.udp(dst, rx, back);
+    let worker = exit.udp_from(Some(src.ip()), dst, rx, back);
     tokio::pin!(worker);
     loop {
         tokio::select! {
@@ -189,10 +209,10 @@ async fn forward(
                 }
             }
             Some(packet)=frames.next()=>dev.write(&packet?).await?,
-            Some((io,_,dst))=tcp.next()=>{
+            Some((io,src,dst))=tcp.next()=>{
                 if tasks.len()<1024&&public(dst.ip()){
                     let exit=exit.clone();
-                    tasks.spawn(async move{exit.tcp(io,dst).await});
+                    tasks.spawn(async move{exit.tcp_from(Some(src.ip()),io,dst).await});
                 }
             }
             Some((data,src,dst))=udp_rx.next()=>{
@@ -220,24 +240,28 @@ pub async fn preview(
 ) -> io::Result<String> {
     let exit = Exit::open(p, routes::Split::new(false, vec![])?, "profile").await?;
     let s = exit.snapshot.read().unwrap();
+    let mut target = policy::Target {
+        name: domain,
+        addr: dst,
+        network,
+        query: "",
+        source: None,
+        protocol: "",
+    };
     let decision = exit
         .plan
-        .decide(
-            &s,
-            &policy::Target {
-                name: domain,
-                addr: dst,
-                network,
-                query: "",
-            },
-        )
-        .unwrap_or(policy::Decision::Gateway);
+        .evaluate(&s, &mut target, true)
+        .unwrap_or(if exit.gateway.is_none() {
+            policy::Decision::Direct
+        } else {
+            policy::Decision::Gateway
+        });
     let route = match decision {
         policy::Decision::Via(i) => exit.plan.paths.route(i)?,
         policy::Decision::Gateway => exit.plan.paths.route(exit.plan.default_index())?,
         _ => paths::Route::default(),
     };
-    Ok(serde_json::json!({"path":exit.plan.paths.tags(&route),"rule_sets":s.len(),"route":format!("{decision:?}"),"dns":format!("{:?}",exit.plan.dns.select(&s,domain,"A"))}).to_string())
+    Ok(serde_json::json!({"destination":target.addr,"path":exit.plan.paths.tags(&route),"rule_sets":s.len(),"route":format!("{decision:?}"),"dns":exit.plan.dns.select(&s,domain,"A").label()}).to_string())
 }
 pub async fn connect(
     dir: &Path,

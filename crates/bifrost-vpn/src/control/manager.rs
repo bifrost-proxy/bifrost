@@ -32,7 +32,9 @@ impl Selection {
         let p = profile::load(dir, &self.profile)?;
         if (self.mode != "smart" && !self.direct.is_empty())
             || !matches!(&*self.mode, "global" | "private" | "smart" | "profile")
-            || (self.mode != "private" && p.gateway.is_none())
+            || (self.mode != "private"
+                && p.gateway.is_none()
+                && (p.keys.is_some() || self.mode != "profile"))
             || (self.mode == "private" && p.keys.is_none())
             || self.direct.len() > 128
             || self.listen_tcp.len() + self.listen_udp.len() > 128
@@ -107,7 +109,7 @@ fn profiles(dir: &Path) -> io::Result<Vec<Value>> {
                         Some(c) => Some(c.clone()),
                         None => saved_options(dir, name)?,
                     };
-                    list.push(json!({"name":name,"settings":settings,"ip":p.ip,"protocol":p.gateway.as_ref().map(|g|g.protocol.name()),"private":p.keys.is_some(),"detour":p.detour}));
+                    list.push(json!({"name":name,"settings":settings,"ip":p.ip,"protocol":p.gateway.as_ref().map(|g|g.protocol.name()).or_else(||p.keys.is_none().then_some("direct")),"private":p.keys.is_some(),"detour":p.detour}));
                 }
             }
         }

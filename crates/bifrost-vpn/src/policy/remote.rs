@@ -34,35 +34,61 @@ pub(super) fn validate(s: &Value) -> io::Result<()> {
         _=>Err(invalid("Unsupported remote rule set. Use a Bifrost source feed or a supported geosite/geoip set."))
     }
 }
+pub(crate) async fn tls_stream(
+    stream: Connection,
+    host: &str,
+    alpn: Vec<Vec<u8>>,
+    ca: Option<&str>,
+) -> io::Result<tokio_rustls::client::TlsStream<Connection>> {
+    let mut roots = rustls::RootCertStore::empty();
+    if let Some(pem) = ca {
+        use rustls::pki_types::{pem::PemObject, CertificateDer};
+        for cert in CertificateDer::pem_slice_iter(pem.as_bytes()) {
+            roots.add(cert.map_err(|_| bad())?).map_err(|_| bad())?;
+        }
+        if roots.is_empty() {
+            return Err(bad());
+        }
+    } else {
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    }
+    let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(io::Error::other)?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    cfg.alpn_protocols = alpn;
+    let name = ServerName::try_from(host.to_owned()).map_err(|_| bad())?;
+    let connected = tokio_rustls::TlsConnector::from(Arc::new(cfg))
+        .connect(name, stream)
+        .await?;
+    Ok(connected)
+}
 pub(crate) async fn http(
-    mut stream: Connection,
+    stream: Connection,
     host: &str,
     path: &str,
     tls: bool,
     dns: Option<Vec<u8>>,
 ) -> io::Result<Bytes> {
     if tls {
-        let mut roots = rustls::RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(io::Error::other)?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-        cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-        let name = ServerName::try_from(host.to_owned()).map_err(|_| bad())?;
-        let connected = tokio_rustls::TlsConnector::from(Arc::new(cfg))
-            .connect(name, stream)
-            .await?;
-        let h2 = connected.get_ref().1.alpn_protocol() == Some(b"h2");
-        stream = Box::new(connected);
-        if h2 {
-            return exchange(stream, host, path, dns, true).await;
-        }
+        return https(stream, host, path, dns, None).await;
     }
     exchange(stream, host, path, dns, false).await
+}
+pub(super) async fn https(
+    stream: Connection,
+    host: &str,
+    path: &str,
+    dns: Option<Vec<u8>>,
+    ca: Option<&str>,
+) -> io::Result<Bytes> {
+    let connected =
+        tls_stream(stream, host, vec![b"h2".to_vec(), b"http/1.1".to_vec()], ca).await?;
+    let h2 = connected.get_ref().1.alpn_protocol() == Some(b"h2");
+    exchange(Box::new(connected), host, path, dns, h2).await
 }
 
 async fn exchange(
@@ -223,8 +249,14 @@ mod tests {
         assert!(result.unwrap_err().to_string().contains("request failed"));
         let (stream, peer) = duplex(4096);
         drop(peer);
-        assert!(dns::doh(Box::new(stream), "resolver.test", vec![1, 2])
-            .await
-            .is_err());
+        assert!(dns::doh(
+            Box::new(stream),
+            "resolver.test",
+            "/dns-query",
+            vec![1, 2],
+            None
+        )
+        .await
+        .is_err());
     }
 }

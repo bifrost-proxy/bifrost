@@ -34,6 +34,8 @@ async fn routes_switch_without_reinstalling_adapter() {
         network: "tcp",
         addr: "127.0.0.1:8080".parse().unwrap(),
         query: "",
+        source: None,
+        protocol: "",
     };
     assert_eq!(plan.decide(&snap, &t), Some(policy::Decision::Direct));
     plan.change("/rules/rule/0/false").unwrap();

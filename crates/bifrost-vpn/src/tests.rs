@@ -939,7 +939,7 @@ fn policy_inbound_scope_and_bad_references() {
         json!({"route":{"rules":[{"action":"reject","type":"logical","rules":[]}]}}),
         json!({"route":{"rules":[{"action":"script"}]}}),
         json!({"dns":{"servers":[{"type":"local","tag":"x"},{"type":"local","tag":"x"}]}}),
-        json!({"dns":{"rules":[{"action":"reject"}]}}),
+        json!({"dns":{"rules":[{"action":"reject","method":"unsupported"}]}}),
         json!({"dns":{"servers":[{"type":"https","tag":"x","server":"127.0.0.1","tls":{}}]}}),
         json!({"dns":{"servers":[{"type":"https","tag":"x","path":"/custom","tls":{}}]}}),
     ] {

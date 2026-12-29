@@ -14,3 +14,6 @@
 
 7. **HY2 会话回收**。设置 `SING_BOX_BIN` 指向 sing-box 1.14.11。运行 `python3 e2e-tests/tests/test_hy2_udp_capacity.py`。两轮分别新建 1200 和 10000 个 UDP 会话，核对每个回包和常驻会话的上游端口。检查回收计数增加、容量丢弃和队列溢出均为零。在设置的 QUIC 连接详情中核对这三个计数，检查亮暗主题。
 8. **多网卡与回滚**。在有 iproute2、unshare、nsenter 的 Linux 测试虚拟机中，使用管理员权限设置 `BIFROST_BIN` 并运行 `python3 e2e-tests/tests/test_vpn_tun_routes.py`。用两个独立网络命名空间核对 1380 和 1400 的实际 MTU、地址、IPv4 和 IPv6 包含及排除路由、两条路径的 TCP 和 UDP 回显。关闭自动路由后验证手动添加路由。第二张网卡名称冲突时，第一张网卡及新增路由均应撤销。
+
+9. **出站与匹配**。在独立 Ubuntu 来宾中设置 BIFROST_BIN，管理员执行 `python3 e2e-tests/tests/test_vpn_tun_routes.py`。需要 iproute2、unshare、nsenter 和 OpenSSL。分别检查空出站与显式直连、源地址、IP 版本、端口范围端点、改写后的 8080 和返回元组。域名和正则各有命中和未命中。比较分段 HTTP、TLS 与超时首包的完整字节。
+10. **DNS 实际传输**。同一脚本在隔离挂载空间内设置解析器主机名，核对 UDP、TCP、DoT 与 DoH 的问题、应答、SNI 以及自定义路径。错误证书必须失败。hosts 静态命中和拒绝规则不访问上游，未命中继续解析。检查 198.19.0.0/16 分配结果和退出后的路由。

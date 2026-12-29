@@ -255,7 +255,14 @@ async fn execute_inner(cmd: Command, dir: &Path) -> io::Result<String> {
                 "Valid profile · {} · WireGuard={} · gateway={} · detour={} · MTU {}",
                 conf.ip,
                 conf.keys.is_some(),
-                conf.gateway.as_ref().map_or("none", |g| g.protocol.name()),
+                conf.gateway.as_ref().map_or(
+                    if conf.keys.is_none() {
+                        "direct"
+                    } else {
+                        "none"
+                    },
+                    |g| g.protocol.name()
+                ),
                 conf.detour,
                 conf.plan.adapters.first().map_or(MTU, |a| a.mtu)
             ))

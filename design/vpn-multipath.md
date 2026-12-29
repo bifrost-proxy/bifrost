@@ -139,3 +139,26 @@ longest-prefix routing. With auto_route disabled, only connected routes are
 created by the OS. No host firewall changes are made. strict_route=true
 and alternative network stacks are rejected. Failed setup or shutdown
 releases only the routes successfully installed by this session.
+
+## Native matching and DNS resolver selection
+
+A destination carries the TUN source IP, destination socket, network, DNS
+name and, when available, a bounded HTTP or TLS hint. Domain alternatives
+and IP prefixes form one destination group. Exact ports and inclusive
+ranges form one port group. Match source prefixes, address family and
+protocol independently. Compile regexes before installing routes.
+A route-options override changes the destination for subsequent rules and
+the upstream socket. The original client tuple still identifies replies.
+
+An explicit empty outbound array or an all-direct list can run in profile
+mode. Neither an invalid encrypted node nor a failed gateway preflight can
+turn a profile into a direct session. A direct session requires local rule
+sets and cannot rely on private DNS or FakeIP.
+
+DNS supports static records, REFUSED, UDP, TCP, DNS over TLS and DNS over
+HTTPS. A missing static name falls through to later rules. A DoH endpoint
+may use a local bootstrap resolver before adapter creation. TLS verifies
+the configured name against public roots or an explicit PEM trust store.
+A failed handshake never downgrades to plaintext. The supported IPv4
+FakeIP pool allocates from 198.19.0.0/16 for that prefix and its existing
+198.18.0.0/15 parent. Other custom pools remain unsupported.

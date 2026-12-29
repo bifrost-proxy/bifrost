@@ -116,7 +116,7 @@ impl State {
             let step = if let Some(exit) = exit {
                 tokio::select! {
                 r=run_public(dir,p,opts,exit,devices,name)=>return r,
-                r=self.watch(&config,p,Some(exit),Transport::Proxy(&exit.gateway),&mut trial)=>r
+                r=self.watch(&config,p,Some(exit),Transport::Proxy(exit.gateway.as_deref().ok_or_else(bad)?),&mut trial)=>r
                 }
             } else {
                 let pipe = private.take().ok_or_else(bad)?;
@@ -269,7 +269,10 @@ impl State {
                 if let Some(exit) = exit {
                     let source = self.assemble(self.saved.active.as_ref(), true)?;
                     source.plan.paths.pin(&exit.plan.paths, exit.index)?;
-                    let next = source.plan.load(&exit.gateway).await?;
+                    let next = source
+                        .plan
+                        .load(exit.gateway.as_deref().ok_or_else(bad)?)
+                        .await?;
                     self.saved.rules = Some(next.1.clone());
                     *exit.snapshot.write().unwrap() = next;
                 }
@@ -342,7 +345,10 @@ impl State {
     }
 }
 async fn refresh(p: &profile::Profile, exit: &Exit) -> io::Result<()> {
-    let next = p.plan.load(&exit.gateway).await?;
+    let next = p
+        .plan
+        .load(exit.gateway.as_deref().ok_or_else(bad)?)
+        .await?;
     *exit.snapshot.write().unwrap() = next;
     Ok(())
 }
