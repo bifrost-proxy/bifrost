@@ -360,7 +360,10 @@ function AppRoutes() {
           <Route
             path="replay"
             element={
-              <ToolboxToolLayout titleKey="toolbox.tool.replay.title">
+              <ToolboxToolLayout
+                titleKey="toolbox.tool.replay.title"
+                scroll="panel"
+              >
                 <Replay />
               </ToolboxToolLayout>
             }
@@ -368,7 +371,11 @@ function AppRoutes() {
           <Route
             path="vpn-client"
             element={
-              <ToolboxToolLayout titleKey="toolbox.tool.vpnClient.title" scroll padded>
+              <ToolboxToolLayout
+                titleKey="toolbox.tool.vpnClient.title"
+                scroll="page"
+                padded
+              >
                 <VpnClient />
               </ToolboxToolLayout>
             }
@@ -376,7 +383,11 @@ function AppRoutes() {
           <Route
             path="policy"
             element={
-              <ToolboxToolLayout titleKey="toolbox.tool.policy.title" scroll padded>
+              <ToolboxToolLayout
+                titleKey="toolbox.tool.policy.title"
+                scroll="panel"
+                padded
+              >
                 <PolicyCenter />
               </ToolboxToolLayout>
             }
@@ -386,7 +397,7 @@ function AppRoutes() {
             element={
               <ToolboxToolLayout
                 titleKey="toolbox.tool.remoteInvoke.title"
-                scroll
+                scroll="page"
                 padded
               >
                 <RemoteInvokePage />
@@ -398,7 +409,7 @@ function AppRoutes() {
             element={
               <ToolboxToolLayout
                 titleKey="toolbox.tool.automation.title"
-                scroll
+                scroll="page"
                 padded
               >
                 <AutomationPanel />
@@ -408,7 +419,10 @@ function AppRoutes() {
           <Route
             path="values"
             element={
-              <ToolboxToolLayout titleKey="toolbox.tool.values.title">
+              <ToolboxToolLayout
+                titleKey="toolbox.tool.values.title"
+                scroll="panel"
+              >
                 <Values />
               </ToolboxToolLayout>
             }
@@ -416,7 +430,10 @@ function AppRoutes() {
           <Route
             path="scripts"
             element={
-              <ToolboxToolLayout titleKey="toolbox.tool.scripts.title">
+              <ToolboxToolLayout
+                titleKey="toolbox.tool.scripts.title"
+                scroll="panel"
+              >
                 <Scripts />
               </ToolboxToolLayout>
             }
@@ -425,7 +442,10 @@ function AppRoutes() {
           <Route
             path="devtools"
             element={
-              <ToolboxToolLayout titleKey="toolbox.tool.devtools.title">
+              <ToolboxToolLayout
+                titleKey="toolbox.tool.devtools.title"
+                scroll="panel"
+              >
                 <DevTools />
               </ToolboxToolLayout>
             }
@@ -433,7 +453,10 @@ function AppRoutes() {
           <Route
             path="devtools/:pageId"
             element={
-              <ToolboxToolLayout titleKey="toolbox.tool.devtools.title">
+              <ToolboxToolLayout
+                titleKey="toolbox.tool.devtools.title"
+                scroll="panel"
+              >
                 <DevTools />
               </ToolboxToolLayout>
             }

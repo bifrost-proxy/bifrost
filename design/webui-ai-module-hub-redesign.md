@@ -2,7 +2,7 @@
 
 ## 决策摘要
 
-把 `/ai` 从“内置 Chat 工作台”改成“外部 Agent 能力入口”。用户进入 AI 板块后先看到四张平级卡片：`IM 通道`、`Agent 配置`、`Agent 管家`、`运行记录`。卡片负责展示少量状态摘要并进入对应详情；所有详情页左上角都提供统一的 `AI 首页` 返回导航。
+把 `/ai` 从“内置 Chat 工作台”改成“外部 Agent 能力入口”。用户进入 AI 板块后先看到四张平级卡片：`IM 通道`、`Agent 配置`、`Agent 管家`、`运行记录`。卡片负责展示少量状态摘要并进入对应详情；所有详情页通过工具箱顶栏返回模块首页。
 
 运行记录只展示线程级摘要，不再提供消息正文、工具调用、运行过程、token、工作目录、历史文件或诊断产物等详情，也不允许从记录行继续下钻。这与 Bifrost 只编排外部 Agent、不持有其内部详情的新产品边界一致。
 
@@ -16,7 +16,7 @@
 
 - `/ai` 默认展示四张平级入口卡片，不默认打开 Chat、线程或配置详情。
 - 四张卡片分别进入 IM 通道、Agent 配置、Agent 管家和运行记录详情。
-- 每个详情页左上角都有明确的 `AI 首页` 返回导航，并支持浏览器返回。
+- 每个详情页的工具箱面包屑均可返回 `/ai`，并支持浏览器返回。
 - 运行记录卡片展示正在运行数、累计记录数、近期使用的 Runner 等基础摘要。
 - 运行记录详情按开始时间倒序展示线程摘要：标题、状态、Runner、运行时长、用户消息数、来源、开始时间。
 - 运行记录行不可点击，不提供二级详情、消息查看或“更多”菜单。
@@ -42,7 +42,7 @@
 ![AI 模块信息架构](./assets/ai-module-hub-navigation.svg)
 
 ```text
-全局侧栏 / AI
+全局侧栏 / 工具箱
 └── AI 首页 /ai
     ├── IM 通道卡片          -> /ai/channels
     ├── Agent 配置卡片       -> /ai/agents
@@ -54,12 +54,12 @@
 详情页使用同一个模块级页头，不增加第二套永久侧栏：
 
 ```text
-← AI 首页 / 运行记录
+← 工具箱 / Agent 管家 & IM / 运行记录
              页面标题与说明
              当前详情内容
 ```
 
-这样既保留 Bifrost 全局侧栏中的 AI 选中态，也让用户在任何详情内都能一眼知道如何退出到 AI 首页。
+这样既保留 Bifrost 全局侧栏中的工具箱选中态，也让用户在任何详情内都能一眼知道如何退出到 AI 首页。
 
 ## AI 首页
 
@@ -158,23 +158,18 @@ Runner     Codex · Claude Code · Trae X
 
 ## 详情页统一导航
 
-### 桌面端
+桌面和窄屏共用一条工具箱面包屑。点击「工具箱」返回 `/toolbox`，点击「Agent 管家 & IM」返回 `/ai`。正文页头只显示标题和说明，侧栏保持工具箱选中。
 
-- 页头第一行左侧使用文本导航 `← AI 首页`，点击回 `/ai`。
-- 同行以弱化分隔符显示当前模块，例如 `AI 首页 / 运行记录`。
-- 页面标题置于下一行，避免把返回按钮、标题和业务操作挤成一排。
-- 进入详情后全局侧栏的 `AI` 仍保持选中。
+四个 AI 详情页统一由 `AIDetailPage` 的正文区域纵向滚动，标题和面包屑保持可见。其他工具通过 `ToolboxToolLayout` 显式选择滚动区域。VPN 客户端、远程调用和自动化使用页面滚动，策略中心、编辑器、回放和 DevTools 使用各自面板滚动。对象详情返回列表的操作由面板保留。
 
-### 窄屏
+### Agent 管家列表
 
-- 顶部只保留 `← AI 首页`，当前模块名放到下一行标题。
-- 返回区域最小点击高度 40px。
-- 不把四个模块做成横向 tab；首页本身就是模块切换器，减少双重导航。
+工作区和设备信息共用一个区域。Worker 与定时任务按行展示状态、名称、摘要、执行环境和操作。长摘要最多显示两行，路径保留尾部，窄屏下操作换到下一行。Worker 每页 15 项，定时任务每页 10 项，筛选变化时回到第一页。
 
 ### 浏览器历史
 
 - 从首页点击卡片：普通 push navigation，浏览器返回可回到首页原滚动位置。
-- 直接打开详情深链：`AI 首页` 永远回 `/ai`，不依赖 history 是否存在。
+- 直接打开详情深链时，顶栏的 `Agent 管家 & IM` 链接始终回 `/ai`，不依赖 history 是否存在。
 - 从旧 Chat 深链进入：replace 到 `/ai/runs`，尽量把旧 `session` 转为标题搜索或定位提示，但不再打开消息详情。
 
 ### 详情内容区节奏
@@ -196,7 +191,7 @@ Runner     Codex · Claude Code · Trae X
 ## 主题与视觉规范
 
 - 颜色全部来自 Ant Design token；不为 AI 板块新增独立紫色/渐变品牌。
-- AI 首页选中仍使用导航蓝；Bifrost teal 只用于身份和健康状态。
+- 工具箱选中仍使用导航蓝；Bifrost teal 只用于身份和健康状态。
 - 卡片：`token.colorBgContainer`、`token.colorBorderSecondary`、8px 圆角、轻微 hover 边框/阴影。
 - 运行中：success/teal 语义；失败：danger；异常通道：warning；普通结束：中性文本。
 - 暗色模式通过相同 token 映射，卡片层级依赖表面色和边框，不依赖浅色阴影。
@@ -290,7 +285,7 @@ GET /api/im-gateway/agent/session-summaries?limit=30&cursor=...&status=...&runne
 - `web/src/pages/AI/index.tsx`：只负责 AI 子路由出口和旧 URL 归一化。
 - `web/src/pages/AI/AIHubPage.tsx`：四卡首页与摘要请求。
 - `web/src/pages/AI/components/ModuleCard.tsx`：统一卡片骨架、状态和键盘交互。
-- `web/src/pages/AI/components/AIDetailHeader.tsx`：统一 `AI 首页` 返回导航。
+- `web/src/components/ToolboxBreadcrumb/index.tsx` 在顶栏提供工具箱和模块首页链接。
 - `web/src/pages/AI/RunRecordsPage.tsx`：筛选、摘要表格/窄屏列表、分页；不依赖 `AgentChatSection`。
 - `web/src/pages/AI/runSummary.ts`：状态、时长、来源、Runner 名称格式化和 API projection 类型。
 - 旧 `AgentChatSection*`、会话列表和会话详情组件：在确认没有其它前端入口复用后删除；外部 Runner、IM 通道及摘要 API 保留。

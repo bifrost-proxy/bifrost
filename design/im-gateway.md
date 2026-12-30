@@ -54,6 +54,10 @@ Gateway 只负责“把 IM 消息接进来 / 把消息发出去 / 把定时任�
 - 外部 Runner、Chat Gateway、Schedule 之间没有互相直连；它们通过 gateway 的 outbound message log 和 target/route/schedule 抽象协作。
 - 停用 gateway 或某个 provider 时，其他模块只失去发送能力，不会崩溃。
 
+### Provider 标识与同名连接
+
+连接以 `id` 唯一标识，允许不同连接使用相同的 `display_name`。WebUI 在卡片和删除确认框内展示 ID。WebUI 和 CLI 将 ID 编码为一个 URL 路径段，Admin 先拆分子路由，再将该段解码一次并精确查找。未识别的子路由返回 404，不能回退为删除连接。微信连接保存后若扫码请求失败，刷新列表并允许从已有卡片重新扫码。
+
 ### Provider 能力驱动 UI 与工具 schema
 
 Provider 声明 `ImSendCapability`（支持的消息类型、是否支持流式卡片、是否支持撤回、是否支持图片附件等）。外部 Runner 进度卡渲染、Add Provider 表单、Schedule 通知等入口都按 capability 动态裁剪：飞书暴露 text/markdown/interactive card，微信只暴露当前支持的类型；不支持的字段直接从 schema/表单中隐藏。

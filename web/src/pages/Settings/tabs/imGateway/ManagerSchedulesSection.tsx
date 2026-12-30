@@ -14,14 +14,14 @@ import {
   Popconfirm,
   Select,
   Space,
-  Table,
   Tag,
   Tooltip,
   Typography,
   message,
   theme,
 } from "antd";
-import type { ColumnsType } from "antd/es/table";
+import ManagerList from "./ManagerList";
+import styles from "./Manager.module.css";
 import {
   ClockCircleOutlined,
   DeleteOutlined,
@@ -78,19 +78,6 @@ function formatTrigger(schedule: ImSchedule): string {
       : `Every ${trigger.every_ms}ms`;
   }
   return "-";
-}
-
-function statusTag(
-  schedule: ImSchedule,
-  autoPausedLabel: string,
-): { color: string; label: string } {
-  if (schedule.enabled) {
-    return { color: "success", label: "Active" };
-  }
-  if (schedule.auto_paused_reason) {
-    return { color: "error", label: autoPausedLabel };
-  }
-  return { color: "default", label: "Paused" };
 }
 
 export default function ManagerSchedulesSection({
@@ -413,151 +400,34 @@ export default function ManagerSchedulesSection({
     }
   };
 
-  const columns: ColumnsType<ImSchedule> = [
-    {
-      title: "Schedule",
-      key: "name",
-      render: (_, record) => (
-        <Space direction="vertical" size={2}>
-          <Space size={6}>
-            <Text strong>{record.name}</Text>
-            <Tag color="geekblue">{record.trigger.type}</Tag>
-            {record.manager?.session_mode === "isolated_manager" && (
-              <Tag color="purple">isolated</Tag>
-            )}
-            {record.manager?.preflight && <Tag color="cyan">preflight</Tag>}
-            <Tag>{record.manager?.delivery_mode || "auto"}</Tag>
-          </Space>
-          <Text type="secondary" style={{ fontSize: 12 }}>
-            {record.message_channel?.provider_id || "-"} ·{" "}
-            <Text code style={{ fontSize: 11 }}>
-              {record.id}
-            </Text>
-          </Text>
-        </Space>
-      ),
-    },
-    {
-      title: "Trigger",
-      key: "trigger",
-      width: 210,
-      render: (_, record) => (
-        <Text code style={{ fontSize: 12 }}>
-          {formatTrigger(record)}
-        </Text>
-      ),
-    },
-    {
-      title: "Status",
-      key: "status",
-      width: 145,
-      render: (_, record) => {
-        const badge = statusTag(
-          record,
-          t("imGateway.managerSchedules.autoPausedBadge"),
-        );
-        return (
-          <Space direction="vertical" size={2}>
-            <Tag color={badge.color}>{badge.label}</Tag>
-            <Text type="secondary" style={{ fontSize: 11 }}>
-              runs: {record.run_count || 0}
-              {record.max_runs ? ` / ${record.max_runs}` : ""}
-              {record.consecutive_failures
-                ? ` · fail: ${record.consecutive_failures}`
-                : ""}
-            </Text>
-          </Space>
-        );
-      },
-    },
-    {
-      title: "Next Run",
-      key: "next_run",
-      width: 175,
-      render: (_, record) => (
-        <Text style={{ fontSize: 12 }}>{formatTimestamp(record.next_run_at)}</Text>
-      ),
-    },
-    {
-      title: "Actions",
-      key: "actions",
-      width: 210,
-      render: (_, record) => (
-        <Space size={4}>
-          <Tooltip title="Inspect & Logs">
-            <Button
-              size="small"
-              icon={<EyeOutlined />}
-              onClick={() => void openDetail(record)}
-            />
-          </Tooltip>
-          <Tooltip title="Run Now">
-            <Button
-              size="small"
-              icon={<ThunderboltOutlined />}
-              onClick={() => void handleRunNow(record)}
-            />
-          </Tooltip>
-          {record.enabled ? (
-            <Tooltip title="Pause">
-              <Button
-                size="small"
-                icon={<PauseCircleOutlined />}
-                onClick={() => void handlePause(record)}
-              />
-            </Tooltip>
-          ) : (
-            <Tooltip title="Resume">
-              <Button
-                size="small"
-                icon={<PlayCircleOutlined />}
-                onClick={() => void handleResume(record)}
-              />
-            </Tooltip>
-          )}
-          <Tooltip title="Edit">
-            <Button
-              size="small"
-              icon={<EditOutlined />}
-              onClick={() => openEditModal(record)}
-            />
-          </Tooltip>
-          <Popconfirm
-            title="Delete this Manager schedule?"
-            onConfirm={() => void handleDelete(record)}
-          >
-            <Button size="small" danger icon={<DeleteOutlined />} />
-          </Popconfirm>
-        </Space>
-      ),
-    },
-  ];
-
   return (
     <>
       <Card
         size="small"
+        className={styles.section}
         data-testid="manager-schedules-card"
-        title={
-          <Space>
+      >
+        <div className={styles.toolbar}>
+          <div className={styles.heading}>
             <ClockCircleOutlined style={{ color: token.colorPrimary }} />
             <Title level={5} style={{ margin: 0 }}>
               {t("imGateway.managerSchedules.title")}
             </Title>
             <Badge
-              count={summary?.active ?? schedules.filter((s) => s.enabled).length}
+              count={
+                summary?.active ?? schedules.filter((s) => s.enabled).length
+              }
               showZero
               color={token.colorPrimary}
             />
             {summary && summary.autoPaused > 0 && (
               <Tag color="error">
-                {t("imGateway.managerSchedules.autoPausedBadge")}: {summary.autoPaused}
+                {t("imGateway.managerSchedules.autoPausedBadge")}:{" "}
+                {summary.autoPaused}
               </Tag>
             )}
-          </Space>
-        }
-        extra={
-          <Space>
+          </div>
+          <div className={styles.actions}>
             <Button
               size="small"
               icon={<ReloadOutlined />}
@@ -574,22 +444,128 @@ export default function ManagerSchedulesSection({
             >
               {t("imGateway.managerSchedules.add")}
             </Button>
-          </Space>
-        }
-      >
-        <Table
-          rowKey="id"
-          size="small"
+          </div>
+        </div>
+
+        <ManagerList
+          key={providerFilter}
+          testId="manager-schedules-table"
+          items={schedules}
           loading={loading}
-          dataSource={schedules}
-          columns={columns}
-          pagination={{ pageSize: 10 }}
-          locale={{
-            emptyText: (
-              <Empty description={t("imGateway.managerSchedules.empty")} />
-            ),
+          pageSize={10}
+          rowKey={(record) => record.id}
+          empty={t("imGateway.managerSchedules.empty")}
+          render={(record) => {
+            const badge = record.enabled
+              ? { color: "success", label: t("imGateway.manager.active") }
+              : record.auto_paused_reason
+                ? {
+                    color: "error",
+                    label: t("imGateway.managerSchedules.autoPausedBadge"),
+                  }
+                : { color: "default", label: t("imGateway.manager.paused") };
+            return (
+              <>
+                <div className={styles.content}>
+                  <div className={styles.heading}>
+                    <Tag color={badge.color}>{badge.label}</Tag>
+                    <strong className={styles.clip} title={record.name}>
+                      {record.name}
+                    </strong>
+                  </div>
+                  <div className={styles.metadata}>
+                    <code className={styles.clip} title={record.id}>
+                      {record.id}
+                    </code>
+                    <span
+                      className={styles.clip}
+                      title={record.message_channel?.provider_id}
+                    >
+                      {record.message_channel?.provider_id}
+                    </span>
+                    <span>{record.trigger.type}</span>
+                    {record.manager?.session_mode === "isolated_manager" && (
+                      <span>isolated</span>
+                    )}
+                    {record.manager?.preflight && <span>preflight</span>}
+                    <span>{record.manager?.delivery_mode || "auto"}</span>
+                  </div>
+                </div>
+                <div className={styles.context}>
+                  <div className={styles.clip} title={formatTrigger(record)}>
+                    {formatTrigger(record)}
+                  </div>
+                  <div>
+                    {t("imGateway.manager.nextRun")}{" "}
+                    {formatTimestamp(record.next_run_at)}
+                  </div>
+                  <div>
+                    {t("imGateway.manager.runs")} {record.run_count || 0}
+                    {record.max_runs ? ` / ${record.max_runs}` : ""}
+                    {!!record.consecutive_failures &&
+                      ` · ${t("imGateway.manager.status.failed")} ${record.consecutive_failures}`}
+                  </div>
+                </div>
+                <div className={styles.actions}>
+                  <Tooltip title={t("imGateway.manager.actionLogs")}>
+                    <Button
+                      aria-label={t("imGateway.manager.actionLogs")}
+                      size="small"
+                      icon={<EyeOutlined />}
+                      onClick={() => void openDetail(record)}
+                    />
+                  </Tooltip>
+                  <Tooltip title={t("imGateway.manager.runNow")}>
+                    <Button
+                      aria-label={t("imGateway.manager.runNow")}
+                      size="small"
+                      icon={<ThunderboltOutlined />}
+                      onClick={() => void handleRunNow(record)}
+                    />
+                  </Tooltip>
+                  {record.enabled ? (
+                    <Tooltip title={t("imGateway.manager.pause")}>
+                      <Button
+                        aria-label={t("imGateway.manager.pause")}
+                        size="small"
+                        icon={<PauseCircleOutlined />}
+                        onClick={() => void handlePause(record)}
+                      />
+                    </Tooltip>
+                  ) : (
+                    <Tooltip title={t("imGateway.manager.resume")}>
+                      <Button
+                        aria-label={t("imGateway.manager.resume")}
+                        size="small"
+                        icon={<PlayCircleOutlined />}
+                        onClick={() => void handleResume(record)}
+                      />
+                    </Tooltip>
+                  )}
+                  <Tooltip title={t("imGateway.manager.edit")}>
+                    <Button
+                      aria-label={t("imGateway.manager.edit")}
+                      size="small"
+                      icon={<EditOutlined />}
+                      onClick={() => openEditModal(record)}
+                    />
+                  </Tooltip>
+                  <Popconfirm
+                    title={t("imGateway.manager.deleteSchedule")}
+                    onConfirm={() => void handleDelete(record)}
+                  >
+                    <Button
+                      aria-label={t("common.delete")}
+                      type="text"
+                      size="small"
+                      danger
+                      icon={<DeleteOutlined />}
+                    />
+                  </Popconfirm>
+                </div>
+              </>
+            );
           }}
-          data-testid="manager-schedules-table"
         />
       </Card>
 

@@ -220,6 +220,25 @@ async function mockRedesignApis(page: Page, options?: { syncEnabled?: boolean })
       await fulfillJson(route, []);
       return;
     }
+    if (apiPath === "/replay/groups") {
+      return fulfillJson(route, { groups: [] });
+    }
+    if (apiPath === "/replay/requests") {
+      return fulfillJson(route, { requests: [], total: 0, max_requests: 100 });
+    }
+    if (apiPath === "/devtools/pages") {
+      return fulfillJson(route, { pages: [] });
+    }
+    if (apiPath === "/vpn-client") {
+      return fulfillJson(route, {
+        system: false,
+        running: false,
+        selection: null,
+        profiles: [],
+        error: null,
+        status: null,
+      });
+    }
     if (apiPath === "/values") {
       await fulfillJson(route, { values: [] });
       return;
@@ -517,6 +536,55 @@ test("6-tab sidebar, Toolbox hub with ion hover, Observe views, and slim 5-tab S
   await expect(page.getByTestId("rules-view-switcher")).toBeVisible();
 });
 
+test("toolbox routes have one return link and an explicit scroll container", async ({
+  page,
+}) => {
+  await page.routeWebSocket("**/_bifrost/api/push**", () => {});
+  await mockRedesignApis(page);
+  await page.setViewportSize({ width: 1180, height: 540 });
+  await page.goto("/_bifrost/toolbox");
+  const cards = page.locator('[data-testid^="toolbox-card-"]');
+  await expect(cards).toHaveCount(9);
+  const pageScroll = new Set(["vpn-client", "automation", "remote-invoke"]);
+  for (const card of await cards.all()) {
+    const id = (await card.getAttribute("data-testid"))!.slice(
+      "toolbox-card-".length,
+    );
+    await card.click();
+    const breadcrumb = page.getByTestId("toolbox-breadcrumb");
+    await expect(breadcrumb).toHaveCount(1);
+    await expect(breadcrumb.getByRole("link")).toHaveCount(1);
+    if (id === "ai") {
+      await expect(page.getByTestId("ai-module-hub")).toHaveCSS(
+        "overflow-y",
+        "auto",
+      );
+    } else {
+      await expect(page.getByTestId("toolbox-tool-body")).toHaveCSS(
+        "overflow-y",
+        pageScroll.has(id) ? "auto" : "hidden",
+      );
+    }
+    if (id === "policy") {
+      const center = page.getByTestId("policy-center-root");
+      await expect(
+        center.getByRole("heading", { name: "Policies", exact: true }),
+      ).toHaveCount(1);
+      await expect(center).toHaveCSS("overflow-y", "auto");
+      await center.getByRole("tab", { name: /Devices & Accounts/ }).click();
+      await expect(center.getByTestId("accounts-workspace")).toBeVisible();
+      await expect(
+        center.getByRole("heading", {
+          name: "Devices & Accounts",
+          exact: true,
+        }),
+      ).toHaveCount(0);
+    }
+    await breadcrumb.getByTestId("toolbox-back-link").click();
+    await expect(page.getByTestId("toolbox-page")).toBeVisible();
+  }
+});
+
 for (const colorScheme of ["light", "dark"] as const) {
   test(`local automation is independent of Remote Invoke (${colorScheme})`, async ({
     page,
@@ -544,7 +612,7 @@ for (const colorScheme of ["light", "dark"] as const) {
     await expect(
       panel.getByText("Computer Use", { exact: true }),
     ).toBeVisible();
-    await expect(panel.getByText("Browser Use (CDP)")).toBeVisible();
+    await expect(panel.getByText("Browser Use (Extension / CDP)", { exact: true })).toBeVisible();
     await expect(
       panel.getByRole("button", { name: "Emergency Stop" }),
     ).toBeVisible();

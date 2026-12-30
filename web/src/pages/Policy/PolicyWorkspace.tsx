@@ -490,9 +490,6 @@ export default function PolicyWorkspace({
     <section className="policy-panel" data-testid="policy-list-view">
       <div className="policy-panel-head" data-testid="policy-list-toolbar">
         <div>
-          <Typography.Title level={5} style={{ margin: 0 }}>
-            {t("policy.list.title")}
-          </Typography.Title>
           <Typography.Text type="secondary" style={{ fontSize: 13 }}>
             {t("policy.list.subtitle")}
           </Typography.Text>

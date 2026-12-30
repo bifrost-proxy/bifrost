@@ -164,38 +164,19 @@
   gap: 6px;
 }
 
-.detailBreadcrumb {
-  display: flex;
-  min-height: 32px;
-  align-items: center;
-  gap: 7px;
-}
-
-.backLink {
-  display: inline-flex;
-  min-width: max-content;
-  font-weight: 500;
-  align-items: center;
-  gap: 6px;
-}
-
 .detailBody {
   width: min(1120px, calc(100% - 48px));
   margin: 0 auto;
-  padding-top: 24px;
+  padding: 24px 0;
   box-sizing: border-box;
   min-height: 0;
   flex: 1;
-  overflow: hidden;
-}
-
-.detailBodyScroll {
-  overflow-y: auto;
+  overflow: hidden auto;
 }
 
 .runPage {
   width: 100%;
-  padding: 0 0 40px;
+  padding-bottom: 16px;
 }
 
 .runOverview {
@@ -357,15 +338,6 @@
 
   .detailBody {
     padding-top: 16px;
-  }
-
-  .detailBreadcrumb,
-  .backLink {
-    min-height: 40px;
-  }
-
-  .detailCrumbCurrent {
-    display: none;
   }
 
   .runFilters,
