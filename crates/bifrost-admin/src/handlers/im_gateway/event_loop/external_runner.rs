@@ -2041,36 +2041,12 @@ pub(super) async fn run_external_cli_agent_chat(
                     default_target_work_dir.as_deref(),
                     priority_worker.as_ref(),
                     current_event.source.chat_type.as_deref() == Some("group"),
+                    managed_instructions::enabled(&request),
                 )
             })
         } else {
             None
         };
-        let outbound_context = build_im_agent_outbound_context_with_manager(
-            ctx.client,
-            ctx.provider,
-            &current_event,
-            manager_runtime_block.as_deref(),
-        );
-        request.instructions = crate::im_gateway::external_cli::
-            compose_external_cli_message_instructions_with_channel_context(
-                session.user_turn_count() == 0,
-                provider_agent_config.base_instructions.as_deref(),
-                provider_agent_config.developer_instructions.as_deref(),
-                provider_agent_config.user_instructions.as_deref(),
-                settings.instructions.as_deref(),
-                Some(&outbound_context),
-            );
-        if input.passive_auto_follow {
-            let override_block =
-                super::super::thread_auto_follow::PASSIVE_OBSERVATION_INSTRUCTIONS_OVERRIDE;
-            request.instructions = Some(match request.instructions.take() {
-                Some(existing) if !existing.trim().is_empty() => {
-                    format!("{existing}\n\n{override_block}")
-                }
-                _ => override_block.to_string(),
-            });
-        }
         let latest_persisted_state = load_effective_session_override_state(
             ctx.provider,
             &input.session_key,
@@ -2096,6 +2072,37 @@ pub(super) async fn run_external_cli_agent_chat(
             )
             .await;
         }
+        let outbound_context = build_im_agent_outbound_context_for_request(
+            ctx.client,
+            ctx.provider,
+            &current_event,
+            manager_runtime_block.as_deref(),
+            Some(&mut request),
+        );
+        request.instructions = if managed_instructions::resuming(&request) {
+            Some(outbound_context)
+        } else {
+            crate::im_gateway::external_cli::
+            compose_external_cli_message_instructions_with_channel_context(
+                session.user_turn_count() == 0,
+                provider_agent_config.base_instructions.as_deref(),
+                provider_agent_config.developer_instructions.as_deref(),
+                provider_agent_config.user_instructions.as_deref(),
+                settings.instructions.as_deref(),
+                Some(&outbound_context),
+            )
+        };
+        if input.passive_auto_follow {
+            let override_block =
+                super::super::thread_auto_follow::PASSIVE_OBSERVATION_INSTRUCTIONS_OVERRIDE;
+            request.instructions = Some(match request.instructions.take() {
+                Some(existing) if !existing.trim().is_empty() => {
+                    format!("{existing}\n\n{override_block}")
+                }
+                _ => override_block.to_string(),
+            });
+        }
+
         if allow_manager_context {
             if let Some(mctx) = ctx.manager_context {
                 match crate::im_gateway::ensure_manager_workspace(&mctx.data_dir, ctx.provider) {

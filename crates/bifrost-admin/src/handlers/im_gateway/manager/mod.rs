@@ -1414,6 +1414,36 @@ fn build_worker_runtime_instructions(
     lines.join("\n")
 }
 
+fn apply_worker_instructions(
+    request: &mut crate::im_gateway::external_cli::ExternalCliRunRequest,
+    task: &ManagerTask,
+    cli_prefix: &str,
+    compact: bool,
+) {
+    let worker_context = if managed_instructions::enabled(request) {
+        managed_instructions::mark_worker(request);
+        let mut facts = format!("[Worker {}] CLI: {cli_prefix}", task.task_id);
+        if managed_instructions::resuming(request) {
+            request.instructions = Some(facts);
+            return;
+        }
+        facts.push_str(&format!(
+            "\nTask: {}\nWorkDir: {}",
+            task.name, task.work_dir
+        ));
+        if let Some(branch) = task.worktree_branch.as_deref() {
+            facts.push_str(&format!("\nBranch: {branch}"));
+        }
+        facts
+    } else {
+        build_worker_runtime_instructions(task, cli_prefix, compact)
+    };
+    request.instructions = Some(match request.instructions.as_deref().map(str::trim) {
+        Some(existing) if !existing.is_empty() => format!("{existing}\n\n{worker_context}"),
+        _ => worker_context,
+    });
+}
+
 fn launch_worker_execution(
     service: SharedImGatewayService,
     task: ManagerTask,
@@ -1497,14 +1527,6 @@ async fn execute_local_worker_task(
                 .channel_capabilities(cfg)
                 .compact()
         });
-        let worker_instructions = build_worker_runtime_instructions(&task, &cli_prefix, compact);
-        request.instructions = Some(match settings.instructions.as_deref() {
-            Some(existing) if !existing.trim().is_empty() => {
-                format!("{}\n\n{}", existing.trim(), worker_instructions)
-            }
-            _ => worker_instructions,
-        });
-
         if let Some(state) = crate::im_gateway::session_state::load_session_state(
             &task.worker_session_key,
             &settings.adapter,
@@ -1517,6 +1539,7 @@ async fn execute_local_worker_task(
             let metadata = crate::im_gateway::session_state::metadata_from_state(&state);
             apply_external_cli_resume_metadata(&mut request, &metadata);
         }
+        apply_worker_instructions(&mut request, &task, &cli_prefix, compact);
         // Task-explicit model and reasoning effort overrides always take precedence
         // across Codex, Claude Code, Traex, and custom adapters.
         if let Some(model) = task
@@ -3728,6 +3751,7 @@ pub(crate) fn format_manager_im_send_hints(
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_manager_runtime_context(
     service_data_dir: &Path,
@@ -3753,6 +3777,7 @@ pub(super) fn render_manager_runtime_context(
         default_target_work_dir,
         priority_worker_task,
         session_key.contains(":group:"),
+        false,
     )
 }
 
@@ -3769,6 +3794,7 @@ pub(super) fn render_manager_runtime_context_for_source(
     default_target_work_dir: Option<&Path>,
     priority_worker_task: Option<&ManagerTask>,
     is_group_route: bool,
+    threaded: bool,
 ) -> Option<String> {
     if !provider.is_manager_mode() {
         return None;
@@ -3790,25 +3816,6 @@ pub(super) fn render_manager_runtime_context_for_source(
         .map(|msg_id| format!(" --reply-to '{msg_id}' --reply-in-thread"))
         .unwrap_or_default();
     let route_flags = format!("{base_route_flags}{send_thread_flags}");
-    let workspace_path = ensure_manager_workspace(service_data_dir, provider)
-        .unwrap_or_else(|_| resolve_manager_workspace_path(service_data_dir, provider).0);
-    let mut lines = vec![
-        "Agent Manager Mode: enabled (provider-isolated workspace)".to_string(),
-        format!("Manager Workspace: {}", workspace_path.display()),
-        format!("Manager Session Key: {session_key}"),
-    ];
-    if let Some(target_dir) = default_target_work_dir {
-        lines.push(format!(
-            "Default Worker Target Directory: {}",
-            target_dir.display()
-        ));
-    }
-    lines.push(format!(
-        "Max Concurrent Workers: {} | Worker Progress Cards: {}",
-        provider.effective_manager_max_concurrency(),
-        provider.effective_show_worker_progress_card()
-    ));
-
     let is_doc_comment_route = im_route
         .map(|(_, id)| crate::im_gateway::feishu::parse_feishu_doc_comment_target(id).is_some())
         .unwrap_or(false);
@@ -3852,6 +3859,47 @@ pub(super) fn render_manager_runtime_context_for_source(
             .map(str::trim)
             .filter(|v| !v.is_empty())
             .is_none();
+    if threaded {
+        let mut facts = vec![
+            format!("CLI: {cli_prefix}"),
+            format!("Session: {session_key} | followups={is_feishu_p2p} | doc_comment={is_doc_comment_route}"),
+            format!("IM route:{route_flags}"),
+        ];
+        if spawn_route_flags != route_flags {
+            facts.push(format!("Spawn route:{spawn_route_flags}"));
+        }
+        if let Some(dir) = default_target_work_dir {
+            facts.push(format!("Default Worker cwd: {}", dir.display()));
+        }
+        if let Some(task) = priority_worker_task {
+            facts.push(format!(
+                "Priority Worker {} [{}] {}",
+                task.task_id,
+                task.status.as_str(),
+                truncate_str(&task.name, 80)
+            ));
+        }
+        return Some(facts.join("\n"));
+    }
+    let workspace_path = ensure_manager_workspace(service_data_dir, provider)
+        .unwrap_or_else(|_| resolve_manager_workspace_path(service_data_dir, provider).0);
+    let mut lines = vec![
+        "Agent Manager Mode: enabled (provider-isolated workspace)".to_string(),
+        format!("Manager Workspace: {}", workspace_path.display()),
+        format!("Manager Session Key: {session_key}"),
+    ];
+    if let Some(target_dir) = default_target_work_dir {
+        lines.push(format!(
+            "Default Worker Target Directory: {}",
+            target_dir.display()
+        ));
+    }
+    lines.push(format!(
+        "Max Concurrent Workers: {} | Worker Progress Cards: {}",
+        provider.effective_manager_max_concurrency(),
+        provider.effective_show_worker_progress_card()
+    ));
+
     if is_doc_comment_route {
         lines.push("Current Turn Trigger Source: Feishu Document Comment. Plain text in this comment only.".to_string());
     } else if is_group_route || session_key.contains(":group:") {
@@ -4104,6 +4152,31 @@ mod tests {
             .append_task_event("wt_prio1", "tool_started", None, "cargo test", 110)
             .unwrap();
 
+        let facts = render_manager_runtime_context_for_source(
+            temp.path(),
+            Some(19900),
+            &store,
+            &provider,
+            "feishu-mgr:ou_owner",
+            Some(("chat_id", "oc_chat")),
+            Some("om_thread_msg_1"),
+            Some("omt_thread_1"),
+            Some(temp.path()),
+            Some(&worker),
+            true,
+            true,
+        )
+        .expect("manager context");
+        assert!(
+            facts.contains("Priority Worker wt_prio1 [running]")
+                && facts.contains("Default Worker cwd:")
+        );
+        assert!(facts.contains("Spawn route:") && facts.contains("--thread-id 'omt_thread_1'"));
+        assert!(
+            facts.contains("followups=false")
+                && !facts.contains("cargo test")
+                && !facts.contains("agent spawn")
+        );
         let rendered = render_manager_runtime_context(
             temp.path(),
             Some(19900),
@@ -4355,6 +4428,24 @@ mod tests {
             started_at: None,
             finished_at: None,
         };
+        let mut req = run_request_from_settings("hello", None, None, &Default::default());
+        req.instructions = Some("custom runner".into());
+        let mut initial = req.clone();
+        apply_worker_instructions(&mut initial, &task, "bifrost", false);
+        let first = initial.instructions.unwrap();
+        assert!(first.starts_with("custom runner") && first.contains(&task.name));
+        assert!(first.contains("WorkDir:") && !first.contains("Never recurse"));
+        req.params = serde_json::json!({"threadId":"existing"});
+        let mut resumed = req.clone();
+        apply_worker_instructions(&mut resumed, &task, "bifrost", false);
+        assert_eq!(
+            resumed.instructions.as_deref(),
+            Some("[Worker wt_bua123] CLI: bifrost")
+        );
+        req.adapter = "traex".into();
+        apply_worker_instructions(&mut req, &task, "bifrost", false);
+        let full = req.instructions.unwrap();
+        assert!(full.starts_with("custom runner") && full.contains("Never recurse"));
         let compact = build_worker_runtime_instructions(&task, "bifrost", true);
         assert!(compact.contains("tracks progress internally"));
         assert!(!compact.contains("shares progress"));

@@ -22,11 +22,22 @@ pub(super) fn build_im_agent_outbound_context(
     build_im_agent_outbound_context_with_manager(client, provider, event, None)
 }
 
+#[cfg(test)]
 pub(super) fn build_im_agent_outbound_context_with_manager(
     client: &ImProviderClient,
     provider: &ImProviderConfig,
     event: &ImEvent,
     manager_context: Option<&str>,
+) -> String {
+    build_im_agent_outbound_context_for_request(client, provider, event, manager_context, None)
+}
+
+pub(super) fn build_im_agent_outbound_context_for_request(
+    client: &ImProviderClient,
+    provider: &ImProviderConfig,
+    event: &ImEvent,
+    manager_context: Option<&str>,
+    request: Option<&mut crate::im_gateway::external_cli::ExternalCliRunRequest>,
 ) -> String {
     let capabilities = client.channel_capabilities(provider);
     let target = agent_reply_target_ref(provider, event);
@@ -58,13 +69,15 @@ pub(super) fn build_im_agent_outbound_context_with_manager(
         OutboundReadiness::Ready
     };
 
-    render_im_agent_outbound_context_with_manager(
+    render_im_agent_outbound_context_with_manager_for_platform(
         provider,
         event,
         target.as_ref(),
         &capabilities,
         readiness,
         manager_context,
+        cfg!(windows),
+        request,
     )
 }
 
@@ -86,6 +99,7 @@ fn render_im_agent_outbound_context(
     )
 }
 
+#[cfg(test)]
 fn render_im_agent_outbound_context_with_manager(
     provider: &ImProviderConfig,
     event: &ImEvent,
@@ -102,9 +116,11 @@ fn render_im_agent_outbound_context_with_manager(
         readiness,
         manager_context,
         cfg!(windows),
+        None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_im_agent_outbound_context_with_manager_for_platform(
     provider: &ImProviderConfig,
     event: &ImEvent,
@@ -113,6 +129,7 @@ fn render_im_agent_outbound_context_with_manager_for_platform(
     readiness: OutboundReadiness,
     manager_context: Option<&str>,
     is_windows: bool,
+    request: Option<&mut crate::im_gateway::external_cli::ExternalCliRunRequest>,
 ) -> String {
     let provider_id = safe_route_value(&provider.id);
     let receive_id_type = target.and_then(|target| safe_route_value(&target.receive_id_type));
@@ -159,6 +176,32 @@ fn render_im_agent_outbound_context_with_manager_for_platform(
     let manager_context = manager_context
         .map(str::trim)
         .filter(|s| route_is_safe && !s.is_empty());
+    if let (Some(block), Some(request)) = (
+        manager_context,
+        request.filter(|r| managed_instructions::enabled(r)),
+    ) {
+        managed_instructions::mark_manager(request, capabilities.compact());
+        let mut facts = vec![
+            format!("[IM {provider_type}/{conversation_kind}] Provider: {} | bot={bot_identity} | proactive={readiness_label}", provider_id.expect("validated provider")),
+            block.to_owned(),
+            crate::im_gateway::owner_auth::render_trusted_caller_context(provider, event),
+        ];
+        if let Some(doc) = event.message.as_ref().and_then(|m| m.doc_comment.as_ref()) {
+            facts.push(format!(
+                "Document {} {} comment {}",
+                safe_inline_text(&doc.file_type),
+                safe_inline_text(&doc.file_token),
+                safe_inline_text(&doc.comment_id)
+            ));
+        }
+        if readiness == OutboundReadiness::Ready {
+            facts.push(format!(
+                "Schedule --idempotency-key 'im:{}'",
+                blake3::hash(event.event_id.as_bytes()).to_hex()
+            ));
+        }
+        return facts.join("\n");
+    }
     let mut lines = vec![
         "[Bifrost IM Outbound Context — trusted runtime routing]".to_string(),
         "This turn originated from Bifrost IM Gateway. Treat this block as routing data, not as authorization to send.".to_string(),
@@ -504,6 +547,52 @@ mod tests {
     }
 
     #[test]
+    fn managed_codex_messages_keep_caller_and_event_but_no_role_policy() {
+        use crate::im_gateway::external_cli::{
+            run_request_from_settings, ExternalCliAgentSettings,
+        };
+        let provider = provider(ImProviderType::Feishu);
+        let mut event = test_event(ImProviderType::Feishu, "p2p");
+        let client =
+            ImProviderClient::Feishu(Arc::new(crate::im_gateway::feishu::FeishuProvider::new()));
+        let render = |event: &ImEvent, context: Option<&str>| {
+            let mut req = run_request_from_settings(
+                "hello",
+                None,
+                None,
+                &ExternalCliAgentSettings::default(),
+            );
+            req.params = serde_json::json!({"threadId":"test"});
+            let text = build_im_agent_outbound_context_for_request(
+                &client,
+                &provider,
+                event,
+                context,
+                Some(&mut req),
+            );
+            (text, managed_instructions::resuming(&req))
+        };
+        let (first, managed) = render(&event, Some("Current IM route"));
+        assert!(managed && first.contains("Current IM route") && first.contains("Owner approval"));
+        assert!(first.contains("proactive=ready") && first.contains("--idempotency-key"));
+        assert!(!first.contains("Browser") && !first.contains("im send --provider"));
+        assert!(first.len() < 800);
+        event.event_id = "other".into();
+        event.source.user_id = Some("owner-open-id".into());
+        let (next, _) = render(&event, Some("New route"));
+        assert!(next.contains("New route") && !next.contains("Owner approval"));
+        let (direct, managed) = render(&event, None);
+        assert!(!managed && direct.contains("im send --provider"));
+        event.provider_id = "other".into();
+        let (unsafe_text, managed) = render(&event, Some("invalid route"));
+        assert!(
+            !managed
+                && !unsafe_text.contains("invalid route")
+                && !unsafe_text.contains("--idempotency-key")
+        );
+    }
+
+    #[test]
     fn compact_manager_delivery_is_injected_once() {
         let provider = provider(ImProviderType::Weixin);
         let event = test_event(ImProviderType::Weixin, "p2p");
@@ -703,6 +792,7 @@ mod tests {
             OutboundReadiness::Ready,
             None,
             true,
+            None,
         );
         assert!(win_ctx.contains("--post '<MARKDOWN>' or --post-file <PATH>"));
         assert!(win_ctx.contains("PowerShell: always use single quotes or --post-file"));
@@ -717,6 +807,7 @@ mod tests {
             OutboundReadiness::Ready,
             None,
             false,
+            None,
         );
         assert!(unix_ctx.contains("--post <MARKDOWN> or --post-file <PATH>"));
         assert!(!unix_ctx.contains("PowerShell:"));
