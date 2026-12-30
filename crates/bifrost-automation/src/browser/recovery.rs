@@ -7,8 +7,8 @@ use tracing::{debug, info, warn};
 
 use crate::browser::extension::{
     enable_codex_compat_bridge_in_with_registry, restart_stale_upstream_codex_hosts,
-    ExtensionBridgeClient, ExtensionBridgeStatus,
-    NativeHostRegistry, CHROME_STORE_CODEX_URL, EDGE_ADDONS_CODEX_URL,
+    ExtensionBridgeClient, ExtensionBridgeStatus, NativeHostRegistry, CHROME_STORE_CODEX_URL,
+    EDGE_ADDONS_CODEX_URL,
 };
 use crate::browser::extension_launcher::is_cargo_test_harness_binary;
 use crate::browser::BrowserStatusReport;

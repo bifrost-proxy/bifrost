@@ -8,9 +8,10 @@ use tempfile::tempdir;
 use crate::browser::cdp_observability::build_compact_browser_status;
 use crate::browser::discovery::detect_codex_extension_host;
 use crate::browser::extension::{
-    extract_bifrost_extension, install_bifrost_native_host_in, read_native_message,
-    run_browser_host_with_io, write_native_message, BridgeProtocolMode, ExtensionBridgeStatus,
-    CODEX_EXTENSION_IDS, CODEX_NATIVE_HOST_NAME,
+    extract_bifrost_extension, find_stale_upstream_codex_host_pids,
+    install_bifrost_native_host_in_with_registry, read_native_message, run_browser_host_with_io,
+    write_native_message, BridgeProtocolMode, ExtensionBridgeStatus, CODEX_EXTENSION_IDS,
+    CODEX_NATIVE_HOST_NAME,
 };
 use crate::browser::recovery::{
     attempt_codex_compat_auto_recovery, auto_connect_cooldown_ms, auto_connect_state_path,
@@ -118,7 +119,7 @@ async fn codex_compat_auto_enables_and_connects_when_bridge_comes_online() {
     let codex_manifest = host_dir.join(format!("{CODEX_NATIVE_HOST_NAME}.json"));
     std::fs::write(
         &codex_manifest,
-        r#"{"name":"com.openai.codexextension","path":"/Applications/ChatGPT.app/host"}"#,
+        r#"{"name":"com.openai.codexextension","path":"/nonexistent/test-codex-upstream-host-stub"}"#,
     )
     .unwrap();
 
@@ -638,7 +639,7 @@ async fn disconnected_without_extensions_returns_dual_plugin_and_cdp_fallback_gu
 
     // Branch B: Bifrost extension extracted + registered -> Option A copy updates accordingly.
     extract_bifrost_extension(dir.path()).unwrap();
-    install_bifrost_native_host_in(dir.path(), &fake_exe, &host_dirs).unwrap();
+    install_bifrost_native_host_in_with_registry(dir.path(), &fake_exe, &host_dirs, None).unwrap();
     let report_ready = service
         .status_with_recovery_env(
             &cfg,
@@ -753,4 +754,29 @@ async fn repl_propagates_browser_not_connected_with_structured_recovery_details(
         details["recommended_actions"][2]["id"],
         "launch_managed_browser"
     );
+}
+
+#[test]
+fn stale_upstream_host_matcher_never_matches_unrelated_host_flags() {
+    let ps_output = "
+        101 1 /Applications/Bifrost.app/Contents/Resources/resources/bin/bifrost start --host 127.0.0.1 --port 9900
+        102 1 /usr/bin/curl http://localhost:9900/health
+        103 1 /Users/test/bin/app --config /var/data/host
+        104 1 /Applications/ChatGPT.app/host
+        105 1 /Applications/ChatGPT.app/host --stdio
+        106 1 /other/path/ChatGPT for Chrome --flag
+        107 1 /Applications/ChatGPT.app/host-extra /Applications/ChatGPT.app/host
+    ";
+    // Generic basename like `host` only matches the exact full path, never `--host` or `localhost`.
+    let pids_generic =
+        find_stale_upstream_codex_host_pids(ps_output, "/Applications/ChatGPT.app/host", 999);
+    assert_eq!(pids_generic, vec![104, 105, 107]);
+
+    // Specific basename like `ChatGPT for Chrome` still matches relocated executable paths.
+    let pids_named = find_stale_upstream_codex_host_pids(
+        ps_output,
+        "/Users/test/.codex/ChatGPT for Chrome",
+        999,
+    );
+    assert_eq!(pids_named, vec![106]);
 }
