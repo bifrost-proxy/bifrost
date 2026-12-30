@@ -27,8 +27,15 @@ pub(crate) struct Plane {
     pub tun_max_write_us: AtomicU64,
 }
 impl Plane {
+    #[cfg(test)]
     pub fn written(&self, elapsed: Duration) {
-        self.tun_packets.fetch_add(1, Relaxed);
+        self.written_batch(1, elapsed);
+    }
+    pub fn written_batch(&self, packets: u64, elapsed: Duration) {
+        if packets == 0 {
+            return;
+        }
+        self.tun_packets.fetch_add(packets, Relaxed);
         let us = elapsed.as_micros() as u64;
         if us >= 1000 {
             self.tun_slow_writes.fetch_add(1, Relaxed);
@@ -229,11 +236,21 @@ impl Private {
         self.0
             .retain(|_, (last, _)| now.duration_since(*last) < Duration::from_secs(60));
     }
+    #[cfg(test)]
     pub fn packet(&mut self, ip: Ipv4Addr, key: packets::Flow, up: usize, down: usize) {
+        self.packet_at(ip, key, up, down, Instant::now());
+    }
+    pub fn packet_at(
+        &mut self,
+        ip: Ipv4Addr,
+        key: packets::Flow,
+        up: usize,
+        down: usize,
+        now: Instant,
+    ) {
         if self.0.len() >= LIMIT && !self.0.contains_key(&key) {
             return;
         }
-        let now = Instant::now();
         let (last, meter) = self.0.entry(key).or_insert_with(|| {
             let network = match key.protocol {
                 6 => "TCP",
@@ -262,12 +279,14 @@ mod tests {
     #[test]
     fn plane_tracks_slow_writes_without_reset_on_read() {
         let plane = Plane::default();
+        plane.written_batch(0, Duration::from_micros(9999));
         for us in [0, 1000, 5500, 999] {
             plane.written(Duration::from_micros(us));
         }
+        plane.written_batch(10, Duration::from_micros(250));
         for _ in 0..2 {
             let stats = serde_json::json!(plane);
-            assert_eq!(stats["tun_packets"], 4);
+            assert_eq!(stats["tun_packets"], 14);
             assert_eq!(stats["tun_slow_writes"], 2);
             assert_eq!(stats["tun_max_write_us"], 5500);
         }

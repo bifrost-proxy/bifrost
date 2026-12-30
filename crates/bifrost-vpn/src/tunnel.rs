@@ -1,20 +1,23 @@
+pub(crate) mod batch_udp;
 mod opens;
 mod peers;
+mod pipeline;
+pub(crate) mod pool;
+pub(crate) mod tun_io;
 use super::*;
 use crate::{
     directory::{Directory, Service},
-    packets::{Filter, Packet},
     profile::Profile,
 };
-use boringtun::noise::{Tunn, TunnResult};
+use boringtun::noise::Tunn;
 pub(crate) use peers::pin_members;
 use std::{
     collections::{BTreeSet, HashMap},
-    net::{IpAddr, SocketAddr},
+    net::IpAddr,
 };
 use tokio::{
     net::{lookup_host, UdpSocket},
-    time::{interval, sleep, timeout},
+    time::{sleep, timeout},
 };
 
 /// OS boundary for provisioning and verifying a TUN. The packet path only
@@ -30,12 +33,29 @@ pub(crate) trait Device: Link + Sized {
         )
     }
     fn create(builder: tun_rs::DeviceBuilder) -> io::Result<Self>;
+    fn create_with_offload(
+        mut make: impl FnMut(bool) -> tun_rs::DeviceBuilder,
+    ) -> io::Result<Self> {
+        Self::create(make(false))
+    }
     fn add_private(&self, ip: Ipv4Addr) -> io::Result<()>;
     fn inspect(&self) -> io::Result<(String, u16, Vec<IpAddr>)>;
 }
 impl Device for tun_rs::AsyncDevice {
     fn create(builder: tun_rs::DeviceBuilder) -> io::Result<Self> {
         open(builder)
+    }
+    fn create_with_offload(
+        mut make: impl FnMut(bool) -> tun_rs::DeviceBuilder,
+    ) -> io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            tun_io::build_linux_device(|| make(false))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            open(make(false))
+        }
     }
     fn add_private(&self, ip: Ipv4Addr) -> io::Result<()> {
         self.add_address_v4(ip, 24)
@@ -73,35 +93,39 @@ pub async fn adapter_for<D: Device>(
     }
     let mtu = plan.map_or(default_mtu, |a| a.mtu);
     let v6 = plan.and_then(|a| interface_v6(a, cfg!(target_os = "macos")));
-    let mut builder = tun_rs::DeviceBuilder::new().mtu(mtu);
-    if let Some(a) = plan {
-        if let Some(name) = &a.name {
-            if getifaddrs::getifaddrs()?.any(|i| i.name == *name) {
-                return Err(invalid("TUN interface already exists"));
-            }
-            builder = builder.name(name);
-        }
-        builder = builder.ipv4(a.v4.addr(), a.v4.prefix_len(), None);
-        if let Some(ip6) = v6 {
-            builder = builder.ipv6(ip6.addr(), ip6.prefix_len());
-        }
-    } else {
-        builder = builder.ipv4(
-            ip,
-            if separate {
-                32
-            } else if private {
-                24
-            } else {
-                30
-            },
-            None,
-        );
-        if public {
-            builder = builder.ipv6("fd77:bf::2", 128);
+    if let Some(name) = plan.and_then(|a| a.name.as_ref()) {
+        if getifaddrs::getifaddrs()?.any(|i| i.name == *name) {
+            return Err(invalid("TUN interface already exists"));
         }
     }
-    let dev = D::create(builder)?;
+    let dev = D::create_with_offload(|_| {
+        let mut builder = tun_rs::DeviceBuilder::new().mtu(mtu);
+        if let Some(a) = plan {
+            if let Some(name) = &a.name {
+                builder = builder.name(name);
+            }
+            builder = builder.ipv4(a.v4.addr(), a.v4.prefix_len(), None);
+            if let Some(ip6) = v6 {
+                builder = builder.ipv6(ip6.addr(), ip6.prefix_len());
+            }
+        } else {
+            builder = builder.ipv4(
+                ip,
+                if separate {
+                    32
+                } else if private {
+                    24
+                } else {
+                    30
+                },
+                None,
+            );
+            if public {
+                builder = builder.ipv6("fd77:bf::2", 128);
+            }
+        }
+        builder
+    })?;
     if plan.is_some() && private {
         dev.add_private(ip)?;
     }
@@ -206,16 +230,75 @@ pub(crate) trait Link {
     const PROBE: bool = false;
     async fn read(&self, buf: &mut [u8]) -> io::Result<usize>;
     async fn write(&self, buf: &[u8]) -> io::Result<()>;
+
+    async fn read_batch(
+        &self,
+        scratch: &mut tun_io::TunReadScratch,
+        out: &mut Vec<Vec<u8>>,
+        pool: &pool::BufPool,
+    ) -> io::Result<usize> {
+        let n = self.read(&mut scratch.single).await?;
+        if n == 0 {
+            return Ok(0);
+        }
+        let mut pkt = pool.take();
+        pkt.extend_from_slice(&scratch.single[..n]);
+        out.push(pkt);
+        Ok(1)
+    }
+
+    async fn write_batch(
+        &self,
+        _scratch: &mut tun_io::TunWriteScratch,
+        batch: &mut [Vec<u8>],
+    ) -> io::Result<usize> {
+        for pkt in batch.iter() {
+            let payload = tun_io::payload_after_headroom(pkt);
+            if !payload.is_empty() {
+                self.write(payload).await?;
+            }
+        }
+        Ok(batch.len())
+    }
 }
 impl Link for tun_rs::AsyncDevice {
     async fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
-        self.recv(buf).await
+        #[cfg(target_os = "linux")]
+        {
+            tun_io::read_single_device(self, buf).await
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.recv(buf).await
+        }
     }
     async fn write(&self, buf: &[u8]) -> io::Result<()> {
-        if self.send(buf).await? != buf.len() {
-            return Err(io::ErrorKind::WriteZero.into());
+        #[cfg(target_os = "linux")]
+        {
+            tun_io::write_single_device(self, buf).await
         }
-        Ok(())
+        #[cfg(not(target_os = "linux"))]
+        {
+            if self.send(buf).await? != buf.len() {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            Ok(())
+        }
+    }
+    async fn read_batch(
+        &self,
+        scratch: &mut tun_io::TunReadScratch,
+        out: &mut Vec<Vec<u8>>,
+        pool: &pool::BufPool,
+    ) -> io::Result<usize> {
+        tun_io::read_batch_device(self, scratch, out, pool).await
+    }
+    async fn write_batch(
+        &self,
+        scratch: &mut tun_io::TunWriteScratch,
+        batch: &mut [Vec<u8>],
+    ) -> io::Result<usize> {
+        tun_io::write_batch_device(self, scratch, batch).await
     }
 }
 pub struct Probe;
@@ -266,7 +349,7 @@ impl Status {
             resolved: BTreeSet::new(),
         }
     }
-    fn update(&mut self, t: &Tunn, dir: &Directory, seen: &HashMap<Ipv4Addr, Instant>) {
+    pub(super) fn update(&mut self, t: &Tunn, dir: &Directory, seen: &HashMap<Ipv4Addr, Instant>) {
         let (age, tx, rx, _, _) = t.stats();
         self.handshake_age_seconds = age.map(|a| a.as_secs());
         self.state = if age.is_some() {
@@ -296,7 +379,7 @@ impl Status {
 }
 
 // Leave room for one gateway burst while the TUN writer is descheduled.
-// The OS may clamp or reject SO_RCVBUF. Keep the existing socket usable.
+// The OS may clamp or reject SO_RCVBUF/SO_SNDBUF. Keep the existing socket usable.
 const WIREGUARD_RECV_BYTES: usize = 4 * 1024 * 1024;
 
 fn buffer_wireguard_bursts(socket: &UdpSocket) {
@@ -308,6 +391,12 @@ fn buffer_wireguard_bursts(socket: &UdpSocket) {
         let _ = sock.set_recv_buffer_size(WIREGUARD_RECV_BYTES);
         #[cfg(target_os = "linux")]
         bifrost_proxy::vpn_egress::receive_headroom(socket, WIREGUARD_RECV_BYTES);
+    }
+    if sock
+        .send_buffer_size()
+        .is_ok_and(|size| size < WIREGUARD_RECV_BYTES)
+    {
+        let _ = sock.set_send_buffer_size(WIREGUARD_RECV_BYTES);
     }
 }
 
@@ -339,21 +428,11 @@ async fn udp(p: &Profile, retry: u64, index: usize) -> io::Result<UdpSocket> {
     socket.connect(target).await?;
     Ok(socket)
 }
-fn inactive() -> io::Error {
+pub(super) fn inactive() -> io::Error {
     io::Error::new(
         io::ErrorKind::TimedOut,
         "No recent authenticated WireGuard response",
     )
-}
-async fn send(socket: &UdpSocket, result: TunnResult<'_>) -> io::Result<()> {
-    match result {
-        TunnResult::WriteToNetwork(bytes) => {
-            socket.send(bytes).await?;
-        }
-        TunnResult::Done => {}
-        _ => return Err(inactive()),
-    }
-    Ok(())
 }
 
 pub async fn session<L: Link>(
@@ -395,201 +474,7 @@ async fn exchange<L: Link>(
     socket: UdpSocket,
     index: usize,
 ) -> io::Result<()> {
-    let (private, public) = p
-        .keys
-        .as_ref()
-        .ok_or_else(|| invalid("Missing WireGuard keys"))?;
-    let remote: SocketAddr = socket.peer_addr()?;
-    let main = index == 0;
-    let (public, psk, keepalive) = if main {
-        (*public, p.preshared, p.keepalive)
-    } else {
-        let m = &p.peers.members[index - 1];
-        (m.public, m.psk, m.keepalive)
-    };
-    let parse = |bytes: &[u8], inbound| {
-        Packet::scoped(bytes, p.ip, inbound, p.mtu, |a| {
-            p.peers.owner(a) == Some(index)
-        })
-    };
-    let mut tunnel = Tunn::new(
-        private.clone(),
-        public,
-        psk,
-        keepalive,
-        rand::random::<u32>() >> 8,
-        None,
-    );
-    let mut frame = vec![0; 65536];
-    let mut incoming = vec![0; 65536];
-    let mut out = vec![0; 65536 + 256];
-    let mut tick = interval(Duration::from_millis(250));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut last = Instant::now();
-    let mut next_lookup = last;
-    let mut next_publish = last;
-    let mut filter = Filter::default();
-    let mut opens = opens::Opens::default();
-    let mut meters = flows::Private::default();
-    let mut seen = HashMap::new();
-    let mut dir = Directory::new(p.ip);
-    let mut previous = None;
-    send(&socket, tunnel.format_handshake_initiation(&mut out, false)).await?;
-    enum Event {
-        Tick,
-        Local(usize),
-        Opens,
-        Network(usize),
-        Sync(Vec<u8>),
-    }
-    loop {
-        let mut queries = vec![];
-        let event = tokio::select! {
-            _ = tick.tick() => Event::Tick,
-            Some(packet) = async {match &p.channel{Some(pipe)=>pipe.next().await,None=>std::future::pending().await}}, if main && tunnel.time_since_last_handshake().is_some()=>Event::Sync(packet),
-            _ = opens.ready(), if opens.pending() => Event::Opens,
-            n = dev.read(&mut frame) => Event::Local(n?),
-            n = socket.recv(&mut incoming) => Event::Network(n?),
-        };
-        match event {
-            Event::Tick => {
-                let now = Instant::now();
-                let online = tunnel.time_since_last_handshake().is_some();
-                if last.elapsed().as_secs() >= if online { 45 } else { 15 } {
-                    return Err(inactive());
-                }
-                send(&socket, tunnel.update_timers(&mut out)).await?;
-                if main && online && now >= next_lookup {
-                    let mut next = Directory::new(p.ip);
-                    next.peers.clone_from(&dir.peers);
-                    previous = Some((dir, now + Duration::from_secs(1)));
-                    dir = next;
-                    queries = dir.start(options)?;
-                    next_lookup = now + Duration::from_secs(4);
-                } else if main && online && !dir.done() {
-                    queries = dir.retry(now);
-                }
-                if now >= next_publish {
-                    seen.retain(|_, at| now.duration_since(*at) < Duration::from_secs(90));
-                    filter.prune(now);
-                    meters.prune(now);
-                    let visible = previous
-                        .as_ref()
-                        .filter(|(_, until)| now < *until && !dir.done())
-                        .map(|(d, _)| d)
-                        .unwrap_or(&dir);
-                    if main {
-                        tx.send_modify(|s| s.update(&tunnel, visible, &seen));
-                    }
-                    next_publish = now + Duration::from_secs(1);
-                }
-            }
-            Event::Sync(packet) => queries.push(packet),
-            Event::Opens => {
-                for bytes in opens.drain(Instant::now()) {
-                    if let Some(packet) = parse(&bytes, false) {
-                        filter.outbound(&packet, Instant::now());
-                        send(&socket, tunnel.encapsulate(&bytes, &mut out)).await?;
-                        meters.packet(p.ip, packet.flow, bytes.len(), 0);
-                    }
-                }
-            }
-            Event::Local(n) => {
-                if n == 0 {
-                    return Err(io::ErrorKind::UnexpectedEof.into());
-                }
-                let bytes = &frame[..n];
-                let Some(packet) = parse(bytes, false) else {
-                    continue;
-                };
-                if packet.new_syn && opens.defer(packet.flow, bytes, Instant::now()) {
-                    continue;
-                }
-                if packet.fin || packet.reset {
-                    opens.finish(packet.flow);
-                }
-                filter.outbound(&packet, Instant::now());
-                send(&socket, tunnel.encapsulate(bytes, &mut out)).await?;
-                meters.packet(p.ip, packet.flow, n, 0);
-            }
-            Event::Network(n) => {
-                if n == 0 {
-                    continue;
-                }
-                let mut raw = &incoming[..n];
-                // Empty follow-up calls flush the queue held during rekeying.
-                loop {
-                    match tunnel.decapsulate(Some(remote.ip()), raw, &mut out) {
-                        TunnResult::WriteToNetwork(bytes) => {
-                            socket.send(bytes).await?;
-                        }
-                        TunnResult::WriteToTunnelV4(bytes, _) => {
-                            last = Instant::now();
-                            if main && bifrost_proxy::vpn_egress::sync_packet::is_reply(bytes, p.ip)
-                            {
-                                if let Some(pipe) = &p.channel {
-                                    pipe.accept(bytes)
-                                }
-                                break;
-                            }
-                            if let Some(packet) = parse(bytes, true) {
-                                if main && dir.owns(&packet.flow) {
-                                    queries = dir.answer(&bytes[28..])?;
-                                    p.private_ready
-                                        .store(dir.responded, std::sync::atomic::Ordering::Release);
-                                    if dir.done() {
-                                        tx.send_modify(|s| s.update(&tunnel, &dir, &seen));
-                                        if L::PROBE {
-                                            return Ok(());
-                                        }
-                                    }
-                                } else if filter.permit_scoped(
-                                    &packet,
-                                    options,
-                                    last,
-                                    dir.peers.current(last)
-                                        && dir.peers.full.contains(&packet.flow.peer),
-                                    in_net(packet.flow.peer) && p.plan.allows(&packet.flow),
-                                ) {
-                                    if opens.pending()
-                                        && packet.flow.protocol == 6
-                                        && !packet.new_syn
-                                    {
-                                        opens.cancel(packet.flow);
-                                    }
-                                    if packet.fin || packet.reset {
-                                        opens.finish(packet.flow);
-                                    }
-                                    if device(packet.flow.peer) {
-                                        seen.insert(packet.flow.peer, last);
-                                    }
-                                    let start = Instant::now();
-                                    dev.write(bytes).await?;
-                                    p.plane.written(start.elapsed());
-                                    meters.packet(p.ip, packet.flow, 0, bytes.len());
-                                }
-                            }
-                            break;
-                        }
-                        TunnResult::Done => {
-                            if !raw.is_empty() {
-                                last = Instant::now()
-                            }
-                            break;
-                        }
-                        _ => break,
-                    }
-                    if !raw.is_empty() && tunnel.time_since_last_handshake().is_some() {
-                        last = Instant::now();
-                    }
-                    raw = &[];
-                }
-            }
-        }
-        for packet in queries {
-            send(&socket, tunnel.encapsulate(&packet, &mut out)).await?;
-        }
-    }
+    pipeline::exchange(p, options, dev, tx, socket, index).await
 }
 
 #[cfg(test)]
@@ -642,14 +527,10 @@ mod tests {
         }));
         assert!(!route_ready(DNS, |_| None));
         assert!(!route_ready(ip, |a| (a == DNS).then_some(ip)));
-        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        assert!(send(
-            &socket,
-            TunnResult::Err(boringtun::noise::errors::WireGuardError::ConnectionExpired)
-        )
-        .await
-        .is_err());
+        assert_eq!(inactive().kind(), io::ErrorKind::TimedOut);
         Probe.write(&[]).await.unwrap();
+        let mut scratch = tun_io::TunWriteScratch::default();
+        assert_eq!(Probe.write_batch(&mut scratch, &mut []).await.unwrap(), 0);
     }
 }
 

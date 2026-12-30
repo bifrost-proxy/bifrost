@@ -1,8 +1,14 @@
 //! WireGuard cryptokey routing. Each peer owns its own handshake, timers,
 //! filter and bounded queue. Only peer zero can publish directory state.
-use super::*;
+use super::{
+    pool::BufPool,
+    tun_io::{TunReadScratch, TunWriteScratch, TUN_BATCH},
+    *,
+};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use tokio::sync::{mpsc, Mutex};
+
+const PEER_QUEUE_PACKETS: usize = 1024;
 
 async fn pin(host: &mut String, port: u16, ip: Ipv4Addr) -> io::Result<u32> {
     let dst = timeout(Duration::from_secs(8), lookup_host((host.as_str(), port)))
@@ -42,6 +48,23 @@ impl<L: Link> Link for Queue<'_, L> {
     async fn write(&self, buf: &[u8]) -> io::Result<()> {
         self.dev.write(buf).await
     }
+    async fn read_batch(
+        &self,
+        _scratch: &mut TunReadScratch,
+        out: &mut Vec<Vec<u8>>,
+        _pool: &BufPool,
+    ) -> io::Result<usize> {
+        let mut rx = self.rx.lock().await;
+        let n = rx.recv_many(out, TUN_BATCH).await;
+        Ok(n)
+    }
+    async fn write_batch(
+        &self,
+        scratch: &mut TunWriteScratch,
+        batch: &mut [Vec<u8>],
+    ) -> io::Result<usize> {
+        self.dev.write_batch(scratch, batch).await
+    }
 }
 pub(super) async fn run<L: Link>(
     p: &Profile,
@@ -53,7 +76,7 @@ pub(super) async fn run<L: Link>(
     let mut workers = FuturesUnordered::new();
     let mut senders = vec![];
     for i in 0..=p.peers.members.len() {
-        let (sender, rx) = mpsc::channel(128);
+        let (sender, rx) = mpsc::channel(PEER_QUEUE_PACKETS);
         senders.push(sender);
         let queue = Queue {
             dev,
@@ -80,23 +103,31 @@ pub(super) async fn run<L: Link>(
             }
         });
     }
-    let mut buf = vec![0; 65536];
+    let pool = BufPool::default();
+    let mut scratch = TunReadScratch::default();
+    let mut batch = Vec::with_capacity(TUN_BATCH);
     loop {
+        batch.clear();
         let n = tokio::select! {
-            _=workers.next()=>return Err(inactive()),
-            n=dev.read(&mut buf)=>n?,
+            _ = workers.next() => return Err(inactive()),
+            n = dev.read_batch(&mut scratch, &mut batch, &pool) => n?,
         };
         if n == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        if let Ok(h) = etherparse::Ipv4HeaderSlice::from_slice(&buf[..n]) {
-            if let Some(i) = p.peers.owner(h.destination_addr()) {
-                if senders[i].try_send(buf[..n].to_vec()).is_err() {
-                    p.plane
-                        .private_full
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        for pkt in batch.drain(..) {
+            if let Ok(h) = etherparse::Ipv4HeaderSlice::from_slice(&pkt) {
+                if let Some(i) = p.peers.owner(h.destination_addr()) {
+                    if let Err(err) = senders[i].try_send(pkt) {
+                        pool.put(err.into_inner());
+                        p.plane
+                            .private_full
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    continue;
                 }
             }
+            pool.put(pkt);
         }
     }
 }
