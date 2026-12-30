@@ -45,6 +45,7 @@ struct Peer {
     pre_shared_key: Option<String>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Member {
     pub host: String,
     pub port: u16,
@@ -53,7 +54,7 @@ pub(crate) struct Member {
     pub keepalive: Option<u16>,
     pub uplink: Option<u32>,
 }
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Peers {
     pub wide: bool,
     pub members: Vec<Member>,
@@ -150,7 +151,7 @@ impl Peers {
 pub(crate) struct Profile {
     pub peers: Peers,
     pub plane: std::sync::Arc<crate::flows::Plane>,
-    pub private_ready: std::sync::atomic::AtomicBool,
+    pub private_ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub channel: Option<crate::internet::sync::Pipe>,
     pub sync_status: crate::internet::sync::Status,
     pub keepalive: Option<u16>,

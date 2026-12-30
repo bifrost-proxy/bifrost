@@ -470,7 +470,10 @@ IM providers default to **Agent Manager mode** (`--mode manager|direct` or in-ch
 
 ```bash
 bifrost agent spawn "Fix flaky concurrency test" --name "fix-flaky-test" --provider feishu-main --cwd /path/to/repo --worktree --json
-bifrost agent list --provider feishu-main --json
+bifrost agent list --provider feishu-main --json                           # Compact view by default (omits prompt/summary)
+bifrost agent list --provider feishu-main --status active --status-only --json
+bifrost agent list --provider feishu-main --runner codex --search feat --limit 10 --offset 0 --json
+bifrost agent list --provider feishu-main --full --json                    # Include full prompt/summary on demand
 bifrost agent status <task_id> --json
 bifrost agent logs <task_id> --json
 bifrost agent guide "Add a repro unit test first" --task <task_id> --json

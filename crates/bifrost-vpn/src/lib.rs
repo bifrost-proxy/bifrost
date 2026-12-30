@@ -178,7 +178,7 @@ pub struct Settings {
     listen_udp: Vec<u16>,
 }
 
-#[derive(Args, Default)]
+#[derive(Args, Default, Clone)]
 pub struct Options {
     /// Service types to discover on this network
     #[arg(long,value_delimiter=',',default_value="http:tcp,https:tcp,sill:tcp,ssh:tcp",value_parser=directory::validate_type)]
@@ -210,6 +210,23 @@ impl Options {
     }
 }
 
+fn data_plane_workers() -> usize {
+    std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 8))
+}
+
+fn runtime_for(cmd: &Command) -> io::Result<tokio::runtime::Runtime> {
+    if matches!(cmd, Command::Connect { .. } | Command::Manage) {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(data_plane_workers())
+            .enable_all()
+            .build()
+    } else {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+    }
+}
+
 pub fn run(cmd: Command, root: PathBuf) -> io::Result<()> {
     run_scoped(cmd, root, false)
 }
@@ -231,9 +248,7 @@ pub fn run_scoped(cmd: Command, root: PathBuf, system: bool) -> io::Result<()> {
     } else {
         root
     };
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let rt = runtime_for(&cmd)?;
     let output = rt.block_on(execute(cmd, &root.join("vpn")))?;
     if !output.is_empty() {
         println!("{output}")
@@ -375,5 +390,19 @@ async fn execute_inner(cmd: Command, dir: &Path) -> io::Result<String> {
             control::manager::cli(cmd, dir).await
         }
         other => control::request(dir, other).await,
+    }
+}
+
+#[cfg(test)]
+mod runtime_tests {
+    use super::*;
+
+    #[test]
+    fn runtime_selection_uses_multithread_only_for_data_plane_commands() {
+        assert!((2..=8).contains(&data_plane_workers()));
+        let cli_rt = runtime_for(&Command::Status).unwrap();
+        assert_eq!(cli_rt.metrics().num_workers(), 1);
+        let manage_rt = runtime_for(&Command::Manage).unwrap();
+        assert_eq!(manage_rt.metrics().num_workers(), data_plane_workers());
     }
 }

@@ -181,79 +181,242 @@ pub(crate) fn handle_agent_spawn(host: &str, port: u16, args: SpawnCommandArgs) 
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn handle_agent_list(
-    host: &str,
-    port: u16,
-    provider: Option<String>,
-    parent_session: Option<String>,
-    status: Option<String>,
-    include_archived: bool,
-    limit: Option<usize>,
-    raw_json: bool,
-) -> Result<()> {
-    let mut query = Vec::new();
-    if let Some(p) = provider.as_deref() {
+#[derive(Debug, Default)]
+pub(crate) struct AgentListArgs {
+    pub provider: Option<String>,
+    pub parent_session: Option<String>,
+    pub status: Option<String>,
+    pub runner: Option<String>,
+    pub search: Option<String>,
+    pub include_archived: bool,
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+    pub view: Option<String>,
+    pub full: bool,
+    pub status_only: bool,
+    pub raw_json: bool,
+}
+
+fn resolve_agent_list_view(args: &AgentListArgs) -> Result<&'static str> {
+    if args.full && args.status_only {
+        return Err(BifrostError::Config(
+            "--full and --status-only are mutually exclusive; specify at most one".to_string(),
+        ));
+    }
+    if let Some(view) = args.view.as_deref() {
+        if args.full || args.status_only {
+            return Err(BifrostError::Config(
+                "--view cannot be combined with --full or --status-only".to_string(),
+            ));
+        }
+        return match view.trim().to_ascii_lowercase().as_str() {
+            "compact" => Ok("compact"),
+            "full" => Ok("full"),
+            "status" => Ok("status"),
+            other => Err(BifrostError::Config(format!(
+                "invalid --view '{other}'; expected compact, full, or status"
+            ))),
+        };
+    }
+    if args.full {
+        Ok("full")
+    } else if args.status_only {
+        Ok("status")
+    } else {
+        Ok("compact")
+    }
+}
+
+fn build_agent_list_path(args: &AgentListArgs) -> Result<(String, &'static str)> {
+    let view = resolve_agent_list_view(args)?;
+    let mut query = vec![format!("view={view}")];
+    if let Some(p) = args
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
         query.push(format!("provider_id={}", urlencoding::encode(p)));
     }
-    if let Some(parent) = parent_session.as_deref() {
+    if let Some(parent) = args
+        .parent_session
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
         query.push(format!(
             "parent_session_key={}",
             urlencoding::encode(parent)
         ));
     }
-    if let Some(st) = status.as_deref() {
+    if let Some(st) = args
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
         query.push(format!("status={}", urlencoding::encode(st)));
     }
-    if include_archived {
+    if let Some(runner) = args
+        .runner
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        query.push(format!("runner={}", urlencoding::encode(runner)));
+    }
+    if let Some(search) = args
+        .search
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        query.push(format!("search={}", urlencoding::encode(search)));
+    }
+    if args.include_archived {
         query.push("include_archived=true".to_string());
     }
-    if let Some(n) = limit {
+    if let Some(n) = args.limit {
         query.push(format!("limit={n}"));
     }
-    let suffix = if query.is_empty() {
-        "/tasks".to_string()
+    if let Some(off) = args.offset {
+        query.push(format!("offset={off}"));
+    }
+    Ok((format!("/tasks?{}", query.join("&")), view))
+}
+
+fn format_counts_summary(value: &Value) -> Option<String> {
+    let counts = value["countsByStatus"].as_object()?;
+    if counts.is_empty() {
+        return None;
+    }
+    let parts: Vec<String> = counts
+        .iter()
+        .map(|(status, count)| format!("{status}={}", count.as_u64().unwrap_or(0)))
+        .collect();
+    Some(parts.join(", "))
+}
+
+fn format_agent_list_text(value: &Value, view: &str) -> String {
+    let mut lines = Vec::new();
+    let tasks = value["tasks"].as_array().cloned().unwrap_or_default();
+    let total = value["total"].as_u64().unwrap_or(tasks.len() as u64) as usize;
+    let offset = value["offset"].as_u64().unwrap_or(0) as usize;
+    let returned = value["returned"].as_u64().unwrap_or(tasks.len() as u64) as usize;
+    let has_more = value["hasMore"].as_bool().unwrap_or(false);
+    let counts_summary = format_counts_summary(value);
+
+    if view == "status" {
+        match counts_summary.as_deref() {
+            Some(summary) => lines.push(format!("Summary: total={total} ({summary})")),
+            None => lines.push(format!("Summary: total={total}")),
+        }
+        if tasks.is_empty() {
+            if total > 0 && offset >= total {
+                lines.push(format!(
+                    "No managed worker tasks on this page (offset={offset}, total={total})."
+                ));
+            } else {
+                lines.push("No managed worker tasks found.".to_string());
+            }
+            return lines.join("\n");
+        }
+        lines.push(format!(
+            "{:<16} {:<12} {:<14} {}",
+            "TASK_ID", "STATUS", "RUNNER", "NAME"
+        ));
+        lines.push("─".repeat(72));
+        for task in &tasks {
+            let task_id = task["taskId"].as_str().unwrap_or("-");
+            let st = task["status"].as_str().unwrap_or("-");
+            let runner = task["runnerId"].as_str().unwrap_or("-");
+            let name = task["name"].as_str().unwrap_or("-");
+            lines.push(format!(
+                "{:<16} {:<12} {:<14} {}",
+                task_id, st, runner, name
+            ));
+        }
     } else {
-        format!("/tasks?{}", query.join("&"))
-    };
+        if tasks.is_empty() {
+            if total > 0 && offset >= total {
+                lines.push(format!(
+                    "No managed worker tasks on this page (offset={offset}, total={total})."
+                ));
+            } else {
+                lines.push("No managed worker tasks found.".to_string());
+            }
+            return lines.join("\n");
+        }
+        lines.push(format!(
+            "{:<16} {:<12} {:<14} {:<14} {}",
+            "TASK_ID", "STATUS", "PROVIDER", "RUNNER", "NAME / TARGET"
+        ));
+        lines.push("─".repeat(80));
+        for task in &tasks {
+            let task_id = task["taskId"].as_str().unwrap_or("-");
+            let st = task["status"].as_str().unwrap_or("-");
+            let pid = task["providerId"].as_str().unwrap_or("-");
+            let runner = task["runnerId"].as_str().unwrap_or("-");
+            let name = task["name"].as_str().unwrap_or("-");
+            let extra = task["deviceName"]
+                .as_str()
+                .map(|d| format!(" [device:{d}]"))
+                .or_else(|| {
+                    task["worktreeBranch"]
+                        .as_str()
+                        .map(|b| format!(" [branch:{b}]"))
+                })
+                .unwrap_or_default();
+            lines.push(format!(
+                "{:<16} {:<12} {:<14} {:<14} {}{}",
+                task_id, st, pid, runner, name, extra
+            ));
+            if view == "full" {
+                if let Some(prompt) = task["prompt"].as_str().filter(|v| !v.trim().is_empty()) {
+                    lines.push(format!("  prompt: {}", prompt.trim()));
+                }
+                if let Some(summary) = task["summary"].as_str().filter(|v| !v.trim().is_empty()) {
+                    lines.push(format!("  summary: {}", summary.trim()));
+                }
+            }
+        }
+    }
+
+    if has_more || offset > 0 || total > returned || counts_summary.is_some() {
+        let start = if returned == 0 { 0 } else { offset + 1 };
+        let end = offset + returned;
+        let mut footer = format!("Showing {start}-{end} of {total} tasks");
+        if let Some(summary) = counts_summary.as_deref() {
+            if view != "status" {
+                footer.push_str(&format!(" ({summary})"));
+            }
+        }
+        if has_more {
+            let next_offset = offset + returned;
+            if let Some(limit) = value["limit"].as_u64() {
+                footer.push_str(&format!(
+                    " | next page: --offset {next_offset} --limit {limit}"
+                ));
+            } else {
+                footer.push_str(&format!(" | next page: --offset {next_offset}"));
+            }
+        }
+        lines.push(footer);
+    }
+
+    lines.join("\n")
+}
+
+pub(crate) fn handle_agent_list(host: &str, port: u16, args: AgentListArgs) -> Result<()> {
+    let (suffix, view) = build_agent_list_path(&args)?;
     let value = http_get_json(&manager_url(host, port, &suffix), "list managed workers")?;
-    if raw_json {
+    if args.raw_json {
         print_json(&value);
         return Ok(());
     }
-    let tasks = value["tasks"].as_array().cloned().unwrap_or_default();
-    if tasks.is_empty() {
-        println!("{}", "No managed worker tasks found.".dimmed());
-        return Ok(());
-    }
-    println!(
-        "{:<16} {:<12} {:<14} {:<14} {}",
-        "TASK_ID".bold(),
-        "STATUS".bold(),
-        "PROVIDER".bold(),
-        "RUNNER".bold(),
-        "NAME / TARGET".bold()
-    );
-    println!("{}", "─".repeat(80));
-    for task in tasks {
-        let task_id = task["taskId"].as_str().unwrap_or("-");
-        let st = task["status"].as_str().unwrap_or("-");
-        let pid = task["providerId"].as_str().unwrap_or("-");
-        let runner = task["runnerId"].as_str().unwrap_or("-");
-        let name = task["name"].as_str().unwrap_or("-");
-        let extra = task["deviceName"]
-            .as_str()
-            .map(|d| format!(" [device:{d}]"))
-            .or_else(|| {
-                task["worktreeBranch"]
-                    .as_str()
-                    .map(|b| format!(" [branch:{b}]"))
-            })
-            .unwrap_or_default();
-        println!(
-            "{:<16} {:<12} {:<14} {:<14} {}{}",
-            task_id, st, pid, runner, name, extra
-        );
+    let rendered = format_agent_list_text(&value, view);
+    for line in rendered.lines() {
+        println!("{line}");
     }
     Ok(())
 }
@@ -1361,16 +1524,32 @@ mod tests {
         handle_agent_list(
             "127.0.0.1",
             port,
-            Some("feishu-main".to_string()),
-            Some("feishu-main:ou_1".to_string()),
-            Some("running".to_string()),
-            true,
-            Some(10),
-            false,
+            AgentListArgs {
+                provider: Some("feishu-main".to_string()),
+                parent_session: Some("feishu-main:ou_1".to_string()),
+                status: Some("running".to_string()),
+                runner: Some("codex".to_string()),
+                search: Some("CLI".to_string()),
+                include_archived: true,
+                limit: Some(10),
+                offset: Some(0),
+                view: None,
+                full: false,
+                status_only: false,
+                raw_json: false,
+            },
         )
         .unwrap();
-        handle_agent_list("127.0.0.1", port, None, None, None, false, None, false).unwrap();
-        handle_agent_list("127.0.0.1", port, None, None, None, false, None, true).unwrap();
+        handle_agent_list("127.0.0.1", port, AgentListArgs::default()).unwrap();
+        handle_agent_list(
+            "127.0.0.1",
+            port,
+            AgentListArgs {
+                raw_json: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
 
         handle_agent_status("127.0.0.1", port, "wt_cli1", false).unwrap();
         handle_agent_status("127.0.0.1", port, "wt_cli1", true).unwrap();
@@ -1549,8 +1728,14 @@ mod tests {
                 provider: None,
                 parent_session: None,
                 status: None,
+                runner: None,
+                search: None,
                 include_archived: false,
                 limit: None,
+                offset: None,
+                view: None,
+                full: false,
+                status_only: false,
                 json: true,
             },
             AgentCommands::Status {
@@ -1858,5 +2043,309 @@ mod tests {
         )
         .unwrap();
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn agent_list_cli_parse_and_view_conflict_rules() {
+        use clap::Parser;
+
+        let parsed = crate::cli::Cli::try_parse_from([
+            "bifrost",
+            "agent",
+            "list",
+            "--provider",
+            "feishu-main",
+            "--status",
+            "active",
+            "--runner",
+            "Codex",
+            "--search",
+            "feat/list",
+            "--limit",
+            "10",
+            "--offset",
+            "5",
+            "--status-only",
+            "--json",
+        ])
+        .expect("parse valid agent list flags");
+
+        let Some(crate::cli::Commands::Agent {
+            action:
+                crate::cli::AgentCommands::List {
+                    provider,
+                    status,
+                    runner,
+                    search,
+                    limit,
+                    offset,
+                    view,
+                    full,
+                    status_only,
+                    json,
+                    ..
+                },
+        }) = parsed.command
+        else {
+            panic!("expected AgentCommands::List");
+        };
+        assert_eq!(provider.as_deref(), Some("feishu-main"));
+        assert_eq!(status.as_deref(), Some("active"));
+        assert_eq!(runner.as_deref(), Some("Codex"));
+        assert_eq!(search.as_deref(), Some("feat/list"));
+        assert_eq!(limit, Some(10));
+        assert_eq!(offset, Some(5));
+        assert_eq!(view, None);
+        assert!(!full);
+        assert!(status_only);
+        assert!(json);
+
+        // Mutually exclusive combinations must be rejected by clap
+        assert!(crate::cli::Cli::try_parse_from([
+            "bifrost",
+            "agent",
+            "list",
+            "--full",
+            "--status-only",
+        ])
+        .is_err());
+        assert!(crate::cli::Cli::try_parse_from([
+            "bifrost", "agent", "list", "--full", "--view", "compact",
+        ])
+        .is_err());
+        assert!(crate::cli::Cli::try_parse_from(
+            ["bifrost", "agent", "list", "--view", "invalid",]
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn agent_list_path_builder_and_text_renderer() {
+        let (default_path, default_view) =
+            build_agent_list_path(&AgentListArgs::default()).unwrap();
+        assert_eq!(default_view, "compact");
+        assert_eq!(default_path, "/tasks?view=compact");
+
+        let (full_path, full_view) = build_agent_list_path(&AgentListArgs {
+            provider: Some("feishu-main".to_string()),
+            status: Some("running,needs_input".to_string()),
+            runner: Some("codex".to_string()),
+            search: Some("飞书 任务".to_string()),
+            include_archived: true,
+            limit: Some(15),
+            offset: Some(30),
+            full: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(full_view, "full");
+        assert!(full_path.contains("view=full"));
+        assert!(full_path.contains("provider_id=feishu-main"));
+        assert!(full_path.contains("status=running%2Cneeds_input"));
+        assert!(full_path.contains("runner=codex"));
+        assert!(full_path.contains("search=%E9%A3%9E%E4%B9%A6%20%E4%BB%BB%E5%8A%A1"));
+        assert!(full_path.contains("include_archived=true"));
+        assert!(full_path.contains("limit=15"));
+        assert!(full_path.contains("offset=30"));
+
+        let (status_path, status_view) = build_agent_list_path(&AgentListArgs {
+            status_only: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(status_view, "status");
+        assert_eq!(status_path, "/tasks?view=status");
+
+        let (explicit_view_path, explicit_view) = build_agent_list_path(&AgentListArgs {
+            view: Some("status".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(explicit_view, "status");
+        assert_eq!(explicit_view_path, "/tasks?view=status");
+
+        // Programmatic conflict guards
+        assert!(build_agent_list_path(&AgentListArgs {
+            full: true,
+            status_only: true,
+            ..Default::default()
+        })
+        .is_err());
+        assert!(build_agent_list_path(&AgentListArgs {
+            full: true,
+            view: Some("compact".to_string()),
+            ..Default::default()
+        })
+        .is_err());
+        assert!(build_agent_list_path(&AgentListArgs {
+            view: Some("bogus".to_string()),
+            ..Default::default()
+        })
+        .is_err());
+
+        // Render compact, status, full, and empty-offset outputs
+        let sample_payload = json!({
+            "view": "compact",
+            "total": 5,
+            "returned": 2,
+            "offset": 0,
+            "limit": 2,
+            "hasMore": true,
+            "countsByStatus": { "completed": 4, "running": 1 },
+            "tasks": [
+                {
+                    "taskId": "wt_1",
+                    "status": "running",
+                    "providerId": "feishu-main",
+                    "runnerId": "Codex",
+                    "name": "Fix resume",
+                    "worktreeBranch": "feat/resume",
+                    "prompt": "Full prompt text",
+                    "summary": "Full summary text"
+                },
+                {
+                    "taskId": "wt_2",
+                    "status": "completed",
+                    "providerId": "feishu-main",
+                    "runnerId": "Claude",
+                    "name": "Slim list",
+                    "deviceName": "sg-node"
+                }
+            ]
+        });
+
+        let compact_text = format_agent_list_text(&sample_payload, "compact");
+        assert!(compact_text.contains("wt_1"));
+        assert!(compact_text.contains("[branch:feat/resume]"));
+        assert!(compact_text.contains("[device:sg-node]"));
+        assert!(compact_text.contains("Showing 1-2 of 5 tasks (completed=4, running=1)"));
+        assert!(compact_text.contains("--offset 2 --limit 2"));
+        assert!(!compact_text.contains("Full prompt text"));
+
+        let full_text = format_agent_list_text(&sample_payload, "full");
+        assert!(full_text.contains("prompt: Full prompt text"));
+        assert!(full_text.contains("summary: Full summary text"));
+
+        let status_text = format_agent_list_text(&sample_payload, "status");
+        assert!(status_text.contains("Summary: total=5 (completed=4, running=1)"));
+        assert!(status_text.contains("wt_1"));
+        assert!(!status_text.contains("PROVIDER"));
+
+        let out_of_range = json!({
+            "total": 5,
+            "returned": 0,
+            "offset": 10,
+            "limit": 2,
+            "hasMore": false,
+            "countsByStatus": { "completed": 5 },
+            "tasks": []
+        });
+        assert!(format_agent_list_text(&out_of_range, "compact")
+            .contains("No managed worker tasks on this page (offset=10, total=5)."));
+        assert!(format_agent_list_text(&out_of_range, "status")
+            .contains("No managed worker tasks on this page (offset=10, total=5)."));
+
+        let empty_payload = json!({
+            "total": 0,
+            "returned": 0,
+            "offset": 0,
+            "hasMore": false,
+            "countsByStatus": {},
+            "tasks": []
+        });
+        assert!(format_agent_list_text(&empty_payload, "status").contains("Summary: total=0"));
+        assert!(format_agent_list_text(&empty_payload, "status")
+            .contains("No managed worker tasks found."));
+        assert_eq!(
+            format_agent_list_text(&empty_payload, "compact"),
+            "No managed worker tasks found."
+        );
+
+        let more_no_limit = json!({
+            "total": 3,
+            "returned": 1,
+            "offset": 0,
+            "hasMore": true,
+            "countsByStatus": { "running": 3 },
+            "tasks": [{
+                "taskId": "wt_9",
+                "status": "running",
+                "providerId": "feishu-main",
+                "runnerId": "Codex",
+                "name": "One"
+            }]
+        });
+        assert!(format_agent_list_text(&more_no_limit, "compact").contains("next page: --offset 1"));
+    }
+
+    #[test]
+    fn agent_list_http_sends_compact_view_by_default_and_supports_overrides() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind capture server");
+        let port = listener.local_addr().unwrap().port();
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured_srv = std::sync::Arc::clone(&captured);
+
+        let handle = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("").to_string();
+                captured_srv.lock().unwrap().push(first_line);
+                let body = json!({
+                    "view": "compact",
+                    "total": 0,
+                    "returned": 0,
+                    "offset": 0,
+                    "limit": null,
+                    "hasMore": false,
+                    "countsByStatus": {},
+                    "tasks": []
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        handle_agent_list("127.0.0.1", port, AgentListArgs::default()).unwrap();
+        handle_agent_list(
+            "127.0.0.1",
+            port,
+            AgentListArgs {
+                status: Some("active".to_string()),
+                status_only: true,
+                raw_json: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        handle_agent_list(
+            "127.0.0.1",
+            port,
+            AgentListArgs {
+                full: true,
+                limit: Some(5),
+                offset: Some(10),
+                raw_json: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        handle.join().unwrap();
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        assert!(reqs[0].contains("/manager/tasks?view=compact "));
+        assert!(reqs[1].contains("/manager/tasks?view=status&status=active "));
+        assert!(reqs[2].contains("/manager/tasks?view=full&limit=5&offset=10 "));
     }
 }

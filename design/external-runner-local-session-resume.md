@@ -45,8 +45,8 @@ session，后续记录只是嵌套历史。Bifrost 发现本地 session 时必�
 `traex resume <id>` 可以按 Traex thread 索引恢复，但 Bifrost `/resume <id>` 会在启动 Runner
 前误报未找到。
 
-兼容处理严格限定为 Traex resume：Traex `thread/start`、Codex start/resume 以及
-`thread/fork` 均保持原参数和响应语义。
+Codex 与 Traex 恢复会话时都使用 `excludeTurns`。旧版拒绝此参数时，移除参数后仅重试一次。
+若 Codex 在这次重试中报告写锁冲突，仍可创建分支。启动新会话或分支时省略该参数。
 
 ## 用户目标验证清单
 
@@ -69,7 +69,7 @@ session，后续记录只是嵌套历史。Bifrost 发现本地 session 时必�
 - 不清除当前 Bifrost 可见聊天历史、模型/effort/fast override 或工作目录。
 - 不修改、清理或重建 Traex thread-store、rollout 与 session 文件。
 - 不把恢复 rollout 中后续嵌套 `session_meta` 误识别为该文件的主 session。
-- Codex resume 仍返回完整 turns；Traex start、fork 与 checkpoint fork 不添加
+- Codex 和 Traex resume 默认省略历史 turns。start、fork 与 checkpoint fork 不添加
   `excludeTurns`。
 
 ### 必须真实验证
@@ -78,8 +78,8 @@ session，后续记录只是嵌套历史。Bifrost 发现本地 session 时必�
 - 通过真实 Chat Gateway `/chat` 或 `/chat/stream` 验证列表和 pick 不执行 mock runner。
 - pick 后发送普通消息，断言 mock Codex/Traex/Claude Code 收到对应 resume 参数。
 - 对真实本机会话只做只读 smoke：确认能列出且不修改 provider session 文件。
-- 用 app-server mock 断言 Traex resume 请求包含 `excludeTurns: true`，成功响应后继续发送
-  `turn/start`；同时断言 Traex start 和 Codex resume 不包含该字段。
+- 用 app-server mock 断言 Codex 和 Traex resume 请求包含 `excludeTurns: true`，成功响应后继续发送
+  `turn/start`；同时断言 start 和 fork 不包含该字段。
 - 在正式数据的隔离副本中，用已知会触发 legacy history 唯一键冲突的 Traex session
   验证 resume 可以进入下一轮；测试不得写入正式 provider home。
 
@@ -145,6 +145,6 @@ flowchart LR
   Chat Gateway 验证 list → pick → next turn resume；app-server mock 验证 Traex resume 的
   `excludeTurns` 参数及后续 `turn/start`。
 - human tests：`human_tests/local-session-resume.md` 逐条执行隔离链路及真实本机只读 smoke。
-- 回归矩阵：Traex resume 添加 `excludeTurns: true`；Traex start、Codex resume 和 fork
+- 回归矩阵：Codex 和 Traex resume 添加 `excludeTurns: true`，两者的 start 和 fork
   均不添加；坏 legacy session 的隔离副本可继续且正式文件哈希不变。
 - Rust 生产代码变更后执行 `make coverage-changed`，远端执行 workspace coverage gate。

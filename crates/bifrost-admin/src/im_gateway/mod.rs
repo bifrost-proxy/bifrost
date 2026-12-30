@@ -48,9 +48,9 @@ pub use manager_schedule_types::{
     MAX_PREFLIGHT_CHECK_TIMEOUT_MS,
 };
 pub use manager_store::{
-    ImManagerStore, ManagerTask, ManagerTaskEvent, ManagerTaskFilter, ManagerTaskRole,
-    ManagerTaskStatus, ManagerWorkerAnchor, PendingManagerFollowUps, PendingWorkerQuestion,
-    MAX_MANAGER_DISPATCH_DEPTH, WORKER_SESSION_KEY_PREFIX,
+    ImManagerStore, ManagerTask, ManagerTaskEvent, ManagerTaskFilter, ManagerTaskPage,
+    ManagerTaskRole, ManagerTaskStatus, ManagerWorkerAnchor, PendingManagerFollowUps,
+    PendingWorkerQuestion, MAX_MANAGER_DISPATCH_DEPTH, WORKER_SESSION_KEY_PREFIX,
 };
 pub use manager_workspace::{
     ensure_manager_workspace, inspect_manager_workspace, manager_worktrees_root,

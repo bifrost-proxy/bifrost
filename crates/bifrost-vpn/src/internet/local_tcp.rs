@@ -9,6 +9,7 @@ pub(super) struct Pool {
     mtu: u16,
     entries: HashMap<(SocketAddr, SocketAddr), Packets>,
     tasks: JoinSet<()>,
+    bufs: crate::tunnel::pool::BufPool,
 }
 
 impl Default for Pool {
@@ -23,6 +24,7 @@ impl Pool {
             mtu,
             entries: HashMap::new(),
             tasks: JoinSet::new(),
+            bufs: crate::tunnel::pool::BufPool::default(),
         }
     }
     pub(super) fn forward(
@@ -39,7 +41,9 @@ impl Pool {
             // netstack would allocate a duplicate listener for this tuple.
             if !syn {
                 if let Ok(slot) = tx.try_reserve() {
-                    slot.send(packet.to_vec());
+                    let mut buf = self.bufs.take();
+                    buf.extend_from_slice(packet);
+                    slot.send(buf);
                 } else {
                     plane.tcp_full.fetch_add(1, Relaxed);
                 }
