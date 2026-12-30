@@ -240,7 +240,7 @@ fn checksum(bytes: &[u8]) -> u16 {
 
 struct Online {
     generation: u64,
-    account: Account,
+    account: Arc<Account>,
     sender: mpsc::Sender<Forwarded>,
 }
 
@@ -291,7 +291,7 @@ struct State {
 
 enum ForwardOrigin {
     Wireguard {
-        source: Account,
+        source: Arc<Account>,
         source_ip: Ipv4Addr,
         source_generation: u64,
         target_generation: u64,
@@ -696,7 +696,7 @@ impl Network {
             ip,
             Online {
                 generation,
-                account: account.clone(),
+                account: Arc::new(account.clone()),
                 sender,
             },
         );
@@ -1125,22 +1125,24 @@ impl Network {
         };
         let from_generation = from.generation;
         let to_generation = to.generation;
-        let dest_id = to.account.id.clone();
+        let target = to.account.clone();
+        let dest_id = &target.id;
         if policies
             .devices
-            .target("wireguard", &dest_id)
+            .target("wireguard", dest_id)
             .as_deref()
             .is_none_or(|target| target == "deny")
         {
             return reject();
         }
         let sender = to.sender.clone();
+        let registered = from.account.clone();
         let echo = t.proto == 1;
         let reply = echo && packet[20] == 0;
         let permitted = if echo {
-            policy.full_access(&source.id, &dest_id)
+            policy.full_access(&source.id, dest_id)
         } else {
-            policy.allows(&source.id, &dest_id, t.proto, t.dport)
+            policy.allows(&source.id, dest_id, t.proto, t.dport)
         };
         let valid = |f: &Flow, a, b| {
             f.policy_revision == policy.revision
@@ -1215,7 +1217,7 @@ impl Network {
         } else if existing_forward {
             state.flows.get(&t).map(|f| f.ha)
         } else {
-            self.mint_flow(&source.id, t.src, &dest_id, t.dst)
+            self.mint_flow(&source.id, t.src, dest_id, t.dst)
         };
         let Some(ha) = ha else {
             return ConsumeOutcome::Consumed;
@@ -1234,7 +1236,7 @@ impl Network {
             ha,
             bytes,
             origin: ForwardOrigin::Wireguard {
-                source: source.clone(),
+                source: registered,
                 source_ip: t.src,
                 source_generation: from_generation,
                 target_generation: to_generation,
@@ -1380,9 +1382,7 @@ impl Network {
                     return None;
                 }
                 if self.dynamic {
-                    let from = policies.devices.private_identity("wireguard", source)?;
-                    let to = policies.devices.private_identity("wireguard", dest)?;
-                    self.with_identity(policies, packet.policy_revision, &from, Some(&to), action)
+                    policies.with_wireguard_delivery(packet.policy_revision, source, dest, action)
                 } else {
                     self.with_policy(policies, packet.policy_revision, || {
                         if source.is_revoked() || dest.is_revoked() {

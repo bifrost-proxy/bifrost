@@ -175,7 +175,7 @@ impl Exit {
         // Meter successful upstream writes and reads, including any replayed prefix.
         let mut up = meter.stream(up);
         up.write_all(&prefix).await?;
-        tokio::io::copy_bidirectional(&mut stream, &mut up).await?;
+        tokio::io::copy_bidirectional_with_sizes(&mut stream, &mut up, 32768, 32768).await?;
         Ok(())
     }
     pub(super) async fn udp(

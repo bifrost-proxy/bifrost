@@ -1,5 +1,6 @@
 //! One adapter, two independent data paths. WireGuard retries must not stall HY2.
 mod dispatch;
+mod local_tcp;
 pub(crate) mod sync;
 use super::*;
 use bifrost_proxy::vpn_egress::{Client, Uplink};
@@ -196,11 +197,15 @@ async fn forward(
         .mtu(MTU as usize)
         .build()?;
     let (mut feed, frames) = stack.split();
-    let mut runner = runner.unwrap();
+    // Keep the TCP engine independently runnable when the adapter or
+    // protocol dispatch is busy. Dropping the set aborts it on reconnect.
+    let mut engine = JoinSet::new();
+    engine.spawn(runner.unwrap());
     let mut tcp = tcp.unwrap();
     let (mut udp_rx, udp_tx) = udp.unwrap().split();
     let (out, mut incoming) = mpsc::channel(256);
-    let mut tasks = JoinSet::new();
+    let mut streams = JoinSet::new();
+    let mut datagrams = JoinSet::new();
     let mut flows = HashMap::<(SocketAddr, SocketAddr), mpsc::Sender<Vec<u8>>>::new();
     // Never await a channel write inside the dispatch branches. The same
     // task drives the consumers that free its capacity. Keep each pump pinned
@@ -214,7 +219,9 @@ async fn forward(
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
             if packet[0] >> 4 == 4 && packet.get(16..19) == Some(&[10, 77, 0]) {
-                if private.try_send(packet.to_vec()).is_err() {
+                if let Ok(slot) = private.try_reserve() {
+                    slot.send(packet.to_vec());
+                } else {
                     plane.private_full.fetch_add(1, Relaxed);
                 }
             } else if matches!(packet[0] >> 4, 4 | 6) {
@@ -236,33 +243,34 @@ async fn forward(
     let mut clean = tokio::time::interval(Duration::from_secs(5));
     loop {
         tokio::select! {
-            r=&mut runner=>return r,
+            Some(r)=engine.join_next()=>return r?,
             r=&mut ingress=>return r,
             r=&mut egress=>return r,
             r=&mut replies=>return r,
             Some((io,src,dst))=tcp.next()=>{
                 if !public(dst.ip()){continue}
-                if tasks.len()<1024{
+                if streams.len()<1024{
                     plane.tcp_admitted.fetch_add(1,Relaxed);
                     let exit=exit.clone();
                     let meter=flows::Meter::start(src,dst,"TCP",exit.protocol);
-                    tasks.spawn(async move{exit.tcp(io,dst,&meter).await});
+                    streams.spawn(async move{exit.tcp(local_tcp::LocalTcp(io),dst,&meter).await});
                 }else{plane.flow_limit.fetch_add(1,Relaxed);}
             }
             Some((data,src,dst))=udp_rx.next()=>{
                 if !public(dst.ip()){continue}
                 let key=(src,dst);
                 if flows.get(&key).is_none_or(|tx|tx.is_closed()) {
-                    if tasks.len()>=1024||flows.len()>=2048{plane.flow_limit.fetch_add(1,Relaxed);continue}
+                    if datagrams.len()>=1024||flows.len()>=2048{plane.flow_limit.fetch_add(1,Relaxed);continue}
                     let (tx,rx)=mpsc::channel(32);
                     let meter=flows::Meter::start(src,dst,"UDP",exit.protocol);
-                    tasks.spawn(relay(exit.clone(),src,dst,rx,out.clone(),meter));
+                    datagrams.spawn(relay(exit.clone(),src,dst,rx,out.clone(),meter));
                     flows.insert(key,tx);
                 }
                 if flows[&key].try_send(data).is_err(){plane.udp_full.fetch_add(1,Relaxed);}
             }
             _=clean.tick()=>flows.retain(|_,tx| !tx.is_closed()),
-            Some(result)=tasks.join_next()=>if !matches!(result,Ok(Ok(()))){plane.relay_errors.fetch_add(1,Relaxed);}
+            Some(result)=streams.join_next()=>if !matches!(result,Ok(Ok(()))){plane.relay_errors.fetch_add(1,Relaxed);},
+            Some(result)=datagrams.join_next()=>if !matches!(result,Ok(Ok(()))){plane.relay_errors.fetch_add(1,Relaxed);}
         }
     }
 }
