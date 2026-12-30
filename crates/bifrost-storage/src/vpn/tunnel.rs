@@ -123,6 +123,49 @@ prefer_ipv4_direct=false",
     }
 
     #[tokio::test]
+    async fn same_timestamp_and_length_edits_survive_poll_and_save() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cm = crate::ConfigManager::new(tmp.path().to_owned()).unwrap();
+        let initial = cm.vpn_tunnel().await;
+        let next = TunnelTuning {
+            udp_max_flows: 256,
+            ..initial
+        };
+        assert!(cm.replace_vpn_tunnel(initial, next).await.unwrap());
+        let path = tmp.path().join("config.toml");
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let modified = path.metadata().unwrap().modified().unwrap();
+        let edit = |value: &str| {
+            let text = raw.replace("udp_max_flows = 256", &format!("udp_max_flows = {value}"));
+            assert_ne!(raw, text);
+            assert_eq!(raw.len(), text.len());
+            std::fs::write(&path, text).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+            assert_eq!(path.metadata().unwrap().modified().unwrap(), modified);
+        };
+        for value in ["512", "bad"] {
+            edit(value);
+            // Poll the same bytes again, including the suppressed invalid edit.
+            for _ in 0..2 {
+                cm.expire_disk_tuning_poll_for_test();
+                assert_eq!(cm.vpn_tunnel().await.udp_max_flows, 512);
+            }
+        }
+        edit("768");
+        cm.update_config(|c| c.server.timeout_secs = 45)
+            .await
+            .unwrap();
+        assert_eq!(cm.try_vpn_tunnel().udp_max_flows, 768);
+        let reopened = crate::ConfigManager::new(tmp.path().to_owned()).unwrap();
+        assert_eq!(reopened.vpn_tunnel().await.udp_max_flows, 768);
+    }
+
+    #[tokio::test]
     async fn tunnel_tuning_is_atomic_persistent_and_hot_reloads_from_disk() {
         let tmp = tempfile::tempdir().unwrap();
         let open = || crate::ConfigManager::new(tmp.path().to_owned()).unwrap();

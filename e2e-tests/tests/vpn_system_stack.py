@@ -41,6 +41,7 @@ def exercise(strict):
         port = free_port()
         server = dict(type="trojan", listen=HOST, listen_port=port, users=[user], tls=tls)
         rules = [dict(ip_cidr=TARGET + "/32", action="route", outbound="direct", override_address=HOST)]
+        rules.append(dict(action="reject"))
         path = root / "server.json"
         path.write_text(json.dumps(dict(inbounds=[server], route=dict(rules=rules),
                                         outbounds=[dict(type="direct", tag="direct")])))
@@ -65,6 +66,15 @@ def exercise(strict):
                     raise AssertionError("missing session")
                 if strict and sys.platform == "linux":
                     assert "tun" in subprocess.check_output(["ip", "-6", "route", "get", "2001:db8::1"], text=True)
+                if strict and sys.platform == "darwin":
+                    interface = json.loads(run(root, 8888, "vpn", "status"))["interface"]
+                    assert interface.startswith("utun"), interface
+                    for dst in ("2001:db8::1", "9000::1"):
+                        route = subprocess.check_output(["/sbin/route", "-n", "get", "-inet6", dst], text=True)
+                        assert any(
+                            line.strip() == f"interface: {interface}" for line in route.splitlines()
+                        ), route
+                        print("PASS IPv6", dst, interface, flush=True)
                 with concurrent.futures.ThreadPoolExecutor(4) as pool:
                     list(pool.map(echo, range(12)))
                 print("PASS system 12 concurrent TCP transfers", flush=True)

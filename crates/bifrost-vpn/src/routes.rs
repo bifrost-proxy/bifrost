@@ -3,6 +3,7 @@ use super::*;
 mod strict;
 use socket2::Socket;
 use std::{
+    env::consts::OS,
     net::{IpAddr, SocketAddr},
     process::Command as Process,
 };
@@ -61,11 +62,23 @@ pub fn pin_udp(s: &std::net::UdpSocket, index: u32) -> io::Result<()> {
 }
 const NETWORKS: [&str; 4] = ["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"];
 pub(crate) fn change(dev: &str, net: &str, add: bool) -> io::Result<()> {
-    let (program, args) = command(std::env::consts::OS, dev, net, add);
-    if !Process::new(program).args(args).output()?.status.success() {
+    let (program, args) = command(OS, dev, net, add);
+    run_route(Process::new(program).args(args), OS, dev, net, add)
+}
+
+fn run_route(cmd: &mut Process, os: &str, dev: &str, net: &str, add: bool) -> io::Result<()> {
+    let output = cmd.output()?;
+    // Darwin route(8) can exit zero after a routing socket write error.
+    if !output.status.success() || (os == "macos" && !output.stderr.is_empty()) {
         let action = if add { "add" } else { "delete" };
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
         return Err(io::Error::other(format!(
-            "Cannot {action} route {net} on {dev}"
+            "Cannot {action} route {net} on {dev} ({})",
+            if diagnostic.is_empty() {
+                output.status.to_string()
+            } else {
+                diagnostic.trim().to_owned()
+            }
         )));
     }
     Ok(())
@@ -217,6 +230,37 @@ mod tests {
             assert_eq!(source, sender.local_addr().unwrap());
             assert_eq!(&buf[..size], b"pinned");
         }
+    }
+
+    #[test]
+    fn route_spawn_failure_is_propagated_without_running_a_command() {
+        // An embedded NUL fails process creation before the routing tool starts.
+        let error = change("invalid\0tun", "::/1", true).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn darwin_route_socket_error_overrides_zero_exit_status() {
+        let run = |script: &str, os: &str, add| {
+            run_route(
+                Process::new("/bin/sh").args(["-c", script]),
+                os,
+                "utun8",
+                "::/1",
+                add,
+            )
+        };
+        let warning = "echo 'route: writing to routing socket: Network is unreachable' >&2";
+        let error = run(warning, "macos", true).unwrap_err().to_string();
+        assert!(error.contains("add route ::/1 on utun8") && error.contains("unreachable"));
+        assert!(run("exit 1", "macos", false)
+            .unwrap_err()
+            .to_string()
+            .contains("delete route"));
+        run("exit 0", "macos", true).unwrap();
+        run(warning, "linux", true).unwrap();
+        assert!(run("exit 1", "linux", true).is_err());
     }
 
     #[test]

@@ -52,6 +52,14 @@ pub async fn adapter(
 ) -> io::Result<(tun_rs::AsyncDevice, String, Option<routes::Routes>)> {
     adapter_for(ip, false, None, mtu, true).await
 }
+// Darwin requires an address of the same family for -interface routes.
+// Keep this address out of the packet policy so missing-family traffic still drops.
+fn interface_v6(a: &policy::adapters::Adapter, darwin: bool) -> Option<ipnet::Ipv6Net> {
+    a.v6.or_else(|| {
+        (darwin && a.strict).then(|| std::net::Ipv6Addr::new(0xfd77, 0xbf, 0, 0, 0, 0, 0, 2).into())
+    })
+}
+
 pub async fn adapter_for<D: Device>(
     ip: Ipv4Addr,
     public: bool,
@@ -64,6 +72,7 @@ pub async fn adapter_for<D: Device>(
         D::check_private(ip)?;
     }
     let mtu = plan.map_or(default_mtu, |a| a.mtu);
+    let v6 = plan.and_then(|a| interface_v6(a, cfg!(target_os = "macos")));
     let mut builder = tun_rs::DeviceBuilder::new().mtu(mtu);
     if let Some(a) = plan {
         if let Some(name) = &a.name {
@@ -73,7 +82,7 @@ pub async fn adapter_for<D: Device>(
             builder = builder.name(name);
         }
         builder = builder.ipv4(a.v4.addr(), a.v4.prefix_len(), None);
-        if let Some(ip6) = a.v6 {
+        if let Some(ip6) = v6 {
             builder = builder.ipv6(ip6.addr(), ip6.prefix_len());
         }
     } else {
@@ -109,7 +118,7 @@ pub async fn adapter_for<D: Device>(
             && actual.contains(&ip.into())
             && plan.is_none_or(|a| {
                 actual.contains(&a.v4.addr().into())
-                    && a.v6.is_none_or(|v| actual.contains(&v.addr().into()))
+                    && v6.is_none_or(|v| actual.contains(&v.addr().into()))
             })
         {
             if separate && route.is_none() {
