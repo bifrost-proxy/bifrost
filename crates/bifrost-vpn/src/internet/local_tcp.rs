@@ -67,6 +67,8 @@ impl Pool {
         let output = output.assign();
         let mtu = self.mtu;
         self.tasks.spawn(async move {
+            let _active_tcp = exit.plane.enter_tcp();
+            meter.attach_plane(exit.plane.clone());
             let r = bifrost_proxy::vpn_egress::client_flow(rx, output, mtu, |io| {
                 exit.tcp_from(Some(src), io, dst, &meter)
             })

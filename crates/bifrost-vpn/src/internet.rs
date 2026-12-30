@@ -200,6 +200,8 @@ fn relay(
         last: last.clone(),
     };
     (sender, async move {
+        let _active_udp = exit.plane.enter_udp();
+        meter.attach_plane(exit.plane.clone());
         let (back, mut replies) = mpsc::channel(32);
         let worker = exit.udp_from(Some(src), dst, rx, back, &meter);
         let idle = Duration::from_secs(60);
@@ -282,6 +284,7 @@ async fn forward(
             if packet.is_empty() {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
+            plane.read_tun(n);
             if packet[0] >> 4 == 6 && adapter.is_some_and(|a| a.strict && a.v6.is_none()) {
                 continue;
             }
@@ -316,7 +319,7 @@ async fn forward(
     let egress = frames.try_for_each(|packet| async move {
         let start = Instant::now();
         dev.write(&packet).await?;
-        plane.written(start.elapsed());
+        plane.written_bytes(packet.len(), start.elapsed());
         if native && packet.capacity() <= 2 * mtu as usize {
             let _ = recycle.try_send(packet);
         }
@@ -337,6 +340,7 @@ async fn forward(
                 let key=(src,dst);
                 if flows.get(&key).is_none_or(|tx|tx.tx.is_closed()) {
                     if datagrams.len()>=1024||flows.len()>=2048{plane.flow_limit.fetch_add(1,Relaxed);continue}
+                    plane.udp_admitted.fetch_add(1,Relaxed);
                     let meter=flows::Meter::start(src,dst,"UDP",exit.protocol);
                     let (tx,worker)=relay(exit.clone(),src,dst,out.clone(),meter);
                     datagrams.spawn(worker);

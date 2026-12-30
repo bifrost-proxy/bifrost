@@ -16,6 +16,149 @@ export type Profile = {
   ip: string;
   settings: Selection | null;
 };
+export type NodeQuality = {
+  health_score: number;
+  status:
+    | "healthy"
+    | "degraded"
+    | "poor"
+    | "circuit_open"
+    | "half_open"
+    | "disabled"
+    | string;
+  ewma_rtt_ms: number | null;
+  jitter_ms: number | null;
+  last_rtt_ms: number | null;
+  loss_rate: number;
+  error_rate: number;
+  probe_attempts: number;
+  probe_failures: number;
+  probe_timeouts: number;
+  connect_attempts: number;
+  connect_errors: number;
+  connect_timeouts: number;
+  forward_attempts: number;
+  forward_errors: number;
+  consecutive_failures: number;
+  circuit_state: "closed" | "open" | "half_open" | string;
+  cooldown_remaining_ms: number;
+  trips: number;
+  last_updated: number | null;
+};
+export type OutboundItem = {
+  index: number;
+  type: string;
+  tag: string;
+  enabled: boolean;
+  members?: number[];
+  selected?: number;
+  selected_tag?: string;
+  selection_reason?: string;
+  last_switch?: number | null;
+  tolerance_ms?: number;
+  dwell_remaining_ms?: number;
+  latency_ms: number | null;
+  detour?: number | null;
+  quality?: NodeQuality;
+};
+export type RoutingDecision = {
+  timestamp: number;
+  group_index: number;
+  group_tag: string;
+  from_index: number;
+  from_tag: string;
+  to_index: number;
+  to_tag: string;
+  reason: string;
+  old_score: number;
+  new_score: number;
+};
+export type RoutingSummary = {
+  total_nodes: number;
+  healthy_nodes: number;
+  degraded_nodes: number;
+  poor_nodes: number;
+  circuit_open_nodes: number;
+  half_open_nodes: number;
+  disabled_nodes: number;
+  avg_health_score: number | null;
+  avg_rtt_ms: number | null;
+};
+export type BottleneckAlert = {
+  code: string;
+  severity: "warning" | "critical" | string;
+  count: number;
+};
+export type MetricsSample = {
+  timestamp: number;
+  tun_rx_bps: number;
+  tun_tx_bps: number;
+  tun_rx_pps: number;
+  tun_tx_pps: number;
+  drops_per_sec: number;
+  errors_per_sec: number;
+  active_flows: number;
+  tun_slow_writes_delta: number;
+  avg_node_rtt_ms: number | null;
+  avg_health_score: number | null;
+};
+export type ProtocolStat = {
+  protocol: string;
+  connections: number;
+  active: number;
+  errors: number;
+  tx_bytes: number;
+  rx_bytes: number;
+  avg_connect_ms: number | null;
+};
+export type VpnDiagnostics = {
+  timestamp: number;
+  state: string;
+  reconnects: number;
+  tun: {
+    rx_packets: number;
+    rx_bytes: number;
+    tx_packets: number;
+    tx_bytes: number;
+    rx_bps: number;
+    tx_bps: number;
+    rx_pps: number;
+    tx_pps: number;
+    slow_writes: number;
+    avg_write_us: number;
+    max_write_us: number;
+    tcp_drops: number;
+    udp_drops: number;
+    private_drops: number;
+  };
+  connections: {
+    active_tcp: number;
+    active_udp: number;
+    active_total: number;
+    tcp_admitted: number;
+    udp_admitted: number;
+    flow_limit_hits: number;
+    relay_errors: number;
+    max_tcp_flows: number;
+    max_udp_flows: number;
+  };
+  overload: {
+    level: "normal" | "elevated" | "overloaded" | string;
+    backpressure_drops: number;
+    flow_limit_hits: number;
+    relay_error_rate: number;
+    tun_slow_write_ratio: number;
+    tun_avg_write_us: number;
+    bottlenecks: BottleneckAlert[];
+  };
+  protocols: ProtocolStat[];
+  routing: {
+    summary: RoutingSummary | null;
+    outbounds: OutboundItem[];
+    decisions: RoutingDecision[];
+  };
+  time_series: MetricsSample[];
+};
 export type LivePolicy = {
   refresh: {
     loading: boolean;
@@ -32,16 +175,9 @@ export type LivePolicy = {
     update_interval: string | null;
     http_client: string | null;
   }[];
-  outbounds: {
-    index: number;
-    type: string;
-    tag: string;
-    enabled: boolean;
-    members?: number[];
-    selected?: number;
-    latency_ms: number | null;
-    detour?: number | null;
-  }[];
+  outbounds: OutboundItem[];
+  routing_decisions?: RoutingDecision[];
+  routing_summary?: RoutingSummary;
   rules: { index: number; action: string; enabled: boolean; locked: boolean }[];
 };
 export type ManagerState = {
@@ -54,6 +190,7 @@ export type ManagerState = {
   error: string | null;
   status: {
     policy?: LivePolicy;
+    diagnostics?: VpnDiagnostics;
     state: string;
     interface?: string;
     ip?: string;
@@ -136,4 +273,21 @@ export async function readProfile(file: File): Promise<string> {
     binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
   }
   return btoa(binary);
+}
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  if (bytes < 1024 * 1024 * 1024)
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
+}
+
+export function formatRate(bps: number): string {
+  return `${formatBytes(bps)}/s`;
+}
+
+export function formatPercent(rate: number): string {
+  return `${(Math.max(0, Math.min(1, rate)) * 100).toFixed(1)}%`;
 }

@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
   defaults,
+  formatBytes,
+  formatPercent,
+  formatRate,
   isLocal,
   modes,
   ports,
@@ -55,5 +58,15 @@ describe("VPN client", () => {
       "127.0.0.1.example",
     ])
       expect(isLocal(name)).toBe(false);
+  });
+  it("formats throughput, byte totals and percentages cleanly", () => {
+    expect(formatBytes(-5)).toBe("0 B");
+    expect(formatBytes(512)).toBe("512 B");
+    expect(formatBytes(2048)).toBe("2.0 KiB");
+    expect(formatBytes(3 * 1024 * 1024)).toBe("3.0 MiB");
+    expect(formatBytes(2 * 1024 * 1024 * 1024)).toBe("2.00 GiB");
+    expect(formatRate(1024)).toBe("1.0 KiB/s");
+    expect(formatPercent(0.125)).toBe("12.5%");
+    expect(formatPercent(2)).toBe("100.0%");
   });
 });

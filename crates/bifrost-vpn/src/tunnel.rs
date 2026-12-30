@@ -248,6 +248,9 @@ pub struct Status {
     resolved: BTreeSet<Ipv4Addr>,
 }
 impl Status {
+    pub(crate) fn plane(&self) -> &std::sync::Arc<flows::Plane> {
+        &self.data_plane
+    }
     pub fn new(p: &Profile, interface: &str) -> Self {
         Self {
             data_plane: p.plane.clone(),
@@ -499,6 +502,7 @@ async fn exchange<L: Link>(
                     return Err(io::ErrorKind::UnexpectedEof.into());
                 }
                 let bytes = &frame[..n];
+                p.plane.read_tun(n);
                 let Some(packet) = parse(bytes, false) else {
                     continue;
                 };
@@ -510,6 +514,7 @@ async fn exchange<L: Link>(
                 }
                 filter.outbound(&packet, Instant::now());
                 send(&socket, tunnel.encapsulate(bytes, &mut out)).await?;
+                p.plane.protocols.record_bytes("wireguard", n as u64, 0);
                 meters.packet(p.ip, packet.flow, n, 0);
             }
             Event::Network(n) => {
@@ -565,7 +570,12 @@ async fn exchange<L: Link>(
                                     }
                                     let start = Instant::now();
                                     dev.write(bytes).await?;
-                                    p.plane.written(start.elapsed());
+                                    p.plane.written_bytes(bytes.len(), start.elapsed());
+                                    p.plane.protocols.record_bytes(
+                                        "wireguard",
+                                        0,
+                                        bytes.len() as u64,
+                                    );
                                     meters.packet(p.ip, packet.flow, 0, bytes.len());
                                 }
                             }

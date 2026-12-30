@@ -113,12 +113,20 @@ impl Panel {
                 }
                 _ => (409, "text/plain", "Policy action unavailable".into()),
             }
+        } else if path == "/metrics" && r.method() == "GET" {
+            (200, "application/json", {
+                let current = self.status.borrow();
+                crate::metrics::build_diagnostics(&current, self.plan.as_deref()).to_string()
+            })
         } else if path == "/status" && r.method() == "GET" {
             (200, "application/json", {
-                let mut value = serde_json::json!(&*self.status.borrow());
+                let current = self.status.borrow();
+                let mut value = serde_json::json!(&*current);
                 if let Some(plan) = &self.plan {
                     value["policy"] = plan.report();
                 }
+                value["diagnostics"] =
+                    crate::metrics::build_diagnostics(&current, self.plan.as_deref());
                 value.to_string()
             })
         } else if r.method() == "POST" && matches!(path, "/disconnect" | "/reconnect") {
@@ -172,6 +180,7 @@ pub async fn request(dir: &Path, cmd: Command) -> io::Result<String> {
         }
         Command::Reconnect => ("POST", "/reconnect"),
         Command::Disconnect => ("POST", "/disconnect"),
+        Command::Metrics => ("GET", "/metrics"),
         _ => ("GET", "/status"),
     };
     timeout(Duration::from_secs(3), async {
@@ -239,6 +248,8 @@ pub async fn serve<L: tunnel::Link>(
 
     let ctrl_c = tokio::signal::ctrl_c();
     tokio::pin!(ctrl_c);
+    let mut metrics_tick = tokio::time::interval(Duration::from_secs(1));
+    metrics_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     'reconnect: for retry in 0u64.. {
         tx.send_modify(|s| {
             *s = Status::new(p, name);
@@ -260,6 +271,9 @@ pub async fn serve<L: tunnel::Link>(
             tokio::select! {
                 _ = &mut ctrl_c => break 'reconnect,
                 _ = &mut run => break,
+                _ = metrics_tick.tick() => {
+                    crate::metrics::sample_plane(&p.plane, panel.plan.as_deref().map(|pl| &pl.paths));
+                },
                 action = actions.recv() => match action {
                     Some(Action::Refresh) => {
                         if let Some(plan) = &panel.plan {
@@ -343,8 +357,35 @@ mod tests {
                 .unwrap();
             assert_eq!(res.status(), 403);
         }
+        let metrics_res = panel
+            .respond(request("GET", "/metrics", &host, &origin, &token))
+            .await
+            .unwrap();
+        assert_eq!(metrics_res.status(), 200);
+        let metrics_json: serde_json::Value =
+            serde_json::from_slice(&metrics_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert!(metrics_json["tun"].is_object());
+        assert!(metrics_json["connections"].is_object());
+        assert_eq!(metrics_json["overload"]["level"], "normal");
+        assert!(metrics_json["routing"]["outbounds"].is_array());
+        assert!(metrics_json["time_series"].is_array());
+
+        let status_res = panel
+            .respond(request("GET", "/status", &host, &origin, &token))
+            .await
+            .unwrap();
+        assert_eq!(status_res.status(), 200);
+        let status_json: serde_json::Value =
+            serde_json::from_slice(&status_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert!(status_json["diagnostics"]["tun"].is_object());
+        assert!(status_json["policy"]["routing_decisions"].is_array());
+        assert!(status_json["policy"]["routing_summary"].is_object());
+
         for (method, path, expected) in [
             ("GET", "/status", 200),
+            ("GET", "/metrics", 200),
             ("GET", "/rules", 200),
             ("POST", "/rules/refresh", 202),
             ("POST", "/rules/node/99/false", 409),

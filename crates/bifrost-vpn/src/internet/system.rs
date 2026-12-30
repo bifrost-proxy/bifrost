@@ -155,6 +155,8 @@ impl Stack {
         let meter = flows::Meter::start(src, dst, "TCP", exit.protocol);
         self.tasks.spawn(async move {
             let _active = guard;
+            let _active_tcp = exit.plane.enter_tcp();
+            meter.attach_plane(exit.plane.clone());
             if exit.tcp_from(Some(src), socket, dst, &meter).await.is_err() {
                 exit.plane.relay_errors.fetch_add(1, Relaxed);
             }
