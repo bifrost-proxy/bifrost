@@ -282,22 +282,19 @@ fn init_cli_logging(cli: &Cli) -> bifrost_core::Result<LogGuard> {
     let log_dir_display = log_config.log_dir.display().to_string();
     match init_logging_with_config(&log_config) {
         Ok(guard) => {
-            tracing::info!(
-                target: "bifrost_cli::logging",
-                log_dir = %log_dir_display,
-                outputs = ?log_config.outputs,
-                "logging initialized"
+            let msg = format!(
+                "logging initialized (log_dir={log_dir_display}, outputs={:?})",
+                log_config.outputs
             );
+            tracing::info!(target: "bifrost_cli::logging", "{msg}");
             Ok(guard)
         }
         Err(file_error) if allows_stderr_logging_fallback(cli) => {
             let guard = init_stderr_logging(fallback_stderr_log_level(cli.log_level.as_deref()))?;
-            tracing::info!(
-                target: "bifrost_cli::logging",
-                log_dir = %log_dir_display,
-                error = %file_error,
-                "default log directory unavailable; logging initialized on stderr"
+            let msg = format!(
+                "default log directory unavailable; logging initialized on stderr (log_dir={log_dir_display}, error={file_error})"
             );
+            tracing::info!(target: "bifrost_cli::logging", "{msg}");
             Ok(guard)
         }
         Err(error) => Err(error),
