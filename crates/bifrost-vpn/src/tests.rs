@@ -300,7 +300,7 @@ fn answer(bytes: &[u8], visible: bool) -> Vec<u8> {
     }
     udp(
         DNS,
-        LOCAL,
+        Ipv4Addr::new(bytes[12], bytes[13], bytes[14], bytes[15]),
         53,
         u16::from_be_bytes([bytes[20], bytes[21]]),
         &msg.to_vec().unwrap(),
@@ -399,13 +399,14 @@ pub(crate) async fn gateway_with_sync(
     lose_first: bool,
     lookup: impl Fn(&bifrost_proxy::vpn_egress::profile_sync::Request) -> Option<Vec<u8>>,
 ) {
-    gateway_with_key(sock, visible, lose_first, None, lookup).await
+    gateway_with_key(sock, visible, lose_first, None, LOCAL, lookup).await
 }
 async fn gateway_with_key(
     sock: UdpSocket,
     visible: &AtomicBool,
     lose_first: bool,
     psk: Option<[u8; 32]>,
+    local: Ipv4Addr,
     lookup: impl Fn(&bifrost_proxy::vpn_egress::profile_sync::Request) -> Option<Vec<u8>>,
 ) {
     use bifrost_proxy::vpn_egress::sync_packet;
@@ -425,8 +426,9 @@ async fn gateway_with_key(
         let packet = match server.decapsulate(Some(addr.ip()), &incoming[..n], &mut output) {
             TunnResult::WriteToNetwork(data) => data.to_vec(),
             TunnResult::WriteToTunnelV4(data, _) => {
-                let reply = if sync_packet::is_request(data, LOCAL) {
-                    sync_packet::reply(data, LOCAL, &lookup).unwrap()
+                assert_eq!(data[12..16], local.octets());
+                let reply = if sync_packet::is_request(data, local) {
+                    sync_packet::reply(data, local, &lookup).unwrap()
                 } else if data[16..20] == DNS.octets() {
                     // Simulate loss of the first copy of each distinct DNS packet,
                     // including the follow-up address query for a service.
@@ -437,7 +439,7 @@ async fn gateway_with_key(
                 } else if data[9] == 1 {
                     assert_eq!(data[20], 8);
                     let mut echo = vec![];
-                    PacketBuilder::ipv4(OTHER.octets(), LOCAL.octets(), 64)
+                    PacketBuilder::ipv4(OTHER.octets(), local.octets(), 64)
                         .icmpv4_echo_reply(
                             u16::from_be_bytes([data[24], data[25]]),
                             u16::from_be_bytes([data[26], data[27]]),
@@ -449,7 +451,7 @@ async fn gateway_with_key(
                     assert_eq!(data[16..20], OTHER.octets());
                     udp(
                         OTHER,
-                        LOCAL,
+                        local,
                         7455,
                         u16::from_be_bytes([data[20], data[21]]),
                         &data[28..],
@@ -594,35 +596,40 @@ async fn live_control_and_data_path() {
 #[tokio::test]
 #[ignore = "ephemeral hosted runners only, needs a privileged adapter"]
 async fn platform_adapter_round_trip() {
-    adapter_exchange(MTU, None).await;
-    adapter_exchange(1400, Some([38; 32])).await;
+    adapter_exchange(MTU, None, LOCAL).await;
+    adapter_exchange(1400, Some([38; 32]), LOCAL).await;
+    adapter_exchange(MTU, None, SEPARATE).await;
 }
 
-async fn adapter_exchange(mtu: u16, psk: Option<[u8; 32]>) {
+async fn adapter_exchange(mtu: u16, psk: Option<[u8; 32]>, local: Ipv4Addr) {
+    let before = tunnel::source_for(DNS);
     let (sock, _, _) = fixture().await;
     let mut cfg = conf(sock.local_addr().unwrap().port());
+    cfg["endpoints"][0]["address"] = json!([format!("{local}/32")]);
     if let Some(key) = psk {
         cfg["endpoints"][0]["mtu"] = json!(mtu);
         cfg["endpoints"][0]["peers"][0]["pre_shared_key"] = json!(STANDARD.encode(key));
     }
     let p = profile::parse(&bpf(&cfg)).unwrap();
     let visible = AtomicBool::new(true);
-    let dev = tunnel::adapter(LOCAL, p.mtu)
+    let (dev, name, route) = tunnel::adapter(local, p.mtu)
         .await
         .expect("create a private TUN and verify its route");
-    let name = dev.name().unwrap();
     assert_eq!(dev.mtu().unwrap(), mtu);
     println!(
-        "Private adapter {name} {LOCAL}/24 mtu={mtu} PSK={}",
+        "Private adapter {name} {local} mtu={mtu} PSK={}",
         psk.is_some()
     );
-    assert!(tunnel::adapter(LOCAL, p.mtu).await.is_err());
+    assert!(tunnel::adapter(local, p.mtu).await.is_err());
     let (tx, mut rx) = watch::channel(tunnel::Status::new(&p, &name));
     let opts = options();
     let exchange = async {
-        rx.wait_for(|s| s.state == "connected").await.unwrap();
-        let app = UdpSocket::bind((LOCAL, 0)).await.unwrap();
+        rx.wait_for(|s| s.state == "connected" && s.full_access.contains(&OTHER))
+            .await
+            .unwrap();
+        let app = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await.unwrap();
         app.connect((OTHER, 7455)).await.unwrap();
+        assert_eq!(app.local_addr().unwrap().ip(), local);
         app.send(b"platform echo").await.unwrap();
         let mut data = [0; 256];
         let n = app.recv(&mut data).await.unwrap();
@@ -643,21 +650,23 @@ async fn adapter_exchange(mtu: u16, psk: Option<[u8; 32]>) {
         println!("System ping passed on {name}");
     };
     tokio::select! {
-        _=gateway_with_key(sock,&visible,false,psk,|_|None)=>panic!(),
+        _=gateway_with_key(sock,&visible,false,psk,local,|_|None)=>panic!(),
         result=tunnel::session(&p,&opts,&dev,&tx,0)=>panic!("{result:?}"),
         result=timeout(WAIT,exchange)=>result.unwrap()
     }
+    drop(route);
     drop(dev);
     timeout(WAIT, async {
         while getifaddrs::getifaddrs()
             .unwrap()
-            .any(|i| i.address.ip_addr() == Some(LOCAL.into()))
+            .any(|i| i.address.ip_addr() == Some(local.into()))
         {
             sleep(Duration::from_millis(100)).await;
         }
     })
     .await
     .expect("release private adapter");
+    assert_eq!(tunnel::source_for(DNS), before);
 }
 
 #[tokio::test]
@@ -1332,7 +1341,7 @@ async fn preshared_key_controls_authenticated_dns() {
         let visible = AtomicBool::new(true);
         let psk = if matching { [38; 32] } else { [39; 32] };
         tokio::select! {
-            _=gateway_with_key(sock,&visible,false,Some(psk),|_|None)=>panic!(),
+            _=gateway_with_key(sock,&visible,false,Some(psk),LOCAL,|_|None)=>panic!(),
             result=timeout(Duration::from_millis(if matching{4000}else{600}),execute(cmd("probe demo --resolve studio"),dir))=>{
                 if matching{
                     let text=result.unwrap().unwrap();
@@ -1342,4 +1351,55 @@ async fn preshared_key_controls_authenticated_dns() {
             }
         }
     }
+}
+
+const SEPARATE: Ipv4Addr = Ipv4Addr::new(10, 88, 0, 3);
+#[tokio::test]
+async fn separate_wireguard_address_keeps_peer_and_dns_scope() {
+    let (sock, _, _) = fixture().await;
+    let mut cfg = conf(sock.local_addr().unwrap().port());
+    cfg["endpoints"][0]["address"] = json!(["10.88.0.3/32"]);
+    let p = profile::parse(&bpf(&cfg)).unwrap();
+    assert_eq!(p.ip, SEPARATE);
+    let visible = AtomicBool::new(true);
+    let (mem, app) = memory().await;
+    let (tx, mut rx) = watch::channel(tunnel::Status::new(&p, "private"));
+    let opts = options();
+    let scenario = async {
+        rx.wait_for(|s| s.full_access.contains(&OTHER))
+            .await
+            .unwrap();
+        for (from, to) in [(LOCAL, OTHER), (SEPARATE, Ipv4Addr::new(10, 88, 0, 4))] {
+            let spoof = udp(from, to, 8421, 7455, b"reject");
+            assert!(packets::Packet::parse(&spoof, p.ip, false).is_none());
+            app.send(&spoof).await.unwrap();
+        }
+        app.send(&udp(SEPARATE, OTHER, 8421, 7455, b"accepted"))
+            .await
+            .unwrap();
+        let mut buf = [0; 2048];
+        let n = app.recv(&mut buf).await.unwrap();
+        assert_eq!(buf[..n], udp(OTHER, SEPARATE, 7455, 8421, b"accepted"));
+    };
+    tokio::select! {
+        _=gateway_with_key(sock,&visible,false,None,SEPARATE,|_|None)=>panic!(),
+        result=tunnel::session(&p,&opts,&mem,&tx,0)=>panic!("{result:?}"),
+        result=timeout(WAIT,scenario)=>result.unwrap(),
+    }
+    for address in [
+        "10.88.0.1/32",
+        "10.88.0.3/24",
+        "203.0.113.3/32",
+        "127.0.0.3/32",
+    ] {
+        cfg["endpoints"][0]["address"] = json!([address]);
+        assert!(profile::parse(&bpf(&cfg)).is_err());
+    }
+    cfg["endpoints"][0]["address"] = json!(["10.88.0.3/32"]);
+    cfg["endpoints"][0]["peers"][0]["address"] = json!("10.88.0.3");
+    assert!(profile::parse(&bpf(&cfg)).is_err());
+    cfg["endpoints"][0]["peers"][0]["address"] = json!("127.0.0.1");
+    cfg["inbounds"] = json!([{"type":"tun","address":["172.19.1.1/30"],"auto_route":true}]);
+    let err = profile::parse(&bpf(&cfg)).err().unwrap();
+    assert!(err.to_string().contains("dedicated adapter"), "{err}");
 }

@@ -169,8 +169,15 @@ pub fn parse(bytes: &[u8]) -> io::Result<Profile> {
     let ip = address
         .strip_suffix("/32")
         .and_then(|ip| ip.parse().ok())
-        .filter(|ip| device(*ip))
+        .filter(|ip: &Ipv4Addr| ip.is_private() && (2..=254).contains(&ip.octets()[3]))
         .ok_or_else(bad)?;
+    // The managed peer prefix and DNS are independent of our /32.
+    // An explicit TUN would supply a second IPv4 source on the same interface.
+    if !in_net(ip) && !plan.adapters.is_empty() {
+        return Err(invalid(
+            "An off-subnet WireGuard address requires a dedicated adapter",
+        ));
+    }
     let mtu = ep.mtu.unwrap_or(MTU);
     if !(MTU..=1420).contains(&mtu) {
         return Err(invalid("WireGuard MTU must be between 1280 and 1420"));
@@ -179,6 +186,10 @@ pub fn parse(bytes: &[u8]) -> io::Result<Profile> {
     if peer.port == 0
         || peer.allowed_ips != ["10.77.0.0/24"]
         || !valid_host(&peer.address)
+        || peer
+            .address
+            .parse::<IpAddr>()
+            .is_ok_and(|addr| addr.to_canonical() == ip)
         || (detour && peer.address != "127.0.0.1")
     {
         return Err(bad());

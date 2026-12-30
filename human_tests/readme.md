@@ -208,7 +208,7 @@
 | [vpn-profile-sync.md](./vpn-profile-sync.md) | VPN 全量配置同步 | 4 | 真实 TUN 五协议、组合连接、在线升级、回滚和策略发布 |
 | [vpn-client-manager.md](./vpn-client-manager.md) | 原生 VPN 管理 | 5 | 文件导入、CLI 与浏览器联动、隔离网关和虚拟机系统服务 |
 | [toolbox-vpn-client.md](./toolbox-vpn-client.md) | 工具箱 VPN 客户端 | 8 | 导入、CLI 联动、授权续连、服务离线、网络与观测统计、四协议双向字节核对 |
-| [vpn-multipath.md](./vpn-multipath.md) | 多节点与规则刷新 | 20 | 前台会话联动、网关分发、多跳回滚、真实订阅刷新、工具箱、UDP 改写与撤权、HY2 容量与 TUN 路由、匹配与 DNS、本机代理、自定义 SRS、公钥固定、WebSocket、进程分流与本机 Clash 控制 |
+| [vpn-multipath.md](./vpn-multipath.md) | 多节点与规则刷新 | 23 | 前台会话联动、网关分发、多跳回滚、真实订阅刷新、工具箱、UDP 改写与撤权、HY2 容量与 TUN 路由、匹配与 DNS、本机代理、自定义 SRS、公钥固定、WebSocket、进程分流、本机 Clash 控制、HY2 跳端口、TUIC 会话恢复、H2Mux、SS HTTP 封装与 WireGuard 跨网段回程 |
 | [vpn-load.md](./vpn-load.md) | 原生 VPN 压测 | 3 | 四种网关协议的吞吐与双端计数、WireGuard 私网短连接、UDP 配额与单连接长尾回归 |
 | [native-private-vpn.md](./native-private-vpn.md) | 三平台原生私网客户端 | 5 | 直连握手、私网 DNS、管理端互通、热撤权、网卡收发、Ping 和释放 |
 | [private-dns-retry.md](./private-dns-retry.md) | 私网 DNS 丢包恢复 | 2 | 首包丢失、重试上限、实时撤权 |

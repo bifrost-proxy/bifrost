@@ -205,6 +205,9 @@ impl Graph {
                             format!("Unsupported outbound or transport at outbounds[{i}]"),
                         )
                     })?;
+                    if detour.is_some() && node.hy.as_ref().is_some_and(|h| h.hopping()) {
+                        return Err(invalid("HY2 port hopping requires a direct UDP uplink"));
+                    }
                     Kind::Proxy(Box::new(node), detour)
                 }
             };
@@ -461,7 +464,9 @@ impl Graph {
                     tcp: |s, i, v| routes::bind(&socket2::SockRef::from(s), i, v),
                 },
             )
-            .with_tls_options(g.pins.clone(), g.websocket.clone());
+            .with_tls_options(g.pins.clone(), g.websocket.clone())
+            .with_quic_options(g.hy.clone(), g.early)
+            .with_stream_options(g.mux, g.http_obfs.clone());
             if let Some(parent) = prev {
                 client = client.via(parent)
             }

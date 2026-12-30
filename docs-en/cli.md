@@ -93,6 +93,8 @@ Exports default to userspace. For standalone sing-box with permission to create 
 
 Connect from macOS, Windows or Linux without running sing-box. Only `10.77.0.0/24` uses the tunnel. The default route, system proxy and system DNS stay unchanged. The gateway still runs `start --vpn`.
 
+A dedicated WireGuard adapter can use an off-subnet RFC 1918 address such as `10.88.0.3/32`. Use a final octet from 2 through 254 and avoid existing interfaces and their connected networks. The single peer still requires `allowed_ips` of `["10.77.0.0/24"]`. Configure the return route and authorize the source address on the peer. Importing this client profile does not change gateway assignments or permissions. Do not combine an off-subnet source with an explicit TUN inbound.
+
 1. Enable private networking on the gateway and make sure its WireGuard UDP listener is directly reachable. On the gateway run `bifrost device add laptop --private --system-interface --host vpn.example.com --export laptop.bpf` with a reachable hostname. Issue separate identities and transfer profiles securely. Proxy detours (`--via-proxy`) and full-tunnel profiles are rejected.
 2. Use the same account, privileges and data directory for every client command. macOS needs permission to create utun. Linux needs TUN and CAP_NET_ADMIN. On Windows run as administrator and place the signed `wintun.dll` for your architecture from [Wintun](https://www.wintun.net/) beside the protected `bifrost.exe`.
 3. Check is read-only. Import saves a private copy under the data directory's `vpn` subdirectory. Use a new name for updates. Protect profiles, keys and management links. Stop other clients using the same identity before probing or connecting. Probe performs a real handshake and private DNS queries without opening an adapter and can move an existing peer session.
@@ -111,6 +113,13 @@ Route rules accept `process_name` with local executable basenames, for example `
 For profile and public sessions, enable the optional loopback Clash controller with `"experimental":{"clash_api":{"external_controller":"127.0.0.1:9090","secret":"replace-with-a-random-token"}}`. Set `Authorization: Bearer <token>` and use the exact listening address as Host. Omitting the secret allows local processes to read connection metadata. Selection and probes require a secret. Use GET on `/version`, `/connections`, `/traffic` (NDJSON), `/proxies` and `/proxies/{group}`. PUT `{"name":"member-tag"}` to `/proxies/{group}` to select a member. Probe with GET `/proxies/{node}/delay?url=...&timeout=5000`. Percent-encode names and URLs. Browser dashboards, WebSockets and configuration replacement are unsupported.
 
 For HY2, TUIC and Trojan, set TLS `certificate_public_key_sha256` to one Base64 SHA-256 SPKI digest or an array of up to 32 digests. Pins apply to the leaf certificate after chain and name validation. Trojan supports `{"type":"ws","path":"/relay"}` under `transport` and an optional `headers.Host` override. Only binary WebSocket data is accepted.
+
+Additional native client outbound options include the following.
+
+- Hysteria 2 accepts `"obfs":{"type":"salamander","password":"replace-with-server-obfs-secret"}`. For hopping use `"server_ports":["443:450"],"hop_interval":"30s"` and omit `server_port`. Forward all UDP aliases to the same server. The default interval is 30 seconds and the minimum is 5 seconds. Hopping requires a direct UDP uplink and cannot follow a fixed-destination detour.
+- TUIC supports `"zero_rtt_handshake":true`. The first handshake is conventional. On resumption only a heartbeat can use early data. Authentication and application data wait for handshake confirmation and pin checks.
+- Trojan supports `"multiplex":{"enabled":true}` with a compatible server. TCP and UDP streams share the default H2Mux transport without padding.
+- Shadowsocks supports `"plugin":"obfs-local","plugin_opts":"obfs=http;obfs-host=example.org"`. The host override is optional. Built-in HTTP framing applies to TCP only. UDP uses ordinary Shadowsocks. No external plugin executable is launched.
 
 Custom remote binary rule sets use the authenticated gateway and require HTTPS on port 443 with a trusted certificate and no redirects. The reader supports unions of domain, suffix, keyword, regex and destination IP ranges in SRS v1/v2. Malformed or unsupported updates preserve the active rules.
 

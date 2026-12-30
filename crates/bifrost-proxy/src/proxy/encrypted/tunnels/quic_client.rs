@@ -5,7 +5,17 @@
 //! credential_fingerprint, ca_fingerprint, tuning_fingerprint)` so changing credentials,
 //! TLS roots, or transport config immediately stops reusing old connections.
 
+mod early;
 mod udp;
+use crate::vpn_egress::HysteriaOptions;
+
+#[derive(Clone, Debug, Default)]
+pub(crate) enum Options {
+    #[default]
+    Plain,
+    Hysteria(Arc<HysteriaOptions>),
+    TuicEarly(Arc<OnceLock<quinn::ClientConfig>>),
+}
 
 use super::{packet, quic::transport as quic_transport, HANDSHAKE};
 use crate::proxy::encrypted::{target as parse_target, UdpFlow};
@@ -61,6 +71,7 @@ pub(crate) struct QuicUpstreamSpec {
     pub password: String,
     pub ca_pem: Option<String>,
     pub pins: Vec<[u8; 32]>,
+    pub options: Options,
     pub udp_relay_mode: TuicUdpRelayMode,
     pub tuning: bifrost_storage::QuicTuning,
 }
@@ -98,6 +109,11 @@ impl QuicUpstreamSpec {
             th.update(&bytes);
         }
 
+        match &self.options {
+            Options::Plain => {}
+            Options::TuicEarly(_) => th.update(b"tuic-early"),
+            Options::Hysteria(h) => th.update(h.fingerprint()),
+        }
         PoolKey {
             parent: crate::vpn_egress::circuit::PARENT
                 .try_with(|p| p.as_ref().map(|v| v.0))
@@ -276,6 +292,7 @@ fn build_client_config(spec: &QuicUpstreamSpec) -> Result<quinn::ClientConfig> {
     let mut tls = rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
         .with_root_certificates(roots)
         .with_no_client_auth();
+    tls.enable_early_data = matches!(spec.options, Options::TuicEarly(_));
     tls.alpn_protocols = vec![b"h3".to_vec()];
     let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
         .map_err(|e| BifrostError::Tls(format!("Invalid QUIC TLS config: {e}")))?;
@@ -352,24 +369,23 @@ async fn authenticate_tuic(conn: &Connection, uuid: Uuid, password: &str) -> Res
 
 async fn dial_fresh(spec: &QuicUpstreamSpec) -> Result<Arc<PooledConnection>> {
     let addr = resolve_remote(&spec.host, spec.port).await?;
-    let cfg = build_client_config(spec)?;
+    let cfg = early::config(spec)?;
     let bind_ip = if addr.is_ipv4() {
         IpAddr::V4(Ipv4Addr::UNSPECIFIED)
     } else {
         IpAddr::V6(Ipv6Addr::UNSPECIFIED)
     };
-    let endpoint =
-        super::quic::socket::bind_client_endpoint(SocketAddr::new(bind_ip, 0), spec.tuning)
-            .map_err(|e| {
-                BifrostError::Network(format!("Failed to bind QUIC client socket: {e}"))
-            })?;
+    let endpoint = super::quic::socket::bind_upstream(
+        SocketAddr::new(bind_ip, 0),
+        spec.tuning,
+        addr,
+        &spec.options,
+    )
+    .map_err(|e| BifrostError::Network(format!("Failed to bind QUIC client socket: {e}")))?;
     let connecting = endpoint
         .connect_with(cfg, addr, &spec.server_name)
         .map_err(|e| BifrostError::Tls(format!("QUIC connect config error: {e}")))?;
-    let connection = timeout(CONNECT_TIMEOUT, connecting)
-        .await
-        .map_err(|_| BifrostError::Network("QUIC upstream handshake timed out".into()))?
-        .map_err(|e| BifrostError::Tls(format!("QUIC upstream handshake failed: {e}")))?;
+    let connection = early::handshake(connecting, &spec.options).await?;
 
     if !spec.pins.is_empty() {
         let certs = connection
@@ -728,6 +744,7 @@ mod tests {
             password: "secret".into(),
             ca_pem: None,
             pins: vec![],
+            options: Default::default(),
             udp_relay_mode: TuicUdpRelayMode::Native,
             tuning: initial.upstream_hysteria2,
         };

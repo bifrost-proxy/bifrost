@@ -327,6 +327,7 @@ fn transport(url: &Url, lookup: impl Fn(&str) -> Option<String>) -> Result<Trans
                 password,
                 ca_pem: resolve_ca_pem(&lookup, q.profile)?,
                 pins: vec![],
+                options: Default::default(),
                 udp_relay_mode: TuicUdpRelayMode::Native,
                 tuning: quic_client::current_upstream_tuning(QuicUpstreamProtocol::Hysteria2),
             }))
@@ -365,6 +366,7 @@ fn transport(url: &Url, lookup: impl Fn(&str) -> Option<String>) -> Result<Trans
                 password,
                 ca_pem: resolve_ca_pem(&lookup, q.profile)?,
                 pins: vec![],
+                options: Default::default(),
                 udp_relay_mode,
                 tuning: quic_client::current_upstream_tuning(QuicUpstreamProtocol::Tuic),
             }))

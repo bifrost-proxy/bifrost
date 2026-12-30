@@ -55,18 +55,46 @@ pub(crate) fn bind_server_endpoint(
 }
 
 /// Create a Quinn client `Endpoint` with tuned UDP buffers (and safe Apple socket).
+#[cfg(test)]
 pub(crate) fn bind_client_endpoint(addr: SocketAddr, tuning: QuicTuning) -> io::Result<Endpoint> {
-    if let Some(pipe) = crate::vpn_egress::circuit::Pipe::current() {
-        return Endpoint::new_with_abstract_socket(
+    bind_upstream(
+        addr,
+        tuning,
+        addr,
+        &super::super::quic_client::Options::Plain,
+    )
+}
+pub(crate) fn bind_upstream(
+    addr: SocketAddr,
+    tuning: QuicTuning,
+    remote: SocketAddr,
+    options: &super::super::quic_client::Options,
+) -> io::Result<Endpoint> {
+    let wrap = |socket: Arc<dyn quinn::AsyncUdpSocket>| {
+        let socket = match options {
+            super::super::quic_client::Options::Hysteria(h) => h.wrap(remote, socket),
+            _ => socket,
+        };
+        Endpoint::new_with_abstract_socket(
             tuned_endpoint_config(tuning.max_udp_payload_size),
             None,
-            Arc::new(pipe),
+            socket,
             Arc::new(quinn::TokioRuntime),
-        );
+        )
+    };
+    if let Some(pipe) = crate::vpn_egress::circuit::Pipe::current() {
+        return wrap(Arc::new(pipe));
     }
     let std_sock = bind_tuned_udp(addr, tuning.udp_socket_buffer_bytes)?;
     if let Ok(result) = crate::vpn_egress::UPLINK.try_with(|v| (v.bind)(&std_sock, v.index)) {
         result?;
+    }
+    if matches!(options, super::super::quic_client::Options::Hysteria(_)) {
+        std_sock.set_nonblocking(true)?;
+        return wrap(Arc::new(PlainUdpSocket {
+            local: std_sock.local_addr()?,
+            io: Arc::new(tokio::net::UdpSocket::from_std(std_sock)?),
+        }));
     }
     build_endpoint(None, std_sock, tuning.max_udp_payload_size)
 }
@@ -105,14 +133,12 @@ fn build_endpoint(
     )
 }
 
-#[cfg(target_vendor = "apple")]
 #[derive(Debug)]
 struct PlainUdpSocket {
     io: Arc<tokio::net::UdpSocket>,
     local: SocketAddr,
 }
 
-#[cfg(target_vendor = "apple")]
 impl quinn::AsyncUdpSocket for PlainUdpSocket {
     fn create_io_poller(self: Arc<Self>) -> std::pin::Pin<Box<dyn quinn::UdpPoller>> {
         Box::pin(PlainPoller {
@@ -166,13 +192,11 @@ impl quinn::AsyncUdpSocket for PlainUdpSocket {
     }
 }
 
-#[cfg(target_vendor = "apple")]
 #[derive(Debug)]
 struct PlainPoller {
     io: Arc<tokio::net::UdpSocket>,
 }
 
-#[cfg(target_vendor = "apple")]
 impl quinn::UdpPoller for PlainPoller {
     fn poll_writable(
         self: std::pin::Pin<&mut Self>,

@@ -690,6 +690,7 @@ async fn quic_upstream_hysteria2_and_tuic_tcp_udp_and_negative_cases() {
             password: PASSWORD.into(),
             ca_pem: Some(hy_ca.clone()),
             pins: vec![],
+            options: Default::default(),
             udp_relay_mode: TuicUdpRelayMode::Native,
             tuning: bifrost_storage::QuicTuning::default(),
         };
@@ -702,6 +703,7 @@ async fn quic_upstream_hysteria2_and_tuic_tcp_udp_and_negative_cases() {
             password: PASSWORD.into(),
             ca_pem: Some(tuic_ca.clone()),
             pins: vec![],
+            options: Default::default(),
             udp_relay_mode: TuicUdpRelayMode::Native,
             tuning: bifrost_storage::QuicTuning::default(),
         };

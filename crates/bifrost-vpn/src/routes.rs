@@ -134,7 +134,7 @@ impl Routes {
         };
         Self::with(dev, networks, apply)
     }
-    fn with(
+    pub(super) fn with(
         dev: String,
         networks: Vec<String>,
         apply: fn(&str, &str, bool) -> io::Result<()>,

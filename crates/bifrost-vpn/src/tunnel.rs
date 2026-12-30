@@ -18,6 +18,15 @@ use tokio::{
 /// OS boundary for provisioning and verifying a TUN. The packet path only
 /// needs Link. Route ownership stays with the caller until all stacks stop.
 pub(crate) trait Device: Link + Sized {
+    const CHANGE_ROUTE: fn(&str, &str, bool) -> io::Result<()> = routes::change;
+    const SOURCE: fn(Ipv4Addr) -> Option<Ipv4Addr> = source_for;
+    fn check_private(ip: Ipv4Addr) -> io::Result<()> {
+        ensure_free(
+            ip,
+            getifaddrs::getifaddrs()?
+                .filter_map(|i| Some((i.address.ip_addr()?, i.address.netmask()))),
+        )
+    }
     fn create(builder: tun_rs::DeviceBuilder) -> io::Result<Self>;
     fn add_private(&self, ip: Ipv4Addr) -> io::Result<()>;
     fn inspect(&self) -> io::Result<(String, u16, Vec<IpAddr>)>;
@@ -34,18 +43,23 @@ impl Device for tun_rs::AsyncDevice {
     }
 }
 
-/// Interface lifetime is bound to this process. No global route or resolver writes.
-pub async fn adapter(ip: Ipv4Addr, mtu: u16) -> io::Result<tun_rs::AsyncDevice> {
-    Ok(adapter_for(ip, false, None, mtu).await?.0)
+/// Own the optional on-link route until the session ends. No resolver writes.
+pub async fn adapter(
+    ip: Ipv4Addr,
+    mtu: u16,
+) -> io::Result<(tun_rs::AsyncDevice, String, Option<routes::Routes>)> {
+    adapter_for(ip, false, None, mtu, true).await
 }
 pub async fn adapter_for<D: Device>(
     ip: Ipv4Addr,
     public: bool,
     plan: Option<&policy::adapters::Adapter>,
     default_mtu: u16,
-) -> io::Result<(D, String)> {
-    if in_net(ip) {
-        ensure_free(getifaddrs::getifaddrs()?.filter_map(|i| i.address.ip_addr()))?;
+    private: bool,
+) -> io::Result<(D, String, Option<routes::Routes>)> {
+    let separate = private && !in_net(ip);
+    if private {
+        D::check_private(ip)?;
     }
     let mtu = plan.map_or(default_mtu, |a| a.mtu);
     let mut builder = tun_rs::DeviceBuilder::new().mtu(mtu);
@@ -61,15 +75,26 @@ pub async fn adapter_for<D: Device>(
             builder = builder.ipv6(ip6.addr(), ip6.prefix_len());
         }
     } else {
-        builder = builder.ipv4(ip, if in_net(ip) { 24 } else { 30 }, None);
+        builder = builder.ipv4(
+            ip,
+            if separate {
+                32
+            } else if private {
+                24
+            } else {
+                30
+            },
+            None,
+        );
         if public {
             builder = builder.ipv6("fd77:bf::2", 128);
         }
     }
     let dev = D::create(builder)?;
-    if plan.is_some() && in_net(ip) {
+    if plan.is_some() && private {
         dev.add_private(ip)?;
     }
+    let mut route = None;
     for _ in 0..30 {
         let (name, actual_mtu, actual) = dev.inspect()?;
         if plan
@@ -84,9 +109,17 @@ pub async fn adapter_for<D: Device>(
                 actual.contains(&a.v4.addr().into())
                     && a.v6.is_none_or(|v| actual.contains(&v.addr().into()))
             })
-            && (!in_net(ip) || route_ready(ip, source_for))
         {
-            return Ok((dev, name));
+            if separate && route.is_none() {
+                route = Some(routes::Routes::with(
+                    name.clone(),
+                    vec!["10.77.0.0/24".into()],
+                    D::CHANGE_ROUTE,
+                )?);
+            }
+            if !private || route_ready(ip, D::SOURCE) {
+                return Ok((dev, name, route));
+            }
         }
         sleep(Duration::from_millis(200)).await;
     }
@@ -95,11 +128,23 @@ pub async fn adapter_for<D: Device>(
     ))
 }
 
-fn ensure_free(mut addresses: impl Iterator<Item = IpAddr>) -> io::Result<()> {
-    if addresses.any(|addr| matches!(addr,IpAddr::V4(a) if in_net(a))) {
-        return Err(invalid(
-            "Another interface already owns an address in 10.77.0.0/24",
-        ));
+fn ensure_free(
+    ip: Ipv4Addr,
+    addresses: impl Iterator<Item = (IpAddr, Option<IpAddr>)>,
+) -> io::Result<()> {
+    for (addr, mask) in addresses {
+        let IpAddr::V4(addr) = addr else { continue };
+        if in_net(addr) {
+            return Err(invalid(
+                "Another interface already owns an address in 10.77.0.0/24",
+            ));
+        }
+        if !in_net(ip)
+            && (ip == addr
+                || matches!(mask,Some(IpAddr::V4(mask)) if !mask.is_unspecified() && (ip & mask) == (addr & mask)))
+        {
+            return Err(invalid("WireGuard source overlaps an existing interface"));
+        }
     }
     Ok(())
 }
@@ -137,7 +182,7 @@ fn route_ready(ip: Ipv4Addr, source: impl Fn(Ipv4Addr) -> Option<Ipv4Addr>) -> b
     source(DNS) == Some(ip) && source(Ipv4Addr::new(10, 77, 0, sample)) == Some(ip)
 }
 
-fn source_for(ip: Ipv4Addr) -> Option<Ipv4Addr> {
+pub(super) fn source_for(ip: Ipv4Addr) -> Option<Ipv4Addr> {
     let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
     s.connect((ip, 53)).ok()?;
     match s.local_addr().ok()?.ip() {
@@ -259,7 +304,7 @@ async fn udp(p: &Profile, retry: u64) -> io::Result<UdpSocket> {
         lookup_host((p.host.as_str(), p.port)),
     )
     .await??
-    .filter(|s| profile::valid_gateway(s.ip()))
+    .filter(|s| profile::valid_gateway(s.ip()) && s.ip().to_canonical() != p.ip)
     .collect();
     let target = addrs
         .get(retry as usize % addrs.len().max(1))
@@ -536,15 +581,22 @@ mod tests {
     #[tokio::test]
     async fn preflight_and_route_validation() {
         let ip = Ipv4Addr::new(10, 77, 0, 254);
+        let other = Ipv4Addr::new(10, 88, 0, 3);
+        let nic = Ipv4Addr::new(10, 88, 0, 200);
+        let mask = Ipv4Addr::new(255, 255, 255, 0);
         ensure_free(
+            other,
             [
-                Ipv4Addr::LOCALHOST.into(),
-                std::net::Ipv6Addr::LOCALHOST.into(),
+                (Ipv4Addr::LOCALHOST.into(), None),
+                (std::net::Ipv6Addr::LOCALHOST.into(), None),
             ]
             .into_iter(),
         )
         .unwrap();
-        assert!(ensure_free([ip.into()].into_iter()).is_err());
+        assert!(ensure_free(ip, [(ip.into(), None)].into_iter()).is_err());
+        assert!(ensure_free(other, [(other.into(), None)].into_iter()).is_err());
+        assert!(ensure_free(other, [(nic.into(), Some(mask.into()))].into_iter()).is_err());
+        ensure_free(ip, [(nic.into(), Some(mask.into()))].into_iter()).unwrap();
         assert_eq!(source_for(Ipv4Addr::LOCALHOST), Some(Ipv4Addr::LOCALHOST));
         assert!(route_ready(ip, |a| {
             assert_ne!(a, ip);
@@ -562,3 +614,6 @@ mod tests {
         Probe.write(&[]).await.unwrap();
     }
 }
+
+#[cfg(test)]
+mod adapter_tests;

@@ -110,6 +110,8 @@ bifrost device advertise studio --clear
 
 在 macOS、Windows 或 Linux 上使用 Bifrost 连接私网，无需运行 sing-box。该命令只接管 `10.77.0.0/24`，不修改默认路由、系统代理和系统 DNS。网关端继续使用 `start --vpn`。
 
+WireGuard 客户端也可在独立网卡上使用网段外的 RFC 1918 地址，例如 `10.88.0.3/32`。末段限 2 至 254，不能与已有接口的地址或直连网段冲突。对端仍为单个 Peer，`allowed_ips` 必须是 `["10.77.0.0/24"]`。对端须单独授权该客户端地址并配置回程。不会自动更改 SG 的地址分配或授权。这种用法不能与显式 TUN 入站共用网卡。
+
 1. 确认网关已启用私网，客户端能直接访问其 WireGuard UDP 端口。在网关上执行 `bifrost device add laptop --private --system-interface --host vpn.example.com --export laptop.bpf`，替换为可达的网关地址。每台设备使用独立身份。请通过安全渠道传输配置。经代理转发的 `--via-proxy` 配置和全局路由配置无法导入。
 2. 在客户端使用同一系统账号、权限和数据目录执行以下命令。macOS 需要创建 utun 的权限。Linux 需要 TUN 设备和 CAP_NET_ADMIN。Windows 需以管理员身份运行，将[官方 Wintun](https://www.wintun.net/) 中与架构匹配的已签名 `wintun.dll` 放在受保护的 `bifrost.exe` 同目录。
 3. `check` 只读校验。导入会在数据目录的 `vpn` 子目录保存一份私有副本，不覆盖同名文件。更新时使用新名称。不要把密钥、配置或管理链接发给别人。连接前先停用相同身份的其他客户端，包括使用该身份的 SFM。`probe` 会真实握手并查询私网 DNS，可能迁移原会话，但不创建网卡。
@@ -128,6 +130,13 @@ bifrost vpn connect laptop --mode private
 在 profile 或公网会话中，可设置 `"experimental":{"clash_api":{"external_controller":"127.0.0.1:9090","secret":"替换为随机口令"}}`。控制器默认关闭，只接受回环 IP。请求带 `Authorization: Bearer <口令>`，Host 必须与监听地址一致。省略口令后本机进程可读取连接信息，不能切换或测速。支持 GET `/version`、`/connections`、`/traffic`（逐行 JSON）、`/proxies` 和 `/proxies/{组名}`。用 PUT `/proxies/{组名}` 提交 `{"name":"成员标签"}` 切换，用 GET `/proxies/{节点}/delay?url=...&timeout=5000` 测速。名称和 URL 应进行百分号编码。此接口不提供浏览器面板、WebSocket 或配置写入。
 
 HY2、TUIC 和 Trojan 可以在 TLS 中用 `certificate_public_key_sha256` 固定叶证书的公钥。值为一个 Base64 编码的 SHA-256 SPKI 摘要或最多 32 个摘要的数组，仍需通过证书链和主机名校验。Trojan 的 `transport` 支持 `{"type":"ws","path":"/relay"}` 和可选的 `headers.Host`。仅接受二进制 WebSocket 数据。
+
+原生客户端还支持以下出站选项。
+
+- Hysteria 2 可配置 `"obfs":{"type":"salamander","password":"替换为服务端混淆口令"}`。使用 `"server_ports":["443:450"],"hop_interval":"30s"` 时省略 `server_port`，所有 UDP 端口须转发到同一服务。默认间隔 30 秒，最短 5 秒。跳端口需要直连 UDP，不能放在固定目标的 detour 后面。
+- TUIC 可设置 `"zero_rtt_handshake":true`。首次使用正常握手，服务端允许时复用会话票据，只在早期发送心跳。业务流量和身份认证等待握手和公钥检查完成。
+- Trojan 可配置 `"multiplex":{"enabled":true}`，服务端要启用对应的多路复用。当前支持默认的 H2Mux，无填充，TCP 与 UDP 共用载体。
+- Shadowsocks 支持 `"plugin":"obfs-local","plugin_opts":"obfs=http;obfs-host=example.org"`，可省略 `obfs-host`。内置 HTTP 封装只用于 TCP，UDP 仍由 Shadowsocks 直接处理。不会运行外部插件。
 
 自定义远端二进制规则集通过已认证的网关下载，要求 HTTPS 443、可信证书且无重定向。支持 SRS v1/v2 中域名、后缀、关键词、正则及目标 IP 范围的并集。格式错误或含未支持的条件时，刷新失败并保留当前规则。
 

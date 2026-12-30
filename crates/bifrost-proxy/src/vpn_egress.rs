@@ -1,9 +1,13 @@
 //! Adapter from native VPN flows to the existing encrypted client implementations.
 pub(crate) mod circuit;
+mod datagram;
+mod obfs;
 mod security;
+use crate::proxy::encrypted::multiplex;
 pub use crate::proxy::encrypted::sniff::tcp_hint;
 pub use crate::proxy::encrypted::tunnels::wireguard::tcp::{client_flow, client_tuple};
 use crate::proxy::encrypted::{ss, trojan, tunnels::quic_client as quic, Downstream, UdpFlow};
+pub use datagram::HysteriaOptions;
 use rustls::pki_types::{pem::PemObject, CertificateDer, ServerName};
 pub(crate) use security::verify_key;
 use std::{io, net::SocketAddr, sync::Arc};
@@ -62,6 +66,9 @@ pub struct Client {
     ca: Option<String>,
     pins: Vec<[u8; 32]>,
     websocket: Option<String>,
+    options: quic::Options,
+    mux: Option<multiplex::Session>,
+    http_obfs: Option<String>,
 }
 impl Client {
     /// A connected datagram transport for a single QUIC destination.
@@ -83,6 +90,9 @@ impl Client {
             parent: None,
             pins: vec![],
             websocket: None,
+            options: Default::default(),
+            mux: None,
+            http_obfs: None,
             server,
             name,
             password,
@@ -95,6 +105,29 @@ impl Client {
         self.pins = pins;
         self.websocket = websocket;
         self
+    }
+    pub fn with_quic_options(mut self, hy: Option<HysteriaOptions>, early: bool) -> Self {
+        self.options = match self.transport {
+            Transport::Hysteria2 => hy
+                .map(Arc::new)
+                .map(quic::Options::Hysteria)
+                .unwrap_or_default(),
+            Transport::Tuic { .. } if early => quic::Options::TuicEarly(Default::default()),
+            _ => quic::Options::default(),
+        };
+        self
+    }
+    pub fn with_stream_options(mut self, mux: bool, http_obfs: Option<String>) -> Self {
+        self.mux = mux.then(Default::default);
+        self.http_obfs = http_obfs;
+        self
+    }
+    async fn ss_stream(&self) -> io::Result<Connection> {
+        let socket = self.dial(false).await?;
+        match &self.http_obfs {
+            Some(host) => obfs::wrap(socket, host),
+            None => Ok(socket),
+        }
     }
     pub fn via(mut self, parent: Arc<Self>) -> Self {
         self.parent = Some((Uuid::new_v4(), parent, self.server));
@@ -129,6 +162,7 @@ impl Client {
             password: self.password.clone(),
             ca_pem: self.ca.clone(),
             pins: self.pins.clone(),
+            options: self.options.clone(),
             udp_relay_mode: if reliable {
                 quic::TuicUdpRelayMode::Quic
             } else {
@@ -201,6 +235,11 @@ impl Client {
     pub async fn tcp(&self, host: &str, port: u16) -> io::Result<Connection> {
         match &self.transport {
             Transport::Trojan => {
+                if let Some(mux) = &self.mux {
+                    return mux
+                        .open(self.tls(true), &self.password, host, port, false)
+                        .await;
+                }
                 let mut s = self.tls(false).await?;
                 trojan::handshake(&mut s, &self.password, host, port, false).await?;
                 Ok(s)
@@ -215,7 +254,7 @@ impl Client {
                 .await?
                 .map_err(io::Error::other)?;
                 let mut stream = ss::client_over(
-                    self.dial(false).await?,
+                    self.ss_stream().await?,
                     self.server,
                     method,
                     &self.password,
@@ -236,6 +275,12 @@ impl Client {
     async fn associate(&self, ip: &str, port: u16, flow: UdpFlow) -> io::Result<()> {
         match &self.transport {
             Transport::Trojan => {
+                if let Some(mux) = &self.mux {
+                    let socket = mux
+                        .open(self.tls(true), &self.password, ip, port, true)
+                        .await?;
+                    return multiplex::associate(socket, ip, port, flow).await;
+                }
                 // Trojan writes the datagram header and payload separately. Don't
                 // hold the payload until the peer sends a delayed TCP ACK.
                 let stream = self.tls(true).await?;
@@ -379,6 +424,65 @@ mod tests {
                 congestion
                     .unwrap_or_else(|| bifrost_storage::QuicTuning::default().congestion_control)
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn configured_clients_reach_their_transport_adapters() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = listener.local_addr().unwrap();
+        let client = |transport| {
+            Client::new(
+                server,
+                "localhost".into(),
+                "example".into(),
+                None,
+                transport,
+                Uplink {
+                    index: 0,
+                    bind: |_, _| Ok(()),
+                    tcp: |_, _, _| Ok(()),
+                },
+            )
+        };
+        let early = client(Transport::Tuic {
+            uuid: Uuid::nil(),
+            reliable: true,
+            congestion: None,
+        })
+        .with_quic_options(None, true);
+        assert!(matches!(early.quic().options, quic::Options::TuicEarly(_)));
+        let hy = client(Transport::Hysteria2).with_quic_options(
+            HysteriaOptions::new(
+                Some("secret".into()),
+                vec![server.port()],
+                Duration::from_secs(30),
+            ),
+            false,
+        );
+        let options = hy.quic().options;
+        assert!(matches!(options, quic::Options::Hysteria(_)));
+        let endpoint = crate::proxy::encrypted::tunnels::quic::socket::bind_upstream(
+            "127.0.0.1:0".parse().unwrap(),
+            Default::default(),
+            server,
+            &options,
+        )
+        .unwrap();
+        assert_ne!(endpoint.local_addr().unwrap().port(), 0);
+        for obfs in [None, Some("localhost".into())] {
+            let enabled = obfs.is_some();
+            let ss = client(Transport::Shadowsocks {
+                method: "aes-256-gcm".into(),
+            })
+            .with_stream_options(false, obfs);
+            let mut stream = ss.ss_stream().await.unwrap();
+            let mut peer = listener.accept().await.unwrap().0;
+            stream.write_all(b"data").await.unwrap();
+            let mut word = [0; 4];
+            peer.read_exact(&mut word).await.unwrap();
+            assert_eq!(&word, if enabled { b"GET " } else { b"data" });
         }
     }
 }
