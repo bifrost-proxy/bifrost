@@ -1,6 +1,6 @@
 [package]
 name = "bifrost-device"
-version = "0.0.233"
+version = "0.0.234"
 edition = "2021"
 license-file.workspace = true
 description = "Mobile device trust helpers for Bifrost"
