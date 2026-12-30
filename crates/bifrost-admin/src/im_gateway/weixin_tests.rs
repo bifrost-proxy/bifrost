@@ -3001,7 +3001,9 @@ async fn delivery_mock_with_typing(typing: bool) -> (ImProviderConfig, IlinkRequ
                                 r#"{"ret":-2,"errmsg":"prepare failed SECRET"}"#
                             }
                             "expired" if first => r#"{"ret":-1,"errmsg":"context expired SECRET"}"#,
-                            "split" => r#"{"ret":40003,"errmsg":"message too long"}"#,
+                            "split" | "long-decision" => {
+                                r#"{"ret":40003,"errmsg":"message too long"}"#
+                            }
                             "split-part-2" if first => r#"{"errcode":429}"#,
                             _ if !typing => r#"{"ret":0}"#,
                             _ => r#"{"ret":0,"typing_ticket":"typing"}"#,
@@ -3493,4 +3495,136 @@ async fn delivery_policy_rejects_orphans_and_duplicates_then_retains_terminal_on
         Ok(())
     })
     .unwrap();
+}
+
+#[tokio::test]
+async fn delivery_policy_retry_exact_finish_and_split_only_one_decision() {
+    let temp = tempfile::tempdir().unwrap();
+    let (cfg, requests) = delivery_mock().await;
+    let target = test_target();
+    let wx = WeixinProvider::new_with_data_dir(temp.path());
+    wx.store_context_for_test(&cfg, &target.receive_id, "ctx")
+        .unwrap();
+    let tool = |status: Option<&'static str>| WeixinToolProgress {
+        channel_run_id: "run",
+        client_msg_id: if status.is_some() {
+            "temporary"
+        } else {
+            "start"
+        },
+        tool_name: "read_file",
+        tool_call_id: Some("call"),
+        finished_status: status,
+    };
+    wx.send_tool_progress(&cfg, &target, tool(None))
+        .await
+        .unwrap();
+    assert!(wx
+        .send_tool_progress(&cfg, &target, tool(Some("success")))
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("temporary"));
+    assert!(wx
+        .send_tool_progress(&cfg, &target, tool(Some("failed")))
+        .await
+        .is_err());
+    wx.send_tool_progress(&cfg, &target, tool(Some("success")))
+        .await
+        .unwrap();
+    assert!(wx
+        .send_tool_progress(&cfg, &target, tool(Some("success")))
+        .await
+        .is_err());
+    {
+        let records = requests.lock();
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[1]["msg"], records[2]["msg"]);
+    }
+    wx.store_context_for_test(&cfg, &target.receive_id, "new")
+        .unwrap();
+    wx.text_intent(
+        &cfg,
+        &target,
+        &"question ".repeat(300),
+        Some("long-decision"),
+        Intent::Decision,
+    )
+    .await
+    .unwrap();
+    assert!(wx
+        .text_intent(
+            &cfg,
+            &target,
+            "other question",
+            Some("different"),
+            Intent::Decision
+        )
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("decision already sent"));
+    let records = requests.lock();
+    assert_eq!(records[4]["msg"]["client_id"], "long-decision-part-1");
+    assert_eq!(records[5]["msg"]["client_id"], "long-decision-part-2");
+    assert!(records
+        .iter()
+        .all(|record| record["msg"]["client_id"] != "different"));
+}
+
+#[tokio::test]
+async fn delivery_policy_replays_only_live_questions_and_keeps_durable_outcomes() {
+    use crate::im_gateway::delivery::{
+        pending_user_inputs, PendingUserInputEntry, PROMPT_LIFETIME_MS,
+    };
+    for (mode, active) in [("expired", false), ("restart", false), ("live", true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, requests) = delivery_mock().await;
+        let wx = WeixinProvider::new_with_data_dir(dir.path());
+        let target = test_target();
+        let key = uuid::Uuid::new_v4().to_string();
+        if mode != "restart" {
+            pending_user_inputs().insert(
+                key.clone(),
+                PendingUserInputEntry {
+                    binding: Some(WeixinProvider::binding(&cfg, &target.receive_id)),
+                    prompt_id: "prompt".into(),
+                    provider_id: cfg.id.clone(),
+                    session_key: "session".into(),
+                    task_id: None,
+                    card_markdown: "prompt".into(),
+                    options: vec!["yes".into()],
+                    card_message_id: None,
+                    created_at_ms: if active {
+                        now_ms()
+                    } else {
+                        now_ms() - PROMPT_LIFETIME_MS
+                    },
+                },
+            );
+        }
+        for (id, text, intent) in [
+            (key.as_str(), "live prompt", Intent::LiveDecision),
+            ("final", "durable result", Intent::Final),
+        ] {
+            assert!(matches!(
+                wx.text_intent(&cfg, &target, text, Some(id), intent).await,
+                Err(bifrost_core::BifrostError::DeliveryDeferred(_))
+            ));
+        }
+        for mid in ["a", "b"] {
+            let mut event = serde_json::json!({"message_type":1,"message_id":mid,"from_user_id":target.receive_id,"context_token":"new","text":"hello"});
+            wx.accept_inbound(&cfg, &mut event).await.unwrap();
+        }
+        let records = requests.lock();
+        assert_eq!(records.len(), if active { 2 } else { 1 }, "{mode}");
+        assert_eq!(
+            records[0]["msg"]["item_list"][0]["text_item"]["text"],
+            "durable result"
+        );
+        if active {
+            assert_eq!(records[1]["msg"]["client_id"], key);
+        }
+        pending_user_inputs().remove(&key);
+    }
 }

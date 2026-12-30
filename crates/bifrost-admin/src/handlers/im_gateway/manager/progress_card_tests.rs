@@ -1148,7 +1148,10 @@ async fn delivery_policy_api_negotiates_fallbacks_native_pairs_and_deferred_rece
     };
     let pair = |state: &str| json!({"type":"progress","task_id":"wt_abc","run_id":"run","tool_id":"tool","tool_name":"read_file","state":state});
     let quote = json!({"type":"quote","text":"excerpt"});
-    let card = json!({"type":"card","card":{"header":{"title":{"content":"choose"}},"elements":[{"actions":[{"text":{"content":"ok"},"value":{"secret":"PRIVATE"}}]}]}});
+    let card = json!({"type":"card","card":{"header":{"title":{"content":"choose"}},"elements":[
+        {"tag":"div","fields":[{"text":{"content":"visible field"}}]},
+        {"tag":"table","columns":[{"name":"total","display_name":"Total"},{"name":"item","display_name":"Item"}],"rows":[{"total":12,"item":"A","secret":"PRIVATE"},{"total":0,"item":"B"}]},
+        {"actions":[{"text":{"content":"ok"},"value":{"secret":"PRIVATE"}}]}]}});
     let status = json!({"type":"progress","task_id":"wt_abc","run_id":"run","state":"checking"});
     for extra in [
         json!({"reply_to_message_id":"om"}),
@@ -1212,6 +1215,17 @@ async fn delivery_policy_api_negotiates_fallbacks_native_pairs_and_deferred_rece
     assert!(
         records[1].to_string().contains("choose") && !records[1].to_string().contains("PRIVATE")
     );
+    let fallback = records[1]["msg"]["item_list"][0]["text_item"]["text"]
+        .as_str()
+        .unwrap();
+    for expected in [
+        "visible field",
+        "Total：12 | Item：A",
+        "Total：0 | Item：B",
+        "ok",
+    ] {
+        assert!(fallback.contains(expected), "{fallback}");
+    }
     assert_eq!(records[2]["msg"]["run_id"], records[3]["msg"]["run_id"]);
 }
 
@@ -1303,4 +1317,45 @@ print(json.dumps({"type":"assistant_final","content":"PUBLIC_RESULT"}))
         1
     );
     assert!(!format!("{records:?}").contains("PRIVATE"));
+}
+
+#[tokio::test]
+async fn delivery_policy_adoption_binds_once_and_feishu_progress_preserves_thread() {
+    use super::super::messages::handle_messages_send_body;
+    use crate::im_gateway::weixin::weixin_tests::delivery_mock;
+    let _guard = env_lock().lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let _data = crate::test_env::BifrostDataDirGuard::set(dir.path());
+    let _local = ScopedEnvVar::set("BIFROST_E2E_ALLOW_WEIXIN_LOOPBACK_BASE_URL", "1");
+    let _feishu = ScopedEnvVar::set("BIFROST_E2E_ALLOW_FEISHU_LOOPBACK_BASE_URL", "1");
+    let service = Arc::new(ImGatewayService::new(dir.path()));
+    let (mut cfg, _) = delivery_mock().await;
+    cfg.event_connection_enabled = false;
+    service.provider_store.add(cfg.clone()).unwrap();
+    let (addr, _srv) = spawn_im_gateway_server(service.clone()).await;
+    let (status, result) = http_json(addr, "POST", "/api/im-gateway/manager/tasks/adopt",
+        Some(json!({"externalSessionId":"existing-local-mock","adapter":"codex","providerId":cfg.id,"workDir":dir.path()}))).await;
+    assert_eq!(status, 201, "{result}");
+    let id = result["task"]["taskId"].as_str().unwrap();
+    let wx = service.connection_manager.weixin_provider();
+    let user = cfg.owner_open_id.clone().unwrap();
+    assert!(wx.worker_binding(&cfg, &user, id, false).unwrap());
+    cfg.secret_ref = Some("another-login".into());
+    assert!(!wx.worker_binding(&cfg, &user, id, false).unwrap());
+
+    let (url, calls, _, _server) = spawn_controllable_feishu_server().await;
+    add_feishu_provider(&service, "thread-progress", &url);
+    let body = json!({"provider_id":"thread-progress","destination":{"mode":"owner"},
+        "reply_to_message_id":"om_origin","reply_in_thread":true,
+        "parts":[{"type":"progress","task_id":"wt_1","run_id":"turn_2","state":"checking"}]});
+    let result = handle_messages_send_body(&service, serde_json::from_value(body).unwrap()).await;
+    assert!(result.status().is_success(), "{:?}", result.status());
+    let calls = calls.lock();
+    let reply = calls
+        .iter()
+        .find(|c| c.path.ends_with("/messages/om_origin/reply"))
+        .unwrap();
+    assert_eq!(reply.body["reply_in_thread"], true);
+    assert!(reply.body.to_string().contains("turn_2"));
+    assert!(!calls.iter().any(|c| c.path.ends_with("/im/v1/messages")));
 }

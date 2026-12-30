@@ -6,6 +6,28 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 
+#[derive(Clone, Debug)]
+pub(crate) struct PendingUserInputEntry {
+    pub(crate) binding: Option<String>,
+    pub(crate) prompt_id: String,
+    pub(crate) provider_id: String,
+    pub(crate) session_key: String,
+    pub(crate) task_id: Option<String>,
+    pub(crate) card_markdown: String,
+    pub(crate) options: Vec<String>,
+    pub(crate) card_message_id: Option<String>,
+    pub(crate) created_at_ms: u64,
+}
+
+static PENDING_USER_INPUTS: std::sync::OnceLock<dashmap::DashMap<String, PendingUserInputEntry>> =
+    std::sync::OnceLock::new();
+
+pub(crate) fn pending_user_inputs() -> &'static dashmap::DashMap<String, PendingUserInputEntry> {
+    PENDING_USER_INPUTS.get_or_init(dashmap::DashMap::new)
+}
+
+pub(crate) const PROMPT_LIFETIME_MS: u64 = 30 * 60 * 1000;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Intent {
     Acknowledge,
@@ -16,6 +38,9 @@ pub(crate) enum Intent {
     Attachment,
     Scheduled,
     Decision,
+    LiveDecision,
+    DecisionPart,
+    ToolFinishRetry,
     WorkerResult,
     Final,
     CatchUp,
@@ -25,10 +50,14 @@ impl Intent {
     fn priority(self) -> u8 {
         match self {
             Self::Final => 4,
-            Self::WorkerResult | Self::Decision => 3,
+            Self::WorkerResult | Self::Decision | Self::LiveDecision | Self::DecisionPart => 3,
             Self::CatchUp => 2,
             Self::Scheduled | Self::Proactive | Self::Attachment => 1,
-            Self::Tool | Self::ToolFinish | Self::Summary | Self::Acknowledge => 0,
+            Self::Tool
+            | Self::ToolFinish
+            | Self::ToolFinishRetry
+            | Self::Summary
+            | Self::Acknowledge => 0,
         }
     }
 }
@@ -104,10 +133,16 @@ impl Pending {
     }
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub(super) enum ToolState {
     Starting(u64),
     Active(u64),
+    Finishing {
+        until: u64,
+        retry_after: u64,
+        request: String,
+        created_at: u64,
+    },
     Done,
 }
 impl ToolState {
@@ -169,7 +204,10 @@ impl Window {
         self.acknowledged = false;
         self.decision = false;
         self.summary = false;
-        self.tools.retain(|_, state| state.live(timestamp));
+        self.tools.retain(|_, state| {
+            state.live(timestamp)
+                || matches!(state, ToolState::Finishing{until,..} if *until > timestamp)
+        });
         self.proactive.clear();
         true
     }
@@ -189,7 +227,12 @@ impl Window {
         }
         let reserve = match intent {
             Intent::Final | Intent::ToolFinish => 0,
-            Intent::CatchUp | Intent::WorkerResult | Intent::Decision => 1,
+            Intent::CatchUp
+            | Intent::WorkerResult
+            | Intent::Decision
+            | Intent::LiveDecision
+            | Intent::DecisionPart
+            | Intent::ToolFinishRetry => 1,
             Intent::Tool if !self.summary => budget.final_reserve + 1,
             _ => budget.final_reserve,
         };
@@ -200,7 +243,9 @@ impl Window {
         match intent {
             Intent::Acknowledge if self.acknowledged || self.used > 0 => Some("already active"),
             Intent::Summary if self.summary || self.decision => Some("progress already summarized"),
-            Intent::Decision if self.decision => Some("decision already sent"),
+            Intent::Decision | Intent::LiveDecision if self.decision => {
+                Some("decision already sent")
+            }
             _ => None,
         }
     }
@@ -212,7 +257,10 @@ impl Window {
         self.used += 1;
         self.acknowledged |= intent == Intent::Acknowledge;
         self.summary |= intent == Intent::Summary;
-        self.decision |= intent == Intent::Decision;
+        self.decision |= matches!(
+            intent,
+            Intent::Decision | Intent::LiveDecision | Intent::DecisionPart
+        );
         Ok(Permit {
             token: self.token.clone(),
             generation: self.seen.back().cloned().unwrap_or_default(),
@@ -271,14 +319,23 @@ impl Window {
 
     // Only merge unsent jobs. An ambiguous in-flight request must keep its exact client ID and body.
     pub fn catch_up(&mut self, now: u64) -> Option<Pending> {
+        // Live input commands belong to the process holding the runner. Never
+        // merge them into durable reports or replay after consumption/restart.
+        self.pending.retain(|job| {
+            job.intent != Intent::LiveDecision
+                || pending_user_inputs().get(&job.ids[0]).is_some_and(|entry| {
+                    now.saturating_sub(entry.created_at_ms) < PROMPT_LIFETIME_MS
+                })
+        });
         self.pending
             .sort_by_key(|job| std::cmp::Reverse(job.intent.priority()));
         let index = self.pending.iter().position(|job| job.lease_until <= now)?;
         let mut job = self.pending.remove(index);
-        if !job.attempted {
+        if !job.attempted && job.intent != Intent::LiveDecision {
             let mut text = job.parts[0].1.clone();
             self.pending.retain(|other| {
-                if other.attempted
+                if other.intent == Intent::LiveDecision
+                    || other.attempted
                     || other.lease_until > now
                     || text.len() + other.parts[0].1.len() > 2800
                 {

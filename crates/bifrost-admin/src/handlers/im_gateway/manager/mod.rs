@@ -713,6 +713,27 @@ pub(super) fn default_task_name(prompt: &str) -> String {
     truncate_worker_title_text(first_line, 48)
 }
 
+// Bind exactly once, before a spawned or adopted task becomes available
+// for continuation. Rebinding on resume would leak old tasks after login changes.
+fn create_bound_task(
+    service: &SharedImGatewayService,
+    provider: Option<&ImProviderConfig>,
+    task: &ManagerTask,
+) -> std::result::Result<(), String> {
+    if let Some(cfg) = provider {
+        if let (Some(wx), Some(user)) = (
+            service.provider_client(cfg).weixin(),
+            task.im_receive_id
+                .as_deref()
+                .or(cfg.owner_open_id.as_deref()),
+        ) {
+            wx.worker_binding(cfg, user, &task.task_id, true)
+                .map_err(|error| error.to_string())?;
+        }
+    }
+    service.manager_store.create_task(task)
+}
+
 async fn handle_spawn_task(
     req: Request<Incoming>,
     service: &SharedImGatewayService,
@@ -1029,19 +1050,7 @@ async fn handle_spawn_task(
         finished_at: None,
     };
 
-    if let Some(cfg) = provider.as_ref() {
-        if let (Some(wx), Some(user)) = (
-            service.provider_client(cfg).weixin(),
-            task.im_receive_id
-                .as_deref()
-                .or(cfg.owner_open_id.as_deref()),
-        ) {
-            if let Err(error) = wx.worker_binding(cfg, user, &task.task_id, true) {
-                return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
-            }
-        }
-    }
-    if let Err(error) = service.manager_store.create_task(&task) {
+    if let Err(error) = create_bound_task(service, provider.as_ref(), &task) {
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error);
     }
     let _ = service.manager_store.append_task_event(
@@ -3228,7 +3237,7 @@ async fn handle_adopt_task(
         finished_at: Some(now),
     };
 
-    if let Err(error) = service.manager_store.create_task(&task) {
+    if let Err(error) = create_bound_task(service, provider.as_ref(), &task) {
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error);
     }
     let _ = crate::im_gateway::session_state::upsert_session_state(

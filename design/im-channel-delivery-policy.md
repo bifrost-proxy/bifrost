@@ -17,6 +17,8 @@
 - 按 provider、账号、绑定身份和收件人隔离。在数据目录复用 LocalSecretKey 加密上下文和待发内容。主进程与 IM Worker 在同一把文件锁内读最新状态、预扣和原子落盘，再释放锁发 HTTP。未确认也保留扣减。旧版仅按账号保存的 token 缺少来源及时间，升级后等新来信重新建立窗口。
 - 只从真实 getupdates 的有效用户消息刷新。事件标识持久去重，重复、回放、合成回调、机器人消息不能续期。明确限流与失效关闭当前窗口，下一次有效来信恢复。临时失败不封窗。仅明确超长才分片，部分成功只保留未确认部分。
 - 发送重要结果前持久登记，确认后删除。下次有效入站合并补发，给当前最终回复留位。稳定 client_id 用于未确认重试。服务端未承诺幂等，网络断开或确认落盘前崩溃时无法保证端到端恰好一次。媒体按独立请求预算，上传失败由调用方处理。不可写、损坏或存储满显式报错。
+- 创建和接管 Worker 时都绑定当时的收件身份，后续继续、回调和文字回答沿用该绑定。Worker 的待决策状态跟随任务保存。直接会话的 `/uir_answer` 只在当前进程持有的 30 分钟映射有效时单独补发，已回答、过期或重启失效的提问不再补发。长问题按一条决策准入，各分片分别扣减。
+- 原生工具结束请求失败后，允许以同一任务、轮次、工具、终态和请求标识重试，复用原始事件时间。重试也会扣减，必须留出最终回复，限流或上下文失效时仍须等新的有效来信。
 - 默认每窗口估计 8 次、23 小时，最后 2 次仅留给最终结果。可用服务进程环境变量 `BIFROST_WEIXIN_SEND_LIMIT`、`BIFROST_WEIXIN_WINDOW_SECS`、`BIFROST_WEIXIN_FINAL_RESERVE` 调整。所有进程使用一致配置。`im provider capabilities <id> --format json` 报告本地估算与待发数，禁止将其解释为服务端配额。延后不作为已送达，CLI 检查逐项回执。
 
 ## 可见进展与多格式协商
@@ -36,8 +38,8 @@
 | `--image`、`--file`、`--image-key`、`--file-key` | image / image_key，file / file_key | 图片、文件，匹配视频时按视频 | 图片、文件 |
 | `--video`、`--audio` | video 或 audio / file_key | 视频、音频文件 | 文件 |
 | `--quote` | quote / text | 引用摘录，无关联 | 引用摘录 |
-| `--card-json`、`--card-file`、`--card-title` 与 `--card-text` | card / card | 标题、正文和选项，无回调，快捷图文拆为图片和文本 | 原生卡片 |
-| `--progress start\|success\|failed\|cancelled` | progress / task_id, run_id, tool_id, tool_name, state | Type 11/12 | 独立文本，自动任务仍使用各自进度卡 |
+| `--card-json`、`--card-file`、`--card-title` 与 `--card-text` | card / card | 标题、正文、字段、表格声明列和选项，无回调，快捷图文拆为图片和文本 | 原生卡片 |
+| `--progress start\|success\|failed\|cancelled` | progress / task_id, run_id, tool_id, tool_name, state | Type 11/12 | 尊重回复与线程目标，自动任务仍使用各自进度卡 |
 | `--progress running\|waiting\|checking` | progress / task_id, run_id, state | 显式状态文本，每窗口至多一次 | 状态文本 |
 
 `POST /api/im-gateway/messages/send` 接收有序 parts。图文按顺序组合，快捷卡片附加在末尾。文件由 CLI 先上传取 key。设置 `require_native: true`（CLI `--require-native`）拒绝有损转换。显式 native_card、原生回复、线程、建议按钮需相应能力。每个 receipt 提供请求类型、送达形式、状态和适用的告警、错误及回执标识。只有 success 表示成功，deferred 是已排队，混合结果逐项处理。客户端对同一操作应复用 idempotency_key。示例请求如下。

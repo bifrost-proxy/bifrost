@@ -1681,15 +1681,19 @@ async fn send_bundle_part(
                 "{task_id} · {run_id} · {} {state}",
                 tool_id.as_deref().unwrap_or_default()
             );
-            return client
-                .send_intent(
-                    provider,
-                    target,
-                    &summary,
-                    stable_client_id,
-                    crate::im_gateway::delivery::Intent::Summary,
-                )
-                .await;
+            if client.feishu().is_none() || reply_to_message_id.is_none() {
+                return client
+                    .send_intent(
+                        provider,
+                        target,
+                        &summary,
+                        stable_client_id,
+                        crate::im_gateway::delivery::Intent::Summary,
+                    )
+                    .await;
+            }
+            converted = SendPartRequest::Text { text: summary };
+            &converted
         }
         _ => part,
     };
@@ -1842,9 +1846,41 @@ fn readable_card(card: &serde_json::Value) -> String {
                 }
             }
             serde_json::Value::Object(map) => {
+                // Only render cells declared by visible columns. Rows and
+                // button values may also carry hidden callback data.
+                if map.get("tag").and_then(|v| v.as_str()) == Some("table") {
+                    if let (Some(columns), Some(rows)) = (
+                        map.get("columns").and_then(|v| v.as_array()),
+                        map.get("rows").and_then(|v| v.as_array()),
+                    ) {
+                        for row in rows {
+                            let mut fields = Vec::new();
+                            for column in columns {
+                                let Some(name) = column["name"].as_str() else {
+                                    continue;
+                                };
+                                let Some(cell) = row.get(name) else { continue };
+                                let mut values = vec![];
+                                if cell.is_number() || cell.is_boolean() {
+                                    values.push(cell.to_string());
+                                } else {
+                                    visible(cell, &mut values);
+                                }
+                                if !values.is_empty() {
+                                    let title = column["display_name"].as_str().unwrap_or(name);
+                                    fields.push(format!("{title}：{}", values.join(" ")));
+                                }
+                            }
+                            if !fields.is_empty() {
+                                output.push(fields.join(" | "));
+                            }
+                        }
+                    }
+                    return;
+                }
                 for key in [
-                    "header", "title", "body", "elements", "columns", "content", "text", "alt",
-                    "actions", "options", "label", "url",
+                    "header", "title", "body", "elements", "fields", "columns", "content", "text",
+                    "alt", "actions", "options", "label", "url",
                 ] {
                     if let Some(child) = map.get(key) {
                         visible(child, output);

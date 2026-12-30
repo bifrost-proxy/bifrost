@@ -392,29 +392,11 @@ pub(super) async fn send_feishu_choice_card(
     }
 }
 
-#[derive(Clone, Debug)]
-pub(super) struct PendingUserInputEntry {
-    pub(super) binding: Option<String>,
-    pub(super) prompt_id: String,
-    pub(super) provider_id: String,
-    pub(super) session_key: String,
-    pub(super) task_id: Option<String>,
-    pub(super) card_markdown: String,
-    pub(super) options: Vec<String>,
-    pub(super) card_message_id: Option<String>,
-    pub(super) created_at_ms: u64,
-}
-
-static PENDING_USER_INPUTS: std::sync::OnceLock<dashmap::DashMap<String, PendingUserInputEntry>> =
-    std::sync::OnceLock::new();
-
-fn pending_user_inputs() -> &'static dashmap::DashMap<String, PendingUserInputEntry> {
-    PENDING_USER_INPUTS.get_or_init(dashmap::DashMap::new)
-}
+use crate::im_gateway::delivery::{pending_user_inputs, PendingUserInputEntry, PROMPT_LIFETIME_MS};
 
 pub(super) fn register_pending_user_input(prompt_id: String, entry: PendingUserInputEntry) {
     let map = pending_user_inputs();
-    let cutoff = now_ms().saturating_sub(30 * 60 * 1000);
+    let cutoff = now_ms().saturating_sub(PROMPT_LIFETIME_MS);
     map.retain(|_, existing| existing.created_at_ms >= cutoff);
     map.insert(prompt_id, entry);
 }
@@ -438,7 +420,7 @@ pub(super) fn take_bound_user_input(
                 && entry.binding.as_ref().is_none_or(|binding| {
                     sender.is_some_and(|user| {
                         index < entry.options.len()
-                            && now_ms().saturating_sub(entry.created_at_ms) < 30 * 60 * 1000
+                            && now_ms().saturating_sub(entry.created_at_ms) < PROMPT_LIFETIME_MS
                             && (!provider.owner_auth_enabled
                                 || provider.owner_open_id.as_deref() == Some(user))
                             && *binding
@@ -618,13 +600,28 @@ pub(super) async fn send_user_input_choice_card_with_receipt(
         markdown =
             crate::im_gateway::owner_auth::redact_outbound_credentials(&lines.join("\n"), &extra)
                 .into_owned();
+        // Publish the mapping before the request can be delivered or deferred.
+        register_pending_user_input(
+            answer_id.clone(),
+            PendingUserInputEntry {
+                binding: binding.clone(),
+                prompt_id: prompt.prompt_id.clone(),
+                provider_id: provider.id.clone(),
+                session_key: session_key.to_owned(),
+                task_id: None,
+                card_markdown: markdown.clone(),
+                options: option_labels.clone(),
+                card_message_id: None,
+                created_at_ms: now_ms(),
+            },
+        );
         client
             .send_intent(
                 provider,
                 &target,
                 &markdown,
                 Some(&answer_id),
-                crate::im_gateway::delivery::Intent::Decision,
+                crate::im_gateway::delivery::Intent::LiveDecision,
             )
             .await
     } else {
@@ -714,20 +711,28 @@ pub(super) async fn send_user_input_choice_card_with_receipt(
         event_id: None,
         reaction_added: None,
     });
-    register_pending_user_input(
-        answer_id,
-        PendingUserInputEntry {
-            binding,
-            prompt_id: prompt.prompt_id.clone(),
-            provider_id: provider.id.clone(),
-            session_key: session_key.to_string(),
-            task_id,
-            card_markdown: markdown,
-            options: option_labels,
-            card_message_id: card_message_id.clone(),
-            created_at_ms: now_ms(),
-        },
-    );
+    if compact {
+        if status == MessageStatus::Failed {
+            pending_user_inputs().remove(&answer_id);
+        } else if let Some(mut entry) = pending_user_inputs().get_mut(&answer_id) {
+            entry.card_message_id = card_message_id.clone();
+        }
+    } else {
+        register_pending_user_input(
+            answer_id,
+            PendingUserInputEntry {
+                binding,
+                prompt_id: prompt.prompt_id.clone(),
+                provider_id: provider.id.clone(),
+                session_key: session_key.to_string(),
+                task_id,
+                card_markdown: markdown,
+                options: option_labels,
+                card_message_id: card_message_id.clone(),
+                created_at_ms: now_ms(),
+            },
+        );
+    }
     Some(AgentReplyReceipt {
         message_id: card_message_id,
         thread_id: card_thread_id,

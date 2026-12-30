@@ -251,7 +251,7 @@ impl WeixinProvider {
         config: &ImProviderConfig,
         target: &ImTarget,
         id: &str,
-        item: Value,
+        mut item: Value,
         progress: Option<&WeixinToolProgress<'_>>,
     ) -> Result<SendResult> {
         Self::bot_token(config)?;
@@ -280,13 +280,36 @@ impl WeixinProvider {
                     .insert(key.clone(), ToolState::Starting(now + 60_000));
                 state.reserve(budget, now, Intent::Tool)
             } else {
-                if !matches!(state.tools.get(key),Some(ToolState::Active(until)) if *until>now) {
-                    return Err(BifrostError::Config(
-                        "unpaired or duplicate tool finish".into(),
-                    ));
-                }
-                state.tools.insert(key.clone(), ToolState::Done);
-                state.reserve(budget, now, Intent::ToolFinish)
+                // A lost response can be retried with exactly the same request,
+                // never concurrently and never at the expense of the last reply.
+                let request = digest(json!([id, item["tool_call_result_item"]]).to_string());
+                let (until, intent) = match state.tools.get(key) {
+                    Some(ToolState::Active(until)) if *until > now => (*until, Intent::ToolFinish),
+                    Some(ToolState::Finishing {
+                        until,
+                        retry_after,
+                        request: expected,
+                        created_at,
+                    }) if *until > now && *retry_after <= now && *expected == request => {
+                        item["create_time_ms"] = json!(*created_at);
+                        (*until, Intent::ToolFinishRetry)
+                    }
+                    _ => {
+                        return Err(BifrostError::Config(
+                            "unpaired or duplicate tool finish".into(),
+                        ))
+                    }
+                };
+                state.tools.insert(
+                    key.clone(),
+                    ToolState::Finishing {
+                        until,
+                        retry_after: now + 60_000,
+                        request,
+                        created_at: item["create_time_ms"].as_u64().unwrap_or(now),
+                    },
+                );
+                state.reserve(budget, now, intent)
             }
         })?;
         let active = self.active_channel_run_id(config, &target.receive_id);
@@ -308,11 +331,15 @@ impl WeixinProvider {
             .await
         {
             Ok(receipt) => {
-                if let (true, Some(key)) = (starting, key.as_ref()) {
+                if let Some(key) = key.as_ref() {
                     self.window(config, &target.receive_id, true, |state| {
                         state.tools.insert(
                             key.clone(),
-                            ToolState::Active(now_ms() + Self::budget().window_secs * 1000),
+                            if starting {
+                                ToolState::Active(now_ms() + Self::budget().window_secs * 1000)
+                            } else {
+                                ToolState::Done
+                            },
                         );
                         Ok(())
                     })?;
@@ -321,8 +348,14 @@ impl WeixinProvider {
             }
             Err(error) => {
                 self.window(config, &target.receive_id, true, |state| {
-                    if let (true, Some(key)) = (starting, key.as_ref()) {
-                        state.tools.remove(key);
+                    if let Some(key) = key.as_ref() {
+                        if starting {
+                            state.tools.remove(key);
+                        } else if let Some(ToolState::Finishing { retry_after, .. }) =
+                            state.tools.get_mut(key)
+                        {
+                            *retry_after = 0;
+                        }
                     }
                     Self::record_failure(state, &permit, &error);
                     Ok(())
@@ -443,7 +476,14 @@ impl WeixinProvider {
                 if !replay && job.ids.len() == 1 && !job.attempted {
                     state.promote_proactive(&mut job, now)?;
                 }
-                let result = match state.reserve(budget, now, intent) {
+                let attempt = if split_total > 0
+                    && matches!(intent, Intent::Decision | Intent::LiveDecision)
+                {
+                    Intent::DecisionPart
+                } else {
+                    intent
+                };
+                let result = match state.reserve(budget, now, attempt) {
                     Ok(permit) => {
                         job.attempted = true;
                         job.lease_until = now + 60_000;
