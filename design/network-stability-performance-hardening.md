@@ -88,7 +88,7 @@ active-summary 始终先使用本地目录名生成响应。远端补全是旁�
 - **出站 UDP Relay 缓冲与背压**：`crates/bifrost-proxy/src/proxy/encrypted/tunnels/mod.rs` 的直连 UDP relay 改为通过 `bind_tuned_udp` 显式调优 `SO_RCVBUF`/`SO_SNDBUF`，避免 Linux 默认 208 KiB 缓冲在突发流量或嵌套转发下产生大量 `UdpRcvbufErrors`；直连回包发送改为带空闲超时的有界异步背压，消除 `try_send` 静默丢包。
 - **回环 UDP Relay 长空闲超时**：对 `via_proxy` 指向 `127.0.0.1`/`::1` 的本机 WireGuard 中继自动采用更长的回环空闲超时（默认 300s），避免频繁换端口引发 `REKEY_TIMEOUT` 与 `CONNECTION_EXPIRED`。
 - **WireGuard 监听发送缓冲与过期清理**：`wireguard.rs` 同步设置 `SO_RCVBUF` 与 `SO_SNDBUF`；在 `WireGuardError::ConnectionExpired` 时输出包含用户与旧端点的结构化告警并清空失效 `peer`，停止向已关闭端口发送空包。
-- **客户端防回环绕过与嵌套 MTU 收敛**：`devices/export.rs` 在服务端地址为公网 IP 字面量时于客户端路由规则中插入 `/32` 或 `/128` 的 `DIRECT` 规则，避免虚拟机或嵌套设备将服务端公网 IP 回环送入外层隧道；`managed.rs` 在 `via_proxy: true` 时将嵌套 WireGuard MTU 收敛至 `1200`，减少外层 QUIC 数据报分片。
+- **客户端防回环绕过**：`devices/export.rs` 在服务端地址为公网 IP 字面量时于客户端路由规则中插入 `/32` 或 `/128` 的 `DIRECT` 规则，避免虚拟机或嵌套设备将服务端公网 IP 回环送入外层隧道（嵌套 WireGuard 保持 RFC 8200 与原生客户端要求的最低合法 MTU `1280`）。
 - **上行建连超时诊断与 IPv4 优先竞速**：`routing.rs` 在 fast-path 与常规路径的建连超时中统一输出目标 `host:port`、来源类型、耗时与超时阈值；`dns.rs` 支持在双栈解析结果中优先尝试 IPv4 并将 IPv6 保留为 Happy Eyeballs 备选。
 
 ### 可动态调整的配置参数（`config.toml` + Admin API）

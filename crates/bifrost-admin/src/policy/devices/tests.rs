@@ -2116,7 +2116,7 @@ fn profile_sync_template_boundary() {
 }
 
 #[test]
-fn export_public_ip_adds_direct_bypass_and_via_proxy_lowers_mtu() {
+fn export_public_ip_adds_direct_bypass_and_keeps_valid_via_proxy_mtu() {
     let dir = tempfile::tempdir().unwrap();
     let c = setup(dir.path());
     c.publish(0, super::super::tests::fixture()).unwrap();
@@ -2152,14 +2152,14 @@ fn export_public_ip_adds_direct_bypass_and_via_proxy_lowers_mtu() {
     .unwrap();
     let id = created["created_id"].as_str().unwrap();
 
-    // Public IPv4 host gets a DIRECT /32 bypass rule and nested via_proxy MTU=1200.
+    // Public IPv4 host gets a DIRECT /32 bypass rule while keeping RFC 8200 minimum MTU=1280.
     let exported = apply(
         &c,
         json!({"action": "export", "id": id, "host": "43.160.209.254"}),
     )
     .unwrap();
     let cfg = &exported["config"];
-    assert_eq!(cfg["endpoints"][0]["mtu"], 1200);
+    assert_eq!(cfg["endpoints"][0]["mtu"], 1280);
     assert_eq!(cfg["endpoints"][0]["detour"], "gateway");
     let rules = cfg["route"]["rules"].as_array().unwrap();
     assert!(rules.iter().any(|r| {
@@ -2190,7 +2190,7 @@ fn export_public_ip_adds_direct_bypass_and_via_proxy_lowers_mtu() {
         .iter()
         .any(|r| r.get("ip_cidr") == Some(&json!(["192.168.1.50/32"]))));
 
-    // Disabling via_proxy restores standard 1280 MTU.
+    // Disabling via_proxy keeps standard 1280 MTU and removes detour.
     apply(
         &c,
         json!({
