@@ -1409,7 +1409,11 @@ test("account management preserves credential issuance, profile download, edit, 
   page,
 }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
-  const { deviceActions, pageErrors } = await installPolicyMocks(page);
+  const { state, deviceActions, pageErrors } = await installPolicyMocks(page);
+  // Exercise manual generation. A suggested host triggers an export on mount.
+  state.accounts.listeners = state.accounts.listeners.map((listener) =>
+    listener.protocol === "tuic" ? { ...listener, host: "" } : listener,
+  );
 
   await page.goto("/_bifrost/policy");
   await page.getByRole("tab", { name: /Devices & Accounts/ }).click();
@@ -1450,6 +1454,9 @@ test("account management preserves credential issuance, profile download, edit, 
   await expect(row).toBeVisible();
 
   await row.getByRole("button", { name: /QR & files$/ }).click();
+  const server = dialog.getByRole("textbox", { name: "Server address" });
+  await expect(server).toHaveValue("");
+  await server.fill("198.51.100.1");
   await dialog.getByRole("button", { name: "Generate profile" }).click();
   await expect(dialog.getByText(/^1 \/ 2$/)).toBeVisible();
   await expect(dialog.getByText(/^2 \/ 2$/)).toBeVisible();
@@ -1472,9 +1479,10 @@ test("account management preserves credential issuance, profile download, edit, 
     expect(content.byteLength).toBeGreaterThan(0);
     if (extension === "json") {
       const parsed = JSON.parse(content.toString("utf-8")) as {
-        outbounds?: Array<{ type?: string }>;
+        outbounds?: Array<{ type?: string; server?: string }>;
       };
       expect(parsed.outbounds?.[0]?.type).toBe("tuic");
+      expect(parsed.outbounds?.[0]?.server).toBe("198.51.100.1");
     }
     await file.delete();
   }
