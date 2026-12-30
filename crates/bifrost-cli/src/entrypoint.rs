@@ -1,5 +1,6 @@
 use bifrost_core::{
-    init_logging_with_config, install_panic_hook, BifrostError, LogConfig, LogOutput,
+    init_logging_with_config, init_stderr_logging, install_panic_hook, BifrostError, LogConfig,
+    LogGuard, LogOutput,
 };
 use bifrost_storage::{data_dir, set_data_dir, ConfigManager, DEFAULT_REMOTE_BASE_URL};
 use bifrost_tls::init_crypto_provider;
@@ -251,13 +252,62 @@ fn command_needs_console_logs(command: Option<&Commands>) -> bool {
     }
 }
 
+fn allows_stderr_logging_fallback(cli: &Cli) -> bool {
+    cli.log_output.is_none() && cli.log_dir.is_none()
+}
+
+fn effective_log_level(log_level: Option<&str>) -> &str {
+    log_level.unwrap_or("info")
+}
+
+fn fallback_stderr_log_level(log_level: Option<&str>) -> &str {
+    log_level.unwrap_or("warn")
+}
+
+fn init_cli_logging(cli: &Cli) -> bifrost_core::Result<LogGuard> {
+    let log_dir = cli
+        .log_dir
+        .clone()
+        .unwrap_or_else(|| data_dir().join("logs"));
+
+    let log_outputs = effective_log_outputs(cli);
+
+    let log_config = LogConfig::new(
+        effective_log_level(cli.log_level.as_deref()).to_string(),
+        log_dir,
+    )
+    .with_outputs(log_outputs)
+    .with_retention_days(cli.log_retention_days);
+
+    let log_dir_display = log_config.log_dir.display().to_string();
+    match init_logging_with_config(&log_config) {
+        Ok(guard) => {
+            let msg = format!(
+                "logging initialized (log_dir={log_dir_display}, outputs={:?})",
+                log_config.outputs
+            );
+            tracing::info!(target: "bifrost_cli::logging", "{msg}");
+            Ok(guard)
+        }
+        Err(file_error) if allows_stderr_logging_fallback(cli) => {
+            let guard = init_stderr_logging(fallback_stderr_log_level(cli.log_level.as_deref()))?;
+            let msg = format!(
+                "default log directory unavailable; logging initialized on stderr (log_dir={log_dir_display}, error={file_error})"
+            );
+            tracing::info!(target: "bifrost_cli::logging", "{msg}");
+            Ok(guard)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn effective_log_outputs(cli: &Cli) -> Vec<LogOutput> {
     if command_uses_stdout_protocol(cli.command.as_ref()) {
         vec![LogOutput::File]
     } else if command_needs_console_logs(cli.command.as_ref()) {
         vec![LogOutput::Console, LogOutput::File]
     } else {
-        LogOutput::parse(&cli.log_output)
+        LogOutput::parse(cli.log_output.as_deref().unwrap_or("file"))
     }
 }
 
@@ -326,27 +376,8 @@ pub(crate) fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
     let _log_guard = if is_daemon_mode || is_client_mode || is_vpn {
         None
     } else {
-        let log_dir = cli
-            .log_dir
-            .clone()
-            .unwrap_or_else(|| data_dir().join("logs"));
-
-        let log_outputs = effective_log_outputs(&cli);
-
-        let log_config = LogConfig::new(cli.log_level.clone(), log_dir)
-            .with_outputs(log_outputs)
-            .with_retention_days(cli.log_retention_days);
-
-        match init_logging_with_config(&log_config) {
-            Ok(guard) => {
-                tracing::info!(
-                    target: "bifrost_cli::logging",
-                    log_dir = %log_config.log_dir.display(),
-                    outputs = ?log_config.outputs,
-                    "logging initialized"
-                );
-                Some(guard)
-            }
+        match init_cli_logging(&cli) {
+            Ok(guard) => Some(guard),
             Err(e) => {
                 eprintln!("Failed to initialize logging: {}", e);
                 std::process::exit(1);
@@ -430,7 +461,7 @@ pub(crate) fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
                 effective_port,
                 effective_host,
                 effective_socks5_port,
-                &cli.log_level,
+                effective_log_level(cli.log_level.as_deref()),
                 daemon_flag,
                 cli.log_dir
                     .clone()
@@ -932,7 +963,7 @@ pub(crate) fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
             cli.port,
             cli.host.clone(),
             cli.socks5_port,
-            &cli.log_level,
+            effective_log_level(cli.log_level.as_deref()),
             false,
             cli.log_dir
                 .clone()
@@ -1171,10 +1202,53 @@ mod tests {
     }
 
     #[test]
+    fn default_logging_allows_stderr_fallback_across_commands_unless_explicitly_configured() {
+        for args in [
+            vec!["bifrost", "remote", "job", "list"],
+            vec!["bifrost", "remote", "mcp"],
+            vec!["bifrost", "start"],
+            vec!["bifrost", "status"],
+            vec!["bifrost", "mcp"],
+            vec!["bifrost", "completions", "zsh"],
+        ] {
+            let cli = Cli::parse_from(args);
+            assert!(allows_stderr_logging_fallback(&cli));
+            assert_eq!(effective_log_level(cli.log_level.as_deref()), "info");
+            assert_eq!(fallback_stderr_log_level(cli.log_level.as_deref()), "warn");
+        }
+        for args in [
+            vec!["bifrost", "--log-output", "file", "remote", "job", "list"],
+            vec![
+                "bifrost",
+                "--log-output",
+                "console",
+                "remote",
+                "job",
+                "list",
+            ],
+            vec!["bifrost", "--log-dir", ".", "remote", "job", "list"],
+            vec!["bifrost", "--log-output", "file", "status"],
+            vec!["bifrost", "--log-dir", ".", "completions", "zsh"],
+        ] {
+            assert!(!allows_stderr_logging_fallback(&Cli::parse_from(args)));
+        }
+
+        let explicit_level = Cli::parse_from(["bifrost", "--log-level", "debug", "status"]);
+        assert_eq!(
+            effective_log_level(explicit_level.log_level.as_deref()),
+            "debug"
+        );
+        assert_eq!(
+            fallback_stderr_log_level(explicit_level.log_level.as_deref()),
+            "debug"
+        );
+    }
+
+    #[test]
     fn default_log_output_writes_file_only() {
         let cli = Cli::parse_from(["bifrost", "start", "--no-system-proxy"]);
 
-        assert_eq!(cli.log_output, "file");
+        assert!(cli.log_output.is_none());
         assert_eq!(effective_log_outputs(&cli), vec![LogOutput::File]);
     }
 

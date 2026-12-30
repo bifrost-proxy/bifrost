@@ -183,19 +183,17 @@ pub struct Cli {
     #[arg(
         short,
         long,
-        default_value = "info",
         value_parser = ["trace", "debug", "info", "warn", "error"],
-        help = "Log level [trace|debug|info|warn|error]"
+        help = "Log level [trace|debug|info|warn|error] (default: info)"
     )]
-    pub log_level: String,
+    pub log_level: Option<String>,
 
     #[arg(
         long,
-        default_value = "file",
         value_parser = ["console", "file", "console,file"],
-        help = "Log output targets: file (default) or console/console,file (also keeps file logging)"
+        help = "Log output targets: file (default; falls back to stderr if the default log directory is unavailable) or console/console,file (also keeps file logging)"
     )]
-    pub log_output: String,
+    pub log_output: Option<String>,
 
     #[arg(long, value_hint = ValueHint::DirPath, help = "Log file directory (default: <data_dir>/logs)")]
     pub log_dir: Option<PathBuf>,

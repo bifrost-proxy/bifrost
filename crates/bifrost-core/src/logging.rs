@@ -431,6 +431,22 @@ pub fn rotate_daemon_err_log(log_dir: &Path, retention_days: u32) -> Result<()> 
     Ok(())
 }
 
+/// Initialize CLI diagnostics on stderr without creating a log directory.
+pub fn init_stderr_logging(level: &str) -> Result<LogGuard> {
+    let filter = build_env_filter(level)?;
+    let layer = fmt::layer()
+        .with_writer(std::io::stderr)
+        .with_target(true)
+        .with_file(true)
+        .with_line_number(true);
+    log_registry()
+        .with(filter)
+        .with(layer)
+        .try_init()
+        .map_err(|error| BifrostError::Config(format!("Failed to initialize logging: {error}")))?;
+    Ok(LogGuard { _file_guard: None })
+}
+
 pub fn init_logging_with_config(config: &LogConfig) -> Result<LogGuard> {
     let filter = build_env_filter(&config.level)?;
 
@@ -609,6 +625,33 @@ pub fn reinit_logging_for_daemon(log_dir: &Path, retention_days: u32, level: &st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stderr_logging_initializes_in_a_subprocess_without_files() {
+        if std::env::var_os("BIFROST_TEST_STDERR_LOGGING").is_some() {
+            assert!(init_stderr_logging("foo=notalevel").is_err());
+            let _guard = init_stderr_logging("info").unwrap();
+            assert!(init_stderr_logging("info").is_err());
+            tracing::info!("stderr-logging-regression");
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "logging::tests::stderr_logging_initializes_in_a_subprocess_without_files",
+                "--nocapture",
+            ])
+            .env("BIFROST_TEST_STDERR_LOGGING", "1")
+            .env_remove("RUST_LOG")
+            .current_dir(root.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output);
+        assert!(String::from_utf8_lossy(&output.stderr).contains("stderr-logging-regression"));
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("stderr-logging-regression"));
+        assert!(std::fs::read_dir(root.path()).unwrap().next().is_none());
+    }
 
     #[test]
     fn test_log_output_parse() {
