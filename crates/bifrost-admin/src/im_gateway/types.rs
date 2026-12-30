@@ -67,7 +67,6 @@ pub fn normalize_provider_base_url(provider: &mut ImProviderConfig) {
 fn normalize_feishu_base_url(base_url: Option<&str>) -> String {
     normalize_feishu_base_url_with_loopback(
         base_url,
-        // Unit tests need the same explicit mock opt-in under cargo test --release.
         cfg!(any(test, debug_assertions))
             && std::env::var("BIFROST_E2E_ALLOW_FEISHU_LOOPBACK_BASE_URL").as_deref() == Ok("1"),
     )
@@ -80,7 +79,7 @@ fn normalize_feishu_base_url_with_loopback(base_url: Option<&str>, allow_loopbac
 
     // Black-box E2E tests need to exercise the real Feishu HTTP client without
     // contacting Feishu. Keep the production allowlist closed unless the test
-    // harness explicitly opts into a loopback-only endpoint in a debug build.
+    // harness explicitly opts into a loopback-only endpoint in a debug build or unit test.
     if allow_loopback
         && url::Url::parse(base_url).is_ok_and(|url| {
             url.scheme() == "http"
