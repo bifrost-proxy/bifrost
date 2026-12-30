@@ -329,16 +329,56 @@ pub(super) async fn run_command_with_approval(
     let existing_thread_id = command_spec::codex_thread_id_from_params(request);
     let (thread_method, thread_params) =
         build_thread_request(request, existing_thread_id.as_deref());
-    send_jsonrpc_request(&mut stdin, 2, thread_method, thread_params).await?;
-    let thread_response = read_handshake_response(
+    let mut next_handshake_id = 2u64;
+    let thread_request_id = next_handshake_id;
+    next_handshake_id += 1;
+    send_jsonrpc_request(
+        &mut stdin,
+        thread_request_id,
+        thread_method,
+        thread_params.clone(),
+    )
+    .await?;
+    let thread_response = match read_handshake_response_outcome(
         &mut lines,
-        2,
+        thread_request_id,
         existing_thread_id.as_deref(),
         &mut stdout_bytes,
         &mut events,
         progress_tx.as_ref(),
     )
-    .await?;
+    .await?
+    {
+        HandshakeOutcome::Ok(result) => result,
+        HandshakeOutcome::RpcError { code, message } => {
+            if let Some(fallback_params) =
+                thread_resume_fallback_params(thread_method, &thread_params, code, &message)
+            {
+                tracing::warn!(
+                    run_id,
+                    adapter = %request.adapter,
+                    rpc_code = ?code,
+                    error = %message,
+                    "app-server rejected thread/resume with excludeTurns=true; retrying once without excludeTurns"
+                );
+                let retry_request_id = next_handshake_id;
+                next_handshake_id += 1;
+                send_jsonrpc_request(&mut stdin, retry_request_id, thread_method, fallback_params)
+                    .await?;
+                read_handshake_response(
+                    &mut lines,
+                    retry_request_id,
+                    existing_thread_id.as_deref(),
+                    &mut stdout_bytes,
+                    &mut events,
+                    progress_tx.as_ref(),
+                )
+                .await?
+            } else {
+                return Err(message);
+            }
+        }
+    };
     let response_thread_id = thread_response
         .get("thread")
         .and_then(|thread| thread.get("id"))
@@ -387,16 +427,17 @@ pub(super) async fn run_command_with_approval(
     }
 
     let client_user_message_id = format!("bifrost-{run_id}");
+    let turn_request_id = next_handshake_id;
     send_jsonrpc_request(
         &mut stdin,
-        3,
+        turn_request_id,
         "turn/start",
         build_turn_start_request(request, &thread_id, prompt.clone(), &client_user_message_id),
     )
     .await?;
     let turn_response = read_handshake_response(
         &mut lines,
-        3,
+        turn_request_id,
         Some(&thread_id),
         &mut stdout_bytes,
         &mut events,
@@ -1269,11 +1310,10 @@ fn build_thread_request(
     let mut params = serde_json::Map::new();
     if let Some(thread_id) = existing_thread_id {
         params.insert("threadId".to_string(), serde_json::json!(thread_id));
-        // Some legacy Traex rollouts cannot materialize the response history; the
+        // Avoid deprecated full-history hydration on resume (Codex & Traex);
+        // Bifrost only reads thread.id from the thread/resume response, and the
         // thread remains fully available to the following turn/start request.
-        if request.adapter == TRAEX_ADAPTER {
-            params.insert("excludeTurns".to_string(), serde_json::json!(true));
-        }
+        params.insert("excludeTurns".to_string(), serde_json::json!(true));
     }
     if let Some(work_dir) = request.work_dir.as_ref() {
         params.insert(
@@ -1647,14 +1687,63 @@ async fn write_jsonrpc_frame(
         .map_err(|error| format!("flush app-server request failed: {error}"))
 }
 
-async fn read_until_response(
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HandshakeOutcome {
+    Ok(serde_json::Value),
+    RpcError { code: Option<i64>, message: String },
+}
+
+fn should_retry_thread_resume_without_exclude_turns(code: Option<i64>, message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("excludeturns") || lower.contains("exclude_turns") {
+        return true;
+    }
+    if code != Some(-32602) {
+        return false;
+    }
+    if lower.contains("thread not found")
+        || lower.contains("threadid")
+        || lower.contains("thread_id")
+        || lower.contains("missing field")
+    {
+        return false;
+    }
+    lower.contains("invalid params")
+        || lower.contains("unknown field")
+        || lower.contains("unknown param")
+        || lower.contains("unrecognized")
+        || lower.contains("unexpected field")
+        || lower.contains("additional properties")
+        || lower.contains("deserialize")
+}
+
+fn strip_exclude_turns(params: &serde_json::Value) -> Option<serde_json::Value> {
+    let mut obj = params.as_object()?.clone();
+    obj.remove("excludeTurns")?;
+    Some(serde_json::Value::Object(obj))
+}
+
+fn thread_resume_fallback_params(
+    method: &str,
+    params: &serde_json::Value,
+    code: Option<i64>,
+    message: &str,
+) -> Option<serde_json::Value> {
+    if method != "thread/resume" || !should_retry_thread_resume_without_exclude_turns(code, message)
+    {
+        return None;
+    }
+    strip_exclude_turns(params)
+}
+
+async fn read_until_response_outcome(
     lines: &mut tokio::io::Lines<tokio::io::BufReader<DuplexStream>>,
     expected_id: u64,
     root_thread_id: Option<&str>,
     stdout_bytes: &mut Vec<u8>,
     events: &mut Vec<ExternalCliProgressEvent>,
     progress_tx: Option<&mpsc::Sender<ExternalCliProgressEvent>>,
-) -> Result<serde_json::Value, String> {
+) -> Result<HandshakeOutcome, String> {
     loop {
         let line = lines
             .next_line()
@@ -1666,11 +1755,15 @@ async fn read_until_response(
             .map_err(|error| format!("parse app-server response failed: {error}; line={line}"))?;
         if frame.get("id").and_then(serde_json::Value::as_u64) == Some(expected_id) {
             if let Some(error) = frame.get("error") {
-                return Err(jsonrpc_error_message(error));
+                return Ok(HandshakeOutcome::RpcError {
+                    code: error.get("code").and_then(serde_json::Value::as_i64),
+                    message: jsonrpc_error_message(error),
+                });
             }
             return frame
                 .get("result")
                 .cloned()
+                .map(HandshakeOutcome::Ok)
                 .ok_or_else(|| format!("app-server response {expected_id} missing result"));
         }
         if root_thread_id.is_some_and(|root_thread_id| {
@@ -1687,17 +1780,17 @@ async fn read_until_response(
     }
 }
 
-async fn read_handshake_response(
+async fn read_handshake_response_outcome(
     lines: &mut tokio::io::Lines<tokio::io::BufReader<DuplexStream>>,
     expected_id: u64,
     root_thread_id: Option<&str>,
     stdout_bytes: &mut Vec<u8>,
     events: &mut Vec<ExternalCliProgressEvent>,
     progress_tx: Option<&mpsc::Sender<ExternalCliProgressEvent>>,
-) -> Result<serde_json::Value, String> {
+) -> Result<HandshakeOutcome, String> {
     timeout(
         Duration::from_secs(HANDSHAKE_TIMEOUT_SECS),
-        read_until_response(
+        read_until_response_outcome(
             lines,
             expected_id,
             root_thread_id,
@@ -1710,6 +1803,29 @@ async fn read_handshake_response(
     .map_err(|_| {
         format!("app-server request {expected_id} timed out after {HANDSHAKE_TIMEOUT_SECS} seconds")
     })?
+}
+
+async fn read_handshake_response(
+    lines: &mut tokio::io::Lines<tokio::io::BufReader<DuplexStream>>,
+    expected_id: u64,
+    root_thread_id: Option<&str>,
+    stdout_bytes: &mut Vec<u8>,
+    events: &mut Vec<ExternalCliProgressEvent>,
+    progress_tx: Option<&mpsc::Sender<ExternalCliProgressEvent>>,
+) -> Result<serde_json::Value, String> {
+    match read_handshake_response_outcome(
+        lines,
+        expected_id,
+        root_thread_id,
+        stdout_bytes,
+        events,
+        progress_tx,
+    )
+    .await?
+    {
+        HandshakeOutcome::Ok(result) => Ok(result),
+        HandshakeOutcome::RpcError { message, .. } => Err(message),
+    }
 }
 
 pub(super) fn record_stdout_line(bytes: &mut Vec<u8>, line: &str) {
@@ -2599,7 +2715,7 @@ for line in sys.stdin:
     }
 
     #[test]
-    fn only_traex_thread_resume_excludes_history_turns() {
+    fn thread_resume_excludes_history_turns_for_codex_and_traex() {
         let traex = request(TRAEX_ADAPTER);
         let (start_method, start_params) = build_thread_request(&traex, None);
         let (resume_method, resume_params) =
@@ -2612,9 +2728,86 @@ for line in sys.stdin:
         assert_eq!(resume_params["excludeTurns"], true);
 
         let codex = request(DEFAULT_ADAPTER);
-        let (method, params) = build_thread_request(&codex, Some("codex-thread"));
-        assert_eq!(method, "thread/resume");
-        assert!(params.get("excludeTurns").is_none(), "{params}");
+        let (codex_start_method, codex_start_params) = build_thread_request(&codex, None);
+        assert_eq!(codex_start_method, "thread/start");
+        assert!(
+            codex_start_params.get("excludeTurns").is_none(),
+            "{codex_start_params}"
+        );
+
+        let (codex_resume_method, codex_resume_params) =
+            build_thread_request(&codex, Some("codex-thread"));
+        assert_eq!(codex_resume_method, "thread/resume");
+        assert_eq!(codex_resume_params["threadId"], "codex-thread");
+        assert_eq!(codex_resume_params["excludeTurns"], true);
+    }
+
+    #[test]
+    fn thread_resume_exclude_turns_fallback_matcher_and_strip_work() {
+        assert!(should_retry_thread_resume_without_exclude_turns(
+            Some(-32602),
+            "unknown field `excludeTurns`, expected one of `threadId`, `cwd`"
+        ));
+        assert!(should_retry_thread_resume_without_exclude_turns(
+            Some(-32602),
+            "Invalid params"
+        ));
+        assert!(should_retry_thread_resume_without_exclude_turns(
+            Some(-32602),
+            "failed to deserialize request payload"
+        ));
+        assert!(!should_retry_thread_resume_without_exclude_turns(
+            Some(-32602),
+            "unhandled validation error"
+        ));
+        assert!(should_retry_thread_resume_without_exclude_turns(
+            Some(-32600),
+            "unsupported option exclude_turns"
+        ));
+        assert!(!should_retry_thread_resume_without_exclude_turns(
+            Some(-32602),
+            "thread not found"
+        ));
+        assert!(!should_retry_thread_resume_without_exclude_turns(
+            Some(-32602),
+            "invalid threadId"
+        ));
+        assert!(!should_retry_thread_resume_without_exclude_turns(
+            Some(-32602),
+            "missing field `threadId`"
+        ));
+        assert!(!should_retry_thread_resume_without_exclude_turns(
+            Some(-32603),
+            "internal server error"
+        ));
+
+        let test_cwd = std::env::temp_dir().join("ws").display().to_string();
+        let original = serde_json::json!({
+            "threadId": "codex-thread-1",
+            "excludeTurns": true,
+            "cwd": test_cwd,
+            "model": "gpt-5.4"
+        });
+        let stripped = strip_exclude_turns(&original).expect("should strip excludeTurns");
+        assert!(stripped.get("excludeTurns").is_none());
+        assert_eq!(stripped["threadId"], "codex-thread-1");
+        assert_eq!(stripped["cwd"], test_cwd);
+        assert_eq!(stripped["model"], "gpt-5.4");
+        assert!(strip_exclude_turns(&stripped).is_none());
+        assert!(thread_resume_fallback_params(
+            "thread/start",
+            &original,
+            Some(-32602),
+            "Invalid params"
+        )
+        .is_none());
+        assert!(thread_resume_fallback_params(
+            "thread/resume",
+            &original,
+            Some(-32602),
+            "unknown field `excludeTurns`"
+        )
+        .is_some());
     }
 
     #[test]
@@ -4153,6 +4346,157 @@ for line in sys.stdin:
             .events
             .iter()
             .any(|event| event.content == "legacy resume continued"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mock_codex_resume_sends_exclude_turns_and_continues() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let executable = mock_app_server(
+            &temp_dir,
+            "mock-codex-exclude-turns",
+            r#"#!/usr/bin/env python3
+import json, sys
+def send(value): print(json.dumps(value, separators=(",", ":")), flush=True)
+for line in sys.stdin:
+    frame = json.loads(line); method, request_id = frame.get("method"), frame.get("id")
+    if method == "initialize":
+        send({"jsonrpc":"2.0","id":request_id,"result":{}})
+    elif method == "thread/resume":
+        assert frame["params"]["threadId"] == "codex-thread-slim"
+        assert frame["params"]["excludeTurns"] is True
+        send({"jsonrpc":"2.0","id":request_id,"result":{"thread":{"id":"codex-thread-slim"}}})
+    elif method == "turn/start":
+        assert frame["params"]["threadId"] == "codex-thread-slim"
+        send({"jsonrpc":"2.0","id":request_id,"result":{"turn":{"id":"codex-next-turn"}}})
+        send({"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"codex-thread-slim","turnId":"codex-next-turn","item":{"id":"msg1","type":"agentMessage","text":"codex slim resume ok"}}})
+        send({"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"codex-thread-slim","turn":{"id":"codex-next-turn","status":"completed"}}})
+    elif method == "account/rateLimits/read":
+        send({"jsonrpc":"2.0","id":request_id,"error":{"code":-32601,"message":"unsupported"}})
+"#,
+        );
+        let mut req = request(DEFAULT_ADAPTER);
+        req.params = serde_json::json!({ "threadId": "codex-thread-slim" });
+        req.adapter_config.transport = Some(ExternalCliTransport::AppServer);
+        req.adapter_config.executable = Some(executable.display().to_string());
+
+        let output = run_command(
+            "mock-codex-exclude-turns-run",
+            None,
+            &req,
+            "continue".to_string(),
+            temp_dir.path().join("stop"),
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(output.status, ExternalCliRunStatus::Succeeded);
+        assert!(output
+            .events
+            .iter()
+            .any(|event| event.content == "codex slim resume ok"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mock_codex_resume_falls_back_when_legacy_server_rejects_exclude_turns() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let executable = mock_app_server(
+            &temp_dir,
+            "mock-codex-legacy-fallback",
+            r#"#!/usr/bin/env python3
+import json, sys
+def send(value): print(json.dumps(value, separators=(",", ":")), flush=True)
+resume_attempts = 0
+for line in sys.stdin:
+    frame = json.loads(line); method, request_id = frame.get("method"), frame.get("id")
+    if method == "initialize":
+        send({"jsonrpc":"2.0","id":request_id,"result":{}})
+    elif method == "thread/resume":
+        resume_attempts += 1
+        assert frame["params"]["threadId"] == "codex-legacy-thread"
+        if resume_attempts == 1:
+            assert frame["params"]["excludeTurns"] is True
+            send({"jsonrpc":"2.0","id":request_id,"error":{"code":-32602,"message":"unknown field `excludeTurns`, expected one of `threadId`, `cwd`, `model`"}})
+        else:
+            assert "excludeTurns" not in frame["params"]
+            send({"jsonrpc":"2.0","id":request_id,"result":{"thread":{"id":"codex-legacy-thread"}}})
+    elif method == "turn/start":
+        assert resume_attempts == 2
+        assert frame["params"]["threadId"] == "codex-legacy-thread"
+        send({"jsonrpc":"2.0","id":request_id,"result":{"turn":{"id":"codex-fallback-turn"}}})
+        send({"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"codex-legacy-thread","turnId":"codex-fallback-turn","item":{"id":"msg1","type":"agentMessage","text":"legacy codex fallback ok"}}})
+        send({"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"codex-legacy-thread","turn":{"id":"codex-fallback-turn","status":"completed"}}})
+    elif method == "account/rateLimits/read":
+        send({"jsonrpc":"2.0","id":request_id,"error":{"code":-32601,"message":"unsupported"}})
+"#,
+        );
+        let mut req = request(DEFAULT_ADAPTER);
+        req.params = serde_json::json!({ "threadId": "codex-legacy-thread" });
+        req.adapter_config.transport = Some(ExternalCliTransport::AppServer);
+        req.adapter_config.executable = Some(executable.display().to_string());
+
+        let output = run_command(
+            "mock-codex-legacy-fallback-run",
+            None,
+            &req,
+            "continue".to_string(),
+            temp_dir.path().join("stop"),
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(output.status, ExternalCliRunStatus::Succeeded);
+        assert!(output
+            .events
+            .iter()
+            .any(|event| event.content == "legacy codex fallback ok"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mock_codex_resume_does_not_retry_thread_not_found_error() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let executable = mock_app_server(
+            &temp_dir,
+            "mock-codex-not-found",
+            r#"#!/usr/bin/env python3
+import json, sys
+def send(value): print(json.dumps(value, separators=(",", ":")), flush=True)
+resume_attempts = 0
+for line in sys.stdin:
+    frame = json.loads(line); method, request_id = frame.get("method"), frame.get("id")
+    if method == "initialize":
+        send({"jsonrpc":"2.0","id":request_id,"result":{}})
+    elif method == "thread/resume":
+        resume_attempts += 1
+        if resume_attempts > 1:
+            raise RuntimeError("must not retry thread not found")
+        send({"jsonrpc":"2.0","id":request_id,"error":{"code":-32602,"message":"thread not found"}})
+"#,
+        );
+        let mut req = request(DEFAULT_ADAPTER);
+        req.params = serde_json::json!({ "threadId": "missing-thread" });
+        req.adapter_config.transport = Some(ExternalCliTransport::AppServer);
+        req.adapter_config.executable = Some(executable.display().to_string());
+
+        let error = run_command(
+            "mock-codex-not-found-run",
+            None,
+            &req,
+            "continue".to_string(),
+            temp_dir.path().join("stop"),
+            None,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            error.contains("thread not found"),
+            "unexpected error: {error}"
+        );
     }
 
     #[cfg(unix)]

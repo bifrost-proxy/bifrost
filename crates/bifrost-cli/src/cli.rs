@@ -1120,7 +1120,9 @@ pub enum AgentCommands {
         #[arg(long, help = "Output raw JSON")]
         json: bool,
     },
-    #[command(about = "List managed worker tasks")]
+    #[command(
+        about = "List managed worker tasks (compact view by default; omits prompt/summary unless --full)"
+    )]
     List {
         #[arg(long, help = "Filter by IM provider ID")]
         provider: Option<String>,
@@ -1128,13 +1130,44 @@ pub enum AgentCommands {
         parent_session: Option<String>,
         #[arg(
             long,
-            help = "Filter by status (queued, running, needs_input, completed, failed, stopped, archived)"
+            help = "Filter by status, comma-separated (queued, running, needs_input, completed, failed, stopped, archived; aliases: active, finished)"
         )]
         status: Option<String>,
+        #[arg(
+            long,
+            help = "Filter by runner ID or adapter (case-insensitive, e.g. codex, traex, claude-code)"
+        )]
+        runner: Option<String>,
+        #[arg(
+            long,
+            help = "Filter by keyword in task name, taskId, worktree branch, or workDir"
+        )]
+        search: Option<String>,
         #[arg(long, help = "Include archived tasks")]
         include_archived: bool,
-        #[arg(long, help = "Maximum tasks to return")]
+        #[arg(long, help = "Maximum tasks to return per page (1-200)")]
         limit: Option<usize>,
+        #[arg(long, help = "Pagination offset (0-based)")]
+        offset: Option<usize>,
+        #[arg(
+            long,
+            value_parser = ["compact", "full", "status"],
+            conflicts_with_all = ["full", "status_only"],
+            help = "Output view mode: compact (default, omits prompt/summary), full (includes prompt/summary), or status (minimal status + counts)"
+        )]
+        view: Option<String>,
+        #[arg(
+            long,
+            conflicts_with_all = ["status_only", "view"],
+            help = "Return full task fields including complete prompt and summary"
+        )]
+        full: bool,
+        #[arg(
+            long,
+            conflicts_with_all = ["full", "view"],
+            help = "Return minimal status-only view with countsByStatus"
+        )]
+        status_only: bool,
         #[arg(long, help = "Output raw JSON")]
         json: bool,
     },

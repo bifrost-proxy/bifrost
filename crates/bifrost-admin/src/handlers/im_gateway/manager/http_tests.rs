@@ -6280,3 +6280,315 @@ async fn manager_mode_routes_all_authorized_sources_through_manager_with_model_i
         .get_session_detail("im:feishu-unify:group:oc_group_rd")
         .is_none());
 }
+
+#[tokio::test]
+async fn manager_list_tasks_views_filters_and_pagination() {
+    let temp = tempfile::tempdir().expect("temp data dir");
+    let service = Arc::new(ImGatewayService::new(temp.path()));
+    let (addr, srv) = spawn_im_gateway_server(Arc::clone(&service)).await;
+
+    let make_task = |id: &str,
+                     name: &str,
+                     status: ManagerTaskStatus,
+                     runner: &str,
+                     adapter: &str,
+                     branch: Option<&str>,
+                     work_dir: &str,
+                     updated_at: u64| ManagerTask {
+        task_id: id.to_string(),
+        provider_id: "feishu-list".to_string(),
+        parent_session_key: "feishu-list:ou_owner".to_string(),
+        worker_session_key: format!("mgr-worker:feishu-list:{id}"),
+        name: name.to_string(),
+        role: ManagerTaskRole::Worker,
+        depth: 1,
+        runner_id: runner.to_string(),
+        adapter: adapter.to_string(),
+        model: Some("gpt-5.4".to_string()),
+        reasoning_effort: Some("high".to_string()),
+        prompt: format!("FULL_PROMPT_{id}_").repeat(300),
+        work_dir: work_dir.to_string(),
+        source_repo_dir: Some(work_dir.to_string()),
+        worktree_path: Some(temp.path().join("worktrees").join(id).display().to_string()),
+        worktree_branch: branch.map(str::to_string),
+        device_selector: None,
+        device_name: None,
+        remote_call_id: None,
+        status,
+        im_receive_id_type: None,
+        im_receive_id: None,
+        im_reply_to_message_id: None,
+        im_reply_in_thread: false,
+        im_thread_id: None,
+        progress_card_message_id: Some(format!("om_card_{id}")),
+        show_progress_card: true,
+        notify_parent: true,
+        pending_question: None,
+        latest_run_id: Some(format!("run_{id}")),
+        summary: Some(format!("FULL_SUMMARY_{id}_").repeat(300)),
+        error: if status == ManagerTaskStatus::Failed {
+            Some("ERR_DETAIL_".repeat(40))
+        } else {
+            None
+        },
+        last_event_summary: Some(format!("Event line 1 for {id}\n{}", "x".repeat(220))),
+        adopted_external_session_id: None,
+        created_at: updated_at - 100,
+        updated_at,
+        started_at: Some(updated_at - 50),
+        finished_at: if status.is_terminal() {
+            Some(updated_at)
+        } else {
+            None
+        },
+    };
+
+    for task in [
+        make_task(
+            "wt_run",
+            "优化 Codex 续传",
+            ManagerTaskStatus::Running,
+            "Codex",
+            "codex",
+            Some("feat/codex-resume"),
+            "/srv/bifrost",
+            6_000,
+        ),
+        make_task(
+            "wt_queue",
+            "Queued analysis",
+            ManagerTaskStatus::Queued,
+            "codex-fast",
+            "codex",
+            Some("feat/queue-check"),
+            "/srv/bifrost",
+            5_000,
+        ),
+        make_task(
+            "wt_wait",
+            "Need user choice",
+            ManagerTaskStatus::NeedsInput,
+            "Claude",
+            "claude-code",
+            Some("fix/auth-flow"),
+            "/srv/auth",
+            4_000,
+        ),
+        make_task(
+            "wt_done",
+            "Completed refactor",
+            ManagerTaskStatus::Completed,
+            "Codex",
+            "codex",
+            Some("feat/agent-list"),
+            "/srv/bifrost",
+            3_000,
+        ),
+        make_task(
+            "wt_fail",
+            "Broken build",
+            ManagerTaskStatus::Failed,
+            "Traex",
+            "traex",
+            Some("fix/windows-build"),
+            "/srv/win",
+            2_000,
+        ),
+        make_task(
+            "wt_arch",
+            "Archived task",
+            ManagerTaskStatus::Archived,
+            "Codex",
+            "codex",
+            Some("chore/old"),
+            "/srv/old",
+            1_000,
+        ),
+    ] {
+        service.manager_store.create_task(&task).unwrap();
+    }
+
+    // 1. Default HTTP API (no view param) stays backward-compatible ("full") for WebUI
+    let (st, full_resp) = http_json(
+        addr,
+        "GET",
+        "/_bifrost/api/im-gateway/manager/tasks?provider_id=feishu-list",
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(full_resp["view"], "full");
+    assert_eq!(full_resp["total"], 5);
+    assert_eq!(full_resp["returned"], 5);
+    assert_eq!(full_resp["offset"], 0);
+    assert!(full_resp["limit"].is_null());
+    assert_eq!(full_resp["hasMore"], false);
+    assert_eq!(full_resp["countsByStatus"]["running"], 1);
+    assert_eq!(full_resp["countsByStatus"]["completed"], 1);
+    assert!(full_resp["tasks"][0]["prompt"]
+        .as_str()
+        .unwrap()
+        .contains("FULL_PROMPT_wt_run"));
+    assert!(full_resp["tasks"][0]["summary"]
+        .as_str()
+        .unwrap()
+        .contains("FULL_SUMMARY_wt_run"));
+
+    // 2. Compact view omits prompt & summary, truncates lastEventSummary, preserves core metadata
+    let (st, compact_resp) = http_json(
+        addr,
+        "GET",
+        "/_bifrost/api/im-gateway/manager/tasks?provider_id=feishu-list&view=compact",
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(compact_resp["view"], "compact");
+    assert_eq!(compact_resp["total"], 5);
+    let compact_first = &compact_resp["tasks"][0];
+    assert_eq!(compact_first["taskId"], "wt_run");
+    assert!(compact_first.get("prompt").is_none());
+    assert!(compact_first.get("summary").is_none());
+    assert_eq!(compact_first["model"], "gpt-5.4");
+    assert_eq!(compact_first["worktreeBranch"], "feat/codex-resume");
+    let ev = compact_first["lastEventSummary"].as_str().unwrap();
+    assert!(ev.ends_with("..."));
+    assert!(ev.chars().count() <= 160);
+    assert!(compact_resp.to_string().len() < full_resp.to_string().len() / 5);
+
+    // 3. Status-only view returns minimal task fields + countsByStatus
+    let (st, status_resp) = http_json(
+        addr,
+        "GET",
+        "/_bifrost/api/im-gateway/manager/tasks?provider_id=feishu-list&view=status",
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(status_resp["view"], "status");
+    let status_first = &status_resp["tasks"][0];
+    assert_eq!(status_first["taskId"], "wt_run");
+    assert_eq!(status_first["status"], "running");
+    assert_eq!(status_first["runnerId"], "Codex");
+    assert!(status_first.get("prompt").is_none());
+    assert!(status_first.get("summary").is_none());
+    assert!(status_first.get("workDir").is_none());
+    assert!(status_first.get("lastEventSummary").is_none());
+    assert_eq!(status_resp["countsByStatus"]["needs_input"], 1);
+
+    // 4. Status aliases: active, finished (respecting include_archived), and comma-separated
+    let (st, active_resp) = http_json(
+        addr,
+        "GET",
+        "/_bifrost/api/im-gateway/manager/tasks?provider_id=feishu-list&view=status&status=active",
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(active_resp["total"], 3);
+    let active_ids: Vec<&str> = active_resp["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["taskId"].as_str().unwrap())
+        .collect();
+    assert_eq!(active_ids, vec!["wt_run", "wt_queue", "wt_wait"]);
+
+    let (st, fin_resp) = http_json(
+        addr,
+        "GET",
+        "/_bifrost/api/im-gateway/manager/tasks?provider_id=feishu-list&view=status&status=finished",
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(fin_resp["total"], 2);
+
+    let (st, fin_arch_resp) = http_json(
+        addr,
+        "GET",
+        "/_bifrost/api/im-gateway/manager/tasks?provider_id=feishu-list&view=status&status=finished&include_archived=true",
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(fin_arch_resp["total"], 3);
+
+    let (st, multi_resp) = http_json(
+        addr,
+        "GET",
+        "/_bifrost/api/im-gateway/manager/tasks?provider_id=feishu-list&view=compact&status=running,failed",
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(multi_resp["total"], 2);
+
+    // 5. Runner (case-insensitive) + search + limit/offset pagination
+    let (st, paged_resp) = http_json(
+        addr,
+        "GET",
+        "/_bifrost/api/im-gateway/manager/tasks?provider_id=feishu-list&view=compact&runner=CODEX&limit=2&offset=1",
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(paged_resp["total"], 3);
+    assert_eq!(paged_resp["returned"], 2);
+    assert_eq!(paged_resp["offset"], 1);
+    assert_eq!(paged_resp["limit"], 2);
+    assert_eq!(paged_resp["hasMore"], false);
+    assert_eq!(paged_resp["countsByStatus"]["running"], 1);
+    assert_eq!(paged_resp["countsByStatus"]["queued"], 1);
+    assert_eq!(paged_resp["countsByStatus"]["completed"], 1);
+    let paged_ids: Vec<&str> = paged_resp["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["taskId"].as_str().unwrap())
+        .collect();
+    assert_eq!(paged_ids, vec!["wt_queue", "wt_done"]);
+
+    let (st, first_page) = http_json(
+        addr,
+        "GET",
+        "/_bifrost/api/im-gateway/manager/tasks?provider_id=feishu-list&view=compact&runner=codex&limit=1&offset=0",
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(first_page["total"], 3);
+    assert_eq!(first_page["returned"], 1);
+    assert_eq!(first_page["hasMore"], true);
+
+    let (st, search_resp) = http_json(
+        addr,
+        "GET",
+        "/_bifrost/api/im-gateway/manager/tasks?provider_id=feishu-list&view=compact&search=windows-build",
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(search_resp["total"], 1);
+    assert_eq!(search_resp["tasks"][0]["taskId"], "wt_fail");
+
+    // 6. Invalid view / status / limit / offset -> 400
+    for bad_query in [
+        "view=unknown",
+        "status=invalid_state",
+        "limit=0",
+        "limit=abc",
+        "offset=abc",
+    ] {
+        let (bad_st, _) = http_json(
+            addr,
+            "GET",
+            &format!("/_bifrost/api/im-gateway/manager/tasks?{bad_query}"),
+            None,
+        )
+        .await;
+        assert_eq!(bad_st, 400, "expected 400 for query: {bad_query}");
+    }
+
+    srv.abort();
+}

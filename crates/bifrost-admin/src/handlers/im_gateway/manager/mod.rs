@@ -552,32 +552,253 @@ async fn handle_list_local_sessions(req: &Request<Incoming>) -> Response<BoxBody
     }
 }
 
+const COMPACT_TEXT_MAX_CHARS: usize = 160;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ManagerTaskListView {
+    Compact,
+    Full,
+    Status,
+}
+
+impl ManagerTaskListView {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "compact" => Some(Self::Compact),
+            "full" => Some(Self::Full),
+            "status" => Some(Self::Status),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Compact => "compact",
+            Self::Full => "full",
+            Self::Status => "status",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ManagerTaskCompactView {
+    task_id: String,
+    provider_id: String,
+    parent_session_key: String,
+    name: String,
+    role: ManagerTaskRole,
+    runner_id: String,
+    adapter: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<String>,
+    work_dir: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worktree_branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    device_name: Option<String>,
+    status: ManagerTaskStatus,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    has_pending_question: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_event_summary: Option<String>,
+    created_at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    started_at: Option<u64>,
+    updated_at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    finished_at: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ManagerTaskStatusView {
+    task_id: String,
+    name: String,
+    status: ManagerTaskStatus,
+    runner_id: String,
+    updated_at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    started_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    finished_at: Option<u64>,
+}
+
+fn truncate_compact_text(text: &str, max_chars: usize) -> Option<String> {
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() {
+        return None;
+    }
+    let count = normalized.chars().count();
+    if count <= max_chars {
+        return Some(normalized);
+    }
+    let keep = max_chars.saturating_sub(3);
+    let prefix: String = normalized.chars().take(keep).collect();
+    Some(format!("{prefix}..."))
+}
+
+impl From<ManagerTask> for ManagerTaskCompactView {
+    fn from(task: ManagerTask) -> Self {
+        Self {
+            task_id: task.task_id,
+            provider_id: task.provider_id,
+            parent_session_key: task.parent_session_key,
+            name: task.name,
+            role: task.role,
+            runner_id: task.runner_id,
+            adapter: task.adapter,
+            model: task.model,
+            reasoning_effort: task.reasoning_effort,
+            work_dir: task.work_dir,
+            worktree_branch: task.worktree_branch,
+            device_name: task.device_name,
+            status: task.status,
+            has_pending_question: task.pending_question.is_some(),
+            error: task
+                .error
+                .as_deref()
+                .and_then(|v| truncate_compact_text(v, COMPACT_TEXT_MAX_CHARS)),
+            last_event_summary: task
+                .last_event_summary
+                .as_deref()
+                .and_then(|v| truncate_compact_text(v, COMPACT_TEXT_MAX_CHARS)),
+            created_at: task.created_at,
+            started_at: task.started_at,
+            updated_at: task.updated_at,
+            finished_at: task.finished_at,
+        }
+    }
+}
+
+impl From<ManagerTask> for ManagerTaskStatusView {
+    fn from(task: ManagerTask) -> Self {
+        Self {
+            task_id: task.task_id,
+            name: task.name,
+            status: task.status,
+            runner_id: task.runner_id,
+            updated_at: task.updated_at,
+            started_at: task.started_at,
+            finished_at: task.finished_at,
+        }
+    }
+}
+
+fn parse_task_status_filter(
+    raw: &str,
+    include_archived: bool,
+) -> Result<Vec<ManagerTaskStatus>, String> {
+    let mut statuses = Vec::new();
+    let mut push_unique = |status: ManagerTaskStatus| {
+        if !statuses.contains(&status) {
+            statuses.push(status);
+        }
+    };
+    for part in raw.split(',') {
+        let token = part.trim().to_ascii_lowercase();
+        if token.is_empty() {
+            continue;
+        }
+        match token.as_str() {
+            "active" => {
+                push_unique(ManagerTaskStatus::Queued);
+                push_unique(ManagerTaskStatus::Running);
+                push_unique(ManagerTaskStatus::NeedsInput);
+            }
+            "finished" => {
+                push_unique(ManagerTaskStatus::Completed);
+                push_unique(ManagerTaskStatus::Failed);
+                push_unique(ManagerTaskStatus::Stopped);
+                if include_archived {
+                    push_unique(ManagerTaskStatus::Archived);
+                }
+            }
+            other => match ManagerTaskStatus::parse(other) {
+                Some(parsed) => push_unique(parsed),
+                None => {
+                    return Err(format!(
+                        "invalid task status '{token}'; expected queued, running, needs_input, completed, failed, stopped, archived, active, or finished"
+                    ));
+                }
+            },
+        }
+    }
+    if statuses.is_empty() {
+        return Err(format!("invalid task status '{raw}'"));
+    }
+    Ok(statuses)
+}
+
 fn handle_list_tasks(req: &Request<Incoming>, service: &ImGatewayService) -> Response<BoxBody> {
     let params = parse_query_params(req.uri().query().unwrap_or(""));
-    let status = match params
-        .get("status")
+    let view = match params
+        .get("view")
         .map(|v| v.trim())
         .filter(|v| !v.is_empty())
     {
-        Some(raw) => match ManagerTaskStatus::parse(raw) {
-            Some(parsed) => Some(parsed),
+        Some(raw) => match ManagerTaskListView::parse(raw) {
+            Some(parsed) => parsed,
             None => {
                 return error_response(
                     StatusCode::BAD_REQUEST,
-                    &format!("invalid task status '{raw}'"),
+                    &format!("invalid task view '{raw}'; expected compact, full, or status"),
                 );
             }
         },
-        None => None,
+        None => ManagerTaskListView::Full,
     };
     let include_archived = params
         .get("include_archived")
         .or_else(|| params.get("includeArchived"))
         .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"));
-    let limit = params
+    let statuses = match params
+        .get("status")
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+    {
+        Some(raw) => match parse_task_status_filter(raw, include_archived) {
+            Ok(parsed) => parsed,
+            Err(error) => return error_response(StatusCode::BAD_REQUEST, &error),
+        },
+        None => Vec::new(),
+    };
+    let limit = match params
         .get("limit")
-        .and_then(|v| v.parse::<usize>().ok())
-        .map(|v| v.clamp(1, 200));
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+    {
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(v) if v > 0 => Some(v.clamp(1, 200)),
+            _ => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    &format!("invalid limit '{raw}'; expected a positive integer"),
+                );
+            }
+        },
+        None => None,
+    };
+    let offset = match params
+        .get("offset")
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+    {
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(v) => v,
+            Err(_) => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    &format!("invalid offset '{raw}'; expected a non-negative integer"),
+                );
+            }
+        },
+        None => 0,
+    };
     let filter = ManagerTaskFilter {
         provider_id: params
             .get("provider_id")
@@ -587,12 +808,57 @@ fn handle_list_tasks(req: &Request<Incoming>, service: &ImGatewayService) -> Res
             .get("parent_session_key")
             .or_else(|| params.get("parentSessionKey"))
             .cloned(),
-        status,
+        status: None,
+        statuses,
+        runner: params
+            .get("runner")
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty())
+            .map(str::to_string),
+        search: params
+            .get("search")
+            .or_else(|| params.get("q"))
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty())
+            .map(str::to_string),
         include_archived,
+        offset: Some(offset),
         limit,
     };
-    match service.manager_store.list_tasks(&filter) {
-        Ok(tasks) => json_response(&serde_json::json!({ "tasks": tasks })),
+    match service.manager_store.list_tasks_page(&filter) {
+        Ok(page) => {
+            let returned = page.tasks.len();
+            let has_more = offset.saturating_add(returned) < page.total;
+            let tasks_json = match view {
+                ManagerTaskListView::Full => serde_json::to_value(&page.tasks),
+                ManagerTaskListView::Compact => {
+                    let compact: Vec<ManagerTaskCompactView> =
+                        page.tasks.into_iter().map(Into::into).collect();
+                    serde_json::to_value(&compact)
+                }
+                ManagerTaskListView::Status => {
+                    let minimal: Vec<ManagerTaskStatusView> =
+                        page.tasks.into_iter().map(Into::into).collect();
+                    serde_json::to_value(&minimal)
+                }
+            };
+            match tasks_json {
+                Ok(tasks) => json_response(&serde_json::json!({
+                    "view": view.as_str(),
+                    "total": page.total,
+                    "returned": returned,
+                    "offset": offset,
+                    "limit": limit,
+                    "hasMore": has_more,
+                    "countsByStatus": page.counts_by_status,
+                    "tasks": tasks,
+                })),
+                Err(error) => error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("serialize task list failed: {error}"),
+                ),
+            }
+        }
         Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &error),
     }
 }
@@ -3584,7 +3850,10 @@ pub(super) fn render_manager_runtime_context_for_source(
             "- Spawn worker (always pass a concise natural-language `--name`, e.g. \"修复飞书卡片标题\", because it is rendered at the top of the Worker's Feishu progress card): {cli_prefix} agent spawn \"<PROMPT>\" --name \"<CONCISE_NATURAL_TITLE>\" --provider '{}' --parent-session '{}'{} [--cwd \"<ABS_PATH>\"] [--runner <RUNNER>] [--model <MODEL>] [--effort <low|medium|high|xhigh>] [--worktree] [--branch <BRANCH>] [--device <REMOTE_DEVICE>] --json",
             provider.id, session_key, spawn_route_flags
         ),
-        format!("- List workers: {cli_prefix} agent list --provider '{}' --json", provider.id),
+        format!(
+            "- List workers (compact summary by default without prompt/summary; use `--status active` or `--status-only` for quick checks, `--runner <ID>` / `--search <KW>` / `--limit <N> --offset <M>` to filter/page, or `--full` only when full prompt/summary is needed): {cli_prefix} agent list --provider '{}' [--status active|finished|<STATUS,...>] [--runner <RUNNER>] [--search <KEYWORD>] [--limit <N>] [--offset <M>] [--status-only | --full] --json",
+            provider.id
+        ),
         format!("- Inspect worker: {cli_prefix} agent status <TASK_ID> --json | {cli_prefix} agent logs <TASK_ID> --json"),
         format!("- Steer or follow up worker (default `--mode steer` when running; pass `--mode queue` to enqueue after current turn): {cli_prefix} agent send <TASK_ID> \"<MESSAGE>\" [--mode steer|queue] [--model <MODEL>] [--effort <LEVEL>] --json | {cli_prefix} agent guide \"<MESSAGE>\" --task <TASK_ID> --json"),
         format!("- Lifecycle (stop / retry / archive / batch-archive / delete / wait): {cli_prefix} agent stop <TASK_ID> | {cli_prefix} agent retry <TASK_ID> [--prompt \"<MSG>\"] | {cli_prefix} agent archive <TASK_ID> [--cleanup-worktree] | {cli_prefix} agent archive --all-finished --provider '{}' | {cli_prefix} agent delete <TASK_ID> [--force] [--cleanup-worktree] | {cli_prefix} agent wait <TASK_ID>", provider.id),
@@ -4042,5 +4311,122 @@ mod tests {
         assert!(instructions.contains("/usr/local/bin/bifrost browser"));
         assert!(instructions.contains("Do NOT call desktop-only `cua_repl`"));
         assert!(instructions.contains("::browser-complete"));
+    }
+
+    #[test]
+    fn parse_task_status_filter_supports_aliases_and_comma_lists() {
+        assert_eq!(
+            parse_task_status_filter("active", false).unwrap(),
+            vec![
+                ManagerTaskStatus::Queued,
+                ManagerTaskStatus::Running,
+                ManagerTaskStatus::NeedsInput,
+            ]
+        );
+        assert_eq!(
+            parse_task_status_filter("finished", false).unwrap(),
+            vec![
+                ManagerTaskStatus::Completed,
+                ManagerTaskStatus::Failed,
+                ManagerTaskStatus::Stopped,
+            ]
+        );
+        assert_eq!(
+            parse_task_status_filter("finished", true).unwrap(),
+            vec![
+                ManagerTaskStatus::Completed,
+                ManagerTaskStatus::Failed,
+                ManagerTaskStatus::Stopped,
+                ManagerTaskStatus::Archived,
+            ]
+        );
+        assert_eq!(
+            parse_task_status_filter("running, failed, running", false).unwrap(),
+            vec![ManagerTaskStatus::Running, ManagerTaskStatus::Failed]
+        );
+        assert!(parse_task_status_filter("bogus", false).is_err());
+        assert!(parse_task_status_filter(" , , ", false).is_err());
+    }
+
+    #[test]
+    fn compact_and_status_views_omit_prompt_summary_and_truncate_event_text() {
+        let long_event = format!("{}  \n  {}", "A".repeat(120), "中".repeat(80));
+        let task = ManagerTask {
+            task_id: "wt_view1".to_string(),
+            provider_id: "feishu-main".to_string(),
+            parent_session_key: "feishu-main:ou_owner".to_string(),
+            worker_session_key: "mgr-worker:feishu-main:wt_view1".to_string(),
+            name: "Slim view task".to_string(),
+            role: ManagerTaskRole::Worker,
+            depth: 1,
+            runner_id: "Codex".to_string(),
+            adapter: "codex".to_string(),
+            model: Some("gpt-5.4".to_string()),
+            reasoning_effort: Some("high".to_string()),
+            prompt: "HUGE_PROMPT_".repeat(500),
+            work_dir: "/srv/bifrost".to_string(),
+            source_repo_dir: Some("/srv/bifrost".to_string()),
+            worktree_path: Some(std::env::temp_dir().join("wt_view1").display().to_string()),
+            worktree_branch: Some("feat/slim".to_string()),
+            device_selector: None,
+            device_name: Some("sg-node".to_string()),
+            remote_call_id: None,
+            status: ManagerTaskStatus::Running,
+            im_receive_id_type: None,
+            im_receive_id: None,
+            im_reply_to_message_id: None,
+            im_reply_in_thread: false,
+            im_thread_id: None,
+            progress_card_message_id: None,
+            show_progress_card: true,
+            notify_parent: true,
+            pending_question: Some(PendingWorkerQuestion {
+                question: "Continue?".to_string(),
+                options: vec!["Yes".to_string()],
+                choice_card_message_id: None,
+                created_at: 10,
+            }),
+            latest_run_id: Some("run_1".to_string()),
+            summary: Some("HUGE_SUMMARY_".repeat(500)),
+            error: Some("ERR_".repeat(80)),
+            last_event_summary: Some(long_event),
+            adopted_external_session_id: None,
+            created_at: 100,
+            updated_at: 200,
+            started_at: Some(110),
+            finished_at: None,
+        };
+
+        let compact = serde_json::to_value(ManagerTaskCompactView::from(task.clone())).unwrap();
+        assert!(compact.get("prompt").is_none());
+        assert!(compact.get("summary").is_none());
+        assert_eq!(compact["taskId"], "wt_view1");
+        assert_eq!(compact["runnerId"], "Codex");
+        assert_eq!(compact["model"], "gpt-5.4");
+        assert_eq!(compact["reasoningEffort"], "high");
+        assert_eq!(compact["hasPendingQuestion"], true);
+        let ev = compact["lastEventSummary"].as_str().unwrap();
+        assert!(ev.ends_with("..."));
+        assert!(ev.chars().count() <= COMPACT_TEXT_MAX_CHARS);
+        let err = compact["error"].as_str().unwrap();
+        assert!(err.ends_with("..."));
+        assert!(err.chars().count() <= COMPACT_TEXT_MAX_CHARS);
+
+        let status_view = serde_json::to_value(ManagerTaskStatusView::from(task)).unwrap();
+        assert_eq!(status_view["taskId"], "wt_view1");
+        assert_eq!(status_view["name"], "Slim view task");
+        assert_eq!(status_view["status"], "running");
+        assert_eq!(status_view["runnerId"], "Codex");
+        assert_eq!(status_view["updatedAt"], 200);
+        assert_eq!(status_view["startedAt"], 110);
+        assert!(status_view.get("prompt").is_none());
+        assert!(status_view.get("summary").is_none());
+        assert!(status_view.get("workDir").is_none());
+        assert!(status_view.get("lastEventSummary").is_none());
+        assert_eq!(truncate_compact_text("   \n\t  ", 160), None);
+        assert_eq!(
+            truncate_compact_text("  short   line\nsecond  ", 160).as_deref(),
+            Some("short line second")
+        );
     }
 }

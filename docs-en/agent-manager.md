@@ -108,7 +108,10 @@ bifrost agent spawn "Inspect remote build logs and summarize root cause" \
   --json
 
 # List, inspect, and tail workers
-bifrost agent list --provider feishu-main --json
+bifrost agent list --provider feishu-main --json                           # Compact view by default
+bifrost agent list --provider feishu-main --status active --status-only --json
+bifrost agent list --provider feishu-main --runner codex --search feat --limit 10 --offset 0 --json
+bifrost agent list --provider feishu-main --full --json                    # Explicit full view with prompt/summary
 bifrost agent status <task_id> --json
 bifrost agent logs <task_id> --json
 
