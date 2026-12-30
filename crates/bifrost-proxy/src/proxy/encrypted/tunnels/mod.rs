@@ -18,7 +18,6 @@ use tokio::{
 };
 
 const HANDSHAKE: Duration = Duration::from_secs(10);
-const IDLE: Duration = Duration::from_secs(90);
 const MAX_FLOWS: usize = 128;
 fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()
@@ -248,12 +247,33 @@ mod flows;
 use flows::Flows;
 type ReplyQueue<K> = mpsc::Sender<(tokio::task::Id, K, FlowReply)>;
 
+fn bind_relay_udp(peer: SocketAddr, buffer_bytes: u32) -> io::Result<UdpSocket> {
+    let bind: SocketAddr = if peer.is_ipv4() {
+        "0.0.0.0:0".parse().expect("valid IPv4 bind")
+    } else {
+        "[::]:0".parse().expect("valid IPv6 bind")
+    };
+    let std_sock = quic::socket::bind_tuned_udp(bind, buffer_bytes)?;
+    std_sock.set_nonblocking(true)?;
+    UdpSocket::from_std(std_sock)
+}
+
+fn relay_idle_timeout(peer: Option<SocketAddr>, tuning: bifrost_storage::TunnelTuning) -> Duration {
+    let secs = if peer.is_some_and(|p| p.ip().is_loopback()) {
+        tuning.udp_relay_loopback_idle_timeout_secs
+    } else {
+        tuning.udp_relay_idle_timeout_secs
+    };
+    Duration::from_secs(secs.into())
+}
+
 async fn relay<K: Copy>(
     s: Session,
     key: K,
     addr: Address,
     mut input: mpsc::Receiver<Vec<u8>>,
     tx: ReplyQueue<K>,
+    tuning: bifrost_storage::TunnelTuning,
 ) -> io::Result<()> {
     if s.rules.private_network_reserved() && routing::is_private_overlay_host(&addr.host()) {
         let mut bridge = s
@@ -286,17 +306,23 @@ async fn relay<K: Copy>(
                     } { return Ok(()); }
                     if let Some(meter) = &meter { meter.add(0, size); }
                 }
-                _ = tokio::time::sleep(IDLE) => return Ok(()),
+                _ = tokio::time::sleep(Duration::from_secs(tuning.udp_relay_idle_timeout_secs.into())) => return Ok(()),
             }
         }
     }
     let mut router = DatagramRouter::new().with_peer(s.peer.clone());
-    let mut direct: Option<(Address, UdpSocket, Option<bifrost_admin::usage::Meter>)> = None;
+    let mut direct: Option<(
+        Address,
+        UdpSocket,
+        Option<bifrost_admin::usage::Meter>,
+        SocketAddr,
+    )> = None;
     let mut buf = vec![0; 65535];
     loop {
+        let idle = relay_idle_timeout(direct.as_ref().map(|(_, _, _, peer)| *peer), tuning);
         let receive = async {
             match &direct {
-                Some((_, sock, meter)) => {
+                Some((_, sock, meter, _)) => {
                     let n = sock.recv(&mut buf).await?;
                     if let Some(m) = meter {
                         m.add(0, n as u64);
@@ -313,15 +339,16 @@ async fn relay<K: Copy>(
                 let Some((dst, held)) = timeout(HANDSHAKE, route).await?? else { continue };
                 if direct.as_ref().is_none_or(|(old, ..)| old != &dst) {
                     let peer = timeout(HANDSHAKE, super::trojan::resolve(dst.clone())).await??;
-                    let bind = if peer.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
-                    let socket = UdpSocket::bind(bind).await?;
+                    let socket = bind_relay_udp(peer, tuning.udp_relay_socket_buffer_bytes)?;
                     socket.connect(peer).await?;
-                    direct = Some((dst, socket,router.direct_meter()));
+                    direct = Some((dst, socket, router.direct_meter(), peer));
                 }
-                let (_,sock,meter) = direct.as_ref().ok_or_else(invalid)?;
+                let (_, sock, meter, _) = direct.as_ref().ok_or_else(invalid)?;
                 for packet in held.iter().chain(std::iter::once(&data)) {
-                    let n=sock.send(packet).await?;
-                    if let Some(m)=meter{m.add(n as u64,0);}
+                    let n = sock.send(packet).await?;
+                    if let Some(m) = meter {
+                        m.add(n as u64, 0);
+                    }
                 }
                 continue;
             }
@@ -334,8 +361,53 @@ async fn relay<K: Copy>(
                 }
                 continue;
             }
-            _ = tokio::time::sleep(IDLE) => return Ok(()),
+            _ = tokio::time::sleep(idle) => return Ok(()),
         };
-        let _ = tx.try_send((tokio::task::id(), key, (addr.clone(), data, None)));
+        tokio::select! {
+            result = tx.send((tokio::task::id(), key, (addr.clone(), data, None))) => {
+                if result.is_err() {
+                    return Ok(());
+                }
+            }
+            _ = tokio::time::sleep(idle) => return Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod relay_tuning_tests {
+    use super::*;
+
+    #[test]
+    fn relay_idle_timeout_distinguishes_loopback_and_public_peers() {
+        let tuning = bifrost_storage::TunnelTuning {
+            udp_relay_idle_timeout_secs: 60,
+            udp_relay_loopback_idle_timeout_secs: 360,
+            ..Default::default()
+        };
+        assert_eq!(
+            relay_idle_timeout(Some("127.0.0.1:51820".parse().unwrap()), tuning),
+            Duration::from_secs(360)
+        );
+        assert_eq!(
+            relay_idle_timeout(Some("[::1]:51820".parse().unwrap()), tuning),
+            Duration::from_secs(360)
+        );
+        assert_eq!(
+            relay_idle_timeout(Some("1.1.1.1:443".parse().unwrap()), tuning),
+            Duration::from_secs(60)
+        );
+        assert_eq!(relay_idle_timeout(None, tuning), Duration::from_secs(60));
+    }
+
+    #[tokio::test]
+    async fn bind_relay_udp_applies_enlarged_socket_buffers() {
+        let peer: SocketAddr = "127.0.0.1:51820".parse().unwrap();
+        let sock = bind_relay_udp(peer, 2 * 1024 * 1024).unwrap();
+        let sock_ref = socket2::SockRef::from(&sock);
+        let rcv = sock_ref.recv_buffer_size().unwrap();
+        let snd = sock_ref.send_buffer_size().unwrap();
+        assert!(rcv >= 65_536, "unexpected small relay SO_RCVBUF: {rcv}");
+        assert!(snd >= 65_536, "unexpected small relay SO_SNDBUF: {snd}");
     }
 }

@@ -13,7 +13,8 @@ mod unified_config;
 mod values;
 mod vpn;
 pub use vpn::{
-    CongestionControl, ListenerMode, QuicTuning, VpnConfig, VpnEnabled, VpnPorts, VpnQuic,
+    CongestionControl, ListenerMode, QuicTuning, TunnelTuning, VpnConfig, VpnEnabled, VpnPorts,
+    VpnQuic,
 };
 
 pub(crate) use config::BifrostConfig as LegacyBifrostConfig;

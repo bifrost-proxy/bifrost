@@ -28,6 +28,9 @@ pub struct QuicTuning {
     pub time_threshold_permille: u32,
     pub persistent_congestion_threshold: u32,
     pub segmentation_offload: bool,
+    pub max_idle_timeout_secs: u32,
+    pub keep_alive_interval_secs: u32,
+    pub hysteria_cc_rx_bps: u64,
 }
 
 impl Default for QuicTuning {
@@ -35,7 +38,7 @@ impl Default for QuicTuning {
         Self {
             congestion_control: CongestionControl::Auto,
             auto_cubic_max_rtt_ms: 5,
-            bbr_initial_window_bytes: 240_000,
+            bbr_initial_window_bytes: 65_536,
             send_window_bytes: 16_777_216,
             stream_receive_window_bytes: 4_194_304,
             receive_window_bytes: 16_777_216,
@@ -44,10 +47,13 @@ impl Default for QuicTuning {
             mtu_upper_bound: 1380,
             max_udp_payload_size: 1380,
             udp_socket_buffer_bytes: 4_194_304,
-            packet_threshold: 16,
-            time_threshold_permille: 2000,
+            packet_threshold: 6,
+            time_threshold_permille: 1250,
             persistent_congestion_threshold: 3,
             segmentation_offload: false,
+            max_idle_timeout_secs: 90,
+            keep_alive_interval_secs: 15,
+            hysteria_cc_rx_bps: 0,
         }
     }
 }
@@ -98,6 +104,20 @@ impl QuicTuning {
         if !(1..=16).contains(&self.persistent_congestion_threshold) {
             return Err("persistent_congestion_threshold must be 1..16");
         }
+        if !(10..=600).contains(&self.max_idle_timeout_secs) {
+            return Err("max_idle_timeout_secs must be 10..600");
+        }
+        if self.keep_alive_interval_secs > 300
+            || (self.keep_alive_interval_secs > 0
+                && self.keep_alive_interval_secs >= self.max_idle_timeout_secs)
+        {
+            return Err("keep_alive_interval_secs must be 0 or 1..300 and < max_idle_timeout_secs");
+        }
+        if self.hysteria_cc_rx_bps > 0
+            && !(125_000..=1_250_000_000).contains(&self.hysteria_cc_rx_bps)
+        {
+            return Err("hysteria_cc_rx_bps must be 0 or 125000..1250000000");
+        }
         Ok(())
     }
 }
@@ -127,12 +147,21 @@ mod tests {
     #[test]
     fn quic_tuning_validates_partial_toml_and_limits() {
         let saved: crate::VpnConfig = toml::from_str(
-            "tuic_port=1234\n[quic.tuic]\ncongestion_control='cubic'\npacket_threshold=5",
+            "tuic_port=1234
+[quic.tuic]
+congestion_control='cubic'
+packet_threshold=5
+max_idle_timeout_secs=120
+keep_alive_interval_secs=20
+hysteria_cc_rx_bps=12500000",
         )
         .unwrap();
         assert_eq!(saved.ports.tuic_port, 1234);
         assert_eq!(saved.quic.tuic.congestion_control, CongestionControl::Cubic);
         assert_eq!(saved.quic.tuic.packet_threshold, 5);
+        assert_eq!(saved.quic.tuic.max_idle_timeout_secs, 120);
+        assert_eq!(saved.quic.tuic.keep_alive_interval_secs, 20);
+        assert_eq!(saved.quic.tuic.hysteria_cc_rx_bps, 12_500_000);
         assert_eq!(saved.quic.hysteria2, QuicTuning::default());
         assert_eq!(
             toml::from_str::<crate::VpnConfig>(&toml::to_string(&saved).unwrap()).unwrap(),
@@ -150,6 +179,7 @@ mod tests {
             "packet_threshold",
             "time_threshold_permille",
             "persistent_congestion_threshold",
+            "max_idle_timeout_secs",
         ] {
             for value in [0, u32::MAX] {
                 let t: QuicTuning = toml::from_str(&format!("{field}={value}")).unwrap();
@@ -171,6 +201,43 @@ mod tests {
             .validate()
             .unwrap_err()
             .contains("mtu_upper_bound"));
+
+        // keep_alive_interval_secs == 0 disables keepalive and is valid.
+        let disabled_ka = QuicTuning {
+            keep_alive_interval_secs: 0,
+            ..Default::default()
+        };
+        disabled_ka.validate().unwrap();
+
+        // keep_alive_interval_secs >= max_idle_timeout_secs is rejected.
+        let bad_ka = QuicTuning {
+            max_idle_timeout_secs: 30,
+            keep_alive_interval_secs: 30,
+            ..Default::default()
+        };
+        assert!(bad_ka
+            .validate()
+            .unwrap_err()
+            .contains("keep_alive_interval_secs"));
+
+        let bad_rx_low = QuicTuning {
+            hysteria_cc_rx_bps: 1000,
+            ..Default::default()
+        };
+        assert!(bad_rx_low
+            .validate()
+            .unwrap_err()
+            .contains("hysteria_cc_rx_bps"));
+
+        let bad_rx_high = QuicTuning {
+            hysteria_cc_rx_bps: 2_000_000_000,
+            ..Default::default()
+        };
+        assert!(bad_rx_high
+            .validate()
+            .unwrap_err()
+            .contains("hysteria_cc_rx_bps"));
+
         assert!(toml::from_str::<QuicTuning>("packet_thresh=4").is_err());
         assert!(toml::from_str::<QuicTuning>("congestion_control='unknown'").is_err());
     }
@@ -183,6 +250,9 @@ mod tests {
         let initial = cm.vpn_quic().await;
         let mut next = initial;
         next.tuic.packet_threshold = 7;
+        next.hysteria2.max_idle_timeout_secs = 120;
+        next.hysteria2.keep_alive_interval_secs = 20;
+        next.hysteria2.hysteria_cc_rx_bps = 25_000_000;
         assert!(cm.replace_vpn_quic(initial, next).await.unwrap());
         assert!(!cm.replace_vpn_quic(initial, initial).await.unwrap());
         let mut bad = next;

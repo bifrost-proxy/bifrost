@@ -117,6 +117,28 @@ impl ConfigApiClient {
         self.put("/config/performance", req)
     }
 
+    pub fn get_vpn_quic_config(&self) -> Result<bifrost_storage::VpnQuic, String> {
+        self.get("/config/vpn/quic")
+    }
+
+    pub fn update_vpn_quic_config(
+        &self,
+        req: &serde_json::Value,
+    ) -> Result<bifrost_storage::VpnQuic, String> {
+        self.put("/config/vpn/quic", req)
+    }
+
+    pub fn get_vpn_tunnel_config(&self) -> Result<bifrost_storage::TunnelTuning, String> {
+        self.get("/config/vpn/tunnel")
+    }
+
+    pub fn update_vpn_tunnel_config(
+        &self,
+        req: &serde_json::Value,
+    ) -> Result<bifrost_storage::TunnelTuning, String> {
+        self.put("/config/vpn/tunnel", req)
+    }
+
     pub fn clear_cache(&self) -> Result<ClearCacheResponse, String> {
         self.delete("/config/performance/clear-cache")
     }

@@ -234,6 +234,7 @@ fn profile_inner(
         }
         private_routes(&mut config, "gateway");
     }
+    insert_server_direct_bypass(&mut config, host);
     config["outbounds"].as_array_mut().unwrap().push(out);
     attach_feeds(&mut config);
     let bytes = encode(&r.name, &config)?;
@@ -294,4 +295,51 @@ pub(super) fn private_only_profile(r: &Record, l: &Listener, host: &str) -> Resu
     });
     let bytes = encode(&r.name, &config)?;
     Ok(json!({"config":config,"bpf":STANDARD.encode(&bytes),"frames":frames(&bytes)}))
+}
+
+fn is_public_server_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            !v4.is_private()
+                && !v4.is_loopback()
+                && !v4.is_link_local()
+                && !v4.is_unspecified()
+                && !v4.is_multicast()
+                && !v4.is_broadcast()
+        }
+        IpAddr::V6(v6) => {
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_multicast()
+                && !v6.is_unique_local()
+                && !v6.is_unicast_link_local()
+        }
+    }
+}
+
+/// Ensure traffic targeting the proxy server's own public IP always goes DIRECT
+/// instead of hairpinning back through the outer proxy tunnel (e.g. from nested VMs).
+fn insert_server_direct_bypass(config: &mut Value, host: &str) {
+    let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() else {
+        return;
+    };
+    if !is_public_server_ip(ip) {
+        return;
+    }
+    let cidr = match ip {
+        IpAddr::V4(v4) => format!("{v4}/32"),
+        IpAddr::V6(v6) => format!("{v6}/128"),
+    };
+    let Some(rules) = config["route"]["rules"].as_array_mut() else {
+        return;
+    };
+    let pos = rules
+        .iter()
+        .position(|rule| rule.get("ip_is_private") == Some(&json!(true)))
+        .map(|i| i + 1)
+        .unwrap_or(rules.len());
+    rules.insert(
+        pos,
+        json!({"ip_cidr":[cidr],"action":"route","outbound":"DIRECT"}),
+    );
 }

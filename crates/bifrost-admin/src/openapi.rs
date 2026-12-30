@@ -1099,6 +1099,26 @@ fn generate_paths() -> serde_json::Value {
                 }
             }
         },
+        "/api/config/vpn/tunnel": {
+            "get": {
+                "tags": ["Config"],
+                "operationId": "getVpnTunnelConfig",
+                "summary": "Get dynamically tunable VPN tunnel and UDP relay parameters",
+                "responses": {
+                    "200": {"description": "Current VPN tunnel tuning parameters"}
+                }
+            },
+            "put": {
+                "tags": ["Config"],
+                "operationId": "updateVpnTunnelConfig",
+                "summary": "Atomically update VPN tunnel and UDP relay parameters",
+                "responses": {
+                    "200": {"description": "Updated VPN tunnel tuning parameters"},
+                    "400": {"description": "Invalid tunnel tuning update"},
+                    "409": {"description": "Concurrent update conflict"}
+                }
+            }
+        },
         "/api/config/vpn/quic/connections": {
             "get": {
                 "tags": ["Config"],

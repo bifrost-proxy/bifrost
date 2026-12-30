@@ -241,7 +241,8 @@ bifrost whitelist status && bifrost whitelist add 192.168.1.10 && bifrost whitel
 bifrost value list && bifrost value add API_TOKEN "<value>" && bifrost value show API_TOKEN
 bifrost script list && bifrost script show request my-script && bifrost script run request my-script
 bifrost system-proxy status && bifrost system-proxy enable && bifrost system-proxy disable
-bifrost config show --json && bifrost config performance && bifrost config connections && bifrost config clear-cache
+bifrost config show --json && bifrost config show --section vpn && bifrost config set vpn.tunnel.udp-relay-socket-buffer-bytes 4MB && bifrost config set vpn.quic.hysteria2.max-idle-timeout-secs 120
+bifrost config performance && bifrost config connections && bifrost config clear-cache
 ```
 
 ### Admin, Sync, Setting, Remote Invoke, Import/Export & Utilities

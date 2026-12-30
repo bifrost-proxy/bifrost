@@ -816,6 +816,11 @@ bifrost config set traffic.sse-stream-flush-interval-ms 200
 bifrost config set traffic.ws-payload-flush-bytes 256KB
 bifrost config set traffic.ws-payload-flush-interval-ms 200
 bifrost config set traffic.ws-payload-max-open-files 128
+bifrost config show --section vpn
+bifrost config get vpn.tunnel.udp-relay-socket-buffer-bytes
+bifrost config set vpn.tunnel.udp-relay-socket-buffer-bytes 4MB
+bifrost config set vpn.quic.hysteria2.max-idle-timeout-secs 120
+bifrost config reset vpn.tunnel.udp-relay-socket-buffer-bytes -y
 bifrost config connections
 bifrost config memory
 ```

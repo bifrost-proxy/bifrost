@@ -183,8 +183,12 @@ impl Listener {
             None
         };
         let socket = UdpSocket::bind(addr).await?;
-        // A burst of data ACKs can otherwise crowd out new handshakes.
-        let _ = socket2::SockRef::from(&socket).set_recv_buffer_size(1024 * 1024);
+        // Size both RX and TX buffers so multi-peer data bursts do not crowd out handshakes or drop replies.
+        let wg_buf =
+            super::quic_client::current_tunnel_tuning().wireguard_socket_buffer_bytes as usize;
+        let sock_ref = socket2::SockRef::from(&socket);
+        let _ = sock_ref.set_recv_buffer_size(wg_buf);
+        let _ = sock_ref.set_send_buffer_size(wg_buf);
         Ok(Self {
             socket: std::sync::Arc::new(socket),
             private,
@@ -496,10 +500,16 @@ impl Peer {
             }
             Ok::<_, io::Error>(())
         };
+        let tunnel_tuning = routes
+            .inspection
+            .as_ref()
+            .and_then(|i| i.state.config_manager.as_ref())
+            .map(|cm| cm.try_vpn_tunnel())
+            .unwrap_or_else(super::quic_client::current_tunnel_tuning);
         tokio::select! {
             r = self.transport(frames, tx, input, private_input, routes.policies.clone()) => r,
             r = feed => r,
-            r = datagrams(udp.ok_or_else(invalid)?, session.clone()) => r,
+            r = datagrams(udp.ok_or_else(invalid)?, session.clone(), tunnel_tuning) => r,
         }
     }
 
@@ -696,6 +706,16 @@ impl Peer {
         Ok(())
     }
 
+    fn handle_connection_expired(&self, peer: &mut Option<SocketAddr>) {
+        tracing::warn!(
+            user = %self.user,
+            peer = ?*peer,
+            "WireGuard peer connection expired; clearing stale endpoint"
+        );
+        *peer = None;
+        self.presence.disconnected();
+    }
+
     fn send_private_reply(&mut self, reply: &[u8], addr: SocketAddr, out: &mut [u8]) {
         let mut emit = || {
             if self.tunnel.time_since_last_handshake().is_some() {
@@ -793,7 +813,9 @@ impl Peer {
                                 }else{let _=self.socket.send_to(bytes,addr).await;}
                             }
                         }
-                        TunnResult::Err(WireGuardError::ConnectionExpired) => self.presence.disconnected(),
+                        TunnResult::Err(WireGuardError::ConnectionExpired) => {
+                            self.handle_connection_expired(&mut peer);
+                        }
                         _ => {}
                     }
                 }
@@ -802,9 +824,13 @@ impl Peer {
     }
 }
 
-async fn datagrams(udp: netstack_smoltcp::UdpSocket, mut s: Session) -> io::Result<()> {
+async fn datagrams(
+    udp: netstack_smoltcp::UdpSocket,
+    mut s: Session,
+    tuning: bifrost_storage::TunnelTuning,
+) -> io::Result<()> {
     let (mut reader, mut writer) = udp.split();
-    let mut flows = Flows::new(false);
+    let mut flows = Flows::new_with_tuning(false, tuning);
     loop {
         tokio::select! {
             Some((data, src, dst)) = reader.next() => {
@@ -1418,5 +1444,48 @@ mod udp_tunnel_tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn wireguard_connection_expired_clears_stale_peer_and_marks_disconnected() {
+        let dir = tempfile::tempdir().unwrap();
+        let policies = Arc::new(bifrost_admin::policy::Center::open(dir.path()));
+        let key_bytes = [7u8; 32];
+        let priv_key = StaticSecret::from(key_bytes);
+        let peer_pub = PublicKey::from(&StaticSecret::from([8u8; 32]));
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        policies.devices.attach(
+            "wireguard",
+            51820,
+            bifrost_admin::policy::devices::Endpoint::Wireguard {
+                public_key: STANDARD.encode(PublicKey::from(&priv_key).as_bytes()),
+                reserved: vec![[10, 77, 0, 9].into()],
+                private_network: false,
+            },
+            vec![("wg-exp".into(), String::new())],
+        );
+        let account = policies.devices.accounts("wireguard").pop().unwrap();
+        let presence = account.wireguard_session();
+        let endpoint: SocketAddr = "127.0.0.1:45678".parse().unwrap();
+        presence.authenticated(endpoint);
+        assert!(account.wireguard_status().online);
+        let p = Peer {
+            recycle: mpsc::channel(1).0,
+            socket,
+            tunnel: Box::new(Tunn::new(priv_key, peer_pub, None, None, 1, None)),
+            allowed: vec![IpAddr::V4([10, 77, 0, 9].into())],
+            user: "wg-exp".into(),
+            private_network: None,
+            account: account.clone(),
+            ha_member: None,
+            connected: None,
+            presence,
+            ingress: tokio::sync::watch::channel(None).0,
+        };
+        let mut active_peer = Some(endpoint);
+        p.handle_connection_expired(&mut active_peer);
+        assert!(active_peer.is_none());
+        assert!(!account.wireguard_status().online);
+        let _ = policies;
     }
 }

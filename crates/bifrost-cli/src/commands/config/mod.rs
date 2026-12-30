@@ -2,6 +2,7 @@ pub(crate) mod client;
 mod display;
 mod keys;
 pub(crate) mod runtime;
+mod vpn_tuning;
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -398,9 +399,12 @@ fn show_section_config(client: &ConfigApiClient, section: &str, json: bool) -> R
                 display::print_access_config(&whitelist);
             }
         }
+        "vpn" => {
+            vpn_tuning::show_vpn_config(client, json)?;
+        }
         _ => {
             return Err(BifrostError::Config(format!(
-                "Unknown section: '{}'. Available sections: server, tls, traffic, access",
+                "Unknown section: '{}'. Available sections: server, tls, traffic, access, vpn",
                 section
             )));
         }
@@ -409,6 +413,9 @@ fn show_section_config(client: &ConfigApiClient, section: &str, json: bool) -> R
 }
 
 fn get_config_value(client: &ConfigApiClient, key: &str, json: bool) -> Result<()> {
+    if vpn_tuning::is_vpn_key(key) {
+        return vpn_tuning::get_vpn_config(client, key, json);
+    }
     let config_key: ConfigKey = key.parse().map_err(BifrostError::Config)?;
 
     let value = match config_key {
@@ -602,6 +609,9 @@ fn set_process_attribution(
 }
 
 fn set_config_value(client: &ConfigApiClient, key: &str, value: &str) -> Result<()> {
+    if vpn_tuning::is_vpn_key(key) {
+        return vpn_tuning::set_vpn_config(client, key, value);
+    }
     let config_key: ConfigKey = key.parse().map_err(BifrostError::Config)?;
 
     match config_key {
@@ -1113,6 +1123,9 @@ fn remove_list_item(client: &ConfigApiClient, key: &str, value: &str) -> Result<
 }
 
 fn reset_config(client: &ConfigApiClient, key: &str, yes: bool) -> Result<()> {
+    if vpn_tuning::is_vpn_key(key) {
+        return vpn_tuning::reset_vpn_config(client, key);
+    }
     if key == "all" {
         if !yes {
             print!("This will reset ALL configurations to default values. Continue? [y/N] ");

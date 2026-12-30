@@ -51,13 +51,13 @@ curl --http3-only --cacert hysteria2/ca.crt https://127.0.0.1:8445/
 
 ### Hysteria 2 与 TUIC 传输参数
 
-两个入口监听（`hysteria2`、`tuic`）以及对应的上游客户端（`upstream_hysteria2`、`upstream_tuic`）均在 `config.toml` 中独立配置。缺省字段采用默认值。手动编辑文件后重启生效，仅保存配置不会打开监听端口。
+两个入口监听（`hysteria2`、`tuic`）以及对应的上游客户端（`upstream_hysteria2`、`upstream_tuic`）均保存在数据目录的 `config.toml` 中，与既有 `[vpn]` 端口和绑定设置同处一个配置文件。缺省字段采用默认值。直接编辑 `config.toml` 后，运行中的实例会按 2 秒节流自动热重载并校验合法字段（非法或越界编辑会被忽略并保留当前运行值），仅保存配置不会打开监听端口。
 
 ```toml
 [vpn.quic.hysteria2]
 congestion_control = "auto"
 auto_cubic_max_rtt_ms = 5
-bbr_initial_window_bytes = 240000
+bbr_initial_window_bytes = 65536
 send_window_bytes = 16777216
 stream_receive_window_bytes = 4194304
 receive_window_bytes = 16777216
@@ -66,10 +66,13 @@ initial_mtu = 1350
 mtu_upper_bound = 1380
 max_udp_payload_size = 1380
 udp_socket_buffer_bytes = 4194304
-packet_threshold = 16
-time_threshold_permille = 2000
+packet_threshold = 6
+time_threshold_permille = 1250
 persistent_congestion_threshold = 3
 segmentation_offload = false
+max_idle_timeout_secs = 90
+keep_alive_interval_secs = 15
+hysteria_cc_rx_bps = 0
 
 [vpn.quic.tuic]
 congestion_control = "auto"
@@ -85,21 +88,75 @@ congestion_control = "auto"
 | --- | --- |
 | `congestion_control` | 发送侧拥塞控制算法，可选 `auto`、`bbr`、`cubic`、`newreno` |
 | `auto_cubic_max_rtt_ms` | 自动模式下首次确认的往返时延上限，1–5000 毫秒。未发生拥塞且时延不超过上限时选择 Cubic，其余情况保留 BBR。每条连接只选一次 |
-| `bbr_initial_window_bytes` | BBR 的初始拥塞窗口，12000–1048576 字节 |
+| `bbr_initial_window_bytes` | BBR 的初始拥塞窗口，12000–1048576 字节（默认 65536，约 64 KiB） |
 | `send_window_bytes` | 每条连接可缓存的未确认流数据上限，16384–67108864 字节（默认 16 MiB） |
 | `stream_receive_window_bytes` | 单条 QUIC 流的接收流控窗口，65536–33554432 字节（默认 4 MiB） |
 | `receive_window_bytes` | 连接级接收流控窗口，262144–134217728 字节且不小于 `stream_receive_window_bytes`（默认 16 MiB） |
 | `initial_rtt_ms` | 实测往返时延前使用的初始估计，1–5000 毫秒（默认 100 ms） |
 | `initial_mtu` | 初始 QUIC 路径 MTU，1200–1452 字节（默认 1350） |
 | `mtu_upper_bound` | PLPMTUD 探测上限，1200–1452 字节且不小于 `initial_mtu`（默认 1380） |
-| `max_udp_payload_size` | 向对端宣告的 QUIC `max_udp_payload_size` 上限，1200–1472 字节（默认 1380，避免对端探测过大 UDP 包在公网 NAT/GRO 路径触发校验和丢包；入站监听器需重启或重绑端口生效，上游客户端新建连接即生效） |
-| `udp_socket_buffer_bytes` | UDP 套接字 `SO_RCVBUF` / `SO_SNDBUF` 申请大小，65536–67108864 字节（默认 4 MiB，受操作系统 sysctl 上限约束；入站监听器需重启或重绑端口生效，上游客户端新建连接即生效） |
-| `packet_threshold` | 判定丢包的乱序包数阈值，3–64（默认 16，兼容公网 ECMP / Wi-Fi 乱序） |
-| `time_threshold_permille` | 判定丢包的时间阈值，1001–4000，单位为 RTT 的千分之一（默认 2000，即 2.0 倍 RTT） |
+| `max_udp_payload_size` | 向对端宣告的 QUIC `max_udp_payload_size` 上限，1200–1472 字节（默认 1380，避免对端探测过大 UDP 包在公网 NAT/GRO 路径触发校验和丢包，入站监听器需重启或重绑端口生效，上游客户端新建连接即生效） |
+| `udp_socket_buffer_bytes` | UDP 套接字 `SO_RCVBUF` / `SO_SNDBUF` 申请大小，65536–67108864 字节（默认 4 MiB，受操作系统 sysctl 上限约束，入站监听器需重启或重绑端口生效，上游客户端新建连接即生效） |
+| `packet_threshold` | 判定丢包的乱序包数阈值，3–64（默认 6） |
+| `time_threshold_permille` | 判定丢包的时间阈值，1001–4000，单位为 RTT 的千分之一（默认 1250，即 1.25 倍 RTT） |
 | `persistent_congestion_threshold` | 持续拥塞阈值，1–16 个探测超时周期 |
-| `segmentation_offload` | 是否启用 UDP 分段卸载（GSO），可选 `true`、`false`。默认 `false` 以避免云主机 `virtio_net` 软件 GSO 突发丢包；物理机支持硬件 UDP GSO 时可手动开启 |
+| `segmentation_offload` | 是否启用 UDP 分段卸载（GSO），可选 `true`、`false`。默认 `false` 以避免云主机 `virtio_net` 软件 GSO 突发丢包，物理机支持硬件 UDP GSO 时可手动开启 |
+| `max_idle_timeout_secs` | QUIC 空闲超时秒数，10–600（默认 90） |
+| `keep_alive_interval_secs` | QUIC 心跳保活间隔秒数，0 表示关闭，否则为 1–300 且小于 `max_idle_timeout_secs`（默认 15） |
+| `hysteria_cc_rx_bps` | Hysteria 2 鉴权响应 `hysteria-cc-rx` 接收速率宣告（单位 B/s），0 表示 `auto`，非零范围为 125000–1250000000（默认 0） |
 
-在线修改时先通过 `GET /_bifrost/api/config/vpn/quic` 读取配置，再向同一路径发送 JSON 格式的 `PUT` 请求。请求体包含 `protocol`（`hysteria2`、`tuic`、`upstream_hysteria2` 或 `upstream_tuic`）、`expected`（刚读到的该协议完整配置）和 `changes`（只传要修改的字段）。使用已登录的管理会话，将 `GET /_bifrost/api/security/csrf` 返回的 `csrf_token` 放入 `X-Bifrost-CSRF` 请求头。无效参数返回 400，遇到 409 需重新读取配置。保存成功后写入配置文件：传输层参数从下一条 QUIC 连接开始生效（上游连接池会按参数指纹自动隔离并建立新连接）；入站监听器的 `max_udp_payload_size` 与 `udp_socket_buffer_bytes` 属于套接字绑定参数，在下次重启或重绑端口时生效。测试时请重连客户端，已有隧道继续使用原参数。QUIC 会恢复丢失的可靠流数据，普通 DATAGRAM 数据报不补发。
+### 通用隧道与 UDP 中继调优参数
+
+`[vpn.tunnel]` 同样保存在数据目录的 `config.toml` 中，用于动态调节 UDP 中继缓冲、流控队列、空闲超时、上行建连超时、WireGuard 监听缓冲与直连 IPv4 优先策略。
+
+```toml
+[vpn.tunnel]
+udp_relay_socket_buffer_bytes = 2097152
+udp_relay_idle_timeout_secs = 90
+udp_relay_loopback_idle_timeout_secs = 300
+udp_flow_channel_capacity = 256
+udp_reply_queue_capacity = 1024
+udp_max_flows = 256
+upstream_connect_timeout_secs = 10
+wireguard_socket_buffer_bytes = 4194304
+prefer_ipv4_direct = true
+```
+
+| 字段 | 含义与有效范围 | 生效时机 |
+| --- | --- | --- |
+| `udp_relay_socket_buffer_bytes` | 出站直连 UDP 中继套接字 `SO_RCVBUF` / `SO_SNDBUF` 大小，65536–67108864 字节（默认 2 MiB，受宿主机 sysctl 上限约束） | 新建 UDP 流即时生效 |
+| `udp_relay_idle_timeout_secs` | 普通直连 UDP 中继流空闲回收超时，15–3600 秒（默认 90） | 新建 UDP 流即时生效 |
+| `udp_relay_loopback_idle_timeout_secs` | 指向 `127.0.0.1`/`::1` 的回环中继（如 `via_proxy` 嵌套 WireGuard）空闲超时，30–3600 秒且不小于 `udp_relay_idle_timeout_secs`（默认 300） | 新建 UDP 流即时生效 |
+| `udp_flow_channel_capacity` | 单条 UDP 流出站缓冲通道容量，32–4096（默认 256） | 新建隧道会话即时生效 |
+| `udp_reply_queue_capacity` | UDP 回包发送队列容量，64–16384（默认 1024） | 新建隧道会话即时生效 |
+| `udp_max_flows` | 单会话并发 UDP 流上限，16–2048（默认 256） | 新建隧道会话即时生效 |
+| `upstream_connect_timeout_secs` | 隧道上行 TCP/代理建连超时，2–120 秒（默认 10） | 下一次建连即时生效 |
+| `wireguard_socket_buffer_bytes` | WireGuard 监听 UDP 套接字 `SO_RCVBUF` / `SO_SNDBUF` 大小，262144–67108864 字节（默认 4 MiB） | 重启或重绑 WireGuard 监听生效 |
+| `prefer_ipv4_direct` | 双栈解析直连竞速时是否优先尝试 IPv4 并保留 IPv6 回退，`true` 或 `false`（默认 `true`） | 下一次直连拨号即时生效 |
+
+#### 在线调整方式（API、CLI 与文件热重载）
+
+可以通过三种方式动态调整 `[vpn.quic.*]` 与 `[vpn.tunnel]`，修改都会原子写回 `<data_dir>/config.toml` 并按上述边界生效。
+
+1. **CLI 操作**（直接对接本机运行实例管理端口，自定义端口时在 `config` 前加 `--port <端口>`）
+   ```bash
+   bifrost config show --section vpn
+   bifrost config get vpn.tunnel.udp-relay-socket-buffer-bytes
+   bifrost config set vpn.tunnel.udp-relay-socket-buffer-bytes 4MB
+   bifrost config set vpn.tunnel.prefer-ipv4-direct true
+   bifrost config get vpn.quic.hysteria2.max-idle-timeout-secs
+   bifrost config set vpn.quic.hysteria2.max-idle-timeout-secs 120
+   bifrost config set vpn.quic.hysteria2.hysteria-cc-rx-bps 12500000
+   bifrost config reset vpn.tunnel.udp-relay-socket-buffer-bytes -y
+   bifrost config reset vpn.quic.hysteria2 -y
+   ```
+2. **Admin API 操作**
+   - QUIC 参数通过 `GET /_bifrost/api/config/vpn/quic` 读取后发送 JSON `PUT`，请求体包含 `protocol`（`hysteria2`、`tuic`、`upstream_hysteria2` 或 `upstream_tuic`）、`expected`（刚读到的该协议完整配置）和 `changes`（只传要修改的字段）。
+   - 通用隧道参数通过 `GET /_bifrost/api/config/vpn/tunnel` 读取后发送 JSON `PUT`，请求体包含 `expected`（刚读到的完整配置）和 `changes`（只传要修改的字段）。
+   - 浏览器或远程管理会话需携带 `GET /_bifrost/api/security/csrf` 返回的 `csrf_token` 到 `X-Bifrost-CSRF` 请求头。无效参数返回 400，遇到 409 需重新读取最新配置。
+3. **直接编辑 `config.toml` 热重载**
+   - 修改并保存 `<data_dir>/config.toml` 中的 `[vpn.quic.*]` 或 `[vpn.tunnel]`，运行中的实例会在约 2 秒内自动校验并刷新内存配置。
+   - 传输层与运行期参数对后续新连接、新 UDP 流与新拨号立即生效（上游 QUIC 连接池会按参数指纹自动隔离并建立新连接）。入站 QUIC 的 `max_udp_payload_size`、`udp_socket_buffer_bytes` 与 `wireguard_socket_buffer_bytes` 属于套接字绑定参数，会在下次重启或重绑对应端口时生效。已有隧道继续使用建连时协商的 QUIC 传输参数。QUIC 会恢复丢失的可靠流数据，普通 DATAGRAM 数据报不补发。
 
 ### 在手机上调试自己的应用
 

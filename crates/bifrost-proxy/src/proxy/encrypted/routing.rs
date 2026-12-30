@@ -32,7 +32,29 @@ pub(super) fn reply_source(request: &Address, mut peer: SocketAddr) -> SocketAdd
     }
 }
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+fn connect_timeout() -> Duration {
+    let secs = super::tunnels::quic_client::current_tunnel_tuning().upstream_connect_timeout_secs;
+    Duration::from_secs(u64::from(secs.max(1)))
+}
+
+fn log_connect_timeout(
+    protocol: &'static str,
+    source: &'static str,
+    destination: &str,
+    started: Instant,
+    dial_timeout: Duration,
+) -> io::Error {
+    tracing::warn!(
+        protocol,
+        stage = "connect",
+        source,
+        destination = %destination,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        timeout_secs = dial_timeout.as_secs(),
+        "encrypted upstream timed out"
+    );
+    ErrorKind::TimedOut.into()
+}
 pub(super) const MAX_UDP_PEERS: usize = 256;
 
 // A local client and encrypted listener can share a rule book. Once a rule
@@ -329,13 +351,13 @@ pub(super) async fn upstream(
     if let Address::DomainNameAddress(name, port) = target {
         if rules.private_network_reserved() && proxy.is_none() {
             let addresses = timeout(
-                CONNECT_TIMEOUT,
+                connect_timeout(),
                 resolve_without_overlay(dns, name, *port, &servers),
             )
             .await??;
             *target = Address::SocketAddress(addresses[0]);
         } else if !servers.is_empty() {
-            let ip = timeout(CONNECT_TIMEOUT, dns.resolve(name, &servers))
+            let ip = timeout(connect_timeout(), dns.resolve(name, &servers))
                 .await?
                 .map_err(io::Error::other)?
                 .ok_or(ErrorKind::NotFound)?;
@@ -403,7 +425,7 @@ impl Next<Vec<u8>> {
             Self::Inspect(http) => Ok(Next::Inspect(http)),
             Self::Relay(mut upstream, prefix) => {
                 if !prefix.is_empty() {
-                    timeout(CONNECT_TIMEOUT, async {
+                    timeout(connect_timeout(), async {
                         upstream.write_all(&prefix).await?;
                         upstream.flush().await
                     })
@@ -459,11 +481,17 @@ pub(super) async fn prepare(
             let host = target.host();
             let route = finish_route(&mut target, ip)?;
             guard_private_overlay(rules, &target)?;
+            let dial_timeout = connect_timeout();
+            let started = Instant::now();
+            let dest_label = format!("{host}:{port}");
             let (upstream, feedback) = timeout(
-                CONNECT_TIMEOUT,
+                dial_timeout,
                 dial_route(dns, target, None, route, rules.private_network_reserved()),
             )
-            .await??;
+            .await
+            .map_err(|_| {
+                log_connect_timeout(protocol, "ip_fast_path", &dest_label, started, dial_timeout)
+            })??;
             return Ok(Next::Relay(
                 super::meter::Stream::new(upstream, peer, &host, port).track(feedback),
                 prefix,
@@ -499,8 +527,11 @@ pub(super) async fn prepare(
         _ if prefix.first() == Some(&22) => "tls_sni",
         _ => "http_host",
     };
-    tracing::debug!(protocol, source, destination=?target, "encrypted ingress");
-    timeout(CONNECT_TIMEOUT, async {
+    let dest_label = format!("{}:{}", hint.as_deref().unwrap_or(&target.host()), port);
+    let dial_timeout = connect_timeout();
+    let started = Instant::now();
+    tracing::debug!(protocol, source, destination = ?target, "encrypted ingress");
+    timeout(dial_timeout, async {
         let host = hint.clone().unwrap_or_else(|| target.host());
         let (upstream, feedback) = dial(rules, dns, target, hint.as_deref()).await?;
         Ok(Next::Relay(
@@ -509,10 +540,7 @@ pub(super) async fn prepare(
         ))
     })
     .await
-    .map_err(|_| {
-        tracing::warn!(protocol, stage = "connect", "encrypted upstream timed out");
-        ErrorKind::TimedOut
-    })?
+    .map_err(|_| log_connect_timeout(protocol, source, &dest_label, started, dial_timeout))?
 }
 
 use bifrost_admin::policy::Reservation;
@@ -1497,5 +1525,18 @@ mod tests {
         assert_eq!(transport(Some("https://a:1")), "https");
         assert_eq!(transport(Some("http://a:1")), "http");
         assert_eq!(transport(Some("custom://a:1")), "unknown");
+    }
+
+    #[test]
+    fn connect_timeout_and_structured_timeout_error_are_well_formed() {
+        assert!(connect_timeout() >= Duration::from_secs(1));
+        let err = log_connect_timeout(
+            "hysteria2",
+            "domain",
+            "example.test:443",
+            Instant::now(),
+            Duration::from_secs(10),
+        );
+        assert_eq!(err.kind(), ErrorKind::TimedOut);
     }
 }
