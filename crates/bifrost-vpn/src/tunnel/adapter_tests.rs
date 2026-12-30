@@ -83,3 +83,23 @@ async fn route_lifetime_matches_device_and_does_not_delete_foreign_routes() {
         .unwrap();
     assert!(managed.is_none() && public.is_none() && events().is_empty());
 }
+
+#[test]
+fn darwin_guard_is_interface_only_and_preserves_configured_ipv6() {
+    let mut a = policy::adapters::compile(&serde_json::json!({
+        "type": "tun", "address": "172.29.241.1/30", "auto_route": true, "strict_route": true
+    }))
+    .unwrap()
+    .remove(0);
+    assert_eq!(
+        interface_v6(&a, true).unwrap().to_string(),
+        "fd77:bf::2/128"
+    );
+    assert!(a.v6.is_none());
+    assert!(interface_v6(&a, false).is_none());
+    a.strict = false;
+    assert!(interface_v6(&a, true).is_none());
+    a.v6 = Some("fd11::1/126".parse().unwrap());
+    a.strict = true;
+    assert_eq!(interface_v6(&a, true), a.v6);
+}

@@ -325,6 +325,11 @@ PowerShell process removes its own unique rule on stdin EOF.
 
 Strict routing is limited to a single auto-routed adapter. Without an IPv6
 address, route both IPv6 halves to that adapter and discard those packets.
+On macOS the kernel needs an IPv6 address on the route interface. Assign
+and verify a temporary fd77:bf::2/128 on the utun device in this case only.
+Keep the configured IPv6 address absent in packet policy. Treat a diagnostic
+on stderr from Darwin route(8) as a setup failure even on exit code zero
+and unwind previously installed routes.
 More-specific OS routes can still win. Windows also owns a dynamic WFP
 session blocking off-adapter connections to port 53 for both families.
 Closing the session releases its filters, including after setup errors.
