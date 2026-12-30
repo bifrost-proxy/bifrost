@@ -29,6 +29,7 @@ import {
 } from "../api/remoteInvoke";
 import { useAutomationPermissions } from "../hooks/useAutomationPermissions";
 import ComputerUsePermissions from "./ComputerUsePermissions";
+import { isCuaHelperUpgradeRequired } from "../utils/automationPermissions";
 import { copyToClipboard } from "../utils/clipboard";
 import LocalAgentsMcpSection from "./LocalAgentsMcpSection";
 
@@ -132,7 +133,12 @@ export default function AutomationOnboardingModal() {
   }
 
   const ext = report.browser.extension;
-  const currentStep = !report.permissions.computer_use_ready
+  const helperUpgradeRequired =
+    report.permissions.platform === "macos" &&
+    isCuaHelperUpgradeRequired(report.cua_helper);
+  const computerUseReady =
+    report.permissions.computer_use_ready && !helperUpgradeRequired;
+  const currentStep = !computerUseReady
     ? 0
     : !report.browser.connected
       ? 1
@@ -175,9 +181,7 @@ export default function AutomationOnboardingModal() {
         items={[
           {
             title: "OS Permissions",
-            status: report.permissions.computer_use_ready
-              ? "finish"
-              : "process",
+            status: computerUseReady ? "finish" : "process",
           },
           {
             title: "Browser Extension / CDP",
@@ -186,9 +190,7 @@ export default function AutomationOnboardingModal() {
           {
             title: "Ready",
             status:
-              report.permissions.computer_use_ready && report.browser.connected
-                ? "finish"
-                : "wait",
+              computerUseReady && report.browser.connected ? "finish" : "wait",
           },
         ]}
       />
@@ -205,7 +207,9 @@ export default function AutomationOnboardingModal() {
         <Space style={{ marginBottom: 8 }}>
           <DesktopOutlined />
           <Text strong>Step 1 · Computer Use System Permissions</Text>
-          {report.permissions.computer_use_ready ? (
+          {helperUpgradeRequired ? (
+            <Tag color="warning">Update Required</Tag>
+          ) : report.permissions.computer_use_ready ? (
             <Tag color="success">Ready</Tag>
           ) : (
             <Tag color="warning">Action Needed</Tag>

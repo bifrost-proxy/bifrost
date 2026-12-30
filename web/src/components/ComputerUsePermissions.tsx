@@ -1,9 +1,17 @@
 import { useState } from "react";
 import { Alert, Button, List, Space, Tag, Typography, message } from "antd";
-import { SettingOutlined, ThunderboltOutlined } from "@ant-design/icons";
+import {
+  SettingOutlined,
+  SyncOutlined,
+  ThunderboltOutlined,
+} from "@ant-design/icons";
 import { installCuaHelperApp, launchCuaHelperApp } from "../api/remoteInvoke";
 import type { useAutomationPermissions } from "../hooks/useAutomationPermissions";
-import { getHelperPermissionItems } from "../utils/automationPermissions";
+import {
+  formatCuaHelperUpgradeNotice,
+  getHelperPermissionItems,
+  isCuaHelperUpgradeRequired,
+} from "../utils/automationPermissions";
 
 type Props = {
   prefix: "automation" | "onboarding";
@@ -31,20 +39,34 @@ export default function ComputerUsePermissions({ prefix, controller }: Props) {
     );
   }
 
-  const start = async () => {
+  const upgradeRequired = isCuaHelperUpgradeRequired(helperStatus);
+
+  const startOrUpdate = async (updating = false) => {
     setStarting(true);
     try {
+      // Launching an installed but protocol-incompatible helper atomically replaces
+      // or smoothly restarts the managed bundle with rollback protection on failure.
       if (!helperStatus?.installed) await installCuaHelperApp();
       await launchCuaHelperApp();
       const fresh = await refreshStatusOnly();
-      if (!fresh.cua_helper?.running)
+      if (!fresh.cua_helper?.running) {
         message.warning("Helper has not started. Refresh to check again.");
+      } else if (updating && isCuaHelperUpgradeRequired(fresh.cua_helper)) {
+        message.warning(
+          "Helper is still outdated. Quit Bifrost Computer Use.app and retry.",
+        );
+      } else if (updating) {
+        message.success("Bifrost Computer Use.app updated and relaunched.");
+      }
     } catch (err) {
       message.error(
         err instanceof Error
           ? err.message
-          : "Failed to start Bifrost Computer Use.app",
+          : updating
+            ? "Failed to update Bifrost Computer Use.app"
+            : "Failed to start Bifrost Computer Use.app",
       );
+      void refreshStatusOnly().catch(() => {});
     } finally {
       setStarting(false);
     }
@@ -54,18 +76,25 @@ export default function ComputerUsePermissions({ prefix, controller }: Props) {
     return (
       <Space direction="vertical" data-testid={`${prefix}-cua-helper-card`}>
         <Typography.Text type="secondary">
-          Start Bifrost Computer Use.app to check permissions.
+          {helperStatus && upgradeRequired
+            ? formatCuaHelperUpgradeNotice(helperStatus)
+            : "Start Bifrost Computer Use.app to check permissions."}
         </Typography.Text>
         <Button
           type="primary"
           ghost
           size="small"
-          icon={<ThunderboltOutlined />}
+          data-testid={
+            upgradeRequired ? `${prefix}-cua-helper-upgrade-btn` : undefined
+          }
+          icon={upgradeRequired ? <SyncOutlined /> : <ThunderboltOutlined />}
           loading={starting || busy}
-          onClick={() => void start()}
+          onClick={() => void startOrUpdate(upgradeRequired)}
         >
           {helperStatus?.installed
-            ? "Launch Helper"
+            ? upgradeRequired
+              ? "Update & Launch Helper"
+              : "Launch Helper"
             : "Install & Launch Helper"}
         </Button>
       </Space>
@@ -80,6 +109,29 @@ export default function ComputerUsePermissions({ prefix, controller }: Props) {
         {items.some(({ state }) => state !== "granted") &&
           " · Authorize reinstalls the helper."}
       </Typography.Text>
+      {upgradeRequired && (
+        <Alert
+          type="warning"
+          showIcon
+          style={{ marginTop: 8, marginBottom: 8 }}
+          data-testid={`${prefix}-cua-helper-upgrade-alert`}
+          message="Helper update required"
+          description={formatCuaHelperUpgradeNotice(helperStatus)}
+          action={
+            <Button
+              type="primary"
+              size="small"
+              data-testid={`${prefix}-cua-helper-upgrade-btn`}
+              icon={<SyncOutlined />}
+              loading={starting}
+              disabled={busy}
+              onClick={() => void startOrUpdate(true)}
+            >
+              Update Helper
+            </Button>
+          }
+        />
+      )}
       {hint && (
         <Alert
           type="warning"
@@ -97,7 +149,7 @@ export default function ComputerUsePermissions({ prefix, controller }: Props) {
                   <Button
                     size="small"
                     type="link"
-                    disabled={busy}
+                    disabled={busy || starting}
                     onClick={() => void authorize(waitingFor)}
                   >
                     Retry authorization
@@ -128,7 +180,7 @@ export default function ComputerUsePermissions({ prefix, controller }: Props) {
                       : `Clear the helper’s old ${label} entry and request access again`
                 }
                 loading={isOpening(id)}
-                disabled={busy && !isOpening(id)}
+                disabled={starting || (busy && !isOpening(id))}
                 onClick={() =>
                   void authorize(id, waitingFor === id || state === "granted")
                 }
