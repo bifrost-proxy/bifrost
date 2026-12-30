@@ -2781,16 +2781,17 @@ for line in sys.stdin:
             "internal server error"
         ));
 
+        let test_cwd = std::env::temp_dir().join("ws").display().to_string();
         let original = serde_json::json!({
             "threadId": "codex-thread-1",
             "excludeTurns": true,
-            "cwd": "/tmp/ws",
+            "cwd": test_cwd,
             "model": "gpt-5.4"
         });
         let stripped = strip_exclude_turns(&original).expect("should strip excludeTurns");
         assert!(stripped.get("excludeTurns").is_none());
         assert_eq!(stripped["threadId"], "codex-thread-1");
-        assert_eq!(stripped["cwd"], "/tmp/ws");
+        assert_eq!(stripped["cwd"], test_cwd);
         assert_eq!(stripped["model"], "gpt-5.4");
         assert!(strip_exclude_turns(&stripped).is_none());
         assert!(thread_resume_fallback_params(

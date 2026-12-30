@@ -6309,7 +6309,7 @@ async fn manager_list_tasks_views_filters_and_pagination() {
         prompt: format!("FULL_PROMPT_{id}_").repeat(300),
         work_dir: work_dir.to_string(),
         source_repo_dir: Some(work_dir.to_string()),
-        worktree_path: Some(format!("/tmp/worktrees/{id}")),
+        worktree_path: Some(temp.path().join("worktrees").join(id).display().to_string()),
         worktree_branch: branch.map(str::to_string),
         device_selector: None,
         device_name: None,

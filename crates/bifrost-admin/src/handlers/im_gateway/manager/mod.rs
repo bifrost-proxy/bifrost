@@ -4366,7 +4366,7 @@ mod tests {
             prompt: "HUGE_PROMPT_".repeat(500),
             work_dir: "/srv/bifrost".to_string(),
             source_repo_dir: Some("/srv/bifrost".to_string()),
-            worktree_path: Some("/tmp/wt_view1".to_string()),
+            worktree_path: Some(std::env::temp_dir().join("wt_view1").display().to_string()),
             worktree_branch: Some("feat/slim".to_string()),
             device_selector: None,
             device_name: Some("sg-node".to_string()),
