@@ -252,37 +252,55 @@ fn command_needs_console_logs(command: Option<&Commands>) -> bool {
     }
 }
 
-fn remote_uses_stderr_logging(cli: &Cli) -> bool {
-    matches!(&cli.command, Some(Commands::Remote { .. }))
-        && cli.log_output.is_none()
-        && cli.log_dir.is_none()
+fn allows_stderr_logging_fallback(cli: &Cli) -> bool {
+    cli.log_output.is_none() && cli.log_dir.is_none()
+}
+
+fn effective_log_level(log_level: Option<&str>) -> &str {
+    log_level.unwrap_or("info")
+}
+
+fn fallback_stderr_log_level(log_level: Option<&str>) -> &str {
+    log_level.unwrap_or("warn")
 }
 
 fn init_cli_logging(cli: &Cli) -> bifrost_core::Result<LogGuard> {
-    if remote_uses_stderr_logging(cli) {
-        let guard = init_stderr_logging(&cli.log_level)?;
-        tracing::info!(target: "bifrost_cli::logging", "logging initialized on stderr");
-        Ok(guard)
-    } else {
-        let log_dir = cli
-            .log_dir
-            .clone()
-            .unwrap_or_else(|| data_dir().join("logs"));
+    let log_dir = cli
+        .log_dir
+        .clone()
+        .unwrap_or_else(|| data_dir().join("logs"));
 
-        let log_outputs = effective_log_outputs(cli);
+    let log_outputs = effective_log_outputs(cli);
 
-        let log_config = LogConfig::new(cli.log_level.clone(), log_dir)
-            .with_outputs(log_outputs)
-            .with_retention_days(cli.log_retention_days);
+    let log_config = LogConfig::new(
+        effective_log_level(cli.log_level.as_deref()).to_string(),
+        log_dir,
+    )
+    .with_outputs(log_outputs)
+    .with_retention_days(cli.log_retention_days);
 
-        let guard = init_logging_with_config(&log_config)?;
-        tracing::info!(
-            target: "bifrost_cli::logging",
-            log_dir = %log_config.log_dir.display(),
-            outputs = ?log_config.outputs,
-            "logging initialized"
-        );
-        Ok(guard)
+    let log_dir_display = log_config.log_dir.display().to_string();
+    match init_logging_with_config(&log_config) {
+        Ok(guard) => {
+            tracing::info!(
+                target: "bifrost_cli::logging",
+                log_dir = %log_dir_display,
+                outputs = ?log_config.outputs,
+                "logging initialized"
+            );
+            Ok(guard)
+        }
+        Err(file_error) if allows_stderr_logging_fallback(cli) => {
+            let guard = init_stderr_logging(fallback_stderr_log_level(cli.log_level.as_deref()))?;
+            tracing::info!(
+                target: "bifrost_cli::logging",
+                log_dir = %log_dir_display,
+                error = %file_error,
+                "default log directory unavailable; logging initialized on stderr"
+            );
+            Ok(guard)
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -446,7 +464,7 @@ pub(crate) fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
                 effective_port,
                 effective_host,
                 effective_socks5_port,
-                &cli.log_level,
+                effective_log_level(cli.log_level.as_deref()),
                 daemon_flag,
                 cli.log_dir
                     .clone()
@@ -948,7 +966,7 @@ pub(crate) fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
             cli.port,
             cli.host.clone(),
             cli.socks5_port,
-            &cli.log_level,
+            effective_log_level(cli.log_level.as_deref()),
             false,
             cli.log_dir
                 .clone()
@@ -1187,12 +1205,19 @@ mod tests {
     }
 
     #[test]
-    fn remote_logging_defaults_to_stderr_and_honors_explicit_options() {
+    fn default_logging_allows_stderr_fallback_across_commands_unless_explicitly_configured() {
         for args in [
             vec!["bifrost", "remote", "job", "list"],
             vec!["bifrost", "remote", "mcp"],
+            vec!["bifrost", "start"],
+            vec!["bifrost", "status"],
+            vec!["bifrost", "mcp"],
+            vec!["bifrost", "completions", "zsh"],
         ] {
-            assert!(remote_uses_stderr_logging(&Cli::parse_from(args)));
+            let cli = Cli::parse_from(args);
+            assert!(allows_stderr_logging_fallback(&cli));
+            assert_eq!(effective_log_level(cli.log_level.as_deref()), "info");
+            assert_eq!(fallback_stderr_log_level(cli.log_level.as_deref()), "warn");
         }
         for args in [
             vec!["bifrost", "--log-output", "file", "remote", "job", "list"],
@@ -1205,11 +1230,21 @@ mod tests {
                 "list",
             ],
             vec!["bifrost", "--log-dir", ".", "remote", "job", "list"],
-            vec!["bifrost", "start"],
-            vec!["bifrost", "mcp"],
+            vec!["bifrost", "--log-output", "file", "status"],
+            vec!["bifrost", "--log-dir", ".", "completions", "zsh"],
         ] {
-            assert!(!remote_uses_stderr_logging(&Cli::parse_from(args)));
+            assert!(!allows_stderr_logging_fallback(&Cli::parse_from(args)));
         }
+
+        let explicit_level = Cli::parse_from(["bifrost", "--log-level", "debug", "status"]);
+        assert_eq!(
+            effective_log_level(explicit_level.log_level.as_deref()),
+            "debug"
+        );
+        assert_eq!(
+            fallback_stderr_log_level(explicit_level.log_level.as_deref()),
+            "debug"
+        );
     }
 
     #[test]

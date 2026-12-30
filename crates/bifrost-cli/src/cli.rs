@@ -183,16 +183,15 @@ pub struct Cli {
     #[arg(
         short,
         long,
-        default_value = "info",
         value_parser = ["trace", "debug", "info", "warn", "error"],
-        help = "Log level [trace|debug|info|warn|error]"
+        help = "Log level [trace|debug|info|warn|error] (default: info)"
     )]
-    pub log_level: String,
+    pub log_level: Option<String>,
 
     #[arg(
         long,
         value_parser = ["console", "file", "console,file"],
-        help = "Log output targets: file (default except remote) or console/console,file (also keeps file logging); remote commands default to stderr"
+        help = "Log output targets: file (default; falls back to stderr if the default log directory is unavailable) or console/console,file (also keeps file logging)"
     )]
     pub log_output: Option<String>,
 
