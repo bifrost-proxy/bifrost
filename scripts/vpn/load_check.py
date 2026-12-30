@@ -3,6 +3,7 @@
 import argparse
 import json
 from pathlib import Path
+from statistics import median
 
 
 def expected(suite, minutes):
@@ -74,6 +75,12 @@ def check(rows, suite, minutes, tail_ms):
             if p
         ):
             problems.append(f"{key} queue exceeded capacity")
+    if suite == "soak":
+        # A response-driven probe can report 100% delivery while waiting
+        # for a delayed TCP ACK on every datagram. Ignore isolated spikes.
+        latency = [r["udp_p99"] for r in rows[1:-1]]
+        if None in latency or median(latency) > 30:
+            problems.append("missing UDP latency or median minute P99 over 30ms")
     return problems
 
 

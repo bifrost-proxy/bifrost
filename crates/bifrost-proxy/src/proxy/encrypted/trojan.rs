@@ -640,6 +640,7 @@ mod tests {
     async fn tls_server_accepts_both_users_for_tcp_and_udp_and_rejects_unknown_users() {
         crate::ensure_crypto_provider();
         let ca = generate_root_ca().unwrap();
+        let ca_pem = ca.certificate_pem().to_owned();
         let connector = TlsConnector::from(
             TlsConfig::build_client_config_with_custom_ca(vec![ca.certificate_der().unwrap()])
                 .unwrap(),
@@ -674,6 +675,35 @@ mod tests {
             let port = target.local_addr().unwrap().port();
             let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let destination = udp.local_addr().unwrap();
+            // Also exercise the native client's actual TLS socket, including
+            // the low-latency option on its UDP association.
+            let vpn = crate::vpn_egress::Client::new(
+                addr,
+                "localhost".into(),
+                users[0].into(),
+                Some(ca_pem),
+                crate::vpn_egress::Transport::Trojan,
+                crate::vpn_egress::Uplink {
+                    index: 0,
+                    bind: |_, _| Ok(()),
+                    tcp: |_, _, _| Ok(()),
+                },
+            );
+            let (send, outgoing) = tokio::sync::mpsc::channel(1);
+            let (incoming, mut recv) = tokio::sync::mpsc::channel(1);
+            let session =
+                tokio::spawn(async move { vpn.udp(destination, outgoing, incoming).await });
+            for byte in [1, 2, 3] {
+                send.send(vec![byte]).await.unwrap();
+                let mut buf = [0; 16];
+                let (len, from) = udp.recv_from(&mut buf).await.unwrap();
+                assert_eq!(buf[..len], [byte]);
+                udp.send_to(&buf[..len], from).await.unwrap();
+                assert_eq!(recv.recv().await.unwrap(), [byte]);
+            }
+            drop(send);
+            session.await.unwrap().unwrap();
+
             for (udp_request, target_port) in [(false, port), (true, destination.port())] {
                 let mut bad = connect().await;
                 let mut request = Vec::new();

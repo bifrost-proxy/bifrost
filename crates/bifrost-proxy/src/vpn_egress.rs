@@ -168,7 +168,11 @@ impl Client {
     async fn associate(&self, ip: &str, port: u16, flow: UdpFlow) -> io::Result<()> {
         match &self.transport {
             Transport::Trojan => {
-                trojan::associate(self.tls().await?, &self.password, ip, port, flow).await
+                let stream = self.tls().await?;
+                // Trojan writes the datagram header and payload separately. Don't
+                // hold the payload until the peer sends a delayed TCP ACK.
+                stream.get_ref().0.set_nodelay(true)?;
+                trojan::associate(stream, &self.password, ip, port, flow).await
             }
             Transport::Shadowsocks { method } => {
                 ss::associate(

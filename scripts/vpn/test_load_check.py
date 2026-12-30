@@ -18,6 +18,7 @@ def sample(suite):
             "max_ms": 1000,
             "udp_ok": 100,
             "udp_sent": 100,
+            "udp_p99": 5,
         }
         for label, n, size, direction in [
             ("warmup", 1, 1 << 20, "down"),
@@ -48,6 +49,14 @@ class PressureGates(unittest.TestCase):
         rows[1]["udp_ok"] = 0
         rows[2]["seconds"] = 2.1
         self.assertEqual(len(check(rows, "soak", 1, 9000)), 2)
+
+    def test_slow_udp_with_perfect_delivery(self):
+        rows = sample("soak")
+        for latency in (None, 45):
+            rows[1]["udp_p99"] = latency
+            self.assertEqual(len(check(rows, "soak", 1, 9000)), 1)
+        rows[1]["udp_p99"] = 30
+        self.assertFalse(check(rows, "soak", 1, 9000))
 
     def test_per_peer_and_payload_caps(self):
         rows = sample("multi")
