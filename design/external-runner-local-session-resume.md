@@ -11,6 +11,20 @@ Bifrost 的 Codex、Traex 与 Claude Code external runner 已能保存新建会�
 session 的外部 thread 绑定；下一条普通消息继续走现有 external runner runtime、队列、
 权限、进度和历史链路。
 
+### Codex 写锁冲突
+
+桌面端结束一轮后仍可能持有写锁。仅当 Codex app-server 的 `thread/resume` 对本次
+请求的线程返回完整错误 `thread <id> already has an active writer` 时，Bifrost 在同一
+连接上调用一次 `thread/fork`，使用原线程已持久化的历史。分支继承本次恢复请求的工作
+目录、模型、服务档位和权限设置。`deferGoalContinuation` 让本次用户消息驱动下一轮，
+避免继承的目标先自行执行。
+
+分支必须返回非空且不同于父线程的 ID，才会发送一次用户输入。新一轮启动后以子线程和
+新 turn ID 更新进度及会话绑定，避免早到的父线程通知覆盖它。首次成功的可见回复提示
+已切换，后续消息直接恢复子线程。两个线程此后各自继续，原线程和锁文件保持原样。
+其他错误、显式分支、Traex 和 exec 传输不触发此处理。分支失败时原样报告错误，
+不新建空白会话，也不重发已提交的消息。
+
 ### Traex legacy thread 兼容
 
 Traex 0.201.4 的 app-server 在恢复部分包含 compaction 记录的旧 session 时，默认会为

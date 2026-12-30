@@ -329,7 +329,7 @@ pub(super) async fn run_command_with_approval(
     let existing_thread_id = command_spec::codex_thread_id_from_params(request);
     let (thread_method, thread_params) =
         build_thread_request(request, existing_thread_id.as_deref());
-    send_jsonrpc_request(&mut stdin, 2, thread_method, thread_params).await?;
+    send_jsonrpc_request(&mut stdin, 2, thread_method, thread_params.clone()).await?;
     let thread_response = read_handshake_response(
         &mut lines,
         2,
@@ -338,16 +338,46 @@ pub(super) async fn run_command_with_approval(
         &mut events,
         progress_tx.as_ref(),
     )
-    .await?;
+    .await;
+    // Only a rejected resume is safe to recover. Never replay a turn/start.
+    let (thread_response, writer_fork) = match thread_response {
+        Err(error)
+            if is_codex_writer_conflict(
+                &request.adapter,
+                thread_method,
+                existing_thread_id.as_deref(),
+                &error,
+            ) =>
+        {
+            // Resume and fork share the cwd, model, permissions and tier overrides.
+            // Let the explicit user turn drive any inherited goal.
+            let mut params = thread_params;
+            params["deferGoalContinuation"] = serde_json::json!(true);
+            send_jsonrpc_request(&mut stdin, 4, "thread/fork", params).await?;
+            let fork = read_handshake_response(
+                &mut lines,
+                4,
+                existing_thread_id.as_deref(),
+                &mut stdout_bytes,
+                &mut events,
+                progress_tx.as_ref(),
+            )
+            .await?;
+            (fork, true)
+        }
+        result => (result?, false),
+    };
     let response_thread_id = thread_response
         .get("thread")
         .and_then(|thread| thread.get("id"))
         .and_then(serde_json::Value::as_str)
         .map(str::to_string);
-    let thread_id = if matches!(request.operation.as_str(), "fork" | "checkpoint_fork") {
-        response_thread_id.ok_or_else(|| {
-            "app-server thread/fork response missing derived thread.id".to_string()
-        })?
+    let thread_id = if writer_fork || thread_method == "thread/fork" {
+        response_thread_id
+            .filter(|id| !id.trim().is_empty() && Some(id.trim()) != existing_thread_id.as_deref())
+            .ok_or_else(|| {
+                "app-server thread/fork response missing derived thread.id".to_string()
+            })?
     } else {
         response_thread_id
             .or(existing_thread_id)
@@ -409,7 +439,7 @@ pub(super) async fn run_command_with_approval(
         .and_then(serde_json::Value::as_str)
         .map(str::to_string)
         .ok_or_else(|| "app-server turn response missing turn.id".to_string())?;
-    let turn_started_event = ExternalCliProgressEvent {
+    let mut turn_started_event = ExternalCliProgressEvent {
         event_type: ExternalCliProgressEventType::Status,
         content: "turn started".to_string(),
         title: Some("Codex turn".to_string()),
@@ -419,6 +449,9 @@ pub(super) async fn run_command_with_approval(
             "turnId": turn_id.clone(),
         }),
     };
+    if writer_fork {
+        turn_started_event.raw["writerConflictFork"] = serde_json::json!(true);
+    }
     if let Some(progress_tx) = progress_tx.as_ref() {
         let _ = progress_tx.try_send(turn_started_event.clone());
     }
@@ -1239,6 +1272,17 @@ pub(super) fn build_command_spec(request: &ExternalCliRunRequest) -> CommandSpec
         work_dir: request.work_dir.clone(),
         timeout_secs: config.timeout_secs,
     }
+}
+
+fn is_codex_writer_conflict(
+    adapter: &str,
+    method: &str,
+    thread_id: Option<&str>,
+    error: &str,
+) -> bool {
+    adapter == DEFAULT_ADAPTER
+        && method == "thread/resume"
+        && thread_id.is_some_and(|id| error == format!("thread {id} already has an active writer"))
 }
 
 fn build_thread_request(
@@ -4102,6 +4146,98 @@ for line in sys.stdin:
             .events
             .iter()
             .any(|event| event.content == "derived result"));
+    }
+
+    #[test]
+    fn codex_writer_conflict_requires_exact_resume_error() {
+        let error = "thread parent already has an active writer";
+        for (adapter, method, id, message) in [
+            (TRAEX_ADAPTER, "thread/resume", Some("parent"), error),
+            (DEFAULT_ADAPTER, "thread/fork", Some("parent"), error),
+            (DEFAULT_ADAPTER, "turn/start", Some("parent"), error),
+            (DEFAULT_ADAPTER, "thread/resume", Some("another"), error),
+            (DEFAULT_ADAPTER, "thread/resume", None, error),
+            (
+                DEFAULT_ADAPTER,
+                "thread/resume",
+                Some("parent"),
+                "permission denied",
+            ),
+        ] {
+            assert!(!is_codex_writer_conflict(adapter, method, id, message));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_writer_conflict_forks_once_and_resumes_child() {
+        let temp = tempfile::tempdir().unwrap();
+        let executable = mock_app_server(
+            &temp,
+            "mock-writer-conflict",
+            r#"#!/usr/bin/env python3
+import json, sys
+def send(**frame): print(json.dumps(frame), flush=True)
+for line in sys.stdin:
+    f = json.loads(line)
+    method, i, p = f["method"], f.get("id"), f.get("params")
+    if method == "initialize":
+        send(id=i, result={})
+    elif method == "thread/resume":
+        if p["threadId"] in ("parent", "invalid-fork"):
+            resume = p
+            send(method="thread/started", params={"thread":{"id":p["threadId"]}})
+            send(id=i, error={"code":-32600,"message":"thread %s already has an active writer" % p["threadId"]})
+        else:
+            assert p["threadId"] == "child"
+            send(id=i, result={"thread":{"id":"child"}})
+    elif method == "thread/fork":
+        assert p.pop("deferGoalContinuation") is True
+        assert p == resume and p["model"] == "test-model" and p["sandbox"] == "read-only"
+        if p["threadId"] == "invalid-fork":
+            send(id=i, result={"thread":{"id":p["threadId"]}})
+        else:
+            send(id=i, result={"thread":{"id":"child"}})
+    elif method == "turn/start":
+        assert p["threadId"] == "child"
+        send(id=i, result={"turn":{"id":"t"}})
+        send(method="item/completed", params={"threadId":"child","turnId":"t","item":{"type":"agentMessage","text":"continued"}})
+        send(method="turn/completed", params={"threadId":"child","turn":{"id":"t","status":"completed"}})
+    elif method == "account/rateLimits/read":
+        send(id=i, error={"code":-32601,"message":"unsupported"})
+"#,
+        );
+        let mut req = request(DEFAULT_ADAPTER);
+        req.session_key = Some("weixin:writer-conflict".into());
+        req.params = serde_json::json!({"threadId":"parent"});
+        req.adapter_config.executable = Some(executable.display().to_string());
+        req.adapter_config.transport = Some(ExternalCliTransport::AppServer);
+        req.adapter_config.model = Some("test-model".into());
+        req.adapter_config.sandbox = Some("read-only".into());
+        let runtime = ExternalCliRuntime::new(temp.path().join("runs"));
+        let mut invalid = req.clone();
+        invalid.params = serde_json::json!({"threadId":"invalid-fork"});
+        let error = runtime
+            .run_in_current_process_with_progress(invalid, None)
+            .await
+            .unwrap_err();
+        assert!(error.contains("missing derived thread.id"), "{error}");
+
+        let first = runtime
+            .run_in_current_process_with_progress(req.clone(), None)
+            .await
+            .unwrap();
+        assert_eq!(first.status, ExternalCliRunStatus::Succeeded);
+        assert_eq!(first.metadata["threadId"], "child");
+        assert_eq!(first.metadata["resume.requestedThreadId"], "parent");
+        assert!(first.response.contains("已切换") && first.response.ends_with("continued"));
+        req.params = serde_json::json!({"threadId":first.metadata["threadId"]});
+        let second = runtime
+            .run_in_current_process_with_progress(req, None)
+            .await
+            .unwrap();
+        assert_eq!(second.response, "continued");
+        assert_eq!(second.metadata["threadId"], "child");
     }
 
     #[cfg(unix)]
