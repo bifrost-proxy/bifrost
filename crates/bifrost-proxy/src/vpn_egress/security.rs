@@ -72,7 +72,7 @@ mod tests {
         crate::ensure_crypto_provider();
         let leaf = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let pin: [u8; 32] = Sha256::digest(leaf.signing_key.subject_public_key_info()).into();
-        let config = rustls::ServerConfig::builder()
+        let mut config = rustls::ServerConfig::builder()
             .with_no_client_auth()
             .with_single_cert(
                 vec![leaf.cert.der().clone()],
@@ -80,6 +80,9 @@ mod tests {
                     .into(),
             )
             .unwrap();
+        // The probe and the rejected client close immediately after the handshake.
+        // Do not race that close with post-handshake ticket writes on Windows.
+        config.send_tls13_tickets = 0;
         let accept = tokio_rustls::TlsAcceptor::from(Arc::new(config));
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
@@ -113,12 +116,9 @@ mod tests {
                         Err(e) => assert!(
                             matches!(
                                 e.kind(),
-                                io::ErrorKind::UnexpectedEof
-                                    | io::ErrorKind::ConnectionReset
-                                    | io::ErrorKind::ConnectionAborted
-                                    | io::ErrorKind::BrokenPipe
+                                io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
                             ),
-                            "unexpected error reading closed TLS stream: {e:?}"
+                            "step {step} {e:?}"
                         ),
                     }
                 }
@@ -127,10 +127,8 @@ mod tests {
         let clients = async {
             let url = Some("wss://localhost/test".to_string());
             client(pin, None).ready().await.unwrap();
-            assert!(client([0; 32], url.clone())
-                .tcp("target.test", 443)
-                .await
-                .is_err());
+            let rejected = client([0; 32], url.clone()).tcp("target.test", 443).await;
+            assert!(matches!(rejected, Err(e) if e.kind() == io::ErrorKind::PermissionDenied));
             let mut s = client(pin, url).tcp("target.test", 443).await.unwrap();
             let mut buf = [0; 2];
             s.read_exact(&mut buf).await.unwrap();

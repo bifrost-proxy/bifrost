@@ -46,6 +46,10 @@ async fn explicit_import_and_cleanup() {
         json!({"listen_port":0}),
         json!({"listen_port":65536}),
         json!({"users":[{"username":"missing"}]}),
+        json!({"users":[{"username":"","password":"p"}]}),
+        json!({"users":[{"username":"u","password":""}]}),
+        json!({"users":[{"username":"u".repeat(256),"password":"p"}]}),
+        json!({"users":[{"username":"u","password":"p".repeat(256)}]}),
         json!({"tag":""}),
         json!({"users":[{"username":"a","password":"a"},{"username":"a","password":"b"}]}),
         json!({"users":[{"username":"a:b","password":"a"}]}),
@@ -59,6 +63,9 @@ async fn explicit_import_and_cleanup() {
         assert!(parse(&other).is_err())
     }
     assert!(parse(&json!([l, l])).is_err());
+    let mut same_socket = l.clone();
+    same_socket["tag"] = json!("other");
+    assert!(parse(&json!([l, same_socket])).is_err());
     let mut c = json!({"outbounds":[{"type":"direct","tag":"local"}],"inbounds":[l]});
     let owner = std::env::current_exe().unwrap();
     c["route"] = json!({"rules":[{"type":"logical","mode":"or","rules":[{"process_name":owner.file_name().unwrap().to_str().unwrap()}],"action":"reject"}]});
@@ -77,6 +84,10 @@ async fn explicit_import_and_cleanup() {
         .await
         .unwrap(),
     );
+    // A missing adapter or an empty listener set must not end the other half of a session.
+    use futures_util::FutureExt;
+    assert!(NoAdapter.read(&mut [0]).now_or_never().is_none());
+    assert!(run(vec![], exit.clone()).now_or_never().is_none());
     let opts = crate::tests::options();
     let session = run_adapters::<tun_rs::AsyncDevice>(dir, &p, &opts, exit, |_, _, _| {
         panic!("route changed")

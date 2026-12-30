@@ -220,4 +220,58 @@ mod tests {
             .await
             .unwrap();
     }
+
+    #[tokio::test]
+    async fn datagram_pipe_enforces_backpressure_and_reports_disconnects() {
+        let (send, mut outbound) = mpsc::channel(1);
+        let (inbound, recv) = mpsc::channel(1);
+        let pipe = Arc::new(Pipe {
+            remote: "[::1]:443".parse().unwrap(),
+            send,
+            recv: std::sync::Mutex::new(recv),
+            worker: tokio::spawn(std::future::pending()),
+        });
+        assert!(pipe.local_addr().unwrap().is_ipv6());
+        let frame = quinn::udp::Transmit {
+            destination: pipe.remote,
+            ecn: None,
+            contents: b"first",
+            segment_size: None,
+            src_ip: None,
+        };
+        pipe.try_send(&frame).unwrap();
+        assert_eq!(
+            pipe.try_send(&frame).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let mut poller = pipe.clone().create_io_poller();
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(poller.as_mut().poll_writable(&mut cx).is_pending());
+        assert_eq!(outbound.try_recv().unwrap(), b"first");
+        assert!(matches!(
+            poller.as_mut().poll_writable(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        drop(outbound);
+        assert_eq!(
+            pipe.try_send(&frame).unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert!(
+            matches!(poller.as_mut().poll_writable(&mut cx), Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::BrokenPipe)
+        );
+
+        inbound.try_send(vec![1, 2]).unwrap();
+        drop(inbound);
+        let mut small = [0];
+        assert_eq!(
+            pipe.receive(&mut small).await.unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(small, [0]);
+        assert_eq!(
+            pipe.receive(&mut small).await.unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    }
 }
