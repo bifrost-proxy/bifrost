@@ -8,7 +8,7 @@ use tempfile::tempdir;
 use crate::browser::cdp_observability::build_compact_browser_status;
 use crate::browser::discovery::detect_codex_extension_host;
 use crate::browser::extension::{
-    extract_bifrost_extension, find_stale_upstream_codex_host_pids,
+    codex_backup_file_path, extract_bifrost_extension, find_stale_upstream_codex_host_pids,
     install_bifrost_native_host_in_with_registry, read_native_message, run_browser_host_with_io,
     write_native_message, BridgeProtocolMode, ExtensionBridgeStatus, CODEX_EXTENSION_IDS,
     CODEX_NATIVE_HOST_NAME,
@@ -166,7 +166,13 @@ async fn codex_compat_auto_enables_and_connects_when_bridge_comes_online() {
 
     let data_dir_for_host = dir.path().to_path_buf();
     let host_task = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        // Wait until auto-recovery actually writes the codex_compat backup & manifest
+        // so slow TCP ECONNREFUSED probes on Windows never race ahead of auto-recovery.
+        let backup_path = codex_backup_file_path(&data_dir_for_host);
+        let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !backup_path.is_file() && tokio::time::Instant::now() < wait_deadline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
         let _ = run_browser_host_with_io(
             &data_dir_for_host,
             BridgeProtocolMode::CodexCompat,
@@ -220,7 +226,7 @@ async fn codex_compat_auto_enables_and_connects_when_bridge_comes_online() {
             None,
             &fake_exe,
             true,
-            Duration::from_millis(1_500),
+            Duration::from_millis(3_000),
             Duration::from_millis(40),
         )
         .await;
