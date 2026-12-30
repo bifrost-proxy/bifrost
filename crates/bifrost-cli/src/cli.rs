@@ -191,11 +191,10 @@ pub struct Cli {
 
     #[arg(
         long,
-        default_value = "file",
         value_parser = ["console", "file", "console,file"],
-        help = "Log output targets: file (default) or console/console,file (also keeps file logging)"
+        help = "Log output targets: file (default except remote) or console/console,file (also keeps file logging); remote commands default to stderr"
     )]
-    pub log_output: String,
+    pub log_output: Option<String>,
 
     #[arg(long, value_hint = ValueHint::DirPath, help = "Log file directory (default: <data_dir>/logs)")]
     pub log_dir: Option<PathBuf>,

@@ -61,9 +61,9 @@ pub use http_client::{
     UPGRADE_CA_BUNDLE_ENV, UPGRADE_CA_DIR_ENV, UPGRADE_UNSAFE_SSL_ENV,
 };
 pub use logging::{
-    cleanup_bifrost_log_dir, init_logging, init_logging_with_config, reinit_logging_for_daemon,
-    rotate_daemon_err_log, LogConfig, LogGuard, LogOutput, DEFAULT_LOG_DIR_MAX_BYTES,
-    DEFAULT_LOG_RETENTION_DAYS,
+    cleanup_bifrost_log_dir, init_logging, init_logging_with_config, init_stderr_logging,
+    reinit_logging_for_daemon, rotate_daemon_err_log, LogConfig, LogGuard, LogOutput,
+    DEFAULT_LOG_DIR_MAX_BYTES, DEFAULT_LOG_RETENTION_DAYS,
 };
 pub use matcher::{
     factory::parse_pattern, DomainMatcher, IpMatcher, MatchResult, Matcher, RegexMatcher,
