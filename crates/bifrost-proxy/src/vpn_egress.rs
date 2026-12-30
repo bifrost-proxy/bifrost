@@ -1,8 +1,10 @@
 //! Adapter from native VPN flows to the existing encrypted client implementations.
 pub(crate) mod circuit;
+mod security;
 pub use crate::proxy::encrypted::sniff::tcp_hint;
 use crate::proxy::encrypted::{ss, trojan, tunnels::quic_client as quic, Downstream, UdpFlow};
 use rustls::pki_types::{pem::PemObject, CertificateDer, ServerName};
+pub(crate) use security::verify_key;
 use std::{io, net::SocketAddr, sync::Arc};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -56,6 +58,8 @@ pub struct Client {
     uplink: Uplink,
     name: String,
     ca: Option<String>,
+    pins: Vec<[u8; 32]>,
+    websocket: Option<String>,
 }
 impl Client {
     /// A connected datagram transport for a single QUIC destination.
@@ -74,6 +78,8 @@ impl Client {
     ) -> Self {
         Self {
             parent: None,
+            pins: vec![],
+            websocket: None,
             server,
             name,
             password,
@@ -81,6 +87,11 @@ impl Client {
             transport,
             uplink,
         }
+    }
+    pub fn with_tls_options(mut self, pins: Vec<[u8; 32]>, websocket: Option<String>) -> Self {
+        self.pins = pins;
+        self.websocket = websocket;
+        self
     }
     pub fn via(mut self, parent: Arc<Self>) -> Self {
         self.parent = Some((Uuid::new_v4(), parent, self.server));
@@ -114,6 +125,7 @@ impl Client {
             uuid,
             password: self.password.clone(),
             ca_pem: self.ca.clone(),
+            pins: self.pins.clone(),
             udp_relay_mode: if reliable {
                 quic::TuicUdpRelayMode::Quic
             } else {
@@ -136,7 +148,7 @@ impl Client {
             timeout(Duration::from_secs(10), s.connect(self.server)).await??,
         ))
     }
-    async fn tls(&self) -> io::Result<tokio_rustls::client::TlsStream<Connection>> {
+    async fn tls(&self) -> io::Result<Connection> {
         crate::ensure_crypto_provider();
         let mut roots = rustls::RootCertStore::empty();
         if let Some(pem) = &self.ca {
@@ -153,11 +165,20 @@ impl Client {
             .with_no_client_auth();
         let name = ServerName::try_from(self.name.clone()).map_err(io::Error::other)?;
         let tls = tokio_rustls::TlsConnector::from(Arc::new(cfg));
-        timeout(
+        let stream = timeout(
             Duration::from_secs(10),
             tls.connect(name, self.dial().await?),
         )
-        .await?
+        .await??;
+        verify_key(&self.pins, stream.get_ref().1.peer_certificates())?;
+        if let Some(url) = &self.websocket {
+            return timeout(
+                Duration::from_secs(10),
+                security::websocket(Box::new(stream), url),
+            )
+            .await?;
+        }
+        Ok(Box::new(stream))
     }
     pub async fn ready(&self) -> io::Result<()> {
         match &self.transport {
@@ -177,7 +198,7 @@ impl Client {
             Transport::Trojan => {
                 let mut s = self.tls().await?;
                 trojan::handshake(&mut s, &self.password, host, port, false).await?;
-                Ok(Box::new(s))
+                Ok(s)
             }
             Transport::Shadowsocks { method } => Ok(Box::new(
                 ss::client_over(

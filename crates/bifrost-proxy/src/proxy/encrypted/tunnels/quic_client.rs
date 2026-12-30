@@ -60,6 +60,7 @@ pub(crate) struct QuicUpstreamSpec {
     pub uuid: Option<Uuid>,
     pub password: String,
     pub ca_pem: Option<String>,
+    pub pins: Vec<[u8; 32]>,
     pub udp_relay_mode: TuicUdpRelayMode,
     pub tuning: bifrost_storage::QuicTuning,
 }
@@ -74,6 +75,7 @@ struct PoolKey {
     server_name: String,
     cred_hash: [u8; 32],
     ca_hash: [u8; 32],
+    pins: Vec<[u8; 32]>,
     tuning_hash: [u8; 32],
 }
 
@@ -108,6 +110,7 @@ impl QuicUpstreamSpec {
             server_name: self.server_name.clone(),
             cred_hash: ch.finalize().into(),
             ca_hash: cah.finalize().into(),
+            pins: self.pins.clone(),
             tuning_hash: th.finalize().into(),
         }
     }
@@ -368,6 +371,13 @@ async fn dial_fresh(spec: &QuicUpstreamSpec) -> Result<Arc<PooledConnection>> {
         .map_err(|_| BifrostError::Network("QUIC upstream handshake timed out".into()))?
         .map_err(|e| BifrostError::Tls(format!("QUIC upstream handshake failed: {e}")))?;
 
+    if !spec.pins.is_empty() {
+        let certs = connection
+            .peer_identity()
+            .and_then(|v| v.downcast::<Vec<CertificateDer<'static>>>().ok());
+        crate::vpn_egress::verify_key(&spec.pins, certs.as_deref().map(Vec::as_slice))
+            .map_err(|e| BifrostError::Tls(e.to_string()))?;
+    }
     let h3 = match spec.protocol {
         QuicUpstreamProtocol::Hysteria2 => Some(
             timeout(
@@ -515,24 +525,10 @@ async fn open_tcp_on_conn(
         .map_err(|e| BifrostError::Network(format!("Failed writing QUIC TCP header: {e}")))?;
 
     if hy {
-        let mut status = [0u8; 3];
-        timeout(CONNECT_TIMEOUT, recv.read_exact(&mut status))
+        timeout(CONNECT_TIMEOUT, packet::tcp_response(&mut recv))
             .await
             .map_err(|_| BifrostError::Network("Hysteria 2 TCPResponse timed out".into()))?
             .map_err(|e| BifrostError::Network(format!("Hysteria 2 TCPResponse failed: {e}")))?;
-        if status[0] != 0 {
-            return Err(BifrostError::Network(format!(
-                "Hysteria 2 upstream rejected TCP target (status={})",
-                status[0]
-            )));
-        }
-        let skip = usize::from(status[1]) + usize::from(status[2]);
-        if skip > 0 {
-            let mut trailer = vec![0u8; skip];
-            recv.read_exact(&mut trailer).await.map_err(|e| {
-                BifrostError::Network(format!("Hysteria 2 TCPResponse trailer failed: {e}"))
-            })?;
-        }
     }
 
     Ok(QuicClientStream::new(send, recv))
@@ -731,6 +727,7 @@ mod tests {
             uuid: None,
             password: "secret".into(),
             ca_pem: None,
+            pins: vec![],
             udp_relay_mode: TuicUdpRelayMode::Native,
             tuning: initial.upstream_hysteria2,
         };
@@ -739,6 +736,9 @@ mod tests {
             ..spec_before.clone()
         };
         assert_ne!(spec_before.pool_key(), spec_after.pool_key());
+        let mut pinned = spec_before.clone();
+        pinned.pins.push([1; 32]);
+        assert_ne!(spec_before.pool_key(), pinned.pool_key());
 
         // Dropping the registered ConfigManager reverts the Weak slot to defaults.
         *UPSTREAM_CONFIG.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(&cm));

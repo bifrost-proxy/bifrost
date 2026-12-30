@@ -460,7 +460,8 @@ impl Graph {
                     bind: routes::pin_udp,
                     tcp: |s, i, v| routes::bind(&socket2::SockRef::from(s), i, v),
                 },
-            );
+            )
+            .with_tls_options(g.pins.clone(), g.websocket.clone());
             if let Some(parent) = prev {
                 client = client.via(parent)
             }

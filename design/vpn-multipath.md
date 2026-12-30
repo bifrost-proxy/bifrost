@@ -222,3 +222,9 @@ non-loopback binds, duplicate credentials and conflicting addresses. HTTP
 Basic and SOCKS5 username/password negotiation run before outbound selection.
 Inbound route selectors are checked against configured listener tags. Keep
 the existing WireGuard ACL parser separate from these selectors.
+
+For HY2, TUIC and Trojan, validate optional SHA-256 public key pins after
+certificate and name checks and before gateway authentication. Include pins
+in QUIC pool identity. Trojan WebSocket upgrades an already verified TLS
+stream. Reject failed upgrades and non-binary traffic. Keep both halves of
+the connection owned by the flow so cancellation closes the tunnel.

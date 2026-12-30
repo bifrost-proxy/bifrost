@@ -9,6 +9,8 @@ pub struct Gateway {
     pub(super) name: String,
     pub(super) password: String,
     pub(super) ca: Option<String>,
+    pub(super) pins: Vec<[u8; 32]>,
+    pub(super) websocket: Option<String>,
 }
 impl Gateway {
     pub fn extract(out: &[serde_json::Value]) -> Option<Self> {
@@ -16,7 +18,7 @@ impl Gateway {
         let g = gateways.next()?;
         let tls = &g["tls"];
         if !g.as_object()?.keys().all(|k| {
-            "type tag server server_port connect_timeout tls password method uuid udp_relay_mode congestion_control"
+            "type tag server server_port connect_timeout transport tls password method uuid udp_relay_mode congestion_control"
                 .split_whitespace()
                 .any(|v| v == k)
         }) {
@@ -24,7 +26,7 @@ impl Gateway {
         }
         if !tls.is_null()
             && !tls.as_object()?.keys().all(|k| {
-                "enabled insecure server_name alpn certificate"
+                "enabled insecure server_name alpn certificate certificate_public_key_sha256"
                     .split_whitespace()
                     .any(|v| v == k)
             })
@@ -42,7 +44,6 @@ impl Gateway {
                 .any(|key| g.get(*key).is_some())
             || [
                 "certificate_path",
-                "certificate_public_key_sha256",
                 "ech",
                 "reality",
                 "client_certificate",
@@ -51,7 +52,9 @@ impl Gateway {
             .iter()
             .any(|key| tls.get(*key).is_some())
             || (g["type"] != "shadowsocks" && tls["enabled"] != true)
-            || tls["insecure"] == true
+            || tls.get("insecure").is_some_and(|v| v != false)
+            || (g["type"] == "shadowsocks" && !tls.is_null())
+            || (g["type"] != "trojan" && g.get("transport").is_some())
         {
             return None;
         }
@@ -74,7 +77,7 @@ impl Gateway {
                     _ => return None,
                 },
             },
-            "trojan" if g.get("transport").is_none() => Transport::Trojan,
+            "trojan" => Transport::Trojan,
             "shadowsocks" if g.get("plugin").is_none() => Transport::Shadowsocks {
                 method: g["method"].as_str()?.into(),
             },
@@ -97,7 +100,66 @@ impl Gateway {
         if port == 0 || name.is_empty() || password.is_empty() {
             return None;
         }
+        let pins = match tls.get("certificate_public_key_sha256") {
+            None => vec![],
+            Some(value) => {
+                use base64::{engine::general_purpose::STANDARD, Engine};
+                let pins = if let Some(items) = value.as_array() {
+                    items.as_slice()
+                } else {
+                    std::slice::from_ref(value)
+                };
+                if pins.is_empty() || pins.len() > 32 {
+                    return None;
+                }
+                pins.iter()
+                    .map(|v| STANDARD.decode(v.as_str()?).ok()?.try_into().ok())
+                    .collect::<Option<Vec<_>>>()?
+            }
+        };
+        let websocket = if let Some(ws) = g.get("transport") {
+            if ws["type"] != "ws"
+                || !ws
+                    .as_object()?
+                    .keys()
+                    .all(|k| matches!(k.as_str(), "type" | "path" | "headers"))
+            {
+                return None;
+            }
+            let path = match ws.get("path") {
+                None => "/",
+                Some(v) => v.as_str()?,
+            };
+            let authority = if let Some(headers) = ws.get("headers") {
+                let map = headers.as_object()?;
+                let (k, v) = map.iter().next()?;
+                if map.len() != 1 || !k.eq_ignore_ascii_case("host") {
+                    return None;
+                }
+                v.as_str()?.to_string()
+            } else if name.contains(':') {
+                format!("[{name}]")
+            } else {
+                name.to_owned()
+            };
+            let host = authority.parse::<hyper::http::uri::Authority>().ok()?;
+            if authority.contains('@')
+                || !profile::valid_host(host.host().trim_matches(['[', ']']))
+                || (host.as_str() != host.host() && host.port_u16().is_none())
+                || path.len() > 2048
+                || !path.starts_with('/')
+                || path.contains('#')
+                || path.parse::<hyper::http::uri::PathAndQuery>().is_err()
+            {
+                return None;
+            }
+            Some(format!("wss://{authority}{path}"))
+        } else {
+            None
+        };
         Some(Self {
+            pins,
+            websocket,
             protocol,
             host: host.to_owned(),
             tag: tag.to_owned(),
@@ -136,4 +198,48 @@ mod tests {
         cfg["congestion_control"] = json!("bbr");
         assert!(parse(cfg).is_none());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn tls_pin_and_websocket_profile_boundaries() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use serde_json::json;
+    let key = STANDARD.encode([1; 32]);
+    let mut g = json!({"type":"trojan","server":"example.org","server_port":443,"password":"test","tls":{"enabled":true,"certificate_public_key_sha256":key},"transport":{"type":"ws","headers":{"Host":"proxy.test:444"},"path":"/abc?q=1"}});
+    let parse = |v| Gateway::extract(&[v]);
+    let client = parse(g.clone()).unwrap();
+    assert_eq!(client.pins, vec![[1u8; 32]]);
+    assert_eq!(client.websocket.unwrap(), "wss://proxy.test:444/abc?q=1");
+    for bad in [
+        json!([]),
+        json!("invalid"),
+        json!("YQ=="),
+        json!([key, 123]),
+    ] {
+        let mut v = g.clone();
+        v["tls"]["certificate_public_key_sha256"] = bad;
+        assert!(parse(v).is_none());
+    }
+    g["tls"]["certificate_public_key_sha256"] = json!([key, key]);
+    for bad in [
+        json!({"type":"http"}),
+        json!({"type":"ws","max_early_data":1}),
+        json!({"type":"ws","headers":{"host":"me@test"}}),
+        json!({"type":"ws","headers":{"X":"a"}}),
+        json!({"type":"ws","path":"relative"}),
+        json!({"type":"ws","path":"/a#fragment"}),
+    ] {
+        g["transport"] = bad;
+        assert!(parse(g.clone()).is_none());
+    }
+    g["transport"] = json!({"type":"ws"});
+    assert_eq!(
+        parse(g.clone()).unwrap().websocket.unwrap(),
+        "wss://example.org/"
+    );
+    g["type"] = json!("hysteria2");
+    assert!(parse(g.clone()).is_none());
+    g.as_object_mut().unwrap().remove("transport");
+    assert_eq!(parse(g).unwrap().pins.len(), 2);
 }
