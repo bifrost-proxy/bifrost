@@ -945,3 +945,508 @@ else:
     assert_eq!(reply_calls[0].body["reply_in_thread"], true);
     assert_eq!(reply_calls[1].body["reply_in_thread"], true);
 }
+
+#[tokio::test]
+async fn delivery_policy_compact_callbacks_merge_decisions_and_reject_stale_bindings() {
+    use super::callbacks::{
+        dispatch_manager_callback_turn, CallbackBucketKey, CallbackRoute, WorkerCallbackNotice,
+    };
+    use crate::im_gateway::{
+        manager_store::PendingWorkerQuestion, weixin::weixin_tests::delivery_mock,
+    };
+    let _guard = env_lock().lock().await;
+    let _local = ScopedEnvVar::set("BIFROST_E2E_ALLOW_WEIXIN_LOOPBACK_BASE_URL", "1");
+    let dir = tempfile::tempdir().unwrap();
+    let service = Arc::new(ImGatewayService::new(dir.path()));
+    let (mut cfg, sent) = delivery_mock().await;
+    cfg.event_connection_enabled = false;
+    service.provider_store.add(cfg.clone()).unwrap();
+    let provider = service.provider_store.get(&cfg.id).unwrap();
+    assert_eq!(provider.base_url, cfg.base_url);
+    let user = provider.owner_open_id.clone().unwrap();
+    let wx = service.connection_manager.weixin_provider();
+    wx.store_context_for_test(&provider, &user, "test-context")
+        .unwrap();
+    let route = CallbackRoute {
+        im_receive_id: Some(user.clone()),
+        im_receive_id_type: Some("open_id".into()),
+        ..Default::default()
+    };
+    let key = CallbackBucketKey {
+        provider_id: cfg.id.clone(),
+        parent_session_key: format!("{}:{user}", cfg.id),
+        route: route.clone(),
+    };
+    let mut notices = Vec::new();
+    for id in [
+        "wt_running",
+        "wt_empty",
+        "wt_silent",
+        "wt_ready",
+        "wt_choice",
+        "wt_failure",
+        "wt_remote",
+        "wt_unbound",
+    ] {
+        let mut task = sample_task(None, None, None);
+        task.task_id = id.into();
+        task.worker_session_key = format!("worker:{id}");
+        task.provider_id = cfg.id.clone();
+        task.parent_session_key = key.parent_session_key.clone();
+        task.im_receive_id_type = route.im_receive_id_type.clone();
+        task.im_receive_id = route.im_receive_id.clone();
+        task.summary = Some("公开结论".into());
+        match id {
+            "wt_running" => task.status = ManagerTaskStatus::Running,
+            "wt_empty" => task.summary = None,
+            "wt_silent" => task.summary = Some("NO_ACTION".into()),
+            "wt_choice" => {
+                task.status = ManagerTaskStatus::NeedsInput;
+                task.pending_question = Some(PendingWorkerQuestion {
+                    input_prompt_id: None,
+                    question: "继续吗".into(),
+                    options: vec!["继续".into(), "取消".into()],
+                    choice_card_message_id: None,
+                    created_at: 123,
+                });
+            }
+            "wt_failure" => {
+                task.status = ManagerTaskStatus::Failed;
+                task.error = Some("PRIVATE_ERROR".into());
+            }
+            "wt_remote" => {
+                task.remote_call_id = Some("call".into());
+                task.summary = Some("PRIVATE_OUTPUT".into());
+            }
+            _ => {}
+        }
+        service.manager_store.create_task(&task).unwrap();
+        if id != "wt_unbound" {
+            assert!(wx.worker_binding(&provider, &user, id, true).unwrap());
+        }
+        notices.push(WorkerCallbackNotice::from_task(&task));
+    }
+    dispatch_manager_callback_turn(&service, &key, &route, &notices[..3], Duration::ZERO).await;
+    assert!(sent.lock().is_empty());
+    assert_eq!(wx.estimate(&provider)["attempts"], 0);
+    for _ in 0..2 {
+        dispatch_manager_callback_turn(&service, &key, &route, &notices, Duration::ZERO).await;
+    }
+    let records = sent.lock();
+    assert_eq!(records.len(), 1);
+    let text = records[0]["msg"]["item_list"][0]["text_item"]["text"]
+        .as_str()
+        .unwrap();
+    for public in [
+        "wt_ready",
+        "公开结论",
+        "继续吗",
+        "/manager_choice wt_choice 0",
+        "/manager_choice wt_choice 1",
+        "wt_failure",
+        "wt_remote",
+    ] {
+        assert!(text.contains(public), "{text}");
+    }
+    assert!(!text.contains("PRIVATE") && !text.contains("wt_unbound"));
+    for skipped in ["wt_running", "wt_empty", "wt_silent"] {
+        assert!(!text.contains(skipped));
+    }
+}
+
+#[tokio::test]
+async fn delivery_policy_direct_input_is_bound_and_does_not_consume_on_wrong_sender() {
+    use crate::im_gateway::{
+        external_cli::{AppServerUserInputOption, AppServerUserInputPrompt},
+        weixin::weixin_tests::delivery_mock,
+    };
+    let _guard = env_lock().lock().await;
+    let _local = ScopedEnvVar::set("BIFROST_E2E_ALLOW_WEIXIN_LOOPBACK_BASE_URL", "1");
+    let dir = tempfile::tempdir().unwrap();
+    let service = Arc::new(ImGatewayService::new(dir.path()));
+    let (cfg, requests) = delivery_mock().await;
+    let user = cfg.owner_open_id.as_deref().unwrap();
+    let client = service.provider_client(&cfg);
+    client
+        .weixin()
+        .unwrap()
+        .store_context_for_test(&cfg, user, "context")
+        .unwrap();
+    let prompt = AppServerUserInputPrompt {
+        prompt_id: "private_prompt".into(),
+        question_id: "q1".into(),
+        header: None,
+        question: "是否继续？".into(),
+        options: vec![AppServerUserInputOption {
+            label: "确认".into(),
+            description: Some("PRIVATE".into()),
+        }],
+    };
+    send_user_input_choice_card_with_receipt(
+        &client,
+        &cfg,
+        user,
+        "p2p",
+        user,
+        "session",
+        None,
+        None,
+        None,
+        false,
+        &prompt,
+        &service.message_log_store,
+    )
+    .await
+    .unwrap();
+    let records = requests.lock();
+    let text = records[0]["msg"]["item_list"][0]["text_item"]["text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        text.contains("是否继续") && !text.contains("PRIVATE") && !text.contains("private_prompt")
+    );
+    let (key, index) = parse_uir_answer_command(text.split("→ ").nth(1).unwrap()).unwrap();
+    assert!(take_bound_user_input(&key, &cfg, Some("other"), index).is_none());
+    assert!(take_bound_user_input(&key, &cfg, Some(user), 10).is_none());
+    let mut rotated = cfg.clone();
+    rotated.secret_ref = Some("new-login".into());
+    assert!(take_bound_user_input(&key, &rotated, Some(user), index).is_none());
+    let answer = take_bound_user_input(&key, &cfg, Some(user), index).unwrap();
+    assert_eq!(answer.prompt_id, prompt.prompt_id);
+    assert!(take_bound_user_input(&key, &cfg, Some(user), index).is_none());
+}
+
+#[tokio::test]
+async fn delivery_policy_api_negotiates_fallbacks_native_pairs_and_deferred_receipts() {
+    use super::super::messages::handle_messages_send_body;
+    use crate::im_gateway::{types::MessageStatus, weixin::weixin_tests::delivery_mock};
+    let _guard = env_lock().lock().await;
+    let _local = ScopedEnvVar::set("BIFROST_E2E_ALLOW_WEIXIN_LOOPBACK_BASE_URL", "1");
+    let dir = tempfile::tempdir().unwrap();
+    let service = ImGatewayService::new(dir.path());
+    let (mut cfg, requests) = delivery_mock().await;
+    cfg.event_connection_enabled = false;
+    service.provider_store.add(cfg.clone()).unwrap();
+    let wx = service.connection_manager.weixin_provider();
+    let user = cfg.owner_open_id.as_deref().unwrap();
+    wx.store_context_for_test(&cfg, user, "context").unwrap();
+    let send = |parts: Value, extra: Value| {
+        let service = &service;
+        let mut body = json!({"provider_id":cfg.id,"destination":{"mode":"owner"},"parts":parts});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        async move {
+            let response =
+                handle_messages_send_body(service, serde_json::from_value(body).unwrap()).await;
+            let status = response.status();
+            let body: Value =
+                serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            (status, body)
+        }
+    };
+    let pair = |state: &str| json!({"type":"progress","task_id":"wt_abc","run_id":"run","tool_id":"tool","tool_name":"read_file","state":state});
+    let quote = json!({"type":"quote","text":"excerpt"});
+    let card = json!({"type":"card","card":{"header":{"title":{"content":"choose"}},"elements":[
+        {"tag":"div","fields":[{"text":{"content":"visible field"}}]},
+        {"tag":"table","columns":[{"name":"total","display_name":"Total"},{"name":"item","display_name":"Item"}],"rows":[{"total":12,"item":"A","secret":"PRIVATE"},{"total":0,"item":"B"}]},
+        {"actions":[{"text":{"content":"ok"},"value":{"secret":"PRIVATE"}}]}]}});
+    let status = json!({"type":"progress","task_id":"wt_abc","run_id":"run","state":"checking"});
+    for extra in [
+        json!({"reply_to_message_id":"om"}),
+        json!({"reply_in_thread":true}),
+        json!({"follow_ups":["press"]}),
+    ] {
+        assert_eq!(send(json!([quote]), extra).await.0, StatusCode::BAD_REQUEST);
+    }
+    for invalid in [
+        json!({"type":"progress","task_id":"bad id","run_id":"r","state":"waiting"}),
+        json!({"type":"progress","task_id":"job","run_id":"r","state":"start"}),
+        json!({"type":"audio","file_key":""}),
+        pair("invalid"),
+    ] {
+        assert_eq!(
+            send(json!([invalid]), json!({})).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let (_, denied) = send(
+        json!([quote,card,{"type":"audio","file_key":"a"}]),
+        json!({"require_native":true}),
+    )
+    .await;
+    assert!(denied["receipts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|v| v["status"] == "failed"));
+    assert!(requests.lock().is_empty());
+    let (http,result)=send(json!([quote,card,pair("start"),pair("success"),status,{"type":"video","file_key":"missing"}]),json!({})).await;
+    assert_eq!(http, StatusCode::MULTI_STATUS, "{result}");
+    assert_eq!(result["receipts"][0]["delivered_kind"], "text");
+    assert!(result["receipts"][1]["warning"].is_string());
+    assert_eq!(result["receipts"][2]["delivered_kind"], "tool_progress");
+    assert_eq!(result["receipts"][5]["status"], "failed");
+    assert_eq!(wx.estimate(&cfg)["attempts"], 5);
+    assert_eq!(wx.estimate(&cfg)["reserved_tool_finishes"], 0);
+    let (http, partial) = send(
+        json!([{"type":"text","text":"six"},{"type":"markdown","text":"seven"}]),
+        json!({}),
+    )
+    .await;
+    assert_eq!(http, StatusCode::MULTI_STATUS);
+    assert_eq!(partial["receipts"][1]["status"], "deferred");
+    let (http, delayed) = send(json!([{"type":"post","text":"eight"}]), json!({})).await;
+    assert_eq!(http, StatusCode::ACCEPTED);
+    assert_eq!(delayed["status"], "deferred");
+    assert_eq!(wx.estimate(&cfg)["pending"], 2);
+    assert_eq!(
+        service
+            .message_log_store
+            .list()
+            .iter()
+            .filter(|v| v.status == MessageStatus::Deferred)
+            .count(),
+        2
+    );
+    let records = requests.lock();
+    assert_eq!(records.len(), 6);
+    assert!(
+        records[1].to_string().contains("choose") && !records[1].to_string().contains("PRIVATE")
+    );
+    let fallback = records[1]["msg"]["item_list"][0]["text_item"]["text"]
+        .as_str()
+        .unwrap();
+    for expected in [
+        "visible field",
+        "Total：12 | Item：A",
+        "Total：0 | Item：B",
+        "ok",
+    ] {
+        assert!(fallback.contains(expected), "{fallback}");
+    }
+    assert_eq!(records[2]["msg"]["run_id"], records[3]["msg"]["run_id"]);
+}
+
+#[tokio::test]
+async fn delivery_policy_mock_worker_runs_and_schedule_share_manager_context() {
+    use crate::im_gateway::{
+        types::{
+            ImMessageChannelBinding, ImSchedule, MessageStatus, MessageTargetMode, ScheduleTrigger,
+        },
+        weixin::weixin_tests::delivery_mock,
+    };
+    let _guard = env_lock().lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let _dir = crate::test_env::BifrostDataDirGuard::set(temp.path());
+    let _local = ScopedEnvVar::set("BIFROST_E2E_ALLOW_WEIXIN_LOOPBACK_BASE_URL", "1");
+    let (mut cfg, requests) = delivery_mock().await;
+    cfg.event_connection_enabled = false;
+    cfg.agent_config = Some(ImProviderAgentConfig {
+        mode: Some(ImProviderAgentMode::Manager),
+        manager_show_worker_progress_card: Some(true),
+        manager_max_concurrency: Some(4),
+        ..Default::default()
+    });
+    let service = Arc::new(ImGatewayService::new(temp.path()));
+    service.provider_store.add(cfg.clone()).unwrap();
+    let cfg = service.provider_store.get(&cfg.id).unwrap();
+    assert!(cfg
+        .base_url
+        .as_deref()
+        .unwrap()
+        .starts_with("http://127.0.0.1:"));
+    configure_mock_runner(
+        &service,
+        r#"import json, sys, time
+sys.stdin.buffer.read()
+print(json.dumps({"type":"tool_started","tool_name":"read_file","arguments":"PRIVATE_ARGS"}))
+time.sleep(0.45)
+print(json.dumps({"type":"tool_finished","tool_name":"read_file","arguments":"PRIVATE_ARGS","result":"PRIVATE_OUTPUT","success":True}))
+print(json.dumps({"type":"assistant_final","content":"PUBLIC_RESULT"}))
+"#,
+    );
+    let (addr, _server) = spawn_im_gateway_server(service.clone()).await;
+    let owner = cfg.owner_open_id.as_deref().unwrap();
+    let wx = service.connection_manager.weixin_provider();
+    let mut schedule: ImSchedule = serde_json::from_value(
+        json!({"id":"report","name":"daily","trigger":ScheduleTrigger::Interval{every_ms:300000}}),
+    )
+    .unwrap();
+    let channel = ImMessageChannelBinding {
+        provider_id: cfg.id.clone(),
+        target_id: "owner".into(),
+        target_mode: MessageTargetMode::Owner,
+    };
+    schedule.message_channel = Some(channel);
+    super::schedule_exec::send_schedule_auto_paused_alert(&service, &schedule, "no inbound").await;
+    assert_eq!(wx.estimate(&cfg)["pending"], 1);
+    assert_eq!(
+        service.message_log_store.list()[0].status,
+        MessageStatus::Deferred
+    );
+    wx.store_context_for_test(&cfg, owner, "local-only")
+        .unwrap();
+    super::schedule_exec::send_schedule_auto_paused_alert(&service, &schedule, "test alarm").await;
+    assert_eq!(wx.estimate(&cfg)["attempts"], 1);
+    let mut ids = vec![];
+    for name in ["first", "second"] {
+        let (status,body)=http_json(addr,"POST","/api/im-gateway/manager/tasks/spawn",Some(json!({
+            "providerId":cfg.id,"name":name,"prompt":"fake runner","workDir":temp.path().display().to_string(),
+            "parentSessionKey":format!("{}:{owner}",cfg.id),"runnerId":"mock-rollover",
+            "receiveIdType":"open_id","receiveId":owner,"notifyParent":false
+        }))).await;
+        assert_eq!(status, 202, "{body}");
+        let id = body["task"]["taskId"].as_str().unwrap().to_owned();
+        assert!(wx.worker_binding(&cfg, owner, &id, false).unwrap());
+        ids.push(id);
+    }
+    assert_ne!(ids[0], ids[1]);
+    for id in ids {
+        wait_for_task_status_and_summary(addr, &id, "completed", Some("PUBLIC_RESULT")).await;
+    }
+    assert_eq!(wx.estimate(&cfg)["active_tasks"], 0);
+    let records = requests.lock();
+    assert!(records.iter().any(|body| body["status"] == 1));
+    assert_eq!(
+        records
+            .iter()
+            .filter(|body| body.get("msg").is_some())
+            .count(),
+        1
+    );
+    assert!(!format!("{records:?}").contains("PRIVATE"));
+}
+
+#[tokio::test]
+async fn delivery_policy_adoption_binds_once_and_feishu_progress_preserves_thread() {
+    use super::super::messages::handle_messages_send_body;
+    use crate::im_gateway::weixin::weixin_tests::delivery_mock;
+    let _guard = env_lock().lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let _data = crate::test_env::BifrostDataDirGuard::set(dir.path());
+    let _local = ScopedEnvVar::set("BIFROST_E2E_ALLOW_WEIXIN_LOOPBACK_BASE_URL", "1");
+    let _feishu = ScopedEnvVar::set("BIFROST_E2E_ALLOW_FEISHU_LOOPBACK_BASE_URL", "1");
+    let service = Arc::new(ImGatewayService::new(dir.path()));
+    let (mut cfg, _) = delivery_mock().await;
+    cfg.event_connection_enabled = false;
+    service.provider_store.add(cfg.clone()).unwrap();
+    let (addr, _srv) = spawn_im_gateway_server(service.clone()).await;
+    let (status, result) = http_json(addr, "POST", "/api/im-gateway/manager/tasks/adopt",
+        Some(json!({"externalSessionId":"existing-local-mock","adapter":"codex","providerId":cfg.id,"workDir":dir.path()}))).await;
+    assert_eq!(status, 201, "{result}");
+    let id = result["task"]["taskId"].as_str().unwrap();
+    let wx = service.connection_manager.weixin_provider();
+    let user = cfg.owner_open_id.clone().unwrap();
+    assert!(wx.worker_binding(&cfg, &user, id, false).unwrap());
+    cfg.secret_ref = Some("another-login".into());
+    assert!(!wx.worker_binding(&cfg, &user, id, false).unwrap());
+
+    let (url, calls, _, _server) = spawn_controllable_feishu_server().await;
+    add_feishu_provider(&service, "thread-progress", &url);
+    let body = json!({"provider_id":"thread-progress","destination":{"mode":"owner"},
+        "reply_to_message_id":"om_origin","reply_in_thread":true,
+        "parts":[{"type":"progress","task_id":"wt_1","run_id":"turn_2","state":"checking"}]});
+    let result = handle_messages_send_body(&service, serde_json::from_value(body).unwrap()).await;
+    assert!(result.status().is_success(), "{:?}", result.status());
+    let calls = calls.lock();
+    let reply = calls
+        .iter()
+        .find(|c| c.path.ends_with("/messages/om_origin/reply"))
+        .unwrap();
+    assert_eq!(reply.body["reply_in_thread"], true);
+    assert!(reply.body.to_string().contains("turn_2"));
+    assert!(!calls.iter().any(|c| c.path.ends_with("/im/v1/messages")));
+}
+
+#[tokio::test]
+async fn delivery_policy_discards_answered_and_replaced_questions_without_losing_results() {
+    use super::callbacks::{
+        dispatch_manager_callback_turn, CallbackBucketKey, CallbackRoute, WorkerCallbackNotice,
+    };
+    use crate::im_gateway::{
+        manager_store::PendingWorkerQuestion, weixin::weixin_tests::delivery_mock,
+    };
+    let _guard = env_lock().lock().await;
+    let _local = ScopedEnvVar::set("BIFROST_E2E_ALLOW_WEIXIN_LOOPBACK_BASE_URL", "1");
+    let dir = tempfile::tempdir().unwrap();
+    let service = Arc::new(ImGatewayService::new(dir.path()));
+    let (mut cfg, sent) = delivery_mock().await;
+    cfg.event_connection_enabled = false;
+    service.provider_store.add(cfg.clone()).unwrap();
+    let user = cfg.owner_open_id.clone().unwrap();
+    let wx = service.connection_manager.weixin_provider();
+    let route = CallbackRoute {
+        im_receive_id: Some(user.clone()),
+        im_receive_id_type: Some("open_id".into()),
+        ..Default::default()
+    };
+    let key = CallbackBucketKey {
+        provider_id: cfg.id.clone(),
+        parent_session_key: format!("{}:{user}", cfg.id),
+        route: route.clone(),
+    };
+    let mut notices = Vec::new();
+    let question = |name: &str| PendingWorkerQuestion {
+        input_prompt_id: None,
+        question: name.to_owned(),
+        options: vec!["继续".into()],
+        choice_card_message_id: None,
+        created_at: 42,
+    };
+    for id in ["wt_answered", "wt_replaced", "wt_still_live", "wt_result"] {
+        let mut task = sample_task(None, None, None);
+        task.task_id = id.to_owned();
+        task.provider_id = cfg.id.clone();
+        task.worker_session_key = format!("worker:{id}");
+        task.parent_session_key = key.parent_session_key.clone();
+        task.im_receive_id = Some(user.clone());
+        task.summary = Some("durable report".into());
+        if id != "wt_result" {
+            task.status = ManagerTaskStatus::NeedsInput;
+            task.pending_question = Some(question(id));
+        }
+        service.manager_store.create_task(&task).unwrap();
+        wx.worker_binding(&cfg, &user, id, true).unwrap();
+        notices.push(WorkerCallbackNotice::from_task(&task));
+    }
+    dispatch_manager_callback_turn(&service, &key, &route, &notices, Duration::ZERO).await;
+    assert_eq!(wx.estimate(&cfg)["pending"], 1);
+    assert!(sent.lock().is_empty());
+    service
+        .manager_store
+        .set_pending_question(
+            "wt_answered",
+            None,
+            Some(ManagerTaskStatus::Running),
+            now_ms(),
+        )
+        .unwrap();
+    service
+        .manager_store
+        .set_pending_question(
+            "wt_replaced",
+            Some(&question("new question")),
+            None,
+            now_ms(),
+        )
+        .unwrap();
+    for mid in ["a", "b"] {
+        wx.accept_inbound(&cfg,&mut json!({"message_type":1,"message_id":mid,"context_token":"ctx","from_user_id":user,"text":"hi"})).await.unwrap();
+    }
+    assert_eq!(wx.estimate(&cfg)["pending"], 0);
+    let records = sent.lock();
+    assert_eq!(records.len(), 1);
+    let text = records[0]["msg"]["item_list"][0]["text_item"]["text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        !text.contains("wt_answered") && !text.contains("wt_replaced"),
+        "{text}"
+    );
+    assert!(
+        text.contains("durable report") && text.contains("/manager_choice wt_still_live 0"),
+        "{text}"
+    );
+}

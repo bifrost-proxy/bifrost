@@ -39,6 +39,48 @@ impl WeixinContextStore {
         })
     }
 
+    // One independently locked, encrypted file per binding. Never read the legacy
+    // account-only token as authorization for a different provider or a new window.
+    pub(super) fn transaction<T>(
+        &self,
+        binding: &str,
+        write: bool,
+        apply: impl FnOnce(&mut super::delivery::Window) -> Result<T>,
+    ) -> Result<T> {
+        let path = self.path.with_file_name(format!("delivery-{binding}.json"));
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path.with_extension("lock"))?;
+        lock.lock()?;
+        let data = if path.try_exists()? {
+            Self::load(&path)
+                .ok_or_else(|| BifrostError::Storage("unreadable delivery window".into()))?
+        } else {
+            StoreData::default()
+        };
+        let store = Self {
+            path,
+            key: self.key.clone(),
+            data: RwLock::new(data),
+        };
+        let mut window = if store.path.try_exists()? {
+            let raw = store
+                .get(binding, "window")
+                .ok_or_else(|| BifrostError::Storage("invalid delivery window".into()))?;
+            serde_json::from_str(&raw)?
+        } else {
+            super::delivery::Window::default()
+        };
+        let result = apply(&mut window)?;
+        if write {
+            store.put(binding, "window", &serde_json::to_string(&window)?)?;
+        }
+        Ok(result)
+    }
+
     pub(super) fn get(&self, account_id: &str, user_id: &str) -> Option<String> {
         // In worker mode inbound events persist context tokens from the IM
         // runtime process while Admin sends may still use the main-process
@@ -83,6 +125,9 @@ impl WeixinContextStore {
         let bytes = serde_json::to_vec_pretty(data).map_err(|error| {
             BifrostError::Config(format!("serialize weixin context store: {error}"))
         })?;
+        if bytes.len() > 16 * 1024 * 1024 {
+            return Err(BifrostError::Storage("delivery window full".into()));
+        }
         let temporary = self.path.with_extension("json.tmp");
         let mut options = OpenOptions::new();
         options.write(true).create(true).truncate(true);

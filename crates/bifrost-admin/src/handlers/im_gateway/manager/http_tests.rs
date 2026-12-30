@@ -1714,6 +1714,7 @@ async fn manager_edge_paths_cover_exec_errors_freeform_answer_direct_mode_and_st
             show_progress_card: false,
             notify_parent: false,
             pending_question: Some(PendingWorkerQuestion {
+                input_prompt_id: None,
                 question: "Pick one".to_string(),
                 options: vec!["OptA".to_string(), "OptB".to_string()],
                 choice_card_message_id: None,
@@ -3084,6 +3085,7 @@ async fn feishu_choice_card_patches_in_place_and_uir_answer_resumes_without_new_
             show_progress_card: false,
             notify_parent: false,
             pending_question: Some(crate::im_gateway::PendingWorkerQuestion {
+                input_prompt_id: None,
                 question: "Pick A or B?".to_string(),
                 options: vec!["A".to_string(), "B".to_string()],
                 choice_card_message_id: Some("om_idle_choice_card".to_string()),

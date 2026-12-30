@@ -1027,7 +1027,21 @@ async fn send_agent_reply_with_title_and_base_dir_receipt(
     let fallback_root_id =
         reply_to_message_id.and_then(|msg_id| event_thread_reply_fallback_root_id(event, msg_id));
     let mut delivered_as_md_file = false;
-    let mut send_result = if let (Some(feishu), true) = (
+    let mut send_result = if client.channel_capabilities(provider).compact() {
+        let id = format!(
+            "reply-{}",
+            blake3::hash(format!("{}\0{}", event.event_id, reply_text).as_bytes()).to_hex()
+        );
+        client
+            .send_intent(
+                provider,
+                &reply_target,
+                reply_text,
+                Some(&id),
+                crate::im_gateway::delivery::Intent::Final,
+            )
+            .await
+    } else if let (Some(feishu), true) = (
         client.feishu(),
         provider.provider_type == ImProviderType::Feishu
             && crate::im_gateway::feishu::feishu_card_exceeds_limit(&card),
@@ -1159,7 +1173,12 @@ async fn send_agent_reply_with_title_and_base_dir_receipt(
             r.thread_id.clone(),
             None,
         ),
-        Err(e) => (MessageStatus::Failed, None, None, Some(e.to_string())),
+        Err(e) => (
+            MessageStatus::from_error(e),
+            None,
+            None,
+            Some(e.to_string()),
+        ),
     };
     let log = ImMessageLog {
         id: uuid_short(),
@@ -1170,7 +1189,9 @@ async fn send_agent_reply_with_title_and_base_dir_receipt(
         target_id: Some(reply_target.receive_id.clone()),
         target_name: Some(reply_target.display_name.clone()),
         message_id: message_id.clone(),
-        msg_type: Some(if delivered_as_md_file {
+        msg_type: Some(if client.channel_capabilities(provider).compact() {
+            "text".to_string()
+        } else if delivered_as_md_file {
             "file".to_string()
         } else {
             "interactive".to_string()

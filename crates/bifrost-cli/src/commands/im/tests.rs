@@ -2684,3 +2684,69 @@ fn provider_get_list_json_and_scopes_warning_roundtrip_over_http() {
     let _ = handle_im_provider("127.0.0.1", port, &["list".into()]);
     handle.join().unwrap();
 }
+
+#[test]
+fn delivery_policy_cli_progress_requires_complete_pairs_and_preserves_order() {
+    let parse = |line: &str| {
+        parse_send_args(
+            &line
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>(),
+        )
+    };
+    for invalid in [
+        "--progress start --run-id run --task-id job",
+        "--progress waiting --task-id job",
+        "--progress cancelled --task-id job --run-id run --tool-id t",
+        "--progress running --task-id job --run-id run --tool-id t --tool-name search",
+        "--task-id job --text ignored",
+        "--progress unknown --task-id job --run-id run",
+    ] {
+        assert!(parse(invalid).is_err(), "{invalid}");
+    }
+    let caps = json!({"parts":{"tool_progress":{"support":"native"},"status":{"support":"degraded"},"quote":{"support":"degraded"},"text":{"support":"native"}}});
+    let args=parse("wx --owner --require-native --task-id job --run-id run --tool-id t --tool-name search --progress start --text middle --progress cancelled").unwrap();
+    let parts = prepare_send_parts("127.0.0.1", 1, "wx", &args, &caps).unwrap();
+    let body = build_send_body("wx", &args, parts).unwrap();
+    assert_eq!(body["require_native"], true);
+    assert_eq!(
+        body["parts"][0],
+        json!({"type":"progress","task_id":"job","run_id":"run","tool_id":"t","tool_name":"search","state":"start"})
+    );
+    assert_eq!(body["parts"][1]["text"], "middle");
+    assert_eq!(body["parts"][2]["state"], "cancelled");
+    let args = parse("--progress waiting --task-id job --run-id r --quote prior").unwrap();
+    let parts = prepare_send_parts("127.0.0.1", 1, "wx", &args, &caps).unwrap();
+    assert_eq!(parts[0]["state"], "waiting");
+    assert_eq!(parts[1]["type"], "quote");
+    assert!(
+        format_send_response_human(&json!({"receipts":[{"status":"deferred"}]}))
+            .contains("deferred")
+    );
+}
+
+#[test]
+fn delivery_policy_cli_owner_window_reports_unavailable_and_quick_card_degrades_in_order() {
+    for delivery in [
+        json!({"local_estimate":true,"error":"store unavailable"}),
+        json!({"local_estimate":true,"policy":{"limit":8},"attempts":6,"pending":2,"reserved_tool_finishes":0,"proactive_block":"reserved for final reply"}),
+    ] {
+        print_provider_capabilities(&json!({"provider_id":"wx","delivery":delivery}), "human")
+            .unwrap();
+    }
+    let caps = json!({"parts":{"card":{"support":"degraded"},"image":{"support":"native"}}});
+    let args = parse_send_args(&[
+        "wx".into(),
+        "--owner".into(),
+        "--card-image-key".into(),
+        "img".into(),
+        "--card-text".into(),
+        "note".into(),
+    ])
+    .unwrap();
+    let parts = prepare_send_parts("127.0.0.1", 1, "wx", &args, &caps).unwrap();
+    assert_eq!(parts[0], json!({"type":"image","image_key":"img"}));
+    assert_eq!(parts[1]["type"], "card");
+    assert_eq!(parts[1]["card"]["elements"][0]["content"], "note");
+}

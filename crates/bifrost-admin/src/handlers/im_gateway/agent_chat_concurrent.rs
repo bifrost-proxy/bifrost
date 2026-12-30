@@ -368,7 +368,7 @@ async fn handle_concurrent_event_during_chat_inner(
         );
         match queued {
             Ok(_) => {
-                if !provider.is_manager_mode() {
+                if client.should_acknowledge_busy_message(&provider) {
                     send_agent_reply(
                         client,
                         &provider,

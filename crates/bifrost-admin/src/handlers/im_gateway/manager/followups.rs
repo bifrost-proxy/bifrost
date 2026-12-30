@@ -666,6 +666,7 @@ mod tests {
             notify_parent: true,
             pending_question: (status == ManagerTaskStatus::NeedsInput).then(|| {
                 PendingWorkerQuestion {
+                    input_prompt_id: None,
                     question: "是否继续发布？".to_string(),
                     options: vec!["是".to_string(), "否".to_string()],
                     choice_card_message_id: None,

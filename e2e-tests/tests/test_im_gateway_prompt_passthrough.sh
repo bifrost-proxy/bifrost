@@ -192,7 +192,7 @@ grep -Eq '^  send[[:space:]]+Send a message to a target' <<<"$IM_HELP"
 grep -Fq -- "--image-file" <<<"$SEND_HELP"
 grep -Fq -- "--card-title" <<<"$SEND_HELP"
 grep -Fq -- "--card-image-file" <<<"$SEND_HELP"
-grep -Fq "there is no --video flag" <<<"$SEND_HELP"
+grep -Fq -- "--video <PATH>" <<<"$SEND_HELP"
 
 BIFROST_DATA_DIR="$TEST_DIR" "$BIFROST_BIN" start \
   --host 127.0.0.1 \
@@ -272,7 +272,7 @@ def assert_context(prompt, message, conversation, destination, reply_flags=""):
     assert "- native_card: native" in prompt, prompt
     assert "--image/--image-file" in prompt, prompt
     assert "--card-title" in prompt, prompt
-    assert "There is no --video flag" in prompt, prompt
+    assert "--video <PATH>" in prompt, prompt
     assert "bifrost im --help" in prompt, prompt
     assert "bifrost im send --help" in prompt, prompt
     assert "bifrost im provider capabilities 'prompt-e2e' --format json-pretty" in prompt, prompt

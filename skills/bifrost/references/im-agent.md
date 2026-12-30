@@ -30,3 +30,22 @@
 ## Agent
 
 - `agent run` 启动任务，`agent guide` 引导进行中的任务。
+
+## 主动发送与进度同步
+
+只有用户已明确要求发送并确认目标时才使用主动投递。发送文本、Markdown、图片、文件和卡片前先查询能力。普通回复与 Worker 结果由网关自动送达，避免重复调用。
+
+```sh
+bifrost im provider capabilities feishu-main --format json
+bifrost im send feishu-main --chat-id oc_xxx --text "报告" --image chart.png --file report.pdf
+bifrost im send --bot-id cli_xxx --chat-id oc_xxx --post-file report.md
+bifrost im send --bot-name "Release Bot" --chat-id oc_xxx --card-file card.json
+bifrost im send wx --owner --quote "上次的结论" --text-file note.txt --markdown-file summary.md --video demo.mp4 --audio note.wav --format json
+bifrost im send wx --owner --progress running --task-id wt_123 --run-id turn1
+bifrost im send wx --owner --progress start --task-id wt_123 --run-id turn1 --tool-id t1 --tool-name read_file
+bifrost im send wx --owner --progress success --task-id wt_123 --run-id turn1 --tool-id t1 --tool-name read_file
+```
+
+- 按参数顺序混发。文本文件使用 UTF-8。微信将 Markdown、post、引用内容和卡片选项转换为可读文本，音频按文件发送，不提供语音气泡。需要原生能力时传 `--require-native`。原生引用、线程和回调按钮需要相应通道支持。
+- 状态可用 `running|checking|waiting`。每次工具调用使用独立 ID，开始与结束复用同一组标识，结束可选 `success|failed|cancelled`。仅传公开工具名，禁止传参数、输出及私有推理。自动进度已启用时不要重复上报。
+- 逐项查看 `requested_kind`、`delivered_kind`、`warning`、`status` 和 `error`。微信 `delivery` 为本地会话估算。遇到 `deferred` 时文本已经入队，等下一次有效来信，不重复发送。附件失败需单独处理。按任务号用 `bifrost agent status` 和 `bifrost agent logs` 查询。

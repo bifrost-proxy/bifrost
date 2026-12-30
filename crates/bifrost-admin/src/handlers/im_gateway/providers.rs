@@ -231,10 +231,16 @@ pub(super) fn handle_provider_capabilities(
     let Some(provider) = service.provider_store.get(id) else {
         return error_response(StatusCode::NOT_FOUND, "Provider not found");
     };
-    let capabilities = service
-        .provider_client(&provider)
-        .send_capabilities(&provider);
-    json_response(&capabilities)
+    let client = service.provider_client(&provider);
+    let caps = client.channel_capabilities(&provider);
+    let mut response = serde_json::json!(caps.send);
+    response["interaction"] = serde_json::json!(caps.interaction);
+    response["conversation"] = serde_json::json!(caps.conversation);
+    response["compact"] = serde_json::json!(caps.compact());
+    if let Some(provider_client) = client.weixin() {
+        response["delivery"] = provider_client.estimate(&provider);
+    }
+    json_response(&response)
 }
 
 pub(super) async fn handle_provider_by_id(

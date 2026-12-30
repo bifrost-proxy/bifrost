@@ -124,6 +124,8 @@ fn validate_target(
 #[derive(Debug, Deserialize, serde::Serialize)]
 pub(crate) struct SendMessageRequest {
     #[serde(default)]
+    pub(super) require_native: bool,
+    #[serde(default)]
     pub(super) provider_id: Option<String>,
     #[serde(default)]
     pub(super) target_id: Option<String>,
@@ -169,6 +171,27 @@ pub(super) enum SendDestinationRequest {
 #[derive(Clone, Debug, Deserialize, serde::Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum SendPartRequest {
+    Quote {
+        text: String,
+    },
+    Card {
+        card: serde_json::Value,
+    },
+    Video {
+        file_key: String,
+    },
+    Audio {
+        file_key: String,
+    },
+    Progress {
+        task_id: String,
+        run_id: String,
+        #[serde(default)]
+        tool_id: Option<String>,
+        #[serde(default)]
+        tool_name: Option<String>,
+        state: String,
+    },
     Text {
         text: String,
     },
@@ -194,6 +217,17 @@ pub(super) enum SendPartRequest {
 impl SendPartRequest {
     fn kind(&self) -> &'static str {
         match self {
+            Self::Quote { .. } => "quote",
+            Self::Card { .. } => "card",
+            Self::Audio { .. } => "audio",
+            Self::Video { .. } => "video",
+            Self::Progress { tool_id, .. } => {
+                if tool_id.is_some() {
+                    "tool_progress"
+                } else {
+                    "status"
+                }
+            }
             Self::Text { .. } => "text",
             Self::Post { .. } => "post",
             Self::Markdown { .. } => "markdown",
@@ -329,13 +363,18 @@ pub(crate) fn sanitize_im_text(input: &str) -> String {
 pub(crate) fn sanitize_send_message_request(body: &mut SendMessageRequest) {
     for part in &mut body.parts {
         match part {
-            SendPartRequest::Text { text }
+            SendPartRequest::Quote { text }
+            | SendPartRequest::Text { text }
             | SendPartRequest::Post { text }
             | SendPartRequest::Markdown { text } => {
                 *text = sanitize_im_text(text);
             }
             SendPartRequest::Image { .. }
             | SendPartRequest::File { .. }
+            | SendPartRequest::Card { .. }
+            | SendPartRequest::Progress { .. }
+            | SendPartRequest::Video { .. }
+            | SendPartRequest::Audio { .. }
             | SendPartRequest::NativeCard { .. } => {}
         }
     }
@@ -394,6 +433,10 @@ pub(crate) async fn handle_messages_send_body(
     }
 
     let client = service.provider_client(&resolved.provider);
+    if let Err(message) = validate_features(&client.channel_capabilities(&resolved.provider), &body)
+    {
+        return error_response(StatusCode::BAD_REQUEST, message);
+    }
     let mut prepared = match prepare_outbound_content(
         &client,
         &resolved.provider,
@@ -462,54 +505,21 @@ pub(crate) async fn handle_messages_send_body(
         None
     };
 
-    if resolved.provider.provider_type == crate::im_gateway::types::ImProviderType::Weixin
-        && !service
-            .connection_manager
-            .weixin_provider()
-            .send_ready(&resolved.provider, &resolved.target)
-    {
-        if let Some((key, _)) = outbox_send.as_ref() {
-            if let Err(error) = service
-                .outbox_store
-                .mark_pending(key, "Weixin provider is not send-ready")
-            {
-                error!(
-                    error = %error,
-                    idempotency_key = %key,
-                    "failed to return send-not-ready IM outbox record to pending"
-                );
-            }
-        }
-        return error_response(
-            StatusCode::CONFLICT,
-            "Weixin provider is connected but not send-ready; send the bot an inbound message first",
-        );
-    }
-
     // Send via the configured provider implementation.
     let result = if body.msg_type == "text" {
         let text = prepared
             .as_str()
             .map(str::to_string)
             .unwrap_or_else(|| serde_json::to_string(&prepared).unwrap_or_default());
-        if let Some((_, stable_client_id)) = outbox_send.as_ref().filter(|_| {
-            resolved.provider.provider_type == crate::im_gateway::types::ImProviderType::Weixin
-        }) {
-            service
-                .connection_manager
-                .weixin_provider()
-                .send_text_with_client_id(
-                    &resolved.provider,
-                    &resolved.target,
-                    &text,
-                    stable_client_id,
-                )
-                .await
-        } else {
-            client
-                .send_text(&resolved.provider, &resolved.target, &text)
-                .await
-        }
+        client
+            .send_intent(
+                &resolved.provider,
+                &resolved.target,
+                &text,
+                outbox_send.as_ref().map(|(_, id)| id.as_str()),
+                crate::im_gateway::delivery::Intent::Proactive,
+            )
+            .await
     } else if body.msg_type == "image" {
         let image_key = prepared
             .get("image_key")
@@ -560,7 +570,7 @@ pub(crate) async fn handle_messages_send_body(
     // Record outbound message log
     let (status, message_id, error_msg) = match &result {
         Ok(r) => (MessageStatus::Success, r.message_id.clone(), None),
-        Err(e) => (MessageStatus::Failed, None, Some(e.to_string())),
+        Err(e) => (MessageStatus::from_error(e), None, Some(e.to_string())),
     };
     let log = ImMessageLog {
         id: uuid_short(),
@@ -606,6 +616,13 @@ pub(crate) async fn handle_messages_send_body(
 
     match result {
         Ok(result) => json_response(&result),
+        Err(bifrost_core::BifrostError::DeliveryDeferred(reason)) => json_response_with_status(
+            StatusCode::ACCEPTED,
+            &serde_json::json!({"status":"deferred","reason":reason}),
+        ),
+        Err(e) if e.to_string().contains("not send-ready") => {
+            error_response(StatusCode::CONFLICT, &e.to_string())
+        }
         Err(e) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             &format!("Failed to send message: {e}"),
@@ -1025,7 +1042,11 @@ pub(super) async fn handle_message_bundle_send(
     }
 
     let client = service.provider_client(&provider);
-    let capabilities = client.send_capabilities(&provider);
+    let channel = client.channel_capabilities(&provider);
+    if let Err(message) = validate_features(&channel, &body) {
+        return error_response(StatusCode::BAD_REQUEST, message);
+    }
+    let capabilities = channel.send;
     let bundle_id = idempotency_key
         .map(str::to_string)
         .unwrap_or_else(|| format!("im-bundle-{}", uuid_short()));
@@ -1034,11 +1055,11 @@ pub(super) async fn handle_message_bundle_send(
     for (index, part) in body.parts.iter().enumerate() {
         let requested_kind = part.kind();
         let capability = capabilities.part(requested_kind);
-        let delivered_kind = capability
+        let mut delivered_kind = capability
             .and_then(|value| value.delivered_as.as_deref())
             .unwrap_or(requested_kind)
             .to_string();
-        let warning = capability.and_then(|value| {
+        let mut warning = capability.and_then(|value| {
             (value.support == crate::im_gateway::types::ImSendSupportLevel::Degraded)
                 .then(|| value.reason.clone())
                 .flatten()
@@ -1063,25 +1084,33 @@ pub(super) async fn handle_message_bundle_send(
             continue;
         }
 
-        if provider.provider_type == crate::im_gateway::types::ImProviderType::Weixin
-            && !service
-                .connection_manager
-                .weixin_provider()
-                .send_ready(&provider, &target)
+        if let (
+            Some(wx),
+            SendPartRequest::File { file_key, .. }
+            | SendPartRequest::Video { file_key }
+            | SendPartRequest::Audio { file_key },
+        ) = (client.weixin(), part)
         {
+            if let Some(actual) = wx.media_kind(&provider, file_key) {
+                if actual != delivered_kind && (requested_kind != "file" || actual == "image") {
+                    warning = Some(format!(
+                        "uploaded content is {actual}, requested {requested_kind}"
+                    ));
+                }
+                delivered_kind = actual.to_owned();
+            }
+        }
+        if body.require_native && warning.is_some() {
             receipts.push(SendPartReceipt {
                 index,
-                requested_kind: requested_kind.to_string(),
+                requested_kind: requested_kind.to_owned(),
                 delivered_kind,
-                status: "failed".to_string(),
+                status: "failed".into(),
                 message_id: None,
                 request_id: None,
                 thread_id: None,
-                warning,
-                error: Some(
-                    "Weixin provider is connected but not send-ready; send the bot an inbound message first"
-                        .to_string(),
-                ),
+                warning: None,
+                error: Some("native delivery required; conversion refused".into()),
             });
             continue;
         }
@@ -1148,7 +1177,6 @@ pub(super) async fn handle_message_bundle_send(
         };
 
         let send_result = send_bundle_part(
-            service,
             &client,
             &provider,
             &target,
@@ -1201,7 +1229,17 @@ pub(super) async fn handle_message_bundle_send(
                 if let Some(key) = part_key.as_deref() {
                     let _ = service.outbox_store.mark_pending(key, &error.to_string());
                 }
-                ("failed", None, None, None, Some(error.to_string()))
+                (
+                    if matches!(error, bifrost_core::BifrostError::DeliveryDeferred(_)) {
+                        "deferred"
+                    } else {
+                        "failed"
+                    },
+                    None,
+                    None,
+                    None,
+                    Some(error.to_string()),
+                )
             }
         };
 
@@ -1210,7 +1248,9 @@ pub(super) async fn handle_message_bundle_send(
             id: uuid_short(),
             provider_id: provider.id.clone(),
             direction: MessageDirection::Outbound,
-            status: if status == "success" {
+            status: if status == "deferred" {
+                MessageStatus::Deferred
+            } else if status == "success" {
                 MessageStatus::Success
             } else {
                 MessageStatus::Failed
@@ -1269,6 +1309,8 @@ pub(super) async fn handle_message_bundle_send(
         .count();
     let status = if success_count == receipts.len() {
         "success"
+    } else if receipts.iter().all(|r| r.status == "deferred") {
+        "deferred"
     } else if success_count == 0 {
         "failed"
     } else {
@@ -1283,15 +1325,79 @@ pub(super) async fn handle_message_bundle_send(
     };
     let http_status = match status {
         "success" => StatusCode::OK,
+        "deferred" => StatusCode::ACCEPTED,
         "partial_success" => StatusCode::MULTI_STATUS,
         _ => StatusCode::BAD_GATEWAY,
     };
     json_response_with_status(http_status, &response)
 }
 
+fn validate_features(
+    caps: &crate::im_gateway::types::ImChannelCapabilities,
+    body: &SendMessageRequest,
+) -> Result<(), &'static str> {
+    if body.reply_in_thread
+        && (!caps.conversation.thread
+            || body
+                .reply_to_message_id
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty()))
+    {
+        return Err("thread reply requires a supported channel and message ID");
+    }
+    if body.reply_to_message_id.is_some() && !caps.interaction.native_reply {
+        return Err("native replies unsupported; use quote for a readable excerpt");
+    }
+    if !body.follow_ups.is_empty() && caps.compact() {
+        return Err("follow-up buttons unsupported");
+    }
+    if body.require_native
+        && body.parts.is_empty()
+        && !matches!(body.msg_type.as_str(), "text" | "image")
+        && caps.compact()
+    {
+        return Err("native cards unsupported");
+    }
+    Ok(())
+}
+
+fn valid_progress_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c))
+}
+
 pub(super) fn validate_send_part(part: &SendPartRequest) -> std::result::Result<(), String> {
     match part {
-        SendPartRequest::Text { text }
+        SendPartRequest::Progress {
+            task_id,
+            run_id,
+            tool_id,
+            tool_name,
+            state,
+        } => {
+            if !valid_progress_id(task_id)
+                || !valid_progress_id(run_id)
+                || tool_id.as_ref().is_some_and(|v| !valid_progress_id(v))
+                || tool_name.as_ref().is_some_and(|v| !valid_progress_id(v))
+                || tool_id.is_some() != tool_name.is_some()
+                || !((tool_id.is_some()
+                    && matches!(state.as_str(), "start" | "success" | "failed" | "cancelled"))
+                    || (tool_id.is_none()
+                        && matches!(state.as_str(), "running" | "waiting" | "checking")))
+            {
+                return Err("invalid progress identifiers, tool pair or state".into());
+            }
+        }
+        SendPartRequest::Video { file_key } | SendPartRequest::Audio { file_key } => {
+            if file_key.trim().is_empty() {
+                return Err("file_key must not be empty".into());
+            }
+        }
+        SendPartRequest::Quote { text }
+        | SendPartRequest::Text { text }
         | SendPartRequest::Post { text }
         | SendPartRequest::Markdown { text } => {
             if text.trim().is_empty() {
@@ -1317,7 +1423,7 @@ pub(super) fn validate_send_part(part: &SendPartRequest) -> std::result::Result<
                 return Err("file_name must be a plain file name".to_string());
             }
         }
-        SendPartRequest::NativeCard { card } => {
+        SendPartRequest::Card { card } | SendPartRequest::NativeCard { card } => {
             if !card.is_object() {
                 return Err("card must be a JSON object".to_string());
             }
@@ -1489,15 +1595,17 @@ pub(super) fn maybe_redact_bundle_part<'a>(
             crate::im_gateway::owner_auth::redact_outbound_json_value(&mut cloned, &extras);
             std::borrow::Cow::Owned(SendPartRequest::NativeCard { card: cloned })
         }
-        SendPartRequest::Image { .. } | SendPartRequest::File { .. } => {
-            std::borrow::Cow::Borrowed(part)
-        }
+        SendPartRequest::Card { .. }
+        | SendPartRequest::Progress { .. }
+        | SendPartRequest::Quote { .. }
+        | SendPartRequest::Audio { .. }
+        | SendPartRequest::Video { .. }
+        | SendPartRequest::Image { .. }
+        | SendPartRequest::File { .. } => std::borrow::Cow::Borrowed(part),
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn send_bundle_part(
-    service: &ImGatewayService,
     client: &ImProviderClient,
     provider: &ImProviderConfig,
     target: &ImTarget,
@@ -1506,6 +1614,89 @@ async fn send_bundle_part(
     reply_to_message_id: Option<&str>,
     reply_in_thread: bool,
 ) -> bifrost_core::Result<crate::im_gateway::types::SendResult> {
+    let converted;
+    let part = match part {
+        SendPartRequest::Video { file_key } | SendPartRequest::Audio { file_key } => {
+            converted = SendPartRequest::File {
+                file_key: file_key.clone(),
+                file_name: None,
+            };
+            &converted
+        }
+        SendPartRequest::Quote { text } => {
+            converted = SendPartRequest::Text {
+                text: format!("引用：{}", text.trim()),
+            };
+            &converted
+        }
+        SendPartRequest::Card { card } => {
+            converted = if client
+                .send_capabilities(provider)
+                .part("card")
+                .is_none_or(|cap| {
+                    cap.support != crate::im_gateway::types::ImSendSupportLevel::Native
+                }) {
+                SendPartRequest::Text {
+                    text: sanitize_im_text(&readable_card(card)),
+                }
+            } else {
+                SendPartRequest::NativeCard { card: card.clone() }
+            };
+            &converted
+        }
+        SendPartRequest::Progress {
+            task_id,
+            run_id,
+            tool_id,
+            tool_name,
+            state,
+        } => {
+            let run = format!("{}-{task_id}-{run_id}", task_id.len());
+            if let (Some(wx), Some(tool_id), Some(tool_name)) =
+                (client.weixin(), tool_id, tool_name)
+            {
+                let id = format!(
+                    "progress-{}",
+                    blake3::hash(format!("{run}/{tool_id}/{state}").as_bytes()).to_hex()
+                );
+                return wx
+                    .send_tool_progress(
+                        provider,
+                        target,
+                        crate::im_gateway::weixin::WeixinToolProgress {
+                            channel_run_id: &run,
+                            client_msg_id: &id,
+                            tool_name,
+                            tool_call_id: Some(tool_id),
+                            finished_status: match state.as_str() {
+                                "start" => None,
+                                "success" => Some("success"),
+                                _ => Some("failed"),
+                            },
+                        },
+                    )
+                    .await;
+            }
+            let summary = format!(
+                "{task_id} · {run_id} · {} {state}",
+                tool_id.as_deref().unwrap_or_default()
+            );
+            if client.feishu().is_none() || reply_to_message_id.is_none() {
+                return client
+                    .send_intent(
+                        provider,
+                        target,
+                        &summary,
+                        stable_client_id,
+                        crate::im_gateway::delivery::Intent::Summary,
+                    )
+                    .await;
+            }
+            converted = SendPartRequest::Text { text: summary };
+            &converted
+        }
+        _ => part,
+    };
     let redacted_part = maybe_redact_bundle_part(provider, target, part);
     let part: &SendPartRequest = redacted_part.as_ref();
     if provider.provider_type == crate::im_gateway::types::ImProviderType::Feishu
@@ -1513,6 +1704,11 @@ async fn send_bundle_part(
     {
         if let (Some(feishu), Some(reply_msg_id)) = (client.feishu(), reply_to_message_id) {
             return match part {
+                SendPartRequest::Card { .. }
+                | SendPartRequest::Video { .. }
+                | SendPartRequest::Audio { .. }
+                | SendPartRequest::Quote { .. }
+                | SendPartRequest::Progress { .. } => unreachable!("normalized part"),
                 SendPartRequest::Post { text } => {
                     feishu
                         .reply_post_markdown(
@@ -1593,6 +1789,11 @@ async fn send_bundle_part(
         }
     }
     match part {
+        SendPartRequest::Card { .. }
+        | SendPartRequest::Video { .. }
+        | SendPartRequest::Audio { .. }
+        | SendPartRequest::Quote { .. }
+        | SendPartRequest::Progress { .. } => unreachable!("normalized part"),
         SendPartRequest::Post { text } => {
             if provider.provider_type == crate::im_gateway::types::ImProviderType::Feishu {
                 if let Some(feishu) = client.feishu() {
@@ -1601,29 +1802,11 @@ async fn send_bundle_part(
                         .await;
                 }
             }
-            if provider.provider_type == crate::im_gateway::types::ImProviderType::Weixin {
-                if let Some(client_id) = stable_client_id {
-                    return service
-                        .connection_manager
-                        .weixin_provider()
-                        .send_text_with_client_id(provider, target, text, client_id)
-                        .await;
-                }
-            }
             client
                 .send_text_with_uuid(provider, target, text, stable_client_id)
                 .await
         }
         SendPartRequest::Text { text } | SendPartRequest::Markdown { text } => {
-            if provider.provider_type == crate::im_gateway::types::ImProviderType::Weixin {
-                if let Some(client_id) = stable_client_id {
-                    return service
-                        .connection_manager
-                        .weixin_provider()
-                        .send_text_with_client_id(provider, target, text, client_id)
-                        .await;
-                }
-            }
             client
                 .send_text_with_uuid(provider, target, text, stable_client_id)
                 .await
@@ -1654,8 +1837,74 @@ async fn send_bundle_part(
     }
 }
 
+fn readable_card(card: &serde_json::Value) -> String {
+    fn visible(value: &serde_json::Value, output: &mut Vec<String>) {
+        match value {
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    visible(item, output)
+                }
+            }
+            serde_json::Value::Object(map) => {
+                // Only render cells declared by visible columns. Rows and
+                // button values may also carry hidden callback data.
+                if map.get("tag").and_then(|v| v.as_str()) == Some("table") {
+                    if let (Some(columns), Some(rows)) = (
+                        map.get("columns").and_then(|v| v.as_array()),
+                        map.get("rows").and_then(|v| v.as_array()),
+                    ) {
+                        for row in rows {
+                            let mut fields = Vec::new();
+                            for column in columns {
+                                let Some(name) = column["name"].as_str() else {
+                                    continue;
+                                };
+                                let Some(cell) = row.get(name) else { continue };
+                                let mut values = vec![];
+                                if cell.is_number() || cell.is_boolean() {
+                                    values.push(cell.to_string());
+                                } else {
+                                    visible(cell, &mut values);
+                                }
+                                if !values.is_empty() {
+                                    let title = column["display_name"].as_str().unwrap_or(name);
+                                    fields.push(format!("{title}：{}", values.join(" ")));
+                                }
+                            }
+                            if !fields.is_empty() {
+                                output.push(fields.join(" | "));
+                            }
+                        }
+                    }
+                    return;
+                }
+                for key in [
+                    "header", "title", "body", "elements", "fields", "columns", "content", "text",
+                    "alt", "actions", "options", "label", "url",
+                ] {
+                    if let Some(child) = map.get(key) {
+                        visible(child, output);
+                    }
+                }
+            }
+            serde_json::Value::String(s) if !s.trim().is_empty() => {
+                output.push(s.trim().to_string())
+            }
+            _ => {}
+        }
+    }
+    let mut lines = vec![];
+    visible(card, &mut lines);
+    lines.join("\n")
+}
+
 fn bundle_part_preview(part: &SendPartRequest) -> String {
     match part {
+        SendPartRequest::Card { card } => truncate_str(&readable_card(card), 200),
+        SendPartRequest::Progress { task_id, state, .. } => format!("[progress {task_id} {state}]"),
+        SendPartRequest::Video { .. } => "[video]".into(),
+        SendPartRequest::Audio { .. } => "[audio file]".into(),
+        SendPartRequest::Quote { text } => truncate_str(text, 200),
         SendPartRequest::Text { text }
         | SendPartRequest::Post { text }
         | SendPartRequest::Markdown { text } => truncate_str(text, 200),
@@ -2136,6 +2385,7 @@ mod sanitize_tests {
     #[test]
     fn sanitize_send_message_request_cleans_parts_legacy_text_rich_card_and_follow_ups() {
         let mut req = SendMessageRequest {
+            require_native: false,
             provider_id: Some("feishu-main".to_string()),
             target_id: None,
             msg_type: "text".to_string(),
@@ -2195,6 +2445,7 @@ mod sanitize_tests {
 
         // Also cover direct Value::String content when msg_type == "text".
         let mut string_content_req = SendMessageRequest {
+            require_native: false,
             provider_id: Some("feishu-main".to_string()),
             target_id: None,
             msg_type: "text".to_string(),
@@ -2218,6 +2469,7 @@ mod sanitize_tests {
 
         // A part containing only disallowed control chars becomes empty and fails validation.
         let mut only_controls = SendMessageRequest {
+            require_native: false,
             provider_id: Some("feishu-main".to_string()),
             target_id: None,
             msg_type: "interactive".to_string(),

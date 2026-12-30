@@ -1,3 +1,5 @@
+mod delivery;
+use super::delivery::Intent;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -73,7 +75,6 @@ pub struct WeixinLoginAccount {
 #[derive(Default)]
 struct AccountRuntime {
     get_updates_buf: String,
-    context_tokens: HashMap<String, String>,
     long_poll_timeout_ms: u64,
 }
 
@@ -125,6 +126,7 @@ impl OutboundMediaKind {
 
 #[derive(Clone)]
 struct PendingOutboundMedia {
+    binding: String,
     kind: OutboundMediaKind,
     file_name: String,
     bytes: Vec<u8>,
@@ -148,6 +150,8 @@ pub struct WeixinProvider {
     context_store: Option<Arc<WeixinContextStore>>,
     sync_cursor_store: Option<Arc<WeixinSyncCursorStore>>,
     pending_outbound_media: Arc<RwLock<HashMap<String, PendingOutboundMedia>>>,
+    pub(crate) question_lookup: Arc<std::sync::OnceLock<Box<super::delivery::QuestionLookup>>>,
+    pub(super) native_tools: bool,
     typing_tickets: Arc<RwLock<HashMap<String, CachedTypingTicket>>>,
     active_channel_runs: Arc<RwLock<HashMap<String, String>>>,
 }
@@ -218,6 +222,10 @@ impl WeixinProvider {
                 }
             },
             pending_outbound_media: Arc::new(RwLock::new(HashMap::new())),
+            // Only explicit opt-in enables automatic Type 11/12 events. CLI/API
+            // progress requests go directly through send_tool_progress.
+            question_lookup: Default::default(),
+            native_tools: std::env::var("BIFROST_WEIXIN_PROGRESS").as_deref() == Ok("native"),
             typing_tickets: Arc::new(RwLock::new(HashMap::new())),
             active_channel_runs: Arc::new(RwLock::new(HashMap::new())),
         }
@@ -248,16 +256,14 @@ impl WeixinProvider {
     }
 
     fn context_token(&self, config: &ImProviderConfig, user_id: &str) -> Option<String> {
-        let account_id = Self::account_id(config);
-        self.runtime
-            .read()
-            .get(&Self::account_runtime_key(config))
-            .and_then(|runtime| runtime.context_tokens.get(user_id).cloned())
-            .or_else(|| {
-                self.context_store
-                    .as_ref()
-                    .and_then(|store| store.get(account_id, user_id))
-            })
+        self.window(config, user_id, false, |state| {
+            Ok(state
+                .reason(Self::budget(), now_ms(), Intent::Final)
+                .is_none()
+                .then(|| state.token.clone()))
+        })
+        .ok()
+        .flatten()
     }
 
     pub fn send_ready(&self, config: &ImProviderConfig, target: &ImTarget) -> bool {
@@ -265,20 +271,22 @@ impl WeixinProvider {
     }
 
     pub fn send_ready_for_user(&self, config: &ImProviderConfig, user_id: &str) -> bool {
-        self.context_token(config, user_id).is_some()
+        self.window(config, user_id, false, |s| {
+            Ok(s.reason(Self::budget(), now_ms(), Intent::Proactive)
+                .is_none())
+        })
+        .unwrap_or(false)
     }
 
     fn user_runtime_key(config: &ImProviderConfig, user_id: &str) -> String {
-        format!(
-            "{}\0{}\0{}",
-            config.id.trim(),
-            Self::account_id(config),
-            user_id.trim()
-        )
+        Self::binding(config, user_id)
     }
 
     pub(crate) fn begin_channel_run(&self, config: &ImProviderConfig, target: &ImTarget) -> String {
         let run_id = uuid::Uuid::new_v4().to_string();
+        if let Some(task) = target.id.strip_prefix("worker:") {
+            return format!("{task}-{run_id}");
+        }
         self.active_channel_runs.write().insert(
             Self::user_runtime_key(config, &target.receive_id),
             run_id.clone(),
@@ -351,7 +359,8 @@ impl WeixinProvider {
         let response = Self::read_json_response_or_empty(response, "getconfig").await?;
         if let Some(error) = Self::send_error_message(&response) {
             return Err(bifrost_core::BifrostError::Network(format!(
-                "weixin getconfig failed: {error}"
+                "weixin getconfig failed: {}",
+                error.split(':').next().unwrap_or("unknown")
             )));
         }
         let ticket = response
@@ -401,7 +410,8 @@ impl WeixinProvider {
         let response = Self::read_json_response_or_empty(response, "sendtyping").await?;
         if let Some(error) = Self::send_error_message(&response) {
             return Err(bifrost_core::BifrostError::Network(format!(
-                "weixin sendtyping failed: {error}"
+                "weixin sendtyping failed: {}",
+                error.split(':').next().unwrap_or("unknown")
             )));
         }
         Ok(())
@@ -431,57 +441,14 @@ impl WeixinProvider {
             "is_completed": completed
         });
         item[item_name] = tool_item;
-        let context_token = self
-            .context_token(config, &target.receive_id)
-            .ok_or_else(|| {
-                bifrost_core::BifrostError::Config(
-                    "weixin progress requires an inbound context token".to_string(),
-                )
-            })?;
-        let payload = serde_json::json!({
-            "msg": {
-                "from_user_id": "",
-                "to_user_id": target.receive_id,
-                "client_id": progress.client_msg_id,
-                "message_type": 2,
-                "message_state": 2,
-                "item_list": [item],
-                "context_token": context_token,
-                "run_id": progress.channel_run_id
-            },
-            "base_info": { "channel_version": "1.0.3" }
-        });
-        let response = Self::with_common_headers(
-            self.http
-                .post(format!("{}/ilink/bot/sendmessage", Self::base_url(config))),
-            Self::bot_token(config)?,
+        self.send_item(
+            config,
+            target,
+            progress.client_msg_id,
+            item,
+            Some(&progress),
         )
-        .json(&payload)
-        .send()
         .await
-        .map_err(|error| {
-            bifrost_core::BifrostError::Network(format!(
-                "weixin send tool progress failed: {error}"
-            ))
-        })?;
-        let response = Self::read_json_response_or_empty(response, "send tool progress").await?;
-        if let Some(error) = Self::send_error_message(&response) {
-            return Err(bifrost_core::BifrostError::Network(format!(
-                "weixin send tool progress failed: {error}"
-            )));
-        }
-        Ok(SendResult {
-            message_id: response
-                .get("message_id")
-                .and_then(|value| value.as_str())
-                .map(str::to_string)
-                .or_else(|| Some(progress.client_msg_id.to_string())),
-            request_id: response
-                .get("request_id")
-                .and_then(|value| value.as_str())
-                .map(str::to_string),
-            thread_id: None,
-        })
     }
 
     #[cfg(test)]
@@ -491,14 +458,10 @@ impl WeixinProvider {
         user_id: &str,
         token: &str,
     ) -> Result<()> {
-        self.context_store
-            .as_ref()
-            .ok_or_else(|| {
-                bifrost_core::BifrostError::Config(
-                    "weixin context store is unavailable".to_string(),
-                )
-            })?
-            .put(Self::account_id(config), user_id, token)
+        self.window(config, user_id, true, |state| {
+            state.receive(&uuid::Uuid::new_v4().to_string(), token, now_ms());
+            Ok(())
+        })
     }
 
     fn with_common_headers(
@@ -716,10 +679,13 @@ impl WeixinProvider {
         })?;
         let response_status = response.status();
         if !response_status.is_success() {
-            let body = response.text().await.unwrap_or_default();
             return Err(bifrost_core::BifrostError::Network(format!(
-                "weixin getupdates HTTP error: status={response_status}, body={}",
-                truncate_chars(&body, 2_000)
+                "weixin getupdates HTTP error: status={response_status}{}",
+                if response_status.is_server_error() {
+                    " upstream unavailable"
+                } else {
+                    ""
+                }
             )));
         }
         let response: serde_json::Value = response.json().await.map_err(|e| {
@@ -739,7 +705,8 @@ impl WeixinProvider {
                 "weixin getupdates failed"
             };
             return Err(bifrost_core::BifrostError::Network(format!(
-                "{prefix}: {error}"
+                "{prefix}: {}",
+                error.split(':').next().unwrap_or("unknown")
             )));
         }
         if let Some(timeout) = response
@@ -767,28 +734,13 @@ impl WeixinProvider {
             .cloned()
             .unwrap_or_default();
         let mut events = Vec::new();
-        for update in updates {
-            if let Some(context_token) = update
-                .get("context_token")
-                .or_else(|| update.get("contextToken"))
-                .and_then(|v| v.as_str())
+        for mut update in updates {
+            self.accept_inbound(config, &mut update).await?;
+            if update
+                .get("message_type")
+                .is_some_and(|ty| ty == 2 || ty == "2")
             {
-                if let Some(from) = Self::sender_field(&update) {
-                    self.context_store
-                        .as_ref()
-                        .ok_or_else(|| {
-                            bifrost_core::BifrostError::Config(
-                                "encrypted Weixin context store is unavailable".to_string(),
-                            )
-                        })?
-                        .put(&account_id, &from, context_token)?;
-                    self.runtime
-                        .write()
-                        .entry(runtime_key.clone())
-                        .or_default()
-                        .context_tokens
-                        .insert(from, context_token.to_string());
-                }
+                continue;
             }
             events.push(Self::normalize_update(config, &account_id, update));
         }
@@ -1280,7 +1232,10 @@ impl WeixinProvider {
 
     fn send_error_message(response: &serde_json::Value) -> Option<String> {
         for key in ["errcode", "error_code", "code", "ret"] {
-            if let Some(code) = response.get(key).and_then(|v| v.as_i64()) {
+            if let Some(code) = response
+                .get(key)
+                .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
+            {
                 if code != 0 {
                     let message = response
                         .get("errmsg")
@@ -1310,7 +1265,7 @@ impl WeixinProvider {
         })?;
         if !status.is_success() {
             return Err(bifrost_core::BifrostError::Network(format!(
-                "weixin {label} error: status={status}, body={text}"
+                "weixin {label} error: status={status}"
             )));
         }
         if text.trim().is_empty() {
@@ -1318,7 +1273,7 @@ impl WeixinProvider {
         }
         serde_json::from_str(&text).map_err(|e| {
             bifrost_core::BifrostError::Network(format!(
-                "weixin {label} response parse failed: {e}; body={text}"
+                "weixin {label} response parse failed: {e}"
             ))
         })
     }
@@ -1392,125 +1347,15 @@ impl WeixinProvider {
         rendered
     }
 
-    async fn send_text_once(
-        &self,
-        config: &ImProviderConfig,
-        target: &ImTarget,
-        text: &str,
-        client_msg_id: String,
-    ) -> Result<SendResult> {
-        let base_url = Self::base_url(config);
-        let bot_token = Self::bot_token(config)?;
-        let mut msg = serde_json::json!({
-            "from_user_id": "",
-            "to_user_id": target.receive_id,
-            "client_id": client_msg_id,
-            "message_type": 2,
-            "message_state": 2,
-            "item_list": [{
-                "type": 1,
-                "text_item": {
-                    "text": text
-                }
-            }],
-        });
-        let context_token = self
-            .context_token(config, &target.receive_id)
-            .ok_or_else(|| {
-                bifrost_core::BifrostError::Config(
-                    "weixin provider is connected but not send-ready; send the bot an inbound message first"
-                        .to_string(),
-                )
-            })?;
-        msg["context_token"] = serde_json::Value::String(context_token);
-        if let Some(run_id) = self.active_channel_run_id(config, &target.receive_id) {
-            msg["run_id"] = serde_json::Value::String(run_id);
-        }
-        let payload = serde_json::json!({
-            "msg": msg,
-            "base_info": {
-                "channel_version": "1.0.3"
-            }
-        });
-        let response = Self::with_common_headers(
-            self.http.post(format!("{base_url}/ilink/bot/sendmessage")),
-            bot_token,
-        )
-        .json(&payload)
-        .send()
-        .await
-        .map_err(|e| {
-            bifrost_core::BifrostError::Network(format!("weixin sendmessage failed: {e}"))
-        })?;
-        let response = Self::read_json_response_or_empty(response, "sendmessage").await?;
-        if let Some(error) = Self::send_error_message(&response) {
-            return Err(bifrost_core::BifrostError::Network(format!(
-                "weixin sendmessage failed: {error}"
-            )));
-        }
-        debug!(provider_id = %config.id, target = %target.receive_id, "weixin message sent");
-        Ok(SendResult {
-            message_id: response
-                .get("message_id")
-                .or_else(|| response.get("msgid"))
-                .and_then(|v| v.as_str())
-                .map(str::to_string)
-                .or(Some(client_msg_id)),
-            request_id: response
-                .get("request_id")
-                .and_then(|v| v.as_str())
-                .map(str::to_string),
-            thread_id: None,
-        })
-    }
-
     pub async fn send_text_with_client_id(
         &self,
         config: &ImProviderConfig,
         target: &ImTarget,
         text: &str,
-        client_msg_id: &str,
+        id: &str,
     ) -> Result<SendResult> {
-        let rendered_text = Self::render_text_for_weixin(text);
-        let original_error = match self
-            .send_text_once(config, target, &rendered_text, client_msg_id.to_string())
+        self.text_intent(config, target, text, Some(id), Intent::Proactive)
             .await
-        {
-            Ok(result) => return Ok(result),
-            Err(error @ bifrost_core::BifrostError::Network(_)) => error,
-            Err(error) => return Err(error),
-        };
-        let chunks = Self::split_text_messages_for_retry(&rendered_text);
-        if chunks.len() <= 1 {
-            return Err(original_error);
-        }
-
-        let mut first_message_id = None;
-        let mut first_request_id = None;
-        for (idx, chunk) in chunks.iter().enumerate() {
-            let chunk_msg_id = format!("{client_msg_id}-part-{}", idx + 1);
-            let result = self
-                .send_text_once(config, target, chunk, chunk_msg_id)
-                .await
-                .map_err(|error| {
-                    bifrost_core::BifrostError::Network(format!(
-                        "weixin full message failed ({original_error}); fallback chunk {}/{} failed: {error}",
-                        idx + 1,
-                        chunks.len()
-                    ))
-                })?;
-            if first_message_id.is_none() {
-                first_message_id = result.message_id;
-            }
-            if first_request_id.is_none() {
-                first_request_id = result.request_id;
-            }
-        }
-        Ok(SendResult {
-            message_id: first_message_id,
-            request_id: first_request_id,
-            thread_id: None,
-        })
     }
 
     fn encrypt_aes_128_ecb(plaintext: &[u8], aes_key: &[u8; 16]) -> Result<Vec<u8>> {
@@ -1561,6 +1406,17 @@ impl WeixinProvider {
             Some("video/webm") if is_webm => OutboundMediaKind::Video,
             _ => OutboundMediaKind::File,
         }
+    }
+
+    pub(crate) fn media_kind(&self, config: &ImProviderConfig, key: &str) -> Option<&'static str> {
+        self.pending_outbound_media
+            .read()
+            .get(key)
+            .filter(|media| {
+                media.binding == Self::binding(config, "")
+                    && now_ms().saturating_sub(media.created_at_ms) <= PENDING_OUTBOUND_MEDIA_TTL_MS
+            })
+            .map(|media| media.kind.label())
     }
 
     fn insert_pending_outbound_media(&self, pending: PendingOutboundMedia) -> Result<String> {
@@ -1645,10 +1501,10 @@ impl WeixinProvider {
         })?;
         let upload_response =
             Self::read_json_response_or_empty(upload_response, "getuploadurl").await?;
-        if let Some(error) = Self::send_error_message(&upload_response) {
-            return Err(bifrost_core::BifrostError::Network(format!(
-                "weixin getuploadurl failed: {error}"
-            )));
+        if Self::send_error_message(&upload_response).is_some() {
+            return Err(bifrost_core::BifrostError::Network(
+                "weixin getuploadurl failed".into(),
+            ));
         }
         let upload_param = upload_response
             .get("upload_param")
@@ -1656,9 +1512,9 @@ impl WeixinProvider {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .ok_or_else(|| {
-                bifrost_core::BifrostError::Network(format!(
-                    "weixin getuploadurl response missing upload_param: {upload_response}"
-                ))
+                bifrost_core::BifrostError::Network(
+                    "weixin getuploadurl response missing upload_param".into(),
+                )
             })?;
         let upload_full_url = upload_response
             .get("upload_full_url")
@@ -1673,8 +1529,9 @@ impl WeixinProvider {
             .await
             .map_err(|e| {
                 bifrost_core::BifrostError::Network(format!(
-                    "weixin CDN {} upload failed: {e}",
-                    pending.kind.label()
+                    "weixin CDN {} upload failed: {}",
+                    pending.kind.label(),
+                    e.without_url()
                 ))
             })?;
         let cdn_status = cdn_response.status();
@@ -1686,9 +1543,8 @@ impl WeixinProvider {
             .filter(|value| !value.is_empty())
             .map(str::to_string);
         if !cdn_status.is_success() {
-            let body = cdn_response.text().await.unwrap_or_default();
             return Err(bifrost_core::BifrostError::Network(format!(
-                "weixin CDN {} upload error: status={cdn_status}, body={body}",
+                "weixin CDN {} upload error: status={cdn_status}",
                 pending.kind.label()
             )));
         }
@@ -1760,6 +1616,17 @@ impl WeixinProvider {
         expected_kind: Option<OutboundMediaKind>,
         uuid: Option<&str>,
     ) -> Result<SendResult> {
+        if self.media_kind(config, media_key).is_none() {
+            return Err(bifrost_core::BifrostError::Config(
+                "weixin outbound media key not found".into(),
+            ));
+        }
+        self.window(config, &target.receive_id, false, |window| {
+            if let Some(reason) = window.reason(Self::budget(), now_ms(), Intent::Attachment) {
+                return Err(bifrost_core::BifrostError::Config(reason.to_string()));
+            }
+            Ok(())
+        })?;
         let uploaded = self
             .upload_outbound_media_for_target(config, target, media_key, expected_kind)
             .await?;
@@ -1773,71 +1640,11 @@ impl WeixinProvider {
                 uuid::Uuid::new_v4()
             )
         });
-        let context_token = self
-            .context_token(config, &target.receive_id)
-            .ok_or_else(|| {
-                bifrost_core::BifrostError::Config(
-                    "weixin provider is connected but not send-ready; send the bot an inbound message first"
-                        .to_string(),
-                )
-            })?;
-        let mut msg = serde_json::json!({
-            "from_user_id": "",
-            "to_user_id": target.receive_id,
-            "client_id": client_msg_id,
-            "message_type": 2,
-            "message_state": 2,
-            "item_list": [item],
-            "context_token": context_token
-        });
-        if let Some(run_id) = self.active_channel_run_id(config, &target.receive_id) {
-            msg["run_id"] = serde_json::Value::String(run_id);
-        }
-        let payload = serde_json::json!({
-            "msg": msg,
-            "base_info": {
-                "channel_version": "1.0.3"
-            }
-        });
-        let response = Self::with_common_headers(
-            self.http
-                .post(format!("{}/ilink/bot/sendmessage", Self::base_url(config))),
-            Self::bot_token(config)?,
-        )
-        .json(&payload)
-        .send()
-        .await
-        .map_err(|e| {
-            bifrost_core::BifrostError::Network(format!("weixin send {} failed: {e}", kind.label()))
-        })?;
-        let response =
-            Self::read_json_response_or_empty(response, &format!("send {}", kind.label())).await?;
-        if let Some(error) = Self::send_error_message(&response) {
-            return Err(bifrost_core::BifrostError::Network(format!(
-                "weixin send {} failed: {error}",
-                kind.label()
-            )));
-        }
+        let result = self
+            .send_item(config, target, &client_msg_id, item, None)
+            .await?;
         self.pending_outbound_media.write().remove(media_key);
-        debug!(
-            provider_id = %config.id,
-            target = %target.receive_id,
-            media_kind = kind.label(),
-            "weixin media message sent"
-        );
-        Ok(SendResult {
-            message_id: response
-                .get("message_id")
-                .or_else(|| response.get("msgid"))
-                .and_then(|value| value.as_str())
-                .map(str::to_string)
-                .or(Some(client_msg_id)),
-            request_id: response
-                .get("request_id")
-                .and_then(|value| value.as_str())
-                .map(str::to_string),
-            thread_id: None,
-        })
+        Ok(result)
     }
 
     fn card_to_text(card: &serde_json::Value) -> String {
@@ -2132,6 +1939,8 @@ impl WeixinProvider {
             context_store: self.context_store.clone(),
             sync_cursor_store: self.sync_cursor_store.clone(),
             pending_outbound_media: Arc::clone(&self.pending_outbound_media),
+            question_lookup: self.question_lookup.clone(),
+            native_tools: self.native_tools,
             typing_tickets: Arc::clone(&self.typing_tickets),
             active_channel_runs: Arc::clone(&self.active_channel_runs),
         };
@@ -2310,12 +2119,35 @@ impl ImProvider for WeixinProvider {
             max_bytes: None,
             reason: Some(reason.to_string()),
         };
+        let degraded = |kind: &str, reason: &str| ImSendPartCapability {
+            support: ImSendSupportLevel::Degraded,
+            delivered_as: Some(kind.into()),
+            max_bytes: None,
+            reason: Some(reason.into()),
+        };
         ImSendCapabilities {
             provider_id: config.id.clone(),
             provider_type: config.provider_type,
             destinations: vec!["owner".into(), "target".into(), "direct".into()],
             receive_id_types: vec!["open_id".into()],
             parts: BTreeMap::from([
+                (
+                    "audio".into(),
+                    degraded("file", "audio attachment, no voice bubble"),
+                ),
+                (
+                    "quote".into(),
+                    degraded("text", "visible quotation only, no reply association"),
+                ),
+                ("status".into(), degraded("text", "compact status summary")),
+                (
+                    "card".into(),
+                    degraded(
+                        "text",
+                        "visible text only; images and interactive actions are not embedded",
+                    ),
+                ),
+                ("tool_progress".into(), native(None)),
                 ("text".into(), native(None)),
                 (
                     "post".into(),
@@ -2396,8 +2228,14 @@ impl ImProvider for WeixinProvider {
         card: serde_json::Value,
         _opts: SendOptions,
     ) -> Result<SendResult> {
-        self.send_text(config, target, &Self::card_to_text(&card))
-            .await
+        self.text_intent(
+            config,
+            target,
+            &Self::card_to_text(&card),
+            _opts.uuid.as_deref(),
+            Intent::Proactive,
+        )
+        .await
     }
 
     async fn send_text(
@@ -2411,9 +2249,20 @@ impl ImProvider for WeixinProvider {
             .await
     }
 
+    async fn send_text_with_uuid(
+        &self,
+        config: &ImProviderConfig,
+        target: &ImTarget,
+        text: &str,
+        uuid: Option<&str>,
+    ) -> Result<SendResult> {
+        self.text_intent(config, target, text, uuid, Intent::Proactive)
+            .await
+    }
+
     async fn upload_image(
         &self,
-        _config: &ImProviderConfig,
+        config: &ImProviderConfig,
         _image_type: &str,
         file_name: &str,
         bytes: Vec<u8>,
@@ -2431,6 +2280,7 @@ impl ImProvider for WeixinProvider {
             )));
         }
         let image_key = self.insert_pending_outbound_media(PendingOutboundMedia {
+            binding: Self::binding(config, ""),
             kind: OutboundMediaKind::Image,
             file_name: file_name.trim().to_string(),
             bytes,
@@ -2462,7 +2312,7 @@ impl ImProvider for WeixinProvider {
 
     async fn upload_file(
         &self,
-        _config: &ImProviderConfig,
+        config: &ImProviderConfig,
         file_name: &str,
         bytes: Vec<u8>,
         mime_type: Option<&str>,
@@ -2480,6 +2330,7 @@ impl ImProvider for WeixinProvider {
         }
         let kind = Self::classify_outbound_file(&bytes, mime_type);
         self.insert_pending_outbound_media(PendingOutboundMedia {
+            binding: Self::binding(config, ""),
             kind,
             file_name: file_name
                 .trim()
@@ -2518,7 +2369,7 @@ impl ImProvider for WeixinProvider {
     }
 }
 
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -2542,4 +2393,4 @@ fn truncate_chars(value: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 #[path = "weixin_tests.rs"]
-mod weixin_tests;
+pub(crate) mod weixin_tests;

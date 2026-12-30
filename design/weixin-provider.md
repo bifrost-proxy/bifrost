@@ -16,7 +16,7 @@ Provider 底座 iLink：`https://ilinkai.weixin.qq.com`，CDN 底座：`https://
 - Weixin provider 登录使用 iLink 扫码接口，完成后把 bot token 存入 provider `secret_ref`，API/WebUI 响应仅返回 `secret_configured`，不得泄露 token 或 poll key。
 - WebUI 创建或检测到 Weixin provider 未授权/失效时，自动弹出二维码 Modal，每 2 秒 poll `status` 自动检查扫码/授权状态，二维码临近过期或过期时自动刷新，无需用户手动点"已扫码"。
 - Weixin provider 使用 `POST /ilink/bot/getupdates` 轮询消息并归一化为 `message.receive` 事件。
-- 微信 ClawBot 普通消息触发默认 Agent chat 链路，向发送方立即回写一条纯文本即时反馈（Weixin 没有 Feishu CardKit 进度卡）。
+- 微信 ClawBot 普通消息触发默认 Agent chat 链路，等待时尽力展示 Typing，不发自动确认或模板化进度。
 - Weixin `send_text` 走官方 `sendmessage` 结构，payload 使用 `msg + base_info`，`msg.item_list[].text_item.text` 承载文本；`send_card` 只把卡片正文降级为文本后调 `send_text`。
 - Weixin 入站消息不使用 owner 过滤；`owner_open_id` 只记录扫码登录账号。Feishu provider 继续保持 owner 安全边界。
 - 微信通道支持所有 Agent `/xxx` 命令，行为与飞书 IM 通道一致。
@@ -86,7 +86,7 @@ Feishu 入站继续按 `owner_open_id` 过滤非 owner 消息；Weixin 入站不
 
 Agent 回复目标按 provider 区分：Weixin 优先回写本次入站事件的 `source.chat_id/source.user_id`，不会优先发给 `owner_open_id`；Feishu 继续优先发给 owner。消息日志记录真实目标 ID，避免只显示内部 `__agent_reply__` 占位符。
 
-Weixin 没有 Feishu CardKit 进度卡能力，因此默认 Agent chat 进入真实 turn loop 前会先向消息发送方发送一条纯文本即时反馈。运行中再次收到同一会话的普通消息时默认进入 FIFO queue，并立即回执排队状态；只有显式 `/g` 才尝试注入当前 turn。`/status`、`/stop`、session-free 命令以及其余 Agent slash 命令都走和 Feishu 相同的 IM 事件入口。
+Weixin 默认仅用 Typing 表示等待，无法展示时保持静默。运行中再次收到同一会话的普通消息时默认进入 FIFO queue，不自动发送排队状态。只有显式 `/g` 才尝试注入当前 turn。详见 [IM 分层投递与微信会话保护](im-channel-delivery-policy.md)。`/status`、`/stop`、session-free 命令以及其余 Agent slash 命令都走和 Feishu 相同的 IM 事件入口。
 
 ### 入站图片
 
@@ -166,7 +166,7 @@ Provider 秘密不在响应体里出现；接口只返回 `secret_configured`。
 - 归一化 `msgs/sync_buf/item_list` 到 `ImEvent`。
 - `send_text` 官方 `msg + base_info` 结构。
 - 长文本失败拆分补发。
-- Agent slash 命令、guide/queue、即时反馈。
+- Agent slash 命令、guide/queue、Typing。
 
 ### Phase 3：图片多模态
 
@@ -215,7 +215,7 @@ Provider 秘密不在响应体里出现；接口只返回 `secret_configured`。
 
 ### human_tests
 
-`human_tests/weixin-provider.md` 覆盖 WebUI 创建 Weixin provider、自动二维码、扫码登录、消息触发 Agent、即时反馈、guide/queue/slash 命令、最终纯正文回写、图片下载和模型多模态输入，以及 Agent 生成图片经 Weixin 独立发送原图。启动方式：临时 `BIFROST_DATA_DIR`、非 9900 端口、`--no-system-proxy`、`BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT=1`。
+`human_tests/weixin-provider.md` 覆盖 WebUI 创建 Weixin provider、自动二维码、扫码登录、消息触发 Agent、guide/queue/slash 命令、最终纯正文回写、图片下载和模型多模态输入，以及 Agent 生成图片经 Weixin 独立发送原图。启动方式：临时 `BIFROST_DATA_DIR`、非 9900 端口、`--no-system-proxy`、`BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT=1`。
 
 ## Review/Fix/Test 闭环
 

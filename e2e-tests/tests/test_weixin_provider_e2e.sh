@@ -23,7 +23,8 @@ case "${BIFROST_BIN//\\//}" in
     ;;
 esac
 
-TEST_DIR="$(mktemp -d)"
+TEST_DIR="$(mktemp -d "$REPO_DIR/.bifrost-e2e-weixin.XXXXXX")"
+export BIFROST_DATA_DIR="$TEST_DIR"
 BIFROST_LOG="$TEST_DIR/bifrost.log"
 WEIXIN_REQUEST_LOG="$TEST_DIR/weixin-requests.ndjson"
 WEIXIN_PORT_FILE="$TEST_DIR/weixin-port"
@@ -134,7 +135,7 @@ class Handler(BaseHTTPRequestHandler):
                         "message_id": "weixin-e2e-inbound-image-1",
                         "from_user_id": "owner@im.wechat",
                         "to_user_id": "mock-bot@im.bot",
-                        "message_type": 2,
+                        "message_type": 1,
                         "context_token": "weixin-e2e-context",
                         "item_list": [{
                             "type": 2,
@@ -237,7 +238,8 @@ export http_proxy="$HTTP_PROXY"
 export https_proxy="$HTTPS_PROXY"
 export all_proxy="$ALL_PROXY"
 export no_proxy="$NO_PROXY"
-BIFROST_E2E_ALLOW_WEIXIN_LOOPBACK_BASE_URL=1 \
+unset BIFROST_WEIXIN_PROGRESS
+BIFROST_WEIXIN_SEND_LIMIT=18 BIFROST_E2E_ALLOW_WEIXIN_LOOPBACK_BASE_URL=1 \
 BIFROST_DATA_DIR="$TEST_DIR" "$BIFROST_BIN" start \
   --host 127.0.0.1 \
   -p "$BIFROST_PORT" \
@@ -425,6 +427,9 @@ import pathlib
 import sys
 import urllib.request
 
+import os
+mode = os.environ.get("WEIXIN_E2E_MODE", "direct")
+assert mode in ("direct", "manager")
 port, repo_dir, weixin_port, test_dir = sys.argv[1:5]
 base = f"http://127.0.0.1:{port}/_bifrost/api/im-gateway"
 
@@ -464,8 +469,9 @@ with pathlib.Path(sys.argv[4]).open("a", encoding="utf-8") as capture:
     capture.write("\n===END===\n")
 print(json.dumps({"type": "run_started", "content": "started", "session_id": "weixin-native-e2e-session"}))
 print(json.dumps({"type": "tool_started", "tool_name": "exec_command", "arguments": "verify weixin attachments"}))
-time.sleep(5.2)
-print(json.dumps({"type": "tool_finished", "tool_name": "exec_command", "arguments": "verify weixin attachments", "result": "ok", "success": True, "duration_ms": 5200}))
+sys.stdout.flush()
+time.sleep(6.2)
+print(json.dumps({"type": "tool_finished", "tool_name": "exec_command", "arguments": "verify weixin attachments", "result": "ok", "success": True, "duration_ms": 6200}))
 print(json.dumps({
     "type": "assistant_final",
     "content": "WEIXIN_NATIVE_E2E_FINAL\nWEIXIN_NATIVE_E2E_SECOND_LINE\n\nImage: %s\nReport: %s\nVideo: %s" % (sys.argv[1], sys.argv[2], sys.argv[3]),
@@ -501,7 +507,7 @@ request("/providers", {
     "app_secret": "mock-token",
     "owner_open_id": "owner@im.wechat",
     "event_connection_enabled": True,
-    "agent_config": {"runner": "weixin-native-e2e", "work_dir": repo_dir, "mode": "direct"},
+    "agent_config": {"runner": "weixin-native-e2e", "work_dir": repo_dir, "mode": mode},
 })
 provider = request("/providers/weixin-native-e2e", None, "GET")
 assert provider["base_url"] == f"http://127.0.0.1:{weixin_port}", provider
@@ -589,13 +595,18 @@ messages = [
     if message.get("run_id")
 ]
 item_types = [message["item_list"][0]["type"] for message in messages]
-for required in [11, 12, 1]:
-    assert required in item_types, (required, item_types, messages)
+assert "Compact delivery" in agent_input
+assert "placeholder updates" in agent_input
+assert "Immediate first-ack rule" not in agent_input
+assert "Multi-message & multi-topic reply rule" not in agent_input
+# Count every request, including unscoped fallbacks and structured tool events.
+assert item_types == [1], item_types
+assert len(all_messages) == 4, all_messages  # final + three explicit attachments
+assert all_messages[0] == messages[0]
 run_ids = {message.get("run_id") for message in messages}
 assert None not in run_ids and len(run_ids) == 1, run_ids
 client_ids = [message["client_id"] for message in messages]
 assert len(client_ids) == len(set(client_ids)), client_ids
-assert item_types.index(11) < item_types.index(12) < item_types.index(1), item_types
 assert all(message["message_state"] == 2 for message in messages), messages
 
 all_item_types = [message["item_list"][0]["type"] for message in all_messages]
@@ -661,6 +672,75 @@ for upload_id, request in enumerate(upload_requests, 1):
     expected = expected_by_media_type[request["media_type"]]
     assert completed.stdout == expected, (request, completed.stderr.decode("utf-8", "replace"))
     assert request["rawsize"] == len(expected), request
+PY
+
+python3 - "$BIFROST_BIN" "$BIFROST_PORT" "$WEIXIN_REQUEST_LOG" "$TEST_DIR" <<'PY'
+import json
+import pathlib
+import subprocess
+import sys
+binary, port, log, directory = sys.argv[1:]
+def cli(*args, success=True):
+    result = subprocess.run([binary, "-H", "127.0.0.1", "-p", port, "im", *args, "--format", "json"],
+                            capture_output=True, text=True, timeout=30)
+    assert (result.returncode == 0) == success, (args, result.stdout, result.stderr)
+    return json.loads(result.stdout)
+
+def messages():
+    return [record["body"]["msg"] for line in pathlib.Path(log).read_text().splitlines()
+            if (record := json.loads(line))["path"].endswith("/sendmessage")]
+
+def caps():
+    report = cli("provider", "capabilities", "weixin-native-e2e")
+    assert "weixin-e2e-context" not in str(report)
+    assert report["interaction"]["typing"] and report["delivery"]["local_estimate"]
+    assert report["delivery"]["attempts"] == len(messages()), report
+    return report["delivery"]
+
+def send(*args, **kwargs):
+    return cli("send", "weixin-native-e2e", *args, **kwargs)
+
+root = pathlib.Path(directory)
+(root/"sample.wav").write_bytes(b"RIFF----WAVE")
+(root/"note.txt").write_text("line one\nhttps://example.org")
+card = {"header":{"title":{"content":"Choice"}}, "elements":[{"actions":[
+    {"text":{"content":"Approve"},"value":{"token":"PRIVATE_ACTION"}}]}]}
+initial = caps()
+assert initial["policy"]["limit"] == 18
+assert initial["attempts"] == 4 and initial["pending"] == 0, initial
+assert not initial["native_tools"] and initial["reserved_tool_finishes"] == 0, initial
+assert initial["active_tasks"] == 0, initial
+send("--progress","running","--task-id","wt_cli","--run-id","r1")
+assert "wt_cli · r1" in messages()[-1]["item_list"][0]["text_item"]["text"]
+r = send("--text-file", str(root/"note.txt"), "--quote","original",
+         "--post","**post**", "--markdown-file",str(root/"weixin-e2e-report.md"),
+         "--card-json",json.dumps(card), "--audio",str(root/"sample.wav"),
+         "--video",str(root/"weixin-e2e-video.mp4"))
+assert [v["delivered_kind"] for v in r["receipts"]] == ["text"]*5+["file","video"], r
+assert all("warning" in v for v in r["receipts"][1:6])
+items = [v["item_list"][0] for v in messages()[-7:]]
+assert [v["type"] for v in items] == [1]*5+[4,5]
+assert "line one\n\nhttps://example.org" in items[0]["text_item"]["text"]
+assert "Approve" in str(items[4]) and "PRIVATE_ACTION" not in str(items)
+assert send("--require-native", "--post","no",success=False)["status"] == "failed"
+assert send("--require-native", "--card-json",json.dumps(card),success=False)["receipts"][0]["status"] == "failed"
+ids = ["--task-id","wt_cli","--run-id","r1","--tool-id","t1","--tool-name","read_file"]
+send("--progress","start",*ids)
+assert caps()["reserved_tool_finishes"] == 1
+send("--progress","failed",*ids)
+assert caps()["reserved_tool_finishes"] == 0
+start,end = messages()[-2:]
+assert start["run_id"] == end["run_id"] and "wt_cli" in start["run_id"]
+assert start["item_list"][0]["tool_call_start_item"]["tool_call_id"] == "t1"
+assert end["item_list"][0]["tool_call_result_item"]["status"] == "failed"
+assert send("--progress","success",*ids,success=False)["status"] == "failed"
+remaining = 16 - caps()["attempts"]
+assert remaining == 2
+for i in range(remaining):
+    send("--text",f"mock item {i}")
+r = send("--text","pending one","--post","pending two",success=False)
+assert r["status"] == "deferred" and all(v["status"]=="deferred" for v in r["receipts"]),r
+assert len(messages())==16 and caps()["pending"]==2
 PY
 
 echo "[weixin-provider] PASS"

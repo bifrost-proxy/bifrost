@@ -1874,6 +1874,16 @@ pub(super) async fn run_external_cli_agent_chat(
             // Feishu cloud doc / Base comments receive direct text replies inside the comment thread
             // and do not support streaming interactive CardKit progress cards.
             crate::im_gateway::external_cli::ExternalCliDeliveryMode::FinalReply
+        } else if is_manager_natural_chat
+            && input.delivery_override.is_none()
+            && ctx
+                .client
+                .channel_capabilities(ctx.provider)
+                .interaction
+                .progress
+                == crate::im_gateway::types::ImProgressPresentation::StructuredEvents
+        {
+            crate::im_gateway::external_cli::ExternalCliDeliveryMode::ProgressCard
         } else if is_manager_natural_chat && input.delivery_override.is_none() {
             // In Agent Manager mode, the Manager itself converses with concise
             // natural-language replies (supporting multiple replies per turn), while
@@ -3022,6 +3032,7 @@ pub(super) async fn run_external_cli_agent_chat(
                             delivery_mode,
                             crate::im_gateway::external_cli::ExternalCliDeliveryMode::ProgressCard
                         ) && idx == responses_to_send.len() - 1
+                            && !ctx.client.channel_capabilities(ctx.provider).compact()
                         {
                             // Only append run_id to the last message
                             format!("{}\n\n_run: `{}`_", reply_text, result.run_id)
@@ -3358,6 +3369,7 @@ pub(super) async fn run_external_cli_agent_chat(
                         .map(|(_, task)| task.task_id)
                 });
                 if !is_manager_natural_chat
+                    && !ctx.client.channel_capabilities(ctx.provider).compact()
                     && matches!(
                         delivery_mode,
                         crate::im_gateway::external_cli::ExternalCliDeliveryMode::ProgressCard
@@ -4004,6 +4016,10 @@ pub(super) async fn maybe_send_queue_waiting_notice(
         return false;
     };
     if params.progress_enabled
+        || params
+            .client
+            .channel_capabilities(params.provider)
+            .compact()
         || params.already_sent
         || params.passive_auto_follow
         || is_feishu_doc_comment_event(params.event)

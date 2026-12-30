@@ -1158,6 +1158,18 @@ fn print_provider_capabilities(resp: &Value, format: &str) -> Result<()> {
     );
     let requires_context = resp["requires_context"].as_bool().unwrap_or(false);
     println!("  Requires inbound context: {requires_context}");
+    let estimate = &resp["delivery"];
+    if estimate["local_estimate"] == true {
+        if let Some(error) = estimate["error"].as_str() {
+            println!("  Local delivery estimate unavailable: {error}");
+        } else {
+            println!("  Owner window (local estimate): {} attempts / {} configured, {} pending, {} tool finishes reserved",
+                estimate["attempts"], estimate["policy"]["limit"], estimate["pending"], estimate["reserved_tool_finishes"]);
+            if let Some(reason) = estimate["proactive_block"].as_str() {
+                println!("  Proactive delivery unavailable: {reason}");
+            }
+        }
+    }
     if let Some(parts) = resp["parts"].as_object() {
         println!("  Content parts:");
         for (kind, capability) in parts {
@@ -1387,9 +1399,53 @@ fn handle_im_send(host: &str, port: u16, args: &[String]) -> Result<()> {
             ))
         })
 }
-#[rustfmt::skip] enum ImSendPartArg { Text(String), Post(String), PostFile(String), Markdown(String), MarkdownFile(String), ImageFile(String), ImageKey(String), File(String), FileKey(String), CardFile(String), CardJson(String) }
+enum ImSendPartArg {
+    TextFile(String),
+    Quote(String),
+    Audio(String),
+    Video(String),
+    Progress(String),
+    Text(String),
+    Post(String),
+    PostFile(String),
+    Markdown(String),
+    MarkdownFile(String),
+    ImageFile(String),
+    ImageKey(String),
+    File(String),
+    FileKey(String),
+    CardFile(String),
+    CardJson(String),
+}
 #[derive(Default)]
-#[rustfmt::skip] struct ImSendArgs { provider: Option<String>, bot_id: Option<String>, bot_name: Option<String>, target: Option<String>, chat_id: Option<String>, receive_id_type: Option<String>, receive_id: Option<String>, reply_to: Option<String>, reply_in_thread: bool, owner: bool, parts: Vec<ImSendPartArg>, follow_ups: Vec<String>, card_title: Option<String>, card_text: Option<String>, card_image_file: Option<String>, card_image_key: Option<String>, card_image_alt: Option<String>, image_type: Option<String>, idempotency_key: Option<String>, output_format: String, help: bool }
+struct ImSendArgs {
+    require_native: bool,
+    task_id: Option<String>,
+    run_id: Option<String>,
+    tool_id: Option<String>,
+    tool_name: Option<String>,
+    provider: Option<String>,
+    bot_id: Option<String>,
+    bot_name: Option<String>,
+    target: Option<String>,
+    chat_id: Option<String>,
+    receive_id_type: Option<String>,
+    receive_id: Option<String>,
+    reply_to: Option<String>,
+    reply_in_thread: bool,
+    owner: bool,
+    parts: Vec<ImSendPartArg>,
+    follow_ups: Vec<String>,
+    card_title: Option<String>,
+    card_text: Option<String>,
+    card_image_file: Option<String>,
+    card_image_key: Option<String>,
+    card_image_alt: Option<String>,
+    image_type: Option<String>,
+    idempotency_key: Option<String>,
+    output_format: String,
+    help: bool,
+}
 impl std::fmt::Debug for ImSendArgs {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -1430,6 +1486,26 @@ fn parse_send_args(args: &[String]) -> Result<ImSendArgs> {
                 parsed.reply_to = Some(next_send_arg(args, &mut i)?)
             }
             "--reply-in-thread" => parsed.reply_in_thread = true,
+            "--require-native" => parsed.require_native = true,
+            "--text-file" => parsed
+                .parts
+                .push(ImSendPartArg::TextFile(next_send_arg(args, &mut i)?)),
+            "--quote" => parsed
+                .parts
+                .push(ImSendPartArg::Quote(next_send_arg(args, &mut i)?)),
+            "--video" => parsed
+                .parts
+                .push(ImSendPartArg::Video(next_send_arg(args, &mut i)?)),
+            "--audio" => parsed
+                .parts
+                .push(ImSendPartArg::Audio(next_send_arg(args, &mut i)?)),
+            "--progress" => parsed
+                .parts
+                .push(ImSendPartArg::Progress(next_send_arg(args, &mut i)?)),
+            "--run-id" => parsed.run_id = Some(next_send_arg(args, &mut i)?),
+            "--task-id" => parsed.task_id = Some(next_send_arg(args, &mut i)?),
+            "--tool-id" => parsed.tool_id = Some(next_send_arg(args, &mut i)?),
+            "--tool-name" => parsed.tool_name = Some(next_send_arg(args, &mut i)?),
             "--text" => parsed
                 .parts
                 .push(ImSendPartArg::Text(next_send_arg(args, &mut i)?)),
@@ -1528,13 +1604,36 @@ fn parse_send_args(args: &[String]) -> Result<ImSendArgs> {
     ) {
         return send_config_error("--format must be one of: human, json, json-pretty");
     }
+    let mut progress = false;
+    for part in &parsed.parts {
+        if let ImSendPartArg::Progress(state) = part {
+            progress = true;
+            let tool = matches!(state.as_str(), "start" | "success" | "failed" | "cancelled");
+            if (!tool && !matches!(state.as_str(), "running" | "waiting" | "checking"))
+                || parsed.run_id.is_none()
+                || parsed.task_id.is_none()
+                || parsed.tool_id.is_some() != tool
+                || parsed.tool_name.is_some() != tool
+            {
+                return send_config_error("--progress needs --task-id and --run-id. Tool events also need --tool-id and --tool-name");
+            }
+        }
+    }
+    if !progress
+        && (parsed.task_id.is_some()
+            || parsed.run_id.is_some()
+            || parsed.tool_id.is_some()
+            || parsed.tool_name.is_some())
+    {
+        return send_config_error("task, run and tool identifiers require --progress");
+    }
     let has_rich_card = parsed.card_title.is_some()
         || parsed.card_text.is_some()
         || parsed.card_image_file.is_some()
         || parsed.card_image_key.is_some()
         || parsed.card_image_alt.is_some();
     if parsed.parts.is_empty() && !has_rich_card {
-        return send_config_error("at least one of --text, --post, --post-file, --markdown, --markdown-file, --image, --file, --card-file, or --card-json is required");
+        return send_config_error("at least one of --text, --text-file, --post, --post-file, --markdown, --markdown-file, --image, --file, --video, --audio, --quote, --progress, --card-file, or --card-json is required");
     }
     Ok(parsed)
 }
@@ -1595,6 +1694,9 @@ fn build_send_body(provider_id: &str, args: &ImSendArgs, parts: Vec<Value>) -> R
     };
     let mut body =
         json!({ "provider_id": provider_id, "destination": destination, "parts": parts });
+    if args.require_native {
+        body["require_native"] = json!(true);
+    }
     if let Some(reply_to) = &args.reply_to {
         body["reply_to_message_id"] = json!(reply_to);
     }
@@ -1622,17 +1724,59 @@ fn prepare_send_parts(
     capabilities: &Value,
 ) -> Result<Vec<Value>> {
     let mut parts = Vec::new();
+    let card_kind =
+        if !args.require_native && capabilities["parts"]["card"]["support"] == "degraded" {
+            "card"
+        } else {
+            "native_card"
+        };
     for part in &args.parts {
         let kind = match part {
+            ImSendPartArg::TextFile(_) => "text",
+            ImSendPartArg::Quote(_) => "quote",
+            ImSendPartArg::Audio(_) => "audio",
+            ImSendPartArg::Video(_) => "video",
+            ImSendPartArg::Progress(_) => {
+                if args.tool_id.is_some() {
+                    "tool_progress"
+                } else {
+                    "status"
+                }
+            }
             ImSendPartArg::Text(_) => "text",
             ImSendPartArg::Post(_) | ImSendPartArg::PostFile(_) => "post",
             ImSendPartArg::Markdown(_) | ImSendPartArg::MarkdownFile(_) => "markdown",
             ImSendPartArg::ImageFile(_) | ImSendPartArg::ImageKey(_) => "image",
             ImSendPartArg::File(_) | ImSendPartArg::FileKey(_) => "file",
-            ImSendPartArg::CardFile(_) | ImSendPartArg::CardJson(_) => "native_card",
+            ImSendPartArg::CardFile(_) | ImSendPartArg::CardJson(_)
+                if capabilities["parts"]["card"]["support"] == "degraded" =>
+            {
+                "card"
+            }
+            ImSendPartArg::CardFile(_) | ImSendPartArg::CardJson(_) => card_kind,
         };
         ensure_send_capability(capabilities, kind)?;
-        let value = match part {
+        let mut value = match part {
+            ImSendPartArg::TextFile(path) => scalar_send_part(
+                "text",
+                "text",
+                sanitize_im_text(&read_text_send_file(path, "plain text")?),
+            ),
+            ImSendPartArg::Quote(text) => scalar_send_part("quote", "text", sanitize_im_text(text)),
+            ImSendPartArg::Audio(path) | ImSendPartArg::Video(path) => {
+                let key =
+                    upload_send_key(host, port, provider_id, "file", path, args, capabilities)?;
+                scalar_send_part(kind, "file_key", key)
+            }
+            ImSendPartArg::Progress(state) => {
+                if args.run_id.is_none()
+                    || args.task_id.is_none()
+                    || args.tool_id.is_some() != args.tool_name.is_some()
+                {
+                    return send_config_error("--progress requires --run-id and --task-id; pair --tool-id with --tool-name");
+                }
+                json!({"type":"progress","task_id":args.task_id,"run_id":args.run_id,"tool_id":args.tool_id,"tool_name":args.tool_name,"state":state})
+            }
             ImSendPartArg::Text(text) => scalar_send_part("text", "text", sanitize_im_text(text)),
             ImSendPartArg::Post(text) => scalar_send_part("post", "text", sanitize_im_text(text)),
             ImSendPartArg::PostFile(path) => scalar_send_part(
@@ -1665,6 +1809,9 @@ fn prepare_send_parts(
             }
             ImSendPartArg::CardJson(card) => native_card_send_part(parse_card_json(card)?),
         };
+        if kind == "card" {
+            value["type"] = json!("card");
+        }
         parts.push(value);
     }
     if args.card_title.is_some()
@@ -1673,7 +1820,7 @@ fn prepare_send_parts(
         || args.card_image_key.is_some()
         || args.card_image_alt.is_some()
     {
-        ensure_send_capability(capabilities, "native_card")?;
+        ensure_send_capability(capabilities, card_kind)?;
         let image_key = if let Some(path) = &args.card_image_file {
             ensure_send_capability(capabilities, "image")?;
             Some(upload_send_key(
@@ -1695,7 +1842,11 @@ fn prepare_send_parts(
                 .as_deref()
                 .map(sanitize_im_text)
                 .unwrap_or_else(|| "image".to_string());
-            elements.push(card_image_element(image_key, &clean_alt));
+            if card_kind == "card" {
+                parts.push(scalar_send_part("image", "image_key", image_key));
+            } else {
+                elements.push(card_image_element(image_key, &clean_alt));
+            }
         }
         if let Some(text) = &args.card_text {
             elements.push(json!({ "tag": "markdown", "content": sanitize_im_text(text) }));
@@ -1704,7 +1855,9 @@ fn prepare_send_parts(
         if let Some(title) = &args.card_title {
             card["header"] = card_header(&sanitize_im_text(title));
         }
-        parts.push(json!({ "type": "native_card", "card": card }));
+        if card_kind == "native_card" || args.card_title.is_some() || args.card_text.is_some() {
+            parts.push(json!({ "type": card_kind, "card": card }));
+        }
     }
 
     Ok(parts)
@@ -1876,7 +2029,7 @@ fn format_send_response_human(response: &Value) -> String {
     for receipt in response["receipts"].as_array().into_iter().flatten() {
         let index = receipt["index"].as_u64().unwrap_or(0) + 1;
         let receipt_status = receipt["status"].as_str().unwrap_or("failed");
-        let glyph = if receipt_status == "success" { "✓" } else { "✗" };
+        let glyph = match receipt_status {"success"=>"✓","deferred"=>"… deferred",_=>"✗"};
         let requested = receipt["requested_kind"].as_str().unwrap_or("unknown");
         let delivered = receipt["delivered_kind"].as_str().unwrap_or("unknown");
         let suffix = receipt["message_id"].as_str().map(|value| format!(" ({value})")).unwrap_or_default();
@@ -1904,7 +2057,7 @@ fn print_im_send_help() {
     println!("    --receive-id-type <TYPE> --receive-id <ID>");
     println!();
     println!("CONTENT (repeatable, sent in argument order):");
-    println!("    --text <TEXT>");
+    println!("    --text <TEXT> | --text-file <PATH> | --quote <EXCERPT> (visible text only)");
     println!("    --post <MARKDOWN> | --post-file <PATH>");
     println!(
         "      (Windows PowerShell: wrap inline --post/--markdown in single quotes '...' or use --post-file so backticks are not escaped)"
@@ -1915,9 +2068,15 @@ fn print_im_send_help() {
     println!("    --card-file <PATH> | --card-json <JSON>");
     println!("    --card-title <TITLE> [--card-text <MARKDOWN>]");
     println!("    [--card-image-file <PATH> | --card-image-key <KEY>] [--card-image-alt <TEXT>]");
+    println!("    --video <PATH> | --audio <PATH> (audio file, no voice bubble). --file still detects video.");
+    println!("    --progress start|success|failed|cancelled --task-id ID --run-id ID --tool-id ID --tool-name NAME");
     println!(
-        "    Video-capable providers accept video paths through --file; there is no --video flag"
+        "    --progress running|waiting|checking --task-id ID --run-id ID (shared summary budget)"
     );
+    println!(
+        "    --require-native                Reject degraded formats, including text-only cards"
+    );
+    println!("    Inspect each receipt. Deferred content is queued, not delivered. Do not resend.");
     println!();
     println!("OPTIONS:");
     println!("    --provider <ID>                 Compatibility form for PROVIDER");

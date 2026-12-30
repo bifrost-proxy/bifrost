@@ -725,7 +725,7 @@ pub(crate) async fn deliver_manager_schedule_result(
 
     let delivered =
         send_manager_schedule_bubble(service, schedule, &message_text, "manager_schedule").await;
-    task_run.delivery_status = Some(if delivered { "delivered" } else { "failed" }.to_string());
+    task_run.delivery_status = Some(delivered.to_owned());
     let _ = service.run_store.update(task_run.clone());
 }
 
@@ -749,10 +749,10 @@ async fn send_manager_schedule_bubble(
     schedule: &ImSchedule,
     text: &str,
     trigger_tag: &str,
-) -> bool {
+) -> &'static str {
     let (target, provider) = resolve_schedule_message_target(service, schedule);
     let (Some(provider), Some(target)) = (provider, target) else {
-        return false;
+        return "failed";
     };
     let client = service.provider_client(&provider);
     let send_result = match (provider.provider_type, client.feishu()) {
@@ -762,11 +762,21 @@ async fn send_manager_schedule_bubble(
                 .send_post_markdown(&provider, &target, text, Some(&uuid))
                 .await
         }
-        _ => client.send_text(&provider, &target, text).await,
+        _ => {
+            client
+                .send_intent(
+                    &provider,
+                    &target,
+                    text,
+                    None,
+                    crate::im_gateway::delivery::Intent::Scheduled,
+                )
+                .await
+        }
     };
     let (status, message_id, error_msg) = match &send_result {
         Ok(res) => (MessageStatus::Success, res.message_id.clone(), None),
-        Err(err) => (MessageStatus::Failed, None, Some(err.to_string())),
+        Err(err) => (MessageStatus::from_error(err), None, Some(err.to_string())),
     };
     let _ = service.message_log_store.add(ImMessageLog {
         id: uuid_short(),
@@ -790,7 +800,11 @@ async fn send_manager_schedule_bubble(
         event_id: None,
         reaction_added: None,
     });
-    send_result.is_ok()
+    match status {
+        MessageStatus::Success => "delivered",
+        MessageStatus::Deferred => "deferred",
+        _ => "failed",
+    }
 }
 
 fn persist_manager_schedule_conversation_ref(

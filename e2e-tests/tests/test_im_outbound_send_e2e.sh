@@ -147,13 +147,14 @@ fi
 SKILL_DIR="$TEST_DIR/installed-skill"
 BIFROST_INSTALL_SKILL_SOURCE=embedded "$BIFROST_BIN" install-skill \
   --tool universal --dir "$SKILL_DIR" -y >/dev/null
-grep -q "发送文本、Markdown、图片、文件和卡片" "$SKILL_DIR/SKILL.md"
-grep -q "bifrost im provider capabilities feishu-main" "$SKILL_DIR/SKILL.md"
-grep -q "bifrost im send feishu-main --chat-id oc_xxx" "$SKILL_DIR/SKILL.md"
-grep -q 'bifrost im send --bot-id cli_xxx --chat-id oc_xxx' "$SKILL_DIR/SKILL.md"
-grep -q 'bifrost im send --bot-name "Release Bot" --chat-id oc_xxx' "$SKILL_DIR/SKILL.md"
-grep -q "只有用户已明确要求发送" "$SKILL_DIR/SKILL.md"
-grep -q "partial_success" "$SKILL_DIR/SKILL.md"
+grep -q "references/im-agent.md" "$SKILL_DIR/SKILL.md"
+grep -q "发送文本、Markdown、图片、文件和卡片" "$SKILL_DIR/references/im-agent.md"
+grep -q "bifrost im provider capabilities feishu-main" "$SKILL_DIR/references/im-agent.md"
+grep -q "bifrost im send feishu-main --chat-id oc_xxx" "$SKILL_DIR/references/im-agent.md"
+grep -q 'bifrost im send --bot-id cli_xxx --chat-id oc_xxx' "$SKILL_DIR/references/im-agent.md"
+grep -q 'bifrost im send --bot-name "Release Bot" --chat-id oc_xxx' "$SKILL_DIR/references/im-agent.md"
+grep -q "只有用户已明确要求发送" "$SKILL_DIR/references/im-agent.md"
+grep -q "partial_success" "$SKILL_DIR/references/im-agent.md"
 
 BIFROST_PORT="${BIFROST_PORT:-$(choose_port)}"
 BIFROST_DATA_DIR="$TEST_DIR/data" "$BIFROST_BIN" start \
