@@ -186,7 +186,6 @@ pub(super) async fn exchange<L: Link>(
     loop {
         let mut queries: Vec<Vec<u8>> = Vec::new();
         tokio::select! {
-            biased;
             _ = tick.tick() => {
                 let now = Instant::now();
                 let online = tunnel.time_since_last_handshake().is_some();
@@ -642,7 +641,7 @@ mod tests {
         let opts = Options::default();
         let journal = flows::Journal::default();
         let feed = async {
-            tokio::time::sleep(Duration::from_millis(60)).await;
+            tokio::time::sleep(Duration::from_millis(280)).await;
             for i in 0..70u16 {
                 let mut syn = Vec::new();
                 PacketBuilder::ipv4(ip.octets(), peer_ip.octets(), 64)
@@ -708,5 +707,29 @@ mod tests {
         assert_eq!(ex_res.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
         assert!(profile.plane.tun_packets.load(Ordering::Relaxed) >= 3);
         server_task.abort();
+    }
+
+    #[test]
+    fn slab_push_helpers_grow_when_capacity_exceeded() {
+        let mut bufs: Vec<[u8; SLOT_CAP]> = Vec::new();
+        let mut lens = Vec::new();
+        push_udp_raw(&mut bufs, &mut lens, b"hello");
+        assert_eq!(bufs.len(), 1);
+        assert_eq!(&bufs[0][..lens[0]], b"hello");
+
+        let cli_secret = StaticSecret::from([33u8; 32]);
+        let srv_secret = StaticSecret::from([44u8; 32]);
+        let mut tunn = Tunn::new(
+            cli_secret,
+            PublicKey::from(&srv_secret),
+            None,
+            None,
+            1,
+            None,
+        );
+        let mut enc_bufs: Vec<[u8; SLOT_CAP]> = Vec::new();
+        let mut enc_lens = Vec::new();
+        push_encapsulated(&mut tunn, b"payload", &mut enc_bufs, &mut enc_lens).unwrap();
+        assert_eq!(enc_bufs.len(), 1);
     }
 }

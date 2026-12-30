@@ -67,29 +67,25 @@ impl BatchUdp {
         scratch: &mut UdpRecvScratch,
         slots: usize,
     ) -> io::Result<usize> {
-        loop {
-            self.socket.readable().await?;
-            let mut received = 0usize;
-            while received < slots {
-                match self.socket.try_recv(&mut scratch.bufs[received]) {
-                    Ok(n) if n > 0 => {
-                        scratch.lens[received] = n;
-                        received += 1;
-                    }
-                    Ok(_) => continue,
-                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(err) => {
-                        if received > 0 {
-                            return Ok(received);
-                        }
-                        return Err(err);
-                    }
-                }
+        let first = loop {
+            let n = self.socket.recv(&mut scratch.bufs[0]).await?;
+            if n > 0 {
+                break n;
             }
-            if received > 0 {
-                return Ok(received);
+        };
+        scratch.lens[0] = first;
+        let mut received = 1usize;
+        while received < slots {
+            match self.socket.try_recv(&mut scratch.bufs[received]) {
+                Ok(n) if n > 0 => {
+                    scratch.lens[received] = n;
+                    received += 1;
+                }
+                Ok(_) => continue,
+                Err(_) => break,
             }
         }
+        Ok(received)
     }
 
     /// Send `lens.len()` datagrams directly from `bufs[i][..lens[i]]` with zero copies.
@@ -300,5 +296,27 @@ mod tests {
             }
         }
         assert_eq!(got_p, expected[..3]);
+
+        // Exercise multi-chunk batching (> UDP_BATCH = 32) on both Linux and portable paths.
+        let mut many_bufs = vec![[0u8; SLOT_CAP]; UDP_BATCH + 4];
+        let mut many_lens = Vec::with_capacity(UDP_BATCH + 4);
+        for (i, slot) in many_bufs.iter_mut().enumerate() {
+            let len = 32 + (i % 16);
+            slot[..len].fill(i as u8);
+            many_lens.push(len);
+        }
+        assert_eq!(
+            tx.send_batch_slices(&many_bufs, &many_lens).await.unwrap(),
+            UDP_BATCH + 4
+        );
+        let mut got_many = 0usize;
+        while got_many < UDP_BATCH + 4 {
+            let n = rx
+                .recv_batch_in_place(&mut scratch, UDP_BATCH)
+                .await
+                .unwrap();
+            assert!(n > 0);
+            got_many += n;
+        }
     }
 }

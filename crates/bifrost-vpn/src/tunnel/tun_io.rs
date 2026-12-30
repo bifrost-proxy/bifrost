@@ -204,13 +204,28 @@ pub(crate) fn build_linux_device(
     })
 }
 
+async fn recv_first(dev: &tun_rs::AsyncDevice, buf: &mut [u8]) -> io::Result<usize> {
+    #[cfg(target_os = "windows")]
+    {
+        // `AsyncDevice::recv()` on Windows cancels its background wait thread on
+        // every `tokio::select!` drop and synchronously blocks in
+        // `WaitForSingleObject(10ms)`. `poll_recv` reuses the single `RecvTask`
+        // across cancelled polls without creating kernel events per packet.
+        std::future::poll_fn(|cx| dev.poll_recv(cx, buf)).await
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        dev.recv(buf).await
+    }
+}
+
 pub(crate) async fn read_batch_device(
     dev: &tun_rs::AsyncDevice,
     scratch: &mut TunReadScratch,
     out: &mut Vec<Vec<u8>>,
     pool: &BufPool,
 ) -> io::Result<usize> {
-    let first_n = dev.recv(&mut scratch.single).await?;
+    let first_n = recv_first(dev, &mut scratch.single).await?;
     Ok(drain_read_batch_with(
         first_n,
         |buf| dev.try_recv(buf),
@@ -233,7 +248,7 @@ pub(crate) async fn read_slab_device(
     bufs: &mut [[u8; SLOT_CAP]],
     lens: &mut [usize],
 ) -> io::Result<usize> {
-    let first_n = dev.recv(&mut bufs[0]).await?;
+    let first_n = recv_first(dev, &mut bufs[0]).await?;
     Ok(drain_slab_with(
         first_n,
         |buf| dev.try_recv(buf),

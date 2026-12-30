@@ -146,3 +146,66 @@ pub(super) async fn run<L: Link>(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex as StdMutex;
+
+    struct CaptureLink {
+        written: StdMutex<Vec<Vec<u8>>>,
+    }
+
+    impl Link for CaptureLink {
+        async fn read(&self, _: &mut [u8]) -> io::Result<usize> {
+            Ok(0)
+        }
+        async fn write(&self, buf: &[u8]) -> io::Result<()> {
+            self.written.lock().unwrap().push(buf.to_vec());
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_queue_supports_batched_and_slab_io() {
+        let dev = CaptureLink {
+            written: StdMutex::new(Vec::new()),
+        };
+        let (tx, rx) = mpsc::channel(8);
+        tx.send(b"alpha".to_vec()).await.unwrap();
+        tx.send(b"beta".to_vec()).await.unwrap();
+        let queue = Queue {
+            dev: &dev,
+            rx: Mutex::new(rx),
+        };
+        let pool = BufPool::default();
+        let mut rscratch = TunReadScratch::default();
+        let mut out = Vec::new();
+        assert_eq!(
+            queue
+                .read_batch(&mut rscratch, &mut out, &pool)
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(out, vec![b"alpha".to_vec(), b"beta".to_vec()]);
+
+        let mut wscratch = TunWriteScratch;
+        let mut batch = vec![b"w1".to_vec(), b"w2".to_vec()];
+        assert_eq!(
+            queue.write_batch(&mut wscratch, &mut batch).await.unwrap(),
+            2
+        );
+
+        tx.send(b"gamma".to_vec()).await.unwrap();
+        let mut slab = [[0u8; super::tun_io::SLOT_CAP]; 4];
+        let mut lens = [0usize; 4];
+        assert_eq!(queue.read_slab(&mut slab, &mut lens).await.unwrap(), 1);
+        assert_eq!(&slab[0][..lens[0]], b"gamma");
+        assert_eq!(queue.write_slab(&slab, &lens, &[0]).await.unwrap(), 1);
+        assert_eq!(
+            *dev.written.lock().unwrap(),
+            vec![b"w1".to_vec(), b"w2".to_vec(), b"gamma".to_vec()]
+        );
+    }
+}
