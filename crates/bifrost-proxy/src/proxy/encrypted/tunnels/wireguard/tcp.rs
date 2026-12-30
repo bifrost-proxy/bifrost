@@ -2,6 +2,7 @@
 //! socket. The authenticated peer can recycle a source port immediately.
 //! smoltcp handles the handshake, retransmission and flow control.
 use super::*;
+use futures_util::FutureExt;
 use netstack_smoltcp::smoltcp::wire::{
     IpProtocol, IpVersion, Ipv4Packet, Ipv6Packet, TcpPacket, TcpSeqNumber,
 };
@@ -167,6 +168,19 @@ async fn serve(
     .await
 }
 
+// Client packets are already classified as TCP by client_tuple or
+// emitted by the TCP-only stack. Until the other half sends a FIN, only
+// FIN/RST packets can change teardown state. The WireGuard peer also
+// measures payload and ACK progress, so it still observes every packet.
+fn closing(data: &[u8]) -> bool {
+    let offset = match data.first().map(|byte| byte >> 4) {
+        Some(4) => usize::from(data[0] & 15) * 4,
+        Some(6) => 40,
+        _ => return false,
+    };
+    data.get(offset + 13).is_some_and(|flags| flags & 5 != 0)
+}
+
 async fn pump<F: Future<Output = io::Result<()>>>(
     mut input: mpsc::Receiver<Vec<u8>>,
     output: Packets,
@@ -174,12 +188,15 @@ async fn pump<F: Future<Output = io::Result<()>>>(
     wireguard: bool,
     connect: impl FnOnce(InnerTcp<netstack_smoltcp::TcpStream>, SocketAddr, SocketAddr) -> F,
 ) -> io::Result<()> {
+    // Amortize scheduling only when frames are already waiting. Never
+    // wait to fill a batch or bypass the peer's per-packet pacing.
+    const BATCH: usize = 16;
     let burst = if wireguard { BURST_BYTES } else { usize::MAX };
     let (stack, runner, _, tcp) = StackBuilder::default()
         .enable_tcp(true)
         .mtu(mtu.into())
-        .tcp_recv_buffer_size(if wireguard { 128 * 1024 } else { 32 * 1024 })
-        .tcp_send_buffer_size(if wireguard { 192 * 1024 } else { 32 * 1024 })
+        .tcp_recv_buffer_size(if wireguard { 128 * 1024 } else { 64 * 1024 })
+        .tcp_send_buffer_size(if wireguard { 192 * 1024 } else { 64 * 1024 })
         .build()?;
     let (mut writer, mut reader) = stack.split();
     let mut tcp = tcp.ok_or_else(invalid)?;
@@ -207,24 +224,37 @@ async fn pump<F: Future<Output = io::Result<()>>>(
             }
             _ = &mut drain, if result.is_some() => return result.unwrap_or(Ok(())),
             packet = input.recv() => {
-                let Some(packet) = packet else { return Ok(()) };
-                progress.observe(0, &packet);
-                // The runner consumes this bounded channel. Keep it polled
-                // while waiting for channel space, even on a burst of ACKs.
-                tokio::select! {
-                    r = &mut runner => return r,
-                    r = writer.send(packet) => r?,
+                let Some(mut packet) = packet else { return Ok(()) };
+                for i in 1..=BATCH {
+                    if wireguard || progress.fin[1].is_some() || closing(&packet) {
+                        progress.observe(0, &packet);
+                    }
+                    // Poll the runner for capacity only if the write blocks.
+                    tokio::select! {
+                        biased;
+                        r = writer.send(packet) => r?,
+                        r = &mut runner => return r,
+                    }
+                    if wireguard || i == BATCH { break }
+                    let Ok(next) = input.try_recv() else { break };
+                    packet = next;
                 }
             }
             _ = &mut pause, if progress.burst >= burst => progress.burst = 0,
             Some(frame) = reader.next(), if progress.burst < burst => {
-                let packet = frame?;
-                progress.observe(1, &packet);
-                if progress.burst >= burst {
-                    // A positive deadline lets Tokio advance to its next timer tick.
-                    pause.as_mut().reset(tokio::time::Instant::now() + Duration::from_micros(1));
+                let mut packet = frame?;
+                for i in 1..=BATCH {
+                    if wireguard || progress.fin[0].is_some() || closing(&packet) {
+                        progress.observe(1, &packet);
+                    }
+                    if progress.burst >= burst {
+                        pause.as_mut().reset(tokio::time::Instant::now() + Duration::from_micros(1));
+                    }
+                    output.send(packet).await.map_err(|_| io::ErrorKind::BrokenPipe)?;
+                    if wireguard || i == BATCH { break }
+                    let Some(Some(next)) = reader.next().now_or_never() else { break };
+                    packet = next?;
                 }
-                output.send(packet).await.map_err(|_| io::ErrorKind::BrokenPipe)?;
             }
         }
         if progress.reset || progress.ack == [true, true] {
@@ -281,6 +311,22 @@ mod tests {
     async fn vpn_wireguard_large_reply_resumes_without_an_immediate_ack() {
         // The peer advertises a full window but withholds ACKs until the next burst.
         exercise_reuse(&[0x5a; 60 * 1024]).await;
+    }
+
+    #[test]
+    fn teardown_fast_path_handles_tcp_options_ipv6_and_short_frames() {
+        assert!(!closing(&[]));
+        assert!(!closing(&[0x45]));
+        assert!(!closing(&client(443, 1, None, false, &[])));
+        assert!(closing(&client(443, 1, Some(2), true, &[])));
+        let mut packet = vec![0; 60];
+        packet[0] = 0x46;
+        packet[37] = 4;
+        assert!(closing(&packet));
+        packet[0] = 0x60;
+        assert!(!closing(&packet));
+        packet[53] = 1;
+        assert!(closing(&packet));
     }
 
     async fn exercise_reuse(reply: &'static [u8]) {
