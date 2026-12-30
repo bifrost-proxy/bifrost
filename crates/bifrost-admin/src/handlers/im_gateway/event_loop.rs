@@ -1611,7 +1611,7 @@ pub(super) async fn run_event_loop_with_options(
                     &client,
                     &provider,
                     &event,
-                    "⚠️ 该确认卡片已处理或已过期。",
+                    "⚠️ 该确认请求已处理、已过期或不可用。",
                     &message_log_store,
                 )
                 .await;

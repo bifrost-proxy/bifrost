@@ -45,8 +45,8 @@
 {"provider_id":"wx","destination":{"mode":"owner"},"idempotency_key":"job7-run2-t1","parts":[{"type":"progress","task_id":"wt_7","run_id":"r2","tool_id":"t1","tool_name":"read_file","state":"start"}]}
 ```
 
-`bifrost im send wx --owner --progress success --task-id wt_7 --run-id r2 --tool-id t1 --tool-name read_file --format json` 使用同一组标识收尾。管家可通过 `bifrost agent status wt_7 --json` 和 `bifrost agent logs wt_7 --json` 查看详情。用户可回复 `/manager_choice wt_7 0` 选择首项，或发送任务号与新指令继续。换绑后旧任务不得投向新账号。私有工具载荷不会进入进度，会话文件仅保存脱敏阶段、去重摘要、加密的待投递正文及配对状态。
+`bifrost im send wx --owner --progress success --task-id wt_7 --run-id r2 --tool-id t1 --tool-name read_file --format json` 使用同一组标识收尾。管家可通过 `bifrost agent status wt_7 --json` 和 `bifrost agent logs wt_7 --json` 查看详情。用户可回复 `/manager_choice wt_7 0` 选择首项，或发送任务号与新指令继续。普通 Agent 和管家原生询问用消息附带的 `/uir_answer <ID> <序号>` 回答，映射仅在当前进程有效 30 分钟。换绑后旧任务不得投向新账号。私有工具载荷不会进入进度，会话文件仅保存脱敏阶段、去重摘要、加密的待投递正文及配对状态。
 
 ## 验证边界
 
-隔离 mock iLink 验证 HTTP 载荷、CLI/API 回执、并发恢复和进度生命周期。真实客户端是否展示或计费 Type 11/12、Typing、音视频播放、实际配额和服务端幂等未知。禁止在真实账号上探测。文本窗口保留最近 4096 个入站 ID 和 1024 个确认记录，单文件上限 16 MiB。崩溃中断的请求保留 60 秒租约，后续新来信触发重试。绑定变化或密钥不可读时拒绝继承旧上下文。媒体本地上传键有时效，失败不持久化二进制。
+隔离 mock iLink 验证 HTTP 载荷、CLI/API 回执、并发恢复和进度生命周期。真实客户端是否展示或计费 Type 11/12、Typing、音视频播放、实际配额和服务端幂等未知。禁止在真实账号上探测。文本窗口保留最近 4096 个入站 ID 和 1024 个确认记录，单文件上限 16 MiB。崩溃中断的请求保留 60 秒租约，后续新来信触发重试。绑定变化或密钥不可读时拒绝继承旧上下文。媒体本地上传键限定在上传时的账号绑定且有时效，失败不持久化二进制。

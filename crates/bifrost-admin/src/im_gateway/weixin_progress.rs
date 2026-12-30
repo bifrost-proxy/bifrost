@@ -138,17 +138,35 @@ impl WeixinProgressSession {
                     _ = &mut shutdown_rx => break,
                     _ = interval.tick() => {}
                 }
-                let Ok((lead,summary)) = provider.window(&config,&target.receive_id,true,|state|{
-                    let now=now_ms();
-                    state.activity.retain(|_,(until,_)| *until>now);
-                    if let Some(entry)=state.activity.get_mut(&run) {entry.0=now+30_000;}
-                    let lead=state.claim_typing(now, interval_ms);
-                    let summary=(!state.summary && started.elapsed()>=Duration::from_secs(5)).then(|| {
-                        let rows=state.activity.values().take(8).map(|(_,v)|v.clone()).collect::<Vec<_>>().join("\n");
-                        format!("执行进度（{} 项）\n{rows}\n下一步：核对结果并汇报。可回复任务号查询详情。",state.activity.len())
-                    });
-                    Ok((lead,summary))
-                }) else {break};
+                let heartbeat = provider.window(&config, &target.receive_id, true, |state| {
+                    let now = now_ms();
+                    state.activity.retain(|_, (until, _)| *until > now);
+                    if let Some(entry) = state.activity.get_mut(&run) {
+                        entry.0 = now + 30_000;
+                    }
+                    let lead = state.claim_typing(now, interval_ms);
+                    if state.summary
+                        || state.blocked.is_some()
+                        || started.elapsed() < Duration::from_secs(5)
+                    {
+                        return Ok((lead, None));
+                    }
+                    let rows = state
+                        .activity
+                        .values()
+                        .take(8)
+                        .map(|(_, value)| value.clone())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let summary = format!(
+                        "执行进度（{} 项）\n{rows}\n下一步：核对结果并汇报。可回复任务号查询详情。",
+                        state.activity.len()
+                    );
+                    Ok((lead, Some(summary)))
+                });
+                let Ok((lead, summary)) = heartbeat else {
+                    break;
+                };
                 if let Some(text) = summary {
                     let _ = provider
                         .text_intent(&config, &target, &text, None, Intent::Summary)

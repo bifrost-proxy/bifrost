@@ -204,7 +204,7 @@ fn render_im_agent_outbound_context_with_manager_for_platform(
         markdown_form_line,
         "- image: --image/--image-file <PATH> or --image-key <KEY>".to_string(),
         "- file: --file <PATH> or --file-key <KEY>".to_string(),
-        "- native card: --card-file <PATH> or --card-json <JSON>".to_string(),
+        "- card: --card-file <PATH> or --card-json <JSON>. Without native cards, only public text and option labels are delivered.".to_string(),
         "- quick card builder: --card-title, --card-text, --card-image-file/--card-image-key, --card-image-alt".to_string(),
         "- video: use --file <PATH> or --video <PATH>; --audio <PATH> sends a file. --text-file <PATH> and --quote <EXCERPT> preserve readable text. --require-native rejects conversions.".to_string(),
         "- Progress is automatic. Explicit status sync only: --progress running|waiting|checking --run-id ID --task-id ID. Tool pair: --progress start|success|failed|cancelled with the same IDs plus --tool-id ID --tool-name NAME. Never include private reasoning, arguments or output.".to_string(),

@@ -126,6 +126,7 @@ impl OutboundMediaKind {
 
 #[derive(Clone)]
 struct PendingOutboundMedia {
+    binding: String,
     kind: OutboundMediaKind,
     file_name: String,
     bytes: Vec<u8>,
@@ -1401,10 +1402,14 @@ impl WeixinProvider {
         }
     }
 
-    pub(crate) fn media_kind(&self, key: &str) -> Option<&'static str> {
+    pub(crate) fn media_kind(&self, config: &ImProviderConfig, key: &str) -> Option<&'static str> {
         self.pending_outbound_media
             .read()
             .get(key)
+            .filter(|media| {
+                media.binding == Self::binding(config, "")
+                    && now_ms().saturating_sub(media.created_at_ms) <= PENDING_OUTBOUND_MEDIA_TTL_MS
+            })
             .map(|media| media.kind.label())
     }
 
@@ -1605,7 +1610,7 @@ impl WeixinProvider {
         expected_kind: Option<OutboundMediaKind>,
         uuid: Option<&str>,
     ) -> Result<SendResult> {
-        if !self.pending_outbound_media.read().contains_key(media_key) {
+        if self.media_kind(config, media_key).is_none() {
             return Err(bifrost_core::BifrostError::Config(
                 "weixin outbound media key not found".into(),
             ));
@@ -2249,7 +2254,7 @@ impl ImProvider for WeixinProvider {
 
     async fn upload_image(
         &self,
-        _config: &ImProviderConfig,
+        config: &ImProviderConfig,
         _image_type: &str,
         file_name: &str,
         bytes: Vec<u8>,
@@ -2267,6 +2272,7 @@ impl ImProvider for WeixinProvider {
             )));
         }
         let image_key = self.insert_pending_outbound_media(PendingOutboundMedia {
+            binding: Self::binding(config, ""),
             kind: OutboundMediaKind::Image,
             file_name: file_name.trim().to_string(),
             bytes,
@@ -2298,7 +2304,7 @@ impl ImProvider for WeixinProvider {
 
     async fn upload_file(
         &self,
-        _config: &ImProviderConfig,
+        config: &ImProviderConfig,
         file_name: &str,
         bytes: Vec<u8>,
         mime_type: Option<&str>,
@@ -2316,6 +2322,7 @@ impl ImProvider for WeixinProvider {
         }
         let kind = Self::classify_outbound_file(&bytes, mime_type);
         self.insert_pending_outbound_media(PendingOutboundMedia {
+            binding: Self::binding(config, ""),
             kind,
             file_name: file_name
                 .trim()

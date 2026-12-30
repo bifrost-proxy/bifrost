@@ -1166,6 +1166,18 @@ fn print_provider_capabilities(resp: &Value, format: &str) -> Result<()> {
     );
     let requires_context = resp["requires_context"].as_bool().unwrap_or(false);
     println!("  Requires inbound context: {requires_context}");
+    let estimate = &resp["delivery"];
+    if estimate["local_estimate"] == true {
+        if let Some(error) = estimate["error"].as_str() {
+            println!("  Local delivery estimate unavailable: {error}");
+        } else {
+            println!("  Owner window (local estimate): {} attempts / {} configured, {} pending, {} tool finishes reserved",
+                estimate["attempts"], estimate["policy"]["limit"], estimate["pending"], estimate["reserved_tool_finishes"]);
+            if let Some(reason) = estimate["proactive_block"].as_str() {
+                println!("  Proactive delivery unavailable: {reason}");
+            }
+        }
+    }
     if let Some(parts) = resp["parts"].as_object() {
         println!("  Content parts:");
         for (kind, capability) in parts {
@@ -1745,6 +1757,11 @@ fn prepare_send_parts(
             ImSendPartArg::Markdown(_) | ImSendPartArg::MarkdownFile(_) => "markdown",
             ImSendPartArg::ImageFile(_) | ImSendPartArg::ImageKey(_) => "image",
             ImSendPartArg::File(_) | ImSendPartArg::FileKey(_) => "file",
+            ImSendPartArg::CardFile(_) | ImSendPartArg::CardJson(_)
+                if capabilities["parts"]["card"]["support"] == "degraded" =>
+            {
+                "card"
+            }
             ImSendPartArg::CardFile(_) | ImSendPartArg::CardJson(_) => card_kind,
         };
         ensure_send_capability(capabilities, kind)?;

@@ -426,6 +426,9 @@ import pathlib
 import sys
 import urllib.request
 
+import os
+mode = os.environ.get("WEIXIN_E2E_MODE", "direct")
+assert mode in ("direct", "manager")
 port, repo_dir, weixin_port, test_dir = sys.argv[1:5]
 base = f"http://127.0.0.1:{port}/_bifrost/api/im-gateway"
 
@@ -465,8 +468,8 @@ with pathlib.Path(sys.argv[4]).open("a", encoding="utf-8") as capture:
     capture.write("\n===END===\n")
 print(json.dumps({"type": "run_started", "content": "started", "session_id": "weixin-native-e2e-session"}))
 print(json.dumps({"type": "tool_started", "tool_name": "exec_command", "arguments": "verify weixin attachments"}))
-time.sleep(5.2)
-print(json.dumps({"type": "tool_finished", "tool_name": "exec_command", "arguments": "verify weixin attachments", "result": "ok", "success": True, "duration_ms": 5200}))
+time.sleep(6.2)
+print(json.dumps({"type": "tool_finished", "tool_name": "exec_command", "arguments": "verify weixin attachments", "result": "ok", "success": True, "duration_ms": 6200}))
 print(json.dumps({
     "type": "assistant_final",
     "content": "WEIXIN_NATIVE_E2E_FINAL\nWEIXIN_NATIVE_E2E_SECOND_LINE\n\nImage: %s\nReport: %s\nVideo: %s" % (sys.argv[1], sys.argv[2], sys.argv[3]),
@@ -502,7 +505,7 @@ request("/providers", {
     "app_secret": "mock-token",
     "owner_open_id": "owner@im.wechat",
     "event_connection_enabled": True,
-    "agent_config": {"runner": "weixin-native-e2e", "work_dir": repo_dir, "mode": "direct"},
+    "agent_config": {"runner": "weixin-native-e2e", "work_dir": repo_dir, "mode": mode},
 })
 provider = request("/providers/weixin-native-e2e", None, "GET")
 assert provider["base_url"] == f"http://127.0.0.1:{weixin_port}", provider
@@ -563,6 +566,8 @@ import pathlib
 import subprocess
 import sys
 
+import os
+manager = os.environ.get("WEIXIN_E2E_MODE") == "manager"
 log_path = pathlib.Path(sys.argv[1])
 test_root = pathlib.Path(sys.argv[2])
 records = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
@@ -590,13 +595,23 @@ messages = [
     if message.get("run_id")
 ]
 item_types = [message["item_list"][0]["type"] for message in messages]
-for required in [11, 12, 1]:
-    assert required in item_types, (required, item_types, messages)
+if manager:
+    assert "Compact delivery" in agent_input
+    assert "Immediate first-ack rule" not in agent_input
+    assert "Multi-message & multi-topic reply rule" not in agent_input
+    assert item_types == [1], item_types
+    summaries = [msg["item_list"][0]["text_item"]["text"] for msg in all_messages
+                 if msg["item_list"][0]["type"] == 1 and not msg.get("run_id")]
+    assert len(summaries) == 1 and "执行进度" in summaries[0] and "下一步" in summaries[0], summaries
+    assert "verify weixin attachments" not in summaries[0]
+else:
+    for required in [11, 12, 1]:
+        assert required in item_types, (required, item_types, messages)
+    assert item_types.index(11) < item_types.index(12) < item_types.index(1), item_types
 run_ids = {message.get("run_id") for message in messages}
 assert None not in run_ids and len(run_ids) == 1, run_ids
 client_ids = [message["client_id"] for message in messages]
 assert len(client_ids) == len(set(client_ids)), client_ids
-assert item_types.index(11) < item_types.index(12) < item_types.index(1), item_types
 assert all(message["message_state"] == 2 for message in messages), messages
 
 all_item_types = [message["item_list"][0]["type"] for message in all_messages]
@@ -707,6 +722,7 @@ assert [v["type"] for v in items] == [1]*5+[4,5]
 assert "line one\n\nhttps://example.org" in items[0]["text_item"]["text"]
 assert "Approve" in str(items[4]) and "PRIVATE_ACTION" not in str(items)
 assert send("--require-native", "--post","no",success=False)["status"] == "failed"
+assert send("--require-native", "--card-json",json.dumps(card),success=False)["receipts"][0]["status"] == "failed"
 ids = ["--task-id","wt_cli","--run-id","r1","--tool-id","t1","--tool-name","read_file"]
 send("--progress","start",*ids)
 assert caps()["reserved_tool_finishes"] == 1

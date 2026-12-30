@@ -1359,6 +1359,7 @@ fn pending_media_cache_evicts_expired_entries_and_enforces_item_limit() {
     provider.pending_outbound_media.write().insert(
         "expired".to_string(),
         PendingOutboundMedia {
+            binding: String::new(),
             kind: OutboundMediaKind::File,
             file_name: "old.txt".to_string(),
             bytes: vec![1],
@@ -1369,6 +1370,7 @@ fn pending_media_cache_evicts_expired_entries_and_enforces_item_limit() {
     for index in 0..MAX_PENDING_OUTBOUND_MEDIA_ITEMS {
         provider
             .insert_pending_outbound_media(PendingOutboundMedia {
+                binding: String::new(),
                 kind: OutboundMediaKind::File,
                 file_name: format!("{index}.txt"),
                 bytes: vec![1],
@@ -1383,6 +1385,7 @@ fn pending_media_cache_evicts_expired_entries_and_enforces_item_limit() {
         .contains_key("expired"));
     let error = provider
         .insert_pending_outbound_media(PendingOutboundMedia {
+            binding: String::new(),
             kind: OutboundMediaKind::File,
             file_name: "overflow.txt".to_string(),
             bytes: vec![1],
@@ -3289,5 +3292,34 @@ async fn delivery_policy_incomplete_old_or_wrong_recipient_updates_cannot_releas
         wx.accept_inbound(&cfg, &mut event).await.unwrap();
         assert!(event.get("context_token").is_none());
     }
+    assert!(requests.lock().is_empty());
+}
+
+#[tokio::test]
+async fn delivery_policy_media_keys_expire_and_are_scoped_to_provider_identity() {
+    let temp = tempfile::tempdir().unwrap();
+    let (cfg, requests) = delivery_mock().await;
+    let wx = WeixinProvider::new_with_data_dir(temp.path());
+    let target = test_target();
+    let key = wx
+        .upload_file(&cfg, "file.md", vec![1], None)
+        .await
+        .unwrap();
+    assert_eq!(wx.media_kind(&cfg, &key), Some("file"));
+    let mut changed = cfg.clone();
+    changed.secret_ref = Some("other-login".into());
+    assert!(wx.media_kind(&changed, &key).is_none());
+    assert!(wx
+        .send_file(&changed, &target, &key, None)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("key not found"));
+    wx.pending_outbound_media
+        .write()
+        .get_mut(&key)
+        .unwrap()
+        .created_at_ms = 0;
+    assert!(wx.media_kind(&cfg, &key).is_none());
     assert!(requests.lock().is_empty());
 }

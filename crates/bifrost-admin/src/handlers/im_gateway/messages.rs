@@ -511,24 +511,15 @@ pub(crate) async fn handle_messages_send_body(
             .as_str()
             .map(str::to_string)
             .unwrap_or_else(|| serde_json::to_string(&prepared).unwrap_or_default());
-        if let Some((_, stable_client_id)) = outbox_send.as_ref().filter(|_| {
-            resolved.provider.provider_type == crate::im_gateway::types::ImProviderType::Weixin
-        }) {
-            service
-                .connection_manager
-                .weixin_provider()
-                .send_text_with_client_id(
-                    &resolved.provider,
-                    &resolved.target,
-                    &text,
-                    stable_client_id,
-                )
-                .await
-        } else {
-            client
-                .send_text(&resolved.provider, &resolved.target, &text)
-                .await
-        }
+        client
+            .send_intent(
+                &resolved.provider,
+                &resolved.target,
+                &text,
+                outbox_send.as_ref().map(|(_, id)| id.as_str()),
+                crate::im_gateway::delivery::Intent::Proactive,
+            )
+            .await
     } else if body.msg_type == "image" {
         let image_key = prepared
             .get("image_key")
@@ -1100,7 +1091,7 @@ pub(super) async fn handle_message_bundle_send(
             | SendPartRequest::Audio { file_key },
         ) = (client.weixin(), part)
         {
-            if let Some(actual) = wx.media_kind(file_key) {
+            if let Some(actual) = wx.media_kind(&provider, file_key) {
                 if actual != delivered_kind && (requested_kind != "file" || actual == "image") {
                     warning = Some(format!(
                         "uploaded content is {actual}, requested {requested_kind}"
@@ -1186,7 +1177,6 @@ pub(super) async fn handle_message_bundle_send(
         };
 
         let send_result = send_bundle_part(
-            service,
             &client,
             &provider,
             &target,
@@ -1615,9 +1605,7 @@ pub(super) fn maybe_redact_bundle_part<'a>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn send_bundle_part(
-    service: &ImGatewayService,
     client: &ImProviderClient,
     provider: &ImProviderConfig,
     target: &ImTarget,
@@ -1810,29 +1798,11 @@ async fn send_bundle_part(
                         .await;
                 }
             }
-            if provider.provider_type == crate::im_gateway::types::ImProviderType::Weixin {
-                if let Some(client_id) = stable_client_id {
-                    return service
-                        .connection_manager
-                        .weixin_provider()
-                        .send_text_with_client_id(provider, target, text, client_id)
-                        .await;
-                }
-            }
             client
                 .send_text_with_uuid(provider, target, text, stable_client_id)
                 .await
         }
         SendPartRequest::Text { text } | SendPartRequest::Markdown { text } => {
-            if provider.provider_type == crate::im_gateway::types::ImProviderType::Weixin {
-                if let Some(client_id) = stable_client_id {
-                    return service
-                        .connection_manager
-                        .weixin_provider()
-                        .send_text_with_client_id(provider, target, text, client_id)
-                        .await;
-                }
-            }
             client
                 .send_text_with_uuid(provider, target, text, stable_client_id)
                 .await

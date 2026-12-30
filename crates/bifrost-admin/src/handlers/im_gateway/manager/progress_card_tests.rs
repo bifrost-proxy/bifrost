@@ -1103,3 +1103,102 @@ async fn delivery_policy_direct_input_is_bound_and_does_not_consume_on_wrong_sen
     assert_eq!(answer.prompt_id, prompt.prompt_id);
     assert!(take_bound_user_input(&key, &cfg, Some(user), index).is_none());
 }
+
+#[tokio::test]
+async fn delivery_policy_api_negotiates_fallbacks_native_pairs_and_deferred_receipts() {
+    use super::super::messages::handle_messages_send_body;
+    use crate::im_gateway::{types::MessageStatus, weixin::weixin_tests::delivery_mock};
+    let _guard = env_lock().lock().await;
+    let _local = ScopedEnvVar::set("BIFROST_E2E_ALLOW_WEIXIN_LOOPBACK_BASE_URL", "1");
+    let dir = tempfile::tempdir().unwrap();
+    let service = ImGatewayService::new(dir.path());
+    let (mut cfg, requests) = delivery_mock().await;
+    cfg.event_connection_enabled = false;
+    service.provider_store.add(cfg.clone()).unwrap();
+    let wx = service.connection_manager.weixin_provider();
+    let user = cfg.owner_open_id.as_deref().unwrap();
+    wx.store_context_for_test(&cfg, user, "context").unwrap();
+    let send = |parts: Value, extra: Value| {
+        let service = &service;
+        let mut body = json!({"provider_id":cfg.id,"destination":{"mode":"owner"},"parts":parts});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        async move {
+            let response =
+                handle_messages_send_body(service, serde_json::from_value(body).unwrap()).await;
+            let status = response.status();
+            let body: Value =
+                serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            (status, body)
+        }
+    };
+    let pair = |state: &str| json!({"type":"progress","task_id":"wt_abc","run_id":"run","tool_id":"tool","tool_name":"read_file","state":state});
+    let quote = json!({"type":"quote","text":"excerpt"});
+    let card = json!({"type":"card","card":{"header":{"title":{"content":"choose"}},"elements":[{"actions":[{"text":{"content":"ok"},"value":{"secret":"PRIVATE"}}]}]}});
+    let status = json!({"type":"progress","task_id":"wt_abc","run_id":"run","state":"checking"});
+    for extra in [
+        json!({"reply_to_message_id":"om"}),
+        json!({"reply_in_thread":true}),
+        json!({"follow_ups":["press"]}),
+    ] {
+        assert_eq!(send(json!([quote]), extra).await.0, StatusCode::BAD_REQUEST);
+    }
+    for invalid in [
+        json!({"type":"progress","task_id":"bad id","run_id":"r","state":"waiting"}),
+        json!({"type":"progress","task_id":"job","run_id":"r","state":"start"}),
+        json!({"type":"audio","file_key":""}),
+        pair("invalid"),
+    ] {
+        assert_eq!(
+            send(json!([invalid]), json!({})).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let (_, denied) = send(
+        json!([quote,card,{"type":"audio","file_key":"a"}]),
+        json!({"require_native":true}),
+    )
+    .await;
+    assert!(denied["receipts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|v| v["status"] == "failed"));
+    assert!(requests.lock().is_empty());
+    let (http,result)=send(json!([quote,card,pair("start"),pair("success"),status,{"type":"video","file_key":"missing"}]),json!({})).await;
+    assert_eq!(http, StatusCode::MULTI_STATUS, "{result}");
+    assert_eq!(result["receipts"][0]["delivered_kind"], "text");
+    assert!(result["receipts"][1]["warning"].is_string());
+    assert_eq!(result["receipts"][2]["delivered_kind"], "tool_progress");
+    assert_eq!(result["receipts"][5]["status"], "failed");
+    assert_eq!(wx.estimate(&cfg)["attempts"], 5);
+    assert_eq!(wx.estimate(&cfg)["reserved_tool_finishes"], 0);
+    let (http, partial) = send(
+        json!([{"type":"text","text":"six"},{"type":"markdown","text":"seven"}]),
+        json!({}),
+    )
+    .await;
+    assert_eq!(http, StatusCode::MULTI_STATUS);
+    assert_eq!(partial["receipts"][1]["status"], "deferred");
+    let (http, delayed) = send(json!([{"type":"post","text":"eight"}]), json!({})).await;
+    assert_eq!(http, StatusCode::ACCEPTED);
+    assert_eq!(delayed["status"], "deferred");
+    assert_eq!(wx.estimate(&cfg)["pending"], 2);
+    assert_eq!(
+        service
+            .message_log_store
+            .list()
+            .iter()
+            .filter(|v| v.status == MessageStatus::Deferred)
+            .count(),
+        2
+    );
+    let records = requests.lock();
+    assert_eq!(records.len(), 6);
+    assert!(
+        records[1].to_string().contains("choose") && !records[1].to_string().contains("PRIVATE")
+    );
+    assert_eq!(records[2]["msg"]["run_id"], records[3]["msg"]["run_id"]);
+}
