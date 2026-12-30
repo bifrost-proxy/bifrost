@@ -27,7 +27,7 @@ fn tcp_packet(
     bytes
 }
 
-fn setup_three_peers() -> (tempfile::TempDir, Arc<Center>, Account, Account, Account) {
+pub(super) fn setup_three_peers() -> (tempfile::TempDir, Arc<Center>, Account, Account, Account) {
     const A_ID: &str = "00000000-0000-0000-0000-000000000001";
     const B_ID: &str = "00000000-0000-0000-0000-000000000002";
     const C_ID: &str = "00000000-0000-0000-0000-000000000003";
@@ -451,4 +451,162 @@ fn global_pressure_reclaims_only_after_delivery_has_been_queued() {
     let state = network.state.lock();
     assert_eq!(state.flows.len(), MAX_FLOWS);
     assert!(!state.flows.contains_key(&closed));
+}
+
+#[test]
+fn confirmed_tcp_borrows_idle_capacity_without_raising_pending_limit() {
+    let (_dir, center, a, b, _) = setup_three_peers();
+    let acl = format!(
+        r#"{{"rules":[{{"from":"{}","to":"{}","tcp":[7455]}}]}}"#,
+        a.id, b.id
+    );
+    let network = Network::new(&acl).unwrap();
+    let (_ra, mut ar) = network.register(&a).unwrap();
+    let (_rb, mut br) = network.register(&b).unwrap();
+    let syn = |p| tcp_packet((A, p), (B, 7455), true, None, false, &[]);
+    for port in 40000..40257 {
+        network.consume(&a, &syn(port), &center);
+        br.try_recv().unwrap();
+        if port == 40000 {
+            network.consume(
+                &b,
+                &tcp_packet((B, 7455), (A, port), true, Some(101), false, &[]),
+                &center,
+            );
+            ar.try_recv().unwrap();
+        }
+    }
+    network.consume(&a, &syn(40257), &center);
+    assert!(br.is_empty());
+    assert_eq!(a.wireguard_status().data_plane["syn_backpressure"], 1);
+    network.consume(
+        &b,
+        &tcp_packet((B, 7455), (A, 40001), true, Some(101), false, &[]),
+        &center,
+    );
+    network.consume(&a, &syn(40257), &center);
+    br.try_recv().unwrap();
+}
+
+#[test]
+fn reused_port_is_not_reclaimed_as_a_closed_flow() {
+    let (_dir, center, a, b, _) = setup_three_peers();
+    let acl = format!(
+        r#"{{"rules":[{{"from":"{}","to":"{}","tcp":[7455]}}]}}"#,
+        a.id, b.id
+    );
+    let network = Network::new(&acl).unwrap();
+    let (_ra, mut ar) = network.register(&a).unwrap();
+    let (_rb, mut br) = network.register(&b).unwrap();
+    let src = (A, 40000);
+    let dst = (B, 7455);
+    let syn = tcp_packet(src, dst, true, None, false, &[]);
+    let key = parse(&syn).unwrap().tuple;
+    for (source, rx, data) in [
+        (&a, &mut br, syn.clone()),
+        (
+            &b,
+            &mut ar,
+            tcp_packet(dst, src, true, Some(101), false, &[]),
+        ),
+    ] {
+        network.consume(source, &data, &center);
+        rx.try_recv().unwrap();
+    }
+    network.consume(
+        &a,
+        &tcp_packet(src, dst, false, Some(101), true, &[]),
+        &center,
+    );
+    br.try_recv().unwrap();
+    network.consume(
+        &b,
+        &tcp_packet(dst, src, false, Some(102), true, &[]),
+        &center,
+    );
+    ar.try_recv().unwrap();
+    assert_eq!(network.state.lock().flows[&key].fin, 3);
+    network.consume(&a, &syn, &center);
+    br.try_recv().unwrap();
+    {
+        let state = network.state.lock();
+        let flow = &state.flows[&key];
+        assert_eq!(flow.fin, 0);
+        assert!(!flow.seen_reply);
+    }
+    network.consume(
+        &b,
+        &tcp_packet(dst, src, true, Some(101), false, &[]),
+        &center,
+    );
+    ar.try_recv().unwrap();
+    for port in 40001..40257 {
+        network.consume(
+            &a,
+            &tcp_packet((A, port), dst, true, None, false, &[]),
+            &center,
+        );
+        br.try_recv().unwrap();
+    }
+    network.consume(
+        &b,
+        &tcp_packet(dst, src, false, Some(101), false, b"reply"),
+        &center,
+    );
+    assert_eq!(&ar.try_recv().unwrap().bytes[40..], b"reply");
+}
+
+#[test]
+fn confirmed_table_defers_a_syn_until_a_closed_slot_is_available() {
+    let (_dir, center, a, b, _) = setup_three_peers();
+    let acl = format!(
+        r#"{{"rules":[{{"from":"{}","to":"{}","tcp":[7455]}}]}}"#,
+        a.id, b.id
+    );
+    let network = Network::new(&acl).unwrap();
+    let (_ra, _ar) = network.register(&a).unwrap();
+    let (_rb, mut br) = network.register(&b).unwrap();
+    let syn = |p| tcp_packet((A, p), (B, 7455), true, None, false, &[]);
+    network.consume(&a, &syn(40000), &center);
+    br.try_recv().unwrap();
+    let limit = MAX_FLOWS / 4 + MAX_FLOWS_PER_PEER;
+    let key = parse(&syn(40000)).unwrap().tuple;
+    {
+        let mut state = network.state.lock();
+        let first = state.flows.get_mut(&key).unwrap();
+        first.seen_reply = true;
+        let (from, to, policy_revision) = (first.from, first.to, first.policy_revision);
+        for sport in 1..limit as u16 {
+            state.flows.insert(
+                Tuple { sport, ..key },
+                Flow {
+                    from,
+                    to,
+                    policy_revision,
+                    ha: None,
+                    last: Instant::now(),
+                    fin: 0,
+                    seen_reply: true,
+                },
+            );
+        }
+    }
+    let next = syn(40001);
+    assert!(matches!(
+        network.consume_member(&a, &next, &center, &None),
+        ConsumeOutcome::Consumed
+    ));
+    assert!(br.is_empty());
+    assert_eq!(a.wireguard_status().data_plane["syn_backpressure"], 1);
+    assert!(!network
+        .state
+        .lock()
+        .flows
+        .contains_key(&parse(&next).unwrap().tuple));
+    network.state.lock().flows.get_mut(&key).unwrap().fin = 3;
+    network.consume(&a, &next, &center);
+    br.try_recv().unwrap();
+    let state = network.state.lock();
+    assert_eq!(state.flows.len(), limit);
+    assert!(!state.flows.contains_key(&key));
 }

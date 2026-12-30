@@ -1,74 +1,61 @@
-//! The stack owns retransmission and TIME_WAIT. A relay owns only application I/O.
-use std::{
-    io,
-    pin::Pin,
-    task::{Context, Poll},
-};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+//! Route each tuple to its own bounded stack. A busy flow can lose packets
+//! (and rely on TCP retransmission) but cannot stall the TUN reader.
+use super::*;
+use std::sync::atomic::Ordering::Relaxed;
 
-pub(super) struct LocalTcp(pub netstack_smoltcp::TcpStream);
-
-impl AsyncRead for LocalTcp {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_read(cx, buf)
-    }
+type Packets = mpsc::Sender<Vec<u8>>;
+const MAX_STREAMS: usize = 1024;
+#[derive(Default)]
+pub(super) struct Pool {
+    entries: HashMap<(SocketAddr, SocketAddr), Packets>,
+    tasks: JoinSet<()>,
 }
-impl AsyncWrite for LocalTcp {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        data: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.0).poll_write(cx, data)
-    }
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_flush(cx)
-    }
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        // netstack-smoltcp 0.2.5 synchronously requests Close and notifies its
-        // runner before returning Pending. The runner drains the entire ring
-        // before FIN, but the write waker may wait until the socket is reaped.
-        // This is specific to this concrete stream. Keep polling the reverse
-        // direction until its own EOF, even if the remote half closed first.
-        match Pin::new(&mut self.0).poll_shutdown(cx) {
-            Poll::Ready(result) => Poll::Ready(result),
-            Poll::Pending => Poll::Ready(Ok(())),
+
+impl Pool {
+    pub(super) fn forward(
+        &mut self,
+        key: (SocketAddr, SocketAddr),
+        syn: bool,
+        packet: &[u8],
+        exit: &Arc<Exit>,
+        output: &Packets,
+    ) {
+        let plane = &exit.plane;
+        if let Some(tx) = self.entries.get(&key).filter(|tx| !tx.is_closed()) {
+            // The socket retransmits its own SYN-ACK. Sending another SYN to
+            // netstack would allocate a duplicate listener for this tuple.
+            if !syn && tx.try_send(packet.to_vec()).is_err() {
+                plane.tcp_full.fetch_add(1, Relaxed);
+            }
+            return;
         }
+        if !syn {
+            return;
+        }
+        while self.tasks.try_join_next().is_some() {}
+        if self.tasks.len() >= MAX_STREAMS {
+            plane.flow_limit.fetch_add(1, Relaxed);
+            return;
+        }
+        if self.entries.len() >= MAX_STREAMS {
+            self.entries.retain(|_, tx| !tx.is_closed());
+        }
+        let (tx, rx) = mpsc::channel(64);
+        let _ = tx.try_send(packet.to_vec());
+        self.entries.insert(key, tx);
+        plane.tcp_admitted.fetch_add(1, Relaxed);
+        let (src, dst) = key;
+        let meter = flows::Meter::start(src, dst, "TCP", exit.protocol);
+        let exit = exit.clone();
+        let output = output.clone();
+        self.tasks.spawn(async move {
+            let r = bifrost_proxy::vpn_egress::client_flow(rx, output, MTU, |io| {
+                exit.tcp(io, dst, &meter)
+            })
+            .await;
+            if r.is_err() {
+                exit.plane.relay_errors.fetch_add(1, Relaxed);
+            }
+        });
     }
-}
-
-#[tokio::test]
-async fn shutdown_releases_relay_before_remote_fin() {
-    use etherparse::PacketBuilder;
-    use futures_util::{SinkExt, StreamExt};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let (mut stack, engine, _, tcp) = netstack_smoltcp::StackBuilder::default()
-        .enable_tcp(true)
-        .build()
-        .unwrap();
-    let mut syn = vec![];
-    PacketBuilder::ipv4([198, 18, 0, 1], [192, 0, 2, 1], 64)
-        .tcp(2001, 443, 100, 4096)
-        .syn()
-        .write(&mut syn, &[])
-        .unwrap();
-    let task = tokio::spawn(engine.unwrap());
-    stack.send(syn).await.unwrap();
-    let mut io = LocalTcp(tcp.unwrap().next().await.unwrap().0);
-    io.write_all(b"pending").await.unwrap();
-    io.flush().await.unwrap();
-    tokio::time::timeout(std::time::Duration::from_millis(500), io.shutdown())
-        .await
-        .unwrap()
-        .unwrap();
-    // A local FIN must not turn a still-open reverse half into EOF.
-    let mut buf = [0];
-    let read = io.read(&mut buf);
-    tokio::pin!(read);
-    assert!(futures_util::poll!(read).is_pending());
-    task.abort();
 }

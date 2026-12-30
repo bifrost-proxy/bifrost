@@ -1,8 +1,8 @@
 use super::*;
 use etherparse::{Ipv4HeaderSlice, TcpHeaderSlice, UdpHeaderSlice};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
-#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+#[derive(Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Flow {
     pub peer: Ipv4Addr,
     pub local: u16,
@@ -12,6 +12,8 @@ pub struct Flow {
 pub struct Packet {
     pub flow: Flow,
     new_syn: bool,
+    fin: bool,
+    reset: bool,
     echo_request: bool,
 }
 
@@ -53,20 +55,28 @@ impl Packet {
                     remote: u16::from_be_bytes([data[6], data[7]]),
                 },
                 new_syn: false,
+                fin: false,
+                reset: false,
                 echo_request: data[0] == 8,
             });
         }
-        let (from, to, new_syn) = match protocol {
+        let (from, to, new_syn, fin, reset) = match protocol {
             6 => {
                 let t = TcpHeaderSlice::from_slice(data).ok()?;
-                (t.source_port(), t.destination_port(), t.syn() && !t.ack())
+                (
+                    t.source_port(),
+                    t.destination_port(),
+                    t.syn() && !t.ack(),
+                    t.fin(),
+                    t.rst(),
+                )
             }
             17 => {
                 let u = UdpHeaderSlice::from_slice(data).ok()?;
                 if usize::from(u.length()) != data.len() {
                     return None;
                 }
-                (u.source_port(), u.destination_port(), false)
+                (u.source_port(), u.destination_port(), false, false, false)
             }
             _ => return None,
         };
@@ -83,32 +93,89 @@ impl Packet {
                 protocol,
             },
             new_syn,
+            fin,
+            reset,
             echo_request: false,
         })
     }
 }
 
+const LIMIT: usize = 4096;
+struct ReturnPath {
+    last: Instant,
+    fin: u8,
+    answered: bool,
+}
 #[derive(Default)]
-pub struct Filter(HashMap<Flow, Instant>);
+pub struct Filter {
+    paths: HashMap<Flow, ReturnPath>,
+    // Only both-FIN paths can be reclaimed early. Keep them for late
+    // retransmissions while there is space. Each path owns at most one key.
+    closed: BTreeSet<(Instant, Flow)>,
+}
 impl Filter {
-    pub fn outbound(&mut self, packet: &Packet, now: Instant) {
+    fn observe(&mut self, packet: &Packet, now: Instant, inbound: bool) {
         let key = packet.flow;
-        if key.protocol == 17 || packet.echo_request || packet.new_syn || self.0.contains_key(&key)
-        {
-            if self.0.len() >= 4096 && !self.0.contains_key(&key) {
+        let Some(path) = self.paths.get_mut(&key) else {
+            return;
+        };
+        if path.fin == 3 {
+            if !packet.new_syn && !packet.reset {
                 return;
             }
-            self.0.insert(key, now);
+            self.closed.remove(&(path.last, key));
+        }
+        if packet.reset {
+            self.paths.remove(&key);
+            return;
+        }
+        path.last = now;
+        if packet.new_syn && path.fin != 0 {
+            path.fin = 0;
+            path.answered = false;
+        }
+        path.answered |= inbound;
+        if packet.fin {
+            path.fin |= if inbound { 2 } else { 1 };
+            if path.fin == 3 {
+                self.closed.insert((now, key));
+            }
+        }
+    }
+    pub fn outbound(&mut self, packet: &Packet, now: Instant) {
+        let key = packet.flow;
+        if self.paths.contains_key(&key) {
+            self.observe(packet, now, false);
+        } else if key.protocol == 17 || packet.echo_request || packet.new_syn {
+            if self.paths.len() >= LIMIT {
+                let Some((_, old)) = self.closed.pop_first() else {
+                    return;
+                };
+                self.paths.remove(&old);
+            }
+            self.paths.insert(
+                key,
+                ReturnPath {
+                    last: now,
+                    fin: 0,
+                    answered: false,
+                },
+            );
         }
     }
     pub fn prune(&mut self, now: Instant) {
-        self.0.retain(|key, at| {
-            now.duration_since(*at).as_secs()
-                < match key.protocol {
-                    1 => 10,
-                    17 => 90,
-                    _ => 7200,
-                }
+        self.paths.retain(|key, path| {
+            let idle = match key.protocol {
+                1 => 10,
+                17 => 90,
+                _ if path.fin == 3 || !path.answered => 30,
+                _ => 7200,
+            };
+            let keep = now.duration_since(path.last).as_secs() < idle;
+            if !keep && path.fin == 3 {
+                self.closed.remove(&(path.last, *key));
+            }
+            keep
         });
     }
     #[cfg(test)]
@@ -133,16 +200,14 @@ impl Filter {
             return if packet.echo_request {
                 unrestricted
             } else {
-                self.0
+                self.paths
                     .remove(&key)
-                    .is_some_and(|t| now.duration_since(t) < Duration::from_secs(10))
+                    .is_some_and(|t| now.duration_since(t.last) < Duration::from_secs(10))
             };
         }
-        if !packet.new_syn {
-            if let Some(at) = self.0.get_mut(&key) {
-                *at = now;
-                return true;
-            }
+        if !packet.new_syn && self.paths.contains_key(&key) {
+            self.observe(packet, now, true);
+            return true;
         }
         allowed
             && key.peer != DNS

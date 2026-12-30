@@ -120,6 +120,9 @@ use crate::server::RulesResolver;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_SESSIONS: usize = 512;
 const MAX_UDP_FLOWS: usize = 256;
+// The listener stops accepting when its shared task budget is exhausted.
+// Reserve the full UDP allowance before dialing from a native client.
+pub(crate) const CLIENT_TCP_SLOTS: usize = MAX_SESSIONS - MAX_UDP_FLOWS;
 const UDP_IDLE: Duration = Duration::from_secs(60);
 
 fn context(role: ServerType) -> SharedContext {
@@ -167,6 +170,7 @@ pub(crate) fn config(
 
 #[derive(Debug)]
 pub(crate) struct ClientStream {
+    pub(crate) session: Option<tokio::sync::OwnedSemaphorePermit>,
     inner: CryptoStream<TcpStream>,
     check_request_salt: bool,
     write_limit: usize,
@@ -251,6 +255,7 @@ pub(crate) async fn client(
         rng.fill(&mut request[start..]);
     }
     let mut proxy = ClientStream {
+        session: None,
         inner: CryptoStream::from_stream_with_identity(
             &CLIENT,
             stream,

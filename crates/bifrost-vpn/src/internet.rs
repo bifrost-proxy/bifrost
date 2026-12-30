@@ -152,26 +152,69 @@ impl<L: Link> Link for Private<'_, L> {
     }
 }
 type Datagram = (Vec<u8>, SocketAddr, SocketAddr);
-async fn relay(
+// One bounded input per UDP association. The adapter must never await a
+// slow gateway, and a full reply queue must not stop the gateway reader.
+struct DatagramTx {
+    tx: mpsc::Sender<Vec<u8>>,
+    meter: Arc<flows::Meter>,
+    last: Arc<std::sync::Mutex<tokio::time::Instant>>,
+}
+impl DatagramTx {
+    fn queue(&self, data: Vec<u8>) -> bool {
+        let n = data.len();
+        if self.tx.try_send(data).is_err() {
+            return false;
+        }
+        self.meter.count(n, 0);
+        *self.last.lock().unwrap() = tokio::time::Instant::now();
+        true
+    }
+}
+
+fn relay(
     exit: Arc<Exit>,
     src: SocketAddr,
     dst: SocketAddr,
-    mut flow: mpsc::Receiver<Vec<u8>>,
     out: mpsc::Sender<Datagram>,
     meter: flows::Meter,
-) -> io::Result<()> {
+) -> (
+    DatagramTx,
+    impl std::future::Future<Output = io::Result<()>>,
+) {
     let (tx, rx) = mpsc::channel(32);
-    let (back, mut replies) = mpsc::channel(32);
-    let worker = exit.udp(dst, rx, back, &meter);
-    tokio::pin!(worker);
-    loop {
-        tokio::select! {
-            r=&mut worker=>return r,
-            data=flow.recv()=>if let Some(b)=data{let n=b.len(); if tx.try_send(b).is_ok(){meter.count(n,0);}}else{return Ok(())},
-            data=replies.recv()=>if let Some(b)=data{let n=b.len(); if out.try_send((b,dst,src)).is_ok(){meter.count(0,n);}}else{return Ok(())},
-            _=tokio::time::sleep(Duration::from_secs(60))=>return Ok(())
+    let meter = Arc::new(meter);
+    let last = Arc::new(std::sync::Mutex::new(tokio::time::Instant::now()));
+    let sender = DatagramTx {
+        tx,
+        meter: meter.clone(),
+        last: last.clone(),
+    };
+    (sender, async move {
+        let (back, mut replies) = mpsc::channel(32);
+        let worker = exit.udp(dst, rx, back, &meter);
+        let idle = Duration::from_secs(60);
+        let timer = tokio::time::sleep(idle);
+        tokio::pin!(worker, timer);
+        loop {
+            tokio::select! {
+                r=&mut worker=>return r,
+                data=replies.recv()=>if let Some(b)=data{
+                    let n=b.len();
+                    if out.try_send((b,dst,src)).is_ok(){
+                        meter.count(0,n);
+                    }else{
+                        exit.plane.udp_full.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+                    }
+                    *last.lock().unwrap()=tokio::time::Instant::now();
+                }else{return Ok(())},
+                _=&mut timer=>{
+                    let deadline=*last.lock().unwrap()+idle;
+                    if deadline<=tokio::time::Instant::now(){return Ok(())}
+                    timer.as_mut().reset(deadline);
+                }
+            }
         }
-    }
+    })
 }
 fn public(ip: IpAddr) -> bool {
     !ip.is_multicast()
@@ -186,31 +229,26 @@ async fn forward(
 ) -> io::Result<()> {
     use std::sync::atomic::Ordering::Relaxed;
     let plane = &*exit.plane;
-    let (stack, runner, udp, tcp) = netstack_smoltcp::StackBuilder::default()
-        .enable_tcp(true)
+    let (stack, _, udp, _) = netstack_smoltcp::StackBuilder::default()
         .enable_udp(true)
-        // The stack terminates TCP on the local adapter. Its send and receive
-        // windows are each allocated twice (socket and application ring).
-        // Keep the local leg bounded independently of the remote transport.
-        .tcp_recv_buffer_size(64 * 1024)
-        .tcp_send_buffer_size(64 * 1024)
         .mtu(MTU as usize)
         .build()?;
     let (mut feed, frames) = stack.split();
-    // Keep the TCP engine independently runnable when the adapter or
-    // protocol dispatch is busy. Dropping the set aborts it on reconnect.
-    let mut engine = JoinSet::new();
-    engine.spawn(runner.unwrap());
-    let mut tcp = tcp.unwrap();
+    let (output, mut tcp_frames) = mpsc::channel(1024);
+    let frames = stream::select(
+        frames,
+        stream::poll_fn(|cx| tcp_frames.poll_recv(cx)).map(Ok),
+    );
     let (mut udp_rx, udp_tx) = udp.unwrap().split();
     let (out, mut incoming) = mpsc::channel(256);
-    let mut streams = JoinSet::new();
+
     let mut datagrams = JoinSet::new();
-    let mut flows = HashMap::<(SocketAddr, SocketAddr), mpsc::Sender<Vec<u8>>>::new();
+    let mut flows = HashMap::<(SocketAddr, SocketAddr), DatagramTx>::new();
     // Never await a channel write inside the dispatch branches. The same
     // task drives the consumers that free its capacity. Keep each pump pinned
     // so other ready branches cannot cancel an in-flight frame.
     let ingress = async {
+        let mut streams = local_tcp::Pool::default();
         let mut frame = vec![0; 65536];
         loop {
             let n = dev.read(&mut frame).await?;
@@ -223,6 +261,10 @@ async fn forward(
                     slot.send(packet.to_vec());
                 } else {
                     plane.private_full.fetch_add(1, Relaxed);
+                }
+            } else if let Some((src, dst, syn)) = bifrost_proxy::vpn_egress::client_tuple(packet) {
+                if public(dst.ip()) {
+                    streams.forward((src, dst), syn, packet, &exit, &output);
                 }
             } else if matches!(packet[0] >> 4, 4 | 6) {
                 feed.send(packet.to_vec()).await?;
@@ -243,33 +285,22 @@ async fn forward(
     let mut clean = tokio::time::interval(Duration::from_secs(5));
     loop {
         tokio::select! {
-            Some(r)=engine.join_next()=>return r?,
             r=&mut ingress=>return r,
             r=&mut egress=>return r,
             r=&mut replies=>return r,
-            Some((io,src,dst))=tcp.next()=>{
-                if !public(dst.ip()){continue}
-                if streams.len()<1024{
-                    plane.tcp_admitted.fetch_add(1,Relaxed);
-                    let exit=exit.clone();
-                    let meter=flows::Meter::start(src,dst,"TCP",exit.protocol);
-                    streams.spawn(async move{exit.tcp(local_tcp::LocalTcp(io),dst,&meter).await});
-                }else{plane.flow_limit.fetch_add(1,Relaxed);}
-            }
             Some((data,src,dst))=udp_rx.next()=>{
                 if !public(dst.ip()){continue}
                 let key=(src,dst);
-                if flows.get(&key).is_none_or(|tx|tx.is_closed()) {
+                if flows.get(&key).is_none_or(|tx|tx.tx.is_closed()) {
                     if datagrams.len()>=1024||flows.len()>=2048{plane.flow_limit.fetch_add(1,Relaxed);continue}
-                    let (tx,rx)=mpsc::channel(32);
                     let meter=flows::Meter::start(src,dst,"UDP",exit.protocol);
-                    datagrams.spawn(relay(exit.clone(),src,dst,rx,out.clone(),meter));
+                    let (tx,worker)=relay(exit.clone(),src,dst,out.clone(),meter);
+                    datagrams.spawn(worker);
                     flows.insert(key,tx);
                 }
-                if flows[&key].try_send(data).is_err(){plane.udp_full.fetch_add(1,Relaxed);}
+                if !flows[&key].queue(data){plane.udp_full.fetch_add(1,Relaxed);}
             }
-            _=clean.tick()=>flows.retain(|_,tx| !tx.is_closed()),
-            Some(result)=streams.join_next()=>if !matches!(result,Ok(Ok(()))){plane.relay_errors.fetch_add(1,Relaxed);},
+            _=clean.tick()=>flows.retain(|_,tx| !tx.tx.is_closed()),
             Some(result)=datagrams.join_next()=>if !matches!(result,Ok(Ok(()))){plane.relay_errors.fetch_add(1,Relaxed);}
         }
     }

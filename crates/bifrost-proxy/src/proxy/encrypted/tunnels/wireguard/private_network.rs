@@ -14,6 +14,7 @@ mod ha_config;
 #[cfg(target_os = "linux")]
 mod ha_runtime;
 mod reject_rst;
+pub(crate) mod scheduler;
 mod slot;
 use bifrost_admin::policy::{
     devices::{
@@ -241,7 +242,7 @@ fn checksum(bytes: &[u8]) -> u16 {
 struct Online {
     generation: u64,
     account: Arc<Account>,
-    sender: mpsc::Sender<Forwarded>,
+    sender: scheduler::Sender,
 }
 
 #[cfg(target_os = "linux")]
@@ -672,7 +673,7 @@ impl Network {
     pub(crate) fn register(
         self: &Arc<Self>,
         account: &Account,
-    ) -> Option<(Registration, mpsc::Receiver<Forwarded>)> {
+    ) -> Option<(Registration, scheduler::Receiver)> {
         let ip = managed(account.address?)?;
         if account.is_revoked() {
             return None;
@@ -691,7 +692,7 @@ impl Network {
         }
         state.next = state.next.checked_add(1)?;
         let generation = state.next;
-        let (sender, receiver) = mpsc::channel(QUEUE);
+        let (sender, receiver) = scheduler::channel(account.wireguard_plane().clone());
         state.online.insert(
             ip,
             Online {
@@ -1176,35 +1177,79 @@ impl Network {
         if existing_reverse && parsed.syn && !permitted {
             return reject();
         }
+        // Reusing a local port can produce the same tuple within the FIN
+        // grace period. Treat the authorized SYN as a fresh admission. Keep
+        // the old mapping intact until the replacement has actually queued.
+        let reopen = parsed.syn && existing_forward && state.flows[&t].fin != 0;
+        if reopen && !permitted {
+            return reject();
+        }
         let mut retire = None;
-        if !existing_forward && !existing_reverse {
+        if (!existing_forward || reopen) && !existing_reverse {
             state.flows.retain(|key, flow| {
                 flow.policy_revision == policy.revision
                     && flow.live(*key, now)
                     && self.valid_ha(&flow.ha)
             });
-            let peer_full = state
-                .flows
-                .values()
-                .filter(|flow| flow.from == from_generation)
-                .count()
-                >= MAX_FLOWS_PER_PEER;
-            if peer_full || state.flows.len() >= MAX_FLOWS {
-                // Keep both-FIN entries for late ACKs when space permits. A
-                // full peer must free its own slot even at the global limit.
-                let Some((&key, _)) = state
-                    .flows
-                    .iter()
-                    .filter(|(_, f)| f.fin == 3 && (!peer_full || f.from == from_generation))
-                    .min_by_key(|(_, f)| f.last)
-                else {
-                    source
-                        .wireguard_plane()
+            if state.flows.len() >= MAX_FLOWS_PER_PEER {
+                let mut active = 0;
+                let mut pending = 0;
+                let mut closed = None;
+                let mut own_closed = None;
+                for (key, flow) in &state.flows {
+                    if reopen && *key == t {
+                        continue;
+                    }
+                    if flow.fin == 3 && closed.is_none_or(|(_, at)| flow.last < at) {
+                        closed = Some((*key, flow.last));
+                    }
+                    if flow.from != from_generation {
+                        continue;
+                    }
+                    if flow.fin == 3 && own_closed.is_none_or(|(_, at)| flow.last < at) {
+                        own_closed = Some((*key, flow.last));
+                    }
+                    if key.proto == 6 && flow.seen_reply {
+                        active += 1;
+                    } else {
+                        pending += 1;
+                    }
+                }
+                let stats = source.wireguard_plane();
+                let own = active + pending;
+                // Borrow unused capacity only for peers with confirmed TCP.
+                // Keep one quarter of the global table for other devices.
+                // Reclaim a both-FIN slot only after a successful enqueue.
+                let full = if reopen {
+                    false
+                } else if own >= MAX_FLOWS_PER_PEER {
+                    retire = own_closed.map(|(k, _)| k);
+                    own >= MAX_FLOWS / 4 + MAX_FLOWS_PER_PEER
+                        || state.flows.len() >= MAX_FLOWS * 3 / 4
+                } else if state.flows.len() >= MAX_FLOWS {
+                    retire = closed.map(|(k, _)| k);
+                    true
+                } else {
+                    false
+                };
+                // UDP, ICMP and outstanding opens still share the original
+                // allowance, even if there is a closed TCP slot to recycle.
+                // A burst can hit either limit. A reset at the confirmed
+                // limit would permanently fail otherwise retryable opens.
+                if pending >= MAX_FLOWS_PER_PEER || (full && retire.is_none()) {
+                    if parsed.syn && active > 0 {
+                        // Leave retry to TCP. No mapping or reverse permission
+                        // is created for a deferred SYN.
+                        stats
+                            .syn_backpressure
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        return ConsumeOutcome::Consumed;
+                    }
+                    stats
                         .peer_limit
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     return reject();
-                };
-                retire = Some(key);
+                }
             }
         }
         if source.is_revoked() {
@@ -1246,14 +1291,7 @@ impl Network {
             if source.is_revoked() {
                 return false;
             }
-            if sender.try_send(output).is_err() {
-                source
-                    .wireguard_plane()
-                    .queue_full
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return false;
-            }
-            true
+            sender.enqueue(t, output).is_ok()
         };
         #[cfg(target_os = "linux")]
         let queued = if let Some(runtime) = &self.ha {
@@ -1272,7 +1310,7 @@ impl Network {
             let key = if existing_reverse { t.reverse() } else { t };
             if parsed.rst || reply {
                 state.flows.remove(&key);
-            } else if existing_forward || existing_reverse {
+            } else if (existing_forward && !reopen) || existing_reverse {
                 if let Some(flow) = state.flows.get_mut(&key) {
                     flow.last = now;
                     if existing_reverse {

@@ -119,7 +119,6 @@ async fn stream_and_datagram_use_pinned_loopback() {
     .unwrap();
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let dst = socket.local_addr().unwrap();
-    let (tx, rx) = mpsc::channel(1);
     let (send, mut replies) = mpsc::channel(1);
     drop(meter);
     let row = log.snapshot().pop().unwrap();
@@ -127,17 +126,11 @@ async fn stream_and_datagram_use_pinned_loopback() {
         (row.route.as_str(), row.up, row.down, row.open),
         ("Direct", 3, 5, false)
     );
-    let relay = tokio::spawn(relay(
-        exit,
-        addr,
-        dst,
-        rx,
-        send,
-        log.begin(addr, dst, "UDP", "trojan"),
-    ));
+    let (tx, worker) = relay(exit, addr, dst, send, log.begin(addr, dst, "UDP", "trojan"));
+    let relay = tokio::spawn(worker);
     timeout(Duration::from_secs(5), async {
         for data in [b"one", b"two"] {
-            tx.send(data.to_vec()).await.unwrap();
+            assert!(tx.queue(data.to_vec()));
             let mut bytes = [0; 16];
             let (n, src) = socket.recv_from(&mut bytes).await.unwrap();
             assert_eq!(&bytes[..n], data);
@@ -395,12 +388,12 @@ async fn encrypted_flow_accounting() {
         drop(flow);
         let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let target = sock.local_addr().unwrap();
-        let (tx, rx) = mpsc::channel(1);
         let (send, mut replies) = mpsc::channel(1);
         let flow = flows::Meter::start(src, target, "UDP", exit.protocol);
-        let worker = tokio::spawn(relay(exit, src, target, rx, send, flow));
+        let (tx, worker) = relay(exit, src, target, send, flow);
+        let worker = tokio::spawn(worker);
         for i in [1, 2] {
-            tx.send(vec![i; 37]).await.unwrap();
+            assert!(tx.queue(vec![i; 37]));
             let mut buf = [0; 128];
             let (n, peer) = sock.recv_from(&mut buf).await.unwrap();
             assert_eq!(&buf[..n], &[i; 37]);
@@ -469,4 +462,76 @@ async fn blocked_tun_write_does_not_stall_ingress() {
     .await
     .expect("blocked output stalled the adapter reader or shutdown");
     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+}
+
+#[tokio::test]
+async fn udp_pressure_is_bounded_and_isolated() {
+    let exit = Arc::new(fixture("profile", fake()).await);
+    let src = "198.18.0.1:45678".parse().unwrap();
+    let dst = "192.0.2.1:53".parse().unwrap();
+    let (out, mut replies) = mpsc::channel(1);
+    let log = flows::Journal::default();
+    let (sender, worker) = relay(
+        exit.clone(),
+        src,
+        dst,
+        out,
+        log.begin(src, dst, "UDP", "test"),
+    );
+    let query = question();
+    for _ in 0..32 {
+        assert!(sender.queue(query.clone()));
+    }
+    assert!(!sender.queue(vec![0; 128]));
+    let task = tokio::spawn(worker);
+    let drops = &exit.plane.udp_full;
+    timeout(Duration::from_secs(3), async {
+        while drops.load(std::sync::atomic::Ordering::Relaxed) != 31 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let (response, _, _) = replies.try_recv().unwrap();
+    let row = log.snapshot().pop().unwrap();
+    assert_eq!(row.up, 32 * query.len() as u64);
+    assert_eq!(row.down, response.len() as u64);
+    drop(sender);
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn tcp_syn_retries_and_full_queues_do_not_allocate_more_stacks() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let exit = Arc::new(fixture("profile", fake()).await);
+    let mut pool = local_tcp::Pool::default();
+    let (out, _rx) = mpsc::channel(1);
+    let key = (
+        "198.18.0.1:3000".parse().unwrap(),
+        "192.0.2.1:53".parse().unwrap(),
+    );
+    let mut syn = Vec::new();
+    PacketBuilder::ipv4([198, 18, 0, 1], [192, 0, 2, 1], 64)
+        .tcp(3000, 53, 100, 4096)
+        .syn()
+        .write(&mut syn, &[])
+        .unwrap();
+    // No await on the current-thread executor until the queues fill.
+    pool.forward(key, false, &[], &exit, &out);
+    assert_eq!(exit.plane.tcp_admitted.load(Relaxed), 0);
+    for _ in 0..2 {
+        pool.forward(key, true, &syn, &exit, &out);
+    }
+    assert_eq!(exit.plane.tcp_admitted.load(Relaxed), 1);
+    for _ in 0..64 {
+        pool.forward(key, false, &[], &exit, &out);
+    }
+    assert_eq!(exit.plane.tcp_full.load(Relaxed), 1);
+    for port in 3001..=4024 {
+        let mut src = key.0;
+        src.set_port(port);
+        pool.forward((src, key.1), true, &syn, &exit, &out);
+    }
+    assert_eq!(exit.plane.tcp_admitted.load(Relaxed), 1024);
+    assert_eq!(exit.plane.flow_limit.load(Relaxed), 1);
 }

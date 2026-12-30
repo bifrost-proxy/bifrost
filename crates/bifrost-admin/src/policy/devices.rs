@@ -31,6 +31,11 @@ pub struct WireguardPlane {
     pub ingress_full: AtomicU64,
     pub peer_limit: AtomicU64,
     pub queue_full: AtomicU64,
+    pub queue_peak: AtomicU64,
+    pub bytes_peak: AtomicU64,
+    pub max_delay_us: AtomicU64,
+    pub delay_drops: AtomicU64,
+    pub syn_backpressure: AtomicU64,
     pub socket_errors: AtomicU64,
 }
 

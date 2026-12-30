@@ -19,6 +19,7 @@ pub(crate) struct Plane {
     pub tcp_admitted: AtomicU64,
     pub flow_limit: AtomicU64,
     pub relay_errors: AtomicU64,
+    pub tcp_full: AtomicU64,
     pub udp_full: AtomicU64,
     pub private_full: AtomicU64,
     pub tun_packets: AtomicU64,

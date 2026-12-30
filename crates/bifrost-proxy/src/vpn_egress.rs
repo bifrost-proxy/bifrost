@@ -1,5 +1,6 @@
 //! Adapter from native VPN flows to the existing encrypted client implementations.
 pub use crate::proxy::encrypted::sniff::tcp_hint;
+pub use crate::proxy::encrypted::tunnels::wireguard::tcp::{client_flow, client_tuple};
 use crate::proxy::encrypted::{ss, trojan, tunnels::quic_client as quic, Downstream, UdpFlow};
 use rustls::pki_types::{pem::PemObject, CertificateDer, ServerName};
 use std::{io, net::SocketAddr, sync::Arc};
@@ -40,6 +41,7 @@ pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<S: AsyncRead + AsyncWrite + Unpin + Send> Stream for S {}
 pub type Connection = Box<dyn Stream>;
 pub struct Client {
+    ss_sessions: Arc<tokio::sync::Semaphore>,
     server: SocketAddr,
     password: String,
     transport: Transport,
@@ -57,6 +59,7 @@ impl Client {
         uplink: Uplink,
     ) -> Self {
         Self {
+            ss_sessions: Arc::new(tokio::sync::Semaphore::new(ss::CLIENT_TCP_SLOTS)),
             server,
             name,
             password,
@@ -140,9 +143,20 @@ impl Client {
                 trojan::handshake(&mut s, &self.password, host, port, false).await?;
                 Ok(Box::new(s))
             }
-            Transport::Shadowsocks { method } => Ok(Box::new(
-                ss::client(self.dial().await?, method, &self.password, host, port).await?,
-            )),
+            Transport::Shadowsocks { method } => {
+                // Wait before opening the socket. Never replay an encrypted
+                // request after an error. Dropping the stream frees the slot.
+                let slot = timeout(
+                    Duration::from_secs(10),
+                    self.ss_sessions.clone().acquire_owned(),
+                )
+                .await?
+                .map_err(io::Error::other)?;
+                let mut stream =
+                    ss::client(self.dial().await?, method, &self.password, host, port).await?;
+                stream.session = Some(slot);
+                Ok(Box::new(stream))
+            }
             _ => Ok(Box::new(
                 UPLINK
                     .scope(self.uplink, quic::open_tcp(&self.quic(), host, port, None))
@@ -217,3 +231,50 @@ impl Client {
 
 pub use bifrost_admin::policy::profile_sync;
 pub mod sync_packet;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn shadowsocks_waits_before_dial_and_releases_on_drop_or_failure() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = Client::new(
+            listener.local_addr().unwrap(),
+            String::new(),
+            "fixture".into(),
+            None,
+            Transport::Shadowsocks {
+                method: "aes-128-gcm".into(),
+            },
+            Uplink {
+                index: 0,
+                bind: |_, _| Ok(()),
+                tcp: |_, _, _| Ok(()),
+            },
+        );
+        let slots = client.ss_sessions.clone();
+        let all = slots
+            .clone()
+            .acquire_many_owned(ss::CLIENT_TCP_SLOTS as u32)
+            .await
+            .unwrap();
+        {
+            let opening = client.tcp("192.0.2.1", 443);
+            tokio::pin!(opening);
+            assert!(futures_util::poll!(&mut opening).is_pending());
+            let accept = listener.accept();
+            tokio::pin!(accept);
+            assert!(futures_util::poll!(&mut accept).is_pending());
+            drop(all);
+            let stream = opening.await.unwrap();
+            let (_peer, _) = accept.await.unwrap();
+            assert_eq!(slots.available_permits(), ss::CLIENT_TCP_SLOTS - 1);
+            drop(stream);
+        }
+        assert_eq!(slots.available_permits(), ss::CLIENT_TCP_SLOTS);
+        client.uplink.tcp = |_, _, _| Err(io::ErrorKind::PermissionDenied.into());
+        assert!(client.tcp("192.0.2.1", 443).await.is_err());
+        assert_eq!(slots.available_permits(), ss::CLIENT_TCP_SLOTS);
+    }
+}

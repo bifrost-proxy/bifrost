@@ -11,7 +11,7 @@ use netstack_smoltcp::StackBuilder;
 pub(crate) mod bridge;
 mod bridge_transport;
 pub(crate) mod private_network;
-mod tcp;
+pub(crate) mod tcp;
 use shadowsocks::relay::socks5::Address;
 use std::{
     io,
@@ -34,7 +34,7 @@ use tokio::{
 // then keeps poll_shutdown pending through FIN and TIME_WAIT. Once the
 // close is queued the stack owns delivery. Do not tie up a relay permit
 // for the lifetime of a closed TCP tuple.
-struct InnerTcp<T>(T);
+pub struct InnerTcp<T>(T);
 impl<T: AsyncRead + Unpin> AsyncRead for InnerTcp<T> {
     fn poll_read(
         mut self: Pin<&mut Self>,
@@ -716,7 +716,7 @@ impl Peer {
         mut stack: impl futures_util::Stream<Item = io::Result<Vec<u8>>> + Unpin,
         tx: mpsc::Sender<Vec<u8>>,
         mut input: mpsc::Receiver<PacketBytes>,
-        mut private_input: Option<mpsc::Receiver<private_network::Forwarded>>,
+        mut private_input: Option<private_network::scheduler::Receiver>,
         policies: Arc<bifrost_admin::policy::Center>,
     ) -> io::Result<()> {
         let mut peer = None;

@@ -5,7 +5,7 @@ use super::*;
 use netstack_smoltcp::smoltcp::wire::{
     IpProtocol, IpVersion, Ipv4Packet, Ipv6Packet, TcpPacket, TcpSeqNumber,
 };
-use std::collections::HashMap;
+use std::{collections::HashMap, future::Future};
 use tokio::time::timeout;
 
 // A full 192 KiB window sent at once can overflow the receiving UDP queue.
@@ -139,16 +139,47 @@ impl Progress {
         }
     }
 }
+pub fn client_tuple(packet: &[u8]) -> Option<(SocketAddr, SocketAddr, bool)> {
+    let h = header(packet)?;
+    Some((h.tuple.0, h.tuple.1, h.syn))
+}
+
+/// Each local TCP connection owns its smoltcp socket set through the last
+/// FIN acknowledgement. A recycled tuple cannot land in an old TIME_WAIT.
+pub async fn client_flow<F: Future<Output = io::Result<()>>>(
+    input: mpsc::Receiver<Vec<u8>>,
+    output: Packets,
+    mtu: u16,
+    relay: impl FnOnce(InnerTcp<netstack_smoltcp::TcpStream>) -> F,
+) -> io::Result<()> {
+    pump(input, output, mtu, false, |io, _, _| relay(io)).await
+}
+
 async fn serve(
-    mut input: mpsc::Receiver<Vec<u8>>,
+    input: mpsc::Receiver<Vec<u8>>,
     output: Packets,
     mut session: Session,
 ) -> io::Result<()> {
+    pump(input, output, 1280, true, move |io, src, dst| async move {
+        session.set_source(src);
+        session.tcp(io, Address::SocketAddress(dst), false).await
+    })
+    .await
+}
+
+async fn pump<F: Future<Output = io::Result<()>>>(
+    mut input: mpsc::Receiver<Vec<u8>>,
+    output: Packets,
+    mtu: u16,
+    wireguard: bool,
+    connect: impl FnOnce(InnerTcp<netstack_smoltcp::TcpStream>, SocketAddr, SocketAddr) -> F,
+) -> io::Result<()> {
+    let burst = if wireguard { BURST_BYTES } else { usize::MAX };
     let (stack, runner, _, tcp) = StackBuilder::default()
         .enable_tcp(true)
-        .mtu(1280)
-        .tcp_recv_buffer_size(128 * 1024)
-        .tcp_send_buffer_size(192 * 1024)
+        .mtu(mtu.into())
+        .tcp_recv_buffer_size(if wireguard { 128 * 1024 } else { 32 * 1024 })
+        .tcp_send_buffer_size(if wireguard { 192 * 1024 } else { 32 * 1024 })
         .build()?;
     let (mut writer, mut reader) = stack.split();
     let mut tcp = tcp.ok_or_else(invalid)?;
@@ -156,10 +187,7 @@ async fn serve(
         let (io, src, dst) = timeout(Duration::from_secs(10), tcp.next())
             .await?
             .ok_or_else(invalid)?;
-        session.set_source(src);
-        session
-            .tcp(InnerTcp(io), Address::SocketAddress(dst), false)
-            .await
+        connect(InnerTcp(io), src, dst).await
     };
     tokio::pin!(relay);
     let runner = runner.ok_or_else(invalid)?;
@@ -181,13 +209,18 @@ async fn serve(
             packet = input.recv() => {
                 let Some(packet) = packet else { return Ok(()) };
                 progress.observe(0, &packet);
-                writer.send(packet).await?;
+                // The runner consumes this bounded channel. Keep it polled
+                // while waiting for channel space, even on a burst of ACKs.
+                tokio::select! {
+                    r = &mut runner => return r,
+                    r = writer.send(packet) => r?,
+                }
             }
-            _ = &mut pause, if progress.burst >= BURST_BYTES => progress.burst = 0,
-            Some(frame) = reader.next(), if progress.burst < BURST_BYTES => {
+            _ = &mut pause, if progress.burst >= burst => progress.burst = 0,
+            Some(frame) = reader.next(), if progress.burst < burst => {
                 let packet = frame?;
                 progress.observe(1, &packet);
-                if progress.burst >= BURST_BYTES {
+                if progress.burst >= burst {
                     // A positive deadline lets Tokio advance to its next timer tick.
                     pause.as_mut().reset(tokio::time::Instant::now() + Duration::from_micros(1));
                 }
