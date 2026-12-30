@@ -205,6 +205,8 @@ pub struct QuicMetricSample {
     pub active_udp_flows: u32,
     /// Cumulative application UDP queue overflows.
     pub udp_queue_overflows: u64,
+    pub udp_reclaims: u64,
+    pub udp_capacity_drops: u64,
     /// Cumulative application datagram drops (separate from QUIC sender loss).
     pub datagram_drops: u64,
     /// Flow-control `DATA_BLOCKED` + `STREAM_DATA_BLOCKED` frames sent by local endpoint.
@@ -247,6 +249,8 @@ pub struct QuicConnectionSummary {
     pub reused_streams: u64,
     pub active_udp_flows: u32,
     pub udp_queue_overflows: u64,
+    pub udp_reclaims: u64,
+    pub udp_capacity_drops: u64,
     pub datagram_drops: u64,
     pub latest: Option<QuicMetricSample>,
 }
@@ -358,6 +362,8 @@ struct ConnectionRecord {
     local_rx_payload_bytes: AtomicU64,
     local_tx_payload_bytes: AtomicU64,
     udp_queue_overflows: AtomicU64,
+    udp_reclaims: AtomicU64,
+    udp_capacity_drops: AtomicU64,
     datagram_drops: AtomicU64,
     sampling: Mutex<SamplingBuffer>,
 }
@@ -540,6 +546,8 @@ impl ConnectionRecord {
             active_streams: self.active_streams.load(Ordering::Relaxed),
             active_udp_flows: self.active_udp_flows.load(Ordering::Relaxed),
             udp_queue_overflows: self.udp_queue_overflows.load(Ordering::Relaxed),
+            udp_reclaims: self.udp_reclaims.load(Ordering::Relaxed),
+            udp_capacity_drops: self.udp_capacity_drops.load(Ordering::Relaxed),
             datagram_drops: self.datagram_drops.load(Ordering::Relaxed),
             tx_data_blocked_frames: snapshot.tx_data_blocked_frames,
             rx_data_blocked_frames: snapshot.rx_data_blocked_frames,
@@ -584,6 +592,8 @@ impl ConnectionRecord {
             s.active_streams = self.active_streams.load(Ordering::Relaxed);
             s.active_udp_flows = self.active_udp_flows.load(Ordering::Relaxed);
             s.udp_queue_overflows = self.udp_queue_overflows.load(Ordering::Relaxed);
+            s.udp_reclaims = self.udp_reclaims.load(Ordering::Relaxed);
+            s.udp_capacity_drops = self.udp_capacity_drops.load(Ordering::Relaxed);
             s.datagram_drops = self.datagram_drops.load(Ordering::Relaxed);
             s.direction.local_rx_payload_bytes = live_rx;
             s.direction.local_tx_payload_bytes = live_tx;
@@ -621,6 +631,8 @@ impl ConnectionRecord {
             reused_streams: total.saturating_sub(1),
             active_udp_flows: self.active_udp_flows.load(Ordering::Relaxed),
             udp_queue_overflows: self.udp_queue_overflows.load(Ordering::Relaxed),
+            udp_reclaims: self.udp_reclaims.load(Ordering::Relaxed),
+            udp_capacity_drops: self.udp_capacity_drops.load(Ordering::Relaxed),
             datagram_drops: self.datagram_drops.load(Ordering::Relaxed),
             latest,
         }
@@ -723,6 +735,16 @@ impl QuicConnectionHandle {
     #[inline]
     pub fn set_active_udp_flows(&self, count: u32) {
         self.record.active_udp_flows.store(count, Ordering::Relaxed);
+    }
+
+    pub fn record_udp_reclaim(&self) {
+        self.record.udp_reclaims.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_udp_capacity_drop(&self) {
+        self.record
+            .udp_capacity_drops
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline]
@@ -862,6 +884,8 @@ impl QuicMetricsRegistry {
             local_rx_payload_bytes: AtomicU64::new(0),
             local_tx_payload_bytes: AtomicU64::new(0),
             udp_queue_overflows: AtomicU64::new(0),
+            udp_reclaims: AtomicU64::new(0),
+            udp_capacity_drops: AtomicU64::new(0),
             datagram_drops: AtomicU64::new(0),
             sampling: Mutex::new(SamplingBuffer::new()),
         });

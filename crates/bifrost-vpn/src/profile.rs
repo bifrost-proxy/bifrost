@@ -50,6 +50,8 @@ pub(crate) struct Profile {
     pub channel: Option<crate::internet::sync::Pipe>,
     pub sync_status: crate::internet::sync::Status,
     pub keepalive: Option<u16>,
+    pub mtu: u16,
+    pub preshared: Option<[u8; 32]>,
     pub plan: std::sync::Arc<policy::Plan>,
     pub ip: Ipv4Addr,
     pub host: String,
@@ -61,6 +63,7 @@ pub(crate) struct Profile {
         boringtun::x25519::PublicKey,
     )>,
     pub detour: bool,
+    pub detour_index: Option<usize>,
 }
 
 fn key(s: &str) -> io::Result<[u8; 32]> {
@@ -86,7 +89,7 @@ fn field<'a>(bytes: &mut &'a [u8]) -> io::Result<&'a [u8]> {
     Err(bad())
 }
 fn bad() -> io::Error {
-    invalid("Expected sing-box JSON or BPF with a managed WireGuard endpoint or one verified encrypted outbound")
+    invalid("Expected sing-box JSON or BPF with a managed WireGuard endpoint or verified encrypted outbounds")
 }
 
 pub fn decode(bytes: &[u8]) -> io::Result<serde_json::Value> {
@@ -110,29 +113,39 @@ pub fn decode(bytes: &[u8]) -> io::Result<serde_json::Value> {
 }
 pub fn parse(bytes: &[u8]) -> io::Result<Profile> {
     let value = decode(bytes)?;
-    let plan = std::sync::Arc::new(policy::Plan::parse(&value)?);
+    let mut plan = policy::Plan::parse(&value)?;
+    let explicit = value["outbounds"].is_array();
     let config: Envelope = serde_json::from_value(value).map_err(|_| bad())?;
-    let proxy = crate::gateway::Gateway::extract(&config.outbounds);
-    if proxy.is_none() && config.outbounds.iter().any(|o| o["type"] != "direct") {
-        return Err(invalid(
-            "Unsupported outbound, transport, TLS or plugin settings",
-        ));
-    }
+    plan.paths = paths::Graph::parse(&config.outbounds)?;
+    let proxy = plan.paths.primary(plan.default_index());
+    let plan = std::sync::Arc::new(plan);
     if config.endpoints.is_empty() {
-        let gateway = proxy.ok_or_else(bad)?;
+        if proxy.is_none()
+            && (!explicit
+                || !config.outbounds.iter().all(|o| o["type"] == "direct")
+                || !plan.local_only())
+        {
+            return Err(bad());
+        }
         return Ok(Profile {
             private_ready: Default::default(),
             channel: None,
             sync_status: Default::default(),
             keepalive: None,
+            mtu: MTU,
+            preshared: None,
+            ip: plan
+                .adapters
+                .first()
+                .map_or(Ipv4Addr::new(198, 18, 0, 1), |a| a.v4.addr()),
             plan,
-            ip: Ipv4Addr::new(198, 18, 0, 1),
-            host: gateway.host.clone(),
+            host: proxy.as_ref().map(|g| g.host.clone()).unwrap_or_default(),
             port: 0,
-            gateway: Some(gateway),
+            gateway: proxy,
             uplink: None,
             keys: None,
             detour: false,
+            detour_index: None,
         });
     }
     let [ep]: [Endpoint; 1] = config.endpoints.try_into().map_err(|_| bad())?;
@@ -140,14 +153,15 @@ pub fn parse(bytes: &[u8]) -> io::Result<Profile> {
         return Err(bad());
     }
     let detour = ep.detour.is_some();
-    if detour
-        && proxy
-            .as_ref()
-            .is_none_or(|g| Some(&g.tag) != ep.detour.as_ref())
-    {
-        return Err(invalid(
-            "WireGuard detour must reference a single encrypted outbound",
-        ));
+    let detour_index = ep
+        .detour
+        .as_deref()
+        .map(|tag| plan.paths.index(tag))
+        .transpose()?;
+    if let Some(i) = detour_index {
+        if plan.paths.route(i)?.path.is_empty() {
+            return Err(invalid("WireGuard requires an encrypted detour"));
+        }
     }
     let [address]: [String; 1] = ep.address.try_into().map_err(|_| bad())?;
     let ip = address
@@ -155,13 +169,13 @@ pub fn parse(bytes: &[u8]) -> io::Result<Profile> {
         .and_then(|ip| ip.parse().ok())
         .filter(|ip| device(*ip))
         .ok_or_else(bad)?;
-    if ep.mtu.is_some_and(|m| m != 1280) {
-        return Err(invalid("Managed WireGuard requires MTU 1280"));
+    let mtu = ep.mtu.unwrap_or(MTU);
+    if !(MTU..=1420).contains(&mtu) {
+        return Err(invalid("WireGuard MTU must be between 1280 and 1420"));
     }
     let [peer]: [Peer; 1] = ep.peers.try_into().map_err(|_| bad())?;
     if peer.port == 0
         || peer.allowed_ips != ["10.77.0.0/24"]
-        || peer.pre_shared_key.is_some()
         || !valid_host(&peer.address)
         || (detour && peer.address != "127.0.0.1")
     {
@@ -171,6 +185,8 @@ pub fn parse(bytes: &[u8]) -> io::Result<Profile> {
         private_ready: Default::default(),
         channel: None,
         sync_status: Default::default(),
+        mtu,
+        preshared: peer.pre_shared_key.as_deref().map(key).transpose()?,
         keepalive: peer
             .persistent_keepalive_interval
             .or(Some(25))
@@ -179,6 +195,7 @@ pub fn parse(bytes: &[u8]) -> io::Result<Profile> {
         ip,
         gateway: proxy,
         detour,
+        detour_index,
         uplink: None,
         host: peer.address,
         port: peer.port,

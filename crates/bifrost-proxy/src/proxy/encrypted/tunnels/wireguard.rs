@@ -766,14 +766,14 @@ impl Peer {
 
 async fn datagrams(udp: netstack_smoltcp::UdpSocket, mut s: Session) -> io::Result<()> {
     let (mut reader, mut writer) = udp.split();
-    let mut flows = Flows::new();
+    let mut flows = Flows::new(false);
     loop {
         tokio::select! {
             Some((data, src, dst)) = reader.next() => {
                 s.set_source(src);
                 flows.forward(&s, src, Address::SocketAddress(dst), data);
             }
-            Some((src, (Address::SocketAddress(dst), data, permit))) = flows.rx.recv() => {
+            Some((src, (Address::SocketAddress(dst), data, permit))) = flows.receive() => {
                 if permit.as_ref().is_some_and(|permit| !permit.permitted()) { continue; }
                 writer.send((data, dst, src)).await?;
             }

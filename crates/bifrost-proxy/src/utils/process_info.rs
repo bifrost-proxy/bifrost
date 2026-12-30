@@ -1576,6 +1576,9 @@ fn failed_socket_pid_map_scan(error: &dyn std::fmt::Display) -> SocketPidMapScan
     }
 }
 
+mod owner;
+pub use owner::flow_process;
+
 pub fn resolve_client_process(peer_addr: &SocketAddr) -> Option<ClientProcess> {
     PROCESS_RESOLVER.resolve(peer_addr)
 }

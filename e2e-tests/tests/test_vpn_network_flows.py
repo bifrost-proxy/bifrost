@@ -19,7 +19,7 @@ BIN = Path(os.environ.get("BIFROST_BIN", ROOT / "target/debug/bifrost")).resolve
 
 
 class Node:
-    def __init__(self, stack, root, label, user, upstream=None):
+    def __init__(self, stack, root, label, user, upstream=None, *, pool=None):
         self.dir = root / label
         self.dir.mkdir()
         self.api_port = free_port()
@@ -31,6 +31,12 @@ class Node:
         if user:
             env.update(BIFROST_TROJAN_LISTEN=f"{HOST}:{self.port}", BIFROST_TROJAN_NAME=HOST,
                        BIFROST_TROJAN_USERS=json.dumps({user: self.secret}))
+        for name, node in (pool or {}).items():
+            prefix = f"BIFROST_PROXY_{name.upper()}_"
+            der = ssl.PEM_cert_to_DER_cert((node.dir / "data/trojan/ca.crt").read_text())
+            env[prefix + "ENDPOINT"] = f"trojan://{HOST}:{node.port}"
+            env[prefix + "PASSWORD"] = node.secret
+            env[prefix + "PIN"] = "ca-sha256=" + hashlib.sha256(der).hexdigest()
         if upstream:
             rules = self.dir / "rules.txt"
             template = ROOT / "e2e-tests/rules/forwarding/encrypted_upstream.txt"

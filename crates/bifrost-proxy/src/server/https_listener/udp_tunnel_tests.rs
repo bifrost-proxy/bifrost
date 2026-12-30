@@ -689,6 +689,7 @@ async fn quic_upstream_hysteria2_and_tuic_tcp_udp_and_negative_cases() {
             uuid: None,
             password: PASSWORD.into(),
             ca_pem: Some(hy_ca.clone()),
+            pins: vec![],
             udp_relay_mode: TuicUdpRelayMode::Native,
             tuning: bifrost_storage::QuicTuning::default(),
         };
@@ -700,6 +701,7 @@ async fn quic_upstream_hysteria2_and_tuic_tcp_udp_and_negative_cases() {
             uuid: Some(uuid::Uuid::parse_str(ID).unwrap()),
             password: PASSWORD.into(),
             ca_pem: Some(tuic_ca.clone()),
+            pins: vec![],
             udp_relay_mode: TuicUdpRelayMode::Native,
             tuning: bifrost_storage::QuicTuning::default(),
         };
@@ -776,6 +778,19 @@ async fn quic_upstream_hysteria2_and_tuic_tcp_udp_and_negative_cases() {
                     task.await.unwrap().unwrap();
                 }
             }
+        }
+
+        // A warm unpinned pool entry must never bypass the next user's pin.
+        for spec in [&hy_spec, &tuic_spec] {
+            let mut warm = quic_client::open_tcp(spec, "127.0.0.1", tcp_port, None)
+                .await
+                .unwrap();
+            warm.shutdown().await.unwrap();
+            let mut pinned = spec.clone();
+            pinned.pins = vec![[7; 32]];
+            assert!(quic_client::open_tcp(&pinned, "127.0.0.1", tcp_port, None)
+                .await
+                .is_err());
         }
 
         // 3. Negative cases: wrong password (HY2 rejected immediately), wrong SNI rejected by TLS,

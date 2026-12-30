@@ -29,15 +29,14 @@ impl ModeConfig<'_> {
         if let Some(old) = current {
             // Never re-resolve a hostname or select the new TUN as the uplink mid-trial.
             p.uplink = old.uplink;
+            if let Some(index) = p.uplink {
+                p.plan.paths.pin(&old.plan.paths, index)?;
+            }
             p.host = old.host.clone();
             p.gateway.as_mut().ok_or_else(bad)?.host =
                 old.gateway.as_ref().ok_or_else(bad)?.host.clone();
         }
-        let mut networks = self.direct.clone();
-        if self.mode == "smart" {
-            networks.extend(&p.plan.exclude)
-        }
-        let split = routes::Split::new(self.mode == "smart", networks)?;
+        let split = routes::Split::new(self.mode == "smart", self.direct.clone())?;
         let exit = Exit::open(&mut p, split, self.mode).await?;
         Ok(Runtime {
             p,
@@ -60,14 +59,19 @@ impl State {
     ) -> io::Result<String> {
         let config = ModeConfig { mode, direct };
         let current = self.start(&config).await?;
-        let dev = tunnel::adapter_for(current.p.ip, current.exit.is_some()).await?;
-        let name = dev.name()?;
-        let _routes = current
-            .exit
-            .as_ref()
-            .map(|_| routes::Routes::install(name.clone()))
-            .transpose()?;
-        self.run(config, current, dir, opts, &dev, &name).await
+        let (devices, _guards, name) = if current.exit.is_some() {
+            open_adapters::<tun_rs::AsyncDevice>(&current.p, routes::change).await?
+        } else {
+            let (dev, name) = tunnel::adapter_for::<tun_rs::AsyncDevice>(
+                current.p.ip,
+                false,
+                None,
+                current.p.mtu,
+            )
+            .await?;
+            (vec![dev], vec![], name)
+        };
+        self.run(config, current, dir, opts, &devices, &name).await
     }
 
     async fn start(&mut self, config: &ModeConfig<'_>) -> io::Result<Runtime> {
@@ -97,7 +101,7 @@ impl State {
         mut current: Runtime,
         dir: &Path,
         opts: &Options,
-        dev: &impl Link,
+        devices: &[impl Link],
         name: &str,
     ) -> io::Result<String> {
         if let Some(g) = self.saved.pending.take() {
@@ -115,20 +119,14 @@ impl State {
                 ref mut private,
             } = current;
             let step = if let Some(exit) = exit {
-                let (tx, rx) = mpsc::channel(256);
-                let link = Private {
-                    dev,
-                    rx: Mutex::new(rx),
-                };
                 tokio::select! {
-                r=control::serve(dir,p,opts,&link,name)=>return r.map(|_|String::new()),
-                r=forward(dev,exit.clone(),tx)=>return r.map(|_|String::new()),
-                r=self.watch(&config,p,Some(exit),Transport::Proxy(&exit.gateway),&mut trial)=>r
+                r=run_public(dir,p,opts,exit,devices,name)=>return r,
+                r=self.watch(&config,p,Some(exit),Transport::Proxy(exit.gateway.as_deref().ok_or_else(bad)?),&mut trial)=>r
                 }
             } else {
                 let pipe = private.take().ok_or_else(bad)?;
                 tokio::select! {
-                r=control::serve(dir,p,opts,dev,name)=>return r.map(|_|String::new()),
+                r=control::serve(dir,p,opts,&devices[0],name)=>return r.map(|_|String::new()),
                 r=self.watch(&config,p,None,Transport::Private(pipe),&mut trial)=>r
                 }
             };
@@ -193,8 +191,20 @@ impl State {
             self.flush(&mut t).await;
         }
         let mut failures = 0u32;
+        let mut ticket = None;
         loop {
             let outcome = self.check(config, p, exit, &mut t).await;
+            // The manifest is authoritative. A manual request wakes this worker
+            // instead of racing it with a second writer or bypassing Off mode.
+            let mut result = if outcome.is_ok() { Ok(()) } else { Err(bad()) };
+            if outcome.is_err() && self.saved.latest.is_none() {
+                if let Some(exit) = exit {
+                    result = refresh(p, exit).await;
+                }
+            }
+            if let Some(id) = ticket.take() {
+                p.plan.updates.finish(id, result, |()| {});
+            }
             let seconds = match outcome {
                 Ok(Some(next)) => return Step::Try(Box::new(next)),
                 Ok(None) => {
@@ -207,9 +217,6 @@ impl State {
                 Err(_) => {
                     if self.saved.latest.is_none() {
                         self.display("legacy");
-                        if let Some(exit) = exit {
-                            let _ = refresh(p, exit).await;
-                        }
                         900
                     } else {
                         failures += 1;
@@ -218,10 +225,19 @@ impl State {
                     }
                 }
             };
-            sleep(Duration::from_secs(u64::from(
+            let delay = Duration::from_secs(u64::from(
                 seconds + rand::random::<u32>() % (seconds / 10 + 1),
-            )))
-            .await;
+            ));
+            if exit.is_some() {
+                if let Ok(id) = timeout(delay, p.plan.updates.next()).await {
+                    ticket = Some(id);
+                } else {
+                    p.plan.updates.request("timer");
+                    ticket = Some(p.plan.updates.next().await);
+                }
+            } else {
+                sleep(delay).await;
+            }
         }
     }
     fn commit(&mut self, candidate: Version) -> io::Result<()> {
@@ -257,7 +273,11 @@ impl State {
             Mode::RulesOnly => {
                 if let Some(exit) = exit {
                     let source = self.assemble(self.saved.active.as_ref(), true)?;
-                    let next = source.plan.load(&exit.gateway).await?;
+                    source.plan.paths.pin(&exit.plan.paths, exit.index)?;
+                    let next = source
+                        .plan
+                        .load(exit.gateway.as_deref().ok_or_else(bad)?)
+                        .await?;
                     self.saved.rules = Some(next.1.clone());
                     *exit.snapshot.write().unwrap() = next;
                 }
@@ -330,7 +350,10 @@ impl State {
     }
 }
 async fn refresh(p: &profile::Profile, exit: &Exit) -> io::Result<()> {
-    let next = p.plan.load(&exit.gateway).await?;
+    let next = p
+        .plan
+        .load(exit.gateway.as_deref().ok_or_else(bad)?)
+        .await?;
     *exit.snapshot.write().unwrap() = next;
     Ok(())
 }

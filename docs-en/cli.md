@@ -104,6 +104,16 @@ bifrost vpn probe laptop --resolve studio
 bifrost vpn connect laptop --mode private
 ```
 
+For an imported profile named `local` with explicit proxy listeners, run `bifrost vpn connect local --mode profile`. Set a loopback address and port for each HTTP, SOCKS5 or mixed listener (up to 16). Use inbound tags for routing and optional `users` for HTTP Basic or SOCKS5 username and password authentication. Without credentials other local processes can use the ports. With no TUN inbound the client leaves system adapters and routes unchanged. Keep managed WireGuard in a separate profile.
+
+Route rules accept `process_name` with local executable basenames, for example `"process_name": ["curl"]`. Include .exe on Windows. The client checks the TCP connection, local UDP socket or SOCKS5 UDP control connection. If it cannot determine a unique owner, it refuses the flow. Check process inspection permissions. Test with a live connection since preview has no source process. A process name cannot authenticate a client.
+
+For profile and public sessions, enable the optional loopback Clash controller with `"experimental":{"clash_api":{"external_controller":"127.0.0.1:9090","secret":"replace-with-a-random-token"}}`. Set `Authorization: Bearer <token>` and use the exact listening address as Host. Omitting the secret allows local processes to read connection metadata. Selection and probes require a secret. Use GET on `/version`, `/connections`, `/traffic` (NDJSON), `/proxies` and `/proxies/{group}`. PUT `{"name":"member-tag"}` to `/proxies/{group}` to select a member. Probe with GET `/proxies/{node}/delay?url=...&timeout=5000`. Percent-encode names and URLs. Browser dashboards, WebSockets and configuration replacement are unsupported.
+
+For HY2, TUIC and Trojan, set TLS `certificate_public_key_sha256` to one Base64 SHA-256 SPKI digest or an array of up to 32 digests. Pins apply to the leaf certificate after chain and name validation. Trojan supports `{"type":"ws","path":"/relay"}` under `transport` and an optional `headers.Host` override. Only binary WebSocket data is accepted.
+
+Custom remote binary rule sets use the authenticated gateway and require HTTPS on port 443 with a trusted certificate and no redirects. The reader supports unions of domain, suffix, keyword, regex and destination IP ranges in SRS v1/v2. Malformed or unsupported updates preserve the active rules.
+
 Connect runs in the foreground and retries after connection loss. Use another terminal for these controls. Verify the assigned address with `ifconfig`, `ipconfig` or `ip addr`. Ctrl+C or disconnect releases the adapter.
 
 ```bash
@@ -122,6 +132,25 @@ bifrost vpn disconnect
 - **Selected ports**. Unapproved traffic is denied by default. Directional grants still require local receiving ports. For example run `bifrost device allow laptop studio --tcp 7455,8080` on the gateway and `bifrost vpn connect studio --listen-tcp 7455,8080` on the receiver. Use `--udp` and `--listen-udp` for UDP. Explicit port lists also restrict full-access peers and disable incoming ping. `--outbound-only` rejects all new inbound requests.
 - Older gateways cannot supply full grants. Legacy clients and sing-box keep their own receiver settings. Only IPv4 Echo requests and matched replies are supported for ping. No broadcast or multicast forwarding. Loopback-only services are not directly reachable.
 - For automatic startup, supervise the tested foreground command using launchd, Windows Task Scheduler or systemd. Protect the executable and use the same service account and data directory. Avoid duplicate instances. No startup entries are installed automatically.
+
+### Refresh rules and switch outbounds
+
+Choose **Refresh rules** on the active session in Toolbox → VPN client, or use another terminal. Read the current indices with `status` first. These numbers are examples.
+
+```bash
+bifrost vpn rules status
+bifrost vpn rules refresh
+bifrost vpn rules rule 0 false
+bifrost vpn rules rule 0 true
+bifrost vpn rules node 1 false
+bifrost vpn rules node 1 true
+bifrost vpn rules select 2 1
+bifrost vpn rules test
+```
+
+`refresh` queues a request. Check `pending`, `loading`, `failed` and `applied` with `status`. Initial connection loads once. Automatic reloads wait 900 seconds. Reconnecting, changing a rule or outbound, and switching a selector also request a reload. Disabling a required feed path can prevent refresh. The previous complete snapshot stays active. Import and page views do not download subscriptions.
+
+Changes apply to this session only. Disabling a rule can change subsequent routing. Disabling a node interrupts its connections. Reject rules and private inbound grants cannot be disabled here. Private-only sessions have no Internet rules panel. `select` takes the selector and member outbound indices. `test` probes URL test groups immediately. For a client chain through A to B, set `"detour": "A"` on B and route to B.
 
 ## Global Options and Environment Variables
 

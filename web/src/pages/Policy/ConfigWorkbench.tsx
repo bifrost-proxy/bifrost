@@ -108,8 +108,18 @@ export default function ConfigWorkbench({
   const fieldChoices: Record<string, string[]> = {
     transport: ["standard", "tcp", "fakeip", "fakeip-tcp"],
     protocol: ["trojan", "ss", "hysteria2", "tuic", "wireguard"],
-    target: ["auto", "direct", "deny", ...entityIds(doc.nodes)],
-    mode: ["select", "fixed", "urltest"],
+    target: [
+      "auto",
+      "direct",
+      "deny",
+      ...entityIds(doc.nodes),
+      ...entityIds(
+        doc.groups.filter((g) =>
+          ["weighted", "affinity", "least"].includes(String(g.mode)),
+        ),
+      ),
+    ],
+    mode: ["select", "fixed", "urltest", "weighted", "affinity", "least"],
     options: ["auto", "direct", "local", ...entityIds(doc.nodes)],
     default: ["auto", "direct", "local", ...entityIds(doc.nodes)],
     set: entityIds(doc.sets),
@@ -161,6 +171,15 @@ export default function ConfigWorkbench({
       values.device = values.device || "";
     }
     const next = rows.slice();
+    if (
+      collectionKey === "groups" &&
+      ["weighted", "affinity", "least"].includes(String(values.mode))
+    ) {
+      const old = rows[editIndex].weights as Record<string, number> | undefined;
+      values.weights = Object.fromEntries(
+        (values.options as string[]).map((id) => [id, old?.[id] ?? 1]),
+      );
+    }
     next[editIndex] = values;
     updateCollection(next);
     setEditIndex(undefined);
@@ -206,11 +225,7 @@ export default function ConfigWorkbench({
       "Document.assignments",
       t("policy.trace.stage2Dimension"),
     ],
-    [
-      t("policy.config.plans"),
-      "Document.plans",
-      t("policy.impact.prio3"),
-    ],
+    [t("policy.config.plans"), "Document.plans", t("policy.impact.prio3")],
     [
       t("policy.config.sets"),
       "Document.sets (entries / srs)",

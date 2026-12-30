@@ -21,9 +21,20 @@ struct DnsFixture {
 
 impl DnsFixture {
     async fn start(truncate_udp: bool, truncate_tcp: bool) -> Self {
-        let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let addr = tcp.local_addr().unwrap();
-        let udp = UdpSocket::bind(addr).await.unwrap();
+        // An ephemeral TCP port can already be in use by UDP. Keep the
+        // listener open until both sockets are reserved on the same port.
+        let mut attempts = 16;
+        let (tcp, udp, addr) = loop {
+            let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let addr = tcp.local_addr().unwrap();
+            match UdpSocket::bind(addr).await {
+                Ok(udp) => break (tcp, udp, addr),
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && attempts > 1 => {
+                    attempts -= 1
+                }
+                Err(e) => panic!("cannot bind DNS test socket at {addr}: {e}"),
+            }
+        };
         let udp_queries = Arc::new(AtomicUsize::new(0));
         let tcp_queries = Arc::new(AtomicUsize::new(0));
 

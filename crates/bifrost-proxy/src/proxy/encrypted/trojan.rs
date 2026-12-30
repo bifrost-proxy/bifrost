@@ -274,7 +274,8 @@ async fn relay_udp(
     let mut private = PrivateUdpFlows::default();
     let (mut reader, mut writer) = tokio::io::split(stream);
     let mut sockets = [None, None];
-    let mut peers: HashMap<SocketAddr, Option<bifrost_admin::usage::Meter>> = HashMap::new();
+    let mut peers: HashMap<SocketAddr, (SocketAddr, Option<bifrost_admin::usage::Meter>)> =
+        HashMap::new();
     let mut v4 = vec![0; u16::MAX as usize];
     let mut v6 = vec![0; u16::MAX as usize];
     loop {
@@ -311,13 +312,13 @@ async fn relay_udp(
             {
                 continue;
             }
-            if let Some(meter) = peers.get(&source) {
+            if let Some((reply, meter)) = peers.get(&source) {
                 if let Some(m) = meter {
                     m.add(0, size as u64);
                 }
                 timeout(
                     HANDSHAKE_TIMEOUT,
-                    write_packet(&mut writer, &source.into(), &buf[..size]),
+                    write_packet(&mut writer, &(*reply).into(), &buf[..size]),
                 )
                 .await??;
             }
@@ -326,15 +327,27 @@ async fn relay_udp(
             private.forward(bridge.as_ref(), peer.as_ref(), target, data, peers.len());
             continue;
         }
-        let Some((target, held)) = router.direct(rules, dns, client, target, &data).await? else {
+        let Some((effective, held)) = router
+            .direct(rules, dns, client, target.clone(), &data)
+            .await?
+        else {
             continue;
         };
         let packets = held.iter().chain(std::iter::once(&data));
-        let peer = timeout(HANDSHAKE_TIMEOUT, resolve(target)).await??;
+        let peer = timeout(HANDSHAKE_TIMEOUT, resolve(effective)).await??;
         if !peers.contains_key(&peer) && peers.len() + private.len() >= MAX_UDP_PEERS {
             return Err(io::Error::new(ErrorKind::InvalidData, "Too many UDP peers"));
         }
-        let meter = peers.entry(peer).or_insert_with(|| router.direct_meter());
+        let source = routing::reply_source(&target, peer);
+        let (original, meter) = peers
+            .entry(peer)
+            .or_insert_with(|| (source, router.direct_meter()));
+        if *original != source {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "Ambiguous UDP rewrite",
+            ));
+        }
         let slot = &mut sockets[usize::from(peer.is_ipv6())];
         let socket = match slot {
             Some(socket) => socket,

@@ -399,12 +399,21 @@ pub(crate) async fn gateway_with_sync(
     lose_first: bool,
     lookup: impl Fn(&bifrost_proxy::vpn_egress::profile_sync::Request) -> Option<Vec<u8>>,
 ) {
+    gateway_with_key(sock, visible, lose_first, None, lookup).await
+}
+async fn gateway_with_key(
+    sock: UdpSocket,
+    visible: &AtomicBool,
+    lose_first: bool,
+    psk: Option<[u8; 32]>,
+    lookup: impl Fn(&bifrost_proxy::vpn_egress::profile_sync::Request) -> Option<Vec<u8>>,
+) {
     use bifrost_proxy::vpn_egress::sync_packet;
     let mut seen = std::collections::HashSet::new();
     let mut server = Tunn::new(
         StaticSecret::from(SERVER),
         PublicKey::from(&StaticSecret::from(CLIENT)),
-        None,
+        psk,
         None,
         1,
         None,
@@ -585,14 +594,29 @@ async fn live_control_and_data_path() {
 #[tokio::test]
 #[ignore = "ephemeral hosted runners only, needs a privileged adapter"]
 async fn platform_adapter_round_trip() {
-    let (sock, p, _) = fixture().await;
+    adapter_exchange(MTU, None).await;
+    adapter_exchange(1400, Some([38; 32])).await;
+}
+
+async fn adapter_exchange(mtu: u16, psk: Option<[u8; 32]>) {
+    let (sock, _, _) = fixture().await;
+    let mut cfg = conf(sock.local_addr().unwrap().port());
+    if let Some(key) = psk {
+        cfg["endpoints"][0]["mtu"] = json!(mtu);
+        cfg["endpoints"][0]["peers"][0]["pre_shared_key"] = json!(STANDARD.encode(key));
+    }
+    let p = profile::parse(&bpf(&cfg)).unwrap();
     let visible = AtomicBool::new(true);
-    let dev = tunnel::adapter(LOCAL)
+    let dev = tunnel::adapter(LOCAL, p.mtu)
         .await
         .expect("create a private TUN and verify its route");
     let name = dev.name().unwrap();
-    println!("Private adapter {name} {LOCAL}/24");
-    assert!(tunnel::adapter(LOCAL).await.is_err());
+    assert_eq!(dev.mtu().unwrap(), mtu);
+    println!(
+        "Private adapter {name} {LOCAL}/24 mtu={mtu} PSK={}",
+        psk.is_some()
+    );
+    assert!(tunnel::adapter(LOCAL, p.mtu).await.is_err());
     let (tx, mut rx) = watch::channel(tunnel::Status::new(&p, &name));
     let opts = options();
     let exchange = async {
@@ -603,6 +627,11 @@ async fn platform_adapter_round_trip() {
         let mut data = [0; 256];
         let n = app.recv(&mut data).await.unwrap();
         assert_eq!(&data[..n], b"platform echo");
+        let payload = vec![42; usize::from(mtu) - 28];
+        app.send(&payload).await.unwrap();
+        let mut full = vec![0; usize::from(mtu)];
+        let n = app.recv(&mut full).await.unwrap();
+        assert_eq!(&full[..n], payload.as_slice());
         let flag = if cfg!(windows) { "-n" } else { "-c" };
         let result = tokio::process::Command::new("ping")
             .args([flag, "1", &OTHER.to_string()])
@@ -614,7 +643,7 @@ async fn platform_adapter_round_trip() {
         println!("System ping passed on {name}");
     };
     tokio::select! {
-        _=gateway(sock,&visible)=>panic!(),
+        _=gateway_with_key(sock,&visible,false,psk,|_|None)=>panic!(),
         result=tunnel::session(&p,&opts,&dev,&tx,0)=>panic!("{result:?}"),
         result=timeout(WAIT,exchange)=>result.unwrap()
     }
@@ -668,12 +697,31 @@ async fn reconnects_after_link_failure_and_removes_stale_session() {
         let second = wait_state(&dir, "reconnecting").await;
         assert_eq!(second["reconnects"], 1);
         assert!(second["services"].as_array().unwrap().is_empty());
+        let state = toolbox(root.path().to_owned(), json!({"action":"state"}))
+            .await
+            .unwrap();
+        assert_eq!(state["foreground"], true);
+        assert_eq!(state["running"], true);
+        assert_eq!(state["manager_online"], false);
+        assert!(state["selection"].is_null());
+        assert_eq!(state["status"]["reconnects"], 1);
+        assert!(!state.to_string().contains("token"));
+        assert!(execute(
+            Command::Remove {
+                profile: "sg".into()
+            },
+            &dir
+        )
+        .await
+        .is_err());
+        assert!(!dir.join("manager.json").exists());
         let path = dir.join("session.json");
         let old = fs::read(&path).unwrap();
         let mut local: Value = serde_json::from_slice(&old).unwrap();
         local["token"] = json!("stale");
         fs::write(&path, local.to_string()).unwrap();
         assert!(execute(Command::Status, &dir).await.is_err());
+        assert!(execute(Command::State, &dir).await.is_err());
         fs::write(path, &old).unwrap();
         execute(Command::Disconnect, &dir).await.unwrap();
     };
@@ -684,6 +732,72 @@ async fn reconnects_after_link_failure_and_removes_stale_session() {
     .unwrap()
     .unwrap();
     assert!(!dir.join("session.json").exists());
+}
+
+#[tokio::test]
+async fn foreground_controls_use_the_session_and_ignore_stale_descriptors() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("vpn");
+    let (sock, p, _) = fixture().await;
+    let visible = AtomicBool::new(true);
+    let (mem, _app) = memory().await;
+    let opts = options();
+    let lock = control::lock(&dir).unwrap();
+    let verify = async {
+        wait_state(&dir, "connected").await;
+        toolbox(root.path().to_owned(), json!({"action":"reconnect"}))
+            .await
+            .unwrap();
+        for _ in 0..100 {
+            let state: Value =
+                serde_json::from_str(&execute(Command::State, &dir).await.unwrap()).unwrap();
+            if state["status"]["reconnects"] == 1 {
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+        let state: Value =
+            serde_json::from_str(&execute(Command::State, &dir).await.unwrap()).unwrap();
+        assert_eq!(state["status"]["reconnects"], 1);
+        // An idle personal manager can coexist with a foreground client.
+        let idle_manager = async {
+            while !dir.join("manager.json").exists() {
+                tokio::task::yield_now().await;
+            }
+            let state = toolbox(root.path().to_owned(), json!({"action":"state"}))
+                .await
+                .unwrap();
+            assert_eq!(state["manager_online"], true);
+            assert_eq!(state["foreground"], true);
+            assert_eq!(state["status"]["reconnects"], 1);
+            assert!(state["selection"].is_null());
+            assert!(execute(Command::Start { profile: None }, &dir)
+                .await
+                .is_err());
+        };
+        tokio::select! {
+            _ = control::manager::run(&dir, false) => panic!("manager stopped"),
+            _ = idle_manager => {}
+        }
+        toolbox(root.path().to_owned(), json!({"action":"disconnect"}))
+            .await
+            .unwrap();
+    };
+    timeout(WAIT, async {
+        tokio::select! {
+            _=gateway(sock,&visible)=>panic!(),
+            r=async{tokio::join!(control::serve(&dir,&p,&opts,&mem,"test"),verify).0}=>r.unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    drop(lock);
+    fs::write(dir.join("session.json"), b"stale").unwrap();
+    let idle = toolbox(root.path().to_owned(), json!({"action":"state"}))
+        .await
+        .unwrap();
+    assert_eq!(idle["running"], false);
+    assert!(idle["foreground"].is_null());
 }
 
 #[cfg(unix)]
@@ -952,7 +1066,7 @@ fn policy_inbound_scope_and_bad_references() {
         json!({"route":{"rules":[{"action":"reject","type":"logical","rules":[]}]}}),
         json!({"route":{"rules":[{"action":"script"}]}}),
         json!({"dns":{"servers":[{"type":"local","tag":"x"},{"type":"local","tag":"x"}]}}),
-        json!({"dns":{"rules":[{"action":"reject"}]}}),
+        json!({"dns":{"rules":[{"action":"reject","method":"unsupported"}]}}),
         json!({"dns":{"servers":[{"type":"https","tag":"x","server":"127.0.0.1","tls":{}}]}}),
         json!({"dns":{"servers":[{"type":"https","tag":"x","path":"/custom","tls":{}}]}}),
     ] {
@@ -1020,4 +1134,165 @@ async fn proxy_only_preflight_and_invalid_transports() {
         gateway::Gateway::extract(&[g]).unwrap().protocol.name(),
         "tuic"
     );
+}
+
+#[tokio::test]
+async fn live_rule_controls_and_reconnect_refresh() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = &tmp.path().join("vpn");
+    profile::prepare(dir).unwrap();
+    let (sock, _, _) = fixture().await;
+    let mut cfg = conf(sock.local_addr().unwrap().port());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let node = |tag: &str| json!({"type":"shadowsocks","tag":tag,"server":"127.0.0.1","server_port":listener.local_addr().unwrap().port(),"method":"aes-256-gcm","password":"private-test-value"});
+    cfg["outbounds"] =
+        json!([node("a"),node("b"),{"type":"selector","tag":"group","outbounds":["a","b"]}]);
+    cfg["route"] = json!({"final":"group","rules":[{"domain":"foo.test","outbound":"a"},{"domain":"blocked.test","action":"reject"}]});
+    let mut p = profile::parse(&serde_json::to_vec(&cfg).unwrap()).unwrap();
+    let worker = internet::live_policy(&mut p).await;
+    let opts = options();
+    let visible = AtomicBool::new(true);
+    let (mem, _app) = memory().await;
+    let scenario = async {
+        let initial = wait_state(dir, "connected").await;
+        assert_eq!(initial["policy"]["refresh"]["applied"], 1);
+        let mut applied = 1;
+        let call = |request| toolbox(tmp.path().to_owned(), request);
+        for (args, reason, action) in [
+            ("rules refresh", "manual", Value::Null),
+            ("rules rule 0 false", "rule", Value::Null),
+            (
+                "",
+                "rule",
+                json!({"action":"set_rule","index":0,"enabled":true}),
+            ),
+            ("rules select 2 1", "selection", Value::Null),
+            (
+                "",
+                "selection",
+                json!({"action":"select_member","group":2,"member":0}),
+            ),
+            ("rules node 1 false", "protocol", Value::Null),
+            (
+                "",
+                "protocol",
+                json!({"action":"set_node","index":1,"enabled":true}),
+            ),
+            ("", "manual", json!({"action":"refresh_rules"})),
+            ("reconnect", "reconnect", Value::Null),
+        ] {
+            if action.is_null() {
+                execute(cmd(args), dir).await.unwrap();
+            } else {
+                call(action).await.unwrap();
+            }
+            applied += 1;
+            loop {
+                let raw = execute(cmd("rules status"), dir).await.unwrap();
+                let status: Value = serde_json::from_str(&raw).unwrap();
+                assert!(!raw.contains("private-test-value"));
+                if status["refresh"]["applied"] == applied {
+                    assert_eq!(status["refresh"]["reason"], reason);
+                    break;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        }
+        execute(cmd("rules test"), dir).await.unwrap();
+        call(json!({"action":"test_groups"})).await.unwrap();
+        assert!(execute(cmd("rules rule 1 false"), dir).await.is_err());
+        execute(Command::Disconnect, dir).await.unwrap();
+    };
+    tokio::select! {
+        _=gateway(sock,&visible)=>panic!(),
+        _=worker=>panic!(),
+        result=timeout(WAIT,async{tokio::join!(control::serve(dir,&p,&opts,&mem,"fixture"),scenario).0})=>result.unwrap().unwrap(),
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires two ephemeral authenticated gateways from test_vpn_chains.py"]
+async fn chain_refresh_fixture() {
+    let dir = PathBuf::from(std::env::var_os("BIFROST_DATA_DIR").unwrap()).join("vpn");
+    let _lock = control::lock(&dir).unwrap();
+    let mut p = profile::load(&dir, "ss-ss").unwrap();
+    let worker = internet::live_policy(&mut p).await;
+    let (mem, _app) = memory().await;
+    let opts = options();
+    tokio::select! {
+        _=worker=>panic!(),
+        result=timeout(Duration::from_secs(2100),control::serve(&dir,&p,&opts,&mem,"loopback-test"))=>result.unwrap().unwrap(),
+    }
+}
+
+#[test]
+fn private_link_mtu_boundaries_and_invalid_key_rejection() {
+    let mut cfg = conf(51820);
+    assert_eq!(profile::parse(&bpf(&cfg)).unwrap().mtu, 1280);
+    for mtu in [1279u16, 1280, 1400, 1420, 1421] {
+        cfg["endpoints"][0]["mtu"] = json!(mtu);
+        let parsed = profile::parse(&bpf(&cfg));
+        if !(1280..=1420).contains(&mtu) {
+            assert!(parsed.is_err());
+            continue;
+        }
+        let p = parsed.unwrap();
+        assert_eq!(p.mtu, mtu);
+        for inbound in [false, true] {
+            let (from, to) = if inbound {
+                (OTHER, LOCAL)
+            } else {
+                (LOCAL, OTHER)
+            };
+            for excess in [0, 1] {
+                let bytes = udp(
+                    from,
+                    to,
+                    123,
+                    7455,
+                    &vec![0; usize::from(mtu) - 28 + excess],
+                );
+                assert_eq!(
+                    packets::Packet::parse_for(&bytes, p.ip, inbound, p.mtu).is_some(),
+                    excess == 0
+                );
+            }
+        }
+    }
+    cfg["endpoints"][0]["mtu"] = json!(1400);
+    for secret in [
+        STANDARD.encode([0u8; 32]),
+        STANDARD.encode([9u8; 31]),
+        "invalid-key".into(),
+    ] {
+        cfg["endpoints"][0]["peers"][0]["pre_shared_key"] = json!(secret);
+        let err = profile::parse(&bpf(&cfg)).err().unwrap();
+        assert!(!err.to_string().contains(&secret));
+    }
+}
+
+#[tokio::test]
+async fn preshared_key_controls_authenticated_dns() {
+    for matching in [true, false] {
+        let folder = tempfile::tempdir().unwrap();
+        let dir = &folder.path().join("vpn");
+        let (sock, _, _) = fixture().await;
+        let mut cfg = conf(sock.local_addr().unwrap().port());
+        let secret = STANDARD.encode([38u8; 32]);
+        cfg["endpoints"][0]["peers"][0]["pre_shared_key"] = json!(secret);
+        profile::prepare(dir).unwrap();
+        fs::write(dir.join("profile-demo.bpf"), bpf(&cfg)).unwrap();
+        let visible = AtomicBool::new(true);
+        let psk = if matching { [38; 32] } else { [39; 32] };
+        tokio::select! {
+            _=gateway_with_key(sock,&visible,false,Some(psk),|_|None)=>panic!(),
+            result=timeout(Duration::from_millis(if matching{4000}else{600}),execute(cmd("probe demo --resolve studio"),dir))=>{
+                if matching{
+                    let text=result.unwrap().unwrap();
+                    assert!(!text.contains(&secret));
+                    assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["resolved"],json!([OTHER]));
+                }else{assert!(!matches!(result,Ok(Ok(_))));}
+            }
+        }
+    }
 }

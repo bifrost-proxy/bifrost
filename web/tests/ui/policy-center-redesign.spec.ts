@@ -375,6 +375,7 @@ async function installPolicyMocks(page: Page) {
   const rollbackCalls: Array<{ revision: number; to: number }> = [];
   const deviceActions: Array<{
     action: string;
+    host?: string;
     id?: string;
     name?: string;
     enabled?: boolean;
@@ -580,6 +581,7 @@ async function installPolicyMocks(page: Page) {
       const action = String(body.action ?? "");
       deviceActions.push({
         action,
+        host: typeof body.host === "string" ? body.host : undefined,
         id: typeof body.id === "string" ? body.id : undefined,
         name: typeof body.name === "string" ? body.name : undefined,
         enabled: typeof body.enabled === "boolean" ? body.enabled : undefined,
@@ -776,6 +778,8 @@ async function installPolicyMocks(page: Page) {
   });
 
   await page.route("**/_bifrost/api/push**", (route) => route.abort());
+  // HTTP routing does not intercept live device notifications over WebSocket.
+  await page.routeWebSocket("**/_bifrost/api/push**", () => {});
 
   return { state, explainCalls, rollbackCalls, deviceActions, pageErrors };
 }
@@ -894,10 +898,15 @@ test("new credential appears in private network grants and groups without a work
     const combo = panel.getByRole("combobox", { name: label });
     await combo.click();
     await expect(combo).toHaveAttribute("aria-expanded", "true");
-    // Ant Design retains the preceding dropdown during its exit transition.
-    // Wait for one active matching option before requiring visibility.
-    const option = page.locator(".ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item-option-content:visible")
-      .filter({ hasText: "New WG tablet" });
+    // The previous popup can still be visible during its exit transition.
+    // Only inspect the popup controlled by the combobox we just opened.
+    await expect(combo).toHaveAttribute("aria-controls", /.+/);
+    const listId = await combo.getAttribute("aria-controls");
+    const option = page
+      .locator(".ant-select-dropdown:not(.ant-select-dropdown-hidden)")
+      .filter({ has: page.locator(`[id="${listId}"]`) })
+      .locator(".ant-select-item-option-content:visible")
+      .filter({ hasText: /^New WG tablet$/ });
     await expect(option).toHaveCount(1);
     await expect(option).toBeVisible();
     await combo.press("Escape");
@@ -1442,6 +1451,13 @@ test("account management preserves credential issuance, profile download, edit, 
   await expect(row).toBeVisible();
 
   await row.getByRole("button", { name: /QR & files$/ }).click();
+  // The fixture has a default gateway, so opening the dialog exports once.
+  await expect(dialog.getByRole("button", { name: "Pause" })).toBeVisible();
+  expect(deviceActions.map(({ action }) => action)).toEqual(["create", "export"]);
+  expect(deviceActions[1].host).toBe("198.51.100.1");
+  const address = dialog.getByRole("textbox", { name: "Server address" });
+  await address.fill("vpn.example.test");
+  await expect(dialog.getByRole("button", { name: "Pause" })).toHaveCount(0);
   await dialog.getByRole("button", { name: "Generate profile" }).click();
   await expect(dialog.getByText(/^1 \/ 2$/)).toBeVisible();
   await expect(dialog.getByText(/^2 \/ 2$/)).toBeVisible();
@@ -1464,9 +1480,10 @@ test("account management preserves credential issuance, profile download, edit, 
     expect(content.byteLength).toBeGreaterThan(0);
     if (extension === "json") {
       const parsed = JSON.parse(content.toString("utf-8")) as {
-        outbounds?: Array<{ type?: string }>;
+        outbounds?: Array<{ type?: string; server?: string }>;
       };
       expect(parsed.outbounds?.[0]?.type).toBe("tuic");
+      expect(parsed.outbounds?.[0]?.server).toBe("vpn.example.test");
     }
     await file.delete();
   }
@@ -1503,6 +1520,7 @@ test("account management preserves credential issuance, profile download, edit, 
 
   expect(deviceActions.map((entry) => entry.action)).toEqual([
     "create",
+    "export",
     "export",
     "edit",
     "enable",

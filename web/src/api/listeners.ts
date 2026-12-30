@@ -132,6 +132,8 @@ export interface QuicMetricSample {
   active_streams: number;
   active_udp_flows: number;
   udp_queue_overflows: number;
+  udp_capacity_drops?: number;
+  udp_reclaims?: number;
   datagram_drops: number;
   tx_data_blocked_frames: number;
   rx_data_blocked_frames: number;
@@ -164,6 +166,8 @@ export interface QuicConnectionSummary {
   reused_streams: number;
   active_udp_flows: number;
   udp_queue_overflows: number;
+  udp_capacity_drops?: number;
+  udp_reclaims?: number;
   datagram_drops: number;
   latest: QuicMetricSample | null;
 }

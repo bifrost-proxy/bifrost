@@ -403,7 +403,7 @@ async fn session(
     tokio::pin!(revoked);
     let mut streams = JoinSet::new();
     let mut uni = JoinSet::new();
-    let mut flows = Flows::new();
+    let mut flows = Flows::new(hy);
     let mut fragments = Reassembly::default();
     let mut seq = 0u16;
     loop {
@@ -439,7 +439,7 @@ async fn session(
                 (bytes::Bytes::from(data), true)
             }
             data = c.read_datagram() => (data?, false),
-            Some(((id, reliable), (addr, payload, permit))) = flows.rx.recv() => {
+            Some(((id, reliable), (addr, payload, permit))) = flows.receive() => {
                 if permit.as_ref().is_some_and(|permit| !permit.permitted()) { continue; }
                 let payload_len = payload.len() as u64;
                 seq = seq.wrapping_add(1);
@@ -476,6 +476,7 @@ async fn session(
                     }
                 }
                 if sent_any {
+                    flows.delivered((id, reliable),addr);
                     if let Some(h) = &metrics {
                         h.add_payload_bytes(0, payload_len);
                     }
@@ -486,12 +487,17 @@ async fn session(
         match fragments.parse(&data, hy).await {
             Ok(Event::Packet(id, (addr, data))) => {
                 let payload_len = data.len() as u64;
-                let accepted = flows.forward(&ctx, (id, reliable), addr, data);
+                let admission = flows.forward(&ctx, (id, reliable), addr, data);
                 if let Some(h) = &metrics {
-                    if accepted {
-                        h.add_payload_bytes(payload_len, 0);
-                    } else {
-                        h.record_udp_queue_overflow();
+                    use super::flows::Admission;
+                    match admission {
+                        Admission::Accepted => h.add_payload_bytes(payload_len, 0),
+                        Admission::Reclaimed => {
+                            h.record_udp_reclaim();
+                            h.add_payload_bytes(payload_len, 0);
+                        }
+                        Admission::Full => h.record_udp_capacity_drop(),
+                        Admission::Busy => h.record_udp_queue_overflow(),
                     }
                     h.set_active_udp_flows(flows.active_len());
                 }

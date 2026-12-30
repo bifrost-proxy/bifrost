@@ -9,8 +9,10 @@ use std::{
     net::{IpAddr, SocketAddr},
     sync::Arc,
 };
+pub(crate) mod adapters;
 pub mod dns;
-mod remote;
+pub(crate) mod quic;
+pub(crate) mod remote;
 mod srs;
 
 fn bad() -> io::Error {
@@ -52,11 +54,16 @@ fn nets(v: &Value) -> io::Result<Vec<IpNet>> {
 fn contains(v: &[String], s: &str) -> bool {
     v.is_empty() || v.iter().any(|x| x == s)
 }
+#[derive(Clone, Copy)]
 pub struct Target<'a> {
+    pub source: Option<IpAddr>,
+    pub protocol: &'a str,
     pub name: &'a str,
     pub addr: SocketAddr,
     pub network: &'a str,
     pub query: &'a str,
+    pub inbound: &'a str,
+    pub process: &'a str,
 }
 #[derive(Default)]
 struct Matcher {
@@ -68,14 +75,109 @@ struct Matcher {
     nets: Vec<IpNet>,
     sets: Vec<String>,
     ports: Vec<u16>,
+    ranges: Vec<std::ops::RangeInclusive<u16>>,
+    sources: Vec<IpNet>,
+    version: Option<bool>,
+    protocols: Vec<String>,
+    keywords: Vec<String>,
+    patterns: Vec<regex::Regex>,
     networks: Vec<String>,
     queries: Vec<String>,
+    inbounds: Vec<String>,
+    processes: Vec<String>,
     private: bool,
 }
+fn port_range(text: &str) -> io::Result<std::ops::RangeInclusive<u16>> {
+    let (a, b) = text.split_once(':').ok_or_else(bad)?;
+    let parse = |s: &str, default| {
+        if s.is_empty() {
+            Ok(default)
+        } else {
+            s.parse::<u16>().map_err(|_| bad())
+        }
+    };
+    let start = parse(a, 0)?;
+    let end = parse(b, u16::MAX)?;
+    if start > end || (a.is_empty() && b.is_empty()) {
+        return Err(bad());
+    }
+    Ok(start..=end)
+}
 impl Matcher {
+    fn needs_process(&self) -> bool {
+        !self.processes.is_empty() || self.terms.iter().any(Self::needs_process)
+    }
+    fn inspects(&self) -> bool {
+        !self.protocols.is_empty()
+            || !self.patterns.is_empty()
+            || !self.keywords.is_empty()
+            || self.terms.iter().any(Self::inspects)
+    }
+    fn domain_matches(&self, domain: &str) -> bool {
+        if domain.is_empty() {
+            return false;
+        }
+        let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+        self.domains.contains(&domain)
+            || self.suffixes.iter().any(|s| {
+                domain == *s
+                    || domain
+                        .strip_suffix(s)
+                        .is_some_and(|p| s.starts_with('.') || p.ends_with('.'))
+            })
+            || self.keywords.iter().any(|s| domain.contains(s))
+            || self.patterns.iter().any(|r| r.is_match(&domain))
+    }
+
     fn compile(r: &Value) -> io::Result<Self> {
-        fields(r,"type mode rules invert domain domain_suffix ip_cidr rule_set port network query_type ip_is_private action outbound server rcode disable_cache")?;
+        let matcher = Self::route(r, &[])?;
+        if matcher.needs_process() {
+            return Err(invalid("process_name is supported in route rules only"));
+        }
+        Ok(matcher)
+    }
+    fn route(r: &Value, listeners: &[internet::local::Listener]) -> io::Result<Self> {
+        let inbounds = strings(&r["inbound"])?;
+        if r.get("inbound").is_some()
+            && (inbounds.is_empty()
+                || r["type"] == "logical"
+                || inbounds
+                    .iter()
+                    .any(|s| !listeners.iter().any(|l| l.tag.as_ref() == Some(s))))
+        {
+            return Err(bad());
+        }
+        fields(r,"process_name inbound type mode rules invert domain domain_suffix domain_keyword domain_regex ip_cidr source_ip_cidr ip_version protocol rule_set port port_range network query_type ip_is_private action outbound server rcode disable_cache")?;
+        let lower = |key: &str| {
+            strings(&r[key])?
+                .into_iter()
+                .map(|v| {
+                    if v.is_empty() {
+                        Err(bad())
+                    } else {
+                        Ok(v.to_ascii_lowercase())
+                    }
+                })
+                .collect::<io::Result<Vec<_>>>()
+        };
+        let protocols = lower("protocol")?;
+        if protocols
+            .iter()
+            .any(|n| !matches!(n.as_str(), "tls" | "http"))
+        {
+            return Err(bad());
+        }
         let logical = r["type"] == "logical";
+        let processes = strings(&r["process_name"])?;
+        if r.get("process_name").is_some()
+            && (logical
+                || processes.is_empty()
+                || processes
+                    .iter()
+                    .any(|p| p.is_empty() || p.contains(['/', '\\', '\0'])))
+        {
+            return Err(invalid("Expected executable file names in process_name"));
+        }
         if logical
             && (!matches!(r["mode"].as_str(), Some("and" | "or")) || items(&r["rules"]).is_empty())
             || !logical && r.get("rules").is_some()
@@ -83,15 +185,40 @@ impl Matcher {
             return Err(bad());
         }
         Ok(Self {
+            processes,
+            inbounds,
             terms: items(&r["rules"])
                 .iter()
-                .map(Self::compile)
+                .map(|term| Self::route(term, listeners))
                 .collect::<io::Result<_>>()?,
             or: r["mode"] == "or",
             invert: r["invert"] == true,
             private: r["ip_is_private"] == true,
-            domains: strings(&r["domain"])?,
-            suffixes: strings(&r["domain_suffix"])?,
+            domains: lower("domain")?,
+            ranges: strings(&r["port_range"])?
+                .iter()
+                .map(|v| port_range(v))
+                .collect::<io::Result<_>>()?,
+            sources: nets(&r["source_ip_cidr"])?,
+            protocols,
+            version: match r.get("ip_version") {
+                None => None,
+                Some(v) if v == 4 => Some(true),
+                Some(v) if v == 6 => Some(false),
+                _ => return Err(bad()),
+            },
+            keywords: lower("domain_keyword")?,
+            patterns: strings(&r["domain_regex"])?
+                .iter()
+                .map(|v| {
+                    regex::RegexBuilder::new(v)
+                        .size_limit(256 * 1024)
+                        .dfa_size_limit(256 * 1024)
+                        .build()
+                        .map_err(|_| invalid("Invalid or oversized domain regex"))
+                })
+                .collect::<io::Result<_>>()?,
+            suffixes: lower("domain_suffix")?,
             nets: nets(&r["ip_cidr"])?,
             sets: strings(&r["rule_set"])?,
             networks: strings(&r["network"])?,
@@ -118,20 +245,37 @@ impl Matcher {
         } else {
             contains(&self.networks, t.network)
                 && contains(&self.queries, t.query)
-                && (self.ports.is_empty() || self.ports.contains(&t.addr.port()))
+                && contains(&self.inbounds, t.inbound)
+                && (self.processes.is_empty()
+                    || self.processes.iter().any(|p| {
+                        if cfg!(windows) {
+                            p.eq_ignore_ascii_case(t.process)
+                        } else {
+                            p == t.process
+                        }
+                    }))
+                && self.version.is_none_or(|v4| v4 == ip.is_ipv4())
+                && contains(&self.protocols, t.protocol)
+                && (self.sources.is_empty()
+                    || t.source
+                        .is_some_and(|src| self.sources.iter().any(|net| net.contains(&src))))
+                && ((self.ports.is_empty() && self.ranges.is_empty())
+                    || self.ports.contains(&t.addr.port())
+                    || self
+                        .ranges
+                        .iter()
+                        .any(|range| range.contains(&t.addr.port())))
                 && (!self.private
                     || match ip {
                         IpAddr::V4(a) => a.is_private() || a.is_link_local(),
                         IpAddr::V6(a) => a.is_unique_local() || a.is_unicast_link_local(),
                     })
-                && ((self.domains.is_empty() && self.suffixes.is_empty() && self.nets.is_empty())
-                    || self.domains.iter().any(|s| s.eq_ignore_ascii_case(domain))
-                    || self.suffixes.iter().any(|s| {
-                        domain == s
-                            || domain
-                                .strip_suffix(s)
-                                .is_some_and(|p| s.starts_with('.') || p.ends_with('.'))
-                    })
+                && ((self.domains.is_empty()
+                    && self.suffixes.is_empty()
+                    && self.nets.is_empty()
+                    && self.keywords.is_empty()
+                    && self.patterns.is_empty())
+                    || self.domain_matches(domain)
                     || self.nets.iter().any(|n| n.contains(&ip)))
                 && (self.sets.is_empty()
                     || self
@@ -174,13 +318,24 @@ impl Set {
 pub enum Decision {
     Direct,
     Gateway,
+    Via(usize),
+    OverridePort(u16),
+    Resolve(Option<usize>),
     Reject,
 }
 pub struct Plan {
+    pub updates: crate::refresh::Updates,
+    pub paths: crate::paths::Graph,
+    paused: std::sync::RwLock<HashSet<usize>>,
     sources: Vec<Value>,
+    feeds: HashMap<String, usize>,
     routes: Vec<(Matcher, Decision)>,
     pub dns: dns::Config,
-    pub exclude: Vec<IpNet>,
+    pub inspect: bool,
+    pub needs_process: bool,
+    pub controller: Option<internet::clash::Controller>,
+    pub listeners: Vec<internet::local::Listener>,
+    pub adapters: Vec<adapters::Adapter>,
     final_route: Option<Decision>,
     pub inbound: Vec<(Vec<IpNet>, String, Vec<u16>)>,
     pub restricted: bool,
@@ -192,18 +347,14 @@ impl Plan {
             "log dns http_clients inbounds outbounds route experimental endpoints",
         )?;
         if let Some(e) = v.get("experimental") {
-            fields(e, "cache_file")?
+            fields(e, "cache_file clash_api")?
         }
-        let mut exclude = vec![];
-        for x in items(&v["inbounds"]) {
-            fields(
-                x,
-                "type tag mtu address auto_route route_address route_exclude_address",
-            )?;
-            if x["type"] != "tun" || x["auto_route"] != true {
-                return Err(bad());
-            }
-            exclude.extend(nets(&x["route_exclude_address"])?)
+        let (listeners, tun) = internet::local::parse(&v["inbounds"])?;
+        let adapters = adapters::compile(&tun)?;
+        if !listeners.is_empty() && !items(&v["endpoints"]).is_empty() {
+            return Err(invalid(
+                "Use separate profiles for local proxy listeners and managed WireGuard",
+            ));
         }
         let route = &v["route"];
         if !route.is_null() {
@@ -213,14 +364,53 @@ impl Plan {
             )?
         }
         let sources = items(&route["rule_set"]).to_vec();
+        let mut feeds = HashMap::new();
+        for http in items(&v["http_clients"]) {
+            fields(http, "tag detour version")?;
+            // Explicit HTTP/2 uses the same negotiation as the default client.
+            if http.get("version").is_some_and(|v| v != 2) {
+                return Err(invalid(
+                    "Only HTTP client version 2 with fallback is supported",
+                ));
+            }
+            let id = http["tag"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(bad)?;
+            let tag = http["detour"].as_str().ok_or_else(bad)?;
+            let index = items(&v["outbounds"])
+                .iter()
+                .position(|o| o["tag"] == tag && o["type"] != "direct")
+                .ok_or_else(bad)?;
+            if feeds.insert(id.to_owned(), index).is_some() {
+                return Err(bad());
+            }
+        }
         let mut tags = HashSet::new();
         for set in &sources {
+            if let Some(reference) = set.get("http_client") {
+                if !feeds.contains_key(reference.as_str().ok_or_else(bad)?) {
+                    return Err(bad());
+                }
+            }
             if !tags.insert(set["tag"].as_str().ok_or_else(bad)?.into()) {
                 return Err(bad());
             }
             remote::validate(set)?;
         }
         let dns = dns::Config::parse(&v["dns"], &tags)?;
+        for server in items(&v["dns"]["servers"]) {
+            if let Some(o) = server.get("detour") {
+                let refs = if server["type"] == "udp" {
+                    items(&v["endpoints"])
+                } else {
+                    items(&v["outbounds"])
+                };
+                if !o.is_string() || !refs.iter().any(|v| v["tag"] == *o) {
+                    return Err(bad());
+                }
+            }
+        }
         for out in items(&v["outbounds"])
             .iter()
             .filter(|o| o["type"] == "direct")
@@ -235,10 +425,14 @@ impl Plan {
                 }
             }
         }
+        let outs = items(&v["outbounds"]);
+        let multi = outs.iter().filter(|x| x["type"] != "direct").count() > 1;
         let decision = |tag: &str| {
             if let Some(o) = items(&v["outbounds"]).iter().find(|o| o["tag"] == tag) {
                 return Ok(if o["type"] == "direct" {
                     Decision::Direct
+                } else if multi {
+                    Decision::Via(outs.iter().position(|o| o["tag"] == tag).ok_or_else(bad)?)
                 } else {
                     Decision::Gateway
                 });
@@ -249,16 +443,27 @@ impl Plan {
             Err(bad())
         };
         let mut plan = Self {
+            updates: Default::default(),
+            paths: Default::default(),
+            paused: Default::default(),
             sources,
+            feeds,
             routes: vec![],
             dns,
-            exclude,
+            inspect: false,
+            needs_process: false,
+            controller: v["experimental"]
+                .get("clash_api")
+                .map(internet::clash::parse)
+                .transpose()?,
+            adapters,
+            listeners,
             final_route: route["final"].as_str().map(decision).transpose()?,
             inbound: vec![],
             restricted: false,
         };
         for r in items(&route["rules"]) {
-            if r.get("inbound").is_some() {
+            if r.get("inbound").is_some() && plan.listeners.is_empty() {
                 fields(
                     r,
                     "inbound source_ip_cidr ip_cidr network port action outbound",
@@ -296,36 +501,171 @@ impl Plan {
             }
             let action = match r["action"].as_str().unwrap_or("route") {
                 "sniff" | "hijack-dns" => continue,
-                "resolve" if r["server"] == "private-dns" => continue,
+                // Managed private names are resolved by the private tunnel.
+                "resolve"
+                    if r["server"] == "private-dns"
+                        && r["domain_suffix"] == serde_json::json!(["bifrost.internal"]) =>
+                {
+                    continue
+                }
+                "resolve" => {
+                    plan.inspect = true;
+                    let server = r
+                        .get("server")
+                        .map(|s| plan.dns.reference(s.as_str().ok_or_else(bad)?))
+                        .transpose()?;
+                    Decision::Resolve(server)
+                }
+                "route-options" => {
+                    let port = r["override_port"]
+                        .as_u64()
+                        .and_then(|n| u16::try_from(n).ok())
+                        .filter(|n| *n > 0)
+                        .ok_or_else(bad)?;
+                    let mut conditions = r.clone();
+                    conditions
+                        .as_object_mut()
+                        .ok_or_else(bad)?
+                        .remove("override_port");
+                    let m = Matcher::route(&conditions, &plan.listeners)?;
+                    m.check(&tags)?;
+                    plan.inspect |= m.inspects();
+                    plan.needs_process |= m.needs_process();
+                    plan.routes.push((m, Decision::OverridePort(port)));
+                    continue;
+                }
                 "reject" => Decision::Reject,
                 "route" => decision(r["outbound"].as_str().ok_or_else(bad)?)?,
                 _ => return Err(bad()),
             };
-            let m = Matcher::compile(r)?;
+            let m = Matcher::route(r, &plan.listeners)?;
             m.check(&tags)?;
+            plan.inspect |= m.inspects();
+            plan.needs_process |= m.needs_process();
             plan.routes.push((m, action));
         }
         Ok(plan)
     }
+    pub fn local_only(&self) -> bool {
+        self.sources.iter().all(|v| v["type"] == "inline")
+            && self.feeds.is_empty()
+            && self.dns.supports_direct()
+    }
     pub async fn load(&self, client: &Client) -> io::Result<Snapshot> {
+        self.load_from(Some(client)).await
+    }
+    pub async fn load_from(&self, client: Option<&Client>) -> io::Result<Snapshot> {
         let mut sets = HashMap::new();
         let mut cache = Vec::new();
         for set in &self.sources {
             let tag = set["tag"].as_str().ok_or_else(bad)?;
-            let (compiled, source) = remote::fetch(client, set).await?;
+            let (compiled, source) = if let Some(id) = set["http_client"].as_str() {
+                // A feed can use its own service account. A failed path must
+                // never fall back to another account or a direct connection.
+                let path = self.paths.route(self.feeds[id])?;
+                let source = self.paths.client(&path).await?;
+                remote::fetch(&source, set).await?
+            } else {
+                if let Some(client) = client {
+                    remote::fetch(client, set).await?
+                } else if set["type"] == "inline" {
+                    (Set::source(&set["rules"])?, set.clone())
+                } else {
+                    return Err(bad());
+                }
+            };
             sets.insert(tag.to_owned(), compiled);
             cache.push(source);
         }
         Ok(Snapshot(sets, Value::Array(cache)))
     }
-    pub fn decide(&self, s: &Snapshot, t: &Target) -> Option<Decision> {
-        self.matched(s, t).or(self.final_route)
+    pub fn default_index(&self) -> usize {
+        if let Some(Decision::Via(i)) = self.final_route {
+            i
+        } else {
+            self.paths.default_index()
+        }
     }
+    #[cfg(test)]
+    pub fn decide(&self, s: &Snapshot, t: &Target) -> Option<Decision> {
+        let mut target = *t;
+        self.evaluate(s, &mut target, true)
+    }
+    #[cfg(test)]
     pub fn matched(&self, s: &Snapshot, t: &Target) -> Option<Decision> {
-        self.routes
-            .iter()
-            .find(|(rule, _)| rule.matches(t, &s.0))
-            .map(|(_, d)| *d)
+        let mut target = *t;
+        self.evaluate(s, &mut target, false)
+    }
+    #[cfg(test)]
+    pub fn evaluate(&self, s: &Snapshot, t: &mut Target, use_final: bool) -> Option<Decision> {
+        self.step(s, t, use_final, &mut 0)
+    }
+    pub fn step(
+        &self,
+        s: &Snapshot,
+        t: &mut Target,
+        use_final: bool,
+        cursor: &mut usize,
+    ) -> Option<Decision> {
+        let off = self.paused.read().unwrap();
+        for (i, (rule, d)) in self.routes.iter().enumerate().skip(*cursor) {
+            *cursor = i + 1;
+            if off.contains(&i) || !rule.matches(t, &s.0) {
+                continue;
+            }
+            match d {
+                Decision::OverridePort(port) => t.addr.set_port(*port),
+                other => return Some(*other),
+            }
+        }
+        self.final_route.filter(|_| use_final)
+    }
+    pub fn change(&self, path: &str) -> io::Result<()> {
+        let args = path.trim_start_matches('/').split('/').collect::<Vec<_>>();
+        let index = |s: &str| s.parse::<usize>().map_err(|_| bad());
+        match args.as_slice() {
+            ["rules", "refresh"] => self.updates.request("manual"),
+            ["rules", "test"] => self.paths.test.notify_one(),
+            ["rules", "rule", i, on] => {
+                let i = index(i)?;
+                let (_, d) = self.routes.get(i).ok_or_else(bad)?;
+                if *d == Decision::Reject {
+                    return Err(bad());
+                }
+                let mut off = self.paused.write().unwrap();
+                let changed = match *on {
+                    "true" => off.remove(&i),
+                    "false" => off.insert(i),
+                    _ => return Err(bad()),
+                };
+                drop(off);
+                if changed {
+                    self.updates.request("rule")
+                }
+            }
+            ["rules", "node", i, on] => {
+                if self
+                    .paths
+                    .enable(index(i)?, on.parse().map_err(|_| bad())?)?
+                {
+                    self.updates.request("protocol")
+                }
+            }
+            ["rules", "select", g, m] => {
+                if self.paths.select(index(g)?, index(m)?)? {
+                    self.updates.request("selection")
+                }
+            }
+            _ => return Err(bad()),
+        }
+        Ok(())
+    }
+    pub fn report(&self) -> Value {
+        let off = self.paused.read().unwrap();
+        let rules=self.routes.iter().enumerate().map(|(i,(_,d))|serde_json::json!({"index":i,"action":format!("{d:?}"),"enabled":!off.contains(&i),"locked":*d==Decision::Reject})).collect::<Vec<_>>();
+        drop(off);
+        let feeds=self.sources.iter().filter(|s|s["type"]=="remote").map(|s|serde_json::json!({"tag":s["tag"],"update_interval":s["update_interval"],"http_client":s["http_client"]})).collect::<Vec<_>>();
+        serde_json::json!({"feeds":feeds,"rules":rules,"outbounds":self.paths.report(),"refresh":self.updates.status(),"sets":self.sources.len(),"interval_seconds":900})
     }
 }
 pub struct Snapshot(Sets, pub Value);
@@ -388,7 +728,11 @@ mod tests {
             name: "test",
             addr: "1.0.1.1:80".parse().unwrap(),
             network: "tcp",
-            query: ""
+            query: "",
+            inbound: "",
+            process: "",
+            source: None,
+            protocol: "",
         }));
         for bad in [
             vec![2, 0],
@@ -424,6 +768,29 @@ mod tests {
         }
     }
     #[test]
+    fn exported_http_client_and_dns_defaults() {
+        let mut value = json!({
+            "outbounds":[{"type":"hysteria2","tag":"gateway"}],
+            "http_clients":[{"tag":"rules","version":2,"detour":"gateway"}],
+            "route":{"rule_set":[{"tag":"geo","type":"remote","http_client":"rules",
+                "url":"https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs",
+                "update_interval":"24h0m0s"}]}
+        });
+        assert!(Plan::parse(&value).is_ok());
+        for version in [json!(3), json!("2"), json!(1), json!(null)] {
+            value["http_clients"][0]["version"] = version;
+            assert!(Plan::parse(&value).is_err());
+        }
+        value["http_clients"][0] = json!({"tag":"rules","detour":"gateway"});
+        assert!(Plan::parse(&value).is_ok());
+        value["dns"] = json!({"servers":[{"type":"fakeip","tag":"fake","inet4_range":"198.18.0.0/15","inet6_range":"2001:2::/48"},{"type":"local","tag":"real"}]});
+        assert!(Plan::parse(&value).is_err());
+        value["dns"]["final"] = json!("fake");
+        assert!(Plan::parse(&value).is_err());
+        value["dns"]["final"] = json!("real");
+        assert!(Plan::parse(&value).is_ok());
+    }
+    #[test]
     fn profile_rules_and_dns() {
         let cfg = json!({
             "outbounds":[{"type":"direct","tag":"local"},{"type":"hysteria2","tag":"proxy"}],
@@ -450,6 +817,10 @@ mod tests {
             network: "tcp",
             addr: "203.0.113.1:443".parse().unwrap(),
             query: "",
+            inbound: "",
+            process: "",
+            source: None,
+            protocol: "",
         };
         assert_eq!(p.matched(&snap, &unmatched), None);
         assert_eq!(p.decide(&snap, &unmatched), Some(Decision::Gateway));
@@ -466,7 +837,11 @@ mod tests {
                         name,
                         network: net,
                         addr: "203.0.113.1:443".parse().unwrap(),
-                        query: ""
+                        query: "",
+                        inbound: "",
+                        process: "",
+                        source: None,
+                        protocol: "",
                     }
                 ),
                 Some(route)
@@ -508,6 +883,102 @@ mod tests {
             json!({"route":{"rule_set":[{"tag":"x","type":"remote","url":"http://localhost/"}]}}),
         ] {
             assert!(Plan::parse(&v).is_err())
+        }
+    }
+
+    #[test]
+    fn match_source_protocol_and_continue_after_port_rewrite() {
+        let p=Plan::parse(&json!({"outbounds":[{"type":"direct","tag":"d"}],"route":{"final":"d","rules":[
+            {"action":"route-options","port_range":["443:445","8000:"],"override_port":8080},
+            {"domain_regex":"^api[0-9]+[.]","domain_keyword":"EdGe","source_ip_cidr":"192.0.2.0/24","ip_version":4,"protocol":["http","tls"],"port":8080,"action":"reject"}
+        ]}})).unwrap();
+        let s = Snapshot(Default::default(), Value::Null);
+        let base = Target {
+            name: "Api7.example",
+            source: Some("192.0.2.255".parse().unwrap()),
+            addr: "203.0.113.1:443".parse().unwrap(),
+            protocol: "tls",
+            network: "tcp",
+            query: "",
+            inbound: "",
+            process: "",
+        };
+        for (port, expected) in [
+            (442, 442),
+            (443, 8080),
+            (445, 8080),
+            (446, 446),
+            (8000, 8080),
+            (65535, 8080),
+        ] {
+            let mut target = base;
+            target.addr.set_port(port);
+            let decision = p.evaluate(&s, &mut target, true);
+            assert_eq!(target.addr.port(), expected);
+            assert_eq!(decision == Some(Decision::Reject), expected == 8080);
+        }
+        assert_eq!(
+            p.matched(
+                &s,
+                &Target {
+                    name: "theEDGE.example",
+                    ..base
+                }
+            ),
+            Some(Decision::Reject)
+        );
+        for target in [
+            Target {
+                name: "aapi1.example",
+                ..base
+            },
+            Target {
+                source: None,
+                ..base
+            },
+            Target {
+                protocol: "",
+                ..base
+            },
+            Target {
+                addr: "[2001:db8::1]:443".parse().unwrap(),
+                ..base
+            },
+            Target {
+                source: Some("192.0.3.0".parse().unwrap()),
+                ..base
+            },
+        ] {
+            assert_eq!(p.decide(&s, &target), Some(Decision::Direct));
+        }
+        assert!(p.inspect);
+        p.change("/rules/rule/0/false").unwrap();
+        assert_eq!(p.matched(&s, &base), None);
+        assert!(Matcher::compile(
+            &json!({"source_ip_cidr":"2001:db8::/32","ip_version":6,"port_range":":443"})
+        )
+        .unwrap()
+        .matches(
+            &Target {
+                source: Some("2001:db8::1".parse().unwrap()),
+                addr: "[2001:db8::5]:443".parse().unwrap(),
+                ..base
+            },
+            &s.0
+        ));
+        for rule in [
+            json!({"protocol":"other"}),
+            json!({"port_range":"99:1"}),
+            json!({"port_range":":"}),
+            json!({"port_range":"65536:"}),
+            json!({"port_range":"1"}),
+            json!({"domain_regex":"["}),
+            json!({"domain_keyword":""}),
+            json!({"ip_version":5}),
+            json!({"action":"route-options","override_port":0}),
+            json!({"action":"route-options","override_port":65536}),
+        ] {
+            assert!(Plan::parse(&json!({"route":{"rules":[{"action":"reject","type":"logical","mode":"or","rules":[rule]}]}})).is_err());
         }
     }
 }

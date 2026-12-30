@@ -244,61 +244,16 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for QuicMeteredStream<S> {
 
 type Message = (Address, Vec<u8>);
 type FlowReply = (Address, Vec<u8>, Option<wireguard::bridge::BridgePermit>);
-type Sender = mpsc::Sender<Vec<u8>>;
-// Key by association *and* original destination. A rewrite must not change
-// the address used for the reverse path (notably the WireGuard IP tuple).
-struct Flows<K> {
-    map: HashMap<(K, Address), Sender>,
-    tasks: JoinSet<io::Result<()>>,
-    tx: mpsc::Sender<(K, FlowReply)>,
-    rx: mpsc::Receiver<(K, FlowReply)>,
-}
-impl<K: Copy + Eq + Hash + Send + 'static> Flows<K> {
-    fn new() -> Self {
-        let (tx, rx) = mpsc::channel(256);
-        Self {
-            map: HashMap::new(),
-            tasks: JoinSet::new(),
-            tx,
-            rx,
-        }
-    }
-    fn remove(&mut self, key: K) {
-        self.map.retain(|(id, _), _| *id != key);
-    }
-    fn active_len(&self) -> u32 {
-        self.tasks.len().min(u32::MAX as usize) as u32
-    }
-    /// Returns `true` if the datagram was accepted, `false` if dropped due to queue overflow or flow cap.
-    fn forward(&mut self, s: &Session, key: K, addr: Address, data: Vec<u8>) -> bool {
-        while let Some(result) = self.tasks.try_join_next() {
-            if !matches!(result, Ok(Ok(()))) {
-                tracing::debug!(protocol = s.protocol, "UDP flow stopped");
-            }
-        }
-        let tuple = (key, addr.clone());
-        if let Some(tx) = self.map.get(&tuple).filter(|tx| !tx.is_closed()) {
-            return tx.try_send(data).is_ok();
-        }
-        self.map.retain(|_, tx| !tx.is_closed());
-        if self.tasks.len() >= MAX_FLOWS {
-            return false;
-        }
-        let (tx, rx) = mpsc::channel(64);
-        let accepted = tx.try_send(data).is_ok();
-        self.map.insert(tuple, tx);
-        self.tasks
-            .spawn(relay(s.clone(), key, addr, rx, self.tx.clone()));
-        accepted
-    }
-}
+mod flows;
+use flows::Flows;
+type ReplyQueue<K> = mpsc::Sender<(tokio::task::Id, K, FlowReply)>;
 
 async fn relay<K: Copy>(
     s: Session,
     key: K,
     addr: Address,
     mut input: mpsc::Receiver<Vec<u8>>,
-    tx: mpsc::Sender<(K, FlowReply)>,
+    tx: ReplyQueue<K>,
 ) -> io::Result<()> {
     if s.rules.private_network_reserved() && routing::is_private_overlay_host(&addr.host()) {
         let mut bridge = s
@@ -326,7 +281,7 @@ async fn relay<K: Copy>(
                     if !permit.permitted() { return Ok(()); }
                     let size = data.len() as u64;
                     if tokio::select! {
-                        result = tx.send((key, (addr.clone(), data, Some(permit.clone())))) => result.is_err(),
+                        result = tx.send((tokio::task::id(), key, (addr.clone(), data, Some(permit.clone())))) => result.is_err(),
                         _ = permit.revoked() => true,
                     } { return Ok(()); }
                     if let Some(meter) = &meter { meter.add(0, size); }
@@ -374,13 +329,13 @@ async fn relay<K: Copy>(
             Some((_, data)) = router.replies.recv() => {
                 // Keep the bounded QUIC sender backpressured all the way
                 // through the outer transport queue during large downloads.
-                if tx.send((key, (addr.clone(), data, None))).await.is_err() {
+                if tx.send((tokio::task::id(), key, (addr.clone(), data, None))).await.is_err() {
                     return Ok(());
                 }
                 continue;
             }
             _ = tokio::time::sleep(IDLE) => return Ok(()),
         };
-        let _ = tx.try_send((key, (addr.clone(), data, None)));
+        let _ = tx.try_send((tokio::task::id(), key, (addr.clone(), data, None)));
     }
 }

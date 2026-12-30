@@ -81,7 +81,11 @@ it("exports only the selected account by POST and preserves the binary profile",
   });
   exportMixedDevice(4, "abc", "wg-abc", "vpn.example.org");
   expect(post).toHaveBeenCalledWith("/policy/devices", {
-    action: "export_mixed", revision: 4, id: "abc", private_id: "wg-abc", host: "vpn.example.org",
+    action: "export_mixed",
+    revision: 4,
+    id: "abc",
+    private_id: "wg-abc",
+    host: "vpn.example.org",
   });
   const profile = { config: { outbounds: [] }, bpf: "AwH/", frames: [] };
   expect(
@@ -119,4 +123,26 @@ it("round-trips plan rules and rejects broken account drafts", () => {
     { assignments: [{ user: "x", rules: [] }] },
   ])
     expect(() => parseDraft(JSON.stringify({ ...base, ...invalid }))).toThrow();
+});
+
+it("round trips integer weights and rejects malformed maps", () => {
+  const draft = (weight: unknown) =>
+    JSON.stringify({
+      nodes: [],
+      sets: [],
+      groups: [
+        {
+          id: "exit",
+          mode: "weighted",
+          options: ["a", "b"],
+          default: "a",
+          weights: { a: weight, b: 0 },
+        },
+      ],
+      routes: [],
+      bindings: [],
+    });
+  expect(parseDraft(draft(3)).groups[0].weights).toEqual({ a: 3, b: 0 });
+  for (const w of [-1, 2.5, "3", 65536])
+    expect(() => parseDraft(draft(w))).toThrow();
 });

@@ -19,6 +19,19 @@ use tokio::{
     time::timeout,
 };
 
+/// Reply in the client's address space. A connected UDP socket has already
+/// validated the actual upstream peer. For names, keep the resolved IP and
+/// restore the original service port.
+pub(super) fn reply_source(request: &Address, mut peer: SocketAddr) -> SocketAddr {
+    match request {
+        Address::SocketAddress(original) => *original,
+        Address::DomainNameAddress(_, port) => {
+            peer.set_port(*port);
+            peer
+        }
+    }
+}
+
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const MAX_UDP_PEERS: usize = 256;
 
@@ -338,7 +351,7 @@ pub(super) async fn dial(
     dns: &DnsResolver,
     mut target: Address,
     hint: Option<&str>,
-) -> io::Result<proxy_transport::ProxyStream> {
+) -> io::Result<(proxy_transport::ProxyStream, crate::SelectionFeedback)> {
     let route = select_route(rules, &mut target, false, hint)?;
     dial_route(dns, target, hint, route, rules.private_network_reserved()).await
 }
@@ -349,7 +362,7 @@ async fn dial_route(
     hint: Option<&str>,
     (rule, servers, feedback): Route,
     private_network_reserved: bool,
-) -> io::Result<proxy_transport::ProxyStream> {
+) -> io::Result<(proxy_transport::ProxyStream, crate::SelectionFeedback)> {
     let started = Instant::now();
     let host = target.host();
     let selected = transport(rule.as_deref());
@@ -375,7 +388,7 @@ async fn dial_route(
         success = result.is_ok(), error_kind = ?result.as_ref().err().map(io::Error::kind),
         "encrypted route"
     );
-    result
+    result.map(|stream| (stream, feedback))
 }
 
 pub(super) enum Next<P = u64> {
@@ -446,13 +459,13 @@ pub(super) async fn prepare(
             let host = target.host();
             let route = finish_route(&mut target, ip)?;
             guard_private_overlay(rules, &target)?;
-            let upstream = timeout(
+            let (upstream, feedback) = timeout(
                 CONNECT_TIMEOUT,
                 dial_route(dns, target, None, route, rules.private_network_reserved()),
             )
             .await??;
             return Ok(Next::Relay(
-                super::meter::Stream::new(upstream, peer, &host, port),
+                super::meter::Stream::new(upstream, peer, &host, port).track(feedback),
                 prefix,
             ));
         }
@@ -489,9 +502,9 @@ pub(super) async fn prepare(
     tracing::debug!(protocol, source, destination=?target, "encrypted ingress");
     timeout(CONNECT_TIMEOUT, async {
         let host = hint.clone().unwrap_or_else(|| target.host());
-        let upstream = dial(rules, dns, target, hint.as_deref()).await?;
+        let (upstream, feedback) = dial(rules, dns, target, hint.as_deref()).await?;
         Ok(Next::Relay(
-            super::meter::Stream::new(upstream, peer, &host, port),
+            super::meter::Stream::new(upstream, peer, &host, port).track(feedback),
             prefix,
         ))
     })
@@ -502,7 +515,30 @@ pub(super) async fn prepare(
     })?
 }
 
+use bifrost_admin::policy::Reservation;
+use std::sync::{Arc as Shared, Weak};
+
+#[derive(Debug)]
+struct PoolFeedback(
+    Shared<Reservation>,
+    Option<tokio::sync::watch::Receiver<()>>,
+);
+impl crate::server::UpstreamFeedback for PoolFeedback {
+    fn pool_permit(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        self.1.clone()
+    }
+    fn failed(&self) {
+        self.0.failed()
+    }
+}
+
+// A router belongs to an authenticated association. Keep a weak reference
+// only: the actual forwarding worker owns the slot until teardown.
+tokio::task_local! {
+    static DATAGRAM: std::cell::RefCell<Option<Shared<Reservation>>>;
+}
 pub(super) struct DatagramRouter {
+    pins: std::collections::HashMap<(SocketAddr, Address), Weak<Reservation>>,
     peer: Option<super::inspect::Peer>,
     flows: EncryptedFlows,
     names: sniff::QuicHints<Address>,
@@ -520,6 +556,7 @@ impl DatagramRouter {
         Self {
             peer: None,
             flows: EncryptedFlows::default(),
+            pins: Default::default(),
             names: sniff::QuicHints::default(),
             h3: Default::default(),
             tx,
@@ -586,7 +623,22 @@ impl DatagramRouter {
         };
         let original_port = target.port();
         let host = hint.map(str::to_owned).unwrap_or_else(|| target.host());
-        let (rule, feedback) = upstream(rules, dns, &mut target, true, hint).await?;
+        let key = (client, target.clone());
+        let previous = self.pins.get(&key).and_then(Weak::upgrade);
+        let (rule, feedback) = DATAGRAM
+            .scope(previous.into(), async {
+                let result = upstream(rules, dns, &mut target, true, hint).await?;
+                if let Some(slot) = DATAGRAM.with(|cell| cell.take()) {
+                    if self.pins.len() >= MAX_UDP_PEERS {
+                        self.pins.retain(|_, v| v.strong_count() > 0)
+                    }
+                    if self.pins.len() < MAX_UDP_PEERS || self.pins.contains_key(&key) {
+                        self.pins.insert(key, Shared::downgrade(&slot));
+                    }
+                }
+                Ok::<_, io::Error>(result)
+            })
+            .await?;
         tracing::trace!(
             network = "udp", stage = "route", destination = ?target, quic_sni = hint,
             outbound = transport(rule.as_deref()), "encrypted route"
@@ -746,6 +798,9 @@ impl Scoped {
                     .decide_account(self.protocol, &self.user, t, host),
                 None => snapshot.document.decide(self.protocol, &self.user, host),
             };
+            let previous = DATAGRAM.try_with(|cell| cell.take()).ok().flatten();
+            let (d, slot) = snapshot.dispatch(d, self.protocol, &self.user, previous.as_ref());
+            let _ = DATAGRAM.try_with(|cell| cell.replace(slot.clone()));
             self.policies
                 .observe(&snapshot, self.protocol, &self.user, &d);
             match d.target {
@@ -768,8 +823,18 @@ impl Scoped {
                     }
                     rules.host = None;
                     rules.host_protocol = None;
+                    if d.proxy.is_some() && rules.ignored.all {
+                        return blocked();
+                    }
                     rules.proxy = if d.target == "direct" { None } else { d.proxy };
-                    rules.upstream_feedback = None;
+                    rules.upstream_feedback = slot.map(|lease| {
+                        let permit = DATAGRAM.try_with(|_| ()).is_err().then(|| {
+                            self.policies
+                                .pool_permit(snapshot.revision, self.protocol, &self.user)
+                        });
+                        Shared::new(PoolFeedback(lease, permit))
+                            as Shared<dyn crate::server::UpstreamFeedback>
+                    });
                     rules.name_independent_route = d.target == "direct" && !by_name;
                     return rules;
                 }
@@ -782,10 +847,70 @@ impl Scoped {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn translated_datagrams_restore_the_client_destination() {
+        let target = "203.0.113.40:44990"
+            .parse::<std::net::SocketAddr>()
+            .unwrap();
+        let peer = "[::1]:8080".parse().unwrap();
+        assert_eq!(
+            super::reply_source(&super::Address::SocketAddress(target), peer),
+            target
+        );
+        assert_eq!(
+            super::reply_source(
+                &super::Address::DomainNameAddress("example.test".into(), 53),
+                peer
+            ),
+            "[::1]:53".parse().unwrap()
+        );
+    }
+
     use super::*;
     use crate::server::ResolvedRules;
     use std::{collections::HashMap, sync::Arc};
     use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn pooled_exits_stick_to_associations_and_fail_closed() {
+        let env = bifrost_admin::test_support::TestAdminState::builder().build();
+        std::fs::write(
+            env.data_dir().join("policies.json"),
+            r#"{"revision":1,"history":[],"document":{
+        "nodes":[{"id":"b","endpoint":"trojan://127.0.0.1:9011","credential":"EDGE_B"},
+        {"id":"c","endpoint":"trojan://127.0.0.1:9012","credential":"EDGE_C"}],
+        "groups":[{"id":"pool","mode":"weighted","options":["b","c"],"default":"b"}],
+        "bindings":[{"protocol":"tuic","user":"app","target":"pool"}]}}"#,
+        )
+        .unwrap();
+        let center = Arc::new(bifrost_admin::policy::Center::open(env.data_dir()));
+        let rules = scoped(
+            Arc::new(crate::server::NoOpRulesResolver),
+            center,
+            "tuic",
+            "app",
+        );
+        let resolve = || rules.resolve("https://app.test/", "GET");
+        let mut router = DatagramRouter::new();
+        let client = "127.0.0.1:12000".parse().unwrap();
+        let dst = address("app.test", 1234).unwrap();
+        let dns = DnsResolver::new(false);
+        for _ in 0..12 {
+            assert!(router
+                .direct(rules.as_ref(), &dns, client, dst.clone(), b"packet")
+                .await
+                .unwrap()
+                .is_none());
+            assert_eq!(router.pins.len(), 1);
+        }
+        let c = resolve();
+        assert!(c.proxy.unwrap().ends_with("EDGE_C"));
+        c.upstream_feedback.unwrap().failed();
+        let b = resolve();
+        assert!(b.proxy.unwrap().ends_with("EDGE_B"));
+        b.upstream_feedback.unwrap().failed();
+        assert!(resolve().check_route().is_err());
+    }
 
     #[test]
     fn private_overlay_namespace_reservation() {

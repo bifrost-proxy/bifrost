@@ -196,6 +196,8 @@ fn disconnect_eviction_and_sanitization_never_leak_secrets() {
     ));
     h.record_datagram_drop();
     h.record_udp_queue_overflow();
+    h.record_udp_capacity_drop();
+    h.record_udp_reclaim();
     h.add_marker("reconnect", "reconnected after timeout");
     h.mark_closed("Authentication failed for secret=my_password_123");
 
@@ -207,6 +209,8 @@ fn disconnect_eviction_and_sanitization_never_leak_secrets() {
     assert_eq!(detail.summary.close_reason.as_deref(), Some("auth_failed"));
     assert_eq!(detail.summary.datagram_drops, 1);
     assert_eq!(detail.summary.udp_queue_overflows, 1);
+    assert_eq!(detail.summary.udp_reclaims, 1);
+    assert_eq!(detail.summary.udp_capacity_drops, 1);
     assert_eq!(detail.summary.correlation_scope, "local_hop_only");
 
     // Cap tracked connections to MAX_TRACKED_CONNECTIONS.

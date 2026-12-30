@@ -19,6 +19,27 @@ async fn varint(r: &mut (impl AsyncRead + Unpin)) -> io::Result<u64> {
     }
     Ok(x)
 }
+// Hysteria 2 TCPResponse has two separately length-prefixed fields.
+// Read exactly these fields so the first payload byte stays in the stream.
+pub(super) async fn tcp_response(r: &mut (impl AsyncRead + Unpin)) -> io::Result<()> {
+    let status = r.read_u8().await?;
+    if status != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            format!("upstream rejected TCP target (status={status})"),
+        ));
+    }
+    let mut buffer = [0; 4096];
+    for _ in 0..2 {
+        let size = varint(r).await?;
+        if size > buffer.len() as u64 {
+            return Err(invalid());
+        }
+        r.read_exact(&mut buffer[..size as usize]).await?;
+    }
+    Ok(())
+}
+
 async fn string(r: &mut (impl AsyncRead + Unpin), n: u64) -> io::Result<String> {
     if !(1..=263).contains(&n) {
         return Err(invalid());
@@ -338,5 +359,34 @@ mod udp_tunnel_tests {
         )
         .await
         .is_err());
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn hysteria_response_preserves_the_first_payload_byte() {
+    for (message, pad) in [(0, 0), (3, 63), (0, 64), (127, 257), (4096, 4096)] {
+        let mut data = vec![0u8];
+        for n in [message, pad] {
+            if n < 64 {
+                data.push(n as u8);
+            } else {
+                data.extend((0x4000 | n as u16).to_be_bytes());
+            }
+            data.extend(vec![42; n]);
+        }
+        data.extend(b"payload");
+        let mut reader = data.as_slice();
+        tcp_response(&mut reader).await.unwrap();
+        assert_eq!(reader, b"payload");
+    }
+    for value in [
+        &[1][..],
+        &[0, 0, 0x40],
+        &[0, 2, 3],
+        &[0, 0, 0x50, 1],
+        &[0, 0xff, 255, 255, 255, 255, 255, 255, 255],
+    ] {
+        assert!(tcp_response(&mut &value[..]).await.is_err());
     }
 }

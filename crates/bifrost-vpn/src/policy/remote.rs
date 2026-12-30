@@ -8,9 +8,12 @@ use hyper_util::rt::TokioIo;
 use tokio_rustls::rustls::{self, pki_types::ServerName};
 
 const FEED: &str = "http://rules.bifrost.invalid/v1/rules?";
-const GEO: &str = "https://raw.githubusercontent.com/SagerNet/";
+
 pub(super) fn validate(s: &Value) -> io::Result<()> {
     fields(s, "type tag format url http_client update_interval rules")?;
+    if let Some(v) = s.get("update_interval") {
+        crate::paths::duration(v.as_str().ok_or_else(bad)?)?;
+    }
     if s["type"] == "inline" {
         Set::source(&s["rules"])?;
         return Ok(());
@@ -26,66 +29,144 @@ pub(super) fn validate(s: &Value) -> io::Result<()> {
     {
         return Ok(());
     }
-    match url.strip_prefix(GEO){
-        Some("sing-geosite/rule-set/geosite-geolocation-cn.srs"|"sing-geosite/rule-set/geosite-geolocation-!cn.srs"|"sing-geoip/rule-set/geoip-cn.srs")=>Ok(()),
-        _=>Err(invalid("Unsupported remote rule set. Use a Bifrost source feed or a supported geosite/geoip set."))
+    if s.get("format").is_some_and(|v| v != "binary") || url.len() > 2048 || url.contains('#') {
+        return Err(bad());
     }
+    let uri = url.parse::<hyper::Uri>().map_err(|_| bad())?;
+    let host = uri.host().ok_or_else(bad)?;
+    if s.get("format").is_none() && !uri.path().ends_with(".srs") {
+        return Err(bad());
+    }
+    if uri.scheme_str() != Some("https")
+        || !matches!(
+            uri.authority().unwrap().as_str().strip_prefix(host),
+            Some("" | ":443")
+        )
+        || !profile::valid_host(host)
+    {
+        return Err(invalid(
+            "Remote binary rules require an HTTPS URL on port 443 without credentials",
+        ));
+    }
+    Ok(())
 }
-pub(super) async fn http(
-    mut stream: Connection,
+pub(crate) async fn tls_stream(
+    stream: Connection,
+    host: &str,
+    alpn: Vec<Vec<u8>>,
+    ca: Option<&str>,
+) -> io::Result<tokio_rustls::client::TlsStream<Connection>> {
+    let cfg = tls_config(alpn, ca)?;
+    let name = ServerName::try_from(host.to_owned()).map_err(|_| bad())?;
+    tokio_rustls::TlsConnector::from(Arc::new(cfg))
+        .connect(name, stream)
+        .await
+}
+pub(super) fn tls_config(alpn: Vec<Vec<u8>>, ca: Option<&str>) -> io::Result<rustls::ClientConfig> {
+    let mut roots = rustls::RootCertStore::empty();
+    if let Some(pem) = ca {
+        use rustls::pki_types::{pem::PemObject, CertificateDer};
+        for cert in CertificateDer::pem_slice_iter(pem.as_bytes()) {
+            roots.add(cert.map_err(|_| bad())?).map_err(|_| bad())?;
+        }
+        if roots.is_empty() {
+            return Err(bad());
+        }
+    } else {
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    }
+    let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(io::Error::other)?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    cfg.alpn_protocols = alpn;
+    Ok(cfg)
+}
+pub(crate) async fn http(
+    stream: Connection,
     host: &str,
     path: &str,
     tls: bool,
     dns: Option<Vec<u8>>,
 ) -> io::Result<Bytes> {
     if tls {
-        let mut roots = rustls::RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(io::Error::other)?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-        let name = ServerName::try_from(host.to_owned()).map_err(|_| bad())?;
-        stream = Box::new(
-            tokio_rustls::TlsConnector::from(Arc::new(cfg))
-                .connect(name, stream)
-                .await?,
-        );
+        return https(stream, host, path, dns, None).await;
     }
-    let (mut tx, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-        .await
-        .map_err(io::Error::other)?;
-    let request = async {
-        let (req, data) = if let Some(b) = dns {
-            (
-                Request::post(path)
-                    .header("Content-Type", "application/dns-message")
-                    .header("Accept", "application/dns-message"),
-                b,
-            )
-        } else {
-            (Request::get(path), vec![])
-        };
-        let req = req
-            .header("Host", host)
-            .header("Connection", "close")
-            .body(Full::new(Bytes::from(data)))
-            .map_err(|_| bad())?;
-        let res = tx.send_request(req).await.map_err(io::Error::other)?;
-        if !res.status().is_success() {
-            return Err(invalid("Gateway policy or DNS request failed"));
-        }
-        Ok(Limited::new(res.into_body(), 4 * 1024 * 1024)
-            .collect()
-            .await
-            .map_err(|_| bad())?
-            .to_bytes())
+    exchange(stream, host, path, dns, false).await
+}
+pub(super) async fn https(
+    stream: Connection,
+    host: &str,
+    path: &str,
+    dns: Option<Vec<u8>>,
+    ca: Option<&str>,
+) -> io::Result<Bytes> {
+    let connected =
+        tls_stream(stream, host, vec![b"h2".to_vec(), b"http/1.1".to_vec()], ca).await?;
+    let h2 = connected.get_ref().1.alpn_protocol() == Some(b"h2");
+    exchange(Box::new(connected), host, path, dns, h2).await
+}
+
+async fn exchange(
+    stream: Connection,
+    host: &str,
+    path: &str,
+    dns: Option<Vec<u8>>,
+    h2: bool,
+) -> io::Result<Bytes> {
+    let (req, data) = if let Some(b) = dns {
+        (
+            Request::post(path)
+                .header("Content-Type", "application/dns-message")
+                .header("Accept", "application/dns-message"),
+            b,
+        )
+    } else {
+        (Request::get(path), vec![])
     };
-    tokio::pin!(request);
-    tokio::select! {v=&mut request=>v,r=conn=>{r.map_err(io::Error::other)?;request.await}}
+    let req = if h2 {
+        req.uri(format!("https://{host}{path}"))
+            .version(hyper::Version::HTTP_2)
+    } else {
+        req.header("Host", host).header("Connection", "close")
+    }
+    .body(Full::new(Bytes::from(data)))
+    .map_err(|_| bad())?;
+    let io = TokioIo::new(stream);
+    if h2 {
+        let (mut tx, conn) =
+            hyper::client::conn::http2::handshake(hyper_util::rt::TokioExecutor::new(), io)
+                .await
+                .map_err(io::Error::other)?;
+        let request = receive(tx.send_request(req));
+        tokio::pin!(request);
+        tokio::select! {v=&mut request=>v,r=conn=>{r.map_err(io::Error::other)?;request.await}}
+    } else {
+        let (mut tx, conn) = hyper::client::conn::http1::handshake(io)
+            .await
+            .map_err(io::Error::other)?;
+        let request = receive(tx.send_request(req));
+        tokio::pin!(request);
+        tokio::select! {v=&mut request=>v,r=conn=>{r.map_err(io::Error::other)?;request.await}}
+    }
+}
+async fn receive(
+    request: impl std::future::Future<
+        Output = Result<hyper::Response<hyper::body::Incoming>, hyper::Error>,
+    >,
+) -> io::Result<Bytes> {
+    let res = request.await.map_err(io::Error::other)?;
+    if !res.status().is_success() {
+        return Err(invalid("Gateway policy or DNS request failed"));
+    }
+    Ok(Limited::new(res.into_body(), 4 * 1024 * 1024)
+        .collect()
+        .await
+        .map_err(|_| bad())?
+        .to_bytes())
 }
 pub(super) async fn fetch(client: &Client, set: &Value) -> io::Result<(Set, Value)> {
     validate(set)?;
@@ -127,6 +208,37 @@ mod tests {
     use super::*;
     use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
     #[tokio::test]
+    async fn h2_download_uses_authority_and_exact_query() {
+        use hyper_util::rt::TokioExecutor;
+        for post in [false, true] {
+            let (stream, peer) = duplex(4096);
+            let service =
+                hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| async move {
+                    assert_eq!(req.uri().authority().unwrap(), "resolver.test");
+                    assert_eq!(req.uri().path_and_query().unwrap(), "/policy?q=1");
+                    assert_eq!(req.method(), if post { "POST" } else { "GET" });
+                    assert!(!req.headers().contains_key("connection"));
+                    if post {
+                        assert_eq!(
+                            req.into_body().collect().await.unwrap().to_bytes(),
+                            &b"dns"[..]
+                        );
+                    }
+                    Ok::<_, io::Error>(hyper::Response::new(Full::new(Bytes::from_static(b"body"))))
+                });
+            let builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
+            let server = builder.serve_connection(TokioIo::new(peer), service);
+            let request = exchange(
+                Box::new(stream),
+                "resolver.test",
+                "/policy?q=1",
+                post.then(|| b"dns".to_vec()),
+                true,
+            );
+            tokio::select! {r=request=>assert_eq!(r.unwrap(),&b"body"[..]),r=server=>panic!("early server exit {r:?}")}
+        }
+    }
+    #[tokio::test]
     async fn isolated_http_checks_the_dns_body_and_rejects_redirects() {
         let (stream, mut peer) = duplex(4096);
         let server = async {
@@ -156,8 +268,30 @@ mod tests {
         assert!(result.unwrap_err().to_string().contains("request failed"));
         let (stream, peer) = duplex(4096);
         drop(peer);
-        assert!(dns::doh(Box::new(stream), "resolver.test", vec![1, 2])
-            .await
-            .is_err());
+        assert!(dns::doh(
+            Box::new(stream),
+            "resolver.test",
+            "/dns-query",
+            vec![1, 2],
+            None
+        )
+        .await
+        .is_err());
+    }
+}
+#[cfg(test)]
+#[test]
+fn third_party_binary_sources() {
+    let binary = |url| serde_json::json!({"type":"remote","format":"binary","tag":"x","url":url});
+    assert!(validate(&binary("https://example.org/a.srs?v=1")).is_ok());
+    for url in [
+        "http://example.org/a.srs",
+        "https://u@example.org/file",
+        "https://example.org/file#frag",
+        "https://x..com",
+        "https://example.org:70000/file",
+        "file:///tmp/a",
+    ] {
+        assert!(validate(&binary(url)).is_err(), "{url}");
     }
 }
