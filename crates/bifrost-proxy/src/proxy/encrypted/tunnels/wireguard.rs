@@ -11,7 +11,7 @@ use netstack_smoltcp::StackBuilder;
 pub(crate) mod bridge;
 mod bridge_transport;
 pub(crate) mod private_network;
-mod tcp;
+pub(crate) mod tcp;
 use shadowsocks::relay::socks5::Address;
 use std::{
     io,
@@ -34,7 +34,7 @@ use tokio::{
 // then keeps poll_shutdown pending through FIN and TIME_WAIT. Once the
 // close is queued the stack owns delivery. Do not tie up a relay permit
 // for the lifetime of a closed TCP tuple.
-struct InnerTcp<T>(T);
+pub struct InnerTcp<T>(T);
 impl<T: AsyncRead + Unpin> AsyncRead for InnerTcp<T> {
     fn poll_read(
         mut self: Pin<&mut Self>,
@@ -76,6 +76,7 @@ pub(crate) struct Listener {
 }
 
 struct Peer {
+    recycle: mpsc::Sender<Vec<u8>>,
     socket: std::sync::Arc<UdpSocket>,
     tunnel: Box<Tunn>,
     account: bifrost_admin::policy::devices::Account,
@@ -255,7 +256,14 @@ impl Listener {
         let mut reset = tokio::time::interval(Duration::from_secs(1));
         let mut workers = JoinSet::new();
         let mut peers = HashMap::<PublicKey, u32>::new();
-        let mut senders = HashMap::<u32, mpsc::Sender<PacketBytes>>::new();
+        let (recycle, mut pool) = mpsc::channel(128);
+        let mut senders = HashMap::<
+            u32,
+            (
+                mpsc::Sender<PacketBytes>,
+                Arc<bifrost_admin::policy::devices::WireguardPlane>,
+            ),
+        >::new();
         let mut buf = vec![0; 65536];
         let mut challenge = [0; 128];
         let mut index = 0;
@@ -273,7 +281,7 @@ impl Listener {
                 }
                 _=reset.tick()=>{limiter.reset_count();continue}
                 Some(_)=workers.join_next()=>{
-                    senders.retain(|_,tx|!tx.is_closed());
+                    senders.retain(|_,(tx,_)|!tx.is_closed());
                     peers.retain(|_,id|senders.contains_key(id));
                     continue
                 }
@@ -308,7 +316,7 @@ impl Listener {
                     }
                     if let Some(id) = peers
                         .get(&peer)
-                        .filter(|id| senders.get(*id).is_some_and(|tx| !tx.is_closed()))
+                        .filter(|id| senders.get(*id).is_some_and(|(tx, _)| !tx.is_closed()))
                     {
                         *id
                     } else {
@@ -347,6 +355,7 @@ impl Listener {
                             None,
                         ));
                         let worker = Peer {
+                            recycle: recycle.clone(),
                             socket: self.socket.clone(),
                             tunnel,
                             allowed,
@@ -362,17 +371,22 @@ impl Listener {
                             self.private_network.is_some() && account.address.is_some();
                         let (tx, rx) = mpsc::channel(ingress_capacity(private_peer));
                         let routes = routes.clone();
+                        let plane = account.wireguard_plane().clone();
                         workers.spawn(async move {
                             super::super::device::run(&account, worker.serve(routes, rx)).await
                         });
-                        senders.insert(index, tx);
+                        senders.insert(index, (tx, plane));
                         peers.insert(peer, index);
                         index
                     }
                 }
             };
-            if let Some(tx) = senders.get(&id) {
-                queue_packet(tx, &buf[..len], addr);
+            if let Some((tx, plane)) = senders.get(&id) {
+                if !queue_packet(tx, &buf[..len], addr, &mut pool) {
+                    plane
+                        .ingress_full
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
             }
         }
     }
@@ -406,13 +420,31 @@ fn ingress_capacity(private_peer: bool) -> usize {
     }
 }
 
-fn queue_packet(tx: &mpsc::Sender<PacketBytes>, packet: &[u8], addr: SocketAddr) {
+fn queue_packet(
+    tx: &mpsc::Sender<PacketBytes>,
+    packet: &[u8],
+    addr: SocketAddr,
+    pool: &mut mpsc::Receiver<Vec<u8>>,
+) -> bool {
     if packet.len() > BURST_DATAGRAM_BYTES && tx.max_capacity() - tx.capacity() >= INGRESS_PACKETS {
-        return;
+        return false;
     }
     // The shared UDP reader must never wait on one slow peer.
     if let Ok(slot) = tx.try_reserve() {
-        slot.send((packet.to_vec(), addr));
+        // Pool only ciphertext and only MTU-sized buffers. One shared pool
+        // per listener avoids retaining a burst per idle peer.
+        let data = if packet.len() <= BURST_DATAGRAM_BYTES {
+            let mut data = pool.try_recv().unwrap_or_default();
+            data.clear();
+            data.extend_from_slice(packet);
+            data
+        } else {
+            packet.to_vec()
+        };
+        slot.send((data, addr));
+        true
+    } else {
+        false
     }
 }
 
@@ -684,11 +716,12 @@ impl Peer {
         mut stack: impl futures_util::Stream<Item = io::Result<Vec<u8>>> + Unpin,
         tx: mpsc::Sender<Vec<u8>>,
         mut input: mpsc::Receiver<PacketBytes>,
-        mut private_input: Option<mpsc::Receiver<private_network::Forwarded>>,
+        mut private_input: Option<private_network::scheduler::Receiver>,
         policies: Arc<bifrost_admin::policy::Center>,
     ) -> io::Result<()> {
         let mut peer = None;
         let mut out = vec![0; 65536 + 64];
+        let mut batch = Vec::with_capacity(8);
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -696,9 +729,14 @@ impl Peer {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
             tokio::select! {
-                Some((data,addr))=input.recv()=>{
-                    if let Err(err) = self.receive(&data, addr, &mut out, &tx, &mut peer, &policies).await {
-                        tracing::debug!(%err, "WireGuard reply failed");
+                n=input.recv_many(&mut batch,8)=>{
+                    if n==0{return Ok(())}
+                    for (data,addr) in batch.drain(..){
+                        if !self.member_valid(){return Err(io::ErrorKind::PermissionDenied.into())}
+                        if let Err(err) = self.receive(&data, addr, &mut out, &tx, &mut peer, &policies).await {
+                            tracing::debug!(%err, "WireGuard reply failed");
+                        }
+                        if data.capacity()<=BURST_DATAGRAM_BYTES*2 {let _=self.recycle.try_send(data);}
                     }
                 }
                 Some(frame) = stack.next() => {
@@ -739,7 +777,7 @@ impl Peer {
                                     if let TunnResult::WriteToNetwork(bytes)=self.tunnel.encapsulate(&forwarded.bytes,&mut out){
                                         if self.socket.try_send_to(bytes,addr).is_ok(){
                                             if let Some((_,stats))=&self.connected{stats.record(0,forwarded.bytes.len() as u64);}
-                                        }
+                                        }else{self.account.wireguard_plane().socket_errors.fetch_add(1,std::sync::atomic::Ordering::Relaxed);}
                                     }
                                 });
                             }
@@ -794,16 +832,18 @@ mod udp_tunnel_tests {
         let addr = "127.0.0.1:51820".parse().unwrap();
         assert_eq!(ingress_capacity(false), 512);
         let (tx, mut rx) = mpsc::channel(ingress_capacity(true));
+        let (recycle, mut pool) = mpsc::channel(1);
+        recycle.try_send(vec![255; BURST_DATAGRAM_BYTES]).unwrap();
         let large = [0; BURST_DATAGRAM_BYTES + 1];
         for _ in 0..=512 {
-            queue_packet(&tx, &large, addr);
+            queue_packet(&tx, &large, addr, &mut pool);
         }
         assert_eq!(rx.len(), 512);
 
         for seq in 512u32..=2048 {
             let mut packet = [0; BURST_DATAGRAM_BYTES];
             packet[..4].copy_from_slice(&seq.to_be_bytes());
-            queue_packet(&tx, &packet, addr);
+            queue_packet(&tx, &packet, addr, &mut pool);
         }
         assert_eq!(rx.len(), 2048);
         for _ in 0..512 {
@@ -815,7 +855,7 @@ mod udp_tunnel_tests {
             assert_eq!(&packet[..4], &seq.to_be_bytes());
         }
         assert!(rx.is_empty());
-        queue_packet(&tx, &large, addr);
+        queue_packet(&tx, &large, addr, &mut pool);
         assert_eq!(rx.try_recv().unwrap().0, large);
     }
 

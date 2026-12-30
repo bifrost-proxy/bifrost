@@ -273,8 +273,9 @@ impl BridgeRegistration {
                 &self.source,
                 Some(&self.target),
                 || {
-                    sender
-                        .try_send(Forwarded {
+                    sender.enqueue(
+                        packet.tuple,
+                        Forwarded {
                             policy_revision: self.policy_revision,
                             ha: None,
                             bytes,
@@ -282,11 +283,8 @@ impl BridgeRegistration {
                                 port: self.port,
                                 generation: self.generation,
                             },
-                        })
-                        .map_err(|err| match err {
-                            mpsc::error::TrySendError::Full(_) => ErrorKind::WouldBlock,
-                            mpsc::error::TrySendError::Closed(_) => ErrorKind::ConnectionAborted,
-                        })
+                        },
+                    )
                 },
             )
             .ok_or(ErrorKind::PermissionDenied)??;

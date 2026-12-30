@@ -1,3 +1,4 @@
+mod opens;
 use super::*;
 use crate::{
     directory::{Directory, Service},
@@ -174,6 +175,8 @@ impl Link for Probe {
 
 #[derive(Serialize, Clone)]
 pub struct Status {
+    #[serde(serialize_with = "flows::Plane::serialize")]
+    data_plane: std::sync::Arc<flows::Plane>,
     profile_sync: crate::internet::sync::Status,
     pub state: &'static str,
     ip: Ipv4Addr,
@@ -191,6 +194,7 @@ pub struct Status {
 impl Status {
     pub fn new(p: &Profile, interface: &str) -> Self {
         Self {
+            data_plane: p.plane.clone(),
             profile_sync: p.sync_status.clone(),
             state: "connecting",
             ip: p.ip,
@@ -347,6 +351,7 @@ async fn exchange<L: Link>(
     let mut next_lookup = last;
     let mut next_publish = last;
     let mut filter = Filter::default();
+    let mut opens = opens::Opens::default();
     let mut meters = flows::Private::default();
     let mut seen = HashMap::new();
     let mut dir = Directory::new(p.ip);
@@ -355,6 +360,7 @@ async fn exchange<L: Link>(
     enum Event {
         Tick,
         Local(usize),
+        Opens,
         Network(usize),
         Sync(Vec<u8>),
     }
@@ -363,6 +369,7 @@ async fn exchange<L: Link>(
         let event = tokio::select! {
             _ = tick.tick() => Event::Tick,
             Some(packet) = async {match &p.channel{Some(pipe)=>pipe.next().await,None=>std::future::pending().await}}, if tunnel.time_since_last_handshake().is_some()=>Event::Sync(packet),
+            _ = opens.ready(), if opens.pending() => Event::Opens,
             n = dev.read(&mut frame) => Event::Local(n?),
             n = socket.recv(&mut incoming) => Event::Network(n?),
         };
@@ -398,6 +405,15 @@ async fn exchange<L: Link>(
                 }
             }
             Event::Sync(packet) => queries.push(packet),
+            Event::Opens => {
+                for bytes in opens.drain(Instant::now()) {
+                    if let Some(packet) = Packet::parse_for(&bytes, p.ip, false, p.mtu) {
+                        filter.outbound(&packet, Instant::now());
+                        send(&socket, tunnel.encapsulate(&bytes, &mut out)).await?;
+                        meters.packet(p.ip, packet.flow, bytes.len(), 0);
+                    }
+                }
+            }
             Event::Local(n) => {
                 if n == 0 {
                     return Err(io::ErrorKind::UnexpectedEof.into());
@@ -406,6 +422,12 @@ async fn exchange<L: Link>(
                 let Some(packet) = Packet::parse_for(bytes, p.ip, false, p.mtu) else {
                     continue;
                 };
+                if packet.new_syn && opens.defer(packet.flow, bytes, Instant::now()) {
+                    continue;
+                }
+                if packet.fin || packet.reset {
+                    opens.finish(packet.flow);
+                }
                 filter.outbound(&packet, Instant::now());
                 send(&socket, tunnel.encapsulate(bytes, &mut out)).await?;
                 meters.packet(p.ip, packet.flow, n, 0);
@@ -448,10 +470,21 @@ async fn exchange<L: Link>(
                                         && dir.peers.full.contains(&packet.flow.peer),
                                     p.plan.allows(&packet.flow),
                                 ) {
+                                    if opens.pending()
+                                        && packet.flow.protocol == 6
+                                        && !packet.new_syn
+                                    {
+                                        opens.cancel(packet.flow);
+                                    }
+                                    if packet.fin || packet.reset {
+                                        opens.finish(packet.flow);
+                                    }
                                     if device(packet.flow.peer) {
                                         seen.insert(packet.flow.peer, last);
                                     }
+                                    let start = Instant::now();
                                     dev.write(bytes).await?;
+                                    p.plane.written(start.elapsed());
                                     meters.packet(p.ip, packet.flow, 0, bytes.len());
                                 }
                             }

@@ -447,7 +447,7 @@ impl Exit {
         tokio::select! {
             result=async{
                 up.write_all(&prefix).await?;
-                tokio::io::copy_bidirectional(&mut stream,&mut up).await?;
+                tokio::io::copy_bidirectional_with_sizes(&mut stream, &mut up, 32768, 32768).await?;
                 Ok(())
             }=>result,
             _=path.interrupted()=>Err(io::ErrorKind::ConnectionAborted.into())

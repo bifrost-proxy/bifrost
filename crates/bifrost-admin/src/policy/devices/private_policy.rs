@@ -373,6 +373,28 @@ impl Center {
         Some(action())
     }
 
+    /// Revalidate a previously admitted packet and synchronously deliver
+    /// under the policy and device guards. Never cache a delivery decision.
+    pub fn with_wireguard_delivery<R>(
+        &self,
+        revision: u64,
+        from: &Account,
+        to: &Account,
+        action: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let view = self.current.read();
+        let state = self.devices.state.read();
+        if view.broken
+            || !self.devices.private_policy_runtime()
+            || !state.enabled_policy_revision(revision)
+            || !state.live_wireguard(from)
+            || !state.live_wireguard(to)
+        {
+            return None;
+        }
+        Some(action())
+    }
+
     /// A rename may have committed but durability could not be proved.
     /// Mark the store unusable and wake every in-flight revision waiter;
     /// revision zero can never be an enabled, valid persisted authority.
@@ -847,6 +869,25 @@ mod tests {
         assert_eq!(center.with_private_network_policy(2, || 7), None);
         assert_eq!(center.with_private_network_policy(3, || 7), Some(7));
         let accounts = center.devices.accounts("wireguard");
+        assert_eq!(
+            center.with_wireguard_delivery(3, &accounts[0], &accounts[1], || 7),
+            Some(7)
+        );
+        assert_eq!(
+            center.with_wireguard_delivery(2, &accounts[0], &accounts[1], || 7),
+            None
+        );
+        let mut stale = accounts[1].clone();
+        stale.revoked = watch::channel(false).0;
+        assert_eq!(
+            center.with_wireguard_delivery(3, &accounts[0], &stale, || 7),
+            None
+        );
+        stale.rules_only = true;
+        assert_eq!(
+            center.with_wireguard_delivery(3, &stale, &accounts[0], || 7),
+            None
+        );
         let origin = center
             .devices
             .private_identity("wireguard", &accounts[0])

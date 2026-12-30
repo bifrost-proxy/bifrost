@@ -1136,6 +1136,53 @@ async fn proxy_only_preflight_and_invalid_transports() {
     );
 }
 
+#[test]
+fn tcp_return_paths_reclaim_both_fins_but_preserve_half_close_and_reuse() {
+    use packets::{Filter, Packet};
+    let mut f = Filter::default();
+    let o = Options::default();
+    let now = Instant::now();
+    let packet = |port, inbound, flags| {
+        let mut data = if inbound {
+            tcp(OTHER, LOCAL, 80, port, false)
+        } else {
+            tcp(LOCAL, OTHER, port, 80, false)
+        };
+        data[33] = flags;
+        Packet::parse(&data, LOCAL, inbound).unwrap()
+    };
+    let ack = |p| packet(p, true, 0x10);
+    let open = |f: &mut Filter, p| f.outbound(&packet(p, false, 2), now);
+    let close = |f: &mut Filter, p| {
+        f.outbound(&packet(p, false, 0x11), now);
+        assert!(f.permit(&packet(p, true, 0x11), &o, now, false));
+        assert!(f.permit(&ack(p), &o, now, false));
+    };
+    for port in 1..=4096 {
+        open(&mut f, port);
+    }
+    f.outbound(&packet(1, false, 0x11), now);
+    close(&mut f, 2);
+    open(&mut f, 2);
+    close(&mut f, 3);
+    open(&mut f, 4097);
+    for port in [1, 2, 4097] {
+        assert!(f.permit(&ack(port), &o, now, false));
+    }
+    assert!(!f.permit(&ack(3), &o, now, false));
+    assert!(f.permit(&packet(1, true, 0x14), &o, now, false));
+    assert!(!f.permit(&ack(1), &o, now, false));
+    close(&mut f, 4);
+    f.outbound(&packet(4, false, 0x14), now);
+    assert!(!f.permit(&ack(4), &o, now, false));
+    close(&mut f, 5);
+    f.prune(now + Duration::from_secs(31));
+    for port in [5, 6] {
+        assert!(!f.permit(&ack(port), &o, now, false));
+    }
+    assert!(f.permit(&ack(2), &o, now, false));
+}
+
 #[tokio::test]
 async fn live_rule_controls_and_reconnect_refresh() {
     let tmp = tempfile::tempdir().unwrap();
