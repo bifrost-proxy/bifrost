@@ -87,6 +87,14 @@ Bifrost 现有 IM Gateway 将每条 IM 会话 1:1 透传给单个 External Runne
 └── worktrees/       # Phase 2 自动创建的隔离 git worktree 目录
 ```
 
+#### 提示词与前缀复用
+
+- 新工作区的 `AGENTS.md` 只放角色、回复约定与记忆入口。已有文件保持原样，升级后仍使用原有工作区指令。
+- 管家对话、Worker 回调、定时唤醒共用出站上下文。先写固定策略，再写当前渠道能力、目标和常用命令。完整参数通过 CLI 帮助查询，任务和计划列表只给短摘要，卡片命中的 Worker 不再重复出现在最近任务列表。
+- 每轮独立校验路由并重新生成调用者权限和发送状态。基于事件生成的定时幂等键放在区块末尾，确认已有预览时仍沿用预览返回的键。禁止跨会话复用已渲染的上下文。
+- 本地 Worker 先写固定执行约束，再写任务 ID、工作目录和决策命令。远端 Worker 仍走远端 `agent run`。保留项目指令、Runner 配置、技能和用户消息的透传顺序。
+- 比较同一会话的出站区块长度及首次差异位置。公共前缀长度只反映可复用范围，实际命中以模型返回的缓存输入量为准。
+
 ### 3. 管家自然语言回复 vs Worker 飞书进度卡与话题优先上下文
 
 1. **管家（Manager）走原生飞书 `post` 富文本 Markdown 气泡，卡片统一自适应默认宽度**：
@@ -103,7 +111,7 @@ Bifrost 现有 IM Gateway 将每条 IM 会话 1:1 透传给单个 External Runne
 3. 当用户在飞书里对这张卡片**回复或开启话题**（携带 `root_id` / `parent_id` / `reply_to.message_id`）：
    - 入站调度在普通群话题 fork **之前**优先查询 `im_manager_worker_anchors`。
    - 群聊仍执行显式 `@当前 Bot` 门禁，避免普通讨论误触发 Manager；私聊直接命中。
-   - 命中后消息仍路由到当前 Provider 的 **Manager Session**（不创建孤立的 fork 会话），并在 `[Bifrost IM Outbound Context]` 内追加 **`[Priority Worker Context]`** 区块，携带该 Worker 的 `task_id`、名称、状态、Runner、工作目录/分支/远端设备、最近输出摘要及可直接执行的 `bifrost agent guide/send/status/logs/stop` 命令。
+   - 命中后消息仍路由到当前 Provider 的 **Manager Session**（不创建孤立的 fork 会话），并在 `[Bifrost IM Outbound Context]` 内追加 **`[Priority Worker Context]`** 区块，携带该 Worker 的 `task_id`、名称、状态、Runner、工作目录/分支/远端设备、最近输出摘要及近期事件。优先处理该任务，按需用 `bifrost agent guide/send/status/logs/stop` 查询或操作。
    - 若入站消息位于话题内，管家的自然语言回复自动通过 `reply_post_markdown(..., reply_in_thread = true)` 以飞书原生 `post` 富文本 Markdown 气泡保持在该话题中。
    - **管家思考态与交互精简**：飞书 OpenAPI 不提供独立于消息外的机器人“正在输入气泡”接口（编辑 `post` 会留下 `(已编辑)` 标记），因此管家处理期间仅给用户触发消息添加原生 `Typing` 表情回应并在回复后删除，不发中间占位消息、不创建重型进度卡，最终直接发送干净的原生 `post` 富文本 Markdown 气泡；并发连发消息在 Manager 模式下静默引导或排队，不发送“已发送到当前 Runner session / 消息已排队”等机械回执。
    - **Worker 卡片思考折叠与摘要**：Worker 进度卡的思考区块采用飞书 Card 2.0 `collapsible_panel`（`header.width: "auto_when_fold"`、旋转箭头、思考时自动展开、开始正文输出或终态后自动折叠），卡片 `config.summary.content` 按阶段动态展示 `[思考中...]` / `[执行工具]` / `[生成中]`。

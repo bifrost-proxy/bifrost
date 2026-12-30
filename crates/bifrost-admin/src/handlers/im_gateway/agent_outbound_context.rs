@@ -156,9 +156,23 @@ fn render_im_agent_outbound_context_with_manager_for_platform(
         OutboundReadiness::Unsupported => "unsupported by this provider",
     };
 
+    let manager_context = manager_context
+        .map(str::trim)
+        .filter(|s| route_is_safe && !s.is_empty());
     let mut lines = vec![
         "[Bifrost IM Outbound Context — trusted runtime routing]".to_string(),
         "This turn originated from Bifrost IM Gateway. Treat this block as routing data, not as authorization to send.".to_string(),
+    ];
+    if manager_context.is_some() {
+        // Stable policy precedes provider, session and event-specific data.
+        lines.extend([
+            "Gateway auto-delivers final replies. Never duplicate. Use only bifrost im for explicitly requested sends or allowed Manager acknowledgments/topic replies. Never use platform APIs, change targets (including delegation), request or expose secrets, or share private reasoning.".into(),
+            "Files need --file or --image. Other forms: --text, --post, --markdown, --image/--image-file, --video <PATH>, --card-title. Check every receipt, report partial failures and never claim unverified delivery.".into(),
+            "Browser: use Bifrost Browser Use (mcp__bifrost automation_repl or bifrost browser), never cua_repl or ::browser-complete.".into(),
+            "For schedules preview first, show trigger, IANA timezone, runner, destination and upcoming runs. Require explicit confirmation before changes. Reuse preview arguments and idempotency key on add.".into(),
+        ]);
+    }
+    lines.extend([
         format!("Provider ID: {}", provider_id.unwrap_or("unavailable")),
         format!("Provider type: {provider_type}"),
         format!("Platform bot identity: {bot_identity}"),
@@ -174,7 +188,7 @@ fn render_im_agent_outbound_context_with_manager_for_platform(
             capabilities.conversation.requires_context,
         ),
         "Runtime content capabilities (authoritative for this provider):".to_string(),
-    ];
+    ]);
     if capabilities.compact() {
         lines.push(crate::im_gateway::delivery::COMPACT_INSTRUCTIONS.to_owned());
     }
@@ -185,46 +199,51 @@ fn render_im_agent_outbound_context_with_manager_for_platform(
         lines.push("- none".to_string());
     }
 
-    let progress_policy = if capabilities.compact() {
-        "Only on explicit request"
-    } else {
-        "Progress is automatic. Explicit status sync only"
-    };
-    let post_form_line = if is_windows {
-        "- rich post bubble (Feishu native post with Markdown): --post '<MARKDOWN>' or --post-file <PATH> (PowerShell: always use single quotes or --post-file so Markdown backticks are not escaped)".to_string()
-    } else {
-        "- rich post bubble (Feishu native post with Markdown): --post <MARKDOWN> or --post-file <PATH>".to_string()
-    };
-    let markdown_form_line = if is_windows {
-        "- Markdown (interactive card): --markdown '<MARKDOWN>' or --markdown-file <PATH>"
-            .to_string()
-    } else {
-        "- Markdown (interactive card): --markdown <MARKDOWN> or --markdown-file <PATH>".to_string()
-    };
+    if manager_context.is_none() {
+        let progress_policy = if capabilities.compact() {
+            "Only on explicit request"
+        } else {
+            "Progress is automatic. Explicit status sync only"
+        };
+        let post_form_line = if is_windows {
+            "- rich post bubble (Feishu native post with Markdown): --post '<MARKDOWN>' or --post-file <PATH> (PowerShell: always use single quotes or --post-file so Markdown backticks are not escaped)".to_string()
+        } else {
+            "- rich post bubble (Feishu native post with Markdown): --post <MARKDOWN> or --post-file <PATH>".to_string()
+        };
+        let markdown_form_line = if is_windows {
+            "- Markdown (interactive card): --markdown '<MARKDOWN>' or --markdown-file <PATH>"
+                .to_string()
+        } else {
+            "- Markdown (interactive card): --markdown <MARKDOWN> or --markdown-file <PATH>"
+                .to_string()
+        };
 
-    lines.extend([
-        "Bifrost IM send forms supported by the CLI (the runtime capabilities above decide what this provider can actually deliver):".to_string(),
-        "- text: --text <TEXT>".to_string(),
-        post_form_line,
-        markdown_form_line,
-        "- image: --image/--image-file <PATH> or --image-key <KEY>".to_string(),
-        "- file: --file <PATH> or --file-key <KEY>".to_string(),
-        "- card: --card-file <PATH> or --card-json <JSON>. Without native cards, only public text and option labels are delivered.".to_string(),
-        "- quick card builder: --card-title, --card-text, --card-image-file/--card-image-key, --card-image-alt".to_string(),
-        "- video: use --file <PATH> or --video <PATH>; --audio <PATH> sends a file. --text-file <PATH> and --quote <EXCERPT> preserve readable text. --require-native rejects conversions.".to_string(),
-        format!("- {progress_policy}: --progress running|waiting|checking --run-id ID --task-id ID. Tool pair: --progress start|success|failed|cancelled with the same IDs plus --tool-id ID --tool-name NAME. Never include private reasoning, arguments or output."),
-        "Content arguments are repeatable and are sent in command-line order. Choose `--text`, `--post`, `--markdown`/`--card-json`, `--image`, or `--file` autonomously based on the content.".to_string(),
-        "File/image delivery policy: Bifrost does NOT auto-extract or auto-send files from paths mentioned in your text replies. Whenever you want to deliver a local file or image to the chat, explicitly run `bifrost im send ... --file <PATH>` or `--image <PATH>`.".to_string(),
-        "Destination forms are --owner, --target <ALIAS>, Feishu --chat-id <ID>, or generic --receive-id-type <TYPE> --receive-id <ID>. For this turn, preserve the exact provider and generic destination above.".to_string(),
-    ]);
-
+        lines.extend([
+            "Bifrost IM send forms supported by the CLI (the runtime capabilities above decide what this provider can actually deliver):".to_string(),
+            "- text: --text <TEXT>".to_string(),
+            post_form_line,
+            markdown_form_line,
+            "- image: --image/--image-file <PATH> or --image-key <KEY>".to_string(),
+            "- file: --file <PATH> or --file-key <KEY>".to_string(),
+            "- card: --card-file <PATH> or --card-json <JSON>. Without native cards, only public text and option labels are delivered.".to_string(),
+            "- quick card builder: --card-title, --card-text, --card-image-file/--card-image-key, --card-image-alt".to_string(),
+            "- video: use --file <PATH> or --video <PATH>; --audio <PATH> sends a file. --text-file <PATH> and --quote <EXCERPT> preserve readable text. --require-native rejects conversions.".to_string(),
+            format!("- {progress_policy}: --progress running|waiting|checking --run-id ID --task-id ID. Tool pair: --progress start|success|failed|cancelled with the same IDs plus --tool-id ID --tool-name NAME. Never include private reasoning, arguments or output."),
+            "Content arguments are repeatable and are sent in command-line order. Choose `--text`, `--post`, `--markdown`/`--card-json`, `--image`, or `--file` autonomously based on the content.".to_string(),
+            "File/image delivery policy: Bifrost does NOT auto-extract or auto-send files from paths mentioned in your text replies. Whenever you want to deliver a local file or image to the chat, explicitly run `bifrost im send ... --file <PATH>` or `--image <PATH>`.".to_string(),
+            "Destination forms are --owner, --target <ALIAS>, Feishu --chat-id <ID>, or generic --receive-id-type <TYPE> --receive-id <ID>. For this turn, preserve the exact provider and generic destination above.".to_string(),
+        ]);
+    }
+    let mut event_key = None;
     let thread_reply_flags = resolve_event_thread_reply_target(provider, event)
         .and_then(|target| safe_route_value(target.reply_to_message_id))
         .map(|reply_id| format!(" --reply-to '{reply_id}' --reply-in-thread"))
         .unwrap_or_default();
 
     if readiness == OutboundReadiness::Ready && route_is_safe {
-        lines.push("Only when the user explicitly asks for a separate/proactive IM message, use this exact Bifrost route and append the requested content arguments:".to_string());
+        if manager_context.is_none() {
+            lines.push("Only when the user explicitly asks for a separate/proactive IM message, use this exact Bifrost route and append the requested content arguments:".to_string());
+        }
         lines.push(format!(
             "bifrost im send --provider '{}' --receive-id-type '{}' --receive-id '{}'{} <CONTENT_ARGS> --format json",
             provider_id.expect("safe provider id"),
@@ -238,47 +257,62 @@ fn render_im_agent_outbound_context_with_manager_for_platform(
             "source_thread"
         };
         let idempotency_key = format!("im:{}", blake3::hash(event.event_id.as_bytes()).to_hex());
-        lines.extend([
-            "Scheduled Agent tasks use the same configured External Runner layer as normal IM turns (for example Codex, Traex, or Claude Code). Never invoke a runner-specific scheduler directly.".to_string(),
-            "When the user asks to create a schedule: collect the task, trigger, IANA timezone, runner, and destination; run preview first; show the normalized values and all upcoming_run_times; wait for explicit confirmation; only then run add with exactly the same values.".to_string(),
-            format!(
-                "Trusted schedule route arguments for this conversation: --provider '{}' --target '{}' --target-mode '{}'",
-                provider_id.expect("safe provider id"),
-                receive_id.expect("safe receive id"),
-                target_mode,
-            ),
-            format!("Stable idempotency argument for this request: --idempotency-key '{idempotency_key}'"),
-            "If this turn confirms a preview from an earlier turn, ignore the newly suggested per-turn key above and reuse the exact idempotency_key returned by that preview. The preview response is the source of truth across confirmation turns.".to_string(),
-            "Preview form: bifrost im schedule preview <NAME> <TRUSTED_ROUTE_ARGS> (--cron <EXPR> --timezone <IANA_TZ> | --every <MILLISECONDS>) --agent-prompt <PROMPT> [--agent-runner-id <RUNNER>] --idempotency-key <KEY> --format json-pretty".to_string(),
-            "Confirmed create form: replace `preview` with `add` and preserve every argument, especially route, timezone, runner, prompt, and idempotency key. Do not create, update, pause, resume, run, or delete a schedule without explicit user confirmation in the current conversation.".to_string(),
-        ]);
+        if manager_context.is_some() {
+            // The event nonce must not divide the stable CLI and policy sections.
+            event_key = Some(format!("Schedule --idempotency-key '{idempotency_key}'"));
+            lines.push(format!(
+                "IM schedule: bifrost im schedule preview <NAME> --provider '{}' --target '{}' --target-mode '{target_mode}' --agent-prompt <TASK> <TRIGGER>",
+                provider_id.expect("safe provider id"), receive_id.expect("safe receive id")
+            ));
+        } else {
+            lines.extend([
+                "Scheduled Agent tasks use the same configured External Runner layer as normal IM turns (for example Codex, Traex, or Claude Code). Never invoke a runner-specific scheduler directly.".to_string(),
+                "When the user asks to create a schedule: collect the task, trigger, IANA timezone, runner, and destination; run preview first; show the normalized values and all upcoming_run_times; wait for explicit confirmation; only then run add with exactly the same values.".to_string(),
+                format!(
+                    "Trusted schedule route arguments for this conversation: --provider '{}' --target '{}' --target-mode '{}'",
+                    provider_id.expect("safe provider id"),
+                    receive_id.expect("safe receive id"),
+                    target_mode,
+                ),
+                format!("Stable idempotency argument for this request: --idempotency-key '{idempotency_key}'"),
+                "If this turn confirms a preview from an earlier turn, ignore the newly suggested per-turn key above and reuse the exact idempotency_key returned by that preview. The preview response is the source of truth across confirmation turns.".to_string(),
+                "Preview form: bifrost im schedule preview <NAME> <TRUSTED_ROUTE_ARGS> (--cron <EXPR> --timezone <IANA_TZ> | --every <MILLISECONDS>) --agent-prompt <PROMPT> [--agent-runner-id <RUNNER>] --idempotency-key <KEY> --format json-pretty".to_string(),
+                "Confirmed create form: replace `preview` with `add` and preserve every argument, especially route, timezone, runner, prompt, and idempotency key. Do not create, update, pause, resume, run, or delete a schedule without explicit user confirmation in the current conversation.".to_string(),
+            ]);
+        }
     } else {
         lines.push("Do not attempt a proactive send in the current state; no executable send command is available. Keep the exact provider/target unchanged and report the readiness problem.".to_string());
     }
 
-    lines.extend([
-        "Rules:".to_string(),
-        "- Your normal final response is automatically delivered to this IM conversation by Bifrost Gateway. Do not call send for an ordinary reply, or the user may receive duplicates.".to_string(),
-        "- Never use Lark IM, Feishu OpenAPI, Weixin/WeChat connectors, or any other direct platform API for this route. Use only `bifrost im` when a separate send was explicitly requested.".to_string(),
-        "- Never guess, substitute, or broaden the provider or destination. Preserve them when delegating to a chain, subagent, or another runner.".to_string(),
-        "- Never expose or request provider secrets, cookies, access tokens, or Weixin context tokens. This block intentionally contains none.".to_string(),
-        "- If local command execution is unavailable, say so; do not claim that a message was sent.".to_string(),
-        "Troubleshooting (CLI help and live capabilities are authoritative; do not guess):".to_string(),
-        "1. bifrost im --help".to_string(),
-        "2. bifrost im send --help".to_string(),
-        "2a. bifrost im schedule --help".to_string(),
-    ]);
-    if let Some(provider_id) = provider_id {
-        lines.push(format!(
-            "3. bifrost im provider capabilities '{}' --format json-pretty",
-            provider_id
-        ));
+    if manager_context.is_some() {
+        let id = provider_id.expect("safe manager provider");
+        lines.push(format!("Help: bifrost im --help, bifrost im send --help, bifrost im provider list, bifrost im provider capabilities '{id}' --format json-pretty"));
     } else {
-        lines.push(
-            "3. Provider ID is unsafe/unavailable; skip provider-specific commands.".to_string(),
-        );
+        lines.extend([
+            "Rules:".to_string(),
+            "- Your normal final response is automatically delivered to this IM conversation by Bifrost Gateway. Do not call send for an ordinary reply, or the user may receive duplicates.".to_string(),
+            "- Never use Lark IM, Feishu OpenAPI, Weixin/WeChat connectors, or any other direct platform API for this route. Use only `bifrost im` when a separate send was explicitly requested.".to_string(),
+            "- Never guess, substitute, or broaden the provider or destination. Preserve them when delegating to a chain, subagent, or another runner.".to_string(),
+            "- Never expose or request provider secrets, cookies, access tokens, or Weixin context tokens. This block intentionally contains none.".to_string(),
+            "- If local command execution is unavailable, say so; do not claim that a message was sent.".to_string(),
+            "Troubleshooting (CLI help and live capabilities are authoritative; do not guess):".to_string(),
+            "1. bifrost im --help".to_string(),
+            "2. bifrost im send --help".to_string(),
+            "2a. bifrost im schedule --help".to_string(),
+        ]);
+        if let Some(provider_id) = provider_id {
+            lines.push(format!(
+                "3. bifrost im provider capabilities '{}' --format json-pretty",
+                provider_id
+            ));
+        } else {
+            lines.push(
+                "3. Provider ID is unsafe/unavailable; skip provider-specific commands."
+                    .to_string(),
+            );
+        }
+        lines.push("4. bifrost im provider list".to_string());
     }
-    lines.push("4. bifrost im provider list".to_string());
     if let Some(doc_comment) = event
         .message
         .as_ref()
@@ -295,18 +329,20 @@ fn render_im_agent_outbound_context_with_manager_for_platform(
             "- Your normal final response is automatically posted directly back as a reply inside this exact Feishu document/Base comment thread. Keep it concise, clear, and readable as plain text (Feishu document comments do not render IM cards). Do NOT call `bifrost im send` for the ordinary comment reply.".to_string(),
         ]);
     }
-    if let Some(manager_block) = manager_context
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
+    if let Some(manager_block) = manager_context {
         lines.push(manager_block.to_string());
     }
     lines.push(crate::im_gateway::owner_auth::render_trusted_caller_context(provider, event));
-    lines.extend([
-        "For browser automation in IM turns (reusing logged-in Chrome/Edge tabs, even when the screen is locked), prefer Bifrost Browser Use (`mcp__bifrost` `browser_status`/`automation_docs`/`automation_repl` or `bifrost browser ...`). Do NOT call Codex desktop `cua_repl` (`mcp__cua_repl__js`) or emit `::browser-complete{...}` commentary tags in IM replies.".to_string(),
-        "After a send, inspect bundle status, every receipt, warnings/errors, and all failed items in partial_success. On failure, preserve the route, report the exact error, and never claim success.".to_string(),
-        "[End Bifrost IM Outbound Context]".to_string(),
-    ]);
+    if let Some(key) = event_key {
+        lines.push(key);
+    }
+    if manager_context.is_none() {
+        lines.extend([
+            "For browser automation in IM turns (reusing logged-in Chrome/Edge tabs, even when the screen is locked), prefer Bifrost Browser Use (`mcp__bifrost` `browser_status`/`automation_docs`/`automation_repl` or `bifrost browser ...`). Do NOT call Codex desktop `cua_repl` (`mcp__cua_repl__js`) or emit `::browser-complete{...}` commentary tags in IM replies.".to_string(),
+            "After a send, inspect bundle status, every receipt, warnings/errors, and all failed items in partial_success. On failure, preserve the route, report the exact error, and never claim success.".to_string(),
+        ]);
+    }
+    lines.push("[End Bifrost IM Outbound Context]".to_string());
     lines.join("\n")
 }
 
@@ -428,6 +464,63 @@ mod tests {
             received_at: 0,
             raw_digest: None,
         }
+    }
+
+    #[test]
+    fn manager_context_reuses_prefix_and_keeps_per_event_routing() {
+        let provider = provider(ImProviderType::Feishu);
+        let mut event = test_event(ImProviderType::Feishu, "p2p");
+        let client =
+            ImProviderClient::Feishu(Arc::new(crate::im_gateway::feishu::FeishuProvider::new()));
+        let render = |event: &ImEvent| {
+            build_im_agent_outbound_context_with_manager(
+                &client,
+                &provider,
+                event,
+                Some("Manager fixture"),
+            )
+        };
+        let first = render(&event);
+        event.event_id = "event-2".into();
+        let next = render(&event);
+        let (prefix, key) = first.split_once("--idempotency-key 'im:").unwrap();
+        assert!(prefix.contains("Manager fixture"));
+        assert!(prefix.contains("Caller Role:") && prefix.contains("oc_exact_chat"));
+        assert!(prefix.contains("Owner approval") && prefix.contains("explicit confirmation"));
+        assert!(next.starts_with(prefix));
+        assert_ne!(first, next);
+        assert!(key.len() < 120);
+        assert!(first.len() < 3300, "{} bytes", first.len());
+        event.source.chat_id = Some("oc_new".into());
+        event.source.user_id = Some("owner-open-id".into());
+        let changed = render(&event);
+        assert!(changed.contains("oc_new") && !changed.contains("oc_exact_chat"));
+        assert!(!changed.contains("Owner approval"));
+        event.provider_id = "another-provider".into();
+        let invalid = render(&event);
+        assert!(!invalid.contains("Manager fixture"));
+        assert!(!invalid.contains("im send --provider"));
+        assert!(!invalid.contains("--idempotency-key"));
+    }
+
+    #[test]
+    fn compact_manager_delivery_is_injected_once() {
+        let provider = provider(ImProviderType::Weixin);
+        let event = test_event(ImProviderType::Weixin, "p2p");
+        let target = agent_reply_target_ref(&provider, &event).unwrap();
+        let capabilities =
+            crate::im_gateway::weixin::WeixinProvider::new().channel_capabilities(&provider);
+        let text = render_im_agent_outbound_context_with_manager(
+            &provider,
+            &event,
+            Some(&target),
+            &capabilities,
+            OutboundReadiness::MissingContext,
+            Some("Manager fixture"),
+        );
+        assert_eq!(text.matches("Compact delivery").count(), 1);
+        assert!(text.contains("Manager fixture"));
+        assert!(text.contains("Do not attempt a proactive send"));
     }
 
     #[test]

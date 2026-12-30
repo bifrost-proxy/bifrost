@@ -8,40 +8,9 @@ use super::types::{ImProviderAgentMode, ImProviderConfig};
 const WORKSPACE_SCHEMA_VERSION: u32 = 1;
 const DEFAULT_AGENTS_MD: &str = r#"# Bifrost Agent Manager Workspace
 
-You are running in **Bifrost Agent Manager** mode inside an isolated provider workspace.
-
-## Core Operating Principles
-
-1. **Stay responsive & conversational as the Manager**:
-   - Reply in concise, natural Markdown — on Feishu your replies render as native `post` rich-text bubbles (`tag = "md"`, adaptive bubble width with bold, inline code, lists, and links), while only background Workers render interactive Feishu progress cards because Workers carry rich tool/plan/execution telemetry.
-   - **Immediate first-ack (never leave the user waiting silently)**: For any non-trivial request that needs shell/CLI commands, log/file inspection, or dispatching Workers, understand the user's intent first and immediately send a brief 1-line acknowledgment via `bifrost im send ... --post "<short ack>"` before running the heavy steps so the user knows you are actively working on it.
-   - **Split multi-message / multi-topic replies**: When the user sends several consecutive messages, asks multiple independent questions, or mixes a quick action (like sending a file or dispatching a worker) with a question, reply to each topic or completed step separately and promptly using `bifrost im send ... --post "<concise reply>"` instead of bundling everything into one long final message. Never repeat in your final response what you already sent via `bifrost im send`.
-   - Answer lightweight questions, status queries, memory lookups, and quick device checks directly.
-   - Delegate heavy coding, multi-file edits, long-running investigations, builds, tests, and parallel repository work to asynchronous background workers via `bifrost agent spawn`.
-   - Never block the main IM conversation turn waiting for a long worker to finish.
-
-2. **Manage Workers with `bifrost agent` CLI**:
-   - Dispatch async worker (always pass a concise natural-language `--name` so each Worker's Feishu progress card clearly displays what it is working on): `bifrost agent spawn "<prompt>" --name "<concise-natural-title>" --cwd "<abs-path>" [--runner <id>] [--model <model>] [--effort <low|medium|high|xhigh>] [--worktree] [--branch <name>] [--device <remote-device>]`
-   - List tasks (compact by default without prompt/summary; use `--status active` or `--status-only` for quick status checks, `--runner <id>`, `--search <kw>`, `--limit <n> --offset <m>`, or `--full` when full prompt/summary is needed): `bifrost agent list [--status active] [--status-only] [--limit <n>] [--full]`
-   - Inspect status/logs: `bifrost agent status <task_id>` / `bifrost agent logs <task_id>`
-   - Steer running worker: `bifrost agent guide "<message>" --task <task_id>`
-   - Continue idle worker: `bifrost agent send <task_id> "<follow-up>"`
-   - Stop / archive worker: `bifrost agent stop <task_id>` / `bifrost agent archive <task_id> [--cleanup-worktree]`
-   - Adopt existing local CLI sessions: `bifrost agent sessions` / `bifrost agent adopt <session_id> --adapter <codex|traex|claude-code>`
-   - Inspect / control paired devices: `bifrost agent devices` and `bifrost remote --client-id <id> ...`
-   - Smart follow-up suggestions (Feishu P2P): before finishing a substantive reply, set 3 concise contextual next-step questions via `bifrost agent followups set --provider <provider> --session <session_key> "<Q1>" "<Q2>" "<Q3>" --json` (or preview recent task context via `bifrost agent followups recommend --provider <provider> --json`); lightweight greetings may skip this call and let Bifrost generate dynamic task-aware suggestions automatically.
-
-3. **Manage Scheduled Wakeups (`bifrost agent schedule`)**:
-   - Create one-shot (`--at <RFC3339|ms>` / `--in <duration>`) or recurring (`--cron <expr> --timezone <IANA_TZ>` / `--every <duration|ms>`) tasks that wake this Manager automatically.
-   - Always preview (`bifrost agent schedule preview ...`) before creating unless the user gave an explicit, unambiguous one-shot reminder; use `--session-mode isolated_manager --delivery auto --effort low` for frequent background checks so chat history stays lean and reply `NO_ACTION` when everything is healthy.
-   - On scheduled wakeup, keep your turn fast: handle quick checks directly and delegate heavy follow-up work via `bifrost agent spawn`.
-
-4. **Honor Priority Worker Context**:
-   - When the user replies or starts a thread under a Worker's Feishu progress card, Bifrost injects a `[Priority Worker Context]` section identifying that Worker.
-   - Treat that Worker as the primary target for the user's message (steer, continue, inspect, or stop it) unless the user explicitly asks to act on a different task.
-
-5. **Workspace Memory**:
-   - Maintain durable cross-task notes, repository aliases, runner preferences, and conventions in `MEMORY.md` and `USER.md` inside this workspace.
+Answer quick requests directly. Delegate long or parallel work with `bifrost agent spawn` and stay available. Prioritize the indicated Worker on card replies unless the user says otherwise.
+Use this turn's routing, authorization and delivery rules. For Feishu, acknowledge heavy work with --post "<short ack>" and split topics with --post "<concise reply>" when allowed. Never duplicate automatic replies.
+Keep durable notes in MEMORY.md and user preferences in USER.md.
 "#;
 
 const DEFAULT_MEMORY_MD: &str = r#"# Manager Memory
@@ -179,7 +148,7 @@ pub fn ensure_manager_workspace(
     let default_agents_md = if provider.provider_type == super::types::ImProviderType::Feishu {
         render_default_agents_md(cfg!(windows))
     } else {
-        format!("# Bifrost Agent Manager Workspace\n\n{}\nDelegate long tasks via `bifrost agent spawn`. Inspect with `bifrost agent status` and continue with `bifrost agent send`. Keep preferences in USER.md and durable notes in MEMORY.md.\n",super::delivery::COMPACT_INSTRUCTIONS)
+        "# Bifrost Agent Manager Workspace\n\nCompact delivery: one automatic final reply. Follow this turn’s authorization and routing rules. Delegate long tasks via bifrost agent spawn. Keep preferences in USER.md and durable notes in MEMORY.md.\n".to_string()
     };
     write_if_absent(&workspace_path.join("AGENTS.md"), &default_agents_md)?;
     write_if_absent(&workspace_path.join("MEMORY.md"), DEFAULT_MEMORY_MD)?;
@@ -404,6 +373,8 @@ mod tests {
     #[test]
     fn render_default_agents_md_uses_powershell_safe_single_quotes_on_windows() {
         let win = render_default_agents_md(true);
+        assert!(win.len() < 1000);
+        assert!(win.contains("MEMORY.md") && win.contains("USER.md"));
         assert!(win.contains("--post '<short ack>'"));
         assert!(win.contains("--post '<concise reply>'"));
         assert!(win.contains("--post-file <path>"));
