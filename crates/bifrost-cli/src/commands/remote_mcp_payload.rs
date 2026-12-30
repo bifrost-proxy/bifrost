@@ -353,3 +353,72 @@ pub(crate) fn format_mcp_tool_content_with_pdf(
     }
     blocks
 }
+
+pub fn enrich_mcp_error_guidance(tool_name: &str, err: String) -> String {
+    if let Some(structured) =
+        bifrost_automation::error::StructuredAutomationError::from_json_str(&err)
+    {
+        return structured.to_compact_json();
+    }
+    if err.contains("Next step:") {
+        return err;
+    }
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("no saved connection")
+        || lower.contains("expired or revoked")
+        || lower.contains("ambiguous remote target")
+    {
+        return format!(
+            "{err}\nNext step: Call `list_devices` to inspect local readiness and paired remote devices, pass `device: \"local\"` to run locally, or run `bifrost remote conn up <pair-code>` to pair a remote device."
+        );
+    }
+    if lower.contains("screen is locked") {
+        return format!(
+            "{err}\nNext step: Unlock the macOS screen before running interactive Computer Use actions (read-only observe tools such as `computer_status`, `computer_apps`, `computer_windows`, `computer_state`, and `computer_screenshot` work while locked)."
+        );
+    }
+    if lower.contains("computer use.app is not running") || lower.contains("helper is not running")
+    {
+        if err.contains("bifrost remote setup --launch-helper --open") {
+            return err;
+        }
+        return format!(
+            "{err}\nNext step: Run `bifrost remote setup --launch-helper --open` (or check `bifrost remote doctor`) to start Bifrost Computer Use.app."
+        );
+    }
+    if lower.contains("accessibility permission")
+        || lower.contains("screen recording permission")
+        || (lower.contains("permission denied") && tool_name.starts_with("computer_"))
+    {
+        if err.contains("bifrost remote setup") {
+            return err;
+        }
+        return format!(
+            "{err}\nNext step: Run `bifrost remote setup --install-helper --launch-helper --open` (and check `bifrost computer status` or `bifrost remote doctor`) to grant macOS permissions."
+        );
+    }
+    if lower.contains("extension bridge")
+        || lower.contains("cdp connect")
+        || lower.contains("cdp version probe")
+        || lower.contains("cdp tab list")
+        || lower.contains("no open browser")
+    {
+        if err.contains("bifrost browser status") {
+            return err;
+        }
+        return format!(
+            "{err}\nNext step: Run `bifrost browser status` (auto-enables codex_compat if ChatGPT/Codex extension is installed) or choose a plugin: (A) Bifrost extension (`bifrost remote setup --install-extension` + load unpacked in chrome://extensions or edge://extensions); (B) ChatGPT/Codex official extension (`bifrost remote setup --enable-codex-compat`). Fallback: `bifrost browser launch` or start Chrome/Edge with `--remote-debugging-port=9222`."
+        );
+    }
+    if lower.contains("automation aborted") {
+        return format!(
+            "{err}\nNext step: Reset the emergency kill-switch via `computer_abort({{\"reset\": true}})` or `bifrost computer abort --reset`."
+        );
+    }
+    if lower.contains("per-app approval") {
+        return format!(
+            "{err}\nNext step: Approve the target app via `computer_approve_app` or `bifrost computer approve-app \"<app>\" --mode session`."
+        );
+    }
+    err
+}

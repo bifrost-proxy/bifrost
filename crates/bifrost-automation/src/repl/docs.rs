@@ -82,7 +82,7 @@ fn browser_section(scope: AutomationScope) -> String {
     } else {
         out.push_str("Control methods require `browser_use=control`.\n");
     }
-    out.push_str("Limits & async: Codex extension has ~10s per-CDP-command timeout (split slow `browser.eval`). `browser.async.*` runs concurrently across tabs.\n");
+    out.push_str("Recovery: `status()` auto-enables `codex_compat` / returns `recommended_actions`. Codex ~10s per-CDP-command timeout; `browser.async.*` concurrent.\n");
     out
 }
 

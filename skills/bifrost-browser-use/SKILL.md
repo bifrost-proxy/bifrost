@@ -12,18 +12,20 @@ Bifrost Browser Use 通过原生 Rust CDP 与本地扩展桥接直接操控 **�
 优先使用顶层本机命令（默认直连本机，零前置依赖）或已注册的 `bifrost` MCP 工具：
 
 ```bash
-# 1. 检查浏览器连通性、连接模式与已打开标签页
+# 1. 检查浏览器连通性、连接模式与已打开标签页（若本机已装 ChatGPT/Codex 扩展且未连接，将自动静默启用 codex_compat 并尝试建立桥接，不打断用户当前浏览器）
 bifrost browser status
 
-# 2. 若未连接，优先复用用户已打开的默认浏览器（扩展桥接 / DevToolsActivePort），不要擅自新开独立干净 profile
-bifrost remote setup --enable-codex-compat   # 已有 Codex 扩展时推荐（零新插件、与 Codex 共存，直连用户默认浏览器）
-bifrost remote setup --install-extension     # 提取内置 MV3 扩展并注册 Native Messaging Host
-bifrost browser launch                       # 优先复用已打开的用户浏览器，或使用用户默认 profile 启动
+# 2. 若仍未连接，优先按 status 或 BROWSER_NOT_CONNECTED 错误中的 recommended_actions / next_steps 引导用户二选一安装插件，复用用户默认已登录浏览器
+bifrost remote setup --install-extension     # 推荐方案 A：提取内置 MV3 扩展并在 chrome://extensions 或 edge://extensions 加载已解压目录
+bifrost remote setup --enable-codex-compat   # 推荐方案 B：安装 ChatGPT/Codex 官方扩展后自动/手动启用 codex_compat 透明接管（与 Codex 共存）
+bifrost browser launch                       # 兜底方案：优先复用已打开的用户浏览器或默认 profile（或带 --remote-debugging-port=9222 启动 Chrome/Edge）
 bifrost browser launch --isolated-profile    # 仅在用户明确要求干净独立 profile 时使用（可选 --profile-dir <path>）
 
 # 3. 为本机 Coding Agent 一键注册 MCP（默认精简 repl 模式）
 bifrost install-mcp
 ```
+
+> **未连接自动自愈与双方案引导原则**：调用 `browser_status`、`bifrost browser ...` 或 `automation_repl` 时，Bifrost 会先自动检测本机是否已安装 ChatGPT/Codex 扩展并静默启用 `codex_compat`（含备份、幂等与冷却防循环）；若仍返回 `connected: false` 或 `BROWSER_NOT_CONNECTED` 错误，请直接读取其中的 `recommended_actions` / `next_steps` 向用户展示两种推荐插件安装方式（A. Bifrost 自带扩展；B. ChatGPT/Codex 官方扩展）以及 `bifrost browser launch` / `--remote-debugging-port=9222` 兜底方案，避免盲目启动空白新浏览器覆盖用户已登录会话。
 
 ## 黄金最佳实践（必须遵守）
 
