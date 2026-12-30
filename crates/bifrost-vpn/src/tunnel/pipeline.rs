@@ -109,16 +109,198 @@ fn push_encapsulated(
     }
 }
 
-async fn flush_udp(
-    udp: &BatchUdp,
+const ACTIVE_PROBE_AFTER: Duration = Duration::from_secs(3);
+const ACTIVE_REBIND_AFTER: Duration = Duration::from_secs(6);
+const ACTIVE_TIMEOUT_AFTER: Duration = Duration::from_secs(10);
+const IDLE_ONLINE_TIMEOUT: Duration = Duration::from_secs(45);
+const IDLE_OFFLINE_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LivenessAction {
+    None,
+    Rehandshake,
+    RebindSocket,
+    Expire,
+}
+
+/// Tracks WireGuard peer liveness with fast active-traffic dead-link detection
+/// while preserving the 45-second idle timeout when no outbound traffic flows.
+pub(crate) struct LivenessState {
+    last_rx: Instant,
+    unanswered_tx_since: Option<Instant>,
+    probed: bool,
+    rebound: bool,
+}
+
+impl LivenessState {
+    pub(crate) fn new(now: Instant) -> Self {
+        Self {
+            last_rx: now,
+            unanswered_tx_since: None,
+            probed: false,
+            rebound: false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn on_tx(&mut self, now: Instant) {
+        if self.unanswered_tx_since.is_none() {
+            self.unanswered_tx_since = Some(now);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn on_rx(&mut self, now: Instant) {
+        self.last_rx = now;
+        self.unanswered_tx_since = None;
+        self.probed = false;
+        self.rebound = false;
+    }
+
+    pub(crate) fn evaluate(
+        &mut self,
+        now: Instant,
+        online: bool,
+        can_rebind: bool,
+    ) -> LivenessAction {
+        let idle_limit = if online {
+            IDLE_ONLINE_TIMEOUT
+        } else {
+            IDLE_OFFLINE_TIMEOUT
+        };
+        if now.saturating_duration_since(self.last_rx) >= idle_limit {
+            return LivenessAction::Expire;
+        }
+        if !online {
+            return LivenessAction::None;
+        }
+        let Some(since) = self.unanswered_tx_since else {
+            return LivenessAction::None;
+        };
+        let silent = now.saturating_duration_since(since);
+        if silent >= ACTIVE_TIMEOUT_AFTER {
+            return LivenessAction::Expire;
+        }
+        if can_rebind && !self.rebound && silent >= ACTIVE_REBIND_AFTER {
+            self.rebound = true;
+            return LivenessAction::RebindSocket;
+        }
+        if !self.probed && silent >= ACTIVE_PROBE_AFTER {
+            self.probed = true;
+            return LivenessAction::Rehandshake;
+        }
+        LivenessAction::None
+    }
+}
+
+/// Detect UDP send errors caused by client IP roaming or interface address changes
+/// where rebinding a fresh UDP socket on the current uplink recovers immediately.
+#[inline]
+pub(crate) fn is_roaming_send_error(err: &io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::AddrNotAvailable
+            | io::ErrorKind::InvalidInput
+            | io::ErrorKind::NotConnected
+            | io::ErrorKind::PermissionDenied
+    ) {
+        return true;
+    }
+    let Some(code) = err.raw_os_error() else {
+        return false;
+    };
+    #[cfg(target_os = "linux")]
+    {
+        matches!(
+            code,
+            libc::EINVAL
+                | libc::EDESTADDRREQ
+                | libc::EADDRNOTAVAIL
+                | libc::ENETDOWN
+                | libc::ENETUNREACH
+                | libc::ENETRESET
+                | libc::EHOSTUNREACH
+        )
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // EINVAL(22), EDESTADDRREQ(39), EADDRNOTAVAIL(49), ENETDOWN(50),
+        // ENETUNREACH(51), ENETRESET(52), EHOSTUNREACH(65)
+        matches!(code, 22 | 39 | 49 | 50 | 51 | 52 | 65)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        // WSAEINVAL(10022), WSAEDESTADDRREQ(10039), WSAEADDRNOTAVAIL(10049),
+        // WSAENETDOWN(10050), WSAENETUNREACH(10051), WSAENETRESET(10052), WSAEHOSTUNREACH(10065)
+        matches!(code, 10022 | 10039 | 10049 | 10050 | 10051 | 10052 | 10065)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = code;
+        false
+    }
+}
+
+async fn flush_udp_or_rebind(
+    p: &Profile,
+    index: usize,
+    udp: &mut BatchUdp,
+    remote_ip: &mut IpAddr,
     bufs: &[[u8; SLOT_CAP]],
     lens: &mut Vec<usize>,
 ) -> io::Result<()> {
-    if !lens.is_empty() {
-        udp.send_batch_slices(bufs, lens).await?;
-        lens.clear();
+    if lens.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    match udp.send_batch_slices(bufs, lens).await {
+        Ok(_) => {
+            lens.clear();
+            Ok(())
+        }
+        Err(err) if !p.detour && is_roaming_send_error(&err) => {
+            let fresh = super::udp(p, 0, index).await?;
+            *remote_ip = fresh.peer_addr()?.ip();
+            *udp = BatchUdp::new(fresh);
+            udp.send_batch_slices(bufs, lens).await?;
+            lens.clear();
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_liveness_action(
+    action: LivenessAction,
+    p: &Profile,
+    index: usize,
+    tunnel: &mut Tunn,
+    ctrl_out: &mut [u8; SLOT_CAP],
+    udp: &mut BatchUdp,
+    remote_ip: &mut IpAddr,
+    udp_tx: &mut Vec<[u8; SLOT_CAP]>,
+    udp_tx_lens: &mut Vec<usize>,
+) -> io::Result<()> {
+    match action {
+        LivenessAction::None => Ok(()),
+        LivenessAction::Expire => Err(inactive()),
+        LivenessAction::Rehandshake | LivenessAction::RebindSocket => {
+            if matches!(action, LivenessAction::RebindSocket) {
+                let fresh = super::udp(p, 0, index).await?;
+                *remote_ip = fresh.peer_addr()?.ip();
+                *udp = BatchUdp::new(fresh);
+            }
+            if let TunnResult::WriteToNetwork(bytes) =
+                tunnel.format_handshake_initiation(ctrl_out, true)
+            {
+                push_udp_raw(udp_tx, udp_tx_lens, bytes);
+                flush_udp_or_rebind(p, index, udp, remote_ip, udp_tx, udp_tx_lens).await?;
+            }
+            Ok(())
+        }
+    }
 }
 
 pub(super) async fn exchange<L: Link>(
@@ -134,7 +316,7 @@ pub(super) async fn exchange<L: Link>(
         .as_ref()
         .ok_or_else(|| invalid("Missing WireGuard keys"))?;
     let remote: SocketAddr = socket.peer_addr()?;
-    let remote_ip: IpAddr = remote.ip();
+    let mut remote_ip: IpAddr = remote.ip();
     let main = index == 0;
     let (public, psk, keepalive) = if main {
         (*public, p.preshared, p.keepalive)
@@ -150,7 +332,7 @@ pub(super) async fn exchange<L: Link>(
         rand::random::<u32>() >> 8,
         None,
     );
-    let udp = BatchUdp::new(socket);
+    let mut udp = BatchUdp::new(socket);
 
     // Pre-allocated L2-resident slabs (zero heap allocation in the steady state).
     let mut udp_rx = UdpRecvScratch::new();
@@ -172,7 +354,7 @@ pub(super) async fn exchange<L: Link>(
     let mut opens = opens::Opens::default();
     let mut meters = flows::Private::default();
     let mut tick = interval(Duration::from_millis(250));
-    let mut last = Instant::now();
+    let mut liveness = LivenessState::new(Instant::now());
     let mut next_lookup = Instant::now();
     let mut next_publish = Instant::now() + Duration::from_secs(1);
 
@@ -180,7 +362,15 @@ pub(super) async fn exchange<L: Link>(
         tunnel.format_handshake_initiation(&mut ctrl_out, false)
     {
         push_udp_raw(&mut udp_tx, &mut udp_tx_lens, bytes);
-        flush_udp(&udp, &udp_tx, &mut udp_tx_lens).await?;
+        flush_udp_or_rebind(
+            p,
+            index,
+            &mut udp,
+            &mut remote_ip,
+            &udp_tx,
+            &mut udp_tx_lens,
+        )
+        .await?;
     }
 
     loop {
@@ -189,13 +379,22 @@ pub(super) async fn exchange<L: Link>(
             _ = tick.tick() => {
                 let now = Instant::now();
                 let online = tunnel.time_since_last_handshake().is_some();
-                if now.saturating_duration_since(last).as_secs() >= if online { 45 } else { 15 } {
-                    return Err(inactive());
-                }
+                apply_liveness_action(
+                    liveness.evaluate(now, online, !p.detour),
+                    p,
+                    index,
+                    &mut tunnel,
+                    &mut ctrl_out,
+                    &mut udp,
+                    &mut remote_ip,
+                    &mut udp_tx,
+                    &mut udp_tx_lens,
+                )
+                .await?;
                 match tunnel.update_timers(&mut ctrl_out) {
                     TunnResult::WriteToNetwork(bytes) => {
                         push_udp_raw(&mut udp_tx, &mut udp_tx_lens, bytes);
-                        flush_udp(&udp, &udp_tx, &mut udp_tx_lens).await?;
+                        flush_udp_or_rebind(p, index, &mut udp, &mut remote_ip, &udp_tx, &mut udp_tx_lens).await?;
                     }
                     TunnResult::Done => {}
                     _ => return Err(inactive()),
@@ -247,9 +446,10 @@ pub(super) async fn exchange<L: Link>(
                     }
                 }
                 if tx_bytes != 0 {
+                    liveness.on_tx(now);
                     p.plane.protocols.record_bytes("wireguard", tx_bytes, 0);
                 }
-                flush_udp(&udp, &udp_tx, &mut udp_tx_lens).await?;
+                flush_udp_or_rebind(p, index, &mut udp, &mut remote_ip, &udp_tx, &mut udp_tx_lens).await?;
             }
             n = udp.recv_batch_in_place(&mut udp_rx, UDP_BATCH) => {
                 let count = n?;
@@ -276,7 +476,7 @@ pub(super) async fn exchange<L: Link>(
                                 push_udp_raw(&mut udp_tx, &mut udp_tx_lens, bytes);
                             }
                             TunnResult::WriteToTunnelV4(bytes, _) => {
-                                last = now;
+                                liveness.on_rx(now);
                                 done_packet = true;
                                 if main
                                     && bifrost_proxy::vpn_egress::sync_packet::is_reply(bytes, p.ip)
@@ -331,7 +531,7 @@ pub(super) async fn exchange<L: Link>(
                             }
                             TunnResult::Done => {
                                 if !raw.is_empty() {
-                                    last = now;
+                                    liveness.on_rx(now);
                                 }
                                 done_packet = true;
                             }
@@ -343,13 +543,13 @@ pub(super) async fn exchange<L: Link>(
                             break;
                         }
                         if !raw.is_empty() && tunnel.time_since_last_handshake().is_some() {
-                            last = now;
+                            liveness.on_rx(now);
                         }
                         raw = &[];
                     }
                 }
 
-                flush_udp(&udp, &udp_tx, &mut udp_tx_lens).await?;
+                flush_udp_or_rebind(p, index, &mut udp, &mut remote_ip, &udp_tx, &mut udp_tx_lens).await?;
                 if !tun_tx_lens.is_empty() {
                     write_order.clear();
                     write_order.extend_from_slice(&prio_idx);
@@ -401,16 +601,25 @@ pub(super) async fn exchange<L: Link>(
                     meters.packet_at(p.ip, packet.flow, bytes.len(), 0, now);
                 }
                 if tx_bytes != 0 {
+                    liveness.on_tx(now);
                     p.plane.protocols.record_bytes("wireguard", tx_bytes, 0);
                 }
-                flush_udp(&udp, &udp_tx, &mut udp_tx_lens).await?;
+                flush_udp_or_rebind(p, index, &mut udp, &mut remote_ip, &udp_tx, &mut udp_tx_lens).await?;
             }
         }
         if !queries.is_empty() {
             for packet in queries {
                 push_encapsulated(&mut tunnel, &packet, &mut udp_tx, &mut udp_tx_lens)?;
             }
-            flush_udp(&udp, &udp_tx, &mut udp_tx_lens).await?;
+            flush_udp_or_rebind(
+                p,
+                index,
+                &mut udp,
+                &mut remote_ip,
+                &udp_tx,
+                &mut udp_tx_lens,
+            )
+            .await?;
         }
     }
 }
@@ -731,5 +940,260 @@ mod tests {
         let mut enc_lens = Vec::new();
         push_encapsulated(&mut tunn, b"payload", &mut enc_bufs, &mut enc_lens).unwrap();
         assert_eq!(enc_bufs.len(), 1);
+    }
+
+    #[test]
+    fn liveness_state_escalates_on_silent_active_traffic_and_resets_on_rx() {
+        let t0 = Instant::now();
+        let mut state = LivenessState::new(t0);
+
+        // Idle offline expires at 15s; idle online survives until 45s.
+        assert_eq!(
+            state.evaluate(t0 + Duration::from_secs(14), false, true),
+            LivenessAction::None
+        );
+        assert_eq!(
+            state.evaluate(t0 + Duration::from_secs(15), false, true),
+            LivenessAction::Expire
+        );
+        assert_eq!(
+            state.evaluate(t0 + Duration::from_secs(44), true, true),
+            LivenessAction::None
+        );
+        assert_eq!(
+            state.evaluate(t0 + Duration::from_secs(45), true, true),
+            LivenessAction::Expire
+        );
+
+        // Active outbound traffic escalates: 3s Rehandshake -> 6s RebindSocket -> 10s Expire.
+        let t1 = t0 + Duration::from_secs(1);
+        state.on_tx(t1);
+        state.on_tx(t1 + Duration::from_secs(1)); // keeps original unanswered timestamp
+        assert_eq!(
+            state.evaluate(t1 + Duration::from_secs(2), true, true),
+            LivenessAction::None
+        );
+        assert_eq!(
+            state.evaluate(t1 + Duration::from_secs(3), true, true),
+            LivenessAction::Rehandshake
+        );
+        assert_eq!(
+            state.evaluate(t1 + Duration::from_secs(4), true, true),
+            LivenessAction::None
+        );
+        assert_eq!(
+            state.evaluate(t1 + Duration::from_secs(6), true, true),
+            LivenessAction::RebindSocket
+        );
+        assert_eq!(
+            state.evaluate(t1 + Duration::from_secs(8), true, true),
+            LivenessAction::None
+        );
+        assert_eq!(
+            state.evaluate(t1 + Duration::from_secs(10), true, true),
+            LivenessAction::Expire
+        );
+
+        // Authenticated rx clears unanswered timer and probe/rebind flags.
+        let t2 = t1 + Duration::from_secs(11);
+        state.on_rx(t2);
+        assert_eq!(
+            state.evaluate(t2 + Duration::from_secs(44), true, true),
+            LivenessAction::None
+        );
+        state.on_tx(t2 + Duration::from_secs(1));
+        assert_eq!(
+            state.evaluate(t2 + Duration::from_secs(4), true, false),
+            LivenessAction::Rehandshake
+        );
+        // When rebind is disabled (detour), skip RebindSocket and expire at 10s.
+        assert_eq!(
+            state.evaluate(t2 + Duration::from_secs(7), true, false),
+            LivenessAction::None
+        );
+        assert_eq!(
+            state.evaluate(t2 + Duration::from_secs(11), true, false),
+            LivenessAction::Expire
+        );
+    }
+
+    #[test]
+    fn roaming_send_error_classifier_matches_expected_kinds() {
+        for kind in [
+            io::ErrorKind::NetworkUnreachable,
+            io::ErrorKind::HostUnreachable,
+            io::ErrorKind::AddrNotAvailable,
+            io::ErrorKind::InvalidInput,
+            io::ErrorKind::NotConnected,
+            io::ErrorKind::PermissionDenied,
+        ] {
+            assert!(is_roaming_send_error(&io::Error::from(kind)));
+        }
+        for kind in [
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::BrokenPipe,
+            io::ErrorKind::WouldBlock,
+        ] {
+            assert!(!is_roaming_send_error(&io::Error::from(kind)));
+        }
+    }
+
+    #[tokio::test]
+    async fn flush_udp_or_rebind_recovers_disconnected_socket_and_propagates_detour_error() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let mut profile = crate::tests::test_profile();
+        profile.host = "127.0.0.1".into();
+        profile.port = server_addr.port();
+        profile.detour = false;
+
+        // Unconnected UDP socket produces NotConnected / EDESTADDRREQ on send -> triggers rebind.
+        let broken = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut batch_udp = BatchUdp::new(broken);
+        let mut remote_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let mut bufs = vec![[0u8; SLOT_CAP]];
+        bufs[0][..4].copy_from_slice(b"ping");
+        let mut lens = vec![4usize];
+        flush_udp_or_rebind(
+            &profile,
+            0,
+            &mut batch_udp,
+            &mut remote_ip,
+            &bufs,
+            &mut lens,
+        )
+        .await
+        .unwrap();
+        assert!(lens.is_empty());
+        let mut rx = [0u8; 16];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), server.recv_from(&mut rx))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&rx[..n], b"ping");
+
+        // Empty batch is a fast no-op.
+        flush_udp_or_rebind(
+            &profile,
+            0,
+            &mut batch_udp,
+            &mut remote_ip,
+            &bufs,
+            &mut lens,
+        )
+        .await
+        .unwrap();
+
+        // Detour mode must not rebind directly and propagates the send error.
+        profile.detour = true;
+        let mut detour_udp = BatchUdp::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let mut err_lens = vec![4usize];
+        assert!(flush_udp_or_rebind(
+            &profile,
+            0,
+            &mut detour_udp,
+            &mut remote_ip,
+            &bufs,
+            &mut err_lens
+        )
+        .await
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn apply_liveness_action_handles_none_rehandshake_rebind_and_expire() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let mut profile = crate::tests::test_profile();
+        profile.host = "127.0.0.1".into();
+        profile.port = server_addr.port();
+        profile.detour = false;
+
+        let cli_secret = StaticSecret::from([55u8; 32]);
+        let srv_secret = StaticSecret::from([66u8; 32]);
+        let mut tunnel = Tunn::new(
+            cli_secret,
+            PublicKey::from(&srv_secret),
+            None,
+            None,
+            7,
+            None,
+        );
+        let initial = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        initial.connect(server_addr).await.unwrap();
+        let mut udp = BatchUdp::new(initial);
+        let mut remote_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let mut ctrl_out = [0u8; SLOT_CAP];
+        let mut udp_tx = Vec::new();
+        let mut udp_tx_lens = Vec::new();
+
+        apply_liveness_action(
+            LivenessAction::None,
+            &profile,
+            0,
+            &mut tunnel,
+            &mut ctrl_out,
+            &mut udp,
+            &mut remote_ip,
+            &mut udp_tx,
+            &mut udp_tx_lens,
+        )
+        .await
+        .unwrap();
+
+        apply_liveness_action(
+            LivenessAction::Rehandshake,
+            &profile,
+            0,
+            &mut tunnel,
+            &mut ctrl_out,
+            &mut udp,
+            &mut remote_ip,
+            &mut udp_tx,
+            &mut udp_tx_lens,
+        )
+        .await
+        .unwrap();
+        let mut rx = [0u8; 256];
+        let (n1, from1) = tokio::time::timeout(Duration::from_secs(2), server.recv_from(&mut rx))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(n1, 148);
+
+        apply_liveness_action(
+            LivenessAction::RebindSocket,
+            &profile,
+            0,
+            &mut tunnel,
+            &mut ctrl_out,
+            &mut udp,
+            &mut remote_ip,
+            &mut udp_tx,
+            &mut udp_tx_lens,
+        )
+        .await
+        .unwrap();
+        let (n2, from2) = tokio::time::timeout(Duration::from_secs(2), server.recv_from(&mut rx))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(n2, 148);
+        assert_ne!(from1, from2);
+
+        let err = apply_liveness_action(
+            LivenessAction::Expire,
+            &profile,
+            0,
+            &mut tunnel,
+            &mut ctrl_out,
+            &mut udp,
+            &mut remote_ip,
+            &mut udp_tx,
+            &mut udp_tx_lens,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
     }
 }

@@ -218,6 +218,23 @@ pub async fn request(dir: &Path, cmd: Command) -> io::Result<String> {
     .await?
 }
 
+/// Advance consecutive failure state and compute the reconnect delay: fast
+/// retry (150ms) after a previously healthy session, exponential backoff
+/// (1s..16s) across consecutive failed attempts.
+pub(crate) fn next_reconnect_backoff(
+    was_connected: bool,
+    consecutive_failures: &mut u32,
+) -> Duration {
+    if was_connected {
+        *consecutive_failures = 0;
+        Duration::from_millis(150)
+    } else {
+        let delay = Duration::from_secs(1 << (*consecutive_failures).min(4));
+        *consecutive_failures = consecutive_failures.saturating_add(1);
+        delay
+    }
+}
+
 pub async fn serve<L: tunnel::Link>(
     dir: &Path,
     p: &Profile,
@@ -250,13 +267,16 @@ pub async fn serve<L: tunnel::Link>(
     tokio::pin!(ctrl_c);
     let mut metrics_tick = tokio::time::interval(Duration::from_secs(1));
     metrics_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut consecutive_failures = 0u32;
     'reconnect: for retry in 0u64.. {
         tx.send_modify(|s| {
             *s = Status::new(p, name);
             s.reconnects = retry;
         });
         let run = async {
-            if let Err(err) = tunnel::session(p, options, dev, &tx, retry).await {
+            let err = tunnel::session(p, options, dev, &tx, retry).await.err();
+            let was_connected = tx.borrow().state == "connected";
+            if let Some(err) = err {
                 eprintln!("Private link unavailable ({}) · retrying", err.kind());
             }
             tx.send_modify(|s| {
@@ -264,7 +284,8 @@ pub async fn serve<L: tunnel::Link>(
                 s.state = "reconnecting";
                 s.reconnects = retry;
             });
-            sleep(Duration::from_secs(1 << retry.min(4))).await;
+            let delay = next_reconnect_backoff(was_connected, &mut consecutive_failures);
+            sleep(delay).await;
         };
         tokio::pin!(run);
         loop {
@@ -414,5 +435,43 @@ mod tests {
         drop(guard);
         let _reacquired = lock(&dir).unwrap();
         drop(duplicate);
+    }
+
+    #[test]
+    fn reconnect_delay_resets_after_connected_session_and_caps_backoff() {
+        let mut failures = 0u32;
+        assert_eq!(
+            next_reconnect_backoff(false, &mut failures),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            next_reconnect_backoff(false, &mut failures),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            next_reconnect_backoff(false, &mut failures),
+            Duration::from_secs(4)
+        );
+        assert_eq!(
+            next_reconnect_backoff(false, &mut failures),
+            Duration::from_secs(8)
+        );
+        assert_eq!(
+            next_reconnect_backoff(false, &mut failures),
+            Duration::from_secs(16)
+        );
+        assert_eq!(
+            next_reconnect_backoff(false, &mut failures),
+            Duration::from_secs(16)
+        );
+        assert_eq!(
+            next_reconnect_backoff(true, &mut failures),
+            Duration::from_millis(150)
+        );
+        assert_eq!(failures, 0);
+        assert_eq!(
+            next_reconnect_backoff(false, &mut failures),
+            Duration::from_secs(1)
+        );
     }
 }
