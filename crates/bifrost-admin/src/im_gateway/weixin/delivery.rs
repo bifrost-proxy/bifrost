@@ -113,18 +113,10 @@ impl WeixinProvider {
                 "pending":state.pending.len(),"proactive_block":reason,
                 "reserved_tool_finishes":state.tools.values().filter(|state|state.live(now_ms())).count(),
                 "active_tasks":state.activity.values().filter(|(until,_)| *until>now_ms()).count(),
-                "native_tools":Self::native_tools(config)}),
+                "native_tools":self.native_tools}),
             )
         })
         .unwrap_or_else(|_| json!({"local_estimate":true,"error":"store unavailable"}))
-    }
-
-    pub(crate) fn native_tools(config: &ImProviderConfig) -> bool {
-        match std::env::var("BIFROST_WEIXIN_PROGRESS").as_deref() {
-            Ok("native") => true,
-            Ok("summary") => false,
-            _ => !config.is_manager_mode(),
-        }
     }
 
     pub(super) async fn accept_inbound(

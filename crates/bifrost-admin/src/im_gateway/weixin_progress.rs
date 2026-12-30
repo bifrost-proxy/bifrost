@@ -2,7 +2,6 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::delivery::Intent;
 use super::weixin::now_ms;
 use bifrost_agent::AgentTurnProgressEvent;
 use tracing::warn;
@@ -107,7 +106,7 @@ impl WeixinProgressSession {
         }) else {
             return;
         };
-        // Typing is optional. A missing ticket must never suppress the visible summary.
+        // Typing is best effort. Even without a ticket, maintain the shared activity lease.
         let ticket = tokio::time::timeout(Duration::from_secs(1), async {
             for _ in 0..2 {
                 let ticket = provider.typing_ticket(&config, &target).await.ok()?;
@@ -131,7 +130,6 @@ impl WeixinProgressSession {
         self.typing_task = Some(tokio::spawn(async move {
             let mut interval = tokio::time::interval(keepalive_interval);
             interval.tick().await;
-            let started = tokio::time::Instant::now();
             loop {
                 tokio::select! {
                     biased;
@@ -144,34 +142,11 @@ impl WeixinProgressSession {
                     if let Some(entry) = state.activity.get_mut(&run) {
                         entry.0 = now + 30_000;
                     }
-                    let lead = state.claim_typing(now, interval_ms);
-                    if state.summary
-                        || state.blocked.is_some()
-                        || started.elapsed() < Duration::from_secs(5)
-                    {
-                        return Ok((lead, None));
-                    }
-                    let rows = state
-                        .activity
-                        .values()
-                        .take(8)
-                        .map(|(_, value)| value.clone())
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    let summary = format!(
-                        "执行进度（{} 项）\n{rows}\n下一步：核对结果并汇报。可回复任务号查询详情。",
-                        state.activity.len()
-                    );
-                    Ok((lead, Some(summary)))
+                    Ok(state.claim_typing(now, interval_ms))
                 });
-                let Ok((lead, summary)) = heartbeat else {
+                let Ok(lead) = heartbeat else {
                     break;
                 };
-                if let Some(text) = summary {
-                    let _ = provider
-                        .text_intent(&config, &target, &text, None, Intent::Summary)
-                        .await;
-                }
                 if let (true, Some(ticket)) = (lead, ticket.as_ref()) {
                     if provider
                         .send_typing_status(&config, &target, ticket, 1)
@@ -333,7 +308,7 @@ impl WeixinProgressSession {
         channel_run_id: String,
         prepared: Vec<PreparedWeixinProgress>,
     ) {
-        if !WeixinProvider::native_tools(&config) {
+        if !provider.native_tools {
             return;
         }
         for progress in prepared {

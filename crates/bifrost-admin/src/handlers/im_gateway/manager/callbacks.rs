@@ -613,6 +613,11 @@ pub(super) async fn dispatch_manager_callback_turn(
                 }
             }
 
+            // Only decisions and actual outcomes belong in compact chat.
+            // Never turn an intermediate state or silent completion into a status bubble.
+            if !task.status.is_terminal() && task.pending_question.is_none() {
+                continue;
+            }
             let detail = if let Some(question) = task.pending_question.as_ref() {
                 let options = question
                     .options
@@ -632,6 +637,11 @@ pub(super) async fn dispatch_manager_callback_turn(
                     task.summary.clone().unwrap_or_default()
                 }
             };
+            if task.status == ManagerTaskStatus::Completed
+                && crate::im_gateway::is_no_action_response(&detail)
+            {
+                continue;
+            }
             let extra = provider
                 .secret_ref
                 .as_deref()

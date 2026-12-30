@@ -2697,7 +2697,9 @@ async fn structured_progress_typing_and_final_share_run_id_then_release_it() {
     });
 
     let data_dir = tempfile::tempdir().unwrap();
-    let provider = Arc::new(WeixinProvider::new_with_data_dir(data_dir.path()));
+    let mut provider = WeixinProvider::new_with_data_dir(data_dir.path());
+    provider.native_tools = true;
+    let provider = Arc::new(provider);
     let mut config = test_provider();
     config.agent_config = Some(crate::im_gateway::types::ImProviderAgentConfig {
         mode: Some(crate::im_gateway::types::ImProviderAgentMode::Direct),
@@ -2969,6 +2971,10 @@ fn delivery_policy_concurrent_workers_and_restart_share_only_the_bound_window() 
 
 type IlinkRequests = Arc<parking_lot::Mutex<Vec<serde_json::Value>>>;
 pub(crate) async fn delivery_mock() -> (ImProviderConfig, IlinkRequests) {
+    delivery_mock_with_typing(true).await
+}
+
+async fn delivery_mock_with_typing(typing: bool) -> (ImProviderConfig, IlinkRequests) {
     use http_body_util::{BodyExt, Full};
     use hyper::{body::Incoming, server::conn::http1, service::service_fn, Request, Response};
     use hyper_util::rt::TokioIo;
@@ -2997,6 +3003,7 @@ pub(crate) async fn delivery_mock() -> (ImProviderConfig, IlinkRequests) {
                             "expired" if first => r#"{"ret":-1,"errmsg":"context expired SECRET"}"#,
                             "split" => r#"{"ret":40003,"errmsg":"message too long"}"#,
                             "split-part-2" if first => r#"{"errcode":429}"#,
+                            _ if !typing => r#"{"ret":0}"#,
                             _ => r#"{"ret":0,"typing_ticket":"typing"}"#,
                         };
                         records.push(body);
@@ -3134,12 +3141,13 @@ async fn delivery_policy_merges_pending_prioritizes_results_and_deduplicates_cli
 }
 
 #[tokio::test]
-async fn delivery_policy_manager_and_parallel_workers_share_typing_and_visible_summary() {
+async fn delivery_policy_manager_and_parallel_workers_share_typing_without_spending() {
     use super::super::weixin_progress::WeixinProgressSession;
     use bifrost_agent::AgentTurnProgressEvent;
     let temp = tempfile::tempdir().unwrap();
-    let (cfg, requests) = delivery_mock().await;
+    let (mut cfg, requests) = delivery_mock().await;
     let mut target = test_target();
+    cfg.owner_open_id = Some(target.receive_id.clone());
     let wx = Arc::new(WeixinProvider::new_with_data_dir(temp.path()));
     wx.store_context_for_test(&cfg, &target.receive_id, "context")
         .unwrap();
@@ -3167,27 +3175,111 @@ async fn delivery_policy_manager_and_parallel_workers_share_typing_and_visible_s
         sessions.push(session);
     }
     tokio::time::sleep(Duration::from_millis(5500)).await;
+    let active = wx.estimate(&cfg);
+    assert_eq!(active["active_tasks"], 3);
+    assert_eq!(active["attempts"], 0);
+    assert_eq!(active["reserved_tool_finishes"], 0);
+    wx.window(&cfg, &target.receive_id, false, |state| {
+        let stages = state
+            .activity
+            .values()
+            .map(|(_, s)| s.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        for expected in ["主任务", "wt_one", "wt_two", "读取资料"] {
+            assert!(stages.contains(expected), "{stages}");
+        }
+        assert!(!stages.contains("PRIVATE"));
+        assert!(!state.summary);
+        Ok(())
+    })
+    .unwrap();
     sessions[0].finish().await;
     sessions[1].finish().await;
     assert!(!requests.lock().iter().any(|r| r["status"] == 2));
     sessions[2].finish().await;
-    let records = requests.lock();
-    assert_eq!(records.iter().filter(|r| r["status"] == 2).count(), 1);
-    let messages = records
-        .iter()
-        .filter_map(|r| r.get("msg"))
-        .collect::<Vec<_>>();
-    assert_eq!(messages.len(), 1);
-    let text = messages[0]["item_list"][0]["text_item"]["text"]
-        .as_str()
+    {
+        let records = requests.lock();
+        assert!(records.iter().filter(|r| r["status"] == 1).count() >= 2);
+        assert_eq!(records.iter().filter(|r| r["status"] == 2).count(), 1);
+        assert!(!records.iter().any(|r| r.get("msg").is_some()));
+    }
+    assert_eq!(wx.estimate(&cfg)["active_tasks"], 0);
+    assert_eq!(wx.estimate(&cfg)["attempts"], 0);
+    assert_eq!(wx.estimate(&cfg)["pending"], 0);
+    wx.text_intent(&cfg, &target, "worker result", None, Intent::WorkerResult)
+        .await
         .unwrap();
-    assert!(
-        text.contains("wt_one")
-            && text.contains("wt_two")
-            && text.contains("主任务")
-            && text.contains("读取资料")
+    wx.text_intent(&cfg, &target, "final answer", None, Intent::Final)
+        .await
+        .unwrap();
+    assert_eq!(wx.estimate(&cfg)["attempts"], 2);
+    let records = requests.lock();
+    let texts: Vec<_> = records
+        .iter()
+        .filter_map(|v| v["msg"]["item_list"][0]["text_item"]["text"].as_str())
+        .collect();
+    assert_eq!(texts, ["worker result", "final answer"]);
+}
+
+#[tokio::test]
+async fn delivery_policy_direct_long_tool_run_without_typing_has_no_fallback() {
+    use super::super::weixin_progress::WeixinProgressSession;
+    use bifrost_agent::{AgentTurnProgressEvent, ToolCallLog};
+    let temp = tempfile::tempdir().unwrap();
+    let (mut cfg, requests) = delivery_mock_with_typing(false).await;
+    let target = test_target();
+    cfg.owner_open_id = Some(target.receive_id.clone());
+    cfg.agent_config = Some(crate::im_gateway::types::ImProviderAgentConfig {
+        mode: Some(crate::im_gateway::types::ImProviderAgentMode::Direct),
+        ..Default::default()
+    });
+    let wx = Arc::new(WeixinProvider::new_with_data_dir(temp.path()));
+    wx.store_context_for_test(&cfg, &target.receive_id, "context")
+        .unwrap();
+    let mut session = WeixinProgressSession::start_for_test(
+        wx.clone(),
+        cfg.clone(),
+        target.clone(),
+        Duration::from_millis(250),
+    )
+    .await;
+    session
+        .apply_events(vec![
+            AgentTurnProgressEvent::ToolStarted {
+                tool_name: "exec_command".into(),
+                arguments: "PRIVATE".into(),
+            },
+            AgentTurnProgressEvent::ToolFinished {
+                log: ToolCallLog {
+                    tool_name: "exec_command".into(),
+                    arguments: "PRIVATE".into(),
+                    result: "PRIVATE".into(),
+                    success: true,
+                },
+                duration_ms: 12,
+            },
+        ])
+        .await;
+    tokio::time::sleep(Duration::from_millis(5500)).await;
+    session.finish().await;
+    assert_eq!(requests.lock().len(), 1, "only getconfig is expected");
+    assert!(requests.lock()[0].get("msg").is_none());
+    let stats = wx.estimate(&cfg);
+    assert_eq!(stats["attempts"], 0);
+    assert_eq!(stats["active_tasks"], 0);
+    assert_eq!(stats["pending"], 0);
+    assert_eq!(stats["native_tools"], false);
+    wx.text_intent(&cfg, &target, "final", None, Intent::Final)
+        .await
+        .unwrap();
+    assert_eq!(wx.estimate(&cfg)["attempts"], 1);
+    let records = requests.lock();
+    assert_eq!(records[1]["msg"]["run_id"], session.channel_run_id());
+    assert_eq!(
+        records[1]["msg"]["item_list"][0]["text_item"]["text"],
+        "final"
     );
-    assert!(!text.contains("PRIVATE"));
 }
 
 #[tokio::test]
@@ -3200,7 +3292,9 @@ async fn delivery_policy_turn_rollover_balances_native_tools_and_protects_final(
         mode: Some(crate::im_gateway::types::ImProviderAgentMode::Direct),
         ..Default::default()
     });
-    let wx = Arc::new(WeixinProvider::new_with_data_dir(temp.path()));
+    let mut wx = WeixinProvider::new_with_data_dir(temp.path());
+    wx.native_tools = true;
+    let wx = Arc::new(wx);
     let mut target = test_target();
     target.id = "worker:wt_first".to_owned();
     cfg.owner_open_id = Some(target.receive_id.clone());

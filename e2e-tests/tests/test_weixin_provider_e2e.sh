@@ -238,6 +238,7 @@ export http_proxy="$HTTP_PROXY"
 export https_proxy="$HTTPS_PROXY"
 export all_proxy="$ALL_PROXY"
 export no_proxy="$NO_PROXY"
+unset BIFROST_WEIXIN_PROGRESS
 BIFROST_WEIXIN_SEND_LIMIT=18 BIFROST_E2E_ALLOW_WEIXIN_LOOPBACK_BASE_URL=1 \
 BIFROST_DATA_DIR="$TEST_DIR" "$BIFROST_BIN" start \
   --host 127.0.0.1 \
@@ -468,6 +469,7 @@ with pathlib.Path(sys.argv[4]).open("a", encoding="utf-8") as capture:
     capture.write("\n===END===\n")
 print(json.dumps({"type": "run_started", "content": "started", "session_id": "weixin-native-e2e-session"}))
 print(json.dumps({"type": "tool_started", "tool_name": "exec_command", "arguments": "verify weixin attachments"}))
+sys.stdout.flush()
 time.sleep(6.2)
 print(json.dumps({"type": "tool_finished", "tool_name": "exec_command", "arguments": "verify weixin attachments", "result": "ok", "success": True, "duration_ms": 6200}))
 print(json.dumps({
@@ -566,8 +568,6 @@ import pathlib
 import subprocess
 import sys
 
-import os
-manager = os.environ.get("WEIXIN_E2E_MODE") == "manager"
 log_path = pathlib.Path(sys.argv[1])
 test_root = pathlib.Path(sys.argv[2])
 records = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
@@ -595,19 +595,14 @@ messages = [
     if message.get("run_id")
 ]
 item_types = [message["item_list"][0]["type"] for message in messages]
-if manager:
-    assert "Compact delivery" in agent_input
-    assert "Immediate first-ack rule" not in agent_input
-    assert "Multi-message & multi-topic reply rule" not in agent_input
-    assert item_types == [1], item_types
-    summaries = [msg["item_list"][0]["text_item"]["text"] for msg in all_messages
-                 if msg["item_list"][0]["type"] == 1 and not msg.get("run_id")]
-    assert len(summaries) == 1 and "执行进度" in summaries[0] and "下一步" in summaries[0], summaries
-    assert "verify weixin attachments" not in summaries[0]
-else:
-    for required in [11, 12, 1]:
-        assert required in item_types, (required, item_types, messages)
-    assert item_types.index(11) < item_types.index(12) < item_types.index(1), item_types
+assert "Compact delivery" in agent_input
+assert "placeholder updates" in agent_input
+assert "Immediate first-ack rule" not in agent_input
+assert "Multi-message & multi-topic reply rule" not in agent_input
+# Count every request, including unscoped fallbacks and structured tool events.
+assert item_types == [1], item_types
+assert len(all_messages) == 4, all_messages  # final + three explicit attachments
+assert all_messages[0] == messages[0]
 run_ids = {message.get("run_id") for message in messages}
 assert None not in run_ids and len(run_ids) == 1, run_ids
 client_ids = [message["client_id"] for message in messages]
@@ -710,7 +705,13 @@ root = pathlib.Path(directory)
 (root/"note.txt").write_text("line one\nhttps://example.org")
 card = {"header":{"title":{"content":"Choice"}}, "elements":[{"actions":[
     {"text":{"content":"Approve"},"value":{"token":"PRIVATE_ACTION"}}]}]}
-assert caps()["policy"]["limit"] == 18
+initial = caps()
+assert initial["policy"]["limit"] == 18
+assert initial["attempts"] == 4 and initial["pending"] == 0, initial
+assert not initial["native_tools"] and initial["reserved_tool_finishes"] == 0, initial
+assert initial["active_tasks"] == 0, initial
+send("--progress","running","--task-id","wt_cli","--run-id","r1")
+assert "wt_cli · r1" in messages()[-1]["item_list"][0]["text_item"]["text"]
 r = send("--text-file", str(root/"note.txt"), "--quote","original",
          "--post","**post**", "--markdown-file",str(root/"weixin-e2e-report.md"),
          "--card-json",json.dumps(card), "--audio",str(root/"sample.wav"),
@@ -734,7 +735,7 @@ assert start["item_list"][0]["tool_call_start_item"]["tool_call_id"] == "t1"
 assert end["item_list"][0]["tool_call_result_item"]["status"] == "failed"
 assert send("--progress","success",*ids,success=False)["status"] == "failed"
 remaining = 16 - caps()["attempts"]
-assert 0 <= remaining <= 3
+assert remaining == 2
 for i in range(remaining):
     send("--text",f"mock item {i}")
 r = send("--text","pending one","--post","pending two",success=False)

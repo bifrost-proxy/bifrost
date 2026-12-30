@@ -979,6 +979,9 @@ async fn delivery_policy_compact_callbacks_merge_decisions_and_reject_stale_bind
     };
     let mut notices = Vec::new();
     for id in [
+        "wt_running",
+        "wt_empty",
+        "wt_silent",
         "wt_ready",
         "wt_choice",
         "wt_failure",
@@ -994,6 +997,9 @@ async fn delivery_policy_compact_callbacks_merge_decisions_and_reject_stale_bind
         task.im_receive_id = route.im_receive_id.clone();
         task.summary = Some("公开结论".into());
         match id {
+            "wt_running" => task.status = ManagerTaskStatus::Running,
+            "wt_empty" => task.summary = None,
+            "wt_silent" => task.summary = Some("NO_ACTION".into()),
             "wt_choice" => {
                 task.status = ManagerTaskStatus::NeedsInput;
                 task.pending_question = Some(PendingWorkerQuestion {
@@ -1020,6 +1026,9 @@ async fn delivery_policy_compact_callbacks_merge_decisions_and_reject_stale_bind
         }
         notices.push(WorkerCallbackNotice::from_task(&task));
     }
+    dispatch_manager_callback_turn(&service, &key, &route, &notices[..3], Duration::ZERO).await;
+    assert!(sent.lock().is_empty());
+    assert_eq!(wx.estimate(&provider)["attempts"], 0);
     for _ in 0..2 {
         dispatch_manager_callback_turn(&service, &key, &route, &notices, Duration::ZERO).await;
     }
@@ -1040,6 +1049,9 @@ async fn delivery_policy_compact_callbacks_merge_decisions_and_reject_stale_bind
         assert!(text.contains(public), "{text}");
     }
     assert!(!text.contains("PRIVATE") && !text.contains("wt_unbound"));
+    for skipped in ["wt_running", "wt_empty", "wt_silent"] {
+        assert!(!text.contains(skipped));
+    }
 }
 
 #[tokio::test]

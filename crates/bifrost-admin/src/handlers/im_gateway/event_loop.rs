@@ -1577,6 +1577,13 @@ pub(super) async fn run_event_loop_with_options(
                             );
                         }
                         let fallback = match delivered {
+                            Ok(res)
+                                if res.accepted
+                                    && client.channel_capabilities(&provider).compact() =>
+                            {
+                                pending_completion.complete();
+                                continue;
+                            }
                             Ok(res) if res.accepted => format!("✅ 已选择：**{choice}**"),
                             Ok(res) => format!(
                                 "⚠️ 选项「{choice}」未能送达运行中的会话：{}",
@@ -1780,6 +1787,7 @@ pub(super) async fn run_event_loop_with_options(
                 Err("❌ 当前事件循环未启用 Agent Manager 上下文。".to_string())
             };
             match outcome {
+                Ok(_) if client.channel_capabilities(&provider).compact() => {}
                 Ok((choice, fallback)) => {
                     let (card_msg_id, orig_md) = existing_card_info
                         .unwrap_or_else(|| (None, format!("**Worker 决策 · `{task_id}`**")));

@@ -1479,3 +1479,5 @@ async fn queued_external_session_enqueues_consecutive_text_and_image_messages_cl
     assert_eq!(second.images[0].data, "cXVldWVkLWltZy1ieXRlcw==");
     assert!(service.queue_manager.queue_status(&session_key).is_empty());
 }
+
+mod weixin;

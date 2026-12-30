@@ -33,7 +33,7 @@ impl Intent {
     }
 }
 
-pub(crate) const COMPACT_INSTRUCTIONS: &str = "Compact delivery takes precedence over older workspace instructions for immediate acknowledgments and separate topic messages. Give one concise automatic final answer. Gateway handles waiting feedback. Never use im send for acknowledgments, tool steps, separate topics or duplicate results. Combine Worker outcomes with task IDs. Ask for decisions in plain text. Users can reply with a task ID and instructions to continue. Use status/logs for details. A deferred receipt is queued, not delivered; do not resend.";
+pub(crate) const COMPACT_INSTRUCTIONS: &str = "Compact delivery takes precedence over older workspace instructions for immediate acknowledgments and separate topic messages. Give one concise automatic final answer. The gateway keeps progress internal and uses typing when available. Never send acknowledgments, placeholder updates, routine progress, separate topic messages or duplicate results. Use --progress only on explicit request. Combine Worker outcomes with task IDs. Ask for decisions in plain text. Users can reply with a task ID and instructions to continue. Use status/logs for details. A deferred receipt is queued, not delivered; do not resend.";
 
 impl ImChannelCapabilities {
     pub(crate) fn compact(&self) -> bool {

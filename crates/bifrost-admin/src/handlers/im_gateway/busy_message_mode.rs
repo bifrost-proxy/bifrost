@@ -1,5 +1,13 @@
 use super::*;
 
+impl ImProviderClient {
+    // Queue and guide state remains queryable even without a progress card.
+    // A fallback bubble would spend a send reserved for actual replies.
+    pub(super) fn should_acknowledge_busy_message(&self, config: &ImProviderConfig) -> bool {
+        !config.is_manager_mode() && !self.channel_capabilities(config).compact()
+    }
+}
+
 /// Handle an incoming message when the target session is already busy.
 pub(super) struct BusyMessageContext<'a> {
     pub(super) queue_manager: &'a Arc<SessionQueueManager>,
@@ -377,7 +385,7 @@ async fn handle_busy_guide_command_with_attachments(
                             Some(format!("已收到引导：{}", truncate_str(guide_text, 48))),
                         )
                         .await;
-                    if !updated && !ctx.provider.is_manager_mode() {
+                    if !updated && ctx.client.should_acknowledge_busy_message(ctx.provider) {
                         send_agent_reply(
                             ctx.client,
                             ctx.provider,
@@ -474,7 +482,7 @@ async fn handle_busy_guide_command_with_attachments(
                     Some(format!("已收到引导：{}", truncate_str(guide_text, 48))),
                 )
                 .await;
-            if !updated && !ctx.provider.is_manager_mode() {
+            if !updated && ctx.client.should_acknowledge_busy_message(ctx.provider) {
                 send_agent_reply(
                     ctx.client,
                     ctx.provider,
@@ -518,7 +526,7 @@ async fn handle_busy_guide_command_with_attachments(
                 .progress_registry
                 .update_queue_state(session_key, items.clone(), guide_pending, Some(status_line))
                 .await;
-            if !updated && !ctx.provider.is_manager_mode() {
+            if !updated && ctx.client.should_acknowledge_busy_message(ctx.provider) {
                 send_agent_reply(
                     ctx.client,
                     ctx.provider,
@@ -595,7 +603,10 @@ async fn queue_busy_guide_with_attachments(
                 .progress_registry
                 .update_queue_state(session_key, items.clone(), guide_pending, Some(status))
                 .await;
-            if !updated && (!ctx.provider.is_manager_mode() || has_preparation_error) {
+            if !updated
+                && (ctx.client.should_acknowledge_busy_message(ctx.provider)
+                    || has_preparation_error)
+            {
                 send_agent_reply(
                     ctx.client,
                     ctx.provider,
@@ -713,7 +724,7 @@ pub(super) async fn handle_busy_default_message(
                         Some(status_message),
                     )
                     .await;
-                if !updated && !ctx.provider.is_manager_mode() {
+                if !updated && ctx.client.should_acknowledge_busy_message(ctx.provider) {
                     let reply = format!(
                         "✅ 消息已收到，将在当前任务完成后处理（排队 {} 条）",
                         items.len()
@@ -768,7 +779,7 @@ pub(super) async fn handle_busy_default_message(
                     Some(format!("已收到引导：{}", truncate_str(message, 48))),
                 )
                 .await;
-            if !updated && !ctx.provider.is_manager_mode() {
+            if !updated && ctx.client.should_acknowledge_busy_message(ctx.provider) {
                 send_agent_reply(
                     ctx.client,
                     ctx.provider,
@@ -790,7 +801,7 @@ pub(super) async fn handle_busy_default_message(
                     Some(format!("消息已排队：{}", truncate_str(message, 48))),
                 )
                 .await;
-            if !updated && !ctx.provider.is_manager_mode() {
+            if !updated && ctx.client.should_acknowledge_busy_message(ctx.provider) {
                 let reply = format!(
                     "✅ 消息已收到，将在当前任务完成后处理（排队 {} 条）",
                     items.len()

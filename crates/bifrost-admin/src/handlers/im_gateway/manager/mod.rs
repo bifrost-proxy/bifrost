@@ -1105,7 +1105,11 @@ async fn handle_spawn_task(
     )
 }
 
-fn build_worker_runtime_instructions(task: &ManagerTask, cli_prefix: &str) -> String {
+fn build_worker_runtime_instructions(
+    task: &ManagerTask,
+    cli_prefix: &str,
+    compact: bool,
+) -> String {
     let mut lines = vec![
         "[Bifrost Managed Worker Context]".to_string(),
         format!("Task ID: {}", task.task_id),
@@ -1120,7 +1124,11 @@ fn build_worker_runtime_instructions(task: &ManagerTask, cli_prefix: &str) -> St
         "Rules:".to_string(),
         "- You are an asynchronous background Worker dispatched by Bifrost Agent Manager.".to_string(),
         "- Complete your assigned task thoroughly and return a concise structured summary (outcome, changed files/artifacts, verification results, and any remaining risks).".to_string(),
-        "- Gateway shares progress and your final result automatically. Do not send separate IM updates or private reasoning.".to_string(),
+        if compact {
+            "- Gateway tracks progress internally and delivers your final result automatically. Do not send separate IM updates, acknowledgments, placeholder messages or private reasoning."
+        } else {
+            "- Gateway shares progress and your final result automatically. Do not send separate IM updates or private reasoning."
+        }.to_string(),
         "- Do NOT call `bifrost agent spawn` to create recursive sub-workers.".to_string(),
         format!(
             "- For browser tasks (reusing logged-in Chrome/Edge tabs, even when the screen is locked), use Bifrost Browser Use (`mcp__bifrost` `browser_status`/`automation_docs`/`automation_repl` or `{cli_prefix} browser ...`). Do NOT call desktop-only `cua_repl` (`mcp__cua_repl__js`) or emit `::browser-complete{{...}}` markers in headless worker turns."
@@ -1210,7 +1218,14 @@ async fn execute_local_worker_task(
         request.allow_work_dirs = vec![task.work_dir.clone()];
 
         let cli_prefix = resolve_manager_cli_prefix(&service.data_dir, service.proxy_port);
-        let worker_instructions = build_worker_runtime_instructions(&task, &cli_prefix);
+        let provider_config = service.provider_store.get(&task.provider_id);
+        let compact = provider_config.as_ref().is_some_and(|cfg| {
+            service
+                .provider_client(cfg)
+                .channel_capabilities(cfg)
+                .compact()
+        });
+        let worker_instructions = build_worker_runtime_instructions(&task, &cli_prefix, compact);
         request.instructions = Some(match settings.instructions.as_deref() {
             Some(existing) if !existing.trim().is_empty() => {
                 format!("{}\n\n{}", existing.trim(), worker_instructions)
@@ -1262,7 +1277,7 @@ async fn execute_local_worker_task(
 
         let mut structured = false;
         if task.show_progress_card {
-            if let Some(cfg) = service.provider_store.get(&task.provider_id) {
+            if let Some(cfg) = provider_config {
                 let client = service.provider_client(&cfg);
                 if let (Some(provider), Some(user)) = (
                     client.weixin(),
@@ -4126,7 +4141,12 @@ mod tests {
             started_at: None,
             finished_at: None,
         };
-        let instructions = build_worker_runtime_instructions(&task, "/usr/local/bin/bifrost");
+        let compact = build_worker_runtime_instructions(&task, "bifrost", true);
+        assert!(compact.contains("tracks progress internally"));
+        assert!(!compact.contains("shares progress"));
+        let instructions =
+            build_worker_runtime_instructions(&task, "/usr/local/bin/bifrost", false);
+        assert!(instructions.contains("shares progress"));
         assert!(instructions.contains("mcp__bifrost"));
         assert!(instructions.contains("/usr/local/bin/bifrost browser"));
         assert!(instructions.contains("Do NOT call desktop-only `cua_repl`"));

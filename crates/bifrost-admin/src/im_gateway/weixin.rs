@@ -150,6 +150,7 @@ pub struct WeixinProvider {
     context_store: Option<Arc<WeixinContextStore>>,
     sync_cursor_store: Option<Arc<WeixinSyncCursorStore>>,
     pending_outbound_media: Arc<RwLock<HashMap<String, PendingOutboundMedia>>>,
+    pub(super) native_tools: bool,
     typing_tickets: Arc<RwLock<HashMap<String, CachedTypingTicket>>>,
     active_channel_runs: Arc<RwLock<HashMap<String, String>>>,
 }
@@ -220,6 +221,9 @@ impl WeixinProvider {
                 }
             },
             pending_outbound_media: Arc::new(RwLock::new(HashMap::new())),
+            // Only explicit opt-in enables automatic Type 11/12 events. CLI/API
+            // progress requests go directly through send_tool_progress.
+            native_tools: std::env::var("BIFROST_WEIXIN_PROGRESS").as_deref() == Ok("native"),
             typing_tickets: Arc::new(RwLock::new(HashMap::new())),
             active_channel_runs: Arc::new(RwLock::new(HashMap::new())),
         }
@@ -1933,6 +1937,7 @@ impl WeixinProvider {
             context_store: self.context_store.clone(),
             sync_cursor_store: self.sync_cursor_store.clone(),
             pending_outbound_media: Arc::clone(&self.pending_outbound_media),
+            native_tools: self.native_tools,
             typing_tickets: Arc::clone(&self.typing_tickets),
             active_channel_runs: Arc::clone(&self.active_channel_runs),
         };
