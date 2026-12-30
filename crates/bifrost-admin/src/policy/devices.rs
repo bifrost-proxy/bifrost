@@ -24,8 +24,19 @@ pub use private_policy::{
 pub(crate) use private_services::handle_private_services;
 pub use private_services::{PrivateServiceRecord, PrivateServiceTransport};
 
+/// Per-account forwarding diagnostics. Counters share the traffic lifetime,
+/// including across reconnects, but are never saved with credentials.
+#[derive(Debug, Default, Serialize)]
+pub struct WireguardPlane {
+    pub ingress_full: AtomicU64,
+    pub peer_limit: AtomicU64,
+    pub queue_full: AtomicU64,
+    pub socket_errors: AtomicU64,
+}
+
 #[derive(Default)]
 struct Traffic {
+    plane: Arc<WireguardPlane>,
     up: AtomicU64,
     down: AtomicU64,
     active: AtomicU64,
@@ -57,6 +68,7 @@ struct WireguardStatus {
 
 #[derive(Debug, Serialize)]
 pub struct WireguardStatusView {
+    pub data_plane: serde_json::Value,
     pub online: bool,
     pub last: Option<u64>,
     pub ip: Option<IpAddr>,
@@ -157,6 +169,9 @@ impl Account {
         self.traffic.active.fetch_add(1, Relaxed);
         Connection(self.traffic.clone())
     }
+    pub fn wireguard_plane(&self) -> &Arc<WireguardPlane> {
+        &self.traffic.plane
+    }
     pub fn wireguard_session(&self) -> WireguardPresence {
         let mut status = self.wireguard.lock();
         status.generation = status.generation.wrapping_add(1);
@@ -175,6 +190,7 @@ impl Account {
                 .last
                 .is_some_and(|(_, _, at)| at.elapsed() < WIREGUARD_FRESHNESS);
         WireguardStatusView {
+            data_plane: json!(&**self.wireguard_plane()),
             online,
             last: status.last.map(|(_, at, _)| at),
             ip: status.last.map(|(peer, _, _)| peer.ip()),

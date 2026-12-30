@@ -1196,6 +1196,10 @@ impl Network {
                     .filter(|(_, f)| f.fin == 3 && (!peer_full || f.from == from_generation))
                     .min_by_key(|(_, f)| f.last)
                 else {
+                    source
+                        .wireguard_plane()
+                        .peer_limit
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     return reject();
                 };
                 retire = Some(key);
@@ -1236,7 +1240,19 @@ impl Network {
                 target_generation: to_generation,
             },
         };
-        let send = || !source.is_revoked() && sender.try_send(output).is_ok();
+        let send = || {
+            if source.is_revoked() {
+                return false;
+            }
+            if sender.try_send(output).is_err() {
+                source
+                    .wireguard_plane()
+                    .queue_full
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return false;
+            }
+            true
+        };
         #[cfg(target_os = "linux")]
         let queued = if let Some(runtime) = &self.ha {
             ha.as_ref()
@@ -1906,8 +1922,12 @@ mod tests {
             .udp(49999, 7455)
             .write(&mut extra, b"x")
             .unwrap();
+        let limit = a.wireguard_status().data_plane["peer_limit"]
+            .as_u64()
+            .unwrap();
         assert!(network.consume(a, &extra, &center));
         assert!(b_rx.try_recv().is_err());
+        assert_eq!(a.wireguard_status().data_plane["peer_limit"], limit + 1);
         for flow in network.state.lock().flows.values_mut() {
             flow.last = Instant::now() - Duration::from_secs(61);
         }

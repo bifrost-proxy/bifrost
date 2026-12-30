@@ -35,6 +35,7 @@ async fn fixture(mode: &str, dns: Value) -> Exit {
     let plan = Arc::new(policy::Plan::parse(&cfg).unwrap());
     let snapshot = std::sync::RwLock::new(plan.load(&gateway).await.unwrap());
     Exit {
+        plane: Default::default(),
         protocol: "trojan",
         gateway,
         plan,

@@ -255,7 +255,13 @@ impl Listener {
         let mut reset = tokio::time::interval(Duration::from_secs(1));
         let mut workers = JoinSet::new();
         let mut peers = HashMap::<PublicKey, u32>::new();
-        let mut senders = HashMap::<u32, mpsc::Sender<PacketBytes>>::new();
+        let mut senders = HashMap::<
+            u32,
+            (
+                mpsc::Sender<PacketBytes>,
+                Arc<bifrost_admin::policy::devices::WireguardPlane>,
+            ),
+        >::new();
         let mut buf = vec![0; 65536];
         let mut challenge = [0; 128];
         let mut index = 0;
@@ -273,7 +279,7 @@ impl Listener {
                 }
                 _=reset.tick()=>{limiter.reset_count();continue}
                 Some(_)=workers.join_next()=>{
-                    senders.retain(|_,tx|!tx.is_closed());
+                    senders.retain(|_,(tx,_)|!tx.is_closed());
                     peers.retain(|_,id|senders.contains_key(id));
                     continue
                 }
@@ -308,7 +314,7 @@ impl Listener {
                     }
                     if let Some(id) = peers
                         .get(&peer)
-                        .filter(|id| senders.get(*id).is_some_and(|tx| !tx.is_closed()))
+                        .filter(|id| senders.get(*id).is_some_and(|(tx, _)| !tx.is_closed()))
                     {
                         *id
                     } else {
@@ -362,17 +368,22 @@ impl Listener {
                             self.private_network.is_some() && account.address.is_some();
                         let (tx, rx) = mpsc::channel(ingress_capacity(private_peer));
                         let routes = routes.clone();
+                        let plane = account.wireguard_plane().clone();
                         workers.spawn(async move {
                             super::super::device::run(&account, worker.serve(routes, rx)).await
                         });
-                        senders.insert(index, tx);
+                        senders.insert(index, (tx, plane));
                         peers.insert(peer, index);
                         index
                     }
                 }
             };
-            if let Some(tx) = senders.get(&id) {
-                queue_packet(tx, &buf[..len], addr);
+            if let Some((tx, plane)) = senders.get(&id) {
+                if !queue_packet(tx, &buf[..len], addr) {
+                    plane
+                        .ingress_full
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
             }
         }
     }
@@ -406,13 +417,16 @@ fn ingress_capacity(private_peer: bool) -> usize {
     }
 }
 
-fn queue_packet(tx: &mpsc::Sender<PacketBytes>, packet: &[u8], addr: SocketAddr) {
+fn queue_packet(tx: &mpsc::Sender<PacketBytes>, packet: &[u8], addr: SocketAddr) -> bool {
     if packet.len() > BURST_DATAGRAM_BYTES && tx.max_capacity() - tx.capacity() >= INGRESS_PACKETS {
-        return;
+        return false;
     }
     // The shared UDP reader must never wait on one slow peer.
     if let Ok(slot) = tx.try_reserve() {
         slot.send((packet.to_vec(), addr));
+        true
+    } else {
+        false
     }
 }
 
@@ -739,7 +753,7 @@ impl Peer {
                                     if let TunnResult::WriteToNetwork(bytes)=self.tunnel.encapsulate(&forwarded.bytes,&mut out){
                                         if self.socket.try_send_to(bytes,addr).is_ok(){
                                             if let Some((_,stats))=&self.connected{stats.record(0,forwarded.bytes.len() as u64);}
-                                        }
+                                        }else{self.account.wireguard_plane().socket_errors.fetch_add(1,std::sync::atomic::Ordering::Relaxed);}
                                     }
                                 });
                             }

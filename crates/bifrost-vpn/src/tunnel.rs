@@ -126,6 +126,8 @@ impl Link for Probe {
 
 #[derive(Serialize, Clone)]
 pub struct Status {
+    #[serde(serialize_with = "flows::Plane::serialize")]
+    data_plane: std::sync::Arc<flows::Plane>,
     profile_sync: crate::internet::sync::Status,
     pub state: &'static str,
     ip: Ipv4Addr,
@@ -143,6 +145,7 @@ pub struct Status {
 impl Status {
     pub fn new(p: &Profile, interface: &str) -> Self {
         Self {
+            data_plane: p.plane.clone(),
             profile_sync: p.sync_status.clone(),
             state: "connecting",
             ip: p.ip,
@@ -403,7 +406,9 @@ async fn exchange<L: Link>(
                                     if device(packet.flow.peer) {
                                         seen.insert(packet.flow.peer, last);
                                     }
+                                    let start = Instant::now();
                                     dev.write(bytes).await?;
+                                    p.plane.written(start.elapsed());
                                     meters.packet(p.ip, packet.flow, 0, bytes.len());
                                 }
                             }

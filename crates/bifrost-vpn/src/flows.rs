@@ -13,6 +13,34 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+/// A profile owns these counters. Reading status does not drain the traffic journal.
+#[derive(Default, Serialize)]
+pub(crate) struct Plane {
+    pub tcp_admitted: AtomicU64,
+    pub flow_limit: AtomicU64,
+    pub relay_errors: AtomicU64,
+    pub udp_full: AtomicU64,
+    pub private_full: AtomicU64,
+    pub tun_packets: AtomicU64,
+    pub tun_slow_writes: AtomicU64,
+    pub tun_max_write_us: AtomicU64,
+}
+impl Plane {
+    pub fn written(&self, elapsed: Duration) {
+        self.tun_packets.fetch_add(1, Relaxed);
+        let us = elapsed.as_micros() as u64;
+        if us >= 1000 {
+            self.tun_slow_writes.fetch_add(1, Relaxed);
+        }
+        if us > self.tun_max_write_us.load(Relaxed) {
+            self.tun_max_write_us.fetch_max(us, Relaxed);
+        }
+    }
+    pub fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        Serialize::serialize(self, s)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Flow {
     pub id: String,
@@ -210,6 +238,19 @@ impl Private {
 mod tests {
     use super::*;
 
+    #[test]
+    fn plane_tracks_slow_writes_without_reset_on_read() {
+        let plane = Plane::default();
+        for us in [0, 1000, 5500, 999] {
+            plane.written(Duration::from_micros(us));
+        }
+        for _ in 0..2 {
+            let stats = serde_json::json!(plane);
+            assert_eq!(stats["tun_packets"], 4);
+            assert_eq!(stats["tun_slow_writes"], 2);
+            assert_eq!(stats["tun_max_write_us"], 5500);
+        }
+    }
     #[tokio::test]
     async fn private_flows_expire_and_finished_connections_are_delivered_once() {
         let log = Journal::default();

@@ -59,6 +59,7 @@ pub async fn detour(p: &profile::Profile, bridge: UdpSocket) -> io::Result<()> {
     }
 }
 struct Exit {
+    plane: Arc<flows::Plane>,
     protocol: &'static str,
     gateway: Client,
     plan: Arc<policy::Plan>,
@@ -118,6 +119,7 @@ impl Exit {
             mode: mode.into(),
             protocol,
             gateway: hy,
+            plane: p.plane.clone(),
             index,
             policy,
         })
@@ -181,6 +183,8 @@ async fn forward(
     exit: Arc<Exit>,
     private: mpsc::Sender<Vec<u8>>,
 ) -> io::Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let plane = &*exit.plane;
     let (stack, runner, udp, tcp) = netstack_smoltcp::StackBuilder::default()
         .enable_tcp(true)
         .enable_udp(true)
@@ -210,14 +214,21 @@ async fn forward(
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
             if packet[0] >> 4 == 4 && packet.get(16..19) == Some(&[10, 77, 0]) {
-                let _ = private.try_send(packet.to_vec());
+                if private.try_send(packet.to_vec()).is_err() {
+                    plane.private_full.fetch_add(1, Relaxed);
+                }
             } else if matches!(packet[0] >> 4, 4 | 6) {
                 feed.send(packet.to_vec()).await?;
             }
             tokio::task::consume_budget().await;
         }
     };
-    let egress = frames.try_for_each(|packet| async move { dev.write(&packet).await });
+    let egress = frames.try_for_each(|packet| async move {
+        let start = Instant::now();
+        dev.write(&packet).await?;
+        plane.written(start.elapsed());
+        Ok(())
+    });
     let replies = stream::poll_fn(|cx| incoming.poll_recv(cx))
         .map(Ok)
         .forward(udp_tx);
@@ -230,26 +241,28 @@ async fn forward(
             r=&mut egress=>return r,
             r=&mut replies=>return r,
             Some((io,src,dst))=tcp.next()=>{
-                if tasks.len()<1024&&public(dst.ip()){
+                if !public(dst.ip()){continue}
+                if tasks.len()<1024{
+                    plane.tcp_admitted.fetch_add(1,Relaxed);
                     let exit=exit.clone();
                     let meter=flows::Meter::start(src,dst,"TCP",exit.protocol);
                     tasks.spawn(async move{exit.tcp(io,dst,&meter).await});
-                }
+                }else{plane.flow_limit.fetch_add(1,Relaxed);}
             }
             Some((data,src,dst))=udp_rx.next()=>{
                 if !public(dst.ip()){continue}
                 let key=(src,dst);
                 if flows.get(&key).is_none_or(|tx|tx.is_closed()) {
-                    if tasks.len()>=1024||flows.len()>=2048{continue}
+                    if tasks.len()>=1024||flows.len()>=2048{plane.flow_limit.fetch_add(1,Relaxed);continue}
                     let (tx,rx)=mpsc::channel(32);
                     let meter=flows::Meter::start(src,dst,"UDP",exit.protocol);
                     tasks.spawn(relay(exit.clone(),src,dst,rx,out.clone(),meter));
                     flows.insert(key,tx);
                 }
-                let _=flows[&key].try_send(data);
+                if flows[&key].try_send(data).is_err(){plane.udp_full.fetch_add(1,Relaxed);}
             }
             _=clean.tick()=>flows.retain(|_,tx| !tx.is_closed()),
-            Some(_)=tasks.join_next()=>{}
+            Some(result)=tasks.join_next()=>if !matches!(result,Ok(Ok(()))){plane.relay_errors.fetch_add(1,Relaxed);}
         }
     }
 }
