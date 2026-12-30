@@ -394,6 +394,8 @@ pub(super) async fn send_feishu_choice_card(
 
 #[derive(Clone, Debug)]
 pub(super) struct PendingUserInputEntry {
+    pub(super) binding: Option<String>,
+    pub(super) prompt_id: String,
     pub(super) provider_id: String,
     pub(super) session_key: String,
     pub(super) task_id: Option<String>,
@@ -417,9 +419,35 @@ pub(super) fn register_pending_user_input(prompt_id: String, entry: PendingUserI
     map.insert(prompt_id, entry);
 }
 
+#[cfg(test)]
 pub(super) fn take_pending_user_input(prompt_id: &str) -> Option<PendingUserInputEntry> {
     pending_user_inputs()
         .remove(prompt_id.trim())
+        .map(|(_, entry)| entry)
+}
+
+pub(super) fn take_bound_user_input(
+    prompt_id: &str,
+    provider: &ImProviderConfig,
+    sender: Option<&str>,
+    index: usize,
+) -> Option<PendingUserInputEntry> {
+    pending_user_inputs()
+        .remove_if(prompt_id, |_, entry| {
+            provider.id == entry.provider_id
+                && entry.binding.as_ref().is_none_or(|binding| {
+                    sender.is_some_and(|user| {
+                        index < entry.options.len()
+                            && now_ms().saturating_sub(entry.created_at_ms) < 30 * 60 * 1000
+                            && (!provider.owner_auth_enabled
+                                || provider.owner_open_id.as_deref() == Some(user))
+                            && *binding
+                                == crate::im_gateway::weixin::WeixinProvider::binding(
+                                    provider, user,
+                                )
+                    })
+                })
+        })
         .map(|(_, entry)| entry)
 }
 
@@ -539,11 +567,13 @@ pub(super) async fn send_user_input_choice_card_with_receipt(
     prompt: &crate::im_gateway::external_cli::AppServerUserInputPrompt,
     message_log_store: &Arc<ImMessageLogStore>,
 ) -> Option<AgentReplyReceipt> {
-    if provider.provider_type != ImProviderType::Feishu {
+    let compact = client.channel_capabilities(provider).compact();
+    // Worker questions use the debounced callback and /manager_choice, which
+    // can route answers across the IM worker / main process boundary.
+    if compact && task_id.is_some() {
         return None;
     }
-    let feishu = client.feishu()?;
-    let markdown = format_user_input_choice_markdown(title_prefix, prompt);
+    let mut markdown = format_user_input_choice_markdown(title_prefix, prompt);
     let option_labels: Vec<String> = prompt
         .options
         .iter()
@@ -566,71 +596,105 @@ pub(super) async fn send_user_input_choice_card_with_receipt(
         updated_at: 0,
     };
 
-    let card = if !option_labels.is_empty() && !user_id.trim().is_empty() {
-        let choice_options: Vec<_> = option_labels
-            .iter()
-            .enumerate()
-            .map(
-                |(idx, label)| crate::im_gateway::feishu::card_action::FeishuChoiceCardOption {
-                    label: label.clone(),
-                    command: format!("/uir_answer {} {}", prompt.prompt_id, idx),
-                },
-            )
-            .collect();
-        crate::im_gateway::feishu::card_action::build_feishu_choice_card_with_options(
-            &markdown,
-            &crate::im_gateway::feishu::card_action::FeishuChoiceCardBinding {
-                provider_id: provider.id.clone(),
-                chat_id: if chat_id.starts_with("oc_") {
-                    chat_id.to_string()
-                } else {
-                    String::new()
-                },
-                chat_type: if chat_type == "group" {
-                    "group".to_string()
-                } else {
-                    "p2p".to_string()
-                },
-                user_id: user_id.to_string(),
-            },
-            &choice_options,
-            now_ms(),
-            false,
-            provider.secret_ref.as_deref(),
-        )
-    } else {
-        crate::im_gateway::feishu::build_markdown_card(&markdown)
-    };
-
-    let send_res = if let Some(msg_id) = reply_to_message_id
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
+    let mut answer_id = prompt.prompt_id.clone();
+    let mut binding = None;
+    let send_res = if compact {
+        if chat_id.is_empty() || chat_id != user_id {
+            return None;
+        }
+        answer_id = uuid::Uuid::new_v4().simple().to_string();
+        binding = Some(crate::im_gateway::weixin::WeixinProvider::binding(
+            provider, chat_id,
+        ));
+        let mut lines = vec![prompt.question.clone()];
+        for (index, label) in option_labels.iter().enumerate() {
+            lines.push(format!("{label} → /uir_answer {answer_id} {index}"));
+        }
+        let extra = provider
+            .secret_ref
+            .as_deref()
+            .into_iter()
+            .collect::<Vec<_>>();
+        markdown =
+            crate::im_gateway::owner_auth::redact_outbound_credentials(&lines.join("\n"), &extra)
+                .into_owned();
         client
-            .send_reply_card_with_thread(
+            .send_intent(
                 provider,
                 &target,
-                Some(msg_id),
-                reply_in_thread,
-                card,
-                crate::im_gateway::types::SendOptions::default(),
+                &markdown,
+                Some(&answer_id),
+                crate::im_gateway::delivery::Intent::Decision,
             )
             .await
     } else {
-        feishu
-            .send_card(
-                provider,
-                &target,
-                card,
-                crate::im_gateway::types::SendOptions::default(),
+        let feishu = client.feishu()?;
+        let card = if !option_labels.is_empty() && !user_id.trim().is_empty() {
+            let choice_options: Vec<_> = option_labels
+                .iter()
+                .enumerate()
+                .map(|(idx, label)| {
+                    crate::im_gateway::feishu::card_action::FeishuChoiceCardOption {
+                        label: label.clone(),
+                        command: format!("/uir_answer {} {}", prompt.prompt_id, idx),
+                    }
+                })
+                .collect();
+            crate::im_gateway::feishu::card_action::build_feishu_choice_card_with_options(
+                &markdown,
+                &crate::im_gateway::feishu::card_action::FeishuChoiceCardBinding {
+                    provider_id: provider.id.clone(),
+                    chat_id: if chat_id.starts_with("oc_") {
+                        chat_id.to_string()
+                    } else {
+                        String::new()
+                    },
+                    chat_type: if chat_type == "group" {
+                        "group".to_string()
+                    } else {
+                        "p2p".to_string()
+                    },
+                    user_id: user_id.to_string(),
+                },
+                &choice_options,
+                now_ms(),
+                false,
+                provider.secret_ref.as_deref(),
             )
-            .await
+        } else {
+            crate::im_gateway::feishu::build_markdown_card(&markdown)
+        };
+
+        if let Some(msg_id) = reply_to_message_id
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            client
+                .send_reply_card_with_thread(
+                    provider,
+                    &target,
+                    Some(msg_id),
+                    reply_in_thread,
+                    card,
+                    crate::im_gateway::types::SendOptions::default(),
+                )
+                .await
+        } else {
+            feishu
+                .send_card(
+                    provider,
+                    &target,
+                    card,
+                    crate::im_gateway::types::SendOptions::default(),
+                )
+                .await
+        }
     };
     let card_message_id = send_res.as_ref().ok().and_then(|r| r.message_id.clone());
     let card_thread_id = send_res.as_ref().ok().and_then(|r| r.thread_id.clone());
     let (status, error) = match &send_res {
         Ok(_) => (MessageStatus::Success, None),
-        Err(err) => (MessageStatus::Failed, Some(err.to_string())),
+        Err(err) => (MessageStatus::from_error(err), Some(err.to_string())),
     };
     let _ = message_log_store.add(ImMessageLog {
         id: uuid_short(),
@@ -641,7 +705,7 @@ pub(super) async fn send_user_input_choice_card_with_receipt(
         target_id: Some(chat_id.to_string()),
         target_name: Some("User Input Choice".to_string()),
         message_id: card_message_id.clone(),
-        msg_type: Some("interactive".to_string()),
+        msg_type: Some(if compact { "text" } else { "interactive" }.to_string()),
         content_preview: Some(truncate_str(&markdown, 200)),
         content: Some(markdown.clone()),
         trigger: Some("agent_user_input".to_string()),
@@ -651,8 +715,10 @@ pub(super) async fn send_user_input_choice_card_with_receipt(
         reaction_added: None,
     });
     register_pending_user_input(
-        prompt.prompt_id.clone(),
+        answer_id,
         PendingUserInputEntry {
+            binding,
+            prompt_id: prompt.prompt_id.clone(),
             provider_id: provider.id.clone(),
             session_key: session_key.to_string(),
             task_id,

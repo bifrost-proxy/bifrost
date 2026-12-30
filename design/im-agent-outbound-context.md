@@ -1,5 +1,7 @@
 # IM Agent 动态外发上下文
 
+> 进度默认值、格式协商与延后回执以 [IM 分层投递与微信会话保护](im-channel-delivery-policy.md) 为准。
+
 > 状态：已实现并完成本地验证
 > 实现入口：`crates/bifrost-admin/src/handlers/im_gateway/agent_outbound_context.rs`、`crates/bifrost-admin/src/handlers/im_gateway/event_loop/external_runner.rs`
 

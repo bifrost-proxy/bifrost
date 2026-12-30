@@ -945,3 +945,161 @@ else:
     assert_eq!(reply_calls[0].body["reply_in_thread"], true);
     assert_eq!(reply_calls[1].body["reply_in_thread"], true);
 }
+
+#[tokio::test]
+async fn delivery_policy_compact_callbacks_merge_decisions_and_reject_stale_bindings() {
+    use super::callbacks::{
+        dispatch_manager_callback_turn, CallbackBucketKey, CallbackRoute, WorkerCallbackNotice,
+    };
+    use crate::im_gateway::{
+        manager_store::PendingWorkerQuestion, weixin::weixin_tests::delivery_mock,
+    };
+    let _guard = env_lock().lock().await;
+    let _local = ScopedEnvVar::set("BIFROST_E2E_ALLOW_WEIXIN_LOOPBACK_BASE_URL", "1");
+    let dir = tempfile::tempdir().unwrap();
+    let service = Arc::new(ImGatewayService::new(dir.path()));
+    let (mut cfg, sent) = delivery_mock().await;
+    cfg.event_connection_enabled = false;
+    service.provider_store.add(cfg.clone()).unwrap();
+    let provider = service.provider_store.get(&cfg.id).unwrap();
+    assert_eq!(provider.base_url, cfg.base_url);
+    let user = provider.owner_open_id.clone().unwrap();
+    let wx = service.connection_manager.weixin_provider();
+    wx.store_context_for_test(&provider, &user, "test-context")
+        .unwrap();
+    let route = CallbackRoute {
+        im_receive_id: Some(user.clone()),
+        im_receive_id_type: Some("open_id".into()),
+        ..Default::default()
+    };
+    let key = CallbackBucketKey {
+        provider_id: cfg.id.clone(),
+        parent_session_key: format!("{}:{user}", cfg.id),
+        route: route.clone(),
+    };
+    let mut notices = Vec::new();
+    for id in [
+        "wt_ready",
+        "wt_choice",
+        "wt_failure",
+        "wt_remote",
+        "wt_unbound",
+    ] {
+        let mut task = sample_task(None, None, None);
+        task.task_id = id.into();
+        task.worker_session_key = format!("worker:{id}");
+        task.provider_id = cfg.id.clone();
+        task.parent_session_key = key.parent_session_key.clone();
+        task.im_receive_id_type = route.im_receive_id_type.clone();
+        task.im_receive_id = route.im_receive_id.clone();
+        task.summary = Some("公开结论".into());
+        match id {
+            "wt_choice" => {
+                task.status = ManagerTaskStatus::NeedsInput;
+                task.pending_question = Some(PendingWorkerQuestion {
+                    input_prompt_id: None,
+                    question: "继续吗".into(),
+                    options: vec!["继续".into(), "取消".into()],
+                    choice_card_message_id: None,
+                    created_at: 123,
+                });
+            }
+            "wt_failure" => {
+                task.status = ManagerTaskStatus::Failed;
+                task.error = Some("PRIVATE_ERROR".into());
+            }
+            "wt_remote" => {
+                task.remote_call_id = Some("call".into());
+                task.summary = Some("PRIVATE_OUTPUT".into());
+            }
+            _ => {}
+        }
+        service.manager_store.create_task(&task).unwrap();
+        if id != "wt_unbound" {
+            assert!(wx.worker_binding(&provider, &user, id, true).unwrap());
+        }
+        notices.push(WorkerCallbackNotice::from_task(&task));
+    }
+    for _ in 0..2 {
+        dispatch_manager_callback_turn(&service, &key, &route, &notices, Duration::ZERO).await;
+    }
+    let records = sent.lock();
+    assert_eq!(records.len(), 1);
+    let text = records[0]["msg"]["item_list"][0]["text_item"]["text"]
+        .as_str()
+        .unwrap();
+    for public in [
+        "wt_ready",
+        "公开结论",
+        "继续吗",
+        "/manager_choice wt_choice 0",
+        "/manager_choice wt_choice 1",
+        "wt_failure",
+        "wt_remote",
+    ] {
+        assert!(text.contains(public), "{text}");
+    }
+    assert!(!text.contains("PRIVATE") && !text.contains("wt_unbound"));
+}
+
+#[tokio::test]
+async fn delivery_policy_direct_input_is_bound_and_does_not_consume_on_wrong_sender() {
+    use crate::im_gateway::{
+        external_cli::{AppServerUserInputOption, AppServerUserInputPrompt},
+        weixin::weixin_tests::delivery_mock,
+    };
+    let _guard = env_lock().lock().await;
+    let _local = ScopedEnvVar::set("BIFROST_E2E_ALLOW_WEIXIN_LOOPBACK_BASE_URL", "1");
+    let dir = tempfile::tempdir().unwrap();
+    let service = Arc::new(ImGatewayService::new(dir.path()));
+    let (cfg, requests) = delivery_mock().await;
+    let user = cfg.owner_open_id.as_deref().unwrap();
+    let client = service.provider_client(&cfg);
+    client
+        .weixin()
+        .unwrap()
+        .store_context_for_test(&cfg, user, "context")
+        .unwrap();
+    let prompt = AppServerUserInputPrompt {
+        prompt_id: "private_prompt".into(),
+        question_id: "q1".into(),
+        header: None,
+        question: "是否继续？".into(),
+        options: vec![AppServerUserInputOption {
+            label: "确认".into(),
+            description: Some("PRIVATE".into()),
+        }],
+    };
+    send_user_input_choice_card_with_receipt(
+        &client,
+        &cfg,
+        user,
+        "p2p",
+        user,
+        "session",
+        None,
+        None,
+        None,
+        false,
+        &prompt,
+        &service.message_log_store,
+    )
+    .await
+    .unwrap();
+    let records = requests.lock();
+    let text = records[0]["msg"]["item_list"][0]["text_item"]["text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        text.contains("是否继续") && !text.contains("PRIVATE") && !text.contains("private_prompt")
+    );
+    let (key, index) = parse_uir_answer_command(text.split("→ ").nth(1).unwrap()).unwrap();
+    assert!(take_bound_user_input(&key, &cfg, Some("other"), index).is_none());
+    assert!(take_bound_user_input(&key, &cfg, Some(user), 10).is_none());
+    let mut rotated = cfg.clone();
+    rotated.secret_ref = Some("new-login".into());
+    assert!(take_bound_user_input(&key, &rotated, Some(user), index).is_none());
+    let answer = take_bound_user_input(&key, &cfg, Some(user), index).unwrap();
+    assert_eq!(answer.prompt_id, prompt.prompt_id);
+    assert!(take_bound_user_input(&key, &cfg, Some(user), index).is_none());
+}

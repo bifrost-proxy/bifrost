@@ -1030,7 +1030,7 @@ pub(super) async fn run_event_loop_with_options(
     }
 
     // Send online notification to owner on connect
-    if options.send_online_notification {
+    if options.send_online_notification && !client.channel_capabilities(&provider).compact() {
         if let Some(ref owner_open_id) = provider.owner_open_id {
             let online_target = ImTarget {
                 id: "__online_notify__".to_string(),
@@ -1538,12 +1538,18 @@ pub(super) async fn run_event_loop_with_options(
             if !dedup_key.is_empty() {
                 dedup.record(&dedup_key);
             }
-            if let Some(entry) = take_pending_user_input(&prompt_id) {
+            if let Some(entry) = take_bound_user_input(
+                &prompt_id,
+                &provider,
+                event.source.user_id.as_deref(),
+                option_index,
+            ) {
                 if entry.provider_id == provider.id {
                     if let Some(choice) = entry.options.get(option_index).cloned() {
                         let guide_payload =
                             crate::im_gateway::external_cli::format_user_input_answer_guide(
-                                &prompt_id, &choice,
+                                &entry.prompt_id,
+                                &choice,
                             );
                         let delivered =
                             crate::im_gateway::external_cli::request_managed_session_guide(
@@ -1620,6 +1626,31 @@ pub(super) async fn run_event_loop_with_options(
             .as_ref()
             .and_then(|msg| manager::parse_manager_choice_command(&msg.text));
         if let Some((task_id, option_index)) = manager_choice_cmd {
+            if client.channel_capabilities(&provider).compact() {
+                let task = options
+                    .manager_context
+                    .as_ref()
+                    .and_then(|m| m.manager_store.get_task(&task_id).ok().flatten());
+                let sender = event.source.user_id.as_deref();
+                if !task.is_some_and(|t| {
+                    t.provider_id == provider.id
+                        && sender.is_some_and(|user| {
+                            client.weixin().is_none_or(|wx| {
+                                wx.worker_binding(&provider, user, &task_id, false)
+                                    .unwrap_or(false)
+                            })
+                        })
+                        && t.im_receive_id
+                            .as_deref()
+                            .or(provider.owner_open_id.as_deref())
+                            == sender
+                        && (!provider.owner_auth_enabled
+                            || provider.owner_open_id.as_deref() == sender)
+                }) {
+                    pending_completion.complete();
+                    continue;
+                }
+            }
             if !dedup_key.is_empty() {
                 dedup.record(&dedup_key);
             }

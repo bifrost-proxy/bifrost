@@ -583,6 +583,84 @@ pub(super) async fn dispatch_manager_callback_turn(
         );
         return CallbackTurnOutcome::Completed;
     };
+    if service
+        .provider_client(&provider)
+        .channel_capabilities(&provider)
+        .compact()
+    {
+        let mut updates = Vec::new();
+        let mut current = Vec::new();
+        for notice in notices {
+            let Ok(Some(task)) = service.manager_store.get_task(&notice.task_id) else {
+                continue;
+            };
+            if task.status != notice.status || task.provider_id != provider.id {
+                continue;
+            }
+            if let Some(wx) = service.provider_client(&provider).weixin() {
+                let Some(user) = route
+                    .im_receive_id
+                    .as_deref()
+                    .or(provider.owner_open_id.as_deref())
+                else {
+                    continue;
+                };
+                if !wx
+                    .worker_binding(&provider, user, &task.task_id, false)
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+            }
+
+            let detail = if let Some(question) = task.pending_question.as_ref() {
+                let options = question
+                    .options
+                    .iter()
+                    .enumerate()
+                    .map(|(i, label)| format!("{label} → /manager_choice {} {i}", task.task_id))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                format!("{}\n{options}", question.question)
+            } else if task.status == ManagerTaskStatus::Failed {
+                "执行异常，可回复任务号查询详情。".to_owned()
+            } else {
+                // Remote summaries can contain the raw process transcript.
+                if task.device_selector.is_some() || task.remote_call_id.is_some() {
+                    "远端执行结束，可回复任务号查询详情。".to_owned()
+                } else {
+                    task.summary.clone().unwrap_or_default()
+                }
+            };
+            let extra = provider
+                .secret_ref
+                .as_deref()
+                .into_iter()
+                .collect::<Vec<_>>();
+            let safe = crate::im_gateway::owner_auth::redact_outbound_credentials(&detail, &extra);
+            current.push(WorkerCallbackNotice::from_task(&task));
+            updates.push(format!(
+                "{} · {}\n{}",
+                notice.task_id,
+                notice.status.as_str(),
+                safe
+            ));
+        }
+        if !updates.is_empty() {
+            let text = format!("{}\n\n回复任务号和新指令可继续。", updates.join("\n\n"));
+            deliver_manager_callback_to_im(
+                service,
+                &provider,
+                route,
+                &key.parent_session_key,
+                &current,
+                &text,
+                false,
+            )
+            .await;
+        }
+        return CallbackTurnOutcome::Completed;
+    }
     let prompt = format_manager_callback_prompt(notices);
 
     let base_agent_config = service.agent_config_store.load();
@@ -1327,7 +1405,40 @@ pub(in crate::handlers::im_gateway) async fn deliver_manager_callback_to_im(
                 ),
             }
         }
-        _ => match client.send_text(provider, &target, text).await {
+        _ => match client
+            .send_intent(
+                provider,
+                &target,
+                text,
+                Some(&format!("callback-{}", {
+                    let mut hash = blake3::Hasher::new();
+                    hash.update(text.as_bytes());
+                    for notice in notices {
+                        if let Ok(Some(task)) = service.manager_store.get_task(&notice.task_id) {
+                            hash.update(
+                                task.latest_run_id.as_deref().unwrap_or_default().as_bytes(),
+                            );
+                            hash.update(
+                                &task
+                                    .pending_question
+                                    .map_or(task.created_at, |q| q.created_at)
+                                    .to_be_bytes(),
+                            );
+                        }
+                    }
+                    hash.finalize().to_hex()
+                })),
+                if notices
+                    .iter()
+                    .any(|n| n.status == ManagerTaskStatus::NeedsInput)
+                {
+                    crate::im_gateway::delivery::Intent::Decision
+                } else {
+                    crate::im_gateway::delivery::Intent::WorkerResult
+                },
+            )
+            .await
+        {
             Ok(res) => (
                 MessageStatus::Success,
                 res.message_id,
@@ -1335,7 +1446,7 @@ pub(in crate::handlers::im_gateway) async fn deliver_manager_callback_to_im(
                 None,
             ),
             Err(err) => (
-                MessageStatus::Failed,
+                MessageStatus::from_error(&err),
                 None,
                 "manager_callback".to_string(),
                 Some(err.to_string()),

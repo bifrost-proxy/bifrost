@@ -1,0 +1,547 @@
+use super::*;
+use crate::im_gateway::delivery::{digest, Budget, Intent, Pending, Permit, ToolState, Window};
+use bifrost_core::BifrostError;
+use serde_json::{json, Value};
+
+enum Failure {
+    Limited,
+    Expired,
+    Oversize,
+    Temporary,
+}
+
+impl Failure {
+    fn classify(status: u16, response: &Value) -> Option<Self> {
+        let error = WeixinProvider::send_error_message(response);
+        let description = error.as_deref().unwrap_or_default().to_lowercase();
+        if status == 429
+            || description.contains("rate limit")
+            || description.contains("rate_limit")
+            || description.contains("=429:")
+        {
+            Some(Self::Limited)
+        } else if matches!(status, 401 | 403)
+            || description.contains("context")
+                && (description.contains("expired") || description.contains("invalid"))
+        {
+            Some(Self::Expired)
+        } else if status == 413
+            || description.contains("message too long")
+            || description.contains("too large")
+        {
+            Some(Self::Oversize)
+        } else if !(200..300).contains(&status) || error.is_some() || !response.is_object() {
+            Some(Self::Temporary)
+        } else {
+            None
+        }
+    }
+
+    fn reason(&self) -> &'static str {
+        match self {
+            Self::Limited => "rate limited",
+            Self::Expired => "context invalid or expired",
+            Self::Oversize => "message too long",
+            Self::Temporary => "temporary provider failure",
+        }
+    }
+}
+
+impl WeixinProvider {
+    pub(crate) fn binding(config: &ImProviderConfig, user: &str) -> String {
+        digest(
+            json!([
+                config.provider_type,
+                config.id,
+                config.created_at,
+                Self::account_id(config),
+                Self::base_url(config),
+                config.owner_open_id,
+                config.secret_ref,
+                user
+            ])
+            .to_string(),
+        )
+    }
+
+    pub(super) fn budget() -> Budget {
+        Budget::configured(
+            "BIFROST_WEIXIN",
+            Budget {
+                limit: 8,
+                final_reserve: 2,
+                window_secs: 23 * 3600,
+            },
+        )
+    }
+
+    pub(in crate::im_gateway) fn window<T>(
+        &self,
+        config: &ImProviderConfig,
+        user: &str,
+        write: bool,
+        f: impl FnOnce(&mut Window) -> Result<T>,
+    ) -> Result<T> {
+        self.context_store
+            .as_ref()
+            .ok_or_else(|| BifrostError::Storage("encrypted delivery store unavailable".into()))?
+            .transaction(&Self::binding(config, user), write, f)
+    }
+
+    pub(crate) fn worker_binding(
+        &self,
+        config: &ImProviderConfig,
+        user: &str,
+        task: &str,
+        register: bool,
+    ) -> Result<bool> {
+        self.window(config, user, register, |state| {
+            if register {
+                state.workers.insert(task.to_owned());
+            }
+            Ok(state.workers.contains(task))
+        })
+    }
+
+    pub(crate) fn estimate(&self, config: &ImProviderConfig) -> Value {
+        let budget = Self::budget();
+        let owner = config.owner_open_id.as_deref().unwrap_or_default();
+        self.window(config, owner, false, |state| {
+            let reason = state.reason(budget, now_ms(), Intent::Proactive);
+            Ok(
+                json!({"scope":"owner","local_estimate":true,"policy":budget,"attempts":state.used,
+                "pending":state.pending.len(),"proactive_block":reason,
+                "reserved_tool_finishes":state.tools.values().filter(|state|state.live(now_ms())).count(),
+                "active_tasks":state.activity.values().filter(|(until,_)| *until>now_ms()).count(),
+                "native_tools":Self::native_tools(config)}),
+            )
+        })
+        .unwrap_or_else(|_| json!({"local_estimate":true,"error":"store unavailable"}))
+    }
+
+    pub(crate) fn native_tools(config: &ImProviderConfig) -> bool {
+        match std::env::var("BIFROST_WEIXIN_PROGRESS").as_deref() {
+            Ok("native") => true,
+            Ok("summary") => false,
+            _ => !config.is_manager_mode(),
+        }
+    }
+
+    pub(super) async fn accept_inbound(
+        &self,
+        config: &ImProviderConfig,
+        update: &mut Value,
+    ) -> Result<()> {
+        let token = update.as_object_mut().and_then(|obj| {
+            let snake = obj.remove("context_token");
+            let camel = obj.remove("contextToken");
+            snake.or(camel)
+        });
+        let Some(token) = token.as_ref().and_then(Value::as_str) else {
+            return Ok(());
+        };
+        let Some(user) = Self::sender_field(update) else {
+            return Ok(());
+        };
+        let Some(id) = Self::string_or_number_field(
+            update,
+            &[
+                "message_id",
+                "msgid",
+                "msg_id",
+                "id",
+                "new_msg_id",
+                "client_msg_id",
+            ],
+        ) else {
+            return Ok(());
+        };
+        let now = now_ms();
+        let at = Self::u64_field(update, &["create_time_ms"])
+            .unwrap_or(now)
+            .min(now);
+        if user.trim().is_empty()
+            || user == Self::account_id(config)
+            || update
+                .get("message_type")
+                .is_none_or(|v| v != 1 && v != "1")
+            || (Self::message_text(update).trim().is_empty()
+                && update
+                    .get("item_list")
+                    .and_then(Value::as_array)
+                    .is_none_or(Vec::is_empty))
+            || update
+                .get("to_user_id")
+                .and_then(Value::as_str)
+                .is_some_and(|to| !to.is_empty() && to != Self::account_id(config))
+            || now - at >= Self::budget().window_secs * 1000
+        {
+            return Ok(());
+        }
+        let pending = self.window(config, &user, true, |state| {
+            if state.receive(&id, token, at) {
+                Ok(state.catch_up(now))
+            } else {
+                Ok(None)
+            }
+        })?;
+        if let Some(job) = pending {
+            let target = ImTarget {
+                id: "__catch_up__".into(),
+                provider_id: config.id.clone(),
+                display_name: "Pending results".into(),
+                receive_id_type: "open_id".into(),
+                receive_id: user,
+                default_msg_type: "text".into(),
+                enabled: true,
+                created_at: 0,
+                updated_at: 0,
+            };
+            match self.deliver_text(config, &target, job, true).await {
+                Ok(_) => info!(provider_id=%config.id, "deferred IM delivery confirmed"),
+                Err(error) => warn!(provider_id=%config.id,%error,"IM catch-up incomplete"),
+            }
+        }
+        Ok(())
+    }
+
+    // Sole iLink sendmessage transport. No raw server error body, context or signed URL in errors.
+    async fn post_item(
+        &self,
+        config: &ImProviderConfig,
+        target: &ImTarget,
+        permit: &Permit,
+        id: &str,
+        item: Value,
+        run_id: Option<&str>,
+    ) -> std::result::Result<SendResult, Failure> {
+        let mut msg = json!({"from_user_id":"","to_user_id":target.receive_id,"client_id":id,
+            "message_type":2,"message_state":2,"item_list":[item],"context_token":permit.token});
+        if let Some(run) = run_id {
+            msg["run_id"] = json!(run);
+        }
+        let token = Self::bot_token(config).map_err(|_| Failure::Expired)?;
+        let response = Self::with_common_headers(
+            self.http
+                .post(format!("{}/ilink/bot/sendmessage", Self::base_url(config))),
+            token,
+        )
+        .json(&json!({"msg":msg,"base_info":{"channel_version":"1.0.3"}}))
+        .send()
+        .await
+        .map_err(|_| Failure::Temporary)?;
+        let status = response.status().as_u16();
+        let bytes = response.bytes().await.map_err(|_| Failure::Temporary)?;
+        let response = if bytes.iter().all(u8::is_ascii_whitespace) {
+            json!({})
+        } else {
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+        };
+        if let Some(failure) = Failure::classify(status, &response) {
+            return Err(failure);
+        }
+        Ok(SendResult {
+            message_id: Self::string_or_number_field(&response, &["message_id", "msgid"])
+                .or_else(|| Some(id.to_owned())),
+            request_id: Self::string_field(&response, &["request_id"]),
+            thread_id: None,
+        })
+    }
+
+    fn record_failure(state: &mut Window, permit: &Permit, error: &Failure) {
+        if matches!(error, Failure::Limited | Failure::Expired) {
+            state.block(permit, error.reason());
+        }
+    }
+
+    pub(super) async fn send_item(
+        &self,
+        config: &ImProviderConfig,
+        target: &ImTarget,
+        id: &str,
+        item: Value,
+        progress: Option<&WeixinToolProgress<'_>>,
+    ) -> Result<SendResult> {
+        Self::bot_token(config)?;
+        let key = progress.map(|tool| {
+            digest(
+                json!([
+                    tool.channel_run_id,
+                    tool.tool_call_id.unwrap_or(tool.tool_name)
+                ])
+                .to_string(),
+            )
+        });
+        let starting = progress.is_some_and(|tool| tool.finished_status.is_none());
+        let permit = self.window(config, &target.receive_id, true, |state| {
+            let now = now_ms();
+            let budget = Self::budget();
+            let Some(key) = key.as_ref() else {
+                return state.reserve(budget, now, Intent::Attachment);
+            };
+            if starting {
+                if state.tools.contains_key(key) {
+                    return Err(BifrostError::Config("duplicate tool start".into()));
+                }
+                state
+                    .tools
+                    .insert(key.clone(), ToolState::Starting(now + 60_000));
+                state.reserve(budget, now, Intent::Tool)
+            } else {
+                if !matches!(state.tools.get(key),Some(ToolState::Active(until)) if *until>now) {
+                    return Err(BifrostError::Config(
+                        "unpaired or duplicate tool finish".into(),
+                    ));
+                }
+                state.tools.insert(key.clone(), ToolState::Done);
+                state.reserve(budget, now, Intent::ToolFinish)
+            }
+        })?;
+        let active = self.active_channel_run_id(config, &target.receive_id);
+        let label = match item["type"].as_u64() {
+            Some(2) => "image",
+            Some(4) => "file",
+            Some(5) => "video",
+            _ => "tool progress",
+        };
+        match self
+            .post_item(
+                config,
+                target,
+                &permit,
+                id,
+                item,
+                progress.map(|p| p.channel_run_id).or(active.as_deref()),
+            )
+            .await
+        {
+            Ok(receipt) => {
+                if let (true, Some(key)) = (starting, key.as_ref()) {
+                    self.window(config, &target.receive_id, true, |state| {
+                        state.tools.insert(
+                            key.clone(),
+                            ToolState::Active(now_ms() + Self::budget().window_secs * 1000),
+                        );
+                        Ok(())
+                    })?;
+                }
+                Ok(receipt)
+            }
+            Err(error) => {
+                self.window(config, &target.receive_id, true, |state| {
+                    if let (true, Some(key)) = (starting, key.as_ref()) {
+                        state.tools.remove(key);
+                    }
+                    Self::record_failure(state, &permit, &error);
+                    Ok(())
+                })?;
+
+                Err(BifrostError::Network(format!(
+                    "weixin send {label} failed: {}",
+                    error.reason()
+                )))
+            }
+        }
+    }
+
+    pub(crate) async fn text_intent(
+        &self,
+        config: &ImProviderConfig,
+        target: &ImTarget,
+        text: &str,
+        id: Option<&str>,
+        intent: Intent,
+    ) -> Result<SendResult> {
+        if config.secret_ref.is_none() && intent == Intent::Proactive {
+            return Err(BifrostError::Config(
+                "not send-ready: complete QR login first".into(),
+            ));
+        }
+        Self::bot_token(config)?;
+        let text = Self::render_text_for_weixin(text);
+        if text.trim().is_empty() {
+            return Err(BifrostError::Config("empty text fallback".into()));
+        }
+        let id = id
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("bifrost-weixin-{}", uuid::Uuid::new_v4()));
+        if matches!(intent, Intent::Summary | Intent::Acknowledge) {
+            let permit = self.window(config, &target.receive_id, true, |s| {
+                s.reserve(Self::budget(), now_ms(), intent)
+            })?;
+            return match self
+                .post_item(
+                    config,
+                    target,
+                    &permit,
+                    &id,
+                    json!({"type":1,"text_item":{"text":text}}),
+                    None,
+                )
+                .await
+            {
+                Ok(receipt) => Ok(receipt),
+                Err(error) => {
+                    self.window(config, &target.receive_id, true, |state| {
+                        Self::record_failure(state, &permit, &error);
+                        Ok(())
+                    })?;
+                    Err(BifrostError::Network(error.reason().into()))
+                }
+            };
+        }
+        self.deliver_text(config, target, Pending::new(&id, text, intent), false)
+            .await
+    }
+
+    async fn deliver_text(
+        &self,
+        config: &ImProviderConfig,
+        target: &ImTarget,
+        mut job: Pending,
+        replay: bool,
+    ) -> Result<SendResult> {
+        let budget = Self::budget();
+        let user = &target.receive_id;
+        let intent = if replay { Intent::CatchUp } else { job.intent };
+        let mut first = None;
+        let mut split_total = 0;
+        loop {
+            // A nested Result lets a deferred attempt commit the encrypted job without
+            // ever exposing a successful SendResult to the caller.
+            let permit = self.window(config, user, true, |state| {
+                if let Some(receipt) = state.delivered(&job) {
+                    first = Some(SendResult {
+                        message_id: Some(receipt),
+                        request_id: None,
+                        thread_id: None,
+                    });
+                    return Ok(Ok(None));
+                }
+                if state.duplicates_proactive(&job) {
+                    first = Some(SendResult {
+                        message_id: None,
+                        request_id: None,
+                        thread_id: None,
+                    });
+                    return Ok(Ok(None));
+                }
+                let now = now_ms();
+                if let Some(index) = state
+                    .pending
+                    .iter()
+                    .position(|p| p.ids.contains(&job.ids[0]))
+                {
+                    if state.pending[index].lease_until > now
+                        || (!replay && split_total == 0 && first.is_none())
+                    {
+                        return Ok(Err(BifrostError::DeliveryDeferred(
+                            "already pending".into(),
+                        )));
+                    }
+                    job = state.pending.remove(index);
+                } else if replay {
+                    return Ok(Err(BifrostError::Config("catch-up already claimed".into())));
+                }
+                if state.token.is_empty() && intent == Intent::Proactive {
+                    return Err(BifrostError::Config(
+                        "not send-ready: missing inbound context token".into(),
+                    ));
+                }
+                if !replay && job.ids.len() == 1 && !job.attempted {
+                    state.promote_proactive(&mut job, now)?;
+                }
+                let result = match state.reserve(budget, now, intent) {
+                    Ok(permit) => {
+                        job.attempted = true;
+                        job.lease_until = now + 60_000;
+                        Ok(Some(permit))
+                    }
+                    Err(error) => Err(BifrostError::DeliveryDeferred(error.to_string())),
+                };
+                state.pending.push(job.clone());
+                Ok(result)
+            })??;
+            let Some(permit) = permit else {
+                return Ok(first.unwrap());
+            };
+            let (id, text) = &job.parts[0];
+            let run_id = if matches!(intent, Intent::Final | Intent::Proactive) {
+                self.active_channel_run_id(config, user)
+            } else {
+                None
+            };
+            let response = self
+                .post_item(
+                    config,
+                    target,
+                    &permit,
+                    id,
+                    json!({"type":1,"text_item":{"text":text}}),
+                    run_id.as_deref(),
+                )
+                .await;
+            let result = self.window(config, user, true, |state| {
+                state.pending.retain(|p| p.ids != job.ids);
+                job.lease_until = 0;
+                let mut error = None;
+                match response {
+                    Ok(receipt) => {
+                        job.parts.pop_front();
+                        first.get_or_insert(receipt);
+                        if job.parts.is_empty() {
+                            state.confirm(
+                                &job,
+                                first
+                                    .as_ref()
+                                    .unwrap()
+                                    .message_id
+                                    .as_deref()
+                                    .unwrap_or_default(),
+                            );
+                            return Ok(Ok(true));
+                        }
+                    }
+                    Err(Failure::Oversize) => {
+                        let chunks = Self::split_text_messages_for_retry(&job.parts[0].1);
+                        if chunks.len() <= 1 || job.parts.len() > 1 {
+                            if job.intent != Intent::Proactive {
+                                state.pending.push(job.clone());
+                                return Ok(Err(BifrostError::DeliveryDeferred(
+                                    "message too long".into(),
+                                )));
+                            }
+                            let detail = if split_total > 0 {
+                                format!(
+                                    "fallback chunk {}/{} failed: ",
+                                    split_total - job.parts.len() + 1,
+                                    split_total
+                                )
+                            } else {
+                                String::new()
+                            };
+                            return Ok(Err(BifrostError::Network(format!(
+                                "{detail}message too long"
+                            ))));
+                        }
+                        split_total = chunks.len();
+                        job.parts = chunks
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, text)| (format!("{}-part-{}", job.ids[0], i + 1), text))
+                            .collect();
+                    }
+                    Err(failure) => {
+                        Self::record_failure(state, &permit, &failure);
+                        error = Some(BifrostError::DeliveryDeferred(failure.reason().into()));
+                    }
+                }
+                state.pending.push(job.clone());
+                Ok(error.map_or(Ok(false), Err))
+            })??;
+            if result {
+                return Ok(first.unwrap());
+            }
+        }
+    }
+}

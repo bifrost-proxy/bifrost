@@ -524,6 +524,7 @@ async fn im_send_and_manager_worker_auto_capture_feishu_thread_binding() {
     let send_resp = handle_messages_send_body(
         &service,
         SendMessageRequest {
+            require_native: false,
             provider_id: Some(provider.id.clone()),
             target_id: None,
             msg_type: "text".to_string(),

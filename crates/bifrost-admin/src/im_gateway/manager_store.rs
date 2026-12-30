@@ -85,6 +85,8 @@ impl ManagerTaskRole {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingWorkerQuestion {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_prompt_id: Option<String>,
     pub question: String,
     pub options: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1365,6 +1367,7 @@ mod tests {
             .set_pending_question(
                 "wt_1",
                 Some(&PendingWorkerQuestion {
+                    input_prompt_id: None,
                     question: "Proceed with migration?".to_string(),
                     options: vec!["Approve".to_string(), "Cancel".to_string()],
                     choice_card_message_id: Some("om_choice_1".to_string()),

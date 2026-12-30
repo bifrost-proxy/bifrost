@@ -1954,8 +1954,11 @@ impl ImAgentProgressRegistry {
             .get(session_key)
             .map(|entry| Arc::clone(entry.value()))
         {
+            // Keep starts and finishes ordered within this run. Other runs
+            // use independent locks and share only the short budget transaction.
+            let mut session = session.lock().await;
             let (provider, config, target, channel_run_id, prepared) =
-                session.lock().await.prepare_delivery(events);
+                session.prepare_delivery(events);
             WeixinProgressSession::deliver_prepared(
                 provider,
                 config,

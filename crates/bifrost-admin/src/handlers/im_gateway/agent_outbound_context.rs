@@ -175,6 +175,9 @@ fn render_im_agent_outbound_context_with_manager_for_platform(
         ),
         "Runtime content capabilities (authoritative for this provider):".to_string(),
     ];
+    if capabilities.compact() {
+        lines.push(crate::im_gateway::delivery::COMPACT_INSTRUCTIONS.to_owned());
+    }
     for (kind, capability) in &capabilities.send.parts {
         lines.push(format_capability(kind, capability));
     }
@@ -203,7 +206,8 @@ fn render_im_agent_outbound_context_with_manager_for_platform(
         "- file: --file <PATH> or --file-key <KEY>".to_string(),
         "- native card: --card-file <PATH> or --card-json <JSON>".to_string(),
         "- quick card builder: --card-title, --card-text, --card-image-file/--card-image-key, --card-image-alt".to_string(),
-        "- video: use --file <PATH>; a provider with native video capability classifies the uploaded media. There is no --video flag.".to_string(),
+        "- video: use --file <PATH> or --video <PATH>; --audio <PATH> sends a file. --text-file <PATH> and --quote <EXCERPT> preserve readable text. --require-native rejects conversions.".to_string(),
+        "- Progress is automatic. Explicit status sync only: --progress running|waiting|checking --run-id ID --task-id ID. Tool pair: --progress start|success|failed|cancelled with the same IDs plus --tool-id ID --tool-name NAME. Never include private reasoning, arguments or output.".to_string(),
         "Content arguments are repeatable and are sent in command-line order. Choose `--text`, `--post`, `--markdown`/`--card-json`, `--image`, or `--file` autonomously based on the content.".to_string(),
         "File/image delivery policy: Bifrost does NOT auto-extract or auto-send files from paths mentioned in your text replies. Whenever you want to deliver a local file or image to the chat, explicitly run `bifrost im send ... --file <PATH>` or `--image <PATH>`.".to_string(),
         "Destination forms are --owner, --target <ALIAS>, Feishu --chat-id <ID>, or generic --receive-id-type <TYPE> --receive-id <ID>. For this turn, preserve the exact provider and generic destination above.".to_string(),
@@ -437,7 +441,7 @@ mod tests {
         assert!(context.contains("--markdown-file"));
         assert!(context.contains("--image/--image-file"));
         assert!(context.contains("--card-title"));
-        assert!(context.contains("There is no --video flag"));
+        assert!(context.contains("--video <PATH>"));
         assert!(context.contains("bifrost im send --provider 'feishu-main' --receive-id-type 'chat_id' --receive-id 'oc_exact_chat'"));
         assert!(context.contains("bifrost im schedule preview"));
         assert!(context.contains("--target 'oc_exact_chat' --target-mode 'source_thread'"));

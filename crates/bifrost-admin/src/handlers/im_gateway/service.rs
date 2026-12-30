@@ -268,6 +268,20 @@ impl ImProviderClient {
         }
     }
 
+    pub(super) async fn send_intent(
+        &self,
+        config: &ImProviderConfig,
+        target: &ImTarget,
+        text: &str,
+        id: Option<&str>,
+        intent: crate::im_gateway::delivery::Intent,
+    ) -> bifrost_core::Result<crate::im_gateway::types::SendResult> {
+        match self {
+            Self::Weixin(provider) => provider.text_intent(config, target, text, id, intent).await,
+            _ => self.send_text_with_uuid(config, target, text, id).await,
+        }
+    }
+
     pub(super) async fn send_text(
         &self,
         config: &ImProviderConfig,

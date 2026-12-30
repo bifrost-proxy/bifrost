@@ -176,7 +176,11 @@ pub fn ensure_manager_workspace(
         )
     })?;
 
-    let default_agents_md = render_default_agents_md(cfg!(windows));
+    let default_agents_md = if provider.provider_type == super::types::ImProviderType::Feishu {
+        render_default_agents_md(cfg!(windows))
+    } else {
+        format!("# Bifrost Agent Manager Workspace\n\n{}\nDelegate long tasks via `bifrost agent spawn`. Inspect with `bifrost agent status` and continue with `bifrost agent send`. Keep preferences in USER.md and durable notes in MEMORY.md.\n",super::delivery::COMPACT_INSTRUCTIONS)
+    };
     write_if_absent(&workspace_path.join("AGENTS.md"), &default_agents_md)?;
     write_if_absent(&workspace_path.join("MEMORY.md"), DEFAULT_MEMORY_MD)?;
     write_if_absent(&workspace_path.join("USER.md"), DEFAULT_USER_MD)?;
@@ -323,6 +327,20 @@ mod tests {
             validate_custom_manager_workspace(&valid.display().to_string()).unwrap(),
             valid
         );
+    }
+
+    #[test]
+    fn delivery_policy_compact_template_preserves_custom_agent_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cfg = sample_provider("wx");
+        cfg.provider_type = ImProviderType::Weixin;
+        let workspace = ensure_manager_workspace(temp.path(), &cfg).unwrap();
+        let agents = workspace.join("AGENTS.md");
+        let content = fs::read_to_string(&agents).unwrap();
+        assert!(content.contains("Compact delivery") && !content.contains("Feishu"));
+        fs::write(&agents, "user custom").unwrap();
+        ensure_manager_workspace(temp.path(), &cfg).unwrap();
+        assert_eq!(fs::read_to_string(agents).unwrap(), "user custom");
     }
 
     #[test]

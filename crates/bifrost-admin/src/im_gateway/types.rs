@@ -1326,6 +1326,7 @@ pub enum MessageDirection {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MessageStatus {
+    Deferred,
     Success,
     Failed,
     Rejected,

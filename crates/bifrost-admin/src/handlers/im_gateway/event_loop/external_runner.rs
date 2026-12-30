@@ -1874,6 +1874,16 @@ pub(super) async fn run_external_cli_agent_chat(
             // Feishu cloud doc / Base comments receive direct text replies inside the comment thread
             // and do not support streaming interactive CardKit progress cards.
             crate::im_gateway::external_cli::ExternalCliDeliveryMode::FinalReply
+        } else if is_manager_natural_chat
+            && input.delivery_override.is_none()
+            && ctx
+                .client
+                .channel_capabilities(ctx.provider)
+                .interaction
+                .progress
+                == crate::im_gateway::types::ImProgressPresentation::StructuredEvents
+        {
+            crate::im_gateway::external_cli::ExternalCliDeliveryMode::ProgressCard
         } else if is_manager_natural_chat && input.delivery_override.is_none() {
             // In Agent Manager mode, the Manager itself converses with concise
             // natural-language replies (supporting multiple replies per turn), while

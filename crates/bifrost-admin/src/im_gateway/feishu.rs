@@ -999,6 +999,12 @@ impl ImProvider for FeishuProvider {
             max_bytes,
             reason: None,
         };
+        let degraded = |kind: &str, reason: &str| ImSendPartCapability {
+            support: ImSendSupportLevel::Degraded,
+            delivered_as: Some(kind.into()),
+            max_bytes: None,
+            reason: Some(reason.into()),
+        };
         ImSendCapabilities {
             provider_id: config.id.clone(),
             provider_type: config.provider_type,
@@ -1011,6 +1017,27 @@ impl ImProvider for FeishuProvider {
                 "email".into(),
             ],
             parts: BTreeMap::from([
+                (
+                    "audio".into(),
+                    degraded("file", "audio attachment, no voice bubble"),
+                ),
+                (
+                    "quote".into(),
+                    degraded("text", "visible quotation only, no reply association"),
+                ),
+                ("status".into(), degraded("text", "compact status summary")),
+                ("card".into(), native(None)),
+                (
+                    "video".into(),
+                    degraded("file", "file attachment, no native video"),
+                ),
+                (
+                    "tool_progress".into(),
+                    degraded(
+                        "text",
+                        "standalone status; managed tasks update their own cards",
+                    ),
+                ),
                 ("text".into(), native(None)),
                 ("post".into(), native(None)),
                 ("markdown".into(), native(None)),

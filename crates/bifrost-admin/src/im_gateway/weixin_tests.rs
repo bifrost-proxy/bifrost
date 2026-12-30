@@ -43,14 +43,7 @@ fn send_ready_survives_provider_restart_with_encrypted_context() {
     let provider = WeixinProvider::new_with_data_dir(temp.path());
     assert!(!provider.send_ready(&config, &target));
     provider
-        .context_store
-        .as_ref()
-        .unwrap()
-        .put(
-            WeixinProvider::account_id(&config),
-            &target.receive_id,
-            "context-token",
-        )
+        .store_context_for_test(&config, &target.receive_id, "context-token")
         .unwrap();
 
     let restarted = WeixinProvider::new_with_data_dir(temp.path());
@@ -944,14 +937,7 @@ async fn send_image_uploads_original_bytes_to_cdn_and_sends_image_item() {
         updated_at: 0,
     };
     provider
-        .context_store
-        .as_ref()
-        .unwrap()
-        .put(
-            WeixinProvider::account_id(&config),
-            &target.receive_id,
-            "image-context",
-        )
+        .store_context_for_test(&config, &target.receive_id, "image-context")
         .unwrap();
     let uploaded = provider
         .upload_image(
@@ -1097,14 +1083,7 @@ async fn send_file_encrypts_cdn_bytes_and_sends_native_file_item() {
     config.base_url = Some(format!("http://127.0.0.1:{port}"));
     let target = test_target();
     provider
-        .context_store
-        .as_ref()
-        .unwrap()
-        .put(
-            WeixinProvider::account_id(&config),
-            &target.receive_id,
-            "file-context",
-        )
+        .store_context_for_test(&config, &target.receive_id, "file-context")
         .unwrap();
     let plaintext = b"final report bytes";
     let file_key = provider
@@ -1618,7 +1597,9 @@ async fn poll_rejects_non_success_http_status() {
                 Ok::<_, hyper::Error>(
                     Response::builder()
                         .status(503)
-                        .body(Full::new(Bytes::from_static(b"upstream unavailable")))
+                        .body(Full::new(Bytes::from_static(
+                            b"upstream unavailable PRIVATE_PAYLOAD",
+                        )))
                         .unwrap(),
                 )
             });
@@ -1635,6 +1616,7 @@ async fn poll_rejects_non_success_http_status() {
     let error = provider.poll_once(&config).await.unwrap_err().to_string();
     assert!(error.contains("status=503"));
     assert!(error.contains("upstream unavailable"));
+    assert!(!error.contains("PRIVATE_PAYLOAD"));
 }
 
 #[tokio::test]
@@ -1932,7 +1914,7 @@ async fn connect_events_persists_cursor_only_after_enqueue_and_resumes_next_poll
                             bodies.len()
                         };
                         let response = if call == 1 {
-                            r#"{"ret":0,"get_updates_buf":"cursor-1","msgs":[{"message_id":"cursor-msg-1","from_user_id":"cursor-user","text":"hello","context_token":"cursor-context"}]}"#
+                            r#"{"ret":0,"get_updates_buf":"cursor-1","msgs":[{"message_type":1,"message_id":"cursor-msg-1","from_user_id":"cursor-user","text":"hello","context_token":"cursor-context"}]}"#
                         } else {
                             r#"{"ret":-14,"errmsg":"stop after resume check"}"#
                         };
@@ -2164,14 +2146,7 @@ async fn im_long_reply_delivery_retries_failed_full_message_with_stable_child_id
     config.base_url = Some(format!("http://127.0.0.1:{port}"));
     let target = test_target();
     provider
-        .context_store
-        .as_ref()
-        .unwrap()
-        .put(
-            WeixinProvider::account_id(&config),
-            &target.receive_id,
-            "text-context",
-        )
+        .store_context_for_test(&config, &target.receive_id, "text-context")
         .unwrap();
     let long_text = format!(
         "{}\n{}",
@@ -2216,6 +2191,9 @@ async fn im_long_reply_delivery_retries_failed_full_message_with_stable_child_id
     }
     assert_eq!(recovered, rendered_long_text);
 
+    provider
+        .store_context_for_test(&config, &target.receive_id, "second-context")
+        .unwrap();
     let short_error = provider
         .send_text_with_client_id(&config, &target, "短消息", "fail-short")
         .await
@@ -2443,7 +2421,7 @@ async fn typing_and_tool_progress_fail_closed_across_remote_error_modes() {
         .await
         .unwrap_err()
         .to_string()
-        .contains("config denied"));
+        .contains("getconfig failed: ret=-3"));
     assert!(provider
         .typing_ticket(&config, &target)
         .await
@@ -2718,6 +2696,10 @@ async fn structured_progress_typing_and_final_share_run_id_then_release_it() {
     let data_dir = tempfile::tempdir().unwrap();
     let provider = Arc::new(WeixinProvider::new_with_data_dir(data_dir.path()));
     let mut config = test_provider();
+    config.agent_config = Some(crate::im_gateway::types::ImProviderAgentConfig {
+        mode: Some(crate::im_gateway::types::ImProviderAgentMode::Direct),
+        ..Default::default()
+    });
     config.base_url = Some(format!("http://127.0.0.1:{port}"));
     let target = test_target();
     provider
@@ -2879,7 +2861,7 @@ async fn structured_progress_typing_and_final_share_run_id_then_release_it() {
         .filter(|(path, _)| path.ends_with("/ilink/bot/sendmessage"))
         .map(|(_, body)| body)
         .collect::<Vec<_>>();
-    assert_eq!(messages.len(), 7);
+    assert_eq!(messages.len(), 6, "unpaired tool results must not be sent");
     let item_types = messages[..4]
         .iter()
         .map(|body| body["msg"]["item_list"][0]["type"].as_u64().unwrap())
@@ -2905,4 +2887,407 @@ async fn structured_progress_typing_and_final_share_run_id_then_release_it() {
         .filter_map(|body| body["msg"]["client_id"].as_str())
         .collect::<std::collections::HashSet<_>>();
     assert_eq!(client_ids.len(), messages.len());
+}
+
+#[test]
+fn delivery_policy_concurrent_workers_and_restart_share_only_the_bound_window() {
+    use super::super::delivery::{Budget, Intent};
+    let temp = tempfile::tempdir().unwrap();
+    let cfg = test_provider();
+    let user = "recipient";
+    let provider = WeixinProvider::new_with_data_dir(temp.path());
+    provider
+        .store_context_for_test(&cfg, user, "sensitive-context")
+        .unwrap();
+    let budget = Budget {
+        limit: 8,
+        final_reserve: 2,
+        window_secs: 10,
+    };
+    let now = now_ms();
+    let count = std::thread::scope(|scope| {
+        let workers = (0..16)
+            .map(|_| {
+                scope.spawn(|| {
+                    let other = WeixinProvider::new_with_data_dir(temp.path());
+                    other
+                        .window(&cfg, user, true, |state| {
+                            state.reserve(budget, now, Intent::Proactive)
+                        })
+                        .is_ok()
+                })
+            })
+            .collect::<Vec<_>>();
+        workers
+            .into_iter()
+            .map(|w| usize::from(w.join().unwrap()))
+            .sum::<usize>()
+    });
+    assert_eq!(count, 6);
+    let restarted = WeixinProvider::new_with_data_dir(temp.path());
+    restarted
+        .window(&cfg, user, true, |state| {
+            assert_eq!(state.used, 6);
+            assert!(state.reserve(budget, now, Intent::Tool).is_err());
+            assert!(state.reserve(budget, now, Intent::Attachment).is_err());
+            let previous = state.reserve(budget, now, Intent::WorkerResult)?;
+            assert!(state.reserve(budget, now, Intent::WorkerResult).is_err());
+            state.reserve(budget, now, Intent::Final)?;
+            assert!(state.reserve(budget, now, Intent::Final).is_err());
+            assert!(state.receive("new", "fresh", now));
+            state.block(&previous, "late limit");
+            assert!(!state.receive("new", "replay", now + 1));
+            assert!(!state.receive("old", "stale", now - 1));
+            assert_eq!(state.reserve(budget, now, Intent::Summary)?.token, "fresh");
+            assert!(state.reserve(budget, now, Intent::Summary).is_err());
+            assert!(state.reserve(budget, now + 10_000, Intent::Final).is_err());
+            Ok(())
+        })
+        .unwrap();
+    assert!(!provider.send_ready_for_user(&cfg, "other"));
+    provider.worker_binding(&cfg, user, "wt_a", true).unwrap();
+    for i in 0..6 {
+        let mut other = cfg.clone();
+        match i {
+            0 => other.id.push('2'),
+            1 => other.app_id = Some("other".into()),
+            2 => other.owner_open_id = Some("other".into()),
+            3 => other.secret_ref = Some("rotated".into()),
+            4 => other.provider_type = ImProviderType::WeChat,
+            _ => other.created_at += 1,
+        }
+        assert!(!provider.send_ready_for_user(&other, user));
+        assert!(!provider
+            .worker_binding(&other, user, "wt_a", false)
+            .unwrap());
+    }
+    assert!(provider.worker_binding(&cfg, user, "wt_a", false).unwrap());
+}
+
+type IlinkRequests = Arc<parking_lot::Mutex<Vec<serde_json::Value>>>;
+pub(crate) async fn delivery_mock() -> (ImProviderConfig, IlinkRequests) {
+    use http_body_util::{BodyExt, Full};
+    use hyper::{body::Incoming, server::conn::http1, service::service_fn, Request, Response};
+    use hyper_util::rt::TokioIo;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut cfg = test_provider();
+    cfg.base_url = Some(format!("http://{}", listener.local_addr().unwrap()));
+    let requests = IlinkRequests::default();
+    let server = requests.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let server = server.clone();
+            tokio::spawn(async move {
+                let handler = service_fn(move |req: Request<Incoming>| {
+                    let server = server.clone();
+                    async move {
+                        let bytes = req.into_body().collect().await.unwrap().to_bytes();
+                        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                        let mut records = server.lock();
+                        let id = body["msg"]["client_id"].as_str().unwrap_or("");
+                        let first = !records.iter().any(|v| v["msg"]["client_id"] == id);
+                        let response = match id {
+                            "limited" if first => r#"{"ret":-2,"errmsg":"rate limited SECRET"}"#,
+                            "temporary" if first => {
+                                r#"{"ret":-2,"errmsg":"prepare failed SECRET"}"#
+                            }
+                            "expired" if first => r#"{"ret":-1,"errmsg":"context expired SECRET"}"#,
+                            "split" => r#"{"ret":40003,"errmsg":"message too long"}"#,
+                            "split-part-2" if first => r#"{"errcode":429}"#,
+                            _ => r#"{"ret":0,"typing_ticket":"typing"}"#,
+                        };
+                        records.push(body);
+                        Ok::<_, hyper::Error>(Response::new(Full::new(bytes::Bytes::from_static(
+                            response.as_bytes(),
+                        ))))
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), handler)
+                    .await;
+            });
+        }
+    });
+    (cfg, requests)
+}
+
+#[tokio::test]
+async fn delivery_policy_rate_expiry_and_prepare_failures_recover_once_without_secret_leaks() {
+    for (id, reason) in [
+        ("limited", "rate limited"),
+        ("temporary", "temporary"),
+        ("expired", "context invalid"),
+        ("split", "rate limited"),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let (cfg, requests) = delivery_mock().await;
+        let target = test_target();
+        let wx = WeixinProvider::new_with_data_dir(temp.path());
+        let inbound = |mid: &str, ty: u32| serde_json::json!({"message_type":ty,"message_id":mid,"from_user_id":target.receive_id,"context_token":"SECRET","text":"hello"});
+        let mut first = inbound("1", 1);
+        wx.accept_inbound(&cfg, &mut first).await.unwrap();
+        assert!(first.get("context_token").is_none());
+        let text = "sensitive result ".repeat(170);
+        let err = wx
+            .text_intent(&cfg, &target, &text, Some(id), Intent::Final)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            bifrost_core::BifrostError::DeliveryDeferred(_)
+        ));
+        assert!(err.to_string().contains(reason));
+        assert!(!err.to_string().contains("SECRET"));
+        let attempts = if id == "split" { 3 } else { 1 };
+        assert_eq!(requests.lock().len(), attempts);
+        let restarted = WeixinProvider::new_with_data_dir(temp.path());
+        restarted
+            .accept_inbound(&cfg, &mut inbound("1", 1))
+            .await
+            .unwrap();
+        restarted
+            .accept_inbound(&cfg, &mut inbound("bot", 2))
+            .await
+            .unwrap();
+        assert_eq!(restarted.send_ready(&cfg, &target), id == "temporary");
+        assert_eq!(requests.lock().len(), attempts);
+        for file in std::fs::read_dir(temp.path().join("admin"))
+            .unwrap()
+            .flatten()
+        {
+            let data = std::fs::read(file.path()).unwrap();
+            let disk = String::from_utf8_lossy(&data);
+            assert!(!disk.contains("SECRET") && !disk.contains("sensitive result"));
+        }
+        restarted
+            .accept_inbound(&cfg, &mut inbound("2", 1))
+            .await
+            .unwrap();
+        assert!(restarted.send_ready(&cfg, &target));
+        let count = requests.lock().len();
+        assert!(count > attempts);
+        restarted
+            .accept_inbound(&cfg, &mut inbound("2", 1))
+            .await
+            .unwrap();
+        restarted
+            .text_intent(&cfg, &target, &text, Some(id), Intent::Final)
+            .await
+            .unwrap();
+        assert_eq!(requests.lock().len(), count);
+        if id == "split" {
+            assert_eq!(
+                requests
+                    .lock()
+                    .iter()
+                    .filter(|v| v["msg"]["client_id"] == "split-part-1")
+                    .count(),
+                1
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn delivery_policy_merges_pending_prioritizes_results_and_deduplicates_cli() {
+    let temp = tempfile::tempdir().unwrap();
+    let (cfg, requests) = delivery_mock().await;
+    let target = test_target();
+    let wx = WeixinProvider::new_with_data_dir(temp.path());
+    for (id, intent) in [
+        ("scheduled", Intent::Scheduled),
+        ("final", Intent::Final),
+        ("worker", Intent::WorkerResult),
+    ] {
+        assert!(matches!(
+            wx.text_intent(&cfg, &target, id, Some(id), intent).await,
+            Err(bifrost_core::BifrostError::DeliveryDeferred(_))
+        ));
+    }
+    assert!(requests.lock().is_empty());
+    wx.accept_inbound(&cfg,&mut serde_json::json!({"message_id":"inbound","message_type":1,"from_user_id":target.receive_id,"context_token":"new","text":"hello"})).await.unwrap();
+    assert_eq!(
+        requests.lock()[0]["msg"]["item_list"][0]["text_item"]["text"],
+        "final\n\nworker\n\nscheduled"
+    );
+    wx.text_intent(
+        &cfg,
+        &target,
+        "worker",
+        Some("worker"),
+        Intent::WorkerResult,
+    )
+    .await
+    .unwrap();
+    wx.send_text(&cfg, &target, "same result").await.unwrap();
+    wx.text_intent(&cfg, &target, "same result", None, Intent::Final)
+        .await
+        .unwrap();
+    assert_eq!(requests.lock().len(), 2);
+    wx.text_intent(&cfg, &target, "distinct result", None, Intent::Final)
+        .await
+        .unwrap();
+    assert_eq!(requests.lock().len(), 3);
+}
+
+#[tokio::test]
+async fn delivery_policy_manager_and_parallel_workers_share_typing_and_visible_summary() {
+    use super::super::weixin_progress::WeixinProgressSession;
+    use bifrost_agent::AgentTurnProgressEvent;
+    let temp = tempfile::tempdir().unwrap();
+    let (cfg, requests) = delivery_mock().await;
+    let mut target = test_target();
+    let wx = Arc::new(WeixinProvider::new_with_data_dir(temp.path()));
+    wx.store_context_for_test(&cfg, &target.receive_id, "context")
+        .unwrap();
+    let mut sessions = Vec::new();
+    for task in ["manager", "worker:wt_one", "worker:wt_two"] {
+        target.id = task.to_string();
+        let mut session = WeixinProgressSession::start_for_test(
+            wx.clone(),
+            cfg.clone(),
+            target.clone(),
+            Duration::from_millis(300),
+        )
+        .await;
+        session
+            .apply_events(vec![
+                AgentTurnProgressEvent::AssistantDelta {
+                    content: "PRIVATE_THOUGHT".into(),
+                },
+                AgentTurnProgressEvent::ToolStarted {
+                    tool_name: "read_file".into(),
+                    arguments: "PRIVATE_ARGUMENT".into(),
+                },
+            ])
+            .await;
+        sessions.push(session);
+    }
+    tokio::time::sleep(Duration::from_millis(5500)).await;
+    sessions[0].finish().await;
+    sessions[1].finish().await;
+    assert!(!requests.lock().iter().any(|r| r["status"] == 2));
+    sessions[2].finish().await;
+    let records = requests.lock();
+    assert_eq!(records.iter().filter(|r| r["status"] == 2).count(), 1);
+    let messages = records
+        .iter()
+        .filter_map(|r| r.get("msg"))
+        .collect::<Vec<_>>();
+    assert_eq!(messages.len(), 1);
+    let text = messages[0]["item_list"][0]["text_item"]["text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        text.contains("wt_one")
+            && text.contains("wt_two")
+            && text.contains("主任务")
+            && text.contains("读取资料")
+    );
+    assert!(!text.contains("PRIVATE"));
+}
+
+#[tokio::test]
+async fn delivery_policy_turn_rollover_balances_native_tools_and_protects_final() {
+    use super::super::progress_card::ImAgentProgressRegistry;
+    use bifrost_agent::AgentTurnProgressEvent;
+    let temp = tempfile::tempdir().unwrap();
+    let (mut cfg, requests) = delivery_mock().await;
+    cfg.agent_config = Some(crate::im_gateway::types::ImProviderAgentConfig {
+        mode: Some(crate::im_gateway::types::ImProviderAgentMode::Direct),
+        ..Default::default()
+    });
+    let wx = Arc::new(WeixinProvider::new_with_data_dir(temp.path()));
+    let mut target = test_target();
+    target.id = "worker:wt_first".to_owned();
+    cfg.owner_open_id = Some(target.receive_id.clone());
+    wx.store_context_for_test(&cfg, &target.receive_id, "context")
+        .unwrap();
+    let registry = ImAgentProgressRegistry::new();
+    let mut runs = vec![];
+    for _ in 0..2 {
+        registry
+            .start_weixin("worker-key", wx.clone(), cfg.clone(), target.clone())
+            .await;
+        runs.push(registry.weixin_channel_run_id("worker-key").await.unwrap());
+        registry
+            .apply_event(
+                "worker-key",
+                AgentTurnProgressEvent::ToolStarted {
+                    tool_name: "secret/path".into(),
+                    arguments: "PRIVATE".into(),
+                },
+            )
+            .await;
+        assert_eq!(wx.estimate(&cfg)["reserved_tool_finishes"], 1);
+    }
+    assert_ne!(runs[0], runs[1]);
+    registry.finish("worker-key", None, true).await;
+    registry.finish("worker-key", None, false).await;
+    assert_eq!(wx.estimate(&cfg)["reserved_tool_finishes"], 0);
+    assert_eq!(wx.estimate(&cfg)["active_tasks"], 0);
+    for text in ["fifth", "sixth"] {
+        wx.send_text(&cfg, &target, text).await.unwrap();
+    }
+    assert!(matches!(
+        wx.send_text_with_client_id(&cfg, &target, "queued", "cli-id")
+            .await,
+        Err(bifrost_core::BifrostError::DeliveryDeferred(_))
+    ));
+    wx.text_intent(&cfg, &target, "queued", Some("automatic"), Intent::Final)
+        .await
+        .unwrap();
+    assert_eq!(wx.estimate(&cfg)["pending"], 0);
+    wx.send_text_with_client_id(&cfg, &target, "queued", "cli-id")
+        .await
+        .unwrap();
+    wx.text_intent(&cfg, &target, "last", None, Intent::Final)
+        .await
+        .unwrap();
+    let records = requests.lock();
+    let messages = records
+        .iter()
+        .filter_map(|v| v.get("msg"))
+        .collect::<Vec<_>>();
+    assert_eq!(messages.len(), 8);
+    for (pair, run) in messages[..4].chunks(2).zip(runs) {
+        assert_eq!(pair[0]["run_id"], run);
+        assert_eq!(pair[1]["run_id"], run);
+        let start = &pair[0]["item_list"][0]["tool_call_start_item"];
+        let end = &pair[1]["item_list"][0]["tool_call_result_item"];
+        assert_eq!(end["status"], "failed");
+        assert_eq!(start["tool_call_id"], end["tool_call_id"]);
+        assert!(!start.to_string().contains("secret") && !start.to_string().contains("PRIVATE"));
+    }
+    assert_eq!(messages[6]["client_id"], "cli-id");
+}
+
+#[tokio::test]
+async fn delivery_policy_incomplete_old_or_wrong_recipient_updates_cannot_release_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, requests) = delivery_mock().await;
+    let wx = WeixinProvider::new_with_data_dir(dir.path());
+    let target = test_target();
+    assert!(wx
+        .text_intent(&cfg, &target, "result", None, Intent::Final)
+        .await
+        .is_err());
+    for patch in [
+        serde_json::json!({"message_type":null}),
+        serde_json::json!({"text":""}),
+        serde_json::json!({"message_id":null}),
+        serde_json::json!({"to_user_id":"wrong"}),
+        serde_json::json!({"create_time_ms":1}),
+        serde_json::json!({"from_user_id":"other"}),
+        serde_json::json!({"context_token":" "}),
+    ] {
+        let mut event = serde_json::json!({"message_id":"unique","from_user_id":target.receive_id,"text":"hi","message_type":1,"context_token":"sensitive"});
+        event
+            .as_object_mut()
+            .unwrap()
+            .extend(patch.as_object().unwrap().clone());
+        wx.accept_inbound(&cfg, &mut event).await.unwrap();
+        assert!(event.get("context_token").is_none());
+    }
+    assert!(requests.lock().is_empty());
 }

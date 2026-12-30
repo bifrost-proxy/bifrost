@@ -1,5 +1,7 @@
 # Weixin Native Agent Experience 落地方案
 
+> 进度默认值、格式协商与延后回执以 [IM 分层投递与微信会话保护](im-channel-delivery-policy.md) 为准。
+
 ## 1. 文档状态
 
 - 设计目标：把 Bifrost 的 Provider 中立 Agent Progress、附件链路和微信 iLink 原生能力接起来，使微信从“文本 + 图片”升级为“Typing + 结构化工具进度 + 文件/视频/语音输入 + 可靠长轮询”。

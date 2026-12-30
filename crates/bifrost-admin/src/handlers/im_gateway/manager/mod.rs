@@ -1029,6 +1029,18 @@ async fn handle_spawn_task(
         finished_at: None,
     };
 
+    if let Some(cfg) = provider.as_ref() {
+        if let (Some(wx), Some(user)) = (
+            service.provider_client(cfg).weixin(),
+            task.im_receive_id
+                .as_deref()
+                .or(cfg.owner_open_id.as_deref()),
+        ) {
+            if let Err(error) = wx.worker_binding(cfg, user, &task.task_id, true) {
+                return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
+            }
+        }
+    }
     if let Err(error) = service.manager_store.create_task(&task) {
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error);
     }
@@ -1108,12 +1120,13 @@ fn build_worker_runtime_instructions(task: &ManagerTask, cli_prefix: &str) -> St
         "Rules:".to_string(),
         "- You are an asynchronous background Worker dispatched by Bifrost Agent Manager.".to_string(),
         "- Complete your assigned task thoroughly and return a concise structured summary (outcome, changed files/artifacts, verification results, and any remaining risks).".to_string(),
+        "- Gateway shares progress and your final result automatically. Do not send separate IM updates or private reasoning.".to_string(),
         "- Do NOT call `bifrost agent spawn` to create recursive sub-workers.".to_string(),
         format!(
             "- For browser tasks (reusing logged-in Chrome/Edge tabs, even when the screen is locked), use Bifrost Browser Use (`mcp__bifrost` `browser_status`/`automation_docs`/`automation_repl` or `{cli_prefix} browser ...`). Do NOT call desktop-only `cua_repl` (`mcp__cua_repl__js`) or emit `::browser-complete{{...}}` markers in headless worker turns."
         ),
         format!(
-            "- If you are genuinely blocked on a user decision, you may either call `AskUserQuestion` (rendered directly as an interactive Feishu Choice Card) or run: {cli_prefix} agent ask {} --question \"<question>\" --option \"<choice1>\" --option \"<choice2>\"",
+            "- If you are genuinely blocked on a user decision, you may either call `AskUserQuestion` (delivery follows channel capabilities) or run: {cli_prefix} agent ask {} --question \"<question>\" --option \"<choice1>\" --option \"<choice2>\"",
             task.task_id
         ),
         "[End Bifrost Managed Worker Context]".to_string(),
@@ -1247,9 +1260,46 @@ async fn execute_local_worker_task(
                 Some(effective.runner_id.clone()),
             );
 
+        let mut structured = false;
+        if task.show_progress_card {
+            if let Some(cfg) = service.provider_store.get(&task.provider_id) {
+                let client = service.provider_client(&cfg);
+                if let (Some(provider), Some(user)) = (
+                    client.weixin(),
+                    task.im_receive_id
+                        .clone()
+                        .or_else(|| cfg.owner_open_id.clone()),
+                ) {
+                    if !provider
+                        .worker_binding(&cfg, &user, &task.task_id, false)
+                        .unwrap_or(false)
+                    {
+                        warn!(task_id=%task.task_id,"worker binding changed; refusing progress");
+                    } else {
+                        let target = ImTarget {
+                            id: format!("worker:{}", task.task_id),
+                            provider_id: cfg.id.clone(),
+                            display_name: task.name.clone(),
+                            receive_id: user,
+                            receive_id_type: "open_id".into(),
+                            default_msg_type: "text".into(),
+                            enabled: true,
+                            created_at: 0,
+                            updated_at: 0,
+                        };
+                        service
+                            .progress_registry
+                            .start_weixin(&task.worker_session_key, provider, cfg, target)
+                            .await;
+                        structured = true;
+                    }
+                }
+            }
+        }
         let has_progress_card = task.progress_card_message_id.is_some();
-        let may_stream_progress =
-            has_progress_card || (task.show_progress_card && task.im_receive_id.is_some());
+        let may_stream_progress = structured
+            || has_progress_card
+            || (task.show_progress_card && task.im_receive_id.is_some());
         if has_progress_card {
             let runner_summary = external_cli_progress_runner_summary(
                 &effective.runner_id,
@@ -1341,6 +1391,7 @@ async fn execute_local_worker_task(
                                     receipt.as_ref().and_then(|r| r.thread_id.as_deref()),
                                 );
                                 let pending_q = PendingWorkerQuestion {
+                                    input_prompt_id: Some(prompt.prompt_id.clone()),
                                     question: prompt.question.clone(),
                                     options: prompt.options.iter().map(|o| o.label.clone()).collect(),
                                     choice_card_message_id: card_msg_id.clone(),
@@ -1414,6 +1465,12 @@ async fn execute_local_worker_task(
             .agent_session_manager
             .release_active(&task.worker_session_key);
 
+        if structured {
+            service
+                .progress_registry
+                .finish(&task.worker_session_key, None, run_outcome.is_err())
+                .await;
+        }
         // Re-read task status in case `/stop` or `/ask` transitioned it while running.
         let latest_status = service
             .manager_store
@@ -2191,6 +2248,17 @@ pub(super) async fn stop_manager_task_by_id(
         .active_manager_workers
         .clear_follow_ups(&task.task_id);
     let aborted = service.active_manager_workers.abort(&task.task_id);
+    if service
+        .progress_registry
+        .weixin_channel_run_id(&task.worker_session_key)
+        .await
+        .is_some()
+    {
+        service
+            .progress_registry
+            .finish(&task.worker_session_key, None, true)
+            .await;
+    }
     service
         .agent_session_manager
         .release_active(&task.worker_session_key);
@@ -2812,6 +2880,7 @@ async fn handle_task_ask(
     }
 
     let pending = PendingWorkerQuestion {
+        input_prompt_id: None,
         question: question.clone(),
         options,
         choice_card_message_id: choice_card_message_id.clone(),
@@ -2922,11 +2991,24 @@ pub(super) async fn resolve_and_forward_worker_answer(
             .is_session_active(&task.worker_session_key)
     {
         let guide_id = format!("mgr-choice-{}", uuid_short());
+        let guide = task
+            .pending_question
+            .as_ref()
+            .and_then(|question| question.input_prompt_id.as_deref())
+            .map_or_else(
+                || forward_prompt.clone(),
+                |prompt| {
+                    crate::im_gateway::external_cli::format_user_input_answer_guide(
+                        prompt,
+                        &chosen_text,
+                    )
+                },
+            );
         matches!(
             request_managed_session_guide(
                 &task.worker_session_key,
                 guide_id,
-                forward_prompt.clone(),
+                guide,
             )
             .await,
             Ok(res) if res.accepted
@@ -2977,7 +3059,6 @@ pub(super) async fn resolve_and_forward_worker_answer(
 
     info!(
         task_id = %task.task_id,
-        choice = %chosen_text,
         delivery,
         "forwarded user decision to managed worker"
     );
@@ -3554,8 +3635,12 @@ pub(super) fn render_manager_runtime_context_for_source(
                 .to_string(),
         );
     }
-    lines.extend([
+    if provider.provider_type != ImProviderType::Feishu {
+        lines.push(crate::im_gateway::delivery::COMPACT_INSTRUCTIONS.to_owned());
+    } else {
+        lines.extend([
         "Manager Reply Style (Feishu/IM):".to_string(),
+        "- The concise task name is rendered at the top of the Worker's Feishu progress card.".to_string(),
         if is_doc_comment_route {
             "- You are replying inside a Feishu Cloud Document / Base comment thread. Keep replies concise, plain-text readable, and scannable (comments render plain text, not cards).".to_string()
         } else {
@@ -3572,6 +3657,7 @@ pub(super) fn render_manager_runtime_context_for_source(
         ),
         "- If you need a structured decision from the user, you may either ask in chat or use `AskUserQuestion` (Bifrost renders it as an interactive Feishu Choice Card and resumes your turn automatically once the user selects an option or replies).".to_string(),
     ]);
+    }
     if is_feishu_p2p {
         lines.push(format!(
             "- Smart follow-up bubbles (Feishu P2P): before finishing any substantive reply (especially after reporting progress, spawning/finishing Workers, or completing an investigation), proactively call `{cli_prefix} agent followups set --provider '{}' --session '{}' \"<Q1>\" \"<Q2>\" \"<Q3>\" --json` to attach 3 concise, natural-language next-step questions tightly tailored to this conversation and recent tasks (<= 24 chars each, directly actionable when clicked). Lightweight greetings or 1-second acks may skip this call — Bifrost will automatically generate 3 dynamic task-aware suggestions as fallback.",
@@ -3581,7 +3667,7 @@ pub(super) fn render_manager_runtime_context_for_source(
     lines.extend([
         "Agent Manager Control Plane CLI (delegate heavy/parallel work asynchronously without blocking this IM turn):".to_string(),
         format!(
-            "- Spawn worker (always pass a concise natural-language `--name`, e.g. \"修复飞书卡片标题\", because it is rendered at the top of the Worker's Feishu progress card): {cli_prefix} agent spawn \"<PROMPT>\" --name \"<CONCISE_NATURAL_TITLE>\" --provider '{}' --parent-session '{}'{} [--cwd \"<ABS_PATH>\"] [--runner <RUNNER>] [--model <MODEL>] [--effort <low|medium|high|xhigh>] [--worktree] [--branch <BRANCH>] [--device <REMOTE_DEVICE>] --json",
+            "- Spawn worker (always pass a concise natural-language `--name`, for task identification): {cli_prefix} agent spawn \"<PROMPT>\" --name \"<CONCISE_NATURAL_TITLE>\" --provider '{}' --parent-session '{}'{} [--cwd \"<ABS_PATH>\"] [--runner <RUNNER>] [--model <MODEL>] [--effort <low|medium|high|xhigh>] [--worktree] [--branch <BRANCH>] [--device <REMOTE_DEVICE>] --json",
             provider.id, session_key, spawn_route_flags
         ),
         format!("- List workers: {cli_prefix} agent list --provider '{}' --json", provider.id),
@@ -3894,6 +3980,9 @@ mod tests {
         )
         .expect("weixin manager context");
         assert!(!weixin_rendered.contains("agent followups set"));
+        assert!(weixin_rendered.contains("Compact delivery"));
+        assert!(!weixin_rendered.contains("Immediate first-ack"));
+        assert!(!weixin_rendered.contains("multi-topic reply rule"));
 
         let mut direct_provider = provider.clone();
         direct_provider.agent_config = Some(ImProviderAgentConfig {

@@ -27,6 +27,11 @@ use super::{
 const IM_GATEWAY_WORKER_ENV: &str = "BIFROST_IM_GATEWAY_WORKER";
 const IM_GATEWAY_WORKER_KEY: &str = "im_gateway:runtime";
 const IM_GATEWAY_INHERITED_ENV_ALLOWLIST: &[&str] = &[
+    // Non-secret delivery policy must match the admin process.
+    "BIFROST_WEIXIN_SEND_LIMIT",
+    "BIFROST_WEIXIN_FINAL_RESERVE",
+    "BIFROST_WEIXIN_WINDOW_SECS",
+    "BIFROST_WEIXIN_PROGRESS",
     // Explicit deterministic test/dry-run controls. These are non-secret
     // capability switches or output paths, not ambient credentials.
     "BIFROST_E2E",

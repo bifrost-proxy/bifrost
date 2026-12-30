@@ -2,6 +2,7 @@ use std::fmt;
 
 #[derive(Debug)]
 pub enum BifrostError {
+    DeliveryDeferred(String),
     Config(String),
     Parse(String),
     Rule(String),
@@ -27,6 +28,7 @@ impl BifrostError {
 impl fmt::Display for BifrostError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            BifrostError::DeliveryDeferred(reason) => write!(f, "Delivery deferred: {reason}"),
             BifrostError::Config(msg) => write!(f, "Config error: {}", msg),
             BifrostError::Parse(msg) => write!(f, "Parse error: {}", msg),
             BifrostError::Rule(msg) => write!(f, "Rule error: {}", msg),

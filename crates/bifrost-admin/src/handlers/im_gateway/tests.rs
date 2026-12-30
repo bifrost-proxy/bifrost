@@ -2149,10 +2149,8 @@ pub(super) async fn text_message_send_uses_provider_client_and_records_failure()
         .send()
         .await
         .expect("send outbound message request");
-    assert_eq!(
-        response.status(),
-        reqwest::StatusCode::INTERNAL_SERVER_ERROR
-    );
+    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+    assert!(response.text().await.unwrap().contains("not send-ready"));
     server.await.expect("message send server task");
     let logs = service.message_log_store.list();
     assert_eq!(logs.len(), 1);
@@ -2756,6 +2754,7 @@ pub(super) fn send_message_request_resolves_owner_target_from_provider() {
         .expect("provider should be saved");
 
     let body = SendMessageRequest {
+        require_native: false,
         provider_id: Some("feishu-main".to_string()),
         target_id: Some("__owner__".to_string()),
         msg_type: "text".to_string(),
@@ -2789,6 +2788,7 @@ pub(super) fn send_message_request_rejects_owner_without_provider() {
     let temp_dir = tempfile::tempdir().expect("temp data dir");
     let service = ImGatewayService::new(temp_dir.path());
     let body = SendMessageRequest {
+        require_native: false,
         provider_id: None,
         target_id: Some("__owner__".to_string()),
         msg_type: "text".to_string(),
@@ -2815,6 +2815,7 @@ pub(super) fn send_message_request_rejects_owner_without_provider() {
 #[test]
 pub(super) fn send_message_request_accepts_image_key_payload() {
     let body = SendMessageRequest {
+        require_native: false,
         provider_id: Some("feishu-main".to_string()),
         target_id: Some("__owner__".to_string()),
         msg_type: "image".to_string(),
@@ -2929,6 +2930,14 @@ pub(super) fn outbound_capabilities_distinguish_feishu_and_weixin() {
     );
     assert!(default_caps.conversation.direct);
     assert!(!default_caps.conversation.requires_context);
+    assert!(default_caps.compact());
+    let mut hybrid = default_caps.clone();
+    hybrid.interaction.progress = crate::im_gateway::types::ImProgressPresentation::MutableCard;
+    assert!(hybrid.compact());
+    hybrid.interaction.mutable_message = true;
+    assert!(!hybrid.compact());
+    hybrid.send.requires_context = true;
+    assert!(hybrid.compact());
     let weixin_channel = weixin.channel_capabilities(&weixin_config);
     assert_eq!(
         weixin_channel.interaction.progress,

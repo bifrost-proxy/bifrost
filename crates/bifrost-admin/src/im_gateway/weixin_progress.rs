@@ -2,8 +2,10 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::delivery::Intent;
+use super::weixin::now_ms;
 use bifrost_agent::AgentTurnProgressEvent;
-use tracing::{debug, warn};
+use tracing::warn;
 
 use super::types::{ImProviderConfig, ImTarget};
 use super::weixin::{WeixinProvider, WeixinToolProgress};
@@ -28,6 +30,7 @@ pub struct WeixinProgressSession {
     target: ImTarget,
     channel_run_id: String,
     next_sequence: u64,
+    plan: Option<String>,
     pending_tools: VecDeque<PendingToolCall>,
     typing_shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     typing_task: Option<tokio::task::JoinHandle<()>>,
@@ -46,11 +49,12 @@ impl WeixinProgressSession {
             target,
             channel_run_id,
             next_sequence: 0,
+            plan: None,
             pending_tools: VecDeque::new(),
             typing_shutdown: None,
             typing_task: None,
         };
-        let _ = tokio::time::timeout(Duration::from_secs(1), session.start_typing()).await;
+        session.start_typing().await;
         session
     }
 
@@ -68,6 +72,7 @@ impl WeixinProgressSession {
             target,
             channel_run_id,
             next_sequence: 0,
+            plan: None,
             pending_tools: VecDeque::new(),
             typing_shutdown: None,
             typing_task: None,
@@ -86,84 +91,97 @@ impl WeixinProgressSession {
     }
 
     async fn start_typing_with_interval(&mut self, keepalive_interval: Duration) {
-        let mut active_ticket = None;
-        for attempt in 0..2 {
-            let ticket = match self
-                .provider
-                .typing_ticket(&self.config, &self.target)
-                .await
-            {
-                Ok(ticket) => ticket,
-                Err(error) => {
-                    debug!(
-                        provider_id = %self.config.id,
-                        attempt,
-                        error = %error,
-                        "weixin typing unavailable; continuing without typing"
-                    );
-                    return;
-                }
-            };
-            match self
-                .provider
-                .send_typing_status(&self.config, &self.target, &ticket, 1)
-                .await
-            {
-                Ok(()) => {
-                    active_ticket = Some(ticket);
-                    break;
-                }
-                Err(error) => {
-                    self.provider
-                        .invalidate_typing_ticket(&self.config, &self.target);
-                    warn!(
-                        provider_id = %self.config.id,
-                        attempt,
-                        error = %error,
-                        "failed to start weixin typing"
-                    );
-                }
-            }
-        }
-        let Some(ticket) = active_ticket else {
-            return;
-        };
         let provider = Arc::clone(&self.provider);
         let config = self.config.clone();
         let target = self.target.clone();
+        let run = self.channel_run_id.clone();
+        let label = task_label(&target, &run);
+        let interval_ms = keepalive_interval.as_millis() as u64;
+        let Ok(lead) = provider.window(&config, &target.receive_id, true, |state| {
+            let now = now_ms();
+            state.activity.retain(|_, (until, _)| *until > now);
+            state
+                .activity
+                .insert(run.clone(), (now + 30_000, format!("{label} 正在准备")));
+            Ok(state.claim_typing(now, interval_ms))
+        }) else {
+            return;
+        };
+        // Typing is optional. A missing ticket must never suppress the visible summary.
+        let ticket = tokio::time::timeout(Duration::from_secs(1), async {
+            for _ in 0..2 {
+                let ticket = provider.typing_ticket(&config, &target).await.ok()?;
+                if !lead
+                    || provider
+                        .send_typing_status(&config, &target, &ticket, 1)
+                        .await
+                        .is_ok()
+                {
+                    return Some(ticket);
+                }
+                provider.invalidate_typing_ticket(&config, &target);
+            }
+            None
+        })
+        .await
+        .ok()
+        .flatten();
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel();
         self.typing_shutdown = Some(shutdown_tx);
         self.typing_task = Some(tokio::spawn(async move {
             let mut interval = tokio::time::interval(keepalive_interval);
             interval.tick().await;
+            let started = tokio::time::Instant::now();
             loop {
                 tokio::select! {
+                    biased;
                     _ = &mut shutdown_rx => break,
-                    _ = interval.tick() => {
-                        if let Err(error) = provider
-                            .send_typing_status(&config, &target, &ticket, 1)
-                            .await
-                        {
-                            provider.invalidate_typing_ticket(&config, &target);
-                            warn!(
-                                provider_id = %config.id,
-                                error = %error,
-                                "weixin typing keepalive failed"
-                            );
-                            break;
-                        }
+                    _ = interval.tick() => {}
+                }
+                let Ok((lead,summary)) = provider.window(&config,&target.receive_id,true,|state|{
+                    let now=now_ms();
+                    state.activity.retain(|_,(until,_)| *until>now);
+                    if let Some(entry)=state.activity.get_mut(&run) {entry.0=now+30_000;}
+                    let lead=state.claim_typing(now, interval_ms);
+                    let summary=(!state.summary && started.elapsed()>=Duration::from_secs(5)).then(|| {
+                        let rows=state.activity.values().take(8).map(|(_,v)|v.clone()).collect::<Vec<_>>().join("\n");
+                        format!("执行进度（{} 项）\n{rows}\n下一步：核对结果并汇报。可回复任务号查询详情。",state.activity.len())
+                    });
+                    Ok((lead,summary))
+                }) else {break};
+                if let Some(text) = summary {
+                    let _ = provider
+                        .text_intent(&config, &target, &text, None, Intent::Summary)
+                        .await;
+                }
+                if let (true, Some(ticket)) = (lead, ticket.as_ref()) {
+                    if provider
+                        .send_typing_status(&config, &target, ticket, 1)
+                        .await
+                        .is_err()
+                    {
+                        provider.invalidate_typing_ticket(&config, &target);
                     }
                 }
             }
-            if let Err(error) = provider
-                .send_typing_status(&config, &target, &ticket, 2)
-                .await
-            {
-                warn!(
-                    provider_id = %config.id,
-                    error = %error,
-                    "failed to cancel weixin typing"
-                );
+            let last = provider
+                .window(&config, &target.receive_id, true, |state| {
+                    state.activity.remove(&run);
+                    state.activity.retain(|_, (until, _)| *until > now_ms());
+                    if state.activity.is_empty() {
+                        state.typing_until = 0;
+                        return Ok(true);
+                    }
+                    Ok(false)
+                })
+                .unwrap_or(false);
+            if let (true, Some(ticket)) = (last, ticket) {
+                let _ = provider
+                    .send_typing_status(&config, &target, &ticket, 2)
+                    .await;
+            }
+            if target.id.starts_with("worker:") {
+                provider.end_channel_run(&config, &target, &run);
             }
         }));
     }
@@ -173,12 +191,14 @@ impl WeixinProgressSession {
         events: Vec<AgentTurnProgressEvent>,
     ) -> Vec<PreparedWeixinProgress> {
         let mut prepared = Vec::new();
+        let mut stage = None;
         for event in events {
             match event {
                 AgentTurnProgressEvent::ToolStarted {
                     tool_name,
                     arguments,
                 } => {
+                    stage = Some(format!("正在{}", public_action(&tool_name)));
                     self.next_sequence = self.next_sequence.saturating_add(1);
                     let tool_call_id = format!(
                         "{}-tool-{:04}",
@@ -217,17 +237,20 @@ impl WeixinProgressSession {
                             let first = matches.next().map(|(position, _)| position);
                             first.filter(|_| matches.next().is_none())
                         });
-                    let pending = position
-                        .and_then(|position| self.pending_tools.remove(position))
-                        .unwrap_or_else(|| {
-                            self.next_sequence = self.next_sequence.saturating_add(1);
-                            PendingToolCall {
-                                tool_name: log.tool_name.clone(),
-                                arguments_key,
-                                tool_call_id: None,
-                                sequence: self.next_sequence,
-                            }
-                        });
+                    let Some(pending) =
+                        position.and_then(|position| self.pending_tools.remove(position))
+                    else {
+                        continue;
+                    };
+                    stage = Some(format!(
+                        "{}{}",
+                        public_action(&log.tool_name),
+                        if log.success {
+                            "完成"
+                        } else {
+                            "失败，正在检查"
+                        }
+                    ));
                     let client_id = format!("{}-{}-result", self.channel_run_id, pending.sequence);
                     prepared.push(PreparedWeixinProgress {
                         client_msg_id: client_id,
@@ -236,8 +259,31 @@ impl WeixinProgressSession {
                         finished_status: Some(if log.success { "success" } else { "failed" }),
                     });
                 }
+                AgentTurnProgressEvent::PlanUpdated { steps, .. } => {
+                    let done = steps
+                        .iter()
+                        .filter(|step| step.status == bifrost_agent::PlanStepStatus::Completed)
+                        .count();
+                    self.plan = Some(format!("计划已完成 {done}/{} 步 · ", steps.len()));
+                    stage.get_or_insert_with(|| "核对计划".to_owned());
+                }
                 _ => {}
             }
+        }
+        if let Some(stage) = stage {
+            let _ = self
+                .provider
+                .window(&self.config, &self.target.receive_id, true, |state| {
+                    if let Some(entry) = state.activity.get_mut(&self.channel_run_id) {
+                        entry.1 = format!(
+                            "{} · {}{stage}（工具 {} 次）",
+                            task_label(&self.target, &self.channel_run_id),
+                            self.plan.as_deref().unwrap_or_default(),
+                            self.next_sequence
+                        );
+                    }
+                    Ok(())
+                });
         }
         prepared
     }
@@ -269,6 +315,9 @@ impl WeixinProgressSession {
         channel_run_id: String,
         prepared: Vec<PreparedWeixinProgress>,
     ) {
+        if !WeixinProvider::native_tools(&config) {
+            return;
+        }
         for progress in prepared {
             let finished = progress.finished_status.is_some();
             if let Err(error) = provider
@@ -278,7 +327,7 @@ impl WeixinProgressSession {
                     WeixinToolProgress {
                         channel_run_id: &channel_run_id,
                         client_msg_id: &progress.client_msg_id,
-                        tool_name: &progress.tool_name,
+                        tool_name: safe_tool(&progress.tool_name),
                         tool_call_id: progress.tool_call_id.as_deref(),
                         finished_status: progress.finished_status,
                     },
@@ -287,7 +336,7 @@ impl WeixinProgressSession {
             {
                 warn!(
                     provider_id = %config.id,
-                    tool_name = %progress.tool_name,
+                    tool_name = safe_tool(&progress.tool_name),
                     error = %error,
                     finished,
                     "failed to send weixin tool progress"
@@ -306,6 +355,24 @@ impl WeixinProgressSession {
         if let Some(shutdown) = self.typing_shutdown.take() {
             let _ = shutdown.send(());
         }
+        let unfinished = self
+            .pending_tools
+            .drain(..)
+            .map(|pending| PreparedWeixinProgress {
+                client_msg_id: format!("{}-{}-result", self.channel_run_id, pending.sequence),
+                tool_name: pending.tool_name,
+                tool_call_id: pending.tool_call_id,
+                finished_status: Some("failed"),
+            })
+            .collect();
+        Self::deliver_prepared(
+            self.provider.clone(),
+            self.config.clone(),
+            self.target.clone(),
+            self.channel_run_id.clone(),
+            unfinished,
+        )
+        .await;
         if let Some(mut task) = self.typing_task.take() {
             if tokio::time::timeout(Duration::from_secs(5), &mut task)
                 .await
@@ -322,6 +389,33 @@ impl Drop for WeixinProgressSession {
         if let Some(shutdown) = self.typing_shutdown.take() {
             let _ = shutdown.send(());
         }
+    }
+}
+
+fn task_label(target: &ImTarget, run: &str) -> String {
+    target
+        .id
+        .strip_prefix("worker:")
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("主任务 {}", run.chars().take(8).collect::<String>()))
+}
+
+fn safe_tool(name: &str) -> &str {
+    match name {
+        "read_file" | "write_file" | "apply_patch" | "exec_command" | "shell" | "search"
+        | "web_search" | "update_plan" => name,
+        _ => "tool",
+    }
+}
+
+fn public_action(name: &str) -> &'static str {
+    match safe_tool(name) {
+        "read_file" => "读取资料",
+        "write_file" | "apply_patch" => "更新文件",
+        "search" | "web_search" => "检索资料",
+        "update_plan" => "更新计划",
+        "shell" | "exec_command" => "执行命令",
+        _ => "调用工具",
     }
 }
 
@@ -371,6 +465,7 @@ mod tests {
             },
             channel_run_id: "run".to_string(),
             next_sequence: 0,
+            plan: None,
             pending_tools: VecDeque::new(),
             typing_shutdown: None,
             typing_task: Some(typing_task),

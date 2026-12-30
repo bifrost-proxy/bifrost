@@ -1,5 +1,6 @@
 pub mod agent;
 pub mod connection;
+pub(crate) mod delivery;
 pub mod event_router;
 pub mod event_store;
 pub mod external_cli;

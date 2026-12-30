@@ -1392,16 +1392,26 @@ pub(super) async fn send_schedule_run_notification(
                     )
                 }
                 _ => (
-                    client.send_text(&provider, &target, &msg).await,
+                    client
+                        .send_intent(
+                            &provider,
+                            &target,
+                            &msg,
+                            None,
+                            crate::im_gateway::delivery::Intent::Scheduled,
+                        )
+                        .await,
                     outbound_log_msg_type(&provider, "text"),
                 ),
             };
             let (status, message_id, error_msg) = match &send_result {
                 Ok(r) => (MessageStatus::Success, r.message_id.clone(), None),
-                Err(e) => (MessageStatus::Failed, None, Some(e.to_string())),
+                Err(e) => (MessageStatus::from_error(e), None, Some(e.to_string())),
             };
             task_run.delivery_status = Some(
-                if send_result.is_ok() {
+                if status == MessageStatus::Deferred {
+                    "deferred"
+                } else if send_result.is_ok() {
                     "delivered"
                 } else {
                     "failed"
@@ -1462,14 +1472,24 @@ pub(super) async fn send_schedule_run_notification(
         output
     );
     let client = service.provider_client(&provider);
-    let send_result = client.send_text(&provider, &target, &msg).await;
+    let send_result = client
+        .send_intent(
+            &provider,
+            &target,
+            &msg,
+            None,
+            crate::im_gateway::delivery::Intent::Scheduled,
+        )
+        .await;
 
     let (status, message_id, error_msg) = match &send_result {
         Ok(r) => (MessageStatus::Success, r.message_id.clone(), None),
-        Err(e) => (MessageStatus::Failed, None, Some(e.to_string())),
+        Err(e) => (MessageStatus::from_error(e), None, Some(e.to_string())),
     };
     task_run.delivery_status = Some(
-        if send_result.is_ok() {
+        if status == MessageStatus::Deferred {
+            "deferred"
+        } else if send_result.is_ok() {
             "delivered"
         } else {
             "failed"
