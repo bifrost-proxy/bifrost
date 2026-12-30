@@ -215,6 +215,43 @@ impl ConfigManager {
         }
     }
 
+    fn merge_disk_vpn_tuning_if_modified(&self, target: &mut UnifiedConfig) {
+        let config_path = self.data_dir.join("config.toml");
+        let stamp = Self::read_file_stamp(&config_path);
+        let modified = {
+            let watch = self
+                .disk_tuning_watch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            stamp != watch.last_stamp && stamp != watch.last_invalid_stamp
+        };
+        if !modified {
+            return;
+        }
+        let Ok(content) = std::fs::read_to_string(&config_path) else {
+            return;
+        };
+        let Ok(parsed) = toml::from_str::<DiskVpnTuningFile>(&content) else {
+            return;
+        };
+        let Some(vpn) = parsed.vpn else {
+            return;
+        };
+        if let Some(quic) = vpn.quic {
+            if quic.validate().is_ok() {
+                target.vpn.get_or_insert_with(Default::default).quic = quic;
+            }
+        }
+        if let Some(tunnel) = vpn.tunnel {
+            if tunnel.validate().is_ok() {
+                target.vpn.get_or_insert_with(Default::default).tunnel = tunnel;
+                if let Ok(mut cache) = self.tunnel_cache.write() {
+                    *cache = tunnel;
+                }
+            }
+        }
+    }
+
     /// Reload `[vpn.quic]` and `[vpn.tunnel]` from `config.toml` if valid.
     /// Returns `true` when in-memory settings changed.
     pub async fn reload_vpn_tuning_from_disk(&self) -> bool {
@@ -333,7 +370,7 @@ impl ConfigManager {
         }
         let mut next = config.clone();
         next.vpn.get_or_insert_with(Default::default).quic = value;
-        self.save_config(&next)?;
+        self.save_config_exact(&next)?;
         *config = next;
         Ok(true)
     }
@@ -370,7 +407,7 @@ impl ConfigManager {
         }
         let mut next = config.clone();
         next.vpn.get_or_insert_with(Default::default).tunnel = value;
-        self.save_config(&next)?;
+        self.save_config_exact(&next)?;
         if let Ok(mut cache) = self.tunnel_cache.write() {
             *cache = value;
         }
@@ -384,8 +421,9 @@ impl ConfigManager {
     {
         let mut config = self.config.write().await;
         let mut next = config.clone();
+        self.merge_disk_vpn_tuning_if_modified(&mut next);
         f(&mut next);
-        self.save_config(&next)?;
+        self.save_config_exact(&next)?;
         self.attribution
             .set_default(next.traffic.process_attribution);
         if let Some(vpn) = &next.vpn {
@@ -428,7 +466,7 @@ impl ConfigManager {
             config.tls.disconnect_on_change = disconnect;
         }
 
-        self.save_config(&config)?;
+        self.save_config(&mut config)?;
 
         let tls_config = config.tls.clone();
         let _ = self
@@ -455,7 +493,7 @@ impl ConfigManager {
             next_config.access.userpass = userpass;
         }
 
-        self.save_config(&next_config)?;
+        self.save_config(&mut next_config)?;
         *config = next_config;
         let _ = self
             .change_notifier
@@ -510,12 +548,15 @@ impl ConfigManager {
             );
         }
 
+        // Preserve any valid disk-edited VPN tuning when persisting unrelated system proxy changes.
+        self.merge_disk_vpn_tuning_if_modified(&mut next_config);
         // A failed save must not publish uncommitted intent to runtime readers.
         Self::save_config_under_lock(
             &self.data_dir.join("config.toml"),
             &next_config,
             &self.data_dir,
         )?;
+        self.record_disk_stamp();
         *config = next_config;
         let _ = self
             .change_notifier
@@ -550,7 +591,7 @@ impl ConfigManager {
             }
         }
 
-        self.save_config(&config)?;
+        self.save_config(&mut config)?;
         let tray_config = config.tray.clone();
         let _ = self
             .change_notifier
@@ -577,7 +618,7 @@ impl ConfigManager {
             config.server.websocket_handshake_max_header_size = websocket_handshake_max_header_size;
         }
 
-        self.save_config(&config)?;
+        self.save_config(&mut config)?;
         let _ = self
             .change_notifier
             .send(ConfigChangeEvent::ServerConfigChanged);
@@ -663,7 +704,7 @@ impl ConfigManager {
             config.traffic.breakpoint_timeout_ms = breakpoint_timeout_ms;
         }
 
-        self.save_config(&config)?;
+        self.save_config(&mut config)?;
         self.attribution
             .set_default(config.traffic.process_attribution);
         *stored = config;
@@ -724,7 +765,7 @@ impl ConfigManager {
             }
         }
 
-        self.save_config(&config)?;
+        self.save_config(&mut config)?;
         let _ = self
             .change_notifier
             .send(ConfigChangeEvent::SandboxConfigChanged);
@@ -753,7 +794,7 @@ impl ConfigManager {
             config.ui.rules_sort_mode = rules_sort_mode;
         }
 
-        self.save_config(&config)?;
+        self.save_config(&mut config)?;
 
         Ok(config.ui.clone())
     }
@@ -777,7 +818,7 @@ impl ConfigManager {
             config.sync.connect_timeout_ms = connect_timeout_ms;
         }
 
-        self.save_config(&config)?;
+        self.save_config(&mut config)?;
         let _ = self
             .change_notifier
             .send(ConfigChangeEvent::SyncConfigChanged);
@@ -1104,7 +1145,12 @@ impl ConfigManager {
         }
     }
 
-    fn save_config(&self, config: &UnifiedConfig) -> Result<()> {
+    fn save_config(&self, config: &mut UnifiedConfig) -> Result<()> {
+        self.merge_disk_vpn_tuning_if_modified(config);
+        self.save_config_exact(config)
+    }
+
+    fn save_config_exact(&self, config: &UnifiedConfig) -> Result<()> {
         let config_path = self.data_dir.join("config.toml");
         let res = Self::save_config_to_file_for_data_dir(&config_path, config, &self.data_dir);
         if res.is_ok() {

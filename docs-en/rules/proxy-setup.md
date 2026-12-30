@@ -51,13 +51,13 @@ curl --http3-only --cacert hysteria2/ca.crt https://127.0.0.1:8445/
 
 ### Hysteria 2 and TUIC transport settings
 
-Both inbound listeners (`hysteria2`, `tuic`) and upstream clients (`upstream_hysteria2`, `upstream_tuic`) have their own tables in `config.toml`. Omitted fields inherit the defaults. Editing the file takes effect on restart. Saving settings alone does not enable a listener.
+Both inbound listeners (`hysteria2`, `tuic`) and upstream clients (`upstream_hysteria2`, `upstream_tuic`) live in `<data_dir>/config.toml` alongside the existing `[vpn]` port and bind settings. Omitted fields inherit the defaults. When you edit `config.toml` directly on disk, the running instance hot-reloads validated `[vpn.quic.*]` and `[vpn.tunnel]` changes on a 2-second throttle while ignoring invalid or out-of-range edits. Saving settings alone does not enable a listener.
 
 ```toml
 [vpn.quic.hysteria2]
 congestion_control = "auto"
 auto_cubic_max_rtt_ms = 5
-bbr_initial_window_bytes = 240000
+bbr_initial_window_bytes = 65536
 send_window_bytes = 16777216
 stream_receive_window_bytes = 4194304
 receive_window_bytes = 16777216
@@ -66,10 +66,13 @@ initial_mtu = 1350
 mtu_upper_bound = 1380
 max_udp_payload_size = 1380
 udp_socket_buffer_bytes = 4194304
-packet_threshold = 16
-time_threshold_permille = 2000
+packet_threshold = 6
+time_threshold_permille = 1250
 persistent_congestion_threshold = 3
 segmentation_offload = false
+max_idle_timeout_secs = 90
+keep_alive_interval_secs = 15
+hysteria_cc_rx_bps = 0
 
 [vpn.quic.tuic]
 congestion_control = "auto"
@@ -85,21 +88,75 @@ congestion_control = "auto"
 | --- | --- |
 | `congestion_control` | Sender congestion control algorithm, `auto`, `bbr`, `cubic` or `newreno` |
 | `auto_cubic_max_rtt_ms` | In auto mode, select Cubic once if the first acknowledgement arrives within this interval and no congestion was reported. Otherwise keep BBR. Range 1–5000 ms |
-| `bbr_initial_window_bytes` | Initial congestion window for BBR, 12000–1048576 bytes |
+| `bbr_initial_window_bytes` | Initial congestion window for BBR, 12000–1048576 bytes (default 65536, 64 KiB) |
 | `send_window_bytes` | Maximum buffered unacknowledged stream data per connection, 16384–67108864 bytes (default 16 MiB) |
 | `stream_receive_window_bytes` | Per-stream QUIC receive flow-control window, 65536–33554432 bytes (default 4 MiB) |
 | `receive_window_bytes` | Connection-level receive flow-control window, 262144–134217728 bytes and `>= stream_receive_window_bytes` (default 16 MiB) |
 | `initial_rtt_ms` | Initial round-trip estimate until measurements arrive, 1–5000 ms (default 100 ms) |
 | `initial_mtu` | Initial QUIC path MTU, 1200–1452 bytes (default 1350) |
 | `mtu_upper_bound` | PLPMTUD upper bound, 1200–1452 bytes and `>= initial_mtu` (default 1380) |
-| `max_udp_payload_size` | Advertised QUIC `max_udp_payload_size` limit sent to peers, 1200–1472 bytes (default 1380, preventing peer PLPMTUD from escalating into WAN NAT/GRO checksum drops; takes effect on listener restart/rebind for inbound listeners and on new dials for upstream clients) |
-| `udp_socket_buffer_bytes` | Requested UDP socket `SO_RCVBUF` / `SO_SNDBUF` size, 65536–67108864 bytes (default 4 MiB, clamped by OS sysctl limits; takes effect on listener restart/rebind for inbound listeners and on new dials for upstream clients) |
-| `packet_threshold` | Packet reordering threshold for declaring loss, 3–64 (default 16, tolerant of WAN ECMP and Wi-Fi reordering) |
-| `time_threshold_permille` | Time loss threshold as thousandths of RTT, 1001–4000 (default 2000, i.e. 2.0× RTT) |
+| `max_udp_payload_size` | Advertised QUIC `max_udp_payload_size` limit sent to peers, 1200–1472 bytes (default 1380, takes effect on listener restart or rebind for inbound listeners and on new dials for upstream clients) |
+| `udp_socket_buffer_bytes` | Requested UDP socket `SO_RCVBUF` / `SO_SNDBUF` size, 65536–67108864 bytes (default 4 MiB, clamped by OS sysctl limits, takes effect on listener restart or rebind for inbound listeners and on new dials for upstream clients) |
+| `packet_threshold` | Packet reordering threshold for declaring loss, 3–64 (default 6) |
+| `time_threshold_permille` | Time loss threshold as thousandths of RTT, 1001–4000 (default 1250, 1.25× RTT) |
 | `persistent_congestion_threshold` | Persistent congestion threshold in probe timeout periods, 1–16 |
-| `segmentation_offload` | Enable UDP segmentation offload (GSO), `true` or `false`. Defaults to `false` to prevent software GSO burst loss on cloud `virtio_net` NICs; can be enabled on bare-metal NICs with hardware UDP GSO |
+| `segmentation_offload` | Enable UDP segmentation offload (GSO), `true` or `false`. Defaults to `false` to prevent software GSO burst loss on cloud `virtio_net` NICs and can be enabled on bare-metal NICs with hardware UDP GSO |
+| `max_idle_timeout_secs` | QUIC max idle timeout in seconds, 10–600 (default 90) |
+| `keep_alive_interval_secs` | QUIC keepalive interval in seconds, 0 disables keepalive, otherwise 1–300 and `< max_idle_timeout_secs` (default 15) |
+| `hysteria_cc_rx_bps` | Hysteria 2 `hysteria-cc-rx` advertised receive rate in bytes/sec, 0 sends `auto`, nonzero range 125000–1250000000 (default 0) |
 
-For live changes, read `GET /_bifrost/api/config/vpn/quic`. Send a JSON `PUT` to the same endpoint with `protocol` (`hysteria2`, `tuic`, `upstream_hysteria2`, or `upstream_tuic`), `expected` (the full object returned for that protocol) and `changes` (only the fields to update). Use an authenticated admin session and the `X-Bifrost-CSRF` header from `GET /_bifrost/api/security/csrf` (field `csrf_token`). Invalid changes return 400. On 409, reload the latest values before editing. A successful update persists all tables: transport settings apply to new QUIC connections (upstream pools isolate and dial fresh connections automatically by tuning fingerprint), while inbound `max_udp_payload_size` and `udp_socket_buffer_bytes` are endpoint-bind parameters that apply on listener restart or port rebind. Reconnect the client to test the new settings on an existing tunnel. QUIC recovers lost stream data. Unreliable DATAGRAM payloads remain unreliable.
+### Tunnel and UDP relay settings
+
+`[vpn.tunnel]` is stored in the same `<data_dir>/config.toml` file and exposes dynamic tuning for UDP relay socket buffers, flow queues, idle timeouts, upstream dial timeouts, WireGuard listener socket buffers, and direct IPv4 preference.
+
+```toml
+[vpn.tunnel]
+udp_relay_socket_buffer_bytes = 2097152
+udp_relay_idle_timeout_secs = 90
+udp_relay_loopback_idle_timeout_secs = 300
+udp_flow_channel_capacity = 256
+udp_reply_queue_capacity = 1024
+udp_max_flows = 256
+upstream_connect_timeout_secs = 10
+wireguard_socket_buffer_bytes = 4194304
+prefer_ipv4_direct = true
+```
+
+| Setting | Meaning and accepted values | When it takes effect |
+| --- | --- | --- |
+| `udp_relay_socket_buffer_bytes` | Outbound direct UDP relay `SO_RCVBUF` / `SO_SNDBUF` size, 65536–67108864 bytes (default 2 MiB, clamped by host sysctl limits) | Next new UDP flow |
+| `udp_relay_idle_timeout_secs` | Idle eviction timeout for regular direct UDP relay flows, 15–3600 seconds (default 90) | Next new UDP flow |
+| `udp_relay_loopback_idle_timeout_secs` | Idle timeout for loopback UDP relays (`127.0.0.1` / `::1`, such as nested `via_proxy` WireGuard), 30–3600 seconds and `>= udp_relay_idle_timeout_secs` (default 300) | Next new UDP flow |
+| `udp_flow_channel_capacity` | Per-flow outbound UDP channel capacity, 32–4096 (default 256) | Next new tunnel session |
+| `udp_reply_queue_capacity` | UDP reply queue capacity, 64–16384 (default 1024) | Next new tunnel session |
+| `udp_max_flows` | Maximum concurrent UDP flows per tunnel session, 16–2048 (default 256) | Next new tunnel session |
+| `upstream_connect_timeout_secs` | Upstream TCP and proxy connect timeout, 2–120 seconds (default 10) | Next upstream dial |
+| `wireguard_socket_buffer_bytes` | WireGuard listener `SO_RCVBUF` / `SO_SNDBUF` size, 262144–67108864 bytes (default 4 MiB) | WireGuard listener restart or rebind |
+| `prefer_ipv4_direct` | Order IPv4 addresses ahead of IPv6 with Happy Eyeballs fallback for direct dual-stack dials, `true` or `false` (default `true`) | Next direct dial |
+
+#### Live tuning via CLI, Admin API, and config.toml hot-reload
+
+You can tune `[vpn.quic.*]` and `[vpn.tunnel]` through three paths that all persist atomically to `<data_dir>/config.toml`.
+
+1. **CLI commands** (pass `--port <port>` before `config` when targeting a custom admin port)
+   ```bash
+   bifrost config show --section vpn
+   bifrost config get vpn.tunnel.udp-relay-socket-buffer-bytes
+   bifrost config set vpn.tunnel.udp-relay-socket-buffer-bytes 4MB
+   bifrost config set vpn.tunnel.prefer-ipv4-direct true
+   bifrost config get vpn.quic.hysteria2.max-idle-timeout-secs
+   bifrost config set vpn.quic.hysteria2.max-idle-timeout-secs 120
+   bifrost config set vpn.quic.hysteria2.hysteria-cc-rx-bps 12500000
+   bifrost config reset vpn.tunnel.udp-relay-socket-buffer-bytes -y
+   bifrost config reset vpn.quic.hysteria2 -y
+   ```
+2. **Admin API**
+   - For QUIC settings, read `GET /_bifrost/api/config/vpn/quic` and send a JSON `PUT` with `protocol` (`hysteria2`, `tuic`, `upstream_hysteria2`, or `upstream_tuic`), `expected` (the full object returned for that protocol), and `changes` (only the fields to update).
+   - For tunnel settings, read `GET /_bifrost/api/config/vpn/tunnel` and send a JSON `PUT` with `expected` (the full object returned) and `changes` (only the fields to update).
+   - Browser and remote admin sessions include the `X-Bifrost-CSRF` header from `GET /_bifrost/api/security/csrf` (`csrf_token`). Invalid changes return 400 and stale writes return 409.
+3. **Direct `config.toml` disk hot-reload**
+   - Editing and saving `[vpn.quic.*]` or `[vpn.tunnel]` in `<data_dir>/config.toml` automatically refreshes in-memory values within about 2 seconds after validation.
+   - Transport and runtime parameters apply to new QUIC connections, UDP flows, and upstream dials (upstream pools isolate and dial fresh connections automatically by tuning fingerprint). Inbound QUIC `max_udp_payload_size` and `udp_socket_buffer_bytes` and WireGuard `wireguard_socket_buffer_bytes` are socket-bind parameters that apply on listener restart or port rebind. Reconnect the client to test new QUIC transport settings on an existing tunnel. QUIC recovers lost stream data and unreliable DATAGRAM payloads remain unreliable.
 
 ### Inspect your mobile test traffic
 

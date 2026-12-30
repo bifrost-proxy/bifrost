@@ -2744,7 +2744,7 @@ pub enum ConfigCommands {
     Show {
         #[arg(long, help = "Output in JSON format")]
         json: bool,
-        #[arg(long, value_parser = ["server", "tls", "traffic", "access"], help = "Show specific section: server, tls, traffic, access")]
+        #[arg(long, value_parser = ["server", "tls", "traffic", "access", "vpn"], help = "Show specific section: server, tls, traffic, access, vpn")]
         section: Option<String>,
     },
     #[command(about = "Get a configuration value")]

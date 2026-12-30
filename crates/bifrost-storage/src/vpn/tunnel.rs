@@ -198,9 +198,24 @@ timeout_secs = 30
             "udp_flow_channel_capacity = 1024",
             "udp_flow_channel_capacity = 768",
         );
-        std::fs::write(&path, poll_updated).unwrap();
+        std::fs::write(&path, &poll_updated).unwrap();
         cm.expire_disk_tuning_poll_for_test();
         assert_eq!(cm.vpn_tunnel().await.udp_flow_channel_capacity, 768);
+
+        // Unrelated config save must preserve valid disk-edited VPN tuning instead of overwriting it.
+        let disk_edit = poll_updated
+            .replace("udp_max_flows = 256", "udp_max_flows = 512")
+            .replace(
+                "keep_alive_interval_secs = 15",
+                "keep_alive_interval_secs = 25",
+            );
+        std::fs::write(&path, disk_edit).unwrap();
+        cm.update_config(|c| c.server.timeout_secs = 45)
+            .await
+            .unwrap();
+        assert_eq!(cm.vpn_tunnel().await.udp_max_flows, 512);
+        assert_eq!(cm.try_vpn_tunnel().udp_max_flows, 512);
+        assert_eq!(cm.vpn_quic().await.hysteria2.keep_alive_interval_secs, 25);
 
         // Missing file returns false cleanly.
         std::fs::remove_file(&path).unwrap();
