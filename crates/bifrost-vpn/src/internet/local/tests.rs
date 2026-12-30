@@ -363,3 +363,280 @@ async fn local_domain_routing_preserves_the_proxy_destination_and_rejects_self_l
         .unwrap();
     assert!(NoAdapter.write(b"no device").await.is_err());
 }
+
+#[tokio::test]
+async fn local_inbounds_record_plane_connections_bytes_and_active_guards() {
+    let mut profile = profile::parse(
+        br#"{"inbounds":[{"type":"mixed","tag":"test","listen":"127.0.0.1","listen_port":12346}],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"rules":[{"inbound":"test","port":1,"action":"reject"}]}}"#,
+    )
+    .unwrap();
+    let exit = Arc::new(
+        Exit::open(
+            &mut profile,
+            routes::Split::new(false, vec![]).unwrap(),
+            "profile",
+        )
+        .await
+        .unwrap(),
+    );
+    let listener = TcpListener::bind(LOOP).await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(run(
+        vec![(
+            Listener {
+                kind: Kind::Mixed,
+                listen: proxy_addr.ip(),
+                listen_port: proxy_addr.port(),
+                tag: Some("test".into()),
+                users: vec![],
+            },
+            listener,
+        )],
+        exit.clone(),
+    ));
+
+    // Local HTTP target
+    let target = TcpListener::bind(LOOP).await.unwrap();
+    let target_addr = target.local_addr().unwrap();
+    let echo = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut s, _) = target.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let n = s.read(&mut buf).await.unwrap();
+            if buf[..n].starts_with(b"GET ") {
+                s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+                )
+                .await
+                .unwrap();
+            } else {
+                s.write_all(&buf[..n]).await.unwrap();
+            }
+        }
+    });
+
+    // 1) Plain HTTP request through local inbound
+    let mut c1 = TcpStream::connect(proxy_addr).await.unwrap();
+    c1.write_all(
+        format!("GET http://{target_addr}/hi HTTP/1.1\r\nHost: {target_addr}\r\nConnection: close\r\n\r\n")
+            .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut resp1 = Vec::new();
+    c1.read_to_end(&mut resp1).await.unwrap();
+    assert!(String::from_utf8_lossy(&resp1).ends_with("hello"));
+
+    // 2) SOCKS5 TCP CONNECT through local inbound
+    let mut c2 = TcpStream::connect(proxy_addr).await.unwrap();
+    c2.write_all(&[5, 1, 0]).await.unwrap();
+    let mut g = [0u8; 2];
+    c2.read_exact(&mut g).await.unwrap();
+    assert_eq!(g, [5, 0]);
+    let mut req = vec![5, 1, 0, 1];
+    req.extend_from_slice(&match target_addr.ip() {
+        IpAddr::V4(v4) => v4.octets(),
+        _ => unreachable!(),
+    });
+    req.extend_from_slice(&target_addr.port().to_be_bytes());
+    c2.write_all(&req).await.unwrap();
+    let mut rep = [0u8; 10];
+    c2.read_exact(&mut rep).await.unwrap();
+    assert_eq!(rep[1], 0);
+    c2.write_all(b"ping-socks").await.unwrap();
+    let mut back = [0u8; 10];
+    c2.read_exact(&mut back).await.unwrap();
+    assert_eq!(&back, b"ping-socks");
+    drop(c2);
+
+    // 3) Rejected port 1 records rejected connection
+    let mut c3 = TcpStream::connect(proxy_addr).await.unwrap();
+    c3.write_all(
+        b"GET http://127.0.0.1:1/ HTTP/1.1\r\nHost: 127.0.0.1:1\r\nConnection: close\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let mut resp3 = Vec::new();
+    c3.read_to_end(&mut resp3).await.unwrap();
+    assert!(String::from_utf8_lossy(&resp3).contains("502"));
+
+    // 4) SOCKS5 UDP echo through local inbound
+    let udp_target = UdpSocket::bind(LOOP).await.unwrap();
+    let udp_target_addr = udp_target.local_addr().unwrap();
+    let udp_echo = tokio::spawn(async move {
+        let mut b = [0u8; 256];
+        let (n, peer) = udp_target.recv_from(&mut b).await.unwrap();
+        udp_target.send_to(&b[..n], peer).await.unwrap();
+    });
+    let mut ctrl = TcpStream::connect(proxy_addr).await.unwrap();
+    ctrl.write_all(&[5, 1, 0]).await.unwrap();
+    ctrl.read_exact(&mut g).await.unwrap();
+    ctrl.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
+        .await
+        .unwrap();
+    ctrl.read_exact(&mut rep).await.unwrap();
+    assert_eq!(rep[1], 0);
+    let relay_port = u16::from_be_bytes([rep[8], rep[9]]);
+    let client_udp = UdpSocket::bind(LOOP).await.unwrap();
+    let mut pkt = vec![0, 0, 0, 1];
+    pkt.extend_from_slice(&match udp_target_addr.ip() {
+        IpAddr::V4(v4) => v4.octets(),
+        _ => unreachable!(),
+    });
+    pkt.extend_from_slice(&udp_target_addr.port().to_be_bytes());
+    pkt.extend_from_slice(b"udp-local");
+    client_udp
+        .send_to(&pkt, (Ipv4Addr::LOCALHOST, relay_port))
+        .await
+        .unwrap();
+    let mut ubuf = [0u8; 256];
+    let (un, _) = timeout(Duration::from_secs(2), client_udp.recv_from(&mut ubuf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&ubuf[10..un], b"udp-local");
+    drop(ctrl);
+    udp_echo.await.unwrap();
+    echo.await.unwrap();
+
+    // 5) Unreachable loopback target records direct connect error and relay_errors
+    let dead = TcpListener::bind(LOOP).await.unwrap();
+    let dead_addr = dead.local_addr().unwrap();
+    drop(dead);
+    let mut c4 = TcpStream::connect(proxy_addr).await.unwrap();
+    c4.write_all(
+        format!(
+            "GET http://{dead_addr}/ HTTP/1.1\r\nHost: {dead_addr}\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut resp4 = Vec::new();
+    c4.read_to_end(&mut resp4).await.unwrap();
+    assert!(String::from_utf8_lossy(&resp4).contains("502"));
+
+    // Give background driver tasks a brief moment to drop guards
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(exit.plane.tcp_admitted.load(Relaxed), 3);
+    assert!(exit.plane.relay_errors.load(Relaxed) >= 1);
+    assert_eq!(exit.plane.udp_admitted.load(Relaxed), 1);
+    assert_eq!(exit.plane.active_tcp_flows.load(Relaxed), 0);
+    assert_eq!(exit.plane.active_udp_flows.load(Relaxed), 0);
+
+    let protos = exit.plane.protocols.snapshot();
+    let direct = protos.iter().find(|r| r.protocol == "direct").unwrap();
+    assert_eq!(direct.connections, 4);
+    assert!(direct.errors >= 1);
+    assert_eq!(direct.active, 0);
+    assert!(direct.tx_bytes > 0 && direct.rx_bytes > 0, "{direct:?}");
+    assert!(direct.avg_connect_ms.is_some());
+    let rejected = protos.iter().find(|r| r.protocol == "rejected").unwrap();
+    assert_eq!(rejected.connections, 1);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn local_inbounds_record_gateway_connect_and_forward_errors() {
+    let proxy = TcpListener::bind(LOOP).await.unwrap();
+    let gw_addr = proxy.local_addr().unwrap();
+    let cfg = json!({
+        "inbounds":[{"type":"mixed","tag":"m","listen":"127.0.0.1","listen_port":12347}],
+        "outbounds":[
+            {"type":"shadowsocks","tag":"gw","server":"127.0.0.1","server_port":gw_addr.port(),"method":"aes-256-gcm","password":"local-fixture"},
+            {"type":"direct","tag":"direct"}
+        ],
+        "route":{"rules":[{"domain":"fail.test","outbound":"gw"}],"final":"direct"}
+    });
+    let mut p = profile::parse(cfg.to_string().as_bytes()).unwrap();
+    let exit = Arc::new(
+        Exit::open(
+            &mut p,
+            routes::Split::new(false, vec![]).unwrap(),
+            "profile",
+        )
+        .await
+        .unwrap(),
+    );
+    let _preflight = proxy.accept().await.unwrap();
+    drop(proxy);
+
+    let ctx = Arc::new(Inbound {
+        exit: exit.clone(),
+        listener: p.plan.listeners[0].clone(),
+        journal: Default::default(),
+        process: String::new(),
+    });
+    let dest = Destination {
+        host: "fail.test".into(),
+        port: 443,
+    };
+    assert!(dest.connect(&ctx, gw_addr, "http").await.is_err());
+    assert!(exit.plane.relay_errors.load(Relaxed) >= 1);
+
+    let route = exit.plan.paths.route(0).unwrap();
+    assert_eq!(route_protocol(&exit, &route), "shadowsocks");
+    record_local_outcome(&exit, &route, "shadowsocks", true);
+    record_local_outcome(&exit, &route, "shadowsocks", false);
+    let protos = exit.plane.protocols.snapshot();
+    let ss = protos.iter().find(|r| r.protocol == "shadowsocks").unwrap();
+    assert!(ss.errors >= 2, "{ss:?}");
+
+    // Exercise socks::relay when paths.client(&route) fails (unprepared graph).
+    let raw_p = profile::parse(cfg.to_string().as_bytes()).unwrap();
+    let unprepared_exit = Arc::new(Exit {
+        plane: raw_p.plane.clone(),
+        protocol: "shadowsocks",
+        gateway: None,
+        plan: raw_p.plan.clone(),
+        snapshot: std::sync::RwLock::new(raw_p.plan.load_from(None).await.unwrap()),
+        mode: "profile".into(),
+        has_private: false,
+        names: Default::default(),
+        index: 0,
+        policy: routes::Split::new(false, vec![]).unwrap(),
+    });
+    let unprepared_ctx = Arc::new(Inbound {
+        exit: unprepared_exit.clone(),
+        listener: raw_p.plan.listeners[0].clone(),
+        journal: Default::default(),
+        process: String::new(),
+    });
+    let (tx_u, rx_u) = mpsc::channel(4);
+    let (out_u, _out_rx_u) = mpsc::channel(4);
+    drop(tx_u);
+    assert!(socks::relay(
+        unprepared_ctx,
+        gw_addr,
+        Destination {
+            host: "fail.test".into(),
+            port: 53,
+        },
+        vec![0, 0, 0, 1],
+        rx_u,
+        out_u,
+    )
+    .await
+    .is_err());
+    assert!(unprepared_exit.plane.relay_errors.load(Relaxed) >= 1);
+
+    // Exercise socks::relay with prepared gateway route completing on interruption.
+    let (tx2, rx2) = mpsc::channel(4);
+    let (out_tx2, _out_rx2) = mpsc::channel(4);
+    tx2.send(b"hello".to_vec()).await.unwrap();
+    let relay_task = tokio::spawn(socks::relay(
+        ctx.clone(),
+        gw_addr,
+        Destination {
+            host: "fail.test".into(),
+            port: 53,
+        },
+        vec![0, 0, 0, 1],
+        rx2,
+        out_tx2,
+    ));
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    exit.plan.paths.enable(0, false).unwrap();
+    let _ = timeout(Duration::from_secs(2), relay_task).await;
+}

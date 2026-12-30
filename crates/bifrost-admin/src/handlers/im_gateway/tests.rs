@@ -2315,6 +2315,80 @@ pub(super) async fn idempotent_weixin_send_commits_successful_provider_ack() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn provider_routes_decode_one_segment_and_delete_only_the_selected_id() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let _env_guard = EnvGuard::set_data_dir(temp_dir.path());
+    let service = Arc::new(ImGatewayService::new(temp_dir.path()));
+    let id = "微信 + %41?#";
+    for key in [id, "微信 + A?#", "backup", "resolve"] {
+        let mut provider = test_provider();
+        provider.id = key.to_string();
+        provider.display_name = "同名".to_string();
+        provider.provider_type = ImProviderType::Weixin;
+        service.provider_store.add(provider).unwrap();
+    }
+    let encoded = urlencoding::encode(id);
+    let client = reqwest::Client::new();
+    for (prefix, pointer) in [
+        ("manager/workspaces", "/workspace/providerId"),
+        ("chat/config/channels", "/providerId"),
+    ] {
+        for (key, status) in [(encoded.as_ref(), 200), ("backup/unknown", 400)] {
+            let (address, server) = spawn_im_gateway_http(service.clone()).await;
+            let response = client
+                .get(format!("http://{address}/api/im-gateway/{prefix}/{key}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status().as_u16(), status, "{prefix}/{key}");
+            if status == 200 {
+                let body: serde_json::Value = response.json().await.unwrap();
+                assert_eq!(body.pointer(pointer).unwrap(), id);
+            }
+            server.await.unwrap();
+        }
+    }
+    for (method, path, status) in [
+        ("GET", encoded.to_string(), 200),
+        ("GET", format!("{encoded}/status"), 200),
+        ("GET", format!("{encoded}/capabilities"), 200),
+        ("GET", format!("{encoded}/policy"), 200),
+        ("GET", format!("{encoded}/policy/bind-shell"), 405),
+        ("POST", format!("{encoded}/scopes"), 405),
+        ("GET", format!("{encoded}/weixin-login/start"), 405),
+        ("POST", format!("{encoded}/disconnect"), 200),
+        ("DELETE", format!("{encoded}/owner-grants/missing"), 404),
+        ("GET", format!("{encoded}/messages"), 200),
+        ("GET", format!("{encoded}/weixin-login/status"), 200),
+        ("POST", format!("{encoded}/weixin-login/complete"), 400),
+        ("GET", format!("{encoded}/owner-grants"), 200),
+        ("GET", "resolve".into(), 200),
+        ("DELETE", "backup/unrecognized".into(), 404),
+        ("DELETE", "backup/owner-grants/not/a/grant".into(), 404),
+        ("DELETE", "backup%2Fstatus".into(), 404),
+        ("DELETE", "%FF".into(), 400),
+        ("GET", "/status".into(), 400),
+        ("DELETE", encoded.to_string(), 200),
+        ("GET", encoded.to_string(), 404),
+    ] {
+        let (address, server) = spawn_im_gateway_http(service.clone()).await;
+        let response = client
+            .request(
+                method.parse().unwrap(),
+                format!("http://{address}/api/im-gateway/providers/{path}"),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), status, "{method} {path}");
+        server.await.unwrap();
+    }
+    assert!(service.provider_store.get(id).is_none());
+    assert!(service.provider_store.get("微信 + A?#").is_some());
+    assert!(service.provider_store.get("backup").is_some());
+}
+
+#[tokio::test(flavor = "current_thread")]
 pub(super) async fn provider_status_reports_weixin_send_readiness_and_missing_provider() {
     let temp_dir = tempfile::tempdir().expect("temp data dir");
     let _env_guard = EnvGuard::set_data_dir(temp_dir.path());

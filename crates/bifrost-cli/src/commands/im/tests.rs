@@ -2562,6 +2562,49 @@ fn provider_cli_parses_and_validates_non_owner_dm_policy_and_prints_detail() {
     }));
 }
 
+#[tokio::test]
+async fn provider_commands_encode_ids_before_adding_suffixes() {
+    let server = MockServer::start().await;
+    let (host, port) = mock_server_host_port(&server);
+    let id = "中%41?#";
+    for (verb, suffix) in [
+        ("PATCH", ""),
+        ("GET", "/status"),
+        ("GET", "/messages"),
+        ("DELETE", "/messages"),
+        ("DELETE", ""),
+    ] {
+        Mock::given(method(verb))
+            .and(path(format!(
+                "{IM_GATEWAY_API_PREFIX}/providers/%E4%B8%AD%2541%3F%23{suffix}"
+            )))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    handle_im_provider(
+        &host,
+        port,
+        &[
+            "update".into(),
+            id.into(),
+            "--display-name".into(),
+            "test".into(),
+        ],
+    )
+    .unwrap();
+    handle_im_provider(&host, port, &["status".into(), id.into()]).unwrap();
+    handle_im_messages(
+        &host,
+        port,
+        &["list".into(), "--provider".into(), id.into()],
+    )
+    .unwrap();
+    handle_im_messages(&host, port, &["clear".into(), id.into()]).unwrap();
+    handle_im_provider(&host, port, &["delete".into(), id.into()]).unwrap();
+}
+
 #[test]
 fn provider_get_list_json_and_scopes_warning_roundtrip_over_http() {
     use std::io::{Read, Write};

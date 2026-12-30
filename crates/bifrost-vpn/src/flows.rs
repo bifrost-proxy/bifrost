@@ -38,18 +38,34 @@ pub(crate) struct Plane {
     pub series: crate::metrics::TimeSeries,
 }
 impl Plane {
+    pub fn read_tun_batch(&self, packets: u64, bytes: u64) {
+        if packets == 0 {
+            return;
+        }
+        self.tun_rx_packets.fetch_add(packets, Relaxed);
+        if bytes != 0 {
+            self.tun_rx_bytes.fetch_add(bytes, Relaxed);
+        }
+    }
+    #[cfg(test)]
     pub fn read_tun(&self, bytes: usize) {
-        self.tun_rx_packets.fetch_add(1, Relaxed);
-        self.tun_rx_bytes.fetch_add(bytes as u64, Relaxed);
+        self.read_tun_batch(1, bytes as u64);
     }
     #[cfg(test)]
     pub fn written(&self, elapsed: Duration) {
-        self.written_bytes(0, elapsed);
+        self.written_batch(1, 0, elapsed);
     }
+    #[cfg(test)]
     pub fn written_bytes(&self, bytes: usize, elapsed: Duration) {
-        self.tun_packets.fetch_add(1, Relaxed);
+        self.written_batch(1, bytes as u64, elapsed);
+    }
+    pub fn written_batch(&self, packets: u64, bytes: u64, elapsed: Duration) {
+        if packets == 0 {
+            return;
+        }
+        self.tun_packets.fetch_add(packets, Relaxed);
         if bytes != 0 {
-            self.tun_tx_bytes.fetch_add(bytes as u64, Relaxed);
+            self.tun_tx_bytes.fetch_add(bytes, Relaxed);
         }
         let us = elapsed.as_micros() as u64;
         self.tun_write_us_total.fetch_add(us, Relaxed);
@@ -273,11 +289,21 @@ impl Private {
         self.0
             .retain(|_, (last, _)| now.duration_since(*last) < Duration::from_secs(60));
     }
+    #[cfg(test)]
     pub fn packet(&mut self, ip: Ipv4Addr, key: packets::Flow, up: usize, down: usize) {
+        self.packet_at(ip, key, up, down, Instant::now());
+    }
+    pub fn packet_at(
+        &mut self,
+        ip: Ipv4Addr,
+        key: packets::Flow,
+        up: usize,
+        down: usize,
+        now: Instant,
+    ) {
         if self.0.len() >= LIMIT && !self.0.contains_key(&key) {
             return;
         }
-        let now = Instant::now();
         let (last, meter) = self.0.entry(key).or_insert_with(|| {
             let network = match key.protocol {
                 6 => "TCP",
@@ -306,11 +332,15 @@ mod tests {
     #[test]
     fn plane_tracks_slow_writes_without_reset_on_read() {
         let plane = Plane::default();
+        plane.read_tun_batch(0, 999);
+        plane.written_batch(0, 999, Duration::from_micros(9999));
         for us in [0, 1000, 5500, 999] {
             plane.written(Duration::from_micros(us));
         }
         plane.read_tun(1200);
+        plane.read_tun_batch(2, 800);
         plane.written_bytes(600, Duration::from_micros(250));
+        plane.written_batch(9, 1400, Duration::from_micros(250));
         plane.tcp_full.fetch_add(1, Relaxed);
         plane.udp_full.fetch_add(2, Relaxed);
         plane.private_full.fetch_add(3, Relaxed);
@@ -318,10 +348,10 @@ mod tests {
         assert_eq!(plane.total_drops(), 10);
         for _ in 0..2 {
             let stats = serde_json::json!(plane);
-            assert_eq!(stats["tun_packets"], 5);
-            assert_eq!(stats["tun_rx_packets"], 1);
-            assert_eq!(stats["tun_rx_bytes"], 1200);
-            assert_eq!(stats["tun_tx_bytes"], 600);
+            assert_eq!(stats["tun_packets"], 14);
+            assert_eq!(stats["tun_rx_packets"], 3);
+            assert_eq!(stats["tun_rx_bytes"], 2000);
+            assert_eq!(stats["tun_tx_bytes"], 2000);
             assert_eq!(stats["tun_slow_writes"], 2);
             assert_eq!(stats["tun_max_write_us"], 5500);
         }

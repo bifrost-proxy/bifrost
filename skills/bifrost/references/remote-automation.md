@@ -30,7 +30,7 @@ bifrost remote setup --install-helper --launch-helper --install-extension
 - 常用选项：
   - `--install-helper` / `--launch-helper`：安装、签名并启动独立载体 `Bifrost Computer Use.app`。
   - `--install-extension`：释放内置 MV3 浏览器扩展到 `~/.bifrost/browser-extension` 并注册 Native Messaging Host。
-  - `--enable-codex-compat` / `--restore-codex-host`：开启或恢复与 Codex Chrome/Edge 扩展协议的透明兼容桥接。
+  - `--enable-codex-compat` / `--restore-codex-host`：开启或恢复与 Codex Chrome/Edge 扩展协议的透明兼容桥接（浏览器未连接且检测到已安装 ChatGPT/Codex 扩展时，`browser status` / `browser_*` 也会默认静默自动启用 `codex_compat` 并带冷却保护；显式 `--restore-codex-host` 会持久化关闭自动启用；仍未连接时返回结构化 `recommended_actions` 与 `next_steps` 双插件引导及 CDP 兜底方案）。
   - `--open`：自动打开缺失权限对应的 macOS 系统设置面板；`--launch-browser`：复用用户已打开浏览器或以用户默认 profile 启动浏览器；`--dismiss` / `--reset-onboarding` 控制启动引导提示；`--json` 输出结构化结果。
 
 ## 多步交互首选：持久化 QuickJS REPL（`bifrost repl` / `remote repl`）

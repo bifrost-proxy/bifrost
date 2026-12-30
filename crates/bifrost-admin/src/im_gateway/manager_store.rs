@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -212,8 +213,19 @@ pub struct ManagerTaskFilter {
     pub provider_id: Option<String>,
     pub parent_session_key: Option<String>,
     pub status: Option<ManagerTaskStatus>,
+    pub statuses: Vec<ManagerTaskStatus>,
+    pub runner: Option<String>,
+    pub search: Option<String>,
     pub include_archived: bool,
+    pub offset: Option<usize>,
     pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ManagerTaskPage {
+    pub tasks: Vec<ManagerTask>,
+    pub total: usize,
+    pub counts_by_status: BTreeMap<String, usize>,
 }
 
 pub struct ImManagerStore {
@@ -401,6 +413,10 @@ impl ImManagerStore {
     }
 
     pub fn list_tasks(&self, filter: &ManagerTaskFilter) -> Result<Vec<ManagerTask>, String> {
+        self.list_tasks_page(filter).map(|page| page.tasks)
+    }
+
+    pub fn list_tasks_page(&self, filter: &ManagerTaskFilter) -> Result<ManagerTaskPage, String> {
         let connection = self.connection.lock();
         let mut clauses = Vec::new();
         let mut bound: Vec<String> = Vec::new();
@@ -423,11 +439,40 @@ impl ImManagerStore {
             bound.push(parent.to_string());
             clauses.push(format!("parent_session_key = ?{}", bound.len()));
         }
+
+        let mut effective_statuses = Vec::new();
+        for status in &filter.statuses {
+            if !effective_statuses.contains(status) {
+                effective_statuses.push(*status);
+            }
+        }
         if let Some(status) = filter.status {
-            bound.push(status.as_str().to_string());
-            clauses.push(format!("status = ?{}", bound.len()));
+            if !effective_statuses.contains(&status) {
+                effective_statuses.push(status);
+            }
+        }
+        if !effective_statuses.is_empty() {
+            let mut placeholders = Vec::with_capacity(effective_statuses.len());
+            for status in effective_statuses {
+                bound.push(status.as_str().to_string());
+                placeholders.push(format!("?{}", bound.len()));
+            }
+            clauses.push(format!("status IN ({})", placeholders.join(", ")));
         } else if !filter.include_archived {
             clauses.push("status != 'archived'".to_string());
+        }
+
+        if let Some(runner) = filter
+            .runner
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            bound.push(runner.to_string());
+            let idx = bound.len();
+            clauses.push(format!(
+                "(LOWER(runner_id) = LOWER(?{idx}) OR LOWER(adapter) = LOWER(?{idx}))"
+            ));
         }
 
         let mut sql = format!("{SELECT_TASK_COLUMNS} FROM im_manager_tasks");
@@ -436,9 +481,6 @@ impl ImManagerStore {
             sql.push_str(&clauses.join(" AND "));
         }
         sql.push_str(" ORDER BY updated_at DESC, created_at DESC");
-        if let Some(limit) = filter.limit.filter(|v| *v > 0) {
-            sql.push_str(&format!(" LIMIT {limit}"));
-        }
 
         let mut stmt = connection
             .prepare(&sql)
@@ -446,11 +488,49 @@ impl ImManagerStore {
         let rows = stmt
             .query_map(rusqlite::params_from_iter(bound.iter()), row_to_task)
             .map_err(|error| format!("query list manager tasks: {error}"))?;
-        let mut tasks = Vec::new();
+        let mut filtered = Vec::new();
+        let search_needle = filter
+            .search
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_lowercase);
         for row in rows {
-            tasks.push(row.map_err(|error| format!("decode manager task row: {error}"))?);
+            let task = row.map_err(|error| format!("decode manager task row: {error}"))?;
+            if let Some(needle) = search_needle.as_deref() {
+                let matched = task.name.to_lowercase().contains(needle)
+                    || task.task_id.to_lowercase().contains(needle)
+                    || task
+                        .worktree_branch
+                        .as_deref()
+                        .is_some_and(|b| b.to_lowercase().contains(needle))
+                    || task.work_dir.to_lowercase().contains(needle);
+                if !matched {
+                    continue;
+                }
+            }
+            filtered.push(task);
         }
-        Ok(tasks)
+
+        let total = filtered.len();
+        let mut counts_by_status = BTreeMap::new();
+        for task in &filtered {
+            *counts_by_status
+                .entry(task.status.as_str().to_string())
+                .or_insert(0) += 1;
+        }
+
+        let offset = filter.offset.unwrap_or(0).min(filtered.len());
+        let tasks = match filter.limit.filter(|v| *v > 0) {
+            Some(limit) => filtered.into_iter().skip(offset).take(limit).collect(),
+            None => filtered.into_iter().skip(offset).collect(),
+        };
+
+        Ok(ManagerTaskPage {
+            tasks,
+            total,
+            counts_by_status,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1444,6 +1524,147 @@ mod tests {
         assert_eq!(ManagerTaskRole::parse("adopted"), ManagerTaskRole::Adopted);
         assert_eq!(ManagerTaskRole::parse("worker"), ManagerTaskRole::Worker);
         assert_eq!(ManagerTaskRole::parse("other"), ManagerTaskRole::Worker);
+    }
+
+    #[test]
+    fn list_tasks_page_supports_multi_status_runner_search_and_pagination() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ImManagerStore::new(dir.path());
+
+        let mut t1 = sample_task("wt_alpha", "feishu-a", ManagerTaskStatus::Running);
+        t1.name = "优化飞书渲染".to_string();
+        t1.runner_id = "Codex".to_string();
+        t1.adapter = "codex".to_string();
+        t1.worktree_branch = Some("feat/feishu-render".to_string());
+        t1.work_dir = "/srv/repos/bifrost".to_string();
+        t1.updated_at = 5_000;
+
+        let mut t2 = sample_task("wt_beta", "feishu-a", ManagerTaskStatus::NeedsInput);
+        t2.name = "Inspect VPN routes".to_string();
+        t2.runner_id = "claude-fast".to_string();
+        t2.adapter = "claude-code".to_string();
+        t2.worktree_branch = Some("fix/vpn-routes".to_string());
+        t2.work_dir = "/srv/repos/vpn".to_string();
+        t2.updated_at = 4_000;
+
+        let mut t3 = sample_task("wt_gamma", "feishu-a", ManagerTaskStatus::Completed);
+        t3.name = "Add pagination".to_string();
+        t3.runner_id = "codex-pro".to_string();
+        t3.adapter = "codex".to_string();
+        t3.worktree_branch = Some("feat/agent-list".to_string());
+        t3.work_dir = "/srv/repos/bifrost".to_string();
+        t3.updated_at = 3_000;
+
+        let mut t4 = sample_task("wt_delta", "feishu-a", ManagerTaskStatus::Failed);
+        t4.name = "Legacy cleanup".to_string();
+        t4.runner_id = "traex-main".to_string();
+        t4.adapter = "traex".to_string();
+        t4.updated_at = 2_000;
+
+        let mut t5 = sample_task("wt_arch", "feishu-a", ManagerTaskStatus::Archived);
+        t5.name = "Old archived task".to_string();
+        t5.runner_id = "Codex".to_string();
+        t5.adapter = "codex".to_string();
+        t5.updated_at = 1_000;
+
+        for t in [&t1, &t2, &t3, &t4, &t5] {
+            store.create_task(t).unwrap();
+        }
+
+        // Multi-status filter + pagination + counts_by_status computed before slicing
+        let active_page = store
+            .list_tasks_page(&ManagerTaskFilter {
+                provider_id: Some("feishu-a".to_string()),
+                statuses: vec![
+                    ManagerTaskStatus::Queued,
+                    ManagerTaskStatus::Running,
+                    ManagerTaskStatus::NeedsInput,
+                ],
+                offset: Some(1),
+                limit: Some(1),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(active_page.total, 2);
+        assert_eq!(active_page.tasks.len(), 1);
+        assert_eq!(active_page.tasks[0].task_id, "wt_beta");
+        assert_eq!(active_page.counts_by_status.get("running"), Some(&1));
+        assert_eq!(active_page.counts_by_status.get("needs_input"), Some(&1));
+
+        // Runner filter matches runner_id or adapter case-insensitively
+        let codex_page = store
+            .list_tasks_page(&ManagerTaskFilter {
+                runner: Some("CODEX".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(codex_page.total, 2);
+        assert_eq!(
+            codex_page
+                .tasks
+                .iter()
+                .map(|t| t.task_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["wt_alpha", "wt_gamma"]
+        );
+
+        let specific_runner = store
+            .list_tasks_page(&ManagerTaskFilter {
+                runner: Some("CLAUDE-FAST".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(specific_runner.total, 1);
+        assert_eq!(specific_runner.tasks[0].task_id, "wt_beta");
+
+        // Search matches name (Unicode), taskId, branch, and workDir case-insensitively
+        let by_name = store
+            .list_tasks_page(&ManagerTaskFilter {
+                search: Some("飞书渲染".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(by_name.total, 1);
+        assert_eq!(by_name.tasks[0].task_id, "wt_alpha");
+
+        let by_id = store
+            .list_tasks_page(&ManagerTaskFilter {
+                search: Some("WT_DELTA".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(by_id.total, 1);
+        assert_eq!(by_id.tasks[0].task_id, "wt_delta");
+
+        let by_branch = store
+            .list_tasks_page(&ManagerTaskFilter {
+                search: Some("agent-list".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(by_branch.total, 1);
+        assert_eq!(by_branch.tasks[0].task_id, "wt_gamma");
+
+        let by_workdir = store
+            .list_tasks_page(&ManagerTaskFilter {
+                search: Some("/SRV/REPOS/VPN".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(by_workdir.total, 1);
+        assert_eq!(by_workdir.tasks[0].task_id, "wt_beta");
+
+        // Offset past total returns empty page with preserved total & counts
+        let empty_page = store
+            .list_tasks_page(&ManagerTaskFilter {
+                offset: Some(10),
+                limit: Some(5),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(empty_page.total, 4);
+        assert!(empty_page.tasks.is_empty());
+        assert_eq!(empty_page.counts_by_status.get("running"), Some(&1));
     }
 
     #[test]

@@ -762,8 +762,11 @@ pub(super) async fn handle_chat_gateway(
         };
     }
 
-    if let Some(provider_id) = rest.strip_prefix("/config/channels/") {
-        let provider_id = provider_id.split('/').next().unwrap_or(provider_id);
+    if let Some(raw_id) = rest.strip_prefix("/config/channels/") {
+        let Some(provider_id) = super::providers::decode_provider_id(raw_id) else {
+            return error_response(StatusCode::BAD_REQUEST, "Invalid provider ID");
+        };
+        let provider_id = provider_id.as_ref();
         return match *req.method() {
             Method::GET => {
                 let config = _service.external_cli_config_store.load();

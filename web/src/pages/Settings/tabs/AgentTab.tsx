@@ -178,23 +178,8 @@ export default function AgentTab() {
   }
 
   return (
-    <div
-      data-testid="agent-settings-layout"
-      style={{
-        height: "100%",
-        minHeight: 0,
-        overflow: "hidden",
-      }}
-    >
-      <div
-        data-testid="agent-settings-section-content"
-        style={{
-          height: "100%",
-          minHeight: 0,
-          overflowY: "auto",
-          overflowX: "hidden",
-        }}
-      >
+    <div data-testid="agent-settings-layout">
+      <div data-testid="agent-settings-section-content">
         <Row gutter={[{ xs: 0, md: 16 }, 16]}>
           {/* Runners */}
           <Col

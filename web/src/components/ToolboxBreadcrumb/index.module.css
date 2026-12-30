@@ -16,6 +16,7 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  white-space: nowrap;
   color: var(--tb-crumb-link);
   text-decoration: none;
   font-weight: 500;
@@ -66,6 +67,7 @@
 }
 
 .bodyScroll {
+  display: block;
   overflow-y: auto;
   overflow-x: hidden;
 }

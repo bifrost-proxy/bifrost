@@ -797,6 +797,8 @@ function ConnectionsPanel({
   };
 
   const startWeixinProviderSetup = async () => {
+    let saved = false;
+    setWeixinLoginLoading(true);
     try {
       const values = await form.validateFields(["id", "display_name"]);
       await imGatewayApi.createProvider({
@@ -807,6 +809,8 @@ function ConnectionsPanel({
         event_connection_enabled: true,
         event_types: ["message.receive"],
       });
+      saved = true;
+      setAutoPromptedWeixinIds((prev) => new Set(prev).add(values.id));
       const provider = await imGatewayApi.getProvider(values.id);
       const result = await imGatewayApi.startWeixinLogin(values.id);
       setCreatedProvider(provider);
@@ -817,12 +821,16 @@ function ConnectionsPanel({
         expiresAt: Date.now() + result.expires_in_seconds * 1000,
         status: "pending",
       });
-      setAutoPromptedWeixinIds((prev) => new Set(prev).add(values.id));
       message.success(t("imGateway.weixin.createdScanToContinue"));
-      onRefresh();
     } catch (err) {
       if (err && typeof err === "object" && "errorFields" in err) return;
+      // Creation already succeeded. Retry login from the saved card instead
+      // of offering to create the same connection again.
+      if (saved) setAddModalOpen(false);
       message.error(normalizeApiErrorMessage(err, t("imGateway.weixin.startSetupFailed")));
+    } finally {
+      setWeixinLoginLoading(false);
+      if (saved) onRefresh();
     }
   };
 
@@ -1023,6 +1031,7 @@ function ConnectionsPanel({
 
   const refreshWeixinLogin = useCallback(
     async (providerId: string, showToast = false) => {
+      setAutoPromptedWeixinIds((prev) => new Set(prev).add(providerId));
       setWeixinLoginLoading(true);
       try {
         const result = await imGatewayApi.startWeixinLogin(providerId);
@@ -1033,7 +1042,6 @@ function ConnectionsPanel({
           expiresAt: Date.now() + result.expires_in_seconds * 1000,
           status: "pending",
         });
-        setAutoPromptedWeixinIds((prev) => new Set(prev).add(providerId));
         if (showToast) {
           message.success(t("imGateway.weixin.qrRefreshed"));
         }
@@ -1221,6 +1229,26 @@ function ConnectionsPanel({
     }
   };
 
+  const deleteProviderButton = (id: string) => (
+    <Popconfirm
+      title={t("imGateway.connections.deleteConfirm")}
+      description={
+        <span style={{ overflowWrap: "anywhere" }}>
+          {t("imGateway.field.providerId")} <Text code>{id}</Text>
+        </span>
+      }
+      onConfirm={() => handleDelete(id)}
+    >
+      <Button
+        size="small"
+        danger
+        icon={<DeleteOutlined />}
+        aria-label={t("common.delete")}
+        data-testid={`settings-im-provider-delete-${id}`}
+      />
+    </Popconfirm>
+  );
+
   const getStateBadge = (state?: string) => {
     switch (state) {
       case "connected":
@@ -1347,16 +1375,7 @@ function ConnectionsPanel({
                             data-testid={`settings-im-provider-edit-${p.id}`}
                           />
                         </Tooltip>
-                        <Popconfirm
-                          title={t("imGateway.connections.deleteConfirm")}
-                          onConfirm={() => handleDelete(p.id)}
-                        >
-                          <Button
-                            size="small"
-                            danger
-                            icon={<DeleteOutlined />}
-                          />
-                        </Popconfirm>
+                        {deleteProviderButton(p.id)}
                       </Space>
                     }
                   >
@@ -1422,6 +1441,10 @@ function ConnectionsPanel({
                     </Space>
                     <ProviderFieldList
                       items={[
+                        {
+                          label: t("imGateway.field.providerId"),
+                          value: <CopyableOverflowText value={p.id} code width="100%" />,
+                        },
                         {
                           label: t("imGateway.field.appId"),
                           value: (
@@ -1673,17 +1696,16 @@ function ConnectionsPanel({
                             data-testid={`settings-im-provider-edit-${p.id}`}
                           />
                         </Tooltip>
-                        <Popconfirm
-                          title={t("imGateway.connections.deleteConfirm")}
-                          onConfirm={() => handleDelete(p.id)}
-                        >
-                          <Button size="small" danger icon={<DeleteOutlined />} />
-                        </Popconfirm>
+                        {deleteProviderButton(p.id)}
                       </Space>
                     }
                   >
                     <ProviderFieldList
                       items={[
+                        {
+                          label: t("imGateway.field.providerId"),
+                          value: <CopyableOverflowText value={p.id} code width="100%" />,
+                        },
                         {
                           label: t("imGateway.field.appId"),
                           value: (
@@ -1991,6 +2013,7 @@ function ConnectionsPanel({
         title={editingProvider ? t("imGateway.providerModal.editTitle") : t("imGateway.providerModal.addTitle")}
         open={addModalOpen}
         onOk={handleSaveProvider}
+        confirmLoading={weixinLoginLoading}
         onCancel={() => {
           setAddModalOpen(false);
           setEditingProvider(null);

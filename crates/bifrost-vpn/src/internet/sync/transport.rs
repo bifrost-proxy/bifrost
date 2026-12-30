@@ -4,8 +4,9 @@ use http_body_util::{BodyExt, Empty, Limited};
 use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
 
+#[derive(Clone)]
 pub(crate) struct Pipe {
-    outgoing: Mutex<mpsc::Receiver<Vec<u8>>>,
+    outgoing: std::sync::Arc<Mutex<mpsc::Receiver<Vec<u8>>>>,
     incoming: mpsc::Sender<Vec<u8>>,
 }
 impl Pipe {
@@ -28,7 +29,7 @@ impl PrivateTransport {
         let (tx, outgoing) = mpsc::channel(4);
         let (incoming, rx) = mpsc::channel(4);
         p.channel = Some(Pipe {
-            outgoing: Mutex::new(outgoing),
+            outgoing: std::sync::Arc::new(Mutex::new(outgoing)),
             incoming,
         });
         Self { ip: p.ip, tx, rx }

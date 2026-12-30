@@ -530,6 +530,9 @@ fn headless_signature_detects_new_headless_user_agent_and_legacy_browser_string(
             edge_addons_codex_url: String::new(),
         },
         setup_guidance: "ok".into(),
+        auto_recovery: None,
+        recommended_actions: vec![],
+        next_steps: vec![],
         managed_profile_dir: String::new(),
     };
     let compact = build_compact_browser_status(&report, &[], false, false).unwrap();
@@ -847,6 +850,9 @@ fn domain_not_enabled_retry_budget_and_compact_host_version_helpers_cover_all_br
             edge_addons_codex_url: String::new(),
         },
         setup_guidance: "Connected via codex_extension. Warning: stale host".into(),
+        auto_recovery: None,
+        recommended_actions: vec![],
+        next_steps: vec![],
         managed_profile_dir: String::new(),
     };
     let compact = build_compact_browser_status(&report, &[], false, false).unwrap();

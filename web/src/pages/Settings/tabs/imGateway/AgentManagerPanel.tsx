@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState, type CSSProperties } from "react";
 import {
   Alert,
   Badge,
@@ -23,7 +23,8 @@ import {
   message,
   theme,
 } from "antd";
-import type { ColumnsType } from "antd/es/table";
+import ManagerList from "./ManagerList";
+import styles from "./Manager.module.css";
 import {
   BranchesOutlined,
   CloudServerOutlined,
@@ -389,174 +390,38 @@ export default function AgentManagerPanel() {
     }
   };
 
-  const columns: ColumnsType<ManagerTask> = [
-    {
-      title: t("imGateway.manager.colTask"),
-      key: "task",
-      render: (_, task) => (
-        <Space direction="vertical" size={2}>
-          <Space size={6} wrap>
-            <Text strong>{task.name}</Text>
-            <Text code style={{ fontSize: 12 }}>
-              {task.taskId}
-            </Text>
-            {task.role === "adopted" && <Tag color="purple">adopted</Tag>}
-            {task.progressCardMessageId && (
-              <Tag color="blue">{t("imGateway.manager.progressCardBadge")}</Tag>
-            )}
-          </Space>
-          {task.lastEventSummary && (
-            <Text type="secondary" style={{ fontSize: 12 }} ellipsis>
-              {task.lastEventSummary}
-            </Text>
-          )}
-        </Space>
-      ),
-    },
-    {
-      title: t("imGateway.manager.colStatus"),
-      dataIndex: "status",
-      key: "status",
-      width: 120,
-      render: (status: ManagerTaskStatus) => (
-        <Tag color={statusColor(status)}>{status}</Tag>
-      ),
-    },
-    {
-      title: t("imGateway.manager.colProvider"),
-      dataIndex: "providerId",
-      key: "providerId",
-      width: 140,
-      render: (pid: string) => <Tag>{pid}</Tag>,
-    },
-    {
-      title: t("imGateway.manager.colRunner"),
-      dataIndex: "runnerId",
-      key: "runnerId",
-      width: 120,
-      render: (runner: string) => <Tag color="geekblue">{runner}</Tag>,
-    },
-    {
-      title: t("imGateway.manager.colTarget"),
-      key: "target",
-      render: (_, task) => (
-        <Space direction="vertical" size={2}>
-          <Text code style={{ fontSize: 12 }}>
-            {task.workDir}
-          </Text>
-          <Space size={6} wrap>
-            {task.worktreeBranch && (
-              <Tag icon={<BranchesOutlined />} color="gold">
-                {task.worktreeBranch}
-              </Tag>
-            )}
-            {task.deviceName && (
-              <Tag icon={<CloudServerOutlined />} color="magenta">
-                {task.deviceName}
-              </Tag>
-            )}
-          </Space>
-        </Space>
-      ),
-    },
-    {
-      title: t("imGateway.manager.colActions"),
-      key: "actions",
-      width: 220,
-      render: (_, task) => (
-        <Space size={6} wrap>
-          <Button
-            size="small"
-            icon={<EyeOutlined />}
-            onClick={() => void openTaskDrawer(task)}
-            data-testid={`manager-task-inspect-${task.taskId}`}
-          >
-            {t("imGateway.manager.actionLogs")}
-          </Button>
-          {isActiveStatus(task.status) ? (
-            <Button
-              size="small"
-              danger
-              icon={<StopOutlined />}
-              onClick={() => void handleStopTask(task.taskId)}
-              data-testid={`manager-task-stop-${task.taskId}`}
-            >
-              {t("imGateway.manager.actionStop")}
-            </Button>
-          ) : task.status !== "archived" ? (
-            task.worktreePath ? (
-              <Popconfirm
-                title={t("imGateway.manager.actionArchiveCleanup")}
-                onConfirm={() => void handleArchiveTask(task.taskId, true)}
-              >
-                <Button
-                  size="small"
-                  icon={<InboxOutlined />}
-                  data-testid={`manager-task-archive-${task.taskId}`}
-                >
-                  {t("imGateway.manager.actionArchive")}
-                </Button>
-              </Popconfirm>
-            ) : (
-              <Button
-                size="small"
-                icon={<InboxOutlined />}
-                onClick={() => void handleArchiveTask(task.taskId, false)}
-                data-testid={`manager-task-archive-${task.taskId}`}
-              >
-                {t("imGateway.manager.actionArchive")}
-              </Button>
-            )
-          ) : null}
-          {!isActiveStatus(task.status) && task.status !== "archived" && (
-            <Tooltip title="Retry / Resume">
-              <Button
-                size="small"
-                icon={<RedoOutlined />}
-                onClick={() => void handleRetryTask(task.taskId)}
-                data-testid={`manager-task-retry-${task.taskId}`}
-              />
-            </Tooltip>
-          )}
-          <Popconfirm
-            title="Delete this worker task and its history?"
-            onConfirm={() => void handleDeleteTask(task)}
-          >
-            <Button
-              size="small"
-              danger
-              icon={<DeleteOutlined />}
-              data-testid={`manager-task-delete-${task.taskId}`}
-            />
-          </Popconfirm>
-        </Space>
-      ),
-    },
+  const statuses: ManagerTaskStatus[] = [
+    "running",
+    "queued",
+    "needs_input",
+    "completed",
+    "failed",
+    "stopped",
+    "archived",
   ];
-
+  const statusLabel = (status: ManagerTaskStatus) =>
+    t(`imGateway.manager.status.${status}`);
   const remoteDevices = devices.filter((d) => !d.isLocal);
 
   return (
     <div
       data-testid="agent-manager-panel"
-      style={{
-        display: "flex",
-        flexDirection: "column",
-        gap: 16,
-        padding: "16px 24px 32px",
-      }}
+      className={styles.manager}
+      style={
+        {
+          "--manager-fill": token.colorFillQuaternary,
+          "--manager-line": token.colorBorderSecondary,
+          "--manager-text": token.colorText,
+          "--manager-secondary": token.colorTextSecondary,
+        } as CSSProperties
+      }
     >
-      {/* Isolated Provider Workspaces */}
-      <Card
-        size="small"
-        title={
-          <Space>
-            <FolderOpenOutlined />
-            <span>{t("imGateway.manager.workspacesTitle")}</span>
-          </Space>
-        }
-        extra={
-          <Space>
+      <Card size="small" className={styles.section}>
+        <div className={styles.toolbar}>
+          <Title level={5}>
+            <FolderOpenOutlined /> {t("imGateway.manager.workspacesTitle")}
+          </Title>
+          <div className={styles.actions}>
             <Button
               size="small"
               icon={<LinkOutlined />}
@@ -574,50 +439,41 @@ export default function AgentManagerPanel() {
             >
               {t("imGateway.manager.spawnWorker")}
             </Button>
-            <Button
-              size="small"
-              icon={<ReloadOutlined />}
-              loading={loading}
-              onClick={() => void loadAll()}
-            >
-              {t("imGateway.manager.refresh")}
-            </Button>
-          </Space>
-        }
-      >
+            <Tooltip title={t("imGateway.manager.refresh")}>
+              <Button
+                size="small"
+                aria-label={t("imGateway.manager.refresh")}
+                icon={<ReloadOutlined />}
+                loading={loading}
+                onClick={() => void loadAll()}
+              />
+            </Tooltip>
+          </div>
+        </div>
         {workspaces.length === 0 ? (
           <Empty
             image={Empty.PRESENTED_IMAGE_SIMPLE}
             description={t("imGateway.manager.workspacesEmpty")}
           />
         ) : (
-          <div
-            style={{
-              display: "grid",
-              gridTemplateColumns: "repeat(auto-fill, minmax(320px, 1fr))",
-              gap: 12,
-            }}
-          >
+          <div className={styles.workspaces}>
             {workspaces.map((ws) => (
-              <Card
+              <div
                 key={ws.providerId}
-                size="small"
+                className={styles.workspace}
                 data-testid={`manager-workspace-card-${ws.providerId}`}
-                style={{ borderColor: token.colorBorderSecondary }}
-                title={
-                  <Space size={6}>
-                    <Text strong>{ws.displayName || ws.providerId}</Text>
-                    <Tag color={ws.mode === "manager" ? "cyan" : "default"}>
-                      {ws.mode === "manager"
-                        ? t("imGateway.mode.manager")
-                        : t("imGateway.mode.direct")}
-                    </Tag>
-                  </Space>
-                }
-                extra={
+              >
+                <div className={styles.heading}>
+                  <strong
+                    className={styles.clip}
+                    title={ws.displayName || ws.providerId}
+                  >
+                    {ws.displayName || ws.providerId}
+                  </strong>
                   <Tooltip title={t("imGateway.mode.hint")}>
                     <Switch
                       size="small"
+                      aria-label={ws.providerId}
                       checked={ws.mode === "manager"}
                       loading={switchingModeId === ws.providerId}
                       checkedChildren="Manager"
@@ -631,112 +487,98 @@ export default function AgentManagerPanel() {
                       }
                     />
                   </Tooltip>
-                }
+                </div>
+                <div className={styles.metadata}>
+                  {ws.displayName && ws.displayName !== ws.providerId && (
+                    <span className={styles.clip} title={ws.providerId}>
+                      {ws.providerId}
+                    </span>
+                  )}
+                  <span>
+                    {t("imGateway.manager.activeCount", {
+                      count: ws.activeTaskCount,
+                      max: ws.maxConcurrency,
+                    })}
+                  </span>
+                  <span>
+                    {t("imGateway.manager.totalCount", {
+                      count: ws.totalTaskCount,
+                    })}
+                  </span>
+                  {ws.showWorkerProgressCard && (
+                    <span>{t("imGateway.manager.progressCardBadge")}</span>
+                  )}
+                </div>
+                <code className={styles.path} title={ws.workspacePath}>
+                  <bdi>{ws.workspacePath}</bdi>
+                </code>
+              </div>
+            ))}
+          </div>
+        )}
+        {devices.length > 0 && (
+          <div className={styles.devices}>
+            <Text type="secondary">{t("imGateway.manager.devicesTitle")}</Text>
+            {devices.map((device) => (
+              <span
+                key={device.id}
+                className={styles.device}
+                data-testid={`manager-device-tag-${device.id}`}
               >
-                <Space direction="vertical" size={6} style={{ width: "100%" }}>
-                  <div>
-                    <Text type="secondary" style={{ fontSize: 12 }}>
-                      Workspace:{" "}
-                    </Text>
-                    <Text code style={{ fontSize: 12 }}>
-                      {ws.workspacePath}
-                    </Text>
-                  </div>
-                  <Space wrap size={6}>
-                    <Tag color={ws.activeTaskCount > 0 ? "processing" : "default"}>
-                      {ws.activeTaskCount} / {ws.maxConcurrency} active
-                    </Tag>
-                    <Tag>{ws.totalTaskCount} tasks</Tag>
-                    {ws.showWorkerProgressCard && (
-                      <Tag color="blue">{t("imGateway.manager.progressCardBadge")}</Tag>
-                    )}
-                  </Space>
-                </Space>
-              </Card>
+                {device.isLocal ? <DesktopOutlined /> : <CloudServerOutlined />}
+                <span className={styles.clip} title={device.deviceName}>
+                  {device.deviceName}
+                </span>
+                <Text type="secondary">
+                  {device.platform} ·{" "}
+                  {device.isLocal
+                    ? t("imGateway.manager.localDevice")
+                    : device.expired
+                      ? t("imGateway.manager.expired")
+                      : t("imGateway.manager.paired")}
+                </Text>
+              </span>
             ))}
           </div>
         )}
       </Card>
-
-      {/* Devices Strip */}
-      <Card
-        size="small"
-        title={
-          <Space>
-            <DesktopOutlined />
-            <span>{t("imGateway.manager.devicesTitle")}</span>
-          </Space>
-        }
-      >
-        <Space wrap size={[8, 8]}>
-          {devices.map((device) => (
-            <Tag
-              key={device.id}
-              color={
-                device.isLocal ? "green" : device.expired ? "red" : "geekblue"
-              }
-              icon={
-                device.isLocal ? <DesktopOutlined /> : <CloudServerOutlined />
-              }
-              data-testid={`manager-device-tag-${device.id}`}
-            >
-              {device.deviceName} ({device.platform}
-              {device.isLocal
-                ? " · local"
-                : device.expired
-                  ? " · expired"
-                  : " · paired"}
-              )
-            </Tag>
-          ))}
-        </Space>
-      </Card>
-
-      {/* Managed Workers Table */}
-      <Card
-        size="small"
-        title={
-          <Space>
-            <Title level={5} style={{ margin: 0 }}>
-              {t("imGateway.manager.workersTitle")}
-            </Title>
+      <Card size="small" className={styles.section}>
+        <div className={styles.toolbar}>
+          <div className={styles.heading}>
+            <Title level={5}>{t("imGateway.manager.workersTitle")}</Title>
             <Badge
               count={tasks.filter((item) => isActiveStatus(item.status)).length}
               showZero
               color={token.colorPrimary}
             />
-          </Space>
-        }
-        extra={
-          <Space wrap>
+          </div>
+          <div className={styles.filters}>
             <Select
               allowClear
               size="small"
-              style={{ width: 160 }}
+              aria-label={t("imGateway.manager.colProvider")}
               placeholder={t("imGateway.manager.allProviders")}
               value={providerFilter}
               onChange={setProviderFilter}
               options={workspaces.map((ws) => ({
-                label: ws.displayName || ws.providerId,
+                label:
+                  ws.displayName && ws.displayName !== ws.providerId
+                    ? `${ws.displayName} (${ws.providerId})`
+                    : ws.providerId,
                 value: ws.providerId,
               }))}
             />
             <Select
               allowClear
               size="small"
-              style={{ width: 140 }}
+              aria-label={t("imGateway.manager.colStatus")}
               placeholder={t("imGateway.manager.allStatuses")}
               value={statusFilter}
               onChange={setStatusFilter}
-              options={[
-                "running",
-                "queued",
-                "needs_input",
-                "completed",
-                "failed",
-                "stopped",
-                "archived",
-              ].map((st) => ({ label: st, value: st }))}
+              options={statuses.map((st) => ({
+                label: statusLabel(st),
+                value: st,
+              }))}
             />
             <Checkbox
               checked={includeArchived}
@@ -750,19 +592,149 @@ export default function AgentManagerPanel() {
               onClick={() => void handleArchiveFinished()}
               data-testid="manager-archive-finished-btn"
             >
-              Archive Finished
+              {t("imGateway.manager.archiveFinished")}
             </Button>
-          </Space>
-        }
-      >
-        <Table
-          rowKey="taskId"
-          size="small"
+          </div>
+        </div>
+        <ManagerList
+          testId="manager-workers-table"
+          items={tasks}
           loading={loading}
-          dataSource={tasks}
-          columns={columns}
-          pagination={{ pageSize: 15 }}
-          data-testid="manager-workers-table"
+          pageSize={15}
+          rowKey={(task) => task.taskId}
+          key={JSON.stringify([providerFilter, statusFilter, includeArchived])}
+          empty={t("imGateway.manager.noWorkers")}
+          render={(task) => (
+            <>
+              <div className={styles.content}>
+                <div className={styles.heading}>
+                  <Tag color={statusColor(task.status)}>
+                    {statusLabel(task.status)}
+                  </Tag>
+                  <strong className={styles.clip} title={task.name}>
+                    {task.name || task.taskId}
+                  </strong>
+                </div>
+                {task.lastEventSummary && (
+                  <div className={styles.summary} title={task.lastEventSummary}>
+                    {task.lastEventSummary}
+                  </div>
+                )}
+                <div className={styles.metadata}>
+                  <code className={styles.clip} title={task.taskId}>
+                    {task.taskId}
+                  </code>
+                  <span className={styles.clip} title={task.providerId}>
+                    {task.providerId}
+                  </span>
+                  <span className={styles.clip} title={task.runnerId}>
+                    {task.runnerId}
+                  </span>
+                  {task.role === "adopted" && (
+                    <span>{t("imGateway.manager.adopted")}</span>
+                  )}
+                  {task.progressCardMessageId && (
+                    <span>{t("imGateway.manager.progressCardBadge")}</span>
+                  )}
+                </div>
+              </div>
+              <div className={styles.context}>
+                <div className={styles.iconLine}>
+                  <FolderOpenOutlined />
+                  <span title={task.workDir} className={styles.path}>
+                    <bdi>{task.workDir}</bdi>
+                  </span>
+                </div>
+                {task.worktreeBranch && (
+                  <div className={styles.iconLine}>
+                    <BranchesOutlined />
+                    <span className={styles.clip} title={task.worktreeBranch}>
+                      {task.worktreeBranch}
+                    </span>
+                  </div>
+                )}
+                {task.deviceName && (
+                  <div className={styles.iconLine}>
+                    <CloudServerOutlined />
+                    <span className={styles.clip} title={task.deviceName}>
+                      {task.deviceName}
+                    </span>
+                  </div>
+                )}
+              </div>
+              <div className={styles.actions}>
+                <Button
+                  size="small"
+                  icon={<EyeOutlined />}
+                  onClick={() => void openTaskDrawer(task)}
+                  data-testid={`manager-task-inspect-${task.taskId}`}
+                >
+                  {t("imGateway.manager.actionLogs")}
+                </Button>
+                {isActiveStatus(task.status) ? (
+                  <Button
+                    size="small"
+                    danger
+                    icon={<StopOutlined />}
+                    onClick={() => void handleStopTask(task.taskId)}
+                    data-testid={`manager-task-stop-${task.taskId}`}
+                  >
+                    {t("imGateway.manager.actionStop")}
+                  </Button>
+                ) : task.status !== "archived" ? (
+                  task.worktreePath ? (
+                    <Popconfirm
+                      title={t("imGateway.manager.actionArchiveCleanup")}
+                      onConfirm={() =>
+                        void handleArchiveTask(task.taskId, true)
+                      }
+                    >
+                      <Button
+                        size="small"
+                        icon={<InboxOutlined />}
+                        data-testid={`manager-task-archive-${task.taskId}`}
+                      >
+                        {t("imGateway.manager.actionArchive")}
+                      </Button>
+                    </Popconfirm>
+                  ) : (
+                    <Button
+                      size="small"
+                      icon={<InboxOutlined />}
+                      onClick={() => void handleArchiveTask(task.taskId, false)}
+                      data-testid={`manager-task-archive-${task.taskId}`}
+                    >
+                      {t("imGateway.manager.actionArchive")}
+                    </Button>
+                  )
+                ) : null}
+                {!isActiveStatus(task.status) && task.status !== "archived" && (
+                  <Tooltip title={t("imGateway.manager.retry")}>
+                    <Button
+                      size="small"
+                      aria-label={t("imGateway.manager.retry")}
+                      icon={<RedoOutlined />}
+                      onClick={() => void handleRetryTask(task.taskId)}
+                      data-testid={`manager-task-retry-${task.taskId}`}
+                    />
+                  </Tooltip>
+                )}
+                <Popconfirm
+                  title={t("imGateway.manager.deleteConfirm")}
+                  onConfirm={() => void handleDeleteTask(task)}
+                >
+                  <Button
+                    size="small"
+                    danger
+                    type="text"
+                    aria-label={t("common.delete")}
+                    icon={<DeleteOutlined />}
+                    data-testid={`manager-task-delete-${task.taskId}`}
+                  />
+                </Popconfirm>
+              </div>
+            </>
+          )}
         />
       </Card>
 
@@ -939,10 +911,10 @@ export default function AgentManagerPanel() {
       >
         {selectedTask && (
           <Space direction="vertical" size={16} style={{ width: "100%" }}>
-            <Descriptions size="small" column={1} bordered>
+            <Descriptions size="small" column={1} bordered className={styles.descriptions}>
               <Descriptions.Item label="Status">
                 <Tag color={statusColor(selectedTask.status)}>
-                  {selectedTask.status}
+                  {statusLabel(selectedTask.status)}
                 </Tag>
               </Descriptions.Item>
               <Descriptions.Item label="Provider">

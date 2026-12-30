@@ -2635,6 +2635,8 @@ test("Settings IM Provider instructions 使用大窗口编辑后保存覆盖值"
 test("AI Channels 按 URL 选择独立面板并保留首页与历史导航", async ({
   page,
 }) => {
+  // A USB device discovery prompt can cover the navigation links on macOS.
+  await page.routeWebSocket("**/_bifrost/api/push**", () => {});
   await page.route("**/_bifrost/api/im-gateway/agent", async (route) => {
     await route.fulfill({
       status: 200,

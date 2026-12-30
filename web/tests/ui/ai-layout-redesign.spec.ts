@@ -128,6 +128,8 @@ async function routeAiHubApis(page: Page, requestedPaths: string[]) {
 }
 
 test.beforeEach(async ({ page }) => {
+  // Device discovery can open an unrelated certificate dialog over the page.
+  await page.routeWebSocket("**/_bifrost/api/push**", () => {});
   await routeAiHubApis(page, []);
 });
 
@@ -167,6 +169,7 @@ test("module details use dedicated routes and always return to AI home", async (
   for (const [card, path, title] of [
     ["ai-module-card-channels", "channels", "IM Channels"],
     ["ai-module-card-agents", "agents", "Agent Configuration"],
+    ["ai-module-card-manager", "manager", "Agent Manager"],
     ["ai-module-card-runs", "runs", "Agent Runs"],
   ]) {
     await openPage(page, "ai");
@@ -238,10 +241,120 @@ test("module details use dedicated routes and always return to AI home", async (
         );
       expect(sectionOrder).toEqual(["runners", "general"]);
     }
-    await page.getByTestId("ai-home-link").click();
+    const crumb = page.getByTestId("toolbox-breadcrumb");
+    await expect(crumb).toHaveCount(1);
+    await expect(crumb.getByTestId("toolbox-breadcrumb-current")).toHaveText(
+      title,
+    );
+    await expect(
+      page.getByTestId("ai-detail-page").locator('a[href="/_bifrost/ai"]'),
+    ).toHaveCount(1);
+    await expect(page.getByTestId("ai-detail-body")).toHaveCSS(
+      "overflow-y",
+      "auto",
+    );
+    await crumb.getByTestId("ai-home-link").click();
     await expect(page).toHaveURL(/\/_bifrost\/ai$/);
     await expect(page.getByTestId("ai-module-hub")).toBeVisible();
   }
+});
+
+test("IM channels scroll to the last provider while the toolbox stays visible", async ({
+  page,
+}) => {
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({ width, height: 540 });
+    await openPage(page, "ai/channels");
+    const last = page.getByTestId("settings-im-provider-card-feishu-backup");
+    await expect(last).toBeVisible();
+    const body = page.getByTestId("ai-detail-body");
+    await body.hover();
+    await page.mouse.wheel(0, 3000);
+    await expect
+      .poll(() => body.evaluate((el) => el.scrollTop))
+      .toBeGreaterThan(0);
+    // A Feishu card is taller than the viewport. Check its bottom, then
+    // scroll its actions back into view without relying on click auto-scroll.
+    await expect
+      .poll(() =>
+        body.evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop),
+      )
+      .toBeLessThanOrEqual(1);
+    const remove = last.getByTestId(
+      "settings-im-provider-delete-feishu-backup",
+    );
+    await remove.scrollIntoViewIfNeeded();
+    await expect(remove).toBeInViewport();
+    await expect(page.getByTestId("toolbox-back-link")).toBeInViewport();
+    await page.getByTestId("toolbox-back-link").click();
+    await expect(page).toHaveURL(/\/_bifrost\/toolbox$/);
+  }
+});
+
+test("a failed QR request leaves one saved connection and deletion targets its exact ID", async ({
+  page,
+}) => {
+  const id = "微信 + %41?#";
+  const name = "Same name";
+  let creates = 0;
+  let starts = 0;
+  const providers = [
+    {
+      id: "existing",
+      display_name: name,
+      provider_type: "weixin",
+      enabled: true,
+      secret_configured: true,
+    },
+  ];
+  const endpoint = "/_bifrost/api/im-gateway/providers";
+  const savedPath = endpoint + "/" + encodeURIComponent(id);
+  await page.route("**/_bifrost/api/im-gateway/providers**", async (route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    if (path === endpoint) {
+      if (request.method() === "POST") {
+        creates++;
+        providers.push(request.postDataJSON());
+        return route.fulfill({ json: { success: true } });
+      }
+      return route.fulfill({ json: providers });
+    }
+    if (path === savedPath + "/weixin-login/start") {
+      starts++;
+      return route.fulfill({ status: 502, json: { error: "QR unavailable" } });
+    }
+    if (path === savedPath) {
+      if (request.method() === "DELETE") {
+        providers.splice(1, 1);
+        return route.fulfill({ json: { success: true } });
+      }
+      return route.fulfill({ json: providers[1] });
+    }
+    return route.fallback();
+  });
+  await openPage(page, "ai/channels");
+  await page.getByRole("button", { name: "Add Provider" }).click();
+  await page.getByRole("button", { name: "Next" }).click();
+  await page.getByLabel("Provider ID").fill(id);
+  await page.getByLabel("Display Name").fill(name);
+  await page.getByRole("button", { name: "Create and Show QR" }).click();
+  const saved = page.getByTestId("settings-im-provider-card-" + id);
+  await expect(saved).toContainText(id);
+  await expect(saved).toContainText(name);
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await page.getByTestId("settings-im-provider-weixin-login-" + id).click();
+  await expect.poll(() => starts).toBe(2);
+  await page.getByTestId("settings-im-provider-delete-" + id).click();
+  const confirm = page.locator(".ant-popconfirm");
+  await expect(confirm).toContainText(id);
+  await confirm.locator("button.ant-btn-primary").click();
+  await expect(saved).toHaveCount(0);
+  await expect(
+    page.getByTestId("settings-im-provider-card-existing"),
+  ).toContainText(name);
+  expect(creates).toBe(1);
+  expect(starts).toBe(2);
 });
 
 test("run records are newest-first summaries without drilldown or detail requests", async ({
@@ -376,4 +489,119 @@ test("legacy chat and detail links resolve to the summary-only run list", async 
   await expect(page).toHaveURL(/\/_bifrost\/ai\/runs\?q=legacy-secret-session/);
   await expect(page.getByTestId("agent-run-summaries")).toBeVisible();
   await expect(page.getByTestId("agent-chat-messages")).toHaveCount(0);
+});
+test("manager keeps long workers and schedules compact at desktop and phone widths", async ({
+  page,
+}) => {
+  const providerId = "feishu-project";
+  const longPath =
+    "/Users/test/work/" + "isolated-workspace/".repeat(15) + "bifrost";
+  const workers = Array.from({ length: 17 }, (_, index) => ({
+    taskId: "wt_" + index,
+    name: index === 0 ? "Review deployment status" : "Worker " + index,
+    providerId,
+    runnerId: "codex",
+    role: "worker",
+    status: index === 0 ? "running" : "completed",
+    workDir: longPath,
+    worktreeBranch: "feat/" + "task".repeat(40),
+    deviceName: "office-desktop",
+    lastEventSummary: "Processing a long message " + "x".repeat(600),
+  }));
+  let count = 1;
+  await page.route("**/_bifrost/api/im-gateway/manager/**", async (route) => {
+    const url = new URL(route.request().url());
+    const status = url.searchParams.get("status");
+    const data = {
+      workspaces: {
+        workspaces: [
+          {
+            providerId,
+            displayName: "Project",
+            workspacePath: longPath,
+            mode: "manager",
+            activeTaskCount: 1,
+            maxConcurrency: 4,
+            totalTaskCount: count,
+          },
+        ],
+      },
+      tasks: {
+        tasks: workers
+          .slice(0, count)
+          .filter((item) => !status || item.status === status),
+      },
+      devices: {
+        devices: [
+          {
+            id: "local",
+            deviceName: "Studio",
+            platform: "macOS",
+            isLocal: true,
+          },
+        ],
+      },
+      schedules: {
+        schedules: [
+          {
+            id: "sc_1",
+            name: "Check build results",
+            enabled: true,
+            trigger: { type: "cron", expr: "0 9 * * *", timezone: "UTC" },
+            message_channel: { provider_id: providerId },
+          },
+        ],
+      },
+      wt_0: { task: workers[0], events: [] },
+    };
+    const key = url.pathname.split("/").pop() as keyof typeof data;
+    await route.fulfill({ json: data[key] ?? {} });
+  });
+  const panel = page.getByTestId("agent-manager-panel");
+  const list = page.getByTestId("manager-workers-table");
+  const rows = list
+    .getByRole("listitem")
+    .filter({ has: page.locator('[data-testid^="manager-task-inspect-"]') });
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({ width, height: 850 });
+    await openPage(page, "ai/manager");
+    await expect(rows).toHaveCount(1);
+    await expect(page.getByTestId("manager-schedules-table")).toContainText(
+      "Check build results",
+    );
+    await expect(page.getByTestId("manager-task-stop-wt_0")).toBeVisible();
+    expect(await rows.first().evaluate((el) => el.clientHeight)).toBeLessThan(
+      width === 390 ? 290 : 150,
+    );
+    expect(
+      await panel.evaluate((el) => el.scrollWidth - el.clientWidth),
+    ).toBeLessThanOrEqual(1);
+    expect(
+      await rows.first().evaluate((el) => el.scrollWidth - el.clientWidth),
+    ).toBeLessThanOrEqual(1);
+  }
+  count = 17;
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.reload();
+  await expect(rows).toHaveCount(15);
+  await list.locator(".ant-pagination-item-2").click();
+  await expect(rows).toHaveCount(2);
+  const retry = page.getByTestId("manager-task-retry-wt_16");
+  const remove = page.getByTestId("manager-task-delete-wt_16");
+  await expect(retry).toBeInViewport();
+  await expect(remove).toBeInViewport();
+  expect((await remove.boundingBox())!.y).toBeCloseTo(
+    (await retry.boundingBox())!.y,
+    0,
+  );
+  await panel.getByRole("combobox", { name: "Status", exact: true }).click();
+  await page
+    .locator(".ant-select-dropdown")
+    .getByText("Running", { exact: true })
+    .click();
+  await expect(rows).toHaveCount(1);
+  await page.getByTestId("manager-task-inspect-wt_0").click();
+  await expect(page.getByRole("dialog")).toContainText(
+    "Review deployment status",
+  );
 });

@@ -29,7 +29,7 @@
 3. 确认详情页页头和内容区与首页卡片内容区同为 1120px 最大宽度，并水平居中对齐。
 4. 在 IM Channels 准备至少三个 Provider，确认桌面宽度下一排仅展示两个 Provider 卡片，第三张换到下一行；正文首个工具栏与页头分隔线之间保留 24px 顶部留白。
 5. 在 Agent Configuration 确认 Runners 位于顶部，其后仅保留 General；页面没有 `Enable Agent` 开关，也没有 Skills 管理区。
-6. 每页点击左上角“AI Home”。
+6. 每页点击顶部工具箱面包屑中的“Agent Manager & IM”，确认正文没有第二条返回导航。
 
 预期：每个模块都有独立 URL，返回操作均回到四卡首页且保留系统侧栏；IM Channels 宽屏最多两列，详情正文不紧贴页头。
 

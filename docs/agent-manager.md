@@ -108,7 +108,10 @@ bifrost agent spawn "拉取远端构建日志并分析失败原因" \
   --json
 
 # 查看任务列表、状态与执行日志
-bifrost agent list --provider feishu-main --json
+bifrost agent list --provider feishu-main --json                           # 默认 compact 精简视图
+bifrost agent list --provider feishu-main --status active --status-only --json
+bifrost agent list --provider feishu-main --runner codex --search feat --limit 10 --offset 0 --json
+bifrost agent list --provider feishu-main --full --json                    # 显式查看完整 prompt/summary
 bifrost agent status <task_id> --json
 bifrost agent logs <task_id> --json
 

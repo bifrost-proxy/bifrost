@@ -124,7 +124,7 @@ async fn association(
     }
 }
 
-async fn relay(
+pub(super) async fn relay(
     ctx: Arc<Inbound>,
     source: SocketAddr,
     dest: Destination,
@@ -133,12 +133,27 @@ async fn relay(
     tx: mpsc::Sender<(Vec<u8>, Vec<u8>)>,
 ) -> io::Result<()> {
     let (dst, mut route, meter) = dest.route(&ctx, source, "udp", "").await?;
+    ctx.exit.plane.udp_admitted.fetch_add(1, Relaxed);
+    let _active_udp = ctx.exit.plane.enter_udp();
+    let proto = route_protocol(&ctx.exit, &route);
+    let _proto_active = crate::metrics::ProtocolMetrics::enter_active(&ctx.exit.plane, proto);
     let (send, mut requests) = mpsc::channel::<Vec<u8>>(16);
     let (back, mut replies) = mpsc::channel(16);
     let gateway = if route.path.is_empty() {
         None
     } else {
-        Some(ctx.exit.plan.paths.client(&route).await?)
+        match ctx.exit.plan.paths.client(&route).await {
+            Ok(g) => Some(g),
+            Err(err) => {
+                ctx.exit
+                    .plan
+                    .paths
+                    .record_connect_failure(&route, err.kind() == io::ErrorKind::TimedOut);
+                ctx.exit.plane.relay_errors.fetch_add(1, Relaxed);
+                ctx.exit.plane.protocols.record_error(proto);
+                return Err(err);
+            }
+        }
     };
     let worker = async {
         if let Some(g) = gateway {
@@ -171,7 +186,7 @@ async fn relay(
     tokio::pin!(worker);
     loop {
         tokio::select! {
-            r=&mut worker=>return r,
+            r=&mut worker=>{record_local_outcome(&ctx.exit, &route, proto, r.is_ok()); return r;},
             _=route.interrupted()=>return Ok(()),
             _=tokio::time::sleep(Duration::from_secs(60))=>return Ok(()),
             Some(b)=rx.recv()=>{meter.count(b.len(),0);let _=send.try_send(b);}

@@ -775,11 +775,53 @@ pub(crate) fn find_stale_upstream_codex_host_pids(
             *pid != current_pid
                 && !bifrost_host_pids.contains(ppid)
                 && !cmd.contains("browser-host")
-                && (cmd.contains(target_full)
-                    || (!target_name.is_empty() && cmd.contains(target_name)))
+                && command_matches_upstream_host(cmd, target_full, target_name)
         })
         .map(|(pid, _, _)| pid)
         .collect()
+}
+
+fn command_matches_upstream_host(cmd: &str, target_full: &str, target_name: &str) -> bool {
+    if matches_token_boundary(cmd, target_full) {
+        return true;
+    }
+    if target_name.is_empty()
+        || matches!(
+            target_name.to_ascii_lowercase().as_str(),
+            "host" | "sh" | "bash" | "zsh" | "dash" | "env" | "node" | "python" | "python3"
+        )
+    {
+        return false;
+    }
+    let slash_suffix = format!("/{target_name}");
+    if let Some(pos) = cmd.find(&slash_suffix) {
+        let prefix = &cmd[..pos];
+        let after = &cmd[pos + slash_suffix.len()..];
+        let boundary_ok = after.is_empty() || after.starts_with(|c: char| c.is_ascii_whitespace());
+        if boundary_ok && !prefix.contains(" -") {
+            return true;
+        }
+    }
+    false
+}
+
+fn matches_token_boundary(haystack: &str, needle: &str) -> bool {
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let idx = start + rel;
+        let before_ok = idx == 0
+            || haystack[..idx]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_whitespace());
+        let after = &haystack[idx + needle.len()..];
+        let after_ok = after.is_empty() || after.starts_with(|c: char| c.is_ascii_whitespace());
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + needle.len();
+    }
+    false
 }
 
 /// Gracefully signals standalone upstream Codex native host processes so Chrome/Edge immediately

@@ -104,15 +104,25 @@ pub(super) async fn serve(
             stream,
             mut route,
             meter,
+            exit: up_exit,
+            protocol: up_proto,
+            _active_tcp,
+            _proto_active,
         } = up;
         let (a, mut b) = tokio::io::duplex(32768);
         let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(a))
             .await
             .map_err(io::Error::other)?;
         driver.lock().unwrap().spawn(async move {
+            let _keep_tcp = _active_tcp;
+            let _keep_proto = _proto_active;
             let mut server = meter.stream(stream);
             let transfer = tokio::io::copy_bidirectional(&mut b, &mut server);
-            tokio::select! {_=route.interrupted()=>{},_=async{tokio::join!(conn,transfer)}=>{}}
+            let ok = tokio::select! {
+                _ = route.interrupted() => false,
+                (_, res) = async { tokio::join!(conn, transfer) } => res.is_ok(),
+            };
+            record_local_outcome(&up_exit, &route, up_proto, ok);
         });
         let mut res = sender.send_request(req).await.map_err(io::Error::other)?;
         strip(res.headers_mut());

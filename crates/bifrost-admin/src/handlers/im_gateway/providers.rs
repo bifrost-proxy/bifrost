@@ -20,6 +20,15 @@ fn use_isolated_im_gateway_runtime() -> bool {
 // Providers
 // ---------------------------------------------------------------------------
 
+/// Decode only after splitting the route. Preserve literal percent escapes,
+/// spaces and encoded separators as part of the exact provider key.
+pub(super) fn decode_provider_id(segment: &str) -> Option<std::borrow::Cow<'_, str>> {
+    if segment.is_empty() || segment.contains('/') {
+        return None;
+    }
+    urlencoding::decode(segment).ok()
+}
+
 pub(super) async fn handle_providers(
     req: Request<Incoming>,
     service: &ImGatewayService,
@@ -27,7 +36,9 @@ pub(super) async fn handle_providers(
 ) -> Response<BoxBody> {
     let rest = rest.trim_end_matches('/');
 
-    if rest == "/resolve" {
+    if rest == "/resolve"
+        && (req.method() == Method::POST || service.provider_store.get("resolve").is_none())
+    {
         return handle_provider_resolve(req, service).await;
     }
     if rest == "/feishu-setup/start" {
@@ -91,81 +102,46 @@ pub(super) async fn handle_providers(
         };
     }
 
-    // Sub-paths: /:id, /:id/status, /:id/capabilities, /:id/policy, /:id/policy/bind-shell
-    if let Some(id_and_rest) = rest.strip_prefix('/') {
-        // Check for /:id/policy/bind-shell
-        if let Some(id) = extract_segment_before(id_and_rest, "/policy/bind-shell") {
-            return handle_provider_policy_bind_shell(req, service, id).await;
+    let Some(path) = rest.strip_prefix('/') else {
+        return error_response(StatusCode::NOT_FOUND, "Provider endpoint not found");
+    };
+    let (raw_id, action) = path.split_once('/').unwrap_or((path, ""));
+    let Some(id) = decode_provider_id(raw_id) else {
+        return error_response(StatusCode::BAD_REQUEST, "Invalid provider ID");
+    };
+    let id = id.as_ref();
+    match action {
+        "" => handle_provider_by_id(req, service, id).await,
+        "policy/bind-shell" => handle_provider_policy_bind_shell(req, service, id).await,
+        "policy" => handle_provider_policy(req, service, id).await,
+        "status" => handle_provider_status(&req, service, id).await,
+        "capabilities" => handle_provider_capabilities(&req, service, id),
+        "scopes" => super::chat_ops::handle_provider_scopes(&req, service, id).await,
+        "connect" => handle_provider_connect(req, service, id).await,
+        "disconnect" => handle_provider_disconnect(req, service, id).await,
+        "weixin-login/start" => handle_provider_weixin_login_start(req, service, id).await,
+        "weixin-login/status" => handle_provider_weixin_login_status(req, service, id).await,
+        "weixin-login/complete" => handle_provider_weixin_login_complete(req, service, id).await,
+        "messages" => handle_provider_messages(req, service, id).await,
+        "owner-grants" => {
+            owner_approval::handle_provider_owner_grants(req, service, id, None).await
         }
-        // Check for /:id/policy
-        if let Some(id) = extract_segment_before(id_and_rest, "/policy") {
-            return handle_provider_policy(req, service, id).await;
-        }
-        // Check for /:id/status
-        if let Some(id) = extract_segment_before(id_and_rest, "/status") {
-            return handle_provider_status(&req, service, id).await;
-        }
-        // Check for /:id/capabilities
-        if let Some(id) = extract_segment_before(id_and_rest, "/capabilities") {
-            return handle_provider_capabilities(&req, service, id);
-        }
-        // Check for /:id/scopes
-        if let Some(id) = extract_segment_before(id_and_rest, "/scopes") {
-            return super::chat_ops::handle_provider_scopes(&req, service, id).await;
-        }
-        // Check for /:id/connect
-        if let Some(id) = extract_segment_before(id_and_rest, "/connect") {
-            return handle_provider_connect(req, service, id).await;
-        }
-        // Check for /:id/disconnect
-        if let Some(id) = extract_segment_before(id_and_rest, "/disconnect") {
-            return handle_provider_disconnect(req, service, id).await;
-        }
-        // Check for /:id/weixin-login/start
-        if let Some(id) = extract_segment_before(id_and_rest, "/weixin-login/start") {
-            return handle_provider_weixin_login_start(req, service, id).await;
-        }
-        // Check for /:id/weixin-login/status
-        if let Some(id) = extract_segment_before(id_and_rest, "/weixin-login/status") {
-            return handle_provider_weixin_login_status(req, service, id).await;
-        }
-        // Check for /:id/weixin-login/complete
-        if let Some(id) = extract_segment_before(id_and_rest, "/weixin-login/complete") {
-            return handle_provider_weixin_login_complete(req, service, id).await;
-        }
-        // Check for /:id/owner-grants and /:id/owner-grants/:grant_id
-        if let Some((id, tail)) = id_and_rest.split_once("/owner-grants") {
-            if !id.is_empty() && !id.contains('/') {
-                let tail = tail.trim_end_matches('/');
-                if tail.is_empty() {
-                    return owner_approval::handle_provider_owner_grants(req, service, id, None)
-                        .await;
-                }
-                if let Some(grant_id) = tail.strip_prefix('/') {
-                    if !grant_id.is_empty() && !grant_id.contains('/') {
-                        return owner_approval::handle_provider_owner_grants(
-                            req,
-                            service,
-                            id,
-                            Some(grant_id),
-                        )
-                        .await;
-                    }
-                }
+        _ => {
+            if let Some(grant_id) = action
+                .strip_prefix("owner-grants/")
+                .filter(|g| !g.contains('/'))
+            {
+                return owner_approval::handle_provider_owner_grants(
+                    req,
+                    service,
+                    id,
+                    Some(grant_id),
+                )
+                .await;
             }
-        }
-        // Check for /:id/messages
-        if let Some(id) = extract_segment_before(id_and_rest, "/messages") {
-            return handle_provider_messages(req, service, id).await;
-        }
-        // /:id
-        let id = id_and_rest.split('/').next().unwrap_or(id_and_rest);
-        if !id.is_empty() && !id.contains('/') {
-            return handle_provider_by_id(req, service, id).await;
+            error_response(StatusCode::NOT_FOUND, "Provider endpoint not found")
         }
     }
-
-    error_response(StatusCode::NOT_FOUND, "Provider endpoint not found")
 }
 
 pub(super) async fn handle_provider_resolve(
