@@ -42,14 +42,15 @@ Trojan 的 UDP 数据报通过 TLS 分别写入帧头和载荷。客户端启用
 
 `scripts/vpn/load_check.py` 校验五种协议、档位、方向、字节数、传输错误、恢复、长稳探测和双设备短连接时延。标准虚拟机的容量档单请求上限为 9 秒，可用 `--tail-ms` 显式设置其他环境的预算。逐项报告失败，缺少一档也会失败。比较相同环境的多轮结果时保留原始 JSONL，单独检查吞吐、P99、最大值与丢包。需要特权网络命名空间，作为专用 VM 回归运行。
 
-## 5. 客户端多核管线、批量零拷贝与弱网/过载优先保障
+## 5. 客户端多核并发、L2 零拷贝批量收发与弱网/过载优先保障
 
-* **运行时并发**：`bifrost vpn connect` 与 `bifrost vpn manage` 使用受限多线程 Tokio 运行时（2–8 worker），短生命周期 CLI 查询继续使用单线程运行时。`internet::egress` 输出分片与私网/公网任务得以跨核并行。
-* **四阶段 WireGuard 批量管线**：`tunnel/pipeline.rs` 将 UDP 接收、BoringTun AEAD 与过滤、UDP 发送和 TUN 批量 I/O 拆分为并发阶段，通过有界批次通道（每批最多 64 包）与 `BufPool` 零拷贝缓冲区池连接（单池上限 512 个缓冲，超过 4096 字节的 GRO 合并缓冲不回池），每批仅采集一次时间戳。
-* **Linux 批量收发与卸载（自动降级）**：
-  * `tunnel/batch_udp.rs` 在 Linux 上使用 `recvmmsg`/`sendmmsg` 批量收发并自动探测 `UDP_GRO` 与 `UDP_SEGMENT`（单次 GSO 上限 16 段），内核或虚拟网卡返回不支持错误时自动降级到 `sendmmsg`/普通接收；macOS 与 Windows 通过非阻塞 `try_recv`/`try_send` 批量排空。
-  * `tunnel/tun_io.rs` 在 Linux 上按四级顺序探测 `offload(true)`（`IFF_VNET_HDR` TSO/GSO/GRO）与 `tx_queue_len(4096)`，不可用时逐级回退，并为写路径预留 16 字节 headroom 供 `send_multiple` 原地写入 `VirtioNetHdr`。
-* **过载与弱网优先通道**：
-  * WireGuard 发送侧仅将控制面、ICMP、DNS（UDP 53/853）、交互小包（<= 256 B）与新建 TCP SYN 放入高优队列，已建连 TCP 留在普通队列以严格保持单流顺序。
-  * 公网代理 UDP 将回复拆分为高优（DNS 与 <= 256 B 小包，256 槽）和普通（512 槽）两条通道并优先轮询高优回复；新建 UDP 关联时普通流量上限 896 任务 / 1792 流，为 DNS 与交互小包保留 128 任务 / 256 流的专属配额。
-* **六档弱网矩阵**：`scripts/vpn/wan_matrix.py` 在隔离 Linux 命名空间内运行 1ms/0%/1G、20ms/0.1%/500M、60ms/0.5%/200M、180ms/1%/100M、80ms/3%/50M、300ms/5%/10M（含抖动）与 2 秒断网恢复验证。
+* **运行时并发**：`bifrost vpn connect` 与 `bifrost vpn manage` 使用受限多线程 Tokio 运行时（2–8 worker），短生命周期 CLI 查询继续使用单线程运行时。`internet::egress` 输出分片、多 Peer 加密转发（`tunnel/peers.rs`，每 Peer 队列扩容至 1024 包）与公网/私网任务可跨核并行。
+* **L2 零拷贝固定 Slab 单循环引擎**：`tunnel/pipeline.rs` 为每个 WireGuard Peer 运行紧凑的单循环事件引擎，消除跨线程 `mpsc` 跳数与每包堆分配，复用 L2 缓存常驻固定 Slab（`32 × 2 KiB = 64 KiB`），合并每批时间戳与 `Plane` / `ProtocolMetrics` 指标记录，并采用公平 `tokio::select!` 避免高并发下载饿死出向 TCP ACK / SYN。
+* **平台原生批量 I/O 与自动降级**：
+  * **Linux UDP（`tunnel/batch_udp.rs`）**：通过栈上 `[libc::iovec; 32]` + `[libc::mmsghdr; 32]` 直接调用 `recvmmsg(2)` / `sendmmsg(2)` 零拷贝批量收发（每批最多 32 包），同时增大客户端 UDP `SO_SNDBUF` / `SO_RCVBUF` 至 4 MiB；非 Linux 平台通过 `recv` 优先 + 非阻塞 `try_recv`/`try_send` 批量排空。
+  * **Linux TUN（`tunnel/tun_io.rs`）**：优先配置 `tx_queue_len(4096)`（内核拒绝时自动回退默认队列长度），在不引入 `tun-rs::offload(true)` 用户态软件 TCP 校验和开销的前提下，将 4096 并发下的 `tun0` TX 丢包压降至 0。
+  * **Windows Wintun（`tunnel/tun_io.rs`）**：首包读取采用取消安全的 `AsyncDevice::poll_recv` 复用单个后台 `RecvTask`，消除 `AsyncDevice::recv()` 在 `tokio::select!` 被取消时反复创建内核事件并在 `CancelWaitGuard::drop` 中阻塞 `WaitForSingleObject(10ms)` 的延迟与吞吐回退。
+* **过载与弱网优先调度**：
+  * WireGuard 批内优先级排序：出向将 ICMP、DNS（UDP 53/853）、交互小包（<= 256 B）与新建 TCP SYN 排在批内前部，已建连 TCP 严格保序；入向将 ICMP、UDP/DNS 与 TCP SYN/FIN/RST 优先写入 TUN。
+  * 公网代理 UDP：将回复拆分为高优（DNS 与 <= 256 B 小包，256 槽）和普通（512 槽）两条通道并优先轮询高优回复；新建 UDP 关联时普通流量上限 896 任务 / 1792 流，为 DNS 与交互小包保留 128 任务 / 256 流的专属配额。
+* **六档弱网矩阵与三端真机验证**：`scripts/vpn/wan_matrix.py` 在隔离 Linux 命名空间内运行 1ms/0%/1G、20ms/0.1%/500M、60ms/0.5%/200M、180ms/1%/100M、80ms/3%/50M、300ms/5%/10M（含抖动）与 2 秒断网恢复验证，并在 Mac mini 三台 UTM 虚拟机（Ubuntu 24.04 ARM64、Windows 11 ARM64 Wintun、macOS 25.6 ARM64）完成真实前后对照、长稳压测与跨平台验证。
