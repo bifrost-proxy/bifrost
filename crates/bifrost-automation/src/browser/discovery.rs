@@ -499,6 +499,17 @@ pub(crate) fn discover_devtools_active_ports_in(
 /// share its Unix socket; Chrome's built-in `chrome://inspect/#remote-debugging`
 /// (`DevToolsActivePort`) provides a zero-plugin, standard CDP alternative.
 pub fn detect_codex_extension_host() -> bool {
+    if let Some(override_dir) = std::env::var_os("BIFROST_NATIVE_MESSAGING_DIR_OVERRIDE")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        return override_dir
+            .join(format!(
+                "{}.json",
+                crate::browser::extension::CODEX_NATIVE_HOST_NAME
+            ))
+            .is_file();
+    }
     let dirs = candidate_user_data_dirs();
     detect_codex_extension_host_in_with_registry(
         &dirs,

@@ -226,6 +226,9 @@ pub struct BrowserUseConfig {
     pub headless: bool,
     /// Maximum control actions allowed per 60-second sliding window (0 = unlimited).
     pub max_actions_per_minute: u32,
+    /// Automatically enable transparent Codex Chrome/Edge extension compatibility
+    /// when the browser is disconnected and the Codex extension is detected locally.
+    pub auto_enable_codex_compat: bool,
 }
 
 impl Default for BrowserUseConfig {
@@ -242,6 +245,7 @@ impl Default for BrowserUseConfig {
             download_dir: None,
             headless: false,
             max_actions_per_minute: 120,
+            auto_enable_codex_compat: true,
         }
     }
 }

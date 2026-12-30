@@ -132,7 +132,10 @@ impl StructuredAutomationError {
             | "JS_EVAL_ERROR" => 422,
             "RATE_LIMITED" => 429,
             "UNSUPPORTED_PLATFORM" | "UNSUPPORTED_IN_BRIDGE_MODE" => 501,
-            "CDP_TRANSPORT_ERROR" | "BRIDGE_DISCONNECTED" | "TARGET_CRASHED" => 502,
+            "CDP_TRANSPORT_ERROR"
+            | "BRIDGE_DISCONNECTED"
+            | "BROWSER_NOT_CONNECTED"
+            | "TARGET_CRASHED" => 502,
             _ => match self.kind.as_str() {
                 "invalid_argument" => 400,
                 "permission_denied" | "policy_denied" | "screen_locked" => 403,
@@ -659,7 +662,7 @@ fn classify_browser_cdp_message(msg: String, lower: &str) -> StructuredAutomatio
             true,
             msg,
             Some(
-                "Run `bifrost browser status` to inspect connectivity, `bifrost browser launch --isolated-profile` for Direct CDP, or reload the browser extension."
+                "Run `bifrost browser status` to auto-recover or inspect recovery steps: install Bifrost extension (`bifrost remote setup --install-extension` + load unpacked in chrome://extensions or edge://extensions), install ChatGPT/Codex extension (`codex_compat`), or fall back to `bifrost browser launch` / `--remote-debugging-port=9222`."
                     .to_string(),
             ),
             None,

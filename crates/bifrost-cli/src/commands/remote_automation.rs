@@ -1397,7 +1397,11 @@ pub fn format_doctor_report(report: &bifrost_automation::AutomationStatusReport)
         }
     }
     if !report.browser.connected {
-        lines.push(format!("    Guidance: {}", report.browser.setup_guidance));
+        lines.extend(
+            bifrost_automation::browser::recovery::format_disconnected_doctor_lines(
+                &report.browser,
+            ),
+        );
     }
     lines.push(format!(
         "    Installed Chromium Browsers: {}",

@@ -192,6 +192,26 @@ pub(crate) fn build_compact_browser_status(
     if !report.connected {
         obj.insert("setup_guidance".to_string(), json!(report.setup_guidance));
         obj.insert(
+            "codex_extension_detected".to_string(),
+            json!(report.codex_extension_detected),
+        );
+        obj.insert(
+            "codex_compat_enabled".to_string(),
+            json!(report.extension.codex_compat_enabled),
+        );
+        if let Some(ref ar) = report.auto_recovery {
+            obj.insert("auto_recovery".to_string(), json!(ar));
+        }
+        if !report.recommended_actions.is_empty() {
+            obj.insert(
+                "recommended_actions".to_string(),
+                json!(report.recommended_actions),
+            );
+        }
+        if !report.next_steps.is_empty() {
+            obj.insert("next_steps".to_string(), json!(report.next_steps));
+        }
+        obj.insert(
             "installed_browsers".to_string(),
             json!(report
                 .installed_browsers
@@ -199,6 +219,10 @@ pub(crate) fn build_compact_browser_status(
                 .map(|b| b.name.as_str())
                 .collect::<Vec<_>>()),
         );
+    } else if let Some(ref ar) = report.auto_recovery {
+        if ar.attempted {
+            obj.insert("auto_recovery".to_string(), json!(ar));
+        }
     }
     if report.extension.bridge_connected {
         obj.insert(

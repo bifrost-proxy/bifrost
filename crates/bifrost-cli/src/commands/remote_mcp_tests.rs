@@ -1995,3 +1995,86 @@ fn lean_mcp_schema_has_complete_descriptions_and_extended_remote_actions() {
     assert!(bstatus_desc.contains("setup_guidance"));
     assert!(bstatus_desc.contains("screen is locked"));
 }
+
+#[tokio::test]
+async fn mcp_list_devices_browser_status_and_error_guidance_surface_dual_plugin_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = bifrost_automation::config::AutomationConfig::default();
+    cfg.browser_use.managed_cdp_port = 1; // guaranteed unreachable loopback port
+    cfg.browser_use.auto_enable_codex_compat = false;
+    cfg.save(dir.path()).unwrap();
+
+    let executor = LocalMcpExecutor(AutomationManager::new(dir.path().to_path_buf(), None));
+
+    // list_devices exposes structured recommended_actions & next_steps when browser is disconnected.
+    let list_resp = handle_mcp_request_with_mode(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "tools/call",
+            "params": { "name": "list_devices", "arguments": { "probe_remote": false } }
+        }),
+        &executor,
+        None,
+        "repl",
+    )
+    .await
+    .unwrap();
+    assert_eq!(list_resp["result"]["isError"], false);
+    let list_val: Value =
+        serde_json::from_str(list_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(list_val["local"]["browser_connected"], false);
+    assert!(list_val["local"]["recommended_actions"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty()));
+    assert!(list_val["local"]["next_steps"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty()));
+
+    // browser_status returns structured dual-plugin recovery guidance.
+    let bs_resp = handle_mcp_request_with_mode(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 102,
+            "method": "tools/call",
+            "params": { "name": "browser_status", "arguments": {} }
+        }),
+        &executor,
+        None,
+        "repl",
+    )
+    .await
+    .unwrap();
+    assert_eq!(bs_resp["result"]["isError"], false);
+    let bs_val: Value =
+        serde_json::from_str(bs_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(bs_val["connected"], false);
+    assert!(bs_val["recommended_actions"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty()));
+    assert!(bs_val["next_steps"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty()));
+
+    // enrich_mcp_error_guidance fallback mentions both plugin options and direct CDP fallback.
+    let legacy = enrich_mcp_error_guidance(
+        "browser_tabs",
+        "extension bridge unreachable (127.0.0.1:9)".to_string(),
+    );
+    assert!(legacy.contains("bifrost remote setup --install-extension"));
+    assert!(legacy.contains("bifrost remote setup --enable-codex-compat"));
+    assert!(legacy.contains("bifrost browser launch"));
+    assert!(legacy.contains("--remote-debugging-port=9222"));
+
+    // tools/list browser_status description documents auto-recovery and structured guidance.
+    let tools = mcp_tools_schema_for_mode("repl");
+    let bs_schema = tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "browser_status")
+        .unwrap();
+    let desc = bs_schema["description"].as_str().unwrap();
+    assert!(desc.contains("recommended_actions"));
+    assert!(desc.contains("next_steps"));
+}

@@ -277,6 +277,12 @@ impl AutomationManager {
             )?;
             let restarted_upstream_pids =
                 browser::extension::restart_stale_upstream_codex_hosts(&self.data_dir);
+            browser::recovery::clear_auto_connect_state(&self.data_dir);
+            let mut cfg = self.reload_config();
+            if !cfg.browser_use.auto_enable_codex_compat {
+                cfg.browser_use.auto_enable_codex_compat = true;
+                let _ = self.update_config(cfg);
+            }
             Ok(serde_json::json!({
                 "enabled": true,
                 "registered_manifests": manifests
@@ -288,6 +294,12 @@ impl AutomationManager {
         } else {
             let restored =
                 browser::extension::restore_codex_native_host_in(&self.data_dir, &host_dirs)?;
+            browser::recovery::clear_auto_connect_state(&self.data_dir);
+            let mut cfg = self.reload_config();
+            if cfg.browser_use.auto_enable_codex_compat {
+                cfg.browser_use.auto_enable_codex_compat = false;
+                let _ = self.update_config(cfg);
+            }
             Ok(serde_json::json!({
                 "enabled": false,
                 "restored_count": restored,

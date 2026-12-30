@@ -15,9 +15,9 @@ use tokio::sync::oneshot;
 #[path = "remote_mcp_payload.rs"]
 mod payload;
 
-pub use payload::MAX_MCP_TEXT_BYTES;
 #[cfg(test)]
 pub(crate) use payload::{enforce_mcp_image_budget_with_cap, MAX_MCP_INLINE_IMAGE_BYTES};
+pub use payload::{enrich_mcp_error_guidance, MAX_MCP_TEXT_BYTES};
 pub(crate) use payload::{format_mcp_tool_content_with_pdf, truncate_mcp_text_block};
 
 use crate::commands::remote::{
@@ -122,7 +122,7 @@ pub struct LocalMcpExecutor(pub AutomationManager);
 impl LocalMcpExecutor {
     async fn local_device_summary(&self) -> Value {
         let report = self.0.status_report().await;
-        json!({
+        let mut summary = json!({
             "id": "local",
             "platform": report.permissions.platform,
             "carrier": report.permissions.carrier.display_name,
@@ -136,7 +136,20 @@ impl LocalMcpExecutor {
                 "browser_use": if report.browser.connected { "control" } else { "disconnected" },
             },
             "setup_guidance": report.browser.setup_guidance,
-        })
+        });
+        if let Some(obj) = summary.as_object_mut() {
+            if let Some(ref ar) = report.browser.auto_recovery {
+                obj.insert("auto_recovery".to_string(), json!(ar));
+            }
+            if !report.browser.connected && !report.browser.recommended_actions.is_empty() {
+                obj.insert(
+                    "recommended_actions".to_string(),
+                    json!(report.browser.recommended_actions),
+                );
+                obj.insert("next_steps".to_string(), json!(report.browser.next_steps));
+            }
+        }
+        summary
     }
 }
 
@@ -1063,7 +1076,7 @@ fn browser_mcp_tools_schema() -> Vec<Value> {
     const CONSOLE_LEVEL: &[&str] = &["error", "warn", "info", "log", "debug"];
 
     build_tool_schemas(&[
-        ("browser_status", "Check Bifrost Browser Use connectivity (extension bridge or CDP, works even when the screen is locked), installed Chromium browsers, and open tab count. When disconnected, follow `setup_guidance` to enable or reconnect the bridge.", &[], &[("verbose", "boolean")], &[]),
+        ("browser_status", "Check Bifrost Browser Use connectivity (extension bridge, automatic Codex compat recovery, or CDP; works even when the screen is locked), installed Chromium browsers, and open tab count. When disconnected, follow `setup_guidance`, `recommended_actions`, and `next_steps` to recover or guide the user.", &[], &[("verbose", "boolean")], &[]),
         ("browser_launch", "Attach to the user's already-open browser or launch using the user's default profile. Pass isolated_profile=true (or profile_dir) only when explicitly requesting a clean isolated profile.", &[], &[("url", "string"), ("proxy_port", "integer"), ("isolated_profile", "boolean"), ("profile_dir", "string"), ("profile_directory", "string")], &[]),
         ("browser_tabs", "List open browser page tabs, optionally filtered to tabs claimed by the current session.", &[], &[("claimed_only", "boolean")], &[]),
         ("browser_profiles", "Discover local Chromium browser profiles available on the machine.", &[], &[], &[]),
@@ -1132,75 +1145,6 @@ pub(crate) fn extract_device_override(arguments: &mut Value) -> Option<String> {
         .or(target)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-}
-
-pub fn enrich_mcp_error_guidance(tool_name: &str, err: String) -> String {
-    if let Some(structured) =
-        bifrost_automation::error::StructuredAutomationError::from_json_str(&err)
-    {
-        return structured.to_compact_json();
-    }
-    if err.contains("Next step:") {
-        return err;
-    }
-    let lower = err.to_ascii_lowercase();
-    if lower.contains("no saved connection")
-        || lower.contains("expired or revoked")
-        || lower.contains("ambiguous remote target")
-    {
-        return format!(
-            "{err}\nNext step: Call `list_devices` to inspect local readiness and paired remote devices, pass `device: \"local\"` to run locally, or run `bifrost remote conn up <pair-code>` to pair a remote device."
-        );
-    }
-    if lower.contains("screen is locked") {
-        return format!(
-            "{err}\nNext step: Unlock the macOS screen before running interactive Computer Use actions (read-only observe tools such as `computer_status`, `computer_apps`, `computer_windows`, `computer_state`, and `computer_screenshot` work while locked)."
-        );
-    }
-    if lower.contains("computer use.app is not running") || lower.contains("helper is not running")
-    {
-        if err.contains("bifrost remote setup --launch-helper --open") {
-            return err;
-        }
-        return format!(
-            "{err}\nNext step: Run `bifrost remote setup --launch-helper --open` (or check `bifrost remote doctor`) to start Bifrost Computer Use.app."
-        );
-    }
-    if lower.contains("accessibility permission")
-        || lower.contains("screen recording permission")
-        || (lower.contains("permission denied") && tool_name.starts_with("computer_"))
-    {
-        if err.contains("bifrost remote setup") {
-            return err;
-        }
-        return format!(
-            "{err}\nNext step: Run `bifrost remote setup --install-helper --launch-helper --open` (and check `bifrost computer status` or `bifrost remote doctor`) to grant macOS permissions."
-        );
-    }
-    if lower.contains("extension bridge")
-        || lower.contains("cdp connect")
-        || lower.contains("cdp version probe")
-        || lower.contains("cdp tab list")
-        || lower.contains("no open browser")
-    {
-        if err.contains("bifrost browser status") {
-            return err;
-        }
-        return format!(
-            "{err}\nNext step: Run `bifrost browser status` to inspect connectivity, `bifrost remote setup --install-extension` (or `--enable-codex-compat`) to attach to your default Chrome/Edge, or `bifrost browser launch --isolated-profile` if you explicitly want a clean isolated browser."
-        );
-    }
-    if lower.contains("automation aborted") {
-        return format!(
-            "{err}\nNext step: Reset the emergency kill-switch via `computer_abort({{\"reset\": true}})` or `bifrost computer abort --reset`."
-        );
-    }
-    if lower.contains("per-app approval") {
-        return format!(
-            "{err}\nNext step: Approve the target app via `computer_approve_app` or `bifrost computer approve-app \"<app>\" --mode session`."
-        );
-    }
-    err
 }
 
 #[allow(dead_code)]

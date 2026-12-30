@@ -17,6 +17,7 @@ pub mod extension;
 pub(crate) mod extension_host;
 pub mod extension_launcher;
 pub(crate) mod proxy_trust;
+pub mod recovery;
 
 #[cfg(test)]
 mod audit_fixes_tests;
@@ -32,6 +33,8 @@ mod extension_tests;
 mod hardening_tests;
 #[cfg(test)]
 mod p2_polish_tests;
+#[cfg(test)]
+mod recovery_tests;
 #[cfg(test)]
 mod service_tests;
 
@@ -61,9 +64,15 @@ use crate::browser::discovery::{
     CdpTargetInfo, DevToolsActivePortInfo, InstalledBrowser,
 };
 use crate::browser::extension::{
-    annotate_codex_dialog_error, is_codex_close_race_error, is_codex_dialog_cleanup_error,
-    is_codex_not_attached_error, normalize_extension_tabs, probe_extension_bridge_status,
-    BridgeProtocolMode, ExtensionBridgeClient, ExtensionBridgeStatus,
+    annotate_codex_dialog_error, default_native_host_registry, is_codex_close_race_error,
+    is_codex_dialog_cleanup_error, is_codex_not_attached_error, native_messaging_host_dirs,
+    normalize_extension_tabs, probe_extension_bridge_status_with_dirs_and_registry,
+    BridgeProtocolMode, ExtensionBridgeClient, ExtensionBridgeStatus, NativeHostRegistry,
+};
+use crate::browser::recovery::{
+    attempt_codex_compat_auto_recovery, build_browser_not_connected_error,
+    build_disconnected_guidance, BrowserAutoRecoveryReport, BrowserRecoveryAction,
+    AUTO_CONNECT_POLL_INTERVAL, DEFAULT_AUTO_CONNECT_WAIT_BUDGET,
 };
 use crate::config::{AutomationConfig, AutomationError, Result};
 use crate::policy::{
@@ -97,6 +106,12 @@ pub struct BrowserStatusReport {
     pub codex_extension_detected: bool,
     pub extension: ExtensionBridgeStatus,
     pub setup_guidance: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_recovery: Option<BrowserAutoRecoveryReport>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recommended_actions: Vec<BrowserRecoveryAction>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub next_steps: Vec<String>,
     pub managed_profile_dir: String,
 }
 
@@ -255,6 +270,7 @@ pub struct BrowserService {
     >,
     #[cfg(test)]
     pub(crate) active_ports_override: Mutex<Option<Vec<DevToolsActivePortInfo>>>,
+    auto_recovery_lock: tokio::sync::Mutex<()>,
 }
 
 pub(crate) struct ProbedBrowserTarget {
@@ -284,6 +300,7 @@ impl BrowserService {
             network_broadcasters: Mutex::new(HashMap::new()),
             #[cfg(test)]
             active_ports_override: Mutex::new(None),
+            auto_recovery_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -615,6 +632,37 @@ impl BrowserService {
         endpoint_override: Option<&str>,
         active_ports: Vec<DevToolsActivePortInfo>,
     ) -> BrowserStatusReport {
+        let host_dirs = native_messaging_host_dirs();
+        let exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("bifrost"));
+        self.status_with_recovery_env(
+            config,
+            data_dir,
+            endpoint_override,
+            active_ports,
+            &host_dirs,
+            default_native_host_registry(),
+            &exe,
+            false,
+            DEFAULT_AUTO_CONNECT_WAIT_BUDGET,
+            AUTO_CONNECT_POLL_INTERVAL,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn status_with_recovery_env(
+        &self,
+        config: &AutomationConfig,
+        data_dir: &Path,
+        endpoint_override: Option<&str>,
+        active_ports: Vec<DevToolsActivePortInfo>,
+        host_dirs: &[(String, std::path::PathBuf)],
+        registry: Option<&dyn NativeHostRegistry>,
+        bifrost_exe: &Path,
+        allow_test_harness_host_write: bool,
+        auto_connect_wait_budget: Duration,
+        auto_connect_poll_interval: Duration,
+    ) -> BrowserStatusReport {
         let explicit_endpoint = endpoint_override
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -630,9 +678,19 @@ impl BrowserService {
             .map(|s| s.trim_end_matches('/').to_string())
             .unwrap_or_else(|| normalize_cdp_endpoint(None, config.browser_use.managed_cdp_port));
         let installed = detect_installed_browsers();
-        let extension = probe_extension_bridge_status(data_dir).await;
+        let mut extension =
+            probe_extension_bridge_status_with_dirs_and_registry(data_dir, host_dirs, registry)
+                .await;
+        let codex_host_manifest_present = host_dirs.iter().any(|(_, d)| {
+            d.join(format!(
+                "{}.json",
+                crate::browser::extension::CODEX_NATIVE_HOST_NAME
+            ))
+            .is_file()
+        }) || (!allow_test_harness_host_write
+            && detect_codex_extension_host());
         let codex_extension_detected =
-            extension.codex_extension_installed || detect_codex_extension_host();
+            extension.codex_extension_installed || codex_host_manifest_present;
 
         let mut connected = false;
         let mut connection_mode = "disconnected".to_string();
@@ -700,14 +758,67 @@ impl BrowserService {
             }
         }
 
-        let setup_guidance = if connected {
-            if let Some(warning) = extension.host_version_warning.as_deref() {
+        let mut auto_recovery: Option<BrowserAutoRecoveryReport> = None;
+        if !connected {
+            let _recovery_guard = self.auto_recovery_lock.lock().await;
+            let (recovery_report, recovered_client) = attempt_codex_compat_auto_recovery(
+                config,
+                data_dir,
+                endpoint_override,
+                codex_extension_detected,
+                &extension,
+                host_dirs,
+                registry,
+                bifrost_exe,
+                allow_test_harness_host_write,
+                auto_connect_wait_budget,
+                auto_connect_poll_interval,
+            )
+            .await;
+            if let Some(client) = recovered_client {
+                let label = match client.mode {
+                    BridgeProtocolMode::Bifrost => "bifrost_extension",
+                    BridgeProtocolMode::CodexCompat => "codex_extension",
+                };
+                endpoint = format!("{EXTENSION_ENDPOINT_PREFIX}{label}");
+                connected = true;
+                connection_mode = label.to_string();
+                browser_version = Some(format!("Browser Extension ({label})"));
+                open_tabs = client
+                    .call("listTabs", json!({}))
+                    .await
+                    .map(|v| normalize_extension_tabs(&v).len())
+                    .unwrap_or(0);
+                extension = probe_extension_bridge_status_with_dirs_and_registry(
+                    data_dir, host_dirs, registry,
+                )
+                .await;
+            } else if recovery_report
+                .as_ref()
+                .is_some_and(|r| r.attempted && r.outcome == "enabled_waiting_extension")
+            {
+                extension = probe_extension_bridge_status_with_dirs_and_registry(
+                    data_dir, host_dirs, registry,
+                )
+                .await;
+            }
+            auto_recovery = recovery_report;
+        }
+
+        let (setup_guidance, recommended_actions, next_steps) = if connected {
+            let msg = if let Some(warning) = extension.host_version_warning.as_deref() {
                 format!("Connected via {connection_mode} ({endpoint}). Warning: {warning}")
             } else {
                 format!("Connected via {connection_mode} ({endpoint}).")
-            }
+            };
+            (msg, Vec::new(), Vec::new())
         } else {
-            extension.recommended_action.clone()
+            build_disconnected_guidance(
+                &extension,
+                codex_extension_detected,
+                auto_recovery.as_ref(),
+                config.browser_use.managed_cdp_port,
+            )
         };
 
         BrowserStatusReport {
@@ -723,6 +834,13 @@ impl BrowserService {
             codex_extension_detected,
             extension,
             setup_guidance,
+            auto_recovery: if connected {
+                auto_recovery.filter(|r| r.attempted)
+            } else {
+                auto_recovery
+            },
+            recommended_actions,
+            next_steps,
             managed_profile_dir: config.managed_profile_dir(data_dir).display().to_string(),
         }
     }
@@ -732,14 +850,14 @@ impl BrowserService {
         args: &Value,
         config: &AutomationConfig,
         data_dir: &Path,
-    ) -> String {
+    ) -> Result<String> {
         if let Some(ep) = args
             .get("endpoint")
             .and_then(Value::as_str)
             .map(|s| s.trim().trim_end_matches('/').to_string())
             .filter(|s| !s.is_empty())
         {
-            return ep;
+            return Ok(ep);
         }
         let default_ep = normalize_cdp_endpoint(
             config.browser_use.cdp_endpoint.as_deref(),
@@ -752,7 +870,7 @@ impl BrowserService {
             .map(str::trim)
             .is_some_and(|s| !s.is_empty())
         {
-            return default_ep;
+            return Ok(default_ep);
         }
         if let Some(client) = ExtensionBridgeClient::load_from(data_dir) {
             if client.ping().await {
@@ -760,14 +878,24 @@ impl BrowserService {
                     BridgeProtocolMode::Bifrost => "bifrost_extension",
                     BridgeProtocolMode::CodexCompat => "codex_extension",
                 };
-                return format!("{EXTENSION_ENDPOINT_PREFIX}{label}");
+                return Ok(format!("{EXTENSION_ENDPOINT_PREFIX}{label}"));
             }
         }
         let active_ports = self.discover_active_ports();
         if let Some(target) = self.probe_devtools_active_ports(&active_ports, false).await {
-            return target.endpoint;
+            return Ok(target.endpoint);
         }
-        default_ep
+        if self.http.probe_version(&default_ep).await.is_ok() {
+            return Ok(default_ep);
+        }
+        let report = self
+            .status_with_active_ports(config, data_dir, None, active_ports)
+            .await;
+        if report.connected {
+            Ok(report.endpoint)
+        } else {
+            Err(build_browser_not_connected_error(&report))
+        }
     }
 
     pub async fn execute_command(
@@ -942,7 +1070,7 @@ impl BrowserService {
             _ => {}
         }
 
-        let endpoint = Box::pin(self.resolve_endpoint(args, config, data_dir)).await;
+        let endpoint = Box::pin(self.resolve_endpoint(args, config, data_dir)).await?;
         debug!(op = %op, endpoint = %endpoint, "executing browser use operation");
 
         match op {

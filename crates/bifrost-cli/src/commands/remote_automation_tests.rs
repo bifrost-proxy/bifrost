@@ -1481,3 +1481,44 @@ async fn format_doctor_report_displays_extension_host_version_and_drift_warning(
     assert!(rendered.contains("Extension Host Version: 0.0.215"));
     assert!(rendered.contains("Warning: Running browser-host v0.0.215 differs"));
 }
+
+#[tokio::test]
+async fn format_doctor_report_renders_disconnected_auto_recovery_and_recommended_actions() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut cfg = bifrost_automation::config::AutomationConfig::default();
+    cfg.browser_use.managed_cdp_port = 1;
+    cfg.browser_use.auto_enable_codex_compat = false;
+    cfg.save(dir.path()).unwrap();
+
+    let mgr = bifrost_automation::AutomationManager::new(dir.path().to_path_buf(), None);
+    let mut report = mgr.status_report().await;
+    report.browser.connected = false;
+    let (guidance, actions, steps) =
+        bifrost_automation::browser::recovery::build_disconnected_guidance(
+            &report.browser.extension,
+            false,
+            None,
+            9222,
+        );
+    report.browser.setup_guidance = guidance;
+    report.browser.recommended_actions = actions;
+    report.browser.next_steps = steps;
+    report.browser.auto_recovery = Some(
+        bifrost_automation::browser::recovery::BrowserAutoRecoveryReport {
+            attempted: true,
+            strategy: "codex_compat".to_string(),
+            outcome: "enabled_waiting_extension".to_string(),
+            message: "Auto-enabled codex_compat; reload extension to connect.".to_string(),
+            error: None,
+        },
+    );
+
+    let rendered = format_doctor_report(&report);
+    assert!(rendered.contains("Guidance:"));
+    assert!(rendered.contains("Auto-Recovery (enabled_waiting_extension):"));
+    assert!(rendered.contains("Recommended Actions:"));
+    assert!(rendered.contains("bifrost remote setup --install-extension"));
+    assert!(rendered.contains("codex_compat"));
+    assert!(rendered.contains("bifrost browser launch"));
+    assert!(rendered.contains("--remote-debugging-port=9222"));
+}
