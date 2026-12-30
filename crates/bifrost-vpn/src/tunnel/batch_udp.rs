@@ -168,8 +168,8 @@ mod linux {
                 Ok(rc as usize)
             }
         })?;
-        for i in 0..count {
-            scratch.lens[i] = msgs[i].msg_len as usize;
+        for (slot, msg) in scratch.lens.iter_mut().zip(&msgs[..count]) {
+            *slot = msg.msg_len as usize;
         }
         Ok(count)
     }
