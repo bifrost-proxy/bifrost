@@ -24,6 +24,24 @@ The data plane checks the authenticated account's assigned source, retains
 one registered generation per IPv4 address, uses bounded queues and at most
 4096 associations (256 per initiating account), checks account revocation
 before enqueue and delivery, drops queued data after generation replacement, and never queues a private frame inside BoringTun without an established session.
+
+A burst can arrive while the destination is encrypting earlier packets.
+Both the managed peer ingress queue on a mesh-capable listener and the registered
+destination queue hold up to 2048 packets. The old 512/128 split lost runs
+of consecutive segments and could trigger repeated TCP retransmission
+timeouts. The shared UDP reader never waits for a peer. Bootstrap peers keep
+512 slots. After 512 queued datagrams, private ingress admits only datagrams
+up to 1500 bytes, limiting extra pre-authentication payload to 2.25 MiB per
+peer. The 1280-byte inner MTU bounds the destination queue to 2.5 MiB of
+IP data, excluding metadata. Slots are populated on demand. Both stages
+drop new arrivals at saturation. Queue admission does not bypass policy,
+generation or revocation checks.
+
+On a direct native WireGuard connection, the client requests a 4 MiB
+UDP receive buffer if the default is smaller. This absorbs a burst while
+the adapter writer is busy. The request is per socket and best effort.
+Kernel caps or refusal do not prevent connection.
+
 Established TCP entries expire after two hours idle. Unanswered SYNs and
 entries with FINs in both directions expire after 30 seconds. At capacity,
 the gateway can reuse the least recently active entry with both FINs after

@@ -41,7 +41,10 @@ const MAX_RULES: usize = 1024;
 const MAX_FLOWS: usize = 4096;
 const MAX_FLOWS_PER_PEER: usize = 256;
 const MTU: usize = 1280;
-const QUEUE: usize = 128;
+// Match the private ingress burst budget. A smaller second queue loses
+// contiguous TCP segments while the destination encrypts a previous burst.
+// At the enforced 1280-byte MTU this bounds queued IP data to 2.5 MiB.
+pub(super) const QUEUE: usize = 2048;
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1872,6 +1875,22 @@ mod tests {
         let (_br, mut b_rx) = network.register(b).unwrap();
         assert!(network.consume(a, &packet, &center));
         assert!(b_rx.try_recv().is_ok());
+        // Fill a stalled destination without consuming extra flow slots.
+        // The last datagram must be dropped, then delivery must resume.
+        for seq in 0u32..=2048 {
+            let mut burst = Vec::new();
+            PacketBuilder::ipv4(A, B, 64)
+                .udp(1234, 7455)
+                .write(&mut burst, &seq.to_be_bytes())
+                .unwrap();
+            assert!(network.consume(a, &burst, &center));
+        }
+        assert_eq!(b_rx.len(), 2048);
+        for seq in 0u32..2048 {
+            let queued = b_rx.try_recv().unwrap();
+            assert_eq!(&queued.bytes[28..], &seq.to_be_bytes());
+        }
+        assert!(b_rx.is_empty());
         // Saturate the per-account flow allowance without retaining queue data.
         for port in 40000..40000 + MAX_FLOWS_PER_PEER as u16 - 1 {
             let mut packet = Vec::new();
