@@ -70,7 +70,9 @@ pub(super) async fn dispatch(
         let local = toolbox::launch(dir.to_owned(), lock).await?;
         return send(&local, &path, data).await;
     }
-    if !matches!(path.as_str(), "/save" | "/state" | "/setup") && !path.starts_with("/remove/") {
+    if !matches!(path.as_str(), "/save" | "/state" | "/metrics" | "/setup")
+        && !path.starts_with("/remove/")
+    {
         return Err(invalid(
             "Start vpn manage or install the system service first",
         ));
@@ -85,7 +87,7 @@ pub(super) async fn dispatch(
         system,
     };
     let mut result = offline.apply(&path, &data).await?;
-    if path == "/state" {
+    if matches!(path.as_str(), "/state" | "/metrics") {
         result["manager_online"] = json!(false);
     }
     Ok(result.to_string())

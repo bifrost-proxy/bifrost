@@ -1,4 +1,5 @@
 //! Each index points to the original profile entry. No credentials in reports.
+pub(crate) mod quality;
 use super::*;
 use bifrost_proxy::vpn_egress::{Client, Uplink};
 use gateway::Gateway;
@@ -74,13 +75,31 @@ enum Kind {
     Proxy(Box<Gateway>, Option<usize>),
     Group(Group),
 }
-#[derive(Default)]
 struct State {
     selected: usize,
     disabled: bool,
     delay: Option<u64>,
     last_test: Option<Instant>,
     touched: Option<Instant>,
+    quality: quality::NodeQuality,
+    selection_reason: &'static str,
+    last_switch: Option<Instant>,
+    last_switch_epoch: Option<u64>,
+}
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            selected: 0,
+            disabled: false,
+            delay: None,
+            last_test: None,
+            touched: None,
+            quality: quality::NodeQuality::default(),
+            selection_reason: "default",
+            last_switch: None,
+            last_switch_epoch: None,
+        }
+    }
 }
 struct Item {
     tag: String,
@@ -88,12 +107,19 @@ struct Item {
     state: Mutex<State>,
     changed: watch::Sender<u64>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProbeOutcome {
+    Ok(u64),
+    Timeout,
+    Failed,
+}
 #[derive(Default)]
 pub struct Graph {
     items: Vec<Item>,
     pub test: Notify,
     servers: std::sync::OnceLock<Vec<Option<(SocketAddr, u32)>>>,
     clients: tokio::sync::Mutex<std::collections::HashMap<Vec<usize>, Arc<Client>>>,
+    decisions: Mutex<quality::DecisionLog>,
 }
 impl Graph {
     pub fn parse(out: &[Value]) -> io::Result<Self> {
@@ -310,12 +336,18 @@ impl Graph {
         if !matches!(item.kind, Kind::Proxy(..)) {
             return Err(bad());
         }
-        let mut s = item.state.lock().unwrap();
-        let changed = s.disabled == on;
-        s.disabled = !on;
+        let changed = {
+            let mut s = item.state.lock().unwrap();
+            let changed = s.disabled == on;
+            s.disabled = !on;
+            if on {
+                s.quality.reset_circuit();
+            }
+            changed
+        };
         if changed {
             item.changed.send_modify(|n| *n += 1);
-            self.test.notify_one()
+            self.test.notify_one();
         }
         Ok(changed)
     }
@@ -325,29 +357,243 @@ impl Graph {
             return Err(bad());
         }
         self.route(m)?;
-        Ok(self.set_selection(i, m, group))
+        Ok(self.set_selection(i, m, group, "manual_select", Instant::now()))
     }
-    fn set_selection(&self, i: usize, m: usize, g: &Group) -> bool {
+    fn set_selection(
+        &self,
+        i: usize,
+        m: usize,
+        g: &Group,
+        reason: &'static str,
+        now: Instant,
+    ) -> bool {
         let item = &self.items[i];
-        let mut s = item.state.lock().unwrap();
-        let changed = s.selected != m;
-        if changed {
-            s.selected = m;
-            if g.interrupt {
-                item.changed.send_modify(|n| *n += 1)
+        let (changed, prev) = {
+            let mut s = item.state.lock().unwrap();
+            let prev = s.selected;
+            let changed = prev != m;
+            s.selection_reason = reason;
+            if changed {
+                s.selected = m;
+                s.last_switch = Some(now);
+                s.last_switch_epoch = Some(quality::now_epoch_secs());
+                if g.interrupt {
+                    item.changed.send_modify(|n| *n += 1)
+                }
+            } else if s.last_switch.is_none() {
+                s.last_switch = Some(now);
+                s.last_switch_epoch = Some(quality::now_epoch_secs());
             }
+            (changed, prev)
+        };
+        if changed {
+            let old_score = self.effective_score(prev, now);
+            let new_score = self.effective_score(m, now);
+            self.decisions
+                .lock()
+                .unwrap()
+                .push(quality::DecisionRecord {
+                    timestamp: quality::now_epoch_secs(),
+                    group_index: i,
+                    group_tag: item.tag.clone(),
+                    from_index: prev,
+                    from_tag: self.items[prev].tag.clone(),
+                    to_index: m,
+                    to_tag: self.items[m].tag.clone(),
+                    reason: reason.into(),
+                    old_score,
+                    new_score,
+                });
         }
         changed
     }
+    fn effective_score(&self, idx: usize, now: Instant) -> u8 {
+        let Some(item) = self.items.get(idx) else {
+            return 0;
+        };
+        let s = item.state.lock().unwrap();
+        s.quality.health_score(s.disabled, now)
+    }
+    pub(crate) fn record_connect_success(&self, route: &Route, rtt_ms: u64) {
+        let Some(&leaf) = route.path.last() else {
+            return;
+        };
+        if let Some(item) = self.items.get(leaf) {
+            let mut s = item.state.lock().unwrap();
+            s.quality.record_connect_success(rtt_ms, Instant::now());
+            s.delay = Some(rtt_ms);
+        }
+    }
+    pub(crate) fn record_connect_failure(&self, route: &Route, timed_out: bool) {
+        let Some(&leaf) = route.path.last() else {
+            return;
+        };
+        let now = Instant::now();
+        let tripped = self.items.get(leaf).is_some_and(|item| {
+            item.state
+                .lock()
+                .unwrap()
+                .quality
+                .record_connect_failure(timed_out, now)
+        });
+        if tripped {
+            self.reevaluate_groups_for(leaf, now);
+        }
+    }
+    pub(crate) fn record_forward_result(&self, route: &Route, ok: bool) {
+        let Some(&leaf) = route.path.last() else {
+            return;
+        };
+        let now = Instant::now();
+        let tripped = self.items.get(leaf).is_some_and(|item| {
+            item.state
+                .lock()
+                .unwrap()
+                .quality
+                .record_forward_result(ok, now)
+        });
+        if tripped {
+            self.reevaluate_groups_for(leaf, now);
+        }
+    }
+    fn member_candidate(
+        &self,
+        member: usize,
+        probe_ok: Option<bool>,
+        now: Instant,
+    ) -> quality::Candidate {
+        let enabled = self.route(member).is_ok();
+        let s = self.items[member].state.lock().unwrap();
+        let disabled = s.disabled || !enabled;
+        quality::Candidate {
+            member,
+            enabled: !disabled,
+            score: s.quality.health_score(disabled, now),
+            rtt_ms: s.quality.ewma_rtt_ms.or_else(|| s.delay.map(|d| d as f64)),
+            circuit_open: s.quality.is_open(now),
+            cooldown_remaining_ms: s.quality.cooldown_remaining_ms(now),
+            probe_ok,
+        }
+    }
+    pub(crate) fn reevaluate_group(
+        &self,
+        group_idx: usize,
+        probe_results: Option<&[(usize, bool)]>,
+        now: Instant,
+    ) -> bool {
+        let Some(item) = self.items.get(group_idx) else {
+            return false;
+        };
+        let Kind::Group(g) = &item.kind else {
+            return false;
+        };
+        let Some(t) = &g.test else {
+            return false;
+        };
+        let (current, last_switch) = {
+            let s = item.state.lock().unwrap();
+            (s.selected, s.last_switch)
+        };
+        let candidates: Vec<quality::Candidate> = g
+            .members
+            .iter()
+            .map(|&m| {
+                let probe_ok = probe_results
+                    .and_then(|rows| rows.iter().find_map(|&(idx, ok)| (idx == m).then_some(ok)));
+                self.member_candidate(m, probe_ok, now)
+            })
+            .collect();
+        let Some(choice) = quality::choose_member(
+            current,
+            last_switch,
+            t.tolerance,
+            quality::MIN_DWELL,
+            quality::SCORE_HYSTERESIS,
+            &candidates,
+            now,
+        ) else {
+            return false;
+        };
+        if self.route(choice.member).is_err() {
+            return false;
+        }
+        self.set_selection(group_idx, choice.member, g, choice.reason, now)
+    }
+    fn group_uses_node(&self, group_idx: usize, target: usize) -> bool {
+        let Some(item) = self.items.get(group_idx) else {
+            return false;
+        };
+        let selected = item.state.lock().unwrap().selected;
+        if selected == target {
+            return true;
+        }
+        self.route(selected)
+            .is_ok_and(|route| route.path.contains(&target))
+    }
+    pub(crate) fn reevaluate_groups_for(&self, affected: usize, now: Instant) -> bool {
+        let mut switched_any = false;
+        for (i, item) in self.items.iter().enumerate() {
+            let Kind::Group(g) = &item.kind else {
+                continue;
+            };
+            if g.test.is_none() {
+                continue;
+            }
+            if (g.members.contains(&affected) || self.group_uses_node(i, affected))
+                && self.reevaluate_group(i, None, now)
+            {
+                switched_any = true;
+            }
+        }
+        switched_any
+    }
+    pub fn routing_summary(&self) -> quality::RoutingSummary {
+        let now = Instant::now();
+        let mut summary = quality::RoutingSummary::default();
+        let mut score_sum = 0u64;
+        let mut score_count = 0u64;
+        let mut rtt_sum = 0.0f64;
+        let mut rtt_count = 0u64;
+        for item in &self.items {
+            if matches!(item.kind, Kind::Group(_)) {
+                continue;
+            }
+            let s = item.state.lock().unwrap();
+            summary.observe(&s.quality, s.disabled, now);
+            if !s.disabled {
+                score_sum += u64::from(s.quality.health_score(false, now));
+                score_count += 1;
+                if let Some(rtt) = s.quality.ewma_rtt_ms {
+                    rtt_sum += rtt;
+                    rtt_count += 1;
+                }
+            }
+        }
+        summary.finalize(score_sum, score_count, rtt_sum, rtt_count);
+        summary
+    }
+    pub fn summary_report(&self) -> Value {
+        serde_json::to_value(self.routing_summary()).unwrap_or_else(|_| json!({}))
+    }
+    pub fn decisions_report(&self) -> Value {
+        serde_json::to_value(self.decisions.lock().unwrap().snapshot())
+            .unwrap_or_else(|_| json!([]))
+    }
     pub fn report(&self) -> Value {
+        let now = Instant::now();
         Value::Array(
             self.items
                 .iter()
                 .enumerate()
                 .map(|(i, o)| {
                     let s = o.state.lock().unwrap();
-                    let mut v =
-                        json!({"index":i,"tag":o.tag,"enabled":!s.disabled,"latency_ms":s.delay});
+                    let mut v = json!({
+                        "index": i,
+                        "tag": o.tag,
+                        "enabled": !s.disabled,
+                        "latency_ms": s.delay,
+                        "quality": s.quality.report(s.disabled, now),
+                    });
                     match &o.kind {
                         Kind::Proxy(p, d) => {
                             v["type"] = p.protocol.name().into();
@@ -361,7 +607,24 @@ impl Graph {
                             }
                             .into();
                             v["selected"] = s.selected.into();
+                            v["selected_tag"] = self
+                                .items
+                                .get(s.selected)
+                                .map(|m| m.tag.clone())
+                                .unwrap_or_default()
+                                .into();
                             v["members"] = json!(g.members);
+                            v["selection_reason"] = s.selection_reason.into();
+                            v["last_switch"] = json!(s.last_switch_epoch);
+                            if let Some(t) = &g.test {
+                                v["tolerance_ms"] = t.tolerance.into();
+                                v["dwell_remaining_ms"] = quality::dwell_remaining_ms(
+                                    s.last_switch,
+                                    quality::MIN_DWELL,
+                                    now,
+                                )
+                                .into();
+                            }
                         }
                         Kind::Direct => v["type"] = "direct".into(),
                     }
@@ -513,15 +776,28 @@ impl Route {
     }
 }
 impl Graph {
+    pub(crate) fn advance_expired_circuits(&self, now: Instant) -> Vec<usize> {
+        let mut recovered = Vec::new();
+        for (i, item) in self.items.iter().enumerate() {
+            if item.state.lock().unwrap().quality.advance_circuit(now) {
+                recovered.push(i);
+            }
+        }
+        recovered
+    }
     pub async fn probes(&self, index: u32, updates: &crate::refresh::Updates) {
         let mut force = true;
         loop {
+            let tick_now = Instant::now();
+            let half_open = self.advance_expired_circuits(tick_now);
             for (i, item) in self.items.iter().enumerate() {
                 let Kind::Group(g) = &item.kind else { continue };
                 let Some(t) = &g.test else { continue };
+                let recovery_due = half_open.iter().any(|m| g.members.contains(m));
                 {
                     let mut s = item.state.lock().unwrap();
                     if !force
+                        && !recovery_due
                         && (s.last_test.is_some_and(|last| last.elapsed() < t.interval)
                             || s.touched.is_none_or(|x| x.elapsed() > t.idle))
                     {
@@ -529,42 +805,73 @@ impl Graph {
                     }
                     s.last_test = Some(Instant::now());
                 }
-                let mut results = Vec::new();
+                let mut probe_results = Vec::new();
                 for batch in g.members.chunks(8) {
-                    let delays = futures_util::future::join_all(
-                        batch.iter().map(|m| self.sample(*m, &t.uri, index)),
+                    let active_members: Vec<usize> = batch
+                        .iter()
+                        .copied()
+                        .filter(|&m| self.route(m).is_ok())
+                        .collect();
+                    let outcomes = futures_util::future::join_all(
+                        active_members
+                            .iter()
+                            .map(|&m| self.sample_outcome(m, &t.uri, index)),
                     )
                     .await;
-                    for (&m, d) in batch.iter().zip(delays) {
-                        self.items[m].state.lock().unwrap().delay = d;
-                        if let Some(ms) = d {
-                            results.push((m, ms))
+                    let sample_now = Instant::now();
+                    for (m, outcome) in active_members.into_iter().zip(outcomes) {
+                        let mut s = self.items[m].state.lock().unwrap();
+                        match outcome {
+                            ProbeOutcome::Ok(ms) => {
+                                s.delay = Some(ms);
+                                s.quality.record_probe_success(ms, sample_now);
+                                probe_results.push((m, true));
+                            }
+                            ProbeOutcome::Timeout => {
+                                s.delay = None;
+                                s.quality.record_probe_failure(true, sample_now);
+                                probe_results.push((m, false));
+                            }
+                            ProbeOutcome::Failed => {
+                                s.delay = None;
+                                s.quality.record_probe_failure(false, sample_now);
+                                probe_results.push((m, false));
+                            }
                         }
                     }
                 }
-                let current = item.state.lock().unwrap().selected;
-                let mut best = results.iter().copied().find(|(m, _)| *m == current);
-                for (m, d) in results {
-                    if best.is_none_or(|(_, old)| old > d + u64::from(t.tolerance)) {
-                        best = Some((m, d))
-                    }
-                }
-                if let Some((m, _)) = best {
-                    if self.route(m).is_ok() && self.set_selection(i, m, g) {
-                        updates.request("selection");
-                    }
+                if self.reevaluate_group(i, Some(&probe_results), Instant::now()) {
+                    updates.request("selection");
                 }
             }
-            force = tokio::select! {_=self.test.notified()=>true,_=tokio::time::sleep(Duration::from_secs(1))=>false};
+            force = tokio::select! {
+                _ = self.test.notified() => true,
+                _ = tokio::time::sleep(Duration::from_secs(1)) => false,
+            };
         }
     }
     pub(crate) async fn sample(&self, i: usize, uri: &hyper::Uri, index: u32) -> Option<u64> {
-        let route = self.route(i).ok()?;
+        match self.sample_outcome(i, uri, index).await {
+            ProbeOutcome::Ok(ms) => Some(ms),
+            ProbeOutcome::Timeout | ProbeOutcome::Failed => None,
+        }
+    }
+    pub(crate) async fn sample_outcome(
+        &self,
+        i: usize,
+        uri: &hyper::Uri,
+        index: u32,
+    ) -> ProbeOutcome {
+        let Ok(route) = self.route(i) else {
+            return ProbeOutcome::Failed;
+        };
         let tls = uri.scheme_str() == Some("https");
-        let host = uri.host()?.trim_matches(['[', ']']);
+        let Some(host) = uri.host().map(|h| h.trim_matches(['[', ']'])) else {
+            return ProbeOutcome::Failed;
+        };
         let port = uri.port_u16().unwrap_or(if tls { 443 } else { 80 });
         let start = Instant::now();
-        timeout(Duration::from_secs(8), async {
+        let res = timeout(Duration::from_secs(8), async {
             let stream: bifrost_proxy::vpn_egress::Connection = if route.path.is_empty() {
                 let remote = tokio::net::lookup_host((host, port))
                     .await?
@@ -589,12 +896,17 @@ impl Graph {
             )
             .await
         })
-        .await
-        .ok()?
-        .ok()?;
-        Some(start.elapsed().as_millis() as u64)
+        .await;
+        match res {
+            Ok(Ok(_)) => ProbeOutcome::Ok(start.elapsed().as_millis() as u64),
+            Err(_) => ProbeOutcome::Timeout,
+            Ok(Err(err)) if err.kind() == io::ErrorKind::TimedOut => ProbeOutcome::Timeout,
+            Ok(Err(_)) => ProbeOutcome::Failed,
+        }
     }
 }
 
+#[cfg(test)]
+mod quality_tests;
 #[cfg(test)]
 mod tests;

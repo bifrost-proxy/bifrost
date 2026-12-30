@@ -357,6 +357,15 @@
         <dl id="stats"></dl>
         <p id="failure" role="alert"></p>
       </section>
+      <section id="perfSection" hidden>
+        <div class="row">
+          <h2 style="margin: 0">性能观测中心</h2>
+          <small id="perfLevel">—</small>
+        </div>
+        <dl id="perfStats"></dl>
+        <div id="perfNodes"></div>
+        <p id="perfDecisions"></p>
+      </section>
       <section>
         <h2>私网服务</h2>
         <div id="services"></div>
@@ -578,6 +587,84 @@
           : []),
       ])
         row("stats", label, value ?? "—");
+      const diag = s.diagnostics;
+      $("perfSection").hidden = !diag;
+      if (diag) {
+        const fmtB = (n) =>
+          n < 1024
+            ? n + " B"
+            : n < 1048576
+              ? (n / 1024).toFixed(1) + " KiB"
+              : (n / 1048576).toFixed(1) + " MiB";
+        const lvl = diag.overload?.level || "normal";
+        text(
+          "perfLevel",
+          lvl === "overloaded"
+            ? "严重过载"
+            : lvl === "elevated"
+              ? "轻度过载"
+              : "状态正常",
+        );
+        $("perfStats").replaceChildren();
+        const tun = diag.tun || {};
+        const conn = diag.connections || {};
+        const drops =
+          (tun.tcp_drops || 0) +
+          (tun.udp_drops || 0) +
+          (tun.private_drops || 0) +
+          (conn.flow_limit_hits || 0);
+        for (const [k, v] of [
+          [
+            "TUN 吞吐 (读 / 写)",
+            fmtB(tun.rx_bps || 0) + "/s / " + fmtB(tun.tx_bps || 0) + "/s",
+          ],
+          [
+            "活跃流 (TCP / UDP)",
+            (conn.active_tcp || 0) + " / " + (conn.active_udp || 0),
+          ],
+          ["丢包与背压 / 转发错误", drops + " / " + (conn.relay_errors || 0)],
+          [
+            "TUN 写延迟 (均 / 峰)",
+            (tun.avg_write_us || 0) + " / " + (tun.max_write_us || 0) + " µs",
+          ],
+          [
+            "节点平均健康分 / RTT",
+            (diag.routing?.summary?.avg_health_score ?? "—") +
+              " / " +
+              (diag.routing?.summary?.avg_rtt_ms != null
+                ? diag.routing.summary.avg_rtt_ms + " ms"
+                : "—"),
+          ],
+        ]) {
+          const el = document.createElement("div");
+          const dt = document.createElement("dt");
+          const dd = document.createElement("dd");
+          dt.textContent = k;
+          dd.textContent = String(v);
+          el.append(dt, dd);
+          $("perfStats").append(el);
+        }
+        $("perfNodes").replaceChildren();
+        for (const o of diag.routing?.outbounds || []) {
+          const d = document.createElement("div");
+          const q = o.quality || {};
+          const detail = o.selected_tag
+            ? "→ " + o.selected_tag + " (" + (o.selection_reason || "default") + ")"
+            : (q.health_score ?? "—") +
+              "/100 · " +
+              (q.ewma_rtt_ms != null ? q.ewma_rtt_ms + " ms" : "—") +
+              " · " +
+              (q.circuit_state || "closed");
+          d.textContent = o.tag + " (" + o.type + ") · " + detail;
+          $("perfNodes").append(d);
+        }
+        const recent = (diag.routing?.decisions || [])
+          .slice(-3)
+          .reverse()
+          .map((d) => d.group_tag + ": " + d.from_tag + " → " + d.to_tag + " (" + d.reason + ")")
+          .join("；");
+        text("perfDecisions", recent ? "最近选路切换：" + recent : "");
+      }
       $("services").replaceChildren();
       if (!s.services?.length) text("services", "暂无可见服务");
       for (const x of s.services || [])

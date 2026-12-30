@@ -16,6 +16,7 @@ pub use control::manager::client_flows;
 pub use flows::Flow;
 mod gateway;
 mod internet;
+mod metrics;
 mod packets;
 mod paths;
 mod policy;
@@ -116,6 +117,8 @@ pub enum Command {
     },
     /// Print local tunnel state
     Status,
+    /// Print live VPN performance diagnostics and routing telemetry (JSON)
+    Metrics,
     /// List peers observed through authorized service records, private DNS and traffic
     Peers,
     /// List currently authorized services of the requested types
