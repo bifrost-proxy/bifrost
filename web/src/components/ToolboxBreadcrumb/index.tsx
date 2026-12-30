@@ -76,21 +76,22 @@ export function ToolboxBreadcrumb({
 
 interface ToolboxToolLayoutProps {
   titleKey: TranslationKey;
-  scroll?: boolean;
+  // Editor panes and Policy own their scroll position. Other tools scroll here.
+  scroll: "page" | "panel";
   padded?: boolean;
   children: ReactNode;
 }
 
 export function ToolboxToolLayout({
   titleKey,
-  scroll = false,
+  scroll,
   padded = false,
   children,
 }: ToolboxToolLayoutProps) {
   const { t } = useI18n();
   const bodyClasses = [
     styles.body,
-    scroll ? styles.bodyScroll : "",
+    scroll === "page" ? styles.bodyScroll : "",
     padded ? styles.bodyPadded : "",
   ]
     .filter(Boolean)
@@ -99,7 +100,9 @@ export function ToolboxToolLayout({
   return (
     <div className={styles.layout} data-testid="toolbox-tool-layout">
       <ToolboxBreadcrumb title={t(titleKey)} />
-      <div className={bodyClasses}>{children}</div>
+      <div className={bodyClasses} data-testid="toolbox-tool-body">
+        {children}
+      </div>
     </div>
   );
 }

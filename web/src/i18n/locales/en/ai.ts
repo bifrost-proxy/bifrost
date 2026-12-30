@@ -32,9 +32,6 @@ const en = {
   "hub.metric.workspaces": "Workspaces",
   "hub.metric.activeWorkers": "Active workers",
 
-  // Detail page
-  "detail.home": "AI Home",
-
   // Run records
   "runs.overview": "Run overview",
   "runs.runningNow": "Running now",

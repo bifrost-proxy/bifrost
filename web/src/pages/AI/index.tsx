@@ -1,5 +1,4 @@
 import {
-  ArrowLeftOutlined,
   ArrowRightOutlined,
   ClusterOutlined,
   FieldTimeOutlined,
@@ -387,12 +386,10 @@ function AIDetailPage({
   title,
   description,
   children,
-  scroll = false,
 }: {
   title: string;
   description: string;
   children: ReactNode;
-  scroll?: boolean;
 }) {
   const { token } = theme.useToken();
   const { t } = useI18n();
@@ -413,7 +410,11 @@ function AIDetailPage({
     >
       <ToolboxBreadcrumb
         title={title}
-        parentCrumb={{ to: "/ai", label: t("toolbox.tool.ai.title") }}
+        parentCrumb={{
+          to: "/ai",
+          label: t("toolbox.tool.ai.title"),
+          testId: "ai-home-link",
+        }}
       />
       <header
         className={styles.detailHeader}
@@ -426,18 +427,6 @@ function AIDetailPage({
           className={styles.detailHeaderContent}
           data-testid="ai-detail-content"
         >
-          <div className={styles.detailBreadcrumb}>
-            <Link
-              className={styles.backLink}
-              to="/ai"
-              data-testid="ai-home-link"
-            >
-              <ArrowLeftOutlined /> {t("ai.detail.home")}
-            </Link>
-            <Text type="secondary" className={styles.detailCrumbCurrent}>
-              / {title}
-            </Text>
-          </div>
           <div>
             <Title level={3} style={{ margin: 0 }}>
               {title}
@@ -446,10 +435,7 @@ function AIDetailPage({
           </div>
         </div>
       </header>
-      <div
-        className={`${styles.detailBody} ${scroll ? styles.detailBodyScroll : ""}`}
-        data-testid="ai-detail-body"
-      >
+      <div className={styles.detailBody} data-testid="ai-detail-body">
         {children}
       </div>
     </main>
@@ -800,7 +786,6 @@ function RunRecordsPage() {
     <AIDetailPage
       title={t("ai.module.runs.title")}
       description={t("ai.module.runs.description")}
-      scroll
     >
       <RunRecordsPanel />
     </AIDetailPage>
@@ -837,7 +822,6 @@ export default function AI() {
           <AIDetailPage
             title={t("ai.module.manager.title")}
             description={t("ai.module.manager.description")}
-            scroll
           >
             <AgentManagerPanel />
           </AIDetailPage>

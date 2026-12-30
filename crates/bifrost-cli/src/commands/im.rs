@@ -96,7 +96,7 @@ fn handle_im_provider(host: &str, port: u16, args: &[String]) -> Result<()> {
             let name = args.get(1).ok_or_else(|| {
                 bifrost_core::BifrostError::Config("provider name required".to_string())
             })?;
-            let url = api_url(host, port, &format!("/providers/{}", name));
+            let url = provider_url(host, port, name, "");
             let resp = http_get(&url)?;
             if args[2..].iter().any(|a| a == "--json") {
                 println!("{}", serde_json::to_string_pretty(&resp)?);
@@ -136,7 +136,7 @@ fn handle_im_provider(host: &str, port: u16, args: &[String]) -> Result<()> {
                 bifrost_core::BifrostError::Config("provider name required".to_string())
             })?;
             let body = parse_provider_update_args(&args[2..])?;
-            let url = api_url(host, port, &format!("/providers/{}", name));
+            let url = provider_url(host, port, name, "");
             let resp = http_patch(&url, &body)?;
             println!(
                 "{} Provider '{}' updated.",
@@ -149,7 +149,7 @@ fn handle_im_provider(host: &str, port: u16, args: &[String]) -> Result<()> {
             let name = args.get(1).ok_or_else(|| {
                 bifrost_core::BifrostError::Config("provider name required".to_string())
             })?;
-            let url = api_url(host, port, &format!("/providers/{}", name));
+            let url = provider_url(host, port, name, "");
             http_delete(&url)?;
             println!("{} Provider '{}' deleted.", "✓".bright_green(), name);
             Ok(())
@@ -158,7 +158,7 @@ fn handle_im_provider(host: &str, port: u16, args: &[String]) -> Result<()> {
             let name = args.get(1).ok_or_else(|| {
                 bifrost_core::BifrostError::Config("provider name required".to_string())
             })?;
-            let url = api_url(host, port, &format!("/providers/{}/status", name));
+            let url = provider_url(host, port, name, "/status");
             let resp = http_get(&url)?;
             print_provider_status(name, &resp);
             Ok(())
@@ -177,7 +177,7 @@ fn handle_im_provider(host: &str, port: u16, args: &[String]) -> Result<()> {
                     "--format must be one of: human, json, json-pretty".to_string(),
                 ));
             }
-            let url = api_url(host, port, &format!("/providers/{name}/capabilities"));
+            let url = provider_url(host, port, name, "/capabilities");
             let resp = http_get(&url)?;
             print_provider_capabilities(&resp, format)?;
             Ok(())
@@ -599,7 +599,7 @@ fn handle_feishu_provider_setup(host: &str, port: u16, args: &ProviderAddArgs) -
             .to_string()
     };
 
-    let connect_url = api_url(host, port, &format!("/providers/{}/connect", provider_id));
+    let connect_url = provider_url(host, port, &provider_id, "/connect");
     http_post(&connect_url, &json!({}))?;
     println!(
         "{} Provider '{}' created and connected with runner '{}'.",
@@ -624,11 +624,7 @@ fn handle_weixin_provider_setup(host: &str, port: u16, args: &ProviderAddArgs) -
     let resp = http_post(&create_url, &provider_body)?;
     let provider_id = resp["id"].as_str().unwrap_or(&args.id).to_string();
 
-    let start_url = api_url(
-        host,
-        port,
-        &format!("/providers/{}/weixin-login/start", provider_id),
-    );
+    let start_url = provider_url(host, port, &provider_id, "/weixin-login/start");
     let start = http_post(&start_url, &json!({}))?;
     let scan_url = required_string(&start, "scan_url")?.to_string();
     let expires_in_seconds = start["expires_in_seconds"].as_u64().unwrap_or(120);
@@ -645,11 +641,7 @@ fn handle_weixin_provider_setup(host: &str, port: u16, args: &ProviderAddArgs) -
 
     loop {
         thread::sleep(Duration::from_secs(interval_seconds));
-        let status_url = api_url(
-            host,
-            port,
-            &format!("/providers/{}/weixin-login/status", provider_id),
-        );
+        let status_url = provider_url(host, port, &provider_id, "/weixin-login/status");
         let status = http_get(&status_url)?;
         match status["status"].as_str().unwrap_or("pending") {
             "confirmed" | "authorized" => break,
@@ -684,7 +676,7 @@ fn handle_weixin_provider_setup(host: &str, port: u16, args: &ProviderAddArgs) -
         }
     }
 
-    let connect_url = api_url(host, port, &format!("/providers/{}/connect", provider_id));
+    let connect_url = provider_url(host, port, &provider_id, "/connect");
     http_post(&connect_url, &json!({}))?;
     println!(
         "{} Provider '{}' created and connected with runner '{}'.",
@@ -1378,8 +1370,7 @@ fn handle_im_send(host: &str, port: u16, args: &[String]) -> Result<()> {
     }
     let provider_id = resolve_send_provider_id(host, port, &send_args)?;
 
-    let capabilities_path = format!("/providers/{provider_id}/capabilities");
-    let capabilities_url = api_url(host, port, &capabilities_path);
+    let capabilities_url = provider_url(host, port, &provider_id, "/capabilities");
     let capabilities = http_get(&capabilities_url)?;
     let parts = prepare_send_parts(host, port, &provider_id, &send_args, &capabilities)?;
     let body = build_send_body(&provider_id, &send_args, parts)?;
@@ -2396,6 +2387,14 @@ fn print_task_runs(resp: &Value) {
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
+fn provider_url(host: &str, port: u16, id: &str, suffix: &str) -> String {
+    api_url(
+        host,
+        port,
+        &format!("/providers/{}{suffix}", urlencoding::encode(id)),
+    )
+}
+
 fn api_url(host: &str, port: u16, path: &str) -> String {
     format!("http://{}:{}{}{}", host, port, IM_GATEWAY_API_PREFIX, path)
 }
@@ -2573,11 +2572,7 @@ fn handle_im_messages(host: &str, port: u16, args: &[String]) -> Result<()> {
                 format!("?{}", query_parts.join("&"))
             };
 
-            let url = api_url(
-                host,
-                port,
-                &format!("/providers/{}/messages{}", pid, query_str),
-            );
+            let url = provider_url(host, port, pid, &format!("/messages{query_str}"));
             let resp = http_get(&url)?;
             print_message_logs(&resp);
             Ok(())
@@ -2588,7 +2583,7 @@ fn handle_im_messages(host: &str, port: u16, args: &[String]) -> Result<()> {
                     "provider id required: bifrost im messages clear <provider-id>".to_string(),
                 )
             })?;
-            let url = api_url(host, port, &format!("/providers/{}/messages", provider));
+            let url = provider_url(host, port, provider, "/messages");
             http_delete(&url)?;
             println!(
                 "{} Messages cleared for provider '{}'.",

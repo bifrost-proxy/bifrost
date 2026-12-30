@@ -302,9 +302,12 @@ pub(super) async fn handle_manager(
             _ => method_not_allowed(),
         };
     }
-    if let Some(provider_id) = rest.strip_prefix("/workspaces/") {
+    if let Some(raw_id) = rest.strip_prefix("/workspaces/") {
+        let Some(provider_id) = super::providers::decode_provider_id(raw_id) else {
+            return error_response(StatusCode::BAD_REQUEST, "Invalid provider ID");
+        };
         return match *req.method() {
-            Method::GET => handle_get_workspace(service, provider_id),
+            Method::GET => handle_get_workspace(service, &provider_id),
             _ => method_not_allowed(),
         };
     }

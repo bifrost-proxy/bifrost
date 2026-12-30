@@ -34,9 +34,6 @@ const zhCN: Record<keyof typeof en, string> = {
   "hub.metric.workspaces": "工作区",
   "hub.metric.activeWorkers": "活跃 Worker",
 
-  // Detail page
-  "detail.home": "AI 首页",
-
   // Run records
   "runs.overview": "运行概览",
   "runs.runningNow": "正在运行",

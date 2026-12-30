@@ -375,6 +375,10 @@ export interface ConnectionStatus {
 const BASE = "/im-gateway";
 
 // Providers
+function providerPath(id: string): string {
+  return `${BASE}/providers/${encodeURIComponent(id)}`;
+}
+
 export async function listProviders(): Promise<ImProviderConfig[]> {
   return get(`${BASE}/providers`);
 }
@@ -386,42 +390,42 @@ export async function createProvider(
 }
 
 export async function getProvider(id: string): Promise<ImProviderConfig> {
-  return get(`${BASE}/providers/${id}`);
+  return get(providerPath(id));
 }
 
 export async function updateProvider(
   id: string,
   data: Partial<ImProviderConfig> & { app_secret?: string },
 ): Promise<ImProviderConfig> {
-  return patch(`${BASE}/providers/${id}`, data);
+  return patch(providerPath(id), data);
 }
 
 export async function deleteProvider(id: string): Promise<void> {
-  return del(`${BASE}/providers/${id}`);
+  return del(providerPath(id));
 }
 
 export async function getProviderStatus(
   id: string,
 ): Promise<ConnectionStatus> {
-  return get(`${BASE}/providers/${id}/status`);
+  return get(`${providerPath(id)}/status`);
 }
 
 export async function connectProvider(
   id: string,
 ): Promise<{ success: boolean; message?: string }> {
-  return post(`${BASE}/providers/${id}/connect`);
+  return post(`${providerPath(id)}/connect`);
 }
 
 export async function disconnectProvider(
   id: string,
 ): Promise<{ success: boolean; message?: string }> {
-  return post(`${BASE}/providers/${id}/disconnect`);
+  return post(`${providerPath(id)}/disconnect`);
 }
 
 export async function startWeixinLogin(
   id: string,
 ): Promise<{ success: boolean; scan_url: string; expires_in_seconds: number }> {
-  return post(`${BASE}/providers/${id}/weixin-login/start`, {});
+  return post(`${providerPath(id)}/weixin-login/start`, {});
 }
 
 export async function getWeixinLoginStatus(id: string): Promise<{
@@ -431,7 +435,7 @@ export async function getWeixinLoginStatus(id: string): Promise<{
   provider?: ImProviderConfig;
   account?: { account_id: string; user_id: string; base_url: string };
 }> {
-  return get(`${BASE}/providers/${id}/weixin-login/status`);
+  return get(`${providerPath(id)}/weixin-login/status`);
 }
 
 export async function completeWeixinLogin(
@@ -441,7 +445,7 @@ export async function completeWeixinLogin(
   provider: ImProviderConfig;
   account: { account_id: string; user_id: string; base_url: string };
 }> {
-  return post(`${BASE}/providers/${id}/weixin-login/complete`, {});
+  return post(`${providerPath(id)}/weixin-login/complete`, {});
 }
 
 export async function startFeishuSetup(
@@ -526,7 +530,7 @@ export function effectiveNonOwnerDmPolicy(
 export async function listOwnerGrants(
   providerId: string,
 ): Promise<ImOwnerGrant[]> {
-  return get(`${BASE}/providers/${encodeURIComponent(providerId)}/owner-grants`);
+  return get(`${providerPath(providerId)}/owner-grants`);
 }
 
 export async function revokeOwnerGrant(
@@ -534,27 +538,27 @@ export async function revokeOwnerGrant(
   grantId: string,
 ): Promise<{ success: boolean }> {
   return del(
-    `${BASE}/providers/${encodeURIComponent(providerId)}/owner-grants/${encodeURIComponent(grantId)}`,
+    `${providerPath(providerId)}/owner-grants/${encodeURIComponent(grantId)}`,
   );
 }
 
 export async function clearOwnerGrants(
   providerId: string,
 ): Promise<{ success: boolean; removed: number }> {
-  return del(`${BASE}/providers/${encodeURIComponent(providerId)}/owner-grants`);
+  return del(`${providerPath(providerId)}/owner-grants`);
 }
 
 export async function getProviderPolicy(
   id: string,
 ): Promise<ImProviderPolicy> {
-  return get(`${BASE}/providers/${id}/policy`);
+  return get(`${providerPath(id)}/policy`);
 }
 
 export async function updateProviderPolicy(
   id: string,
   data: Partial<ImProviderPolicy>,
 ): Promise<ImProviderPolicy> {
-  return patch(`${BASE}/providers/${id}/policy`, data);
+  return patch(`${providerPath(id)}/policy`, data);
 }
 
 export async function getExternalCliConfig(): Promise<ExternalCliGatewayConfig> {
