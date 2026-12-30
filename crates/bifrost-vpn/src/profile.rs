@@ -46,6 +46,7 @@ struct Peer {
 }
 
 pub(crate) struct Profile {
+    pub plane: std::sync::Arc<crate::flows::Plane>,
     pub private_ready: std::sync::atomic::AtomicBool,
     pub channel: Option<crate::internet::sync::Pipe>,
     pub sync_status: crate::internet::sync::Status,
@@ -130,6 +131,7 @@ pub fn parse(bytes: &[u8]) -> io::Result<Profile> {
         return Ok(Profile {
             private_ready: Default::default(),
             channel: None,
+            plane: Default::default(),
             sync_status: Default::default(),
             keepalive: None,
             mtu: MTU,
@@ -184,6 +186,7 @@ pub fn parse(bytes: &[u8]) -> io::Result<Profile> {
     Ok(Profile {
         private_ready: Default::default(),
         channel: None,
+        plane: Default::default(),
         sync_status: Default::default(),
         mtu,
         preshared: peer.pre_shared_key.as_deref().map(key).transpose()?,

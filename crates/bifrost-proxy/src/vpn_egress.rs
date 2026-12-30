@@ -5,6 +5,7 @@ mod obfs;
 mod security;
 use crate::proxy::encrypted::multiplex;
 pub use crate::proxy::encrypted::sniff::tcp_hint;
+pub use crate::proxy::encrypted::tunnels::wireguard::tcp::{client_flow, client_tuple};
 use crate::proxy::encrypted::{ss, trojan, tunnels::quic_client as quic, Downstream, UdpFlow};
 pub use datagram::HysteriaOptions;
 use rustls::pki_types::{pem::PemObject, CertificateDer, ServerName};
@@ -55,6 +56,7 @@ pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<S: AsyncRead + AsyncWrite + Unpin + Send> Stream for S {}
 pub type Connection = Box<dyn Stream>;
 pub struct Client {
+    ss_sessions: Arc<tokio::sync::Semaphore>,
     parent: Option<circuit::Parent>,
     server: SocketAddr,
     password: String,
@@ -84,6 +86,7 @@ impl Client {
         uplink: Uplink,
     ) -> Self {
         Self {
+            ss_sessions: Arc::new(tokio::sync::Semaphore::new(ss::CLIENT_TCP_SLOTS)),
             parent: None,
             pins: vec![],
             websocket: None,
@@ -120,7 +123,7 @@ impl Client {
         self
     }
     async fn ss_stream(&self) -> io::Result<Connection> {
-        let socket = self.dial().await?;
+        let socket = self.dial(false).await?;
         match &self.http_obfs {
             Some(host) => obfs::wrap(socket, host),
             None => Ok(socket),
@@ -168,7 +171,7 @@ impl Client {
             tuning,
         }
     }
-    async fn dial(&self) -> io::Result<Connection> {
+    async fn dial(&self, nodelay: bool) -> io::Result<Connection> {
         if let Some((_, parent, addr)) = &self.parent {
             return Box::pin(parent.tcp(&addr.ip().to_string(), addr.port())).await;
         }
@@ -178,11 +181,13 @@ impl Client {
             TcpSocket::new_v6()?
         };
         (self.uplink.tcp)(&s, self.uplink.index, self.server.is_ipv6())?;
-        Ok(Box::new(
-            timeout(Duration::from_secs(10), s.connect(self.server)).await??,
-        ))
+        let stream = timeout(Duration::from_secs(10), s.connect(self.server)).await??;
+        if nodelay {
+            stream.set_nodelay(true)?;
+        }
+        Ok(Box::new(stream))
     }
-    async fn tls(&self) -> io::Result<Connection> {
+    async fn tls(&self, nodelay: bool) -> io::Result<Connection> {
         crate::ensure_crypto_provider();
         let mut roots = rustls::RootCertStore::empty();
         if let Some(pem) = &self.ca {
@@ -201,7 +206,7 @@ impl Client {
         let tls = tokio_rustls::TlsConnector::from(Arc::new(cfg));
         let stream = timeout(
             Duration::from_secs(10),
-            tls.connect(name, self.dial().await?),
+            tls.connect(name, self.dial(nodelay).await?),
         )
         .await??;
         verify_key(&self.pins, stream.get_ref().1.peer_certificates())?;
@@ -216,10 +221,10 @@ impl Client {
     }
     pub async fn ready(&self) -> io::Result<()> {
         match &self.transport {
-            Transport::Trojan => self.tls().await.map(drop),
+            Transport::Trojan => self.tls(false).await.map(drop),
             Transport::Shadowsocks { method } => {
                 ss::config(self.server, method, &self.password)?;
-                self.dial().await.map(drop)
+                self.dial(false).await.map(drop)
             }
             _ => self
                 .scoped(quic::authenticate(&self.quic()))
@@ -232,15 +237,23 @@ impl Client {
             Transport::Trojan => {
                 if let Some(mux) = &self.mux {
                     return mux
-                        .open(self.tls(), &self.password, host, port, false)
+                        .open(self.tls(true), &self.password, host, port, false)
                         .await;
                 }
-                let mut s = self.tls().await?;
+                let mut s = self.tls(false).await?;
                 trojan::handshake(&mut s, &self.password, host, port, false).await?;
                 Ok(s)
             }
-            Transport::Shadowsocks { method } => Ok(Box::new(
-                ss::client_over(
+            Transport::Shadowsocks { method } => {
+                // Wait before opening the socket. Never replay an encrypted
+                // request after an error. Dropping the stream frees the slot.
+                let slot = timeout(
+                    Duration::from_secs(10),
+                    self.ss_sessions.clone().acquire_owned(),
+                )
+                .await?
+                .map_err(io::Error::other)?;
+                let mut stream = ss::client_over(
                     self.ss_stream().await?,
                     self.server,
                     method,
@@ -248,8 +261,10 @@ impl Client {
                     host,
                     port,
                 )
-                .await?,
-            )),
+                .await?;
+                stream.session = Some(slot);
+                Ok(Box::new(stream))
+            }
             _ => Ok(Box::new(
                 self.scoped(quic::open_tcp(&self.quic(), host, port, None))
                     .await
@@ -261,10 +276,15 @@ impl Client {
         match &self.transport {
             Transport::Trojan => {
                 if let Some(mux) = &self.mux {
-                    let socket = mux.open(self.tls(), &self.password, ip, port, true).await?;
+                    let socket = mux
+                        .open(self.tls(true), &self.password, ip, port, true)
+                        .await?;
                     return multiplex::associate(socket, ip, port, flow).await;
                 }
-                trojan::associate(self.tls().await?, &self.password, ip, port, flow).await
+                // Trojan writes the datagram header and payload separately. Don't
+                // hold the payload until the peer sends a delayed TCP ACK.
+                let stream = self.tls(true).await?;
+                trojan::associate(stream, &self.password, ip, port, flow).await
             }
             Transport::Shadowsocks { method } => {
                 ss::associate(
@@ -329,8 +349,51 @@ pub use bifrost_admin::policy::profile_sync;
 pub mod sync_packet;
 
 #[cfg(test)]
-mod vpn_transport_tests {
+mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn shadowsocks_waits_before_dial_and_releases_on_drop_or_failure() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = Client::new(
+            listener.local_addr().unwrap(),
+            String::new(),
+            "fixture".into(),
+            None,
+            Transport::Shadowsocks {
+                method: "aes-128-gcm".into(),
+            },
+            Uplink {
+                index: 0,
+                bind: |_, _| Ok(()),
+                tcp: |_, _, _| Ok(()),
+            },
+        );
+        let slots = client.ss_sessions.clone();
+        let all = slots
+            .clone()
+            .acquire_many_owned(ss::CLIENT_TCP_SLOTS as u32)
+            .await
+            .unwrap();
+        {
+            let opening = client.tcp("192.0.2.1", 443);
+            tokio::pin!(opening);
+            assert!(futures_util::poll!(&mut opening).is_pending());
+            let accept = listener.accept();
+            tokio::pin!(accept);
+            assert!(futures_util::poll!(&mut accept).is_pending());
+            drop(all);
+            let stream = opening.await.unwrap();
+            let (_peer, _) = accept.await.unwrap();
+            assert_eq!(slots.available_permits(), ss::CLIENT_TCP_SLOTS - 1);
+            drop(stream);
+        }
+        assert_eq!(slots.available_permits(), ss::CLIENT_TCP_SLOTS);
+        client.uplink.tcp = |_, _, _| Err(io::ErrorKind::PermissionDenied.into());
+        assert!(client.tcp("192.0.2.1", 443).await.is_err());
+        assert_eq!(slots.available_permits(), ss::CLIENT_TCP_SLOTS);
+    }
+
     #[test]
     fn tuic_controller_reaches_quinn_settings() {
         for congestion in [

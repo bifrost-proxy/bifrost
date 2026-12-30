@@ -116,6 +116,18 @@ impl State {
         Some((member, ip))
     }
 
+    // Both endpoints are direct WireGuard accounts. Resolve and validate
+    // them against the same listener epoch and account generation under one
+    // read guard, without minting temporary cross-protocol identities.
+    pub(super) fn live_wireguard(&self, account: &Account) -> bool {
+        !account.rules_only
+            && !account.is_revoked()
+            && self.canonical(&account.id).is_some_and(|(device, ip)| {
+                account.address == Some(ip.into())
+                    && account.revoked.same_channel(&device.account.revoked)
+            })
+    }
+
     pub(super) fn canonical_service_identity(&self, id: &str) -> Option<PrivateIdentity> {
         let (device, ip) = self.canonical(id)?;
         Some(PrivateIdentity {
