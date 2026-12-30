@@ -234,7 +234,7 @@ pub(crate) async fn read_single_device(
     dev: &tun_rs::AsyncDevice,
     buf: &mut [u8],
 ) -> io::Result<usize> {
-    if !dev.get_ref().tcp_gso() {
+    if !dev.tcp_gso() {
         return dev.recv(buf).await;
     }
     let mut raw = vec![0u8; tun_rs::VIRTIO_NET_HDR_LEN + buf.len()];
@@ -252,7 +252,7 @@ pub(crate) async fn read_single_device(
 
 #[cfg(target_os = "linux")]
 pub(crate) async fn write_single_device(dev: &tun_rs::AsyncDevice, buf: &[u8]) -> io::Result<()> {
-    let written = if dev.get_ref().tcp_gso() {
+    let written = if dev.tcp_gso() {
         let hdr = [0u8; tun_rs::VIRTIO_NET_HDR_LEN];
         dev.send_vectored(&[io::IoSlice::new(&hdr), io::IoSlice::new(buf)])
             .await?

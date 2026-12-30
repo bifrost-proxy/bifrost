@@ -275,6 +275,66 @@ mod linux {
         0
     }
 
+    /// Perform one non-blocking `recvmmsg` syscall synchronously so no raw
+    /// `iovec` or `mmsghdr` pointers ever live across an `.await` point.
+    fn try_recvmmsg_once(
+        socket: &UdpSocket,
+        bufs: &mut [Vec<u8>],
+        gro_enabled: bool,
+    ) -> io::Result<Vec<(usize, usize)>> {
+        let cmsg_len = unsafe { libc::CMSG_SPACE(std::mem::size_of::<u16>() as u32) as usize };
+        let mut cmsgs = vec![vec![0u64; cmsg_len.div_ceil(8)]; bufs.len()];
+        let mut iovecs: Vec<libc::iovec> = bufs
+            .iter_mut()
+            .map(|b| libc::iovec {
+                iov_base: b.as_mut_ptr().cast(),
+                iov_len: b.len(),
+            })
+            .collect();
+        let mut msgs: Vec<libc::mmsghdr> = iovecs
+            .iter_mut()
+            .zip(cmsgs.iter_mut())
+            .map(|(iov, cmsg)| {
+                let mut m: libc::mmsghdr = unsafe { MaybeUninit::zeroed().assume_init() };
+                m.msg_hdr.msg_iov = iov;
+                m.msg_hdr.msg_iovlen = 1;
+                if gro_enabled {
+                    m.msg_hdr.msg_control = cmsg.as_mut_ptr().cast();
+                    m.msg_hdr.msg_controllen = cmsg_len as _;
+                }
+                m
+            })
+            .collect();
+        let count = socket.try_io(Interest::READABLE, || {
+            // SAFETY: `msgs`, `iovecs`, `bufs`, and `cmsgs` live on this synchronous
+            // stack frame for the entire duration of the non-blocking syscall.
+            let rc = unsafe {
+                libc::recvmmsg(
+                    socket.as_raw_fd(),
+                    msgs.as_mut_ptr(),
+                    msgs.len() as libc::c_uint,
+                    libc::MSG_DONTWAIT,
+                    ptr::null_mut(),
+                )
+            };
+            if rc < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(rc as usize)
+            }
+        })?;
+        let mut meta = Vec::with_capacity(count);
+        for m in &msgs[..count] {
+            let gro = if gro_enabled {
+                parse_gro_cmsg(&m.msg_hdr)
+            } else {
+                0
+            };
+            meta.push((m.msg_len as usize, gro));
+        }
+        Ok(meta)
+    }
+
     pub(super) async fn recv_batch_linux(
         socket: &UdpSocket,
         out: &mut Vec<Vec<u8>>,
@@ -298,51 +358,11 @@ mod linux {
                 b.resize(slot_cap, 0);
             }
         }
-        let cmsg_len = unsafe { libc::CMSG_SPACE(std::mem::size_of::<u16>() as u32) as usize };
-        let mut cmsgs = vec![vec![0u64; cmsg_len.div_ceil(8)]; batch_slots];
-        let mut iovecs: Vec<libc::iovec> = bufs
-            .iter_mut()
-            .map(|b| libc::iovec {
-                iov_base: b.as_mut_ptr().cast(),
-                iov_len: b.len(),
-            })
-            .collect();
-        let mut msgs: Vec<libc::mmsghdr> = iovecs
-            .iter_mut()
-            .zip(cmsgs.iter_mut())
-            .map(|(iov, cmsg)| {
-                let mut m: libc::mmsghdr = unsafe { MaybeUninit::zeroed().assume_init() };
-                m.msg_hdr.msg_iov = iov;
-                m.msg_hdr.msg_iovlen = 1;
-                if gro_enabled {
-                    m.msg_hdr.msg_control = cmsg.as_mut_ptr().cast();
-                    m.msg_hdr.msg_controllen = cmsg_len as _;
-                }
-                m
-            })
-            .collect();
 
-        let count = loop {
+        let meta = loop {
             socket.readable().await?;
-            match socket.try_io(Interest::READABLE, || {
-                // SAFETY: `msgs`, `iovecs`, `bufs`, and `cmsgs` remain pinned in place
-                // for the duration of this non-blocking syscall.
-                let rc = unsafe {
-                    libc::recvmmsg(
-                        socket.as_raw_fd(),
-                        msgs.as_mut_ptr(),
-                        batch_slots as libc::c_uint,
-                        libc::MSG_DONTWAIT,
-                        ptr::null_mut(),
-                    )
-                };
-                if rc < 0 {
-                    Err(io::Error::last_os_error())
-                } else {
-                    Ok(rc as usize)
-                }
-            }) {
-                Ok(n) if n > 0 => break n,
+            match try_recvmmsg_once(socket, &mut bufs, gro_enabled) {
+                Ok(m) if !m.is_empty() => break m,
                 Ok(_) => continue,
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
                 Err(err) => {
@@ -356,14 +376,8 @@ mod linux {
 
         let before = out.len();
         for (i, mut buf) in bufs.into_iter().enumerate() {
-            if i < count {
-                let len = msgs[i].msg_len as usize;
+            if let Some(&(len, gro)) = meta.get(i) {
                 buf.truncate(len);
-                let gro = if gro_enabled {
-                    parse_gro_cmsg(&msgs[i].msg_hdr)
-                } else {
-                    0
-                };
                 split_gro_datagram(buf, gro, out, pool);
             } else if !gro_enabled {
                 pool.put(buf);
@@ -408,41 +422,47 @@ mod linux {
         })
     }
 
+    /// Perform one non-blocking `sendmmsg` syscall synchronously so no raw
+    /// `iovec` or `mmsghdr` pointers ever live across an `.await` point.
+    fn try_sendmmsg_once(socket: &UdpSocket, slice: &[Vec<u8>]) -> io::Result<usize> {
+        let mut iovecs: Vec<libc::iovec> = slice
+            .iter()
+            .map(|p| libc::iovec {
+                iov_base: p.as_ptr().cast_mut().cast(),
+                iov_len: p.len(),
+            })
+            .collect();
+        let mut msgs: Vec<libc::mmsghdr> = iovecs
+            .iter_mut()
+            .map(|iov| {
+                let mut m: libc::mmsghdr = unsafe { MaybeUninit::zeroed().assume_init() };
+                m.msg_hdr.msg_iov = iov;
+                m.msg_hdr.msg_iovlen = 1;
+                m
+            })
+            .collect();
+        socket.try_io(Interest::WRITABLE, || {
+            let rc = unsafe {
+                libc::sendmmsg(
+                    socket.as_raw_fd(),
+                    msgs.as_mut_ptr(),
+                    msgs.len() as libc::c_uint,
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            if rc < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(rc as usize)
+            }
+        })
+    }
+
     async fn send_mmsg_chunk(socket: &UdpSocket, packets: &[Vec<u8>]) -> io::Result<usize> {
         let mut offset = 0usize;
         while offset < packets.len() {
             let slice = &packets[offset..packets.len().min(offset + UDP_BATCH)];
-            let mut iovecs: Vec<libc::iovec> = slice
-                .iter()
-                .map(|p| libc::iovec {
-                    iov_base: p.as_ptr().cast_mut().cast(),
-                    iov_len: p.len(),
-                })
-                .collect();
-            let mut msgs: Vec<libc::mmsghdr> = iovecs
-                .iter_mut()
-                .map(|iov| {
-                    let mut m: libc::mmsghdr = unsafe { MaybeUninit::zeroed().assume_init() };
-                    m.msg_hdr.msg_iov = iov;
-                    m.msg_hdr.msg_iovlen = 1;
-                    m
-                })
-                .collect();
-            match socket.try_io(Interest::WRITABLE, || {
-                let rc = unsafe {
-                    libc::sendmmsg(
-                        socket.as_raw_fd(),
-                        msgs.as_mut_ptr(),
-                        msgs.len() as libc::c_uint,
-                        libc::MSG_DONTWAIT,
-                    )
-                };
-                if rc < 0 {
-                    Err(io::Error::last_os_error())
-                } else {
-                    Ok(rc as usize)
-                }
-            }) {
+            match try_sendmmsg_once(socket, slice) {
                 Ok(n) if n > 0 => offset += n,
                 Ok(_) => socket.writable().await?,
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
