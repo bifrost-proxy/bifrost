@@ -3,6 +3,7 @@ use super::*;
 use bifrost_proxy::vpn_egress::Connection;
 use serde::Deserialize;
 use serde_json::Value;
+use std::sync::atomic::Ordering::Relaxed;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -174,17 +175,41 @@ struct Upstream {
     stream: Connection,
     route: paths::Route,
     meter: flows::Meter,
+    exit: Arc<Exit>,
+    protocol: &'static str,
+    _active_tcp: crate::metrics::ActiveFlowGuard,
+    _proto_active: crate::metrics::ProtocolActiveGuard,
 }
+pub(super) fn record_local_outcome(exit: &Exit, route: &paths::Route, protocol: &str, ok: bool) {
+    if !route.path.is_empty() {
+        exit.plan.paths.record_forward_result(route, ok);
+    }
+    if !ok {
+        exit.plane.relay_errors.fetch_add(1, Relaxed);
+        exit.plane.protocols.record_error(protocol);
+    }
+}
+
+pub(super) fn route_protocol(exit: &Exit, route: &paths::Route) -> &'static str {
+    if route.path.is_empty() {
+        "direct"
+    } else {
+        exit.plan.paths.protocol(route).unwrap_or(exit.protocol)
+    }
+}
+
 impl Upstream {
     async fn forward(
         mut self,
         mut local: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     ) -> io::Result<()> {
         let mut stream = self.meter.stream(&mut self.stream);
-        tokio::select! {
+        let result = tokio::select! {
             r=tokio::io::copy_bidirectional(&mut local,&mut stream)=>r.map(drop),
             _=self.route.interrupted()=>Err(io::ErrorKind::ConnectionAborted.into())
-        }
+        };
+        record_local_outcome(&self.exit, &self.route, self.protocol, result.is_ok());
+        result
     }
 }
 struct Destination {
@@ -215,8 +240,20 @@ impl Destination {
             process: &ctx.process,
             protocol,
         };
-        let decision = exit.evaluate(&mut t, exit.mode != "smart").await?;
-        let route = exit.path(exit.outbound(t.addr, domain, decision)?)?;
+        let resolved = exit
+            .evaluate(&mut t, exit.mode != "smart")
+            .await
+            .and_then(|decision| {
+                exit.outbound(t.addr, domain, decision)
+                    .and_then(|choice| exit.path(choice))
+            });
+        let route = match resolved {
+            Ok(route) => route,
+            Err(err) => {
+                exit.plane.protocols.record_connection("Rejected");
+                return Err(err);
+            }
+        };
         if route.path.is_empty() && t.addr.ip().is_unspecified() {
             let ip = exit.route_lookup(domain, false, None).await?;
             t.addr.set_ip(ip)
@@ -231,12 +268,15 @@ impl Destination {
         {
             return Err(invalid("Local proxy loop"));
         }
+        let proto = exit.plan.paths.protocol(&route).unwrap_or("Direct");
+        exit.plane.protocols.record_connection(proto);
         let meter = ctx.journal.begin(
             src,
             t.addr,
             if network == "tcp" { "TCP" } else { "UDP" },
-            exit.plan.paths.protocol(&route).unwrap_or("Direct"),
+            proto,
         );
+        meter.attach_plane(exit.plane.clone());
         meter.label(domain, None);
         Ok((t.addr, route, meter))
     }
@@ -247,20 +287,48 @@ impl Destination {
         protocol: &str,
     ) -> io::Result<Upstream> {
         let (dst, route, meter) = self.route(ctx, src, "tcp", protocol).await?;
+        ctx.exit.plane.tcp_admitted.fetch_add(1, Relaxed);
+        let proto = route_protocol(&ctx.exit, &route);
+        let _active_tcp = ctx.exit.plane.enter_tcp();
+        let _proto_active = crate::metrics::ProtocolMetrics::enter_active(&ctx.exit.plane, proto);
         let stream = if route.path.is_empty() && dst.ip().is_loopback() {
-            Box::new(TcpStream::connect(dst).await?) as Connection
+            let start = Instant::now();
+            match TcpStream::connect(dst).await {
+                Ok(stream) => {
+                    ctx.exit
+                        .plane
+                        .protocols
+                        .record_connect_latency("direct", start.elapsed());
+                    Box::new(stream) as Connection
+                }
+                Err(err) => {
+                    ctx.exit.plane.relay_errors.fetch_add(1, Relaxed);
+                    ctx.exit.plane.protocols.record_error("direct");
+                    return Err(err);
+                }
+            }
         } else {
             let host = if dst.ip().is_unspecified() {
                 self.host.clone()
             } else {
                 dst.ip().to_string()
             };
-            ctx.exit.open_tcp(&route, dst, &host).await?
+            match ctx.exit.open_tcp(&route, dst, &host).await {
+                Ok(stream) => stream,
+                Err(err) => {
+                    ctx.exit.plane.relay_errors.fetch_add(1, Relaxed);
+                    return Err(err);
+                }
+            }
         };
         Ok(Upstream {
             stream,
             route,
             meter,
+            exit: ctx.exit.clone(),
+            protocol: proto,
+            _active_tcp,
+            _proto_active,
         })
     }
 }

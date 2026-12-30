@@ -785,6 +785,29 @@ impl Graph {
         }
         recovered
     }
+    pub(crate) fn is_circuit_open(&self, member: usize, now: Instant) -> bool {
+        if self
+            .items
+            .get(member)
+            .is_some_and(|item| item.state.lock().unwrap().quality.is_open(now))
+        {
+            return true;
+        }
+        self.route(member).is_ok_and(|route| {
+            route.path.iter().any(|&idx| {
+                self.items
+                    .get(idx)
+                    .is_some_and(|item| item.state.lock().unwrap().quality.is_open(now))
+            })
+        })
+    }
+    pub(crate) fn probeable_members(&self, members: &[usize], now: Instant) -> Vec<usize> {
+        members
+            .iter()
+            .copied()
+            .filter(|&m| self.route(m).is_ok() && !self.is_circuit_open(m, now))
+            .collect()
+    }
     pub async fn probes(&self, index: u32, updates: &crate::refresh::Updates) {
         let mut force = true;
         loop {
@@ -793,7 +816,9 @@ impl Graph {
             for (i, item) in self.items.iter().enumerate() {
                 let Kind::Group(g) = &item.kind else { continue };
                 let Some(t) = &g.test else { continue };
-                let recovery_due = half_open.iter().any(|m| g.members.contains(m));
+                let recovery_due = half_open
+                    .iter()
+                    .any(|&idx| g.members.contains(&idx) || self.group_uses_node(i, idx));
                 {
                     let mut s = item.state.lock().unwrap();
                     if !force
@@ -807,11 +832,7 @@ impl Graph {
                 }
                 let mut probe_results = Vec::new();
                 for batch in g.members.chunks(8) {
-                    let active_members: Vec<usize> = batch
-                        .iter()
-                        .copied()
-                        .filter(|&m| self.route(m).is_ok())
-                        .collect();
+                    let active_members = self.probeable_members(batch, tick_now);
                     let outcomes = futures_util::future::join_all(
                         active_members
                             .iter()
