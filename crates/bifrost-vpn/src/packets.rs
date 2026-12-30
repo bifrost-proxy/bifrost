@@ -11,9 +11,9 @@ pub struct Flow {
 }
 pub struct Packet {
     pub flow: Flow,
-    new_syn: bool,
-    fin: bool,
-    reset: bool,
+    pub(super) new_syn: bool,
+    pub(super) fin: bool,
+    pub(super) reset: bool,
     echo_request: bool,
 }
 

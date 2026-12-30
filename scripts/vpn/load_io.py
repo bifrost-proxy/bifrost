@@ -92,6 +92,10 @@ async def run(host, count, size, direction, limit):
             await aio.gather(write(w, up, paced), read(r, down))
             if await r.readexactly(2) != b"OK":
                 raise ValueError("invalid ack")
+            # The sink closes after its acknowledgement. Wait for its FIN
+            # before rebinding, so the source does not enter TIME_WAIT.
+            if local and await r.read(1):
+                raise ValueError("unexpected data after ack")
             times.append(now() - t)
         finally:
             w.close()
@@ -128,6 +132,8 @@ async def run(host, count, size, direction, limit):
     for result in results:
         if result is not None:
             key = type(result).__name__
+            if isinstance(result, OSError) and result.errno is not None:
+                key += f"({result.errno})"
             errors[key] = errors.get(key, 0) + 1
     stop.set()
     await task
