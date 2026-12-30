@@ -180,6 +180,21 @@ impl<L: Link> Link for Private<'_, L> {
     ) -> io::Result<usize> {
         self.dev.write_batch(scratch, batch).await
     }
+    async fn read_slab(
+        &self,
+        bufs: &mut [[u8; crate::tunnel::tun_io::SLOT_CAP]],
+        lens: &mut [usize],
+    ) -> io::Result<usize> {
+        Ok(crate::tunnel::tun_io::drain_channel_slab(&mut *self.rx.lock().await, bufs, lens).await)
+    }
+    async fn write_slab(
+        &self,
+        bufs: &[[u8; crate::tunnel::tun_io::SLOT_CAP]],
+        lens: &[usize],
+        order: &[usize],
+    ) -> io::Result<usize> {
+        self.dev.write_slab(bufs, lens, order).await
+    }
 }
 type Datagram = (Vec<u8>, SocketAddr, SocketAddr);
 // One bounded input per UDP association. The adapter must never await a
@@ -321,7 +336,7 @@ async fn forward(
     let mut datagrams = JoinSet::new();
     let mut flows = HashMap::<(SocketAddr, SocketAddr), DatagramTx>::new();
     let rx_pool = crate::tunnel::pool::BufPool::default();
-    let tx_pool = crate::tunnel::pool::BufPool::tun_tx();
+    let tx_pool = crate::tunnel::pool::BufPool::default();
     // Never await a channel write inside the dispatch branches. The same
     // task drives the consumers that free its capacity. Keep each pump pinned
     // so other ready branches cannot cancel an in-flight frame.
@@ -395,7 +410,7 @@ async fn forward(
     let tx_pool_ref = &tx_pool;
     let egress = async move {
         let mut chunks = frames.ready_chunks(crate::tunnel::tun_io::TUN_BATCH);
-        let mut scratch = crate::tunnel::tun_io::TunWriteScratch::default();
+        let mut scratch = crate::tunnel::tun_io::TunWriteScratch;
         let mut write_batch = Vec::with_capacity(crate::tunnel::tun_io::TUN_BATCH);
         while let Some(chunk) = chunks.next().await {
             write_batch.clear();
@@ -403,12 +418,13 @@ async fn forward(
             for item in chunk {
                 let packet = item?;
                 tx_bytes += packet.len() as u64;
-                write_batch.push(crate::tunnel::tun_io::pack_with_headroom(
-                    tx_pool_ref,
-                    &packet,
-                ));
                 if native && packet.capacity() <= 2 * mtu as usize {
+                    let mut buf = tx_pool_ref.take();
+                    buf.extend_from_slice(&packet);
+                    write_batch.push(buf);
                     let _ = recycle.try_send(packet);
+                } else {
+                    write_batch.push(packet);
                 }
             }
             if !write_batch.is_empty() {
@@ -674,6 +690,15 @@ mod udp_priority_tests {
             2
         );
         assert_eq!(out, vec![vec![1, 2, 3], vec![4, 5]]);
+        tx.send(vec![9, 8]).await.unwrap();
+        let mut rslab = [[0u8; crate::tunnel::tun_io::SLOT_CAP]; 2];
+        let mut rlens = [0usize; 2];
+        assert_eq!(
+            priv_link.read_slab(&mut rslab, &mut rlens).await.unwrap(),
+            1
+        );
+        assert_eq!(&rslab[0][..rlens[0]], &[9, 8]);
+        assert_eq!(priv_link.write_slab(&rslab, &rlens, &[0]).await.unwrap(), 1);
         drop(tx);
         assert_eq!(
             priv_link
@@ -684,8 +709,8 @@ mod udp_priority_tests {
             io::ErrorKind::BrokenPipe
         );
 
-        let mut wscratch = crate::tunnel::tun_io::TunWriteScratch::default();
-        let mut batch = vec![crate::tunnel::tun_io::pack_with_headroom(&pool, b"reply")];
+        let mut wscratch = crate::tunnel::tun_io::TunWriteScratch;
+        let mut batch = vec![b"reply".to_vec()];
         assert_eq!(
             priv_link
                 .write_batch(&mut wscratch, &mut batch)
@@ -693,7 +718,10 @@ mod udp_priority_tests {
                 .unwrap(),
             1
         );
-        assert_eq!(*dev.writes.lock().unwrap(), vec![b"reply".to_vec()]);
+        assert_eq!(
+            *dev.writes.lock().unwrap(),
+            vec![vec![9, 8], b"reply".to_vec()]
+        );
     }
 
     #[tokio::test]

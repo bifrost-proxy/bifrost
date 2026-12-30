@@ -253,37 +253,52 @@ pub(crate) trait Link {
         batch: &mut [Vec<u8>],
     ) -> io::Result<usize> {
         for pkt in batch.iter() {
-            let payload = tun_io::payload_after_headroom(pkt);
-            if !payload.is_empty() {
-                self.write(payload).await?;
+            if !pkt.is_empty() {
+                self.write(pkt).await?;
             }
         }
         Ok(batch.len())
     }
+
+    async fn read_slab(
+        &self,
+        bufs: &mut [[u8; tun_io::SLOT_CAP]],
+        lens: &mut [usize],
+    ) -> io::Result<usize> {
+        let n = self.read(&mut bufs[0]).await?;
+        if n == 0 {
+            return Ok(0);
+        }
+        lens[0] = n;
+        Ok(1)
+    }
+
+    async fn write_slab(
+        &self,
+        bufs: &[[u8; tun_io::SLOT_CAP]],
+        lens: &[usize],
+        order: &[usize],
+    ) -> io::Result<usize> {
+        let mut written = 0usize;
+        for &idx in order {
+            let len = lens[idx];
+            if len != 0 {
+                self.write(&bufs[idx][..len]).await?;
+                written += 1;
+            }
+        }
+        Ok(written)
+    }
 }
 impl Link for tun_rs::AsyncDevice {
     async fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
-        #[cfg(target_os = "linux")]
-        {
-            tun_io::read_single_device(self, buf).await
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            self.recv(buf).await
-        }
+        self.recv(buf).await
     }
     async fn write(&self, buf: &[u8]) -> io::Result<()> {
-        #[cfg(target_os = "linux")]
-        {
-            tun_io::write_single_device(self, buf).await
+        if self.send(buf).await? != buf.len() {
+            return Err(io::ErrorKind::WriteZero.into());
         }
-        #[cfg(not(target_os = "linux"))]
-        {
-            if self.send(buf).await? != buf.len() {
-                return Err(io::ErrorKind::WriteZero.into());
-            }
-            Ok(())
-        }
+        Ok(())
     }
     async fn read_batch(
         &self,
@@ -299,6 +314,21 @@ impl Link for tun_rs::AsyncDevice {
         batch: &mut [Vec<u8>],
     ) -> io::Result<usize> {
         tun_io::write_batch_device(self, scratch, batch).await
+    }
+    async fn read_slab(
+        &self,
+        bufs: &mut [[u8; tun_io::SLOT_CAP]],
+        lens: &mut [usize],
+    ) -> io::Result<usize> {
+        tun_io::read_slab_device(self, bufs, lens).await
+    }
+    async fn write_slab(
+        &self,
+        bufs: &[[u8; tun_io::SLOT_CAP]],
+        lens: &[usize],
+        order: &[usize],
+    ) -> io::Result<usize> {
+        tun_io::write_slab_device(self, bufs, lens, order).await
     }
 }
 pub struct Probe;
@@ -532,7 +562,7 @@ mod tests {
         assert!(!route_ready(ip, |a| (a == DNS).then_some(ip)));
         assert_eq!(inactive().kind(), io::ErrorKind::TimedOut);
         Probe.write(&[]).await.unwrap();
-        let mut scratch = tun_io::TunWriteScratch::default();
+        let mut scratch = tun_io::TunWriteScratch;
         assert_eq!(Probe.write_batch(&mut scratch, &mut []).await.unwrap(), 0);
     }
 }

@@ -65,6 +65,21 @@ impl<L: Link> Link for Queue<'_, L> {
     ) -> io::Result<usize> {
         self.dev.write_batch(scratch, batch).await
     }
+    async fn read_slab(
+        &self,
+        bufs: &mut [[u8; super::tun_io::SLOT_CAP]],
+        lens: &mut [usize],
+    ) -> io::Result<usize> {
+        Ok(super::tun_io::drain_channel_slab(&mut *self.rx.lock().await, bufs, lens).await)
+    }
+    async fn write_slab(
+        &self,
+        bufs: &[[u8; super::tun_io::SLOT_CAP]],
+        lens: &[usize],
+        order: &[usize],
+    ) -> io::Result<usize> {
+        self.dev.write_slab(bufs, lens, order).await
+    }
 }
 pub(super) async fn run<L: Link>(
     p: &Profile,
