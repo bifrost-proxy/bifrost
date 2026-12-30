@@ -1,6 +1,7 @@
 //! Adapter from native VPN flows to the existing encrypted client implementations.
 pub(crate) mod circuit;
 mod datagram;
+pub mod ech;
 mod obfs;
 mod security;
 use crate::proxy::encrypted::multiplex;
@@ -56,6 +57,7 @@ pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<S: AsyncRead + AsyncWrite + Unpin + Send> Stream for S {}
 pub type Connection = Box<dyn Stream>;
 pub struct Client {
+    ech: Option<ech::Config>,
     ss_sessions: Arc<tokio::sync::Semaphore>,
     parent: Option<circuit::Parent>,
     server: SocketAddr,
@@ -86,6 +88,7 @@ impl Client {
         uplink: Uplink,
     ) -> Self {
         Self {
+            ech: None,
             ss_sessions: Arc::new(tokio::sync::Semaphore::new(ss::CLIENT_TCP_SLOTS)),
             parent: None,
             pins: vec![],
@@ -100,6 +103,10 @@ impl Client {
             transport,
             uplink,
         }
+    }
+    pub fn with_ech(mut self, config: Option<ech::Config>) -> Self {
+        self.ech = config;
+        self
     }
     pub fn with_tls_options(mut self, pins: Vec<[u8; 32]>, websocket: Option<String>) -> Self {
         self.pins = pins;
@@ -161,6 +168,7 @@ impl Client {
             uuid,
             password: self.password.clone(),
             ca_pem: self.ca.clone(),
+            ech: self.ech.clone(),
             pins: self.pins.clone(),
             options: self.options.clone(),
             udp_relay_mode: if reliable {
@@ -199,9 +207,17 @@ impl Client {
         } else {
             roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned())
         }
-        let cfg = rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let cfg = if let Some(ech) = &self.ech {
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_ech(ech.mode())
+            .map_err(io::Error::other)?
+        } else {
+            rustls::ClientConfig::builder()
+        }
+        .with_root_certificates(roots)
+        .with_no_client_auth();
         let name = ServerName::try_from(self.name.clone()).map_err(io::Error::other)?;
         let tls = tokio_rustls::TlsConnector::from(Arc::new(cfg));
         let stream = timeout(

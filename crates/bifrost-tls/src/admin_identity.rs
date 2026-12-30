@@ -104,6 +104,7 @@ pub fn admin_server_config(name: &str, chain: &[u8], key: &[u8]) -> Result<Serve
         return Err(invalid("expected exactly one private key"));
     }
     let key = PrivateKeyDer::from_pem_slice(key).map_err(|_| invalid("invalid private key"))?;
+    crate::init_crypto_provider();
     let mut config = ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(certs, key)

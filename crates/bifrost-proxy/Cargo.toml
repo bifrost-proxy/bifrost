@@ -22,7 +22,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring"]
 hyper = { version = "1", features = ["full"] }
 hyper-util = { version = "0.1", features = ["full"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "webpki-tokio", "ring", "tls12", "logging"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "aws_lc_rs", "std"] }
 http-body-util = "0.1"
 tower = { version = "0.5", features = ["util"] }
 bytes = "1"

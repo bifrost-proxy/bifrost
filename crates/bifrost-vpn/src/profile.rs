@@ -45,7 +45,110 @@ struct Peer {
     pre_shared_key: Option<String>,
 }
 
+pub(crate) struct Member {
+    pub host: String,
+    pub port: u16,
+    pub public: boringtun::x25519::PublicKey,
+    pub psk: Option<[u8; 32]>,
+    pub keepalive: Option<u16>,
+    pub uplink: Option<u32>,
+}
+#[derive(Default)]
+pub(crate) struct Peers {
+    pub wide: bool,
+    pub members: Vec<Member>,
+    pub prefixes: Vec<(ipnet::Ipv4Net, usize)>,
+}
+impl Peers {
+    fn parse(peers: Vec<Peer>, ip: Ipv4Addr, detour: bool) -> io::Result<(Self, Peer)> {
+        let mut it = peers.into_iter();
+        let peer = it.next().ok_or_else(bad)?;
+        let wide = peer.allowed_ips == ["0.0.0.0/0"];
+        if (!wide && peer.allowed_ips != ["10.77.0.0/24"])
+            || (detour && (wide || it.len() > 0))
+            || it.len() > 15
+        {
+            return Err(bad());
+        }
+        let mut result = Self {
+            wide,
+            ..Default::default()
+        };
+        let mut keys = std::collections::HashSet::from([key(&peer.public_key)?]);
+        for p in it {
+            let public = key(&p.public_key)?;
+            if !keys.insert(public)
+                || p.port == 0
+                || !valid_host(&p.address)
+                || p.allowed_ips.is_empty()
+            {
+                return Err(bad());
+            }
+            for cidr in p.allowed_ips {
+                let net = cidr.parse::<ipnet::Ipv4Net>().map_err(|_| bad())?;
+                if net != net.trunc()
+                    || !net.network().is_private()
+                    || !net.broadcast().is_private()
+                    || net.contains(&ip)
+                    || net.contains(&DNS)
+                    || in_net(net.network())
+                    || result.prefixes.len() >= 128
+                    || result.prefixes.iter().any(|(n, _)| *n == net)
+                {
+                    return Err(bad());
+                }
+                result.prefixes.push((net, result.members.len() + 1));
+            }
+            result.members.push(Member {
+                host: p.address,
+                port: p.port,
+                public: public.into(),
+                psk: p.pre_shared_key.as_deref().map(key).transpose()?,
+                keepalive: p
+                    .persistent_keepalive_interval
+                    .or(Some(25))
+                    .filter(|v| *v != 0),
+                uplink: None,
+            });
+        }
+        result
+            .prefixes
+            .sort_by_key(|(n, _)| std::cmp::Reverse(n.prefix_len()));
+        Ok((result, peer))
+    }
+    pub fn validate_mode(&self, mode: &str) -> io::Result<()> {
+        if self.wide && mode != "global" {
+            return Err(invalid("WireGuard 0.0.0.0/0 requires explicit global mode"));
+        }
+        if !self.wide && !self.members.is_empty() && mode != "private" {
+            return Err(invalid("Additional WireGuard subnets require private mode"));
+        }
+        Ok(())
+    }
+    pub fn owner(&self, addr: Ipv4Addr) -> Option<usize> {
+        if in_net(addr) {
+            return (device(addr) || addr == DNS).then_some(0);
+        }
+        if let Some((_, index)) = self.prefixes.iter().find(|(n, _)| n.contains(&addr)) {
+            return Some(*index);
+        }
+        (self.wide
+            && !addr.is_loopback()
+            && !addr.is_multicast()
+            && !addr.is_broadcast()
+            && !addr.is_unspecified())
+        .then_some(0)
+    }
+    pub fn routes(&self) -> Vec<String> {
+        let mut nets: Vec<_> = self.prefixes.iter().map(|(n, _)| n.to_string()).collect();
+        if self.wide {
+            nets.extend(["0.0.0.0/1".into(), "128.0.0.0/1".into()]);
+        }
+        nets
+    }
+}
 pub(crate) struct Profile {
+    pub peers: Peers,
     pub plane: std::sync::Arc<crate::flows::Plane>,
     pub private_ready: std::sync::atomic::AtomicBool,
     pub channel: Option<crate::internet::sync::Pipe>,
@@ -129,6 +232,7 @@ pub fn parse(bytes: &[u8]) -> io::Result<Profile> {
             return Err(bad());
         }
         return Ok(Profile {
+            peers: Default::default(),
             private_ready: Default::default(),
             channel: None,
             plane: Default::default(),
@@ -182,9 +286,8 @@ pub fn parse(bytes: &[u8]) -> io::Result<Profile> {
     if !(MTU..=1420).contains(&mtu) {
         return Err(invalid("WireGuard MTU must be between 1280 and 1420"));
     }
-    let [peer]: [Peer; 1] = ep.peers.try_into().map_err(|_| bad())?;
+    let (peers, peer) = Peers::parse(ep.peers, ip, detour)?;
     if peer.port == 0
-        || peer.allowed_ips != ["10.77.0.0/24"]
         || !valid_host(&peer.address)
         || peer
             .address
@@ -195,6 +298,7 @@ pub fn parse(bytes: &[u8]) -> io::Result<Profile> {
         return Err(bad());
     }
     Ok(Profile {
+        peers,
         private_ready: Default::default(),
         channel: None,
         plane: Default::default(),

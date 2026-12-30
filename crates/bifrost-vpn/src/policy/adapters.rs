@@ -8,6 +8,8 @@ pub(crate) struct Adapter {
     pub mtu: u16,
     pub v4: Ipv4Net,
     pub v6: Option<Ipv6Net>,
+    pub strict: bool,
+    pub system_peer: Option<Ipv4Addr>,
     pub routes: Vec<IpNet>,
 }
 
@@ -65,8 +67,9 @@ pub(crate) fn compile(value: &Value) -> io::Result<Vec<Adapter>> {
     let mut names = HashSet::new();
     let mut tags = HashSet::new();
     let mut claimed = HashSet::new();
+    let count = list.len();
     for x in list {
-        fields(x,"type tag mtu address auto_route route_address route_exclude_address interface_name strict_route")?;
+        fields(x,"type tag mtu address auto_route route_address route_exclude_address interface_name strict_route stack")?;
         if x["type"] != "tun" {
             return Err(bad());
         }
@@ -75,10 +78,13 @@ pub(crate) fn compile(value: &Value) -> io::Result<Vec<Adapter>> {
                 return Err(invalid("Duplicate TUN tag"));
             }
         }
-        if x.get("strict_route").is_some_and(|v| v != false) {
-            return Err(invalid(
-                "strict_route requires a system traffic filter and is unsupported",
-            ));
+        let strict = x
+            .get("strict_route")
+            .map(|v| v.as_bool().ok_or_else(bad))
+            .transpose()?
+            .unwrap_or(false);
+        if strict && (x["auto_route"] != true || count != 1) {
+            return Err(invalid("strict_route requires one auto-routed TUN"));
         }
         let name = x
             .get("interface_name")
@@ -157,10 +163,38 @@ pub(crate) fn compile(value: &Value) -> io::Result<Vec<Adapter>> {
         } else {
             vec![]
         };
+        // Capture the missing family on this ephemeral device. Drop it in
+        // the packet pump before any resolver or relay can see it.
+        if strict && v6.is_none() {
+            routes.extend(prefixes(&[Ipv6Net::default().into()], &[])?);
+        }
         // Stable precedence for identical prefixes. More-specific prefixes
         // on other adapters still win via OS longest-prefix matching.
         routes.retain(|n| claimed.insert(*n));
+        let system_peer =
+            match x.get("stack") {
+                None => None,
+                Some(v)
+                    if v == "system"
+                        && v6.is_none()
+                        && v4.prefix_len() <= 30
+                        && v4.addr() != v4.network()
+                        && v4.addr() != v4.broadcast() =>
+                {
+                    let first = Ipv4Addr::from(u32::from(v4.network()) + 1);
+                    Some(if first == v4.addr() {
+                        Ipv4Addr::from(u32::from(first) + 1)
+                    } else {
+                        first
+                    })
+                }
+                _ => return Err(invalid(
+                    "Explicit stack requires system and an IPv4 subnet with two usable addresses",
+                )),
+            };
         plans.push(Adapter {
+            system_peer,
+            strict,
             name,
             mtu,
             v4,

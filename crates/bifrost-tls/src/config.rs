@@ -9,6 +9,7 @@ pub struct TlsConfig;
 
 impl TlsConfig {
     pub fn build_server_config(cert_key: &CertifiedKey) -> Result<Arc<ServerConfig>> {
+        crate::init_crypto_provider();
         let config = ServerConfig::builder()
             .with_no_client_auth()
             .with_cert_resolver(Arc::new(SingleCertResolver {
@@ -29,6 +30,7 @@ impl TlsConfig {
                 .map_err(|e| BifrostError::Tls(format!("Failed to add client CA cert: {e}")))?;
         }
 
+        crate::init_crypto_provider();
         let client_verifier = WebPkiClientVerifier::builder(Arc::new(root_store))
             .build()
             .map_err(|e| BifrostError::Tls(format!("Failed to build client verifier: {e}")))?;
@@ -45,6 +47,7 @@ impl TlsConfig {
     pub fn build_client_config() -> Result<Arc<ClientConfig>> {
         let root_store = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
+        crate::init_crypto_provider();
         let config = ClientConfig::builder()
             .with_root_certificates(root_store)
             .with_no_client_auth();
@@ -64,6 +67,7 @@ impl TlsConfig {
                 .map_err(|e| BifrostError::Tls(format!("Failed to add custom CA cert: {e}")))?;
         }
 
+        crate::init_crypto_provider();
         let config = ClientConfig::builder()
             .with_root_certificates(root_store)
             .with_no_client_auth();
@@ -72,6 +76,7 @@ impl TlsConfig {
     }
 
     pub fn build_client_config_dangerous() -> Result<Arc<ClientConfig>> {
+        crate::init_crypto_provider();
         let config = ClientConfig::builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoVerifier))

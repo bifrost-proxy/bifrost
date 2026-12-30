@@ -2073,6 +2073,7 @@ fn validate_upstream_handshake(resp: &HttpResponse, ws_key: &str) -> Result<(), 
 }
 
 fn get_ws_tls_client_config(unsafe_ssl: bool) -> rustls::ClientConfig {
+    bifrost_tls::init_crypto_provider();
     use rustls::{ClientConfig, RootCertStore};
 
     if unsafe_ssl {

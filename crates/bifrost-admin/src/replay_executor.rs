@@ -1285,6 +1285,7 @@ fn extract_inline_content(value: &str) -> String {
 }
 
 fn get_tls_client_config(unsafe_ssl: bool) -> rustls::ClientConfig {
+    bifrost_tls::init_crypto_provider();
     use rustls::{ClientConfig, RootCertStore};
 
     if unsafe_ssl {

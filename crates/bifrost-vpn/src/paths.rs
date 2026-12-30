@@ -199,6 +199,16 @@ impl Graph {
                         .remove("detour")
                         .map(|v| lookup(v.as_str().ok_or_else(bad)?))
                         .transpose()?;
+                    if config["tls"].get("utls").is_some() {
+                        return Err(invalid(
+                            "tls.utls is unsupported, including chrome over HY2",
+                        ));
+                    }
+                    if config["tls"]["insecure"] == true {
+                        return Err(invalid(
+                            "tls.insecure is disabled. Supply a trusted certificate instead",
+                        ));
+                    }
                     let node = Gateway::extract(&[config]).ok_or_else(|| {
                         io::Error::new(
                             io::ErrorKind::InvalidInput,
@@ -400,6 +410,7 @@ impl Graph {
                 if prev.host != g.host {
                     return Err(bad());
                 }
+                g.ech.inherit(&prev.ech)?;
                 let (mut dst, iface) = match old.servers.get() {
                     Some(addrs) => addrs[i].ok_or_else(bad)?,
                     None => (
@@ -423,6 +434,7 @@ impl Graph {
         for item in &self.items {
             servers.push(match &item.kind {
                 Kind::Proxy(g, _) => {
+                    g.ech.prepare().await?;
                     let dst = timeout(
                         Duration::from_secs(8),
                         tokio::net::lookup_host((g.host.as_str(), g.port)),
@@ -464,6 +476,7 @@ impl Graph {
                     tcp: |s, i, v| routes::bind(&socket2::SockRef::from(s), i, v),
                 },
             )
+            .with_ech(g.ech.get()?)
             .with_tls_options(g.pins.clone(), g.websocket.clone())
             .with_quic_options(g.hy.clone(), g.early)
             .with_stream_options(g.mux, g.http_obfs.clone());

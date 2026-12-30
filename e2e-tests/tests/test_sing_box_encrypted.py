@@ -224,12 +224,12 @@ def probe(port, udp, reject, destination, server, *, server_first=False, ipv4_ta
                     assert read_exact(control, len(payload)) == payload, "TCP reply mismatch"
 
 
-def certificate(directory):
+def certificate(directory, names="IP:127.0.0.1"):
     # Use a config file since macOS LibreSSL lacks req -addext.
     config = directory / "cert.cnf"
     config.write_text(
         "[req]\nprompt=no\ndistinguished_name=dn\nx509_extensions=ext\n"
-        "[dn]\nCN=127.0.0.1\n[ext]\nsubjectAltName=IP:127.0.0.1\n"
+        f"[dn]\nCN=127.0.0.1\n[ext]\nsubjectAltName={names}\n"
     )
     cert, key = directory / "cert.pem", directory / "key.pem"
     subprocess.run([

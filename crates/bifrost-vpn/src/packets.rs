@@ -22,7 +22,17 @@ impl Packet {
     pub fn parse(bytes: &[u8], own: Ipv4Addr, inbound: bool) -> Option<Self> {
         Self::parse_for(bytes, own, inbound, MTU)
     }
+    #[cfg(test)]
     pub fn parse_for(bytes: &[u8], own: Ipv4Addr, inbound: bool, mtu: u16) -> Option<Self> {
+        Self::scoped(bytes, own, inbound, mtu, |peer| device(peer) || peer == DNS)
+    }
+    pub fn scoped(
+        bytes: &[u8],
+        own: Ipv4Addr,
+        inbound: bool,
+        mtu: u16,
+        owns: impl FnOnce(Ipv4Addr) -> bool,
+    ) -> Option<Self> {
         let h = Ipv4HeaderSlice::from_slice(bytes).ok()?;
         if h.ihl() != 5
             || h.is_fragmenting_payload()
@@ -33,8 +43,7 @@ impl Packet {
         }
         let (src, dst) = (h.source_addr(), h.destination_addr());
         let peer = if inbound { src } else { dst };
-        if (if inbound { dst } else { src }) != own || own == peer || !(device(peer) || peer == DNS)
-        {
+        if (if inbound { dst } else { src }) != own || own == peer || !owns(peer) {
             return None;
         }
         let data = &bytes[20..];

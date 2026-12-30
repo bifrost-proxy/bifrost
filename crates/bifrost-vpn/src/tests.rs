@@ -91,7 +91,7 @@ fn managed_exports_accept_both_system_interface_modes() {
         assert_eq!((p.ip, p.port), (LOCAL, 1024));
         assert!(p.keys.is_some());
         cfg["endpoints"][0]["peers"][0]["allowed_ips"] = json!(["0.0.0.0/0"]);
-        assert!(profile::parse(&bpf(&cfg)).is_err());
+        assert!(profile::parse(&bpf(&cfg)).unwrap().peers.wide);
     }
 }
 
@@ -159,7 +159,7 @@ fn strict_profiles_and_nonsecret_errors() {
         ),
         (
             "/endpoints/0/peers/0/allowed_ips",
-            vec![json!(["0.0.0.0/0"])],
+            vec![json!(["0.0.0.0/1"]), json!([])],
         ),
     ] {
         for wrong in invalids {
@@ -409,6 +409,17 @@ async fn gateway_with_key(
     local: Ipv4Addr,
     lookup: impl Fn(&bifrost_proxy::vpn_egress::profile_sync::Request) -> Option<Vec<u8>>,
 ) {
+    gateway_with_target(sock, visible, lose_first, psk, local, lookup, OTHER).await
+}
+async fn gateway_with_target(
+    sock: UdpSocket,
+    visible: &AtomicBool,
+    lose_first: bool,
+    psk: Option<[u8; 32]>,
+    local: Ipv4Addr,
+    lookup: impl Fn(&bifrost_proxy::vpn_egress::profile_sync::Request) -> Option<Vec<u8>>,
+    target: Ipv4Addr,
+) {
     use bifrost_proxy::vpn_egress::sync_packet;
     let mut seen = std::collections::HashSet::new();
     let mut server = Tunn::new(
@@ -439,7 +450,7 @@ async fn gateway_with_key(
                 } else if data[9] == 1 {
                     assert_eq!(data[20], 8);
                     let mut echo = vec![];
-                    PacketBuilder::ipv4(OTHER.octets(), local.octets(), 64)
+                    PacketBuilder::ipv4(target.octets(), local.octets(), 64)
                         .icmpv4_echo_reply(
                             u16::from_be_bytes([data[24], data[25]]),
                             u16::from_be_bytes([data[26], data[27]]),
@@ -448,9 +459,9 @@ async fn gateway_with_key(
                         .unwrap();
                     echo
                 } else {
-                    assert_eq!(data[16..20], OTHER.octets());
+                    assert_eq!(data[16..20], target.octets());
                     udp(
-                        OTHER,
+                        target,
                         local,
                         7455,
                         u16::from_be_bytes([data[20], data[21]]),
@@ -1402,4 +1413,155 @@ async fn separate_wireguard_address_keeps_peer_and_dns_scope() {
     cfg["inbounds"] = json!([{"type":"tun","address":["172.19.1.1/30"],"auto_route":true}]);
     let err = profile::parse(&bpf(&cfg)).err().unwrap();
     assert!(err.to_string().contains("dedicated adapter"), "{err}");
+}
+
+#[tokio::test]
+async fn wireguard_peer_selection_is_symmetric_and_bounded() {
+    let (socket, _, _) = fixture().await;
+    let mut cfg = conf(socket.local_addr().unwrap().port());
+    let public = |v| STANDARD.encode(PublicKey::from(&StaticSecret::from([v; 32])).as_bytes());
+    let peers = &mut cfg["endpoints"][0]["peers"];
+    let mut extra = peers[0].clone();
+    extra["allowed_ips"] = json!(["10.78.0.0/24"]);
+    extra["public_key"] = json!(public(52));
+    let mut narrow = extra.clone();
+    narrow["public_key"] = json!(public(53));
+    narrow["allowed_ips"] = json!(["10.78.0.128/25"]);
+    *peers = json!([peers[0], extra, narrow]);
+    let mut p = profile::parse(&bpf(&cfg)).unwrap();
+    assert!(tunnel::pin_members(&mut p, "global").await.is_err());
+    tunnel::pin_members(&mut p, "private").await.unwrap();
+    assert_eq!(p.peers.owner(DNS), Some(0));
+    assert_eq!(p.peers.owner(Ipv4Addr::new(10, 78, 0, 2)), Some(1));
+    assert_eq!(p.peers.owner(Ipv4Addr::new(10, 78, 0, 212)), Some(2));
+    assert_eq!(p.peers.owner(Ipv4Addr::new(10, 79, 0, 2)), None);
+    assert_eq!(p.peers.routes(), ["10.78.0.128/25", "10.78.0.0/24"]);
+    for bad in [
+        "10.78.0.128/25",
+        "10.78.0.1/24",
+        "10.77.0.0/16",
+        "10.77.0.6/32",
+        "0.0.0.0/0",
+        "invalid",
+        "127.0.0.0/8",
+    ] {
+        let mut v = cfg.clone();
+        v["endpoints"][0]["peers"][1]["allowed_ips"] = json!([bad]);
+        assert!(profile::parse(&bpf(&v)).is_err());
+    }
+    let mut zero = cfg.clone();
+    zero["endpoints"][0]["peers"][1]["port"] = json!(0);
+    assert!(profile::parse(&bpf(&zero)).is_err());
+    let mut dup = cfg.clone();
+    dup["endpoints"][0]["peers"][2]["public_key"] = json!(public(52));
+    assert!(profile::parse(&bpf(&dup)).is_err());
+    cfg["endpoints"][0]["peers"][0]["allowed_ips"] = json!(["0.0.0.0/0"]);
+    let mut wide = profile::parse(&bpf(&cfg)).unwrap();
+    assert!(tunnel::pin_members(&mut wide, "private").await.is_err());
+    tunnel::pin_members(&mut wide, "global").await.unwrap();
+    assert_eq!(wide.peers.routes().len(), 4);
+    assert_eq!(wide.peers.owner(Ipv4Addr::new(192, 0, 2, 3)), Some(0));
+    assert_eq!(wide.peers.owner(Ipv4Addr::LOCALHOST), None);
+    assert_eq!(wide.peers.owner(Ipv4Addr::new(10, 78, 0, 212)), Some(2));
+}
+
+#[tokio::test]
+async fn wireguard_peer_independent_authenticated_return() {
+    for secondary in [false, true] {
+        let (server, _, _) = fixture().await;
+        let mut cfg = conf(server.local_addr().unwrap().port());
+        let peers = &mut cfg["endpoints"][0]["peers"];
+        let mut extra = peers[0].clone();
+        extra["allowed_ips"] = json!(["10.78.0.0/24"]);
+        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        *peers = json!([peers[0], extra]);
+        let offline = usize::from(!secondary);
+        peers[offline]["public_key"] =
+            json!(STANDARD.encode(PublicKey::from(&StaticSecret::from([52; 32])).as_bytes()));
+        peers[offline]["port"] = json!(silent.local_addr().unwrap().port());
+        let mut p = profile::parse(&bpf(&cfg)).unwrap();
+        tunnel::pin_members(&mut p, "private").await.unwrap();
+        let (dev, app) = memory().await;
+        let opts = options();
+        let (tx, _rx) = watch::channel(tunnel::Status::new(&p, "fixture"));
+        let visible = AtomicBool::new(true);
+        let target = if secondary {
+            Ipv4Addr::new(10, 78, 0, 212)
+        } else {
+            OTHER
+        };
+        let request = udp(LOCAL, target, 5432, 7455, b"peer");
+        let response = udp(target, LOCAL, 7455, 5432, b"peer");
+        let scenario = async {
+            let mut data = [0; 256];
+            for _ in 0..25 {
+                app.send(&request).await.unwrap();
+                if let Ok(Ok(n)) = timeout(Duration::from_millis(100), app.recv(&mut data)).await {
+                    assert_eq!(&data[..n], &response);
+                    return;
+                }
+            }
+            panic!("no authenticated reply");
+        };
+        tokio::select! {
+            r=tunnel::session(&p,&opts,&dev,&tx,0)=>panic!("{r:?}"),
+            _=gateway_with_target(server,&visible,false,None,LOCAL,|_|None,target)=>panic!(),
+            _=scenario=>{}
+        }
+    }
+}
+
+#[test]
+fn explicit_tls_errors_and_managed_sync_boundaries() {
+    for (field, value) in [
+        ("utls", json!({"enabled":true,"fingerprint":"chrome"})),
+        ("insecure", json!(true)),
+    ] {
+        let mut cfg = json!({"outbounds":[{"type":"hysteria2","server":"localhost","server_port":443,"password":"fixture","tls":{"enabled":true}}]});
+        cfg["outbounds"][0]["tls"][field] = value;
+        assert!(profile::parse(&bpf(&cfg))
+            .err()
+            .unwrap()
+            .to_string()
+            .contains(field));
+    }
+    let mut cfg = conf(1234);
+    cfg["endpoints"][0]["peers"][0]["allowed_ips"] = json!(["0.0.0.0/0"]);
+    let p = profile::parse(&bpf(&cfg)).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("vpn");
+    profile::prepare(&dir).unwrap();
+    cfg["dns"] = json!({"final":"private-dns"});
+    fs::write(profile::path(&dir, "sync").unwrap(), bpf(&cfg)).unwrap();
+    assert!(internet::sync::State::open(&dir, "sync", &p).is_err());
+}
+
+#[tokio::test]
+async fn wireguard_peer_retry_resets_primary_status() {
+    let mut cfg = conf(1234);
+    let mut extra = cfg["endpoints"][0]["peers"][0].clone();
+    extra["public_key"] =
+        json!(STANDARD.encode(PublicKey::from(&StaticSecret::from([56; 32])).as_bytes()));
+    extra["allowed_ips"] = json!(["10.78.0.0/24"]);
+    cfg["endpoints"][0]["peers"]
+        .as_array_mut()
+        .unwrap()
+        .push(extra);
+    let mut p = profile::parse(&bpf(&cfg)).unwrap();
+    p.host = "0.0.0.0".into();
+    let options = options();
+    let (dev, app) = memory().await;
+    let (tx, mut rx) = watch::channel(tunnel::Status::new(&p, "test"));
+    let scenario = async {
+        rx.changed().await.unwrap();
+        assert_eq!(rx.borrow().state, "reconnecting");
+        assert_eq!(rx.borrow().reconnects, 1);
+        app.send(&[]).await.unwrap();
+    };
+    let (r, ()) = timeout(WAIT, async {
+        tokio::join!(tunnel::session(&p, &options, &dev, &tx, 0), scenario)
+    })
+    .await
+    .unwrap();
+    assert_eq!(r.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
 }

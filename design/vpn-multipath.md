@@ -142,8 +142,7 @@ or the configured address families when no prefixes were specified.
 Represent a full default by two /1 routes to preserve the system default.
 The first adapter owns identical prefixes. Distinct prefixes use ordinary
 longest-prefix routing. With auto_route disabled, only connected routes are
-created by the OS. No host firewall changes are made. strict_route=true
-and alternative network stacks are rejected. Failed setup or shutdown
+created by the OS. The strict routing and system TCP options below have additional platform requirements. Failed setup or shutdown
 releases only the routes successfully installed by this session.
 
 ## Native matching and DNS resolver selection
@@ -291,7 +290,7 @@ unsupported multiplexers, and invalid combinations.
 ### WireGuard interface and peer prefixes
 
 A local private IPv4 /32 can sit outside the managed peer prefix. Keep
-10.77.0.0/24 as the only allowed destination network and 10.77.0.1 as its
+10.77.0.0/24 as the default destination network and 10.77.0.1 as its
 DNS server. Reject an overlapping local interface or explicit TUN inbound.
 Install the peer route only after checking the dedicated interface address.
 Check OS source selection for DNS and a second destination before publishing
@@ -299,3 +298,43 @@ the session. Hold the route guard through reconnects and drop it on setup
 failure or shutdown. Continue to check both packet addresses against the
 configured local IP and the managed peer scope. The server must support
 this return address independently of the client.
+
+The first peer owns the directory, service authorization, and managed DNS.
+An extended profile is direct-only. Pin each resolved outer socket to its
+pre-TUN uplink. Install additional private routes on the dedicated device
+and use the same longest-prefix lookup on outbound destinations and
+authenticated inbound sources. Reject duplicate keys, identical prefixes,
+and additional networks overlapping the managed network or the local IP.
+Each worker retains its own bounded queue, handshake, return-flow state and
+retry clock. Only the primary worker updates directory status. Secondary
+peers cannot initiate inbound sessions. The primary IPv4 wildcard requires
+explicit global mode, installs two temporary /1 routes, and leaves IPv6 alone.
+Reject managed sync for these layouts so a snapshot cannot change route ownership.
+
+### System TCP and strict routes
+
+An IPv4 system stack reserves a spare address on the TUN subnet. Translate
+outgoing TCP tuples to that address and a port mapped to a listener on the
+adapter. Restore the source and destination on the way back and recompute
+both checksums. Bound the table to 1024 slots, retaining active relays and
+reclaiming inactive mappings after two minutes under pressure. The same
+policy, metering and UDP relay paths serve both stacks. Windows Firewall
+needs an inbound rule for the reflected SYN. Scope it to the executable,
+interface, address pair and local TCP port in ActiveStore. The built-in
+PowerShell process removes its own unique rule on stdin EOF.
+
+Strict routing is limited to a single auto-routed adapter. Without an IPv6
+address, route both IPv6 halves to that adapter and discard those packets.
+More-specific OS routes can still win. Windows also owns a dynamic WFP
+session blocking off-adapter connections to port 53 for both families.
+Closing the session releases its filters, including after setup errors.
+
+### Encrypted ClientHello
+
+Read an inline ECHConfigList or select the lowest-priority-number usable
+HTTPS service record through the system resolver before installing routes.
+Use the same ECH configuration with rustls on TLS and QUIC. Include its
+wire bytes in the QUIC pool identity. Reuse a prepared lookup only for the
+same query during live reload. Require a fresh session for a changed query.
+Never retry an ECH rejection without ECH. Browser fingerprint emulation
+and disabled certificate validation remain explicit import errors.

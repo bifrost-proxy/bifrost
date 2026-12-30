@@ -30,9 +30,11 @@ fn default_mode(dir: &Path, name: &str) -> io::Result<&'static str> {
 impl Selection {
     fn command(&self, dir: &Path) -> io::Result<Command> {
         let p = profile::load(dir, &self.profile)?;
+        p.peers.validate_mode(&self.mode)?;
         if (self.mode != "smart" && !self.direct.is_empty())
             || !matches!(&*self.mode, "global" | "private" | "smart" | "profile")
             || (self.mode != "private"
+                && !(p.peers.wide && self.mode == "global")
                 && p.gateway.is_none()
                 && (p.keys.is_some() || self.mode != "profile"))
             || (self.mode == "private" && p.keys.is_none())

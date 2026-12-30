@@ -273,7 +273,7 @@ async fn userspace_stack_separates_private_and_dns_frames() {
         assert_eq!(buf[33] & 0x12, 0x12);
     };
     tokio::select! {
-        r=flows::CURRENT.scope(journal.clone(),super::super::forward(&dev,exit,tx,crate::MTU))=>panic!("unexpected exit {r:?}"),
+        r=flows::CURRENT.scope(journal.clone(),super::super::forward(&dev,exit,tx,crate::MTU,None))=>panic!("unexpected exit {r:?}"),
         r=timeout(Duration::from_secs(5),scenario)=>r.unwrap()
     }
 }
@@ -902,7 +902,10 @@ async fn blocked_tun_write_does_not_stall_ingress() {
         send.send(Vec::new()).await.unwrap();
     };
     let (result, ()) = timeout(Duration::from_secs(2), async {
-        tokio::join!(super::super::forward(&dev, exit, tx, crate::MTU), scenario)
+        tokio::join!(
+            super::super::forward(&dev, exit, tx, crate::MTU, None),
+            scenario
+        )
     })
     .await
     .expect("blocked output stalled the adapter reader or shutdown");
@@ -1016,5 +1019,85 @@ async fn process_name_matches_live_tcp_and_udp_and_rejects_missing_owners() {
     for bad in [json!(""), json!([]), json!("a/b"), json!(false)] {
         cfg["route"]["rules"][0]["rules"][0]["process_name"] = bad;
         assert!(policy::Plan::parse(&cfg).is_err());
+    }
+}
+
+#[tokio::test]
+async fn system_listener_accepts_only_a_mapped_peer() {
+    use super::super::system::Stack;
+    let exit = Arc::new(fixture("profile", Value::Null).await);
+    let mut plan = policy::adapters::compile(
+        &json!({"type":"tun","address":"172.19.0.1/30","stack":"system"}),
+    )
+    .unwrap()
+    .remove(0);
+    plan.v4 = "127.0.0.1/30".parse().unwrap();
+    let mut stack = Stack::open(Some(&plan)).await.unwrap().unwrap();
+    let local = stack.listener.addr().unwrap();
+    let mut syn = Vec::new();
+    PacketBuilder::ipv4([127, 0, 0, 1], [192, 0, 2, 3], 64)
+        .tcp(15000, 80, 1, 1000)
+        .syn()
+        .write(&mut syn, b"")
+        .unwrap();
+    let src = "127.0.0.1:15000".parse().unwrap();
+    let dst = "192.0.2.3:80".parse().unwrap();
+    let reflected = stack.translate((src, dst), true, &syn).unwrap();
+    let mapped = bifrost_proxy::vpn_egress::client_tuple(&reflected)
+        .unwrap()
+        .0;
+    for addr in [
+        "127.0.0.1:1".parse().unwrap(),
+        SocketAddr::new(local.ip(), mapped.port()),
+        mapped,
+        mapped,
+    ] {
+        let mut app = TcpStream::connect(local).await.unwrap();
+        let (socket, _) = stack.listener.accept().await.unwrap();
+        stack.accept((socket, addr), &exit);
+        app.shutdown().await.unwrap();
+    }
+    assert_eq!(
+        exit.plane
+            .tcp_admitted
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+}
+
+#[tokio::test]
+async fn strict_system_pump_reflects_only_the_selected_family() {
+    let exit = Arc::new(fixture("profile", Value::Null).await);
+    let mut plan=policy::adapters::compile(&json!({"type":"tun","address":"172.19.0.1/30","stack":"system","strict_route":true,"auto_route":true})).unwrap().remove(0);
+    plan.v4 = "127.0.0.1/30".parse().unwrap();
+    let (dev, app) = crate::tests::memory().await;
+    let (tx, _rx) = mpsc::channel(8);
+    let scenario = async {
+        let mut frame = vec![];
+        PacketBuilder::ipv6([1; 16], [2; 16], 64)
+            .tcp(12345, 7455, 1, 1000)
+            .syn()
+            .write(&mut frame, b"")
+            .unwrap();
+        app.send(&frame).await.unwrap();
+        frame.clear();
+        PacketBuilder::ipv4([127, 0, 0, 1], [192, 0, 2, 1], 64)
+            .tcp(12345, 7455, 1, 1000)
+            .syn()
+            .write(&mut frame, b"")
+            .unwrap();
+        app.send(&frame).await.unwrap();
+        let mut buf = [0; 1500];
+        let n = app.recv(&mut buf).await.unwrap();
+        let (peer, listener, syn) = bifrost_proxy::vpn_egress::client_tuple(&buf[..n]).unwrap();
+        assert!(syn);
+        assert_eq!(peer.ip(), plan.system_peer.unwrap());
+        assert_eq!(listener.ip(), Ipv4Addr::LOCALHOST);
+        let mut unrelated = TcpStream::connect(listener).await.unwrap();
+        assert!(matches!(unrelated.read(&mut buf).await, Ok(0) | Err(_)));
+    };
+    tokio::select! {
+        r=super::super::forward(&dev,exit,tx,crate::MTU,Some(&plan))=>panic!("{r:?}"),
+        r=timeout(Duration::from_secs(5),scenario)=>r.unwrap()
     }
 }
