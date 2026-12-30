@@ -492,11 +492,27 @@ pub(crate) async fn execute_manager_schedule_once(
                     .map(str::trim)
                     .filter(|v| !v.is_empty())
                 {
-                    request.params = serde_json::json!({ "threadId": thread_id });
+                    if !request.params.is_object() {
+                        request.params = serde_json::json!({});
+                    }
+                    if let Some(params) = request.params.as_object_mut() {
+                        params.insert(
+                            "threadId".to_string(),
+                            serde_json::Value::String(thread_id.to_string()),
+                        );
+                    }
                 }
             }
         }
     }
+    crate::im_gateway::external_cli::set_external_cli_queue_priority(
+        &mut request,
+        crate::im_gateway::external_cli::ExternalCliQueuePriority::Background,
+    );
+    crate::im_gateway::external_cli::set_external_cli_chat_max_concurrency(
+        &mut request,
+        provider.configured_chat_max_concurrency(),
+    );
 
     let runtime = ExternalCliRuntime::new(default_runs_root());
     let timeout = Duration::from_millis(schedule.timeout_ms.max(5_000));
@@ -600,6 +616,14 @@ pub(crate) async fn execute_manager_schedule_once(
                 let metadata = crate::im_gateway::session_state::metadata_from_state(&state);
                 apply_external_cli_resume_metadata(&mut follow_req, &metadata);
             }
+            crate::im_gateway::external_cli::set_external_cli_queue_priority(
+                &mut follow_req,
+                crate::im_gateway::external_cli::ExternalCliQueuePriority::OwnerP2p,
+            );
+            crate::im_gateway::external_cli::set_external_cli_chat_max_concurrency(
+                &mut follow_req,
+                provider.configured_chat_max_concurrency(),
+            );
             if let Ok(follow_res) = runtime.run_with_progress(follow_req, None).await {
                 let text = follow_res.response.trim().to_string();
                 session

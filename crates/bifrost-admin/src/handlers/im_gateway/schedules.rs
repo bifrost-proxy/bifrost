@@ -1073,18 +1073,18 @@ fn external_schedule_input_preview(instructions: Option<&str>, messages: &[Strin
     parts.join("\n\n")
 }
 
-struct ExternalScheduleRunRequestParams<'a> {
-    message: String,
-    provider_id: Option<String>,
-    session_key: Option<String>,
-    runner_id: &'a str,
-    settings: &'a crate::im_gateway::external_cli::ExternalCliAgentSettings,
-    work_dir: Option<&'a str>,
-    schedule_id: &'a str,
-    conversation_ref: Option<&'a crate::im_gateway::types::ScheduleConversationRef>,
+pub(super) struct ExternalScheduleRunRequestParams<'a> {
+    pub(super) message: String,
+    pub(super) provider_id: Option<String>,
+    pub(super) session_key: Option<String>,
+    pub(super) runner_id: &'a str,
+    pub(super) settings: &'a crate::im_gateway::external_cli::ExternalCliAgentSettings,
+    pub(super) work_dir: Option<&'a str>,
+    pub(super) schedule_id: &'a str,
+    pub(super) conversation_ref: Option<&'a crate::im_gateway::types::ScheduleConversationRef>,
 }
 
-fn external_schedule_run_request(
+pub(super) fn external_schedule_run_request(
     params: ExternalScheduleRunRequestParams<'_>,
 ) -> crate::im_gateway::external_cli::ExternalCliRunRequest {
     let mut request = crate::im_gateway::external_cli::run_request_from_settings(
@@ -1094,6 +1094,10 @@ fn external_schedule_run_request(
         params.settings,
     );
     request.runner_id = Some(params.runner_id.to_string());
+    crate::im_gateway::external_cli::set_external_cli_queue_priority(
+        &mut request,
+        crate::im_gateway::external_cli::ExternalCliQueuePriority::Background,
+    );
     apply_schedule_conversation_ref_to_request(
         &mut request,
         &params.settings.adapter,
@@ -1168,7 +1172,15 @@ fn apply_schedule_conversation_ref_to_request(
             .map(str::trim)
             .filter(|value| !value.is_empty())
         {
-            request.params = serde_json::json!({ "threadId": thread_id });
+            if !request.params.is_object() {
+                request.params = serde_json::json!({});
+            }
+            if let Some(params) = request.params.as_object_mut() {
+                params.insert(
+                    "threadId".to_string(),
+                    serde_json::Value::String(thread_id.to_string()),
+                );
+            }
         }
     }
 }

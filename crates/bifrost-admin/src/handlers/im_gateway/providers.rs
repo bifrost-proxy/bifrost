@@ -74,8 +74,16 @@ pub(super) async fn handle_providers(
                 }
                 config.updated_at = now;
                 normalize_provider_agent_config(&mut config);
+                let created_provider_id = config.id.clone();
+                let created_chat_concurrency = config.configured_chat_max_concurrency();
                 match service.provider_store.add(config) {
-                    Ok(()) => json_response(&serde_json::json!({"success": true})),
+                    Ok(()) => {
+                        crate::im_gateway::external_cli::sync_provider_chat_max_concurrency(
+                            &created_provider_id,
+                            created_chat_concurrency,
+                        );
+                        json_response(&serde_json::json!({"success": true}))
+                    }
                     Err(e) => error_response(StatusCode::BAD_REQUEST, &e.to_string()),
                 }
             }
@@ -275,8 +283,13 @@ pub(super) async fn handle_provider_by_id(
                 return error_response(StatusCode::NOT_FOUND, "Provider not found");
             };
             apply_provider_patch(&mut existing, &patch);
+            let updated_chat_concurrency = existing.configured_chat_max_concurrency();
             match service.provider_store.update(existing) {
                 Ok(()) => {
+                    crate::im_gateway::external_cli::sync_provider_chat_max_concurrency(
+                        id,
+                        updated_chat_concurrency,
+                    );
                     if disables_provider_connection(&patch) {
                         if !use_isolated_im_gateway_runtime() {
                             service.connection_manager.stop_connection(id);
@@ -316,6 +329,7 @@ pub(super) async fn handle_provider_by_id(
             }
             match service.provider_store.delete(id) {
                 Ok(()) => {
+                    crate::im_gateway::external_cli::sync_provider_chat_max_concurrency(id, None);
                     service.mock_event_sinks.write().remove(id);
                     service.weixin_login_pending.write().remove(id);
                     json_response(&serde_json::json!({"success": true}))

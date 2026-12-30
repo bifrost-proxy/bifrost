@@ -178,3 +178,9 @@ Bifrost 现有 IM Gateway 将每条 IM 会话 1:1 透传给单个 External Runne
 ## 演进与扩展
 
 - **管家定时任务与周期唤醒（Manager Scheduled Tasks）**：详见 `design/im-agent-manager-schedules.md`（支持 `Once`/`Cron`/`Interval` 触发器、双会话模式、静默 `NO_ACTION` 协议、Misfire、自动熔断、最小间隔与配额护栏、`bifrost agent schedule` 控制面与 WebUI 总控集成）。
+
+- **外部 Runner 分角色并发池与后台优先级队列**：
+  - `ExternalCliRuntime` 将并发执行拆分为独立的 **Chat 交互池**（默认上限 `4`，受 Provider `agent_config.chat_max_concurrency` 或环境变量 `BIFROST_EXTERNAL_CLI_MAX_CONCURRENCY` 控制，范围 `1..=16`）与 **Worker 后台池**（`mgr-worker:*`，默认上限 `16`，受 `BIFROST_EXTERNAL_CLI_WORKER_MAX_CONCURRENCY` 控制，范围 `1..=32`），两池互不饿死且动态热更新。
+  - Chat 交互池按优先级调度（`OwnerP2p > GroupInteractive > Background`），并在并发上限 `>= 2` 时默认为 Owner 私聊预留 `1` 个保底槽位（`BIFROST_EXTERNAL_CLI_OWNER_RESERVED_SLOTS`，`0` 可关闭），避免多群聊长任务占满槽位导致 Owner 私聊阻塞。
+  - 超出并发上限的请求进入有界后台队列（默认容量 `64`，`BIFROST_EXTERNAL_CLI_MAX_QUEUE_SIZE`），默认不设 30 秒硬超时（仅当显式设置 `BIFROST_EXTERNAL_CLI_QUEUE_TIMEOUT_SECS > 0` 时生效），支持 `/stop` 与同会话替换即时取消且不泄漏槽位。
+  - 交互会话排队超过阈值（默认 `6` 秒，`BIFROST_EXTERNAL_CLI_QUEUE_NOTICE_DELAY_SECS`）后发出单次轻量排队状态事件；排队期同会话连发消息直接识别 `queued` 状态并按 FIFO 有序入队，避免无活跃 Runner 时产生误导性引导失败。

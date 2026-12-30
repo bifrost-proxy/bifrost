@@ -2268,6 +2268,8 @@ fn provider_add_and_update_parse_manager_mode_and_workspace_options() {
             "/tmp/custom-ws".into(),
             "--manager-max-concurrency".into(),
             "6".into(),
+            "--chat-max-concurrency".into(),
+            "8".into(),
             "--show-worker-progress-card".into(),
             "false".into(),
             "--group-reply-in-thread".into(),
@@ -2279,6 +2281,7 @@ fn provider_add_and_update_parse_manager_mode_and_workspace_options() {
     assert_eq!(added["agent_config"]["mode"], "manager");
     assert_eq!(added["agent_config"]["manager_workspace"], "/tmp/custom-ws");
     assert_eq!(added["agent_config"]["manager_max_concurrency"], 6);
+    assert_eq!(added["agent_config"]["chat_max_concurrency"], 8);
     assert_eq!(
         added["agent_config"]["manager_show_worker_progress_card"],
         false
@@ -2289,6 +2292,9 @@ fn provider_add_and_update_parse_manager_mode_and_workspace_options() {
     assert!(
         parse_provider_add_args("bad", &["--manager-max-concurrency".into(), "abc".into()])
             .is_err()
+    );
+    assert!(
+        parse_provider_add_args("bad", &["--chat-max-concurrency".into(), "abc".into()]).is_err()
     );
     assert!(parse_provider_add_args(
         "bad",
@@ -2307,6 +2313,8 @@ fn provider_add_and_update_parse_manager_mode_and_workspace_options() {
         "".into(),
         "--manager-max-concurrency".into(),
         "8".into(),
+        "--chat-max-concurrency".into(),
+        "6".into(),
         "--show-worker-progress-card".into(),
         "true".into(),
         "--group-reply-in-thread".into(),
@@ -2316,6 +2324,7 @@ fn provider_add_and_update_parse_manager_mode_and_workspace_options() {
     assert_eq!(updated["agent_config"]["mode"], "direct");
     assert!(updated["agent_config"]["manager_workspace"].is_null());
     assert_eq!(updated["agent_config"]["manager_max_concurrency"], 8);
+    assert_eq!(updated["agent_config"]["chat_max_concurrency"], 6);
     assert_eq!(
         updated["agent_config"]["manager_show_worker_progress_card"],
         true
@@ -2324,6 +2333,7 @@ fn provider_add_and_update_parse_manager_mode_and_workspace_options() {
 
     assert!(parse_provider_update_args(&["--mode".into(), "invalid".into()]).is_err());
     assert!(parse_provider_update_args(&["--manager-max-concurrency".into(), "x".into()]).is_err());
+    assert!(parse_provider_update_args(&["--chat-max-concurrency".into(), "x".into()]).is_err());
     assert!(
         parse_provider_update_args(&["--show-worker-progress-card".into(), "x".into()]).is_err()
     );
