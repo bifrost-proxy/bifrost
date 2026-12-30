@@ -7,6 +7,7 @@ mod web;
 pub(crate) use web::Site;
 
 use super::{
+    flows::{Admission, BlockedPacket},
     invalid,
     packet::{self, Event, Reassembly},
     Flows, Routes, Session, HANDSHAKE, MAX_FLOWS,
@@ -15,6 +16,7 @@ use bifrost_admin::vpn::quic_metrics::{
     QuicConnectionHandle, QuicConnectionMeta, QuicHopRole, QuicProtocol, TransportSnapshot,
     SAMPLE_INTERVAL_SECS,
 };
+use futures_util::{stream::FuturesUnordered, StreamExt};
 use quinn::{Connection, Endpoint, RecvStream, SendStream};
 use std::{collections::HashMap, io, sync::Arc, time::Instant};
 use subtle::ConstantTimeEq;
@@ -61,6 +63,14 @@ fn congestion_label(cc: bifrost_storage::CongestionControl) -> &'static str {
     }
 }
 
+// sing-box opens a unidirectional stream per reliable TUIC datagram. It can
+// close an entire UDP association when a nonblocking open runs out of credit.
+// Allow about one 100 Mbps × 100 ms flight of MTU-sized packets. Advertise
+// this in the handshake: clients can enqueue their first burst with auth.
+// Credit bounds streams in flight, not the number of simultaneous reader tasks.
+const TUIC_RELAY_CREDIT: u32 = 1024;
+const UNI_READERS: usize = 32;
+
 // TUIC packet header, maximum domain/address and a complete UDP payload.
 const MAX_FRAME: usize = 10 + 259 + u16::MAX as usize;
 
@@ -69,6 +79,16 @@ pub(crate) enum Auth {
     Tuic(HashMap<Uuid, String>),
 }
 impl Auth {
+    pub(crate) fn transport(
+        &self,
+        settings: bifrost_storage::QuicTuning,
+    ) -> Arc<quinn::TransportConfig> {
+        match self {
+            Self::Tuic(_) => transport_with_credit(settings, TUIC_RELAY_CREDIT),
+            Self::Hysteria(_) => transport(settings),
+        }
+    }
+
     pub(crate) fn tuic(users: Vec<(String, String)>) -> io::Result<Self> {
         let mut map = HashMap::new();
         for (name, password) in users {
@@ -175,6 +195,13 @@ async fn tuic(c: &Connection, users: &HashMap<Uuid, String>) -> io::Result<Strin
 }
 
 pub(crate) fn transport(settings: bifrost_storage::QuicTuning) -> Arc<quinn::TransportConfig> {
+    transport_with_credit(settings, 32)
+}
+
+fn transport_with_credit(
+    settings: bifrost_storage::QuicTuning,
+    uni_credit: u32,
+) -> Arc<quinn::TransportConfig> {
     use bifrost_storage::CongestionControl;
     use quinn::congestion::{BbrConfig, CubicConfig, NewRenoConfig};
     let mut bbr = BbrConfig::default();
@@ -208,7 +235,7 @@ pub(crate) fn transport(settings: bifrost_storage::QuicTuning) -> Arc<quinn::Tra
         .send_fairness(true)
         .enable_segmentation_offload(settings.segmentation_offload)
         .max_concurrent_bidi_streams(128u32.into())
-        .max_concurrent_uni_streams(32u32.into())
+        .max_concurrent_uni_streams(uni_credit.into())
         .datagram_receive_buffer_size(Some(4 * 1024 * 1024))
         .datagram_send_buffer_size(4 * 1024 * 1024)
         .max_idle_timeout(
@@ -273,7 +300,7 @@ pub(crate) async fn serve(
                         Auth::Tuic(_) => next.tuic,
                     };
                     if settings != applied {
-                        Arc::make_mut(&mut server_config).transport_config(transport(settings));
+                        Arc::make_mut(&mut server_config).transport_config(auth.transport(settings));
                         applied = settings;
                     }
                     cm.vpn_tunnel().await
@@ -442,6 +469,9 @@ async fn session(
     tokio::pin!(revoked);
     let mut streams = JoinSet::new();
     let mut uni = JoinSet::new();
+    // Stop consuming completed reads at the bound. Continue servicing replies,
+    // TCP, native datagrams and revocation while a relay drains its channel.
+    let mut blocked = FuturesUnordered::new();
     let mut flows = Flows::new_with_tuning(hy, tunnel_tuning);
     let mut fragments = Reassembly::default();
     let mut seq = 0u16;
@@ -474,12 +504,13 @@ async fn session(
                 streams.spawn(tcp(ctx.clone(), send, recv, hy, metrics.clone()));
                 continue;
             }
-            incoming = c.accept_uni(), if !hy && uni.len() < 32 => {
+            incoming = c.accept_uni(), if !hy && uni.len() < UNI_READERS => {
                 let mut stream = incoming?;
                 uni.spawn(async move { timeout(HANDSHAKE, stream.read_to_end(MAX_FRAME)).await });
                 continue;
             }
-            Some(result) = uni.join_next() => {
+            Some(()) = blocked.next(), if !blocked.is_empty() => continue,
+            Some(result) = uni.join_next(), if blocked.len() < UNI_READERS => {
                 let Ok(Ok(Ok(data))) = result else { continue };
                 (bytes::Bytes::from(data), true)
             }
@@ -532,18 +563,11 @@ async fn session(
         match fragments.parse(&data, hy).await {
             Ok(Event::Packet(id, (addr, data))) => {
                 let payload_len = data.len() as u64;
-                let admission = flows.forward(&ctx, (id, reliable), addr, data);
+                let result = flows.try_forward(&ctx, (id, reliable), addr, data);
+                handle_admission(result, reliable, payload_len, metrics.as_ref(), |packet| {
+                    blocked.push(retry_packet(packet, metrics.clone()));
+                });
                 if let Some(h) = &metrics {
-                    use super::flows::Admission;
-                    match admission {
-                        Admission::Accepted => h.add_payload_bytes(payload_len, 0),
-                        Admission::Reclaimed => {
-                            h.record_udp_reclaim();
-                            h.add_payload_bytes(payload_len, 0);
-                        }
-                        Admission::Full => h.record_udp_capacity_drop(),
-                        Admission::Busy => h.record_udp_queue_overflow(),
-                    }
                     h.set_active_udp_flows(flows.active_len());
                 }
             }
@@ -558,6 +582,47 @@ async fn session(
         }
     }
 }
+
+fn handle_admission(
+    result: Result<Admission, BlockedPacket>,
+    reliable: bool,
+    payload_len: u64,
+    metrics: Option<&QuicConnectionHandle>,
+    defer: impl FnOnce(BlockedPacket),
+) {
+    let admission = match result {
+        Ok(admission) => admission,
+        Err(packet) if reliable => return defer(packet),
+        Err(_) => Admission::Busy,
+    };
+    if let Some(h) = metrics {
+        match admission {
+            Admission::Accepted => h.add_payload_bytes(payload_len, 0),
+            Admission::Reclaimed => {
+                h.record_udp_reclaim();
+                h.add_payload_bytes(payload_len, 0);
+            }
+            Admission::Full => h.record_udp_capacity_drop(),
+            Admission::Busy => h.record_udp_queue_overflow(),
+        }
+    }
+}
+
+async fn retry_packet(packet: BlockedPacket, metrics: Option<QuicConnectionHandle>) {
+    let bytes = packet.data.len() as u64;
+    let result = packet
+        .tx
+        .send_timeout(packet.data, std::time::Duration::from_millis(10))
+        .await;
+    if let Some(h) = metrics {
+        if result.is_ok() {
+            h.add_payload_bytes(bytes, 0);
+        } else {
+            h.record_udp_queue_overflow();
+        }
+    }
+}
+
 async fn send_uni(
     c: Connection,
     pkt: Vec<u8>,
@@ -700,6 +765,106 @@ async fn serve_rules(c: Connection, feed: bifrost_admin::policy::TuicRuleFeed) -
 #[cfg(test)]
 mod transport_tuning_tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn reliable_packet_waits_for_capacity_but_expires_on_stall() {
+        use bifrost_admin::vpn::quic_metrics::QuicMetricsRegistry;
+        let registry = QuicMetricsRegistry::new();
+        let handle = registry.register(QuicConnectionMeta {
+            role: QuicHopRole::Inbound,
+            protocol: QuicProtocol::Tuic,
+            node: "listener".into(),
+            config_version: 1,
+            congestion_control: "auto".into(),
+        });
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let packet = |b| BlockedPacket {
+            tx: tx.clone(),
+            data: vec![b],
+        };
+        tx.try_send(vec![1]).unwrap();
+        let blocked = FuturesUnordered::new();
+        let defer = |packet| blocked.push(retry_packet(packet, Some(handle.clone())));
+        handle_admission(Err(packet(0)), false, 1, Some(&handle), defer);
+        assert!(blocked.is_empty());
+        assert_eq!(
+            registry
+                .detail(handle.id())
+                .unwrap()
+                .summary
+                .udp_queue_overflows,
+            1
+        );
+        handle_admission(Err(packet(2)), true, 1, Some(&handle), defer);
+        assert_eq!(blocked.len(), 1);
+        let retry = tokio::spawn(blocked.collect::<Vec<_>>());
+        tokio::task::yield_now().await;
+        assert!(!retry.is_finished());
+        assert_eq!(rx.recv().await.unwrap(), vec![1]);
+        retry.await.unwrap();
+        retry_packet(packet(3), Some(handle.clone())).await;
+        assert_eq!(rx.try_recv().unwrap(), vec![2]);
+        assert!(rx.try_recv().is_err());
+        for outcome in [Admission::Accepted, Admission::Reclaimed, Admission::Full] {
+            handle_admission(Ok(outcome), true, 8, Some(&handle), |_| {
+                panic!("unexpected retry")
+            });
+        }
+        let summary = registry.detail(handle.id()).unwrap().summary;
+        assert_eq!(summary.udp_queue_overflows, 2);
+        assert_eq!(summary.udp_reclaims, 1);
+        assert_eq!(summary.udp_capacity_drops, 1);
+        // Only the successful retry and two admitted packets count as upload.
+        let sample = handle.record_sample(TransportSnapshot::default());
+        assert_eq!(sample.direction.client_upload_payload_bytes, 17);
+    }
+
+    #[tokio::test]
+    async fn only_tuic_listeners_advertise_burst_credit_during_handshake() {
+        let settings = Default::default();
+        check_credit(Auth::Tuic(HashMap::new()).transport(settings), 1024).await;
+        check_credit(Auth::Hysteria(Vec::new()).transport(settings), 32).await;
+        check_credit(transport(settings), 32).await;
+    }
+
+    async fn check_credit(transport: Arc<quinn::TransportConfig>, limit: usize) {
+        use std::time::Duration;
+        crate::ensure_crypto_provider();
+        let leaf = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let mut trust = rustls::RootCertStore::empty();
+        trust.add(leaf.cert.der().clone()).unwrap();
+        let mut config = quinn::ServerConfig::with_single_cert(
+            vec![leaf.cert.der().clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(leaf.signing_key.serialize_der()).into(),
+        )
+        .unwrap();
+        config.transport_config(transport);
+        let addr = "127.0.0.1:0".parse().unwrap();
+        let server = Endpoint::server(config, addr).unwrap();
+        let mut client = Endpoint::client(addr).unwrap();
+        client.set_default_client_config(
+            quinn::ClientConfig::with_root_certificates(Arc::new(trust)).unwrap(),
+        );
+        let dial = client
+            .connect(server.local_addr().unwrap(), "localhost")
+            .unwrap();
+        let (sender, _receiver) = tokio::join!(dial, async {
+            server.accept().await.unwrap().await.unwrap()
+        });
+        let sender = sender.unwrap();
+        // Don't accept or release any streams: test the actual peer-visible credit.
+        let mut held = Vec::new();
+        timeout(Duration::from_secs(3), async {
+            for _ in 0..limit {
+                held.push(sender.open_uni().await.unwrap());
+            }
+        })
+        .await
+        .expect("initial stream credit is too small");
+        assert!(timeout(Duration::from_millis(50), sender.open_uni())
+            .await
+            .is_err());
+    }
 
     #[test]
     fn hysteria_cc_rx_formats_auto_and_explicit_cap() {
