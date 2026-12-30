@@ -1362,6 +1362,7 @@ print(json.dumps({{"type": "assistant_final", "content": "GROUP_MGR_OK"}}))
                 "mode": "direct",
                 "manager_workspace": "/tmp/custom-mgr-ws",
                 "manager_max_concurrency": 6,
+                "chat_max_concurrency": 8,
                 "manager_show_worker_progress_card": false
             }
         })),
@@ -1371,7 +1372,24 @@ print(json.dumps({{"type": "assistant_final", "content": "GROUP_MGR_OK"}}))
     let patched = service.provider_store.get("feishu-grp").unwrap();
     assert_eq!(patched.effective_agent_mode(), ImProviderAgentMode::Direct);
     assert_eq!(patched.effective_manager_max_concurrency(), 6);
+    assert_eq!(patched.effective_chat_max_concurrency(), 8);
+    assert_eq!(patched.configured_chat_max_concurrency(), Some(8));
     assert!(!patched.effective_show_worker_progress_card());
+    // Clear chat_max_concurrency back to default cleanly.
+    let (st_clear, _) = http_json(
+        addr,
+        "PATCH",
+        "/api/im-gateway/providers/feishu-grp",
+        Some(json!({ "agent_config": { "chat_max_concurrency": null } })),
+    )
+    .await;
+    assert_eq!(st_clear, 200);
+    let cleared = service.provider_store.get("feishu-grp").unwrap();
+    assert_eq!(cleared.configured_chat_max_concurrency(), None);
+    assert_eq!(
+        cleared.effective_chat_max_concurrency(),
+        crate::im_gateway::types::DEFAULT_CHAT_MAX_CONCURRENCY
+    );
 
     // Archive completed task then ensure sending to archived task returns 400
     let (st, _) = http_json(
@@ -2313,13 +2331,13 @@ async fn feishu_typing_reaction_post_bundle_no_auto_file_and_manager_silent_busy
     );
 
     // 5. Manager and Worker External CLI concurrency pools are isolated so workers never starve Manager turns.
-    let manager_sem =
-        crate::im_gateway::external_cli::external_cli_semaphore_for_session("feishu-ux:ou_owner");
-    let worker_sem = crate::im_gateway::external_cli::external_cli_semaphore_for_session(
+    let manager_pool =
+        crate::im_gateway::external_cli::external_cli_pool_for_session("feishu-ux:ou_owner");
+    let worker_pool = crate::im_gateway::external_cli::external_cli_pool_for_session(
         "mgr-worker:feishu-ux:wt_123",
     );
-    assert!(!std::ptr::eq(manager_sem, worker_sem));
-    assert!(worker_sem.available_permits() >= 16);
+    assert!(!std::sync::Arc::ptr_eq(manager_pool, worker_pool));
+    assert!(worker_pool.available_permits() >= 16);
 
     // 6. CLI prefix resolver preserves non-default ports cleanly.
     assert_eq!(

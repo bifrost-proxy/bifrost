@@ -783,6 +783,14 @@ pub(super) async fn dispatch_manager_callback_turn(
             apply_external_cli_resume_metadata(&mut request, &metadata);
         }
 
+        crate::im_gateway::external_cli::set_external_cli_queue_priority(
+            &mut request,
+            crate::im_gateway::external_cli::ExternalCliQueuePriority::GroupInteractive,
+        );
+        crate::im_gateway::external_cli::set_external_cli_chat_max_concurrency(
+            &mut request,
+            provider.configured_chat_max_concurrency(),
+        );
         let runtime = crate::im_gateway::external_cli::ExternalCliRuntime::new(
             crate::im_gateway::external_cli::default_runs_root(),
         );

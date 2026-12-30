@@ -127,6 +127,9 @@ fn normalize_weixin_base_url_with_loopback(base_url: Option<&str>, allow_loopbac
 pub const DEFAULT_MANAGER_MAX_CONCURRENCY: usize = 4;
 pub const MIN_MANAGER_MAX_CONCURRENCY: usize = 1;
 pub const MAX_MANAGER_MAX_CONCURRENCY: usize = 16;
+pub const DEFAULT_CHAT_MAX_CONCURRENCY: usize = 4;
+pub const MIN_CHAT_MAX_CONCURRENCY: usize = 1;
+pub const MAX_CHAT_MAX_CONCURRENCY: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -164,6 +167,10 @@ pub struct ImProviderAgentConfig {
     /// Maximum concurrent background workers allowed for this provider's Manager.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manager_max_concurrency: Option<usize>,
+    /// Maximum concurrent interactive/chat external runner turns (Owner P2P, group
+    /// threads, callbacks, schedules) for this provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_max_concurrency: Option<usize>,
     /// Whether spawned workers post and update Feishu/IM progress cards (default true).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manager_show_worker_progress_card: Option<bool>,
@@ -426,6 +433,18 @@ impl ImProviderConfig {
             .and_then(|cfg| cfg.manager_max_concurrency)
             .unwrap_or(DEFAULT_MANAGER_MAX_CONCURRENCY)
             .clamp(MIN_MANAGER_MAX_CONCURRENCY, MAX_MANAGER_MAX_CONCURRENCY)
+    }
+
+    pub fn configured_chat_max_concurrency(&self) -> Option<usize> {
+        self.agent_config
+            .as_ref()
+            .and_then(|cfg| cfg.chat_max_concurrency)
+            .map(|value| value.clamp(MIN_CHAT_MAX_CONCURRENCY, MAX_CHAT_MAX_CONCURRENCY))
+    }
+
+    pub fn effective_chat_max_concurrency(&self) -> usize {
+        self.configured_chat_max_concurrency()
+            .unwrap_or(DEFAULT_CHAT_MAX_CONCURRENCY)
     }
 
     pub fn effective_show_worker_progress_card(&self) -> bool {

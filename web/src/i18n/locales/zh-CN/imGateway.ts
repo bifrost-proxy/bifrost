@@ -351,6 +351,8 @@ const zhCN: Record<keyof typeof en, string> = {
   "manager.workspaceOverridePlaceholder": "留空则自动隔离在 <data_dir>/agent-manager/<provider_id>",
   "manager.workspaceOverrideHint": "存放该 Provider 专属的 AGENTS.md、MEMORY.md、USER.md 与隔离 worktree。",
   "manager.maxConcurrency": "最大并发 Worker 数",
+  "manager.chatMaxConcurrency": "最大并发交互会话数",
+  "manager.chatMaxConcurrencyHint": "控制私聊管家、群聊话题与定时任务的最大并行数；超出后进入后台优先级队列等待，Owner 私聊优先调度并预留保底槽位。",
   "manager.showWorkerProgressCard": "在飞书/IM 展示 Worker 进度卡",
   "manager.showWorkerProgressCardHint": "开启后每次派发 Worker 都会发送实时进度卡；在进度卡下回复或开话题时，Manager 将优先把上下文指向该 Worker。",
   "groupReplyInThread.label": "群聊 @ 默认话题模式",

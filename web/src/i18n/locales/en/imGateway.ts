@@ -349,6 +349,8 @@ const en = {
   "manager.workspaceOverridePlaceholder": "Leave empty for isolated default (<data_dir>/agent-manager/<provider_id>)",
   "manager.workspaceOverrideHint": "Isolated directory for Manager's AGENTS.md, MEMORY.md, USER.md, and managed worktrees.",
   "manager.maxConcurrency": "Max Concurrent Workers",
+  "manager.chatMaxConcurrency": "Max Concurrent Chat Sessions",
+  "manager.chatMaxConcurrencyHint": "Concurrent interactive sessions (Owner DMs, group threads, callbacks, schedules). Extra requests wait in a priority queue with Owner DMs prioritized and a reserved slot.",
   "manager.showWorkerProgressCard": "Show Worker Progress Card in Feishu/IM",
   "manager.showWorkerProgressCardHint": "Post a live progress card per spawned worker; replying or opening a thread under the card targets that worker as priority context.",
   "groupReplyInThread.label": "Group @ Auto-Thread Mode",

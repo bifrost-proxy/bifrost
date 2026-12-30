@@ -526,6 +526,7 @@ function ConnectionsPanel({
           mode?: "manager" | "direct";
           manager_workspace?: string;
           manager_max_concurrency?: number;
+          chat_max_concurrency?: number;
           manager_show_worker_progress_card?: boolean;
           group_reply_in_thread?: boolean;
           work_dir?: string;
@@ -541,6 +542,11 @@ function ConnectionsPanel({
       typeof agentConfig?.manager_max_concurrency === "number" &&
       Number.isFinite(agentConfig.manager_max_concurrency)
         ? Math.min(16, Math.max(1, Math.round(agentConfig.manager_max_concurrency)))
+        : undefined;
+    const chatMaxConcurrency =
+      typeof agentConfig?.chat_max_concurrency === "number" &&
+      Number.isFinite(agentConfig.chat_max_concurrency)
+        ? Math.min(16, Math.max(1, Math.round(agentConfig.chat_max_concurrency)))
         : undefined;
     const managerShowCard =
       typeof agentConfig?.manager_show_worker_progress_card === "boolean"
@@ -592,6 +598,7 @@ function ConnectionsPanel({
       mode ||
         managerWorkspace ||
         managerMaxConcurrency !== undefined ||
+        chatMaxConcurrency !== undefined ||
         managerShowCard !== undefined ||
         groupReplyInThread !== undefined ||
         runner ||
@@ -606,6 +613,7 @@ function ConnectionsPanel({
           mode: mode || "manager",
           manager_workspace: managerWorkspace || null,
           manager_max_concurrency: managerMaxConcurrency ?? null,
+          chat_max_concurrency: chatMaxConcurrency ?? null,
           manager_show_worker_progress_card: managerShowCard ?? true,
           ...(groupReplyInThread !== undefined
             ? { group_reply_in_thread: groupReplyInThread }
@@ -627,6 +635,9 @@ function ConnectionsPanel({
         ...(managerWorkspace ? { manager_workspace: managerWorkspace } : {}),
         ...(managerMaxConcurrency !== undefined
           ? { manager_max_concurrency: managerMaxConcurrency }
+          : {}),
+        ...(chatMaxConcurrency !== undefined
+          ? { chat_max_concurrency: chatMaxConcurrency }
           : {}),
         ...(managerShowCard !== undefined
           ? { manager_show_worker_progress_card: managerShowCard }
@@ -691,6 +702,7 @@ function ConnectionsPanel({
       agent_config: {
         mode: "manager",
         manager_max_concurrency: 4,
+        chat_max_concurrency: 4,
         manager_show_worker_progress_card: true,
         group_reply_in_thread: true,
         runner: "__inherit__",
@@ -716,6 +728,7 @@ function ConnectionsPanel({
         mode: imGatewayApi.effectiveProviderMode(provider),
         manager_workspace: provider.agent_config?.manager_workspace,
         manager_max_concurrency: provider.agent_config?.manager_max_concurrency ?? 4,
+        chat_max_concurrency: provider.agent_config?.chat_max_concurrency ?? 4,
         manager_show_worker_progress_card:
           provider.agent_config?.manager_show_worker_progress_card ?? true,
         group_reply_in_thread: imGatewayApi.effectiveGroupReplyInThread(provider),
@@ -838,6 +851,7 @@ function ConnectionsPanel({
           mode: imGatewayApi.effectiveProviderMode(provider),
           manager_workspace: provider.agent_config?.manager_workspace,
           manager_max_concurrency: provider.agent_config?.manager_max_concurrency ?? 4,
+          chat_max_concurrency: provider.agent_config?.chat_max_concurrency ?? 4,
           manager_show_worker_progress_card:
             provider.agent_config?.manager_show_worker_progress_card ?? true,
           group_reply_in_thread: imGatewayApi.effectiveGroupReplyInThread(provider),
@@ -2366,6 +2380,23 @@ function ConnectionsPanel({
             label={t("imGateway.manager.maxConcurrency")}
           >
             <Select
+              options={[1, 2, 3, 4, 6, 8, 12, 16].map((n) => ({
+                label: String(n),
+                value: n,
+              }))}
+            />
+          </Form.Item>
+          <Form.Item
+            name={["agent_config", "chat_max_concurrency"]}
+            label={t("imGateway.manager.chatMaxConcurrency")}
+            extra={
+              <Text type="secondary">
+                {t("imGateway.manager.chatMaxConcurrencyHint")}
+              </Text>
+            }
+          >
+            <Select
+              data-testid="settings-im-provider-chat-max-concurrency-select"
               options={[1, 2, 3, 4, 6, 8, 12, 16].map((n) => ({
                 label: String(n),
                 value: n,
