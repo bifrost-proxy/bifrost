@@ -1,4 +1,4 @@
-"""Linux VM only. Run under unshare as described in human_tests/vpn-load.md."""
+"""Linux VM only. Run under unshare as described in human_tests/vpn-data-plane.md."""
 
 import argparse
 import gzip
@@ -152,17 +152,34 @@ def setup(args, root):
             "add", "source", "--protocol", protocol, "--host", host, "--export", name
         )
     server = sp.Popen([*peer, sys.executable, WORKER, "serve", dest])
-    os.environ["BIFROST_DATA_DIR"] = root + "/client"
-    vpn = [*client, args.bin, "vpn"]
-    call(*vpn, "import", root + "/" + name)
+    extra = None
+    if args.suite == "multi":
+        extra = ns(93)
+        flags = ["--private"] if mode == "private" else ["--protocol", protocol]
+        device(
+            "add", "second", *flags, "--host", "192.168.93.1", "--export", "second.bpf"
+        )
+        if mode == "private":
+            device("allow", "second", "receiver", "--tcp", "47801", "--udp", "47805")
+        connect(extra, args.bin, root, "second", mode, dest)
+    proc = connect(client, args.bin, root, protocol, mode, dest)
+    return client, dest, proc, gateway, server, extra
+
+
+def connect(client, binary, root, profile, mode, dest):
+    os.environ["BIFROST_DATA_DIR"] = root + "/client-" + profile
+    vpn = [*client, binary, "vpn"]
+    call(*vpn, "import", root + "/" + profile + ".bpf")
     proc = sp.Popen(
-        [*vpn, "connect", protocol, "--mode", mode, "--outbound-only"],
+        [*vpn, "connect", profile, "--mode", mode, "--outbound-only"],
         stdout=sys.stderr,
     )
 
     def routed():
         result = sp.run(
-            [*client, "ip", "-j", "route", "get", dest], capture_output=True
+            [*client, "ip", "-j", "route", "get", dest],
+            capture_output=True,
+            check=False,
         )
         return result.returncode == 0 and json.loads(result.stdout)[0]["dev"] not in (
             "lo",
@@ -172,13 +189,30 @@ def setup(args, root):
     wait_for(routed, proc)
     time.sleep(1)
     print(call(*client, "ip", "route", "get", dest).decode(), file=sys.stderr)
-    return client, dest, proc, gateway, server
+    return proc
 
 
 def run(args, root):
-    client, dest, proc, gateway, server = setup(args, root)
+    client, dest, proc, gateway, _server, extra = setup(args, root)
+    started = time.monotonic()
 
     def bench(n, size, direction="down", label="bulk", limit=20):
+        small = None
+        if label == "competing":
+            small = sp.Popen(
+                [
+                    *extra,
+                    sys.executable,
+                    WORKER,
+                    "run",
+                    dest,
+                    "96",
+                    "4096",
+                    "interactive",
+                    "10",
+                ],
+                stdout=sp.PIPE,
+            )
         result = sp.run(
             [
                 *client,
@@ -196,6 +230,9 @@ def run(args, root):
             check=True,
         )
         row = json.loads(result.stdout)
+        if small:
+            stdout, _ = small.communicate(timeout=12)
+            row["second"] = json.loads(stdout)
         row.update(
             protocol=args.protocol, label=label, n=n, size=size, direction=direction
         )
@@ -207,17 +244,49 @@ def run(args, root):
             row[role + "_cpu_s"] = round(
                 sum(map(int, stat[13:15])) / os.sysconf("SC_CLK_TCK"), 2
             )
+        row["at_s"] = round(time.monotonic() - started, 2)
+        row["links"] = {
+            i["ifname"]: i["stats64"]["tx"]["dropped"]
+            for i in json.loads(call(*client, "ip", "-j", "-s", "link"))
+        }
         status = json.loads(call(*client, args.bin, "vpn", "status"))
         row["plane"] = status.get("data_plane", {})
         row["peers"] = [
             item["wireguard_status"].get("data_plane", {})
             for item in devices()["rows"]
-            if (item.get("wireguard_status") or {}).get("online")
+            if item["protocol"] == "wireguard"
+            and (item.get("wireguard_status") or {}).get("online")
         ]
         print(json.dumps(row), flush=True)
 
     bench(1, 1048576, "down", "warmup")
+    if args.suite == "overload":
+        for n in (2048, 4096):
+            bench(n, 65536, "down", "overload", 30)
+            bench(1, 1048576, "down", "recovery")
+        return
+    if args.suite == "reuse":
+        for _ in range(6):
+            bench(1, 8192, "reuse", "reuse", 15)
+        bench(1, 1048576, "down", "recovery")
+        return
     if args.suite == "smoke":
+        return
+    if args.suite == "multi":
+        bench(32, 8 << 20, "both", "competing", 60)
+        bench(1, 1048576, "down", "recovery")
+        return
+    if args.suite == "soak":
+        # Continuous paced full duplex, with minute samples. Do not present the
+        # paced rate as the maximum throughput measured in the bulk run.
+        for i in range(1, args.minutes + 1):
+            bench(1, 60 * 1048576, "paced", f"minute{i}", 90)
+        bench(1, 1048576, "down", "recovery")
+        return
+    if args.suite == "large":
+        for direction in ("up", "down", "both"):
+            bench(1, 1024**3, direction, "gib", 180)
+        bench(1, 1048576, "down", "recovery")
         return
     if args.suite == "wan":
         # Test latency and random loss separately so their effects are attributable.
@@ -259,7 +328,14 @@ if __name__ == "__main__":
     parser.add_argument("bin", type=lambda s: str(Path(s).resolve(strict=True)))
     parser.add_argument("protocol", choices=PROTOCOLS)
     parser.add_argument("--wg", default="wg")
-    parser.add_argument("--suite", choices=["smoke", "bulk", "wan"], default="bulk")
+    parser.add_argument(
+        "--suite",
+        choices=["smoke", "bulk", "wan", "large", "soak", "multi", "reuse", "overload"],
+        default="bulk",
+    )
+    parser.add_argument(
+        "--minutes", type=int, choices=range(1, 1441), metavar="1..1440", default=30
+    )
     args = parser.parse_args()
     if "/" in args.wg:
         args.wg = str(Path(args.wg).resolve(strict=True))

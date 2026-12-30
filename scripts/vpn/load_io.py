@@ -13,11 +13,15 @@ HEADER = struct.Struct("!QQ")
 now = time.monotonic
 
 
-async def write(w, size):
+async def write(w, size, paced=False):
+    deadline = now()
     while size:
         n = min(size, len(BLOCK))
         w.write(BLOCK[:n])
         await w.drain()
+        if paced:
+            deadline += n / 1048576
+            await aio.sleep(max(0, deadline - now()))
         size -= n
 
 
@@ -32,7 +36,9 @@ async def read(r, size):
 async def handle(r, w):
     try:
         up, down = HEADER.unpack(await r.readexactly(HEADER.size))
-        await aio.gather(read(r, up), write(w, down))
+        paced = bool(up >> 63)
+        up &= (1 << 63) - 1
+        await aio.gather(read(r, up), write(w, down, paced))
         w.write(b"OK")
         await w.drain()
     except (EOFError, OSError):
@@ -74,17 +80,23 @@ async def run(host, count, size, direction, limit):
     sent = 0
     errors = {}
 
-    async def transfer():
+    async def transfer(index):
+        if direction == "interactive":
+            await aio.sleep(index * 0.01)
         t = now()
-        r, w = await aio.open_connection(host, 47801)
+        local = ("0.0.0.0", 43001) if direction == "reuse" else None
+        r, w = await aio.open_connection(host, 47801, local_addr=local)
         try:
-            w.write(HEADER.pack(up, down))
-            await aio.gather(write(w, up), read(r, down))
+            paced = direction == "paced"
+            w.write(HEADER.pack(up | (int(paced) << 63), down))
+            await aio.gather(write(w, up, paced), read(r, down))
             if await r.readexactly(2) != b"OK":
                 raise ValueError("invalid ack")
             times.append(now() - t)
         finally:
             w.close()
+
+    stop = aio.Event()
 
     async def probe():
         nonlocal sent
@@ -92,7 +104,7 @@ async def run(host, count, size, direction, limit):
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             sock.setblocking(False)
             sock.connect((host, 47805))
-            while True:
+            while not stop.is_set():
                 sent += 1
                 start = now()
                 data = struct.pack("!Q", sent) + BLOCK[:56]
@@ -109,30 +121,30 @@ async def run(host, count, size, direction, limit):
     task = aio.create_task(probe())
     start = now()
     results = await aio.gather(
-        *(aio.wait_for(transfer(), limit) for _ in range(count)), return_exceptions=True
+        *(aio.wait_for(transfer(i), limit) for i in range(count)),
+        return_exceptions=True,
     )
     elapsed = now() - start
     for result in results:
         if result is not None:
             key = type(result).__name__
             errors[key] = errors.get(key, 0) + 1
-    await aio.sleep(0.1)
-    task.cancel()
-    await aio.gather(task, return_exceptions=True)
+    stop.set()
+    await task
     print(
         json.dumps(
-            dict(
-                ok=len(times),
-                errors=errors,
-                seconds=round(elapsed, 3),
-                mbps=round(len(times) * (up + down) * 8 / elapsed / 1e6, 2),
-                p50=pct(times, 0.5),
-                p99=pct(times, 0.99),
-                max_ms=pct(times, 1),
-                udp_sent=sent,
-                udp_ok=len(probes),
-                udp_p99=pct(probes, 0.99),
-            )
+            {
+                "ok": len(times),
+                "errors": errors,
+                "seconds": round(elapsed, 3),
+                "mbps": round(len(times) * (up + down) * 8 / elapsed / 1e6, 2),
+                "p50": pct(times, 0.5),
+                "p99": pct(times, 0.99),
+                "max_ms": pct(times, 1),
+                "udp_sent": sent,
+                "udp_ok": len(probes),
+                "udp_p99": pct(probes, 0.99),
+            }
         )
     )
 
