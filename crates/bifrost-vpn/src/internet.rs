@@ -1,5 +1,6 @@
 //! One public stack per adapter and one shared private path. WireGuard retries must not stall HY2.
 mod dispatch;
+pub(crate) mod local;
 pub(crate) mod sync;
 use super::*;
 use bifrost_proxy::vpn_egress::Client;
@@ -271,6 +272,7 @@ pub async fn preview(
         addr: dst,
         network,
         query: "",
+        inbound: "",
         source: None,
         protocol: "",
     };
@@ -320,6 +322,9 @@ async fn open_adapters<D: tunnel::Device>(
     p: &profile::Profile,
     apply: fn(&str, &str, bool) -> io::Result<()>,
 ) -> io::Result<(Vec<D>, Vec<routes::Routes>, String)> {
+    if p.plan.adapters.is_empty() && !p.plan.listeners.is_empty() {
+        return Ok((vec![], vec![], "loopback".into()));
+    }
     let mut devices = vec![];
     let mut guards = vec![];
     let mut names = vec![];
@@ -343,6 +348,26 @@ async fn run_public(
     devices: &[impl Link],
     name: &str,
 ) -> io::Result<String> {
+    let listeners = local::bind(&p.plan.listeners).await?;
+    tokio::select! {
+        r=local::run(listeners,exit.clone())=>r,
+        r=run_stack(dir,p,opts,exit,devices,name)=>r,
+        _=exit.test_groups()=>unreachable!(),
+    }
+}
+
+async fn run_stack(
+    dir: &Path,
+    p: &profile::Profile,
+    opts: &Options,
+    exit: &Arc<Exit>,
+    devices: &[impl Link],
+    name: &str,
+) -> io::Result<String> {
+    if devices.is_empty() {
+        control::serve(dir, p, opts, &local::NoAdapter, name).await?;
+        return Ok(String::new());
+    }
     let plans = &p.plan.adapters;
     let (tx, rx) = mpsc::channel(256);
     let link = Private {
@@ -361,7 +386,6 @@ async fn run_public(
     tokio::select! {
         r=control::serve(dir,p,opts,&link,name)=>r?,
         Some(r)=stacks.next()=>r?,
-        _=exit.test_groups()=>unreachable!(),
 
     }
     Ok(String::new())

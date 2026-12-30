@@ -1,0 +1,251 @@
+//! Session-scoped explicit proxy listeners. These never listen on a LAN interface.
+use super::*;
+use bifrost_proxy::vpn_egress::Connection;
+use serde::Deserialize;
+use serde_json::Value;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
+
+mod http;
+mod socks;
+
+#[derive(Deserialize, Clone, Copy, Debug)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Kind {
+    Http,
+    Socks,
+    Mixed,
+}
+#[derive(Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Listener {
+    #[serde(rename = "type")]
+    kind: Kind,
+    listen: IpAddr,
+    listen_port: u16,
+    pub(crate) tag: Option<String>,
+    #[serde(default)]
+    users: Vec<User>,
+}
+#[derive(Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+struct User {
+    username: String,
+    password: String,
+}
+impl Listener {
+    fn authenticated(&self, username: &[u8], password: &[u8]) -> bool {
+        self.users
+            .iter()
+            .any(|u| u.username.as_bytes() == username && u.password.as_bytes() == password)
+    }
+}
+struct Inbound {
+    exit: Arc<Exit>,
+    listener: Listener,
+}
+pub(crate) fn parse(v: &Value) -> io::Result<(Vec<Listener>, Value)> {
+    let mut tun = vec![];
+    let mut local = vec![];
+    let mut tags = std::collections::HashSet::new();
+    let rows = match v {
+        Value::Null => &[][..],
+        Value::Array(a) => a,
+        _ => std::slice::from_ref(v),
+    };
+    for row in rows {
+        if let Some(t) = row.get("tag") {
+            if !tags.insert(t.as_str().ok_or_else(|| invalid("Invalid listener tag"))?) {
+                return Err(invalid("Duplicate inbound tag"));
+            }
+        }
+        if row["type"] == "tun" {
+            tun.push(row.clone());
+            continue;
+        }
+        let l: Listener = serde_json::from_value(row.clone())
+            .map_err(|_| invalid("Unsupported inbound or listener options"))?;
+        let mut users = std::collections::HashSet::new();
+        if l.users.len() > 64
+            || l.users.iter().any(|u| {
+                u.username.is_empty()
+                    || u.username.contains(':')
+                    || u.password.is_empty()
+                    || u.username.len() > 255
+                    || u.password.len() > 255
+                    || !users.insert(&u.username)
+            })
+            || l.tag.as_deref() == Some("")
+        {
+            return Err(invalid("Invalid proxy user or tag"));
+        }
+        if local.len() >= 16
+            || !l.listen.is_loopback()
+            || l.listen_port == 0
+            || local
+                .iter()
+                .any(|a: &Listener| a.listen == l.listen && a.listen_port == l.listen_port)
+        {
+            return Err(invalid("Use up to 16 distinct loopback proxy ports"));
+        }
+        local.push(l);
+    }
+    Ok((local, Value::Array(tun)))
+}
+pub(super) struct NoAdapter;
+impl Link for NoAdapter {
+    async fn read(&self, _: &mut [u8]) -> io::Result<usize> {
+        std::future::pending().await
+    }
+    async fn write(&self, _: &[u8]) -> io::Result<()> {
+        Err(invalid("No system adapter"))
+    }
+}
+type Bound = Vec<(Listener, TcpListener)>;
+pub(super) async fn bind(config: &[Listener]) -> io::Result<Bound> {
+    let mut sockets = vec![];
+    for c in config {
+        sockets.push((
+            c.clone(),
+            TcpListener::bind((c.listen, c.listen_port)).await?,
+        ))
+    }
+    Ok(sockets)
+}
+pub(super) async fn run(sockets: Bound, exit: Arc<Exit>) -> io::Result<String> {
+    let mut servers = futures_util::stream::FuturesUnordered::new();
+    for (listener, sock) in sockets {
+        servers.push(accept(
+            sock,
+            Arc::new(Inbound {
+                exit: exit.clone(),
+                listener,
+            }),
+        ))
+    }
+    match servers.next().await {
+        Some(r) => r,
+        None => std::future::pending().await,
+    }
+}
+async fn accept(sock: TcpListener, exit: Arc<Inbound>) -> io::Result<String> {
+    let mut tasks = JoinSet::new();
+    loop {
+        tokio::select! {
+            r=sock.accept(), if tasks.len()<128=>{
+                let (stream,source)=r?;
+                let state=exit.clone();
+                tasks.spawn(async move{session(stream,source,state).await});
+            }
+            Some(_)=tasks.join_next()=>{}
+        }
+    }
+}
+async fn session(stream: TcpStream, src: SocketAddr, exit: Arc<Inbound>) -> io::Result<()> {
+    let mut first = [0u8];
+    timeout(Duration::from_secs(10), stream.peek(&mut first)).await??;
+    match (exit.listener.kind, first[0]) {
+        (Kind::Socks | Kind::Mixed, 5) => socks::serve(stream, src, exit).await,
+        (Kind::Http | Kind::Mixed, b'A'..=b'Z') => http::serve(stream, src, exit).await,
+        _ => Err(invalid("Invalid local proxy handshake")),
+    }
+}
+
+struct Upstream {
+    stream: Connection,
+    route: paths::Route,
+    meter: flows::Meter,
+}
+impl Upstream {
+    async fn forward(
+        mut self,
+        mut local: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    ) -> io::Result<()> {
+        let mut stream = self.meter.stream(&mut self.stream);
+        tokio::select! {
+            r=tokio::io::copy_bidirectional(&mut local,&mut stream)=>r.map(drop),
+            _=self.route.interrupted()=>Err(io::ErrorKind::ConnectionAborted.into())
+        }
+    }
+}
+struct Destination {
+    host: String,
+    port: u16,
+}
+impl Destination {
+    async fn route(
+        &self,
+        ctx: &Inbound,
+        src: SocketAddr,
+        network: &str,
+        protocol: &str,
+    ) -> io::Result<(SocketAddr, paths::Route, flows::Meter)> {
+        let exit = &ctx.exit;
+        let ip = self.host.parse::<IpAddr>().ok();
+        if self.port == 0 || !profile::valid_host(&self.host) {
+            return Err(invalid("Invalid proxy destination"));
+        }
+        let domain = if ip.is_some() { "" } else { self.host.as_str() };
+        let mut t = policy::Target {
+            name: domain,
+            source: Some(src.ip()),
+            addr: SocketAddr::new(ip.unwrap_or(Ipv4Addr::UNSPECIFIED.into()), self.port),
+            network,
+            query: "",
+            inbound: ctx.listener.tag.as_deref().unwrap_or_default(),
+            protocol,
+        };
+        let decision = exit.evaluate(&mut t, exit.mode != "smart").await?;
+        let route = exit.path(exit.outbound(t.addr, domain, decision)?)?;
+        if route.path.is_empty() && t.addr.ip().is_unspecified() {
+            let ip = exit.route_lookup(domain, false, None).await?;
+            t.addr.set_ip(ip)
+        }
+        if network == "tcp"
+            && route.path.is_empty()
+            && exit
+                .plan
+                .listeners
+                .iter()
+                .any(|l| SocketAddr::new(l.listen, l.listen_port) == t.addr)
+        {
+            return Err(invalid("Local proxy loop"));
+        }
+        let meter = flows::Meter::start(
+            src,
+            t.addr,
+            if network == "tcp" { "TCP" } else { "UDP" },
+            exit.plan.paths.protocol(&route).unwrap_or("Direct"),
+        );
+        meter.label(domain, None);
+        Ok((t.addr, route, meter))
+    }
+    async fn connect(
+        &self,
+        ctx: &Inbound,
+        src: SocketAddr,
+        protocol: &str,
+    ) -> io::Result<Upstream> {
+        let (dst, route, meter) = self.route(ctx, src, "tcp", protocol).await?;
+        let stream = if route.path.is_empty() && dst.ip().is_loopback() {
+            Box::new(TcpStream::connect(dst).await?) as Connection
+        } else {
+            let host = if dst.ip().is_unspecified() {
+                self.host.clone()
+            } else {
+                dst.ip().to_string()
+            };
+            ctx.exit.open_tcp(&route, dst, &host).await?
+        };
+        Ok(Upstream {
+            stream,
+            route,
+            meter,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;

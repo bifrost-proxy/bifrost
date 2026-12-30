@@ -28,6 +28,7 @@ impl Exit {
             source: None,
             protocol: "",
             query: "",
+            inbound: "",
         };
         let result = self.plan.evaluate(
             &self.snapshot.read().unwrap(),
@@ -49,6 +50,7 @@ impl Exit {
             addr: *destination,
             network,
             query: "",
+            inbound: "",
             source,
             protocol,
         };
@@ -61,7 +63,7 @@ impl Exit {
         }
         self.outbound(t.addr, name, result)
     }
-    fn outbound(
+    pub(super) fn outbound(
         &self,
         dst: SocketAddr,
         name: &str,
@@ -139,7 +141,7 @@ impl Exit {
             }
         }
     }
-    async fn route_lookup(
+    pub(super) async fn route_lookup(
         &self,
         name: &str,
         v6: bool,
@@ -441,13 +443,13 @@ impl Exit {
             _=path.interrupted()=>Err(io::ErrorKind::ConnectionAborted.into())
         }
     }
-    fn path(&self, index: Option<usize>) -> io::Result<paths::Route> {
+    pub(super) fn path(&self, index: Option<usize>) -> io::Result<paths::Route> {
         index
             .map(|i| self.plan.paths.route(i))
             .transpose()
             .map(Option::unwrap_or_default)
     }
-    async fn open_tcp(
+    pub(super) async fn open_tcp(
         &self,
         path: &paths::Route,
         dst: SocketAddr,

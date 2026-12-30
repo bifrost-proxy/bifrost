@@ -34,6 +34,7 @@ async fn routes_switch_without_reinstalling_adapter() {
         network: "tcp",
         addr: "127.0.0.1:8080".parse().unwrap(),
         query: "",
+        inbound: "",
         source: None,
         protocol: "",
     };

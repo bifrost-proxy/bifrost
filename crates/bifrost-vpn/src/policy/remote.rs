@@ -8,7 +8,7 @@ use hyper_util::rt::TokioIo;
 use tokio_rustls::rustls::{self, pki_types::ServerName};
 
 const FEED: &str = "http://rules.bifrost.invalid/v1/rules?";
-const GEO: &str = "https://raw.githubusercontent.com/SagerNet/";
+
 pub(super) fn validate(s: &Value) -> io::Result<()> {
     fields(s, "type tag format url http_client update_interval rules")?;
     if let Some(v) = s.get("update_interval") {
@@ -29,10 +29,26 @@ pub(super) fn validate(s: &Value) -> io::Result<()> {
     {
         return Ok(());
     }
-    match url.strip_prefix(GEO){
-        Some("sing-geosite/rule-set/geosite-geolocation-cn.srs"|"sing-geosite/rule-set/geosite-geolocation-!cn.srs"|"sing-geoip/rule-set/geoip-cn.srs")=>Ok(()),
-        _=>Err(invalid("Unsupported remote rule set. Use a Bifrost source feed or a supported geosite/geoip set."))
+    if s.get("format").is_some_and(|v| v != "binary") || url.len() > 2048 || url.contains('#') {
+        return Err(bad());
     }
+    let uri = url.parse::<hyper::Uri>().map_err(|_| bad())?;
+    let host = uri.host().ok_or_else(bad)?;
+    if s.get("format").is_none() && !uri.path().ends_with(".srs") {
+        return Err(bad());
+    }
+    if uri.scheme_str() != Some("https")
+        || !matches!(
+            uri.authority().unwrap().as_str().strip_prefix(host),
+            Some("" | ":443")
+        )
+        || !profile::valid_host(host)
+    {
+        return Err(invalid(
+            "Remote binary rules require an HTTPS URL on port 443 without credentials",
+        ));
+    }
+    Ok(())
 }
 pub(crate) async fn tls_stream(
     stream: Connection,
@@ -261,5 +277,21 @@ mod tests {
         )
         .await
         .is_err());
+    }
+}
+#[cfg(test)]
+#[test]
+fn third_party_binary_sources() {
+    let binary = |url| serde_json::json!({"type":"remote","format":"binary","tag":"x","url":url});
+    assert!(validate(&binary("https://example.org/a.srs?v=1")).is_ok());
+    for url in [
+        "http://example.org/a.srs",
+        "https://u@example.org/file",
+        "https://example.org/file#frag",
+        "https://x..com",
+        "https://example.org:70000/file",
+        "file:///tmp/a",
+    ] {
+        assert!(validate(&binary(url)).is_err(), "{url}");
     }
 }

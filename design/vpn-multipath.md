@@ -205,3 +205,20 @@ to the manager and may refer to another profile. The current session accepts
 rule operations, reconnect and disconnect. Disconnect before changing
 profiles. An unlocked descriptor alone cannot mark a session active.
 The system service continues to use its own manager and store.
+
+## Native sing-box compatibility
+
+Keep parsing and execution together. A binary remote rule set is fetched over
+the selected authenticated proxy, with WebPKI validation and no redirects.
+Decode the complete bounded payload before publishing. Support a union of
+default domain, keyword, regex and destination range rules. Unknown or
+inverted rules fail the update and preserve the active policy.
+
+An explicit loopback HTTP, SOCKS or mixed listener is a local client entry
+point. An inbound-only profile must never acquire the system routes. Use the
+same live policy, path selection, and interruption logic as TUN traffic.
+Bind all requested listeners before reporting a running session. Reject
+non-loopback binds, duplicate credentials and conflicting addresses. HTTP
+Basic and SOCKS5 username/password negotiation run before outbound selection.
+Inbound route selectors are checked against configured listener tags. Keep
+the existing WireGuard ACL parser separate from these selectors.

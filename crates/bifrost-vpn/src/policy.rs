@@ -62,6 +62,7 @@ pub struct Target<'a> {
     pub addr: SocketAddr,
     pub network: &'a str,
     pub query: &'a str,
+    pub inbound: &'a str,
 }
 #[derive(Default)]
 struct Matcher {
@@ -81,6 +82,7 @@ struct Matcher {
     patterns: Vec<regex::Regex>,
     networks: Vec<String>,
     queries: Vec<String>,
+    inbounds: Vec<String>,
     private: bool,
 }
 fn port_range(text: &str) -> io::Result<std::ops::RangeInclusive<u16>> {
@@ -123,7 +125,20 @@ impl Matcher {
     }
 
     fn compile(r: &Value) -> io::Result<Self> {
-        fields(r,"type mode rules invert domain domain_suffix domain_keyword domain_regex ip_cidr source_ip_cidr ip_version protocol rule_set port port_range network query_type ip_is_private action outbound server rcode disable_cache")?;
+        Self::route(r, &[])
+    }
+    fn route(r: &Value, listeners: &[internet::local::Listener]) -> io::Result<Self> {
+        let inbounds = strings(&r["inbound"])?;
+        if r.get("inbound").is_some()
+            && (inbounds.is_empty()
+                || r["type"] == "logical"
+                || inbounds
+                    .iter()
+                    .any(|s| !listeners.iter().any(|l| l.tag.as_ref() == Some(s))))
+        {
+            return Err(bad());
+        }
+        fields(r,"inbound type mode rules invert domain domain_suffix domain_keyword domain_regex ip_cidr source_ip_cidr ip_version protocol rule_set port port_range network query_type ip_is_private action outbound server rcode disable_cache")?;
         let lower = |key: &str| {
             strings(&r[key])?
                 .into_iter()
@@ -151,9 +166,10 @@ impl Matcher {
             return Err(bad());
         }
         Ok(Self {
+            inbounds,
             terms: items(&r["rules"])
                 .iter()
-                .map(Self::compile)
+                .map(|term| Self::route(term, listeners))
                 .collect::<io::Result<_>>()?,
             or: r["mode"] == "or",
             invert: r["invert"] == true,
@@ -209,6 +225,7 @@ impl Matcher {
         } else {
             contains(&self.networks, t.network)
                 && contains(&self.queries, t.query)
+                && contains(&self.inbounds, t.inbound)
                 && self.version.is_none_or(|v4| v4 == ip.is_ipv4())
                 && contains(&self.protocols, t.protocol)
                 && (self.sources.is_empty()
@@ -287,6 +304,7 @@ pub struct Plan {
     routes: Vec<(Matcher, Decision)>,
     pub dns: dns::Config,
     pub inspect: bool,
+    pub listeners: Vec<internet::local::Listener>,
     pub adapters: Vec<adapters::Adapter>,
     final_route: Option<Decision>,
     pub inbound: Vec<(Vec<IpNet>, String, Vec<u16>)>,
@@ -301,7 +319,13 @@ impl Plan {
         if let Some(e) = v.get("experimental") {
             fields(e, "cache_file")?
         }
-        let adapters = adapters::compile(&v["inbounds"])?;
+        let (listeners, tun) = internet::local::parse(&v["inbounds"])?;
+        let adapters = adapters::compile(&tun)?;
+        if !listeners.is_empty() && !items(&v["endpoints"]).is_empty() {
+            return Err(invalid(
+                "Use separate profiles for local proxy listeners and managed WireGuard",
+            ));
+        }
         let route = &v["route"];
         if !route.is_null() {
             fields(
@@ -398,12 +422,13 @@ impl Plan {
             dns,
             inspect: false,
             adapters,
+            listeners,
             final_route: route["final"].as_str().map(decision).transpose()?,
             inbound: vec![],
             restricted: false,
         };
         for r in items(&route["rules"]) {
-            if r.get("inbound").is_some() {
+            if r.get("inbound").is_some() && plan.listeners.is_empty() {
                 fields(
                     r,
                     "inbound source_ip_cidr ip_cidr network port action outbound",
@@ -467,7 +492,7 @@ impl Plan {
                         .as_object_mut()
                         .ok_or_else(bad)?
                         .remove("override_port");
-                    let m = Matcher::compile(&conditions)?;
+                    let m = Matcher::route(&conditions, &plan.listeners)?;
                     m.check(&tags)?;
                     plan.inspect |= m.inspects();
                     plan.routes.push((m, Decision::OverridePort(port)));
@@ -477,7 +502,7 @@ impl Plan {
                 "route" => decision(r["outbound"].as_str().ok_or_else(bad)?)?,
                 _ => return Err(bad()),
             };
-            let m = Matcher::compile(r)?;
+            let m = Matcher::route(r, &plan.listeners)?;
             m.check(&tags)?;
             plan.inspect |= m.inspects();
             plan.routes.push((m, action));
@@ -667,6 +692,7 @@ mod tests {
             addr: "1.0.1.1:80".parse().unwrap(),
             network: "tcp",
             query: "",
+            inbound: "",
             source: None,
             protocol: "",
         }));
@@ -753,6 +779,7 @@ mod tests {
             network: "tcp",
             addr: "203.0.113.1:443".parse().unwrap(),
             query: "",
+            inbound: "",
             source: None,
             protocol: "",
         };
@@ -772,6 +799,7 @@ mod tests {
                         network: net,
                         addr: "203.0.113.1:443".parse().unwrap(),
                         query: "",
+                        inbound: "",
                         source: None,
                         protocol: "",
                     }
@@ -832,6 +860,7 @@ mod tests {
             protocol: "tls",
             network: "tcp",
             query: "",
+            inbound: "",
         };
         for (port, expected) in [
             (442, 442),

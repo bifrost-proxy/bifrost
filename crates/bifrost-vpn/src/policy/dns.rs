@@ -382,6 +382,7 @@ impl Config {
             addr: SocketAddr::from(([0; 4], 53)),
             network: "udp",
             query: kind,
+            inbound: "",
             source: None,
             protocol: "",
         };

@@ -1,0 +1,284 @@
+use super::*;
+use serde_json::json;
+const LOOP: &str = "127.0.0.1:0";
+async fn open(auth: bool) -> (SocketAddr, tokio::task::JoinHandle<io::Result<String>>) {
+    let mut profile=profile::parse(br#"{"inbounds":[{"type":"mixed","tag":"test","listen":"127.0.0.1","listen_port":12345}],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"rules":[{"inbound":"test","port":1,"action":"reject"}]}}"#).unwrap();
+    let exit = Exit::open(
+        &mut profile,
+        routes::Split::new(false, vec![]).unwrap(),
+        "profile",
+    )
+    .await
+    .unwrap();
+    let listener = TcpListener::bind(LOOP).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    (
+        addr,
+        tokio::spawn(run(
+            vec![(
+                Listener {
+                    kind: Kind::Mixed,
+                    listen: addr.ip(),
+                    listen_port: addr.port(),
+                    tag: Some("test".into()),
+                    users: if auth {
+                        vec![User {
+                            username: "foo".into(),
+                            password: "bar".into(),
+                        }]
+                    } else {
+                        vec![]
+                    },
+                },
+                listener,
+            )],
+            Arc::new(exit),
+        )),
+    )
+}
+#[tokio::test]
+async fn explicit_import_and_cleanup() {
+    let a = TcpListener::bind(LOOP).await.unwrap();
+    let port = a.local_addr().unwrap().port();
+    let l = json!({"type":"http","listen":"127.0.0.1","listen_port":port,"tag":"a"});
+    for bad in [
+        json!({"listen":"0.0.0.0"}),
+        json!({"listen_port":0}),
+        json!({"listen_port":65536}),
+        json!({"users":[{"username":"missing"}]}),
+        json!({"type":"ss"}),
+    ] {
+        let mut other = l.clone();
+        other
+            .as_object_mut()
+            .unwrap()
+            .extend(bad.as_object().unwrap().clone());
+        assert!(parse(&other).is_err())
+    }
+    assert!(parse(&json!([l, l])).is_err());
+    let mut c = json!({"outbounds":[{"type":"direct","tag":"local"}],"inbounds":[l]});
+    let mut p = profile::parse(c.to_string().as_bytes()).unwrap();
+    assert!(bind(&p.plan.listeners).await.is_err());
+    drop(a);
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = &tmp.path().join("vpn");
+    profile::prepare(dir).unwrap();
+    let exit = Arc::new(
+        Exit::open(
+            &mut p,
+            routes::Split::new(false, vec![]).unwrap(),
+            "profile",
+        )
+        .await
+        .unwrap(),
+    );
+    let opts = crate::tests::options();
+    let session = run_adapters::<tun_rs::AsyncDevice>(dir, &p, &opts, exit, |_, _, _| {
+        panic!("route changed")
+    });
+    let client = async {
+        while !dir.join("session.json").exists() {
+            tokio::task::yield_now().await
+        }
+        let status = control::request(dir, Command::Status).await.unwrap();
+        assert!(status.contains("loopback"));
+        control::request(dir, Command::Disconnect).await.unwrap()
+    };
+    let (r, _) = timeout(Duration::from_secs(4), async {
+        tokio::join!(session, client)
+    })
+    .await
+    .unwrap();
+    r.unwrap();
+    TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+    c["endpoints"] = json!([{}]);
+    assert!(profile::parse(c.to_string().as_bytes()).is_err());
+}
+async fn bytes(s: &mut TcpStream, n: usize) -> Vec<u8> {
+    let mut b = vec![0; n];
+    timeout(Duration::from_secs(3), s.read_exact(&mut b))
+        .await
+        .unwrap()
+        .unwrap();
+    b
+}
+async fn socks(addr: SocketAddr, cmd: u8, target: u16) -> TcpStream {
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    s.write_all(&[5, 1, 0]).await.unwrap();
+    assert_eq!(bytes(&mut s, 2).await, [5, 0]);
+    let mut b = vec![5, cmd, 0, 1, 127, 0, 0, 1];
+    b.extend(target.to_be_bytes());
+    s.write_all(&b).await.unwrap();
+    s
+}
+#[tokio::test]
+async fn mixed_socks_and_datagrams() {
+    let (addr, task) = open(false).await;
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    s.write_all(&[5, 1, 2]).await.unwrap();
+    assert_eq!(bytes(&mut s, 2).await, [5, 255]);
+    for (cmd, port, code) in [(2, 3, 7), (1, 1, 4), (1, 0, 4)] {
+        let mut s = socks(addr, cmd, port).await;
+        assert_eq!(bytes(&mut s, 10).await[1], code)
+    }
+    let tcp = TcpListener::bind(LOOP).await.unwrap();
+    let mut s = socks(addr, 1, tcp.local_addr().unwrap().port()).await;
+    assert_eq!(bytes(&mut s, 10).await[1], 0);
+    let mut peer = tcp.accept().await.unwrap().0;
+    peer.write_all(b"hello").await.unwrap();
+    assert_eq!(bytes(&mut s, 5).await, b"hello");
+    let mut c = socks(addr, 3, 0).await;
+    let b = bytes(&mut c, 10).await;
+    let relay = SocketAddr::from(([127, 0, 0, 1], u16::from_be_bytes([b[8], b[9]])));
+    let source = UdpSocket::bind(LOOP).await.unwrap();
+    let echo = UdpSocket::bind(LOOP).await.unwrap();
+    let mut data = vec![0, 0, 0, 1, 127, 0, 0, 1];
+    data.extend(echo.local_addr().unwrap().port().to_be_bytes());
+    data.extend(b"udp");
+    for junk in [&[0, 0, 1][..], &[0, 0, 0, 9], &[0, 0, 0, 3, 1, 255]] {
+        source.send_to(junk, relay).await.unwrap();
+    }
+    for _ in 0..2 {
+        source.send_to(&data, relay).await.unwrap();
+        let mut buf = [0; 256];
+        let (n, from) = timeout(Duration::from_secs(2), echo.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"udp");
+        echo.send_to(&buf[..n], from).await.unwrap();
+        let (n, _) = timeout(Duration::from_secs(2), source.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], data);
+    }
+    drop(c);
+    task.abort()
+}
+async fn request(addr: SocketAddr, req: &str) -> String {
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut out = String::new();
+    timeout(Duration::from_secs(4), s.read_to_string(&mut out))
+        .await
+        .unwrap()
+        .unwrap();
+    out
+}
+#[tokio::test]
+async fn mixed_http_and_connect() {
+    let (addr, task) = open(false).await;
+    for (path, code) in [
+        ("GET / HTTP/1.1", "400"),
+        ("CONNECT 127.0.0.1:1 HTTP/1.1", "502"),
+    ] {
+        let s = request(addr, &format!("{path}\r\nHost: example\r\n\r\n")).await;
+        assert!(s.starts_with(&format!("HTTP/1.1 {code}")), "{s}")
+    }
+    let tcp = TcpListener::bind(LOOP).await.unwrap();
+    let dst = tcp.local_addr().unwrap();
+    let origin = async {
+        let (mut peer, _) = tcp.accept().await.unwrap();
+        let mut msg = Vec::new();
+        while !msg.ends_with(b"\r\n\r\n") {
+            assert!(msg.len() < 1024);
+            msg.push(peer.read_u8().await.unwrap());
+        }
+        let text = std::str::from_utf8(&msg).unwrap().to_ascii_lowercase();
+        assert!(
+            text.starts_with("get /hello?q=1 http/1.1")
+                && text.contains(&format!("host: {dst}"))
+                && !text.contains("secret"),
+            "{text}"
+        );
+        peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+            .await
+            .unwrap();
+    };
+    let req=format!("GET http://{dst}/hello?q=1 HTTP/1.1\r\nHost: ignored\r\nConnection: X-Test\r\nX-Test: secret\r\nProxy-Authorization: secret\r\n\r\n");
+    let ((), out) = tokio::join!(origin, request(addr, &req));
+    assert!(out.ends_with("hello"), "{out}");
+    let req = format!("CONNECT {dst} HTTP/1.1\r\nHost: {dst}\r\n\r\nearly");
+    let ((), out) = tokio::join!(
+        async {
+            let mut peer = tcp.accept().await.unwrap().0;
+            assert_eq!(bytes(&mut peer, 5).await, b"early");
+            peer.write_all(b"world").await.unwrap();
+        },
+        request(addr, &req)
+    );
+    assert!(
+        out.starts_with("HTTP/1.1 200") && out.ends_with("world"),
+        "{out}"
+    );
+    task.abort()
+}
+
+#[tokio::test]
+async fn mixed_credentials_required_before_dial() {
+    let (addr, task) = open(true).await;
+    for (token, code) in [
+        ("Basic Zm9vOmJhcg==", "502"),
+        ("basic Zm9vOmJhZA==", "407"),
+        ("Bearer x", "407"),
+        ("Basic ?", "407"),
+        ("Basic YQ==", "407"),
+    ] {
+        let s=request(addr,&format!("CONNECT 127.0.0.1:1 HTTP/1.1\r\nHost: example\r\nProxy-Authorization: {token}\r\n\r\n")).await;
+        assert!(s.starts_with(&format!("HTTP/1.1 {code}")), "{s}");
+    }
+    for (pass, code) in [(b"bar", 0), (b"bad", 1)] {
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        c.write_all(&[5, 2, 0, 2]).await.unwrap();
+        assert_eq!(bytes(&mut c, 2).await, [5, 2]);
+        c.write_all(b"\x01\x03foo\x03").await.unwrap();
+        c.write_all(pass).await.unwrap();
+        assert_eq!(bytes(&mut c, 2).await, [1, code]);
+        if code == 0 {
+            c.write_all(&[5, 1, 0, 1, 127, 0, 0, 1, 0, 1])
+                .await
+                .unwrap();
+            assert_eq!(bytes(&mut c, 10).await[1], 4);
+        }
+    }
+    task.abort()
+}
+
+#[tokio::test]
+async fn listener_tags_users_and_address_families() {
+    let config = json!({"type":"socks","listen":"::1","listen_port":12000,"tag":"v6","users":[{"username":"u","password":"p"}]});
+    let mut p = json!({"inbounds":[config],"outbounds":[{"type":"direct","tag":"d"}],"route":{"rules":[{"inbound":["v6"],"action":"reject"}]}});
+    assert!(profile::parse(p.to_string().as_bytes()).is_ok());
+    p["route"]["rules"][0]["inbound"] = json!("unknown");
+    assert!(profile::parse(p.to_string().as_bytes()).is_err());
+    let mut duplicate = config.clone();
+    duplicate["users"]
+        .as_array_mut()
+        .unwrap()
+        .push(config["users"][0].clone());
+    assert!(parse(&duplicate).is_err());
+    assert!(NoAdapter.write(&[]).await.is_err());
+    let (addr, task) = open(false).await;
+    let mut c = TcpStream::connect(addr).await.unwrap();
+    c.write_all(&[5, 1, 0, 5, 1, 0, 4]).await.unwrap();
+    c.write_all(&std::net::Ipv6Addr::LOCALHOST.octets())
+        .await
+        .unwrap();
+    c.write_all(&[0, 1]).await.unwrap();
+    assert_eq!(bytes(&mut c, 12).await[3], 4);
+    let local = TcpListener::bind(LOOP).await.unwrap();
+    let mut s = TcpStream::connect(local.local_addr().unwrap())
+        .await
+        .unwrap();
+    let mut peer = local.accept().await.unwrap().0;
+    socks::reply(&mut peer, 0, "[::1]:1024".parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(bytes(&mut s, 22).await[3], 4);
+    for target in ["127.0.0.1:12345", "localhost:1"] {
+        let req = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
+        assert!(request(addr, &req).await.starts_with("HTTP/1.1 502"));
+    }
+    task.abort();
+}

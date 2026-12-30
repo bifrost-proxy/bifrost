@@ -121,6 +121,10 @@ bifrost vpn probe laptop --resolve studio
 bifrost vpn connect laptop --mode private
 ```
 
+使用仅含本机代理入站的配置时，运行 `bifrost vpn connect local --mode profile`，其中 `local` 是导入名称。HTTP、SOCKS5 和 mixed 必须显式指定回环地址和端口，最多 16 个。可以按入站标签分流，用 `users` 配置 HTTP Basic 或 SOCKS5 用户名和密码。未配置用户时，其他本机进程也能使用这些端口。没有 TUN 入站时不创建网卡或更改系统路由。托管 WireGuard 使用单独配置。
+
+自定义远端二进制规则集通过已认证的网关下载，要求 HTTPS 443、可信证书且无重定向。支持 SRS v1/v2 中域名、后缀、关键词、正则及目标 IP 范围的并集。格式错误或含未支持的条件时，刷新失败并保留当前规则。
+
 在同一用户、同一数据目录下通过 `bifrost vpn connect` 前台连接后，可以在「工具箱 → VPN 客户端」查看状态、刷新规则、重连或断开。`bifrost vpn state` 以 `foreground: true` 标记此会话。前台连接不采用管理器上次保存的选择，切换配置前请先断开。
 
 连接命令在前台运行，网关失联后会重试。另开终端执行以下命令。用 `ifconfig`、`ipconfig` 或 `ip addr` 检查本机私网地址。按 Ctrl+C 或使用 `disconnect` 释放网卡。

@@ -104,6 +104,10 @@ bifrost vpn probe laptop --resolve studio
 bifrost vpn connect laptop --mode private
 ```
 
+For an imported profile named `local` with explicit proxy listeners, run `bifrost vpn connect local --mode profile`. Set a loopback address and port for each HTTP, SOCKS5 or mixed listener (up to 16). Use inbound tags for routing and optional `users` for HTTP Basic or SOCKS5 username and password authentication. Without credentials other local processes can use the ports. With no TUN inbound the client leaves system adapters and routes unchanged. Keep managed WireGuard in a separate profile.
+
+Custom remote binary rule sets use the authenticated gateway and require HTTPS on port 443 with a trusted certificate and no redirects. The reader supports unions of domain, suffix, keyword, regex and destination IP ranges in SRS v1/v2. Malformed or unsupported updates preserve the active rules.
+
 Connect runs in the foreground and retries after connection loss. Use another terminal for these controls. Verify the assigned address with `ifconfig`, `ipconfig` or `ip addr`. Ctrl+C or disconnect releases the adapter.
 
 ```bash
