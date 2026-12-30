@@ -195,8 +195,8 @@ async fn pump<F: Future<Output = io::Result<()>>>(
     let (stack, runner, _, tcp) = StackBuilder::default()
         .enable_tcp(true)
         .mtu(mtu.into())
-        .tcp_recv_buffer_size(if wireguard { 128 * 1024 } else { 64 * 1024 })
-        .tcp_send_buffer_size(if wireguard { 192 * 1024 } else { 64 * 1024 })
+        .tcp_recv_buffer_size(128 * 1024)
+        .tcp_send_buffer_size(if wireguard { 192 * 1024 } else { 128 * 1024 })
         .build()?;
     let (mut writer, mut reader) = stack.split();
     let mut tcp = tcp.ok_or_else(invalid)?;

@@ -99,9 +99,17 @@ pub(super) async fn run<L: Link>(
         };
         workers.push(async move {
             let mut attempt = retry;
+            let mut consecutive_failures = 0u32;
             loop {
+                let mut was_connected = false;
                 if let Ok(socket) = udp(p, attempt, i).await {
+                    let started = Instant::now();
                     let _ = exchange(p, options, &queue, tx, socket, i).await;
+                    was_connected = if i == 0 {
+                        tx.borrow().state == "connected"
+                    } else {
+                        started.elapsed() >= Duration::from_secs(5)
+                    };
                 }
                 if i == 0 {
                     p.private_ready
@@ -113,8 +121,12 @@ pub(super) async fn run<L: Link>(
                         s.reconnects = attempt.saturating_add(1);
                     });
                 }
+                let delay = crate::control::next_reconnect_backoff(
+                    was_connected,
+                    &mut consecutive_failures,
+                );
                 attempt = attempt.wrapping_add(1);
-                sleep(Duration::from_secs(1)).await;
+                sleep(delay).await;
             }
         });
     }

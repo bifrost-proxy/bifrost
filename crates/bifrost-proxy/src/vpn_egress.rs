@@ -132,7 +132,7 @@ impl Client {
         self
     }
     async fn ss_stream(&self) -> io::Result<Connection> {
-        let socket = self.dial(false).await?;
+        let socket = self.dial(true).await?;
         match &self.http_obfs {
             Some(host) => obfs::wrap(socket, host),
             None => Ok(socket),
@@ -258,7 +258,7 @@ impl Client {
                         .open(self.tls(true), &self.password, host, port, false)
                         .await;
                 }
-                let mut s = self.tls(false).await?;
+                let mut s = self.tls(true).await?;
                 trojan::handshake(&mut s, &self.password, host, port, false).await?;
                 Ok(s)
             }

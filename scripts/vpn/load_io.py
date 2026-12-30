@@ -143,6 +143,7 @@ async def run(host, count, size, direction, limit):
             errors[key] = errors.get(key, 0) + 1
     stop.set()
     await task
+    delivery_pct = round(len(probes) * 100.0 / sent, 2) if sent else None
     print(
         json.dumps(
             {
@@ -151,13 +152,96 @@ async def run(host, count, size, direction, limit):
                 "seconds": round(elapsed, 3),
                 "mbps": round(len(times) * (up + down) * 8 / elapsed / 1e6, 2),
                 "p50": pct(times, 0.5),
+                "p95": pct(times, 0.95),
                 "p99": pct(times, 0.99),
+                "connect_p50_ms": pct(connects, 0.5),
+                "connect_p95_ms": pct(connects, 0.95),
                 "connect_p99_ms": pct(connects, 0.99),
                 "transfer_p99_ms": pct(transfers, 0.99),
                 "max_ms": pct(times, 1),
                 "udp_sent": sent,
                 "udp_ok": len(probes),
+                "udp_delivery_pct": delivery_pct,
                 "udp_p99": pct(probes, 0.99),
+            }
+        )
+    )
+
+
+async def probe_recovery(host, limit, payload_bytes=4096):
+    """Measure time until first successful TCP roundtrip and UDP echo after an anomaly."""
+    t0 = now()
+    deadline = t0 + limit
+    tcp_ms = None
+    udp_ms = None
+    tcp_attempts = 0
+    udp_attempts = 0
+    tcp_errors = {}
+    udp_errors = {}
+
+    async def probe_tcp():
+        nonlocal tcp_ms, tcp_attempts
+        while now() < deadline and tcp_ms is None:
+            tcp_attempts += 1
+            remaining = max(0.2, min(2.0, deadline - now()))
+            w = None
+            try:
+                r, w = await aio.wait_for(aio.open_connection(host, 47801), remaining)
+                w.write(HEADER.pack(payload_bytes, payload_bytes))
+                await aio.wait_for(
+                    aio.gather(write(w, payload_bytes), read(r, payload_bytes)),
+                    remaining,
+                )
+                if await aio.wait_for(r.readexactly(2), remaining) != b"OK":
+                    raise ValueError("invalid ack")
+                tcp_ms = round((now() - t0) * 1000, 2)
+                return
+            except Exception as exc:
+                key = type(exc).__name__
+                if isinstance(exc, OSError) and exc.errno is not None:
+                    key += f"({exc.errno})"
+                tcp_errors[key] = tcp_errors.get(key, 0) + 1
+            finally:
+                if w is not None:
+                    w.close()
+            await aio.sleep(0.1)
+
+    async def probe_udp():
+        nonlocal udp_ms, udp_attempts
+        loop = aio.get_running_loop()
+        while now() < deadline and udp_ms is None:
+            udp_attempts += 1
+            data = struct.pack("!Q", udp_attempts) + BLOCK[:56]
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                    sock.setblocking(False)
+                    sock.connect((host, 47805))
+                    await loop.sock_sendall(sock, data)
+                    async with aio.timeout(min(0.5, max(0.1, deadline - now()))):
+                        while await loop.sock_recv(sock, 256) != data:
+                            pass
+                    udp_ms = round((now() - t0) * 1000, 2)
+                    return
+            except Exception as exc:
+                key = type(exc).__name__
+                if isinstance(exc, OSError) and exc.errno is not None:
+                    key += f"({exc.errno})"
+                udp_errors[key] = udp_errors.get(key, 0) + 1
+            await aio.sleep(0.1)
+
+    await aio.gather(probe_tcp(), probe_udp())
+    print(
+        json.dumps(
+            {
+                "tcp_ok": tcp_ms is not None,
+                "udp_ok": udp_ms is not None,
+                "tcp_recovery_ms": tcp_ms,
+                "udp_recovery_ms": udp_ms,
+                "tcp_attempts": tcp_attempts,
+                "udp_attempts": udp_attempts,
+                "tcp_errors": tcp_errors,
+                "udp_errors": udp_errors,
+                "elapsed_s": round(now() - t0, 3),
             }
         )
     )
@@ -167,5 +251,13 @@ if __name__ == "__main__":
     _, op, host, *args = sys.argv
     if op == "serve":
         aio.run(serve(host))
+    elif op == "probe":
+        aio.run(
+            probe_recovery(
+                host,
+                float(args[0]),
+                int(args[1]) if len(args) > 1 else 4096,
+            )
+        )
     else:
         aio.run(run(host, int(args[0]), int(args[1]), args[2], int(args[3])))
