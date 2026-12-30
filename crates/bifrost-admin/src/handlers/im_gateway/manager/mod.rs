@@ -4010,7 +4010,7 @@ mod tests {
             model: None,
             reasoning_effort: None,
             prompt: "抓取网页".to_string(),
-            work_dir: "/tmp/work".to_string(),
+            work_dir: std::env::temp_dir().display().to_string(),
             source_repo_dir: None,
             worktree_path: None,
             worktree_branch: None,
