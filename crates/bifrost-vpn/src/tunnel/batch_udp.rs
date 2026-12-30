@@ -47,7 +47,7 @@ impl UdpRecvScratch {
     pub(crate) fn new(gro_enabled: bool) -> Self {
         #[cfg(target_os = "linux")]
         {
-            let slots = if gro_enabled { 16 } else { UDP_BATCH };
+            let slots = if gro_enabled { 32 } else { UDP_BATCH };
             let cap = if gro_enabled { 65_536 } else { RX_SLOT_CAP };
             Self {
                 bufs: (0..slots).map(|_| vec![0u8; cap]).collect(),
@@ -385,7 +385,7 @@ mod linux {
             *scratch = UdpRecvScratch::new(gro_enabled);
         }
         let slots = if gro_enabled {
-            limit.min(16)
+            limit.min(32)
         } else {
             limit.min(UDP_BATCH)
         };

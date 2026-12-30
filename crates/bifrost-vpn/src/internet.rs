@@ -321,7 +321,7 @@ async fn forward(
     let mut datagrams = JoinSet::new();
     let mut flows = HashMap::<(SocketAddr, SocketAddr), DatagramTx>::new();
     let rx_pool = crate::tunnel::pool::BufPool::default();
-    let tx_pool = crate::tunnel::pool::BufPool::default();
+    let tx_pool = crate::tunnel::pool::BufPool::tun_tx();
     // Never await a channel write inside the dispatch branches. The same
     // task drives the consumers that free its capacity. Keep each pump pinned
     // so other ready branches cannot cancel an in-flight frame.

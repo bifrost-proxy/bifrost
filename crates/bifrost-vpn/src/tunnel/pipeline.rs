@@ -87,6 +87,21 @@ pub(crate) fn is_priority_outbound(bytes: &[u8]) -> bool {
     }
 }
 
+/// Classify decrypted inbound IPv4 packets that must never be dropped when the
+/// bulk TCP TUN write queue is saturated: ICMP, UDP (DNS/probes/datagrams) and
+/// TCP control flags (SYN/FIN/RST).
+#[inline]
+pub(crate) fn is_priority_inbound(bytes: &[u8]) -> bool {
+    if bytes.len() < 28 || bytes[0] != 0x45 {
+        return false;
+    }
+    match bytes[9] {
+        1 | 17 => true,
+        6 if bytes.len() >= 40 => bytes[33] & 0x07 != 0,
+        _ => false,
+    }
+}
+
 struct CryptoConfig {
     ip: Ipv4Addr,
     mtu: u16,
@@ -145,11 +160,13 @@ pub(super) async fn exchange<L: Link>(
     let rx_pool = BufPool::default();
     let tx_pool = BufPool::default();
     let tun_pool = BufPool::default();
+    let tun_tx_pool = BufPool::tun_tx();
 
     let (udp_in_tx, udp_in_rx) = mpsc::channel::<Vec<Vec<u8>>>(STAGE_QUEUE_BATCHES);
     let (tun_prio_tx, tun_prio_rx) = mpsc::channel::<Vec<Vec<u8>>>(STAGE_QUEUE_BATCHES);
     let (tun_bulk_tx, tun_bulk_rx) = mpsc::channel::<Vec<Vec<u8>>>(STAGE_QUEUE_BATCHES);
-    let (tun_out_tx, mut tun_out_rx) = mpsc::channel::<Vec<Vec<u8>>>(STAGE_QUEUE_BATCHES);
+    let (tun_out_prio_tx, mut tun_out_prio_rx) = mpsc::channel::<Vec<Vec<u8>>>(STAGE_QUEUE_BATCHES);
+    let (tun_out_tx, mut tun_out_rx) = mpsc::channel::<Vec<Vec<u8>>>(STAGE_QUEUE_BATCHES * 4);
 
     let mut udp_rx_guard = {
         let udp = udp.clone();
@@ -180,6 +197,7 @@ pub(super) async fn exchange<L: Link>(
         let rx_pool = rx_pool.clone();
         let tx_pool = tx_pool.clone();
         let tun_pool = tun_pool.clone();
+        let tun_tx_pool = tun_tx_pool.clone();
         AbortGuard::new(tokio::spawn(async move {
             let fut = crypto_loop(
                 cfg,
@@ -188,10 +206,12 @@ pub(super) async fn exchange<L: Link>(
                 udp_in_rx,
                 tun_prio_rx,
                 tun_bulk_rx,
+                tun_out_prio_tx,
                 tun_out_tx,
                 rx_pool,
                 tx_pool,
                 tun_pool,
+                tun_tx_pool,
             );
             if let Some(j) = journal {
                 flows::CURRENT.scope(j, fut).await
@@ -238,10 +258,29 @@ pub(super) async fn exchange<L: Link>(
     };
 
     let plane = p.plane.clone();
-    let tun_write_pool = tun_pool.clone();
+    let tun_write_pool = tun_tx_pool.clone();
     let tun_writer = async {
         let mut scratch = TunWriteScratch::default();
-        while let Some(mut batch) = tun_out_rx.recv().await {
+        loop {
+            let mut batch = tokio::select! {
+                biased;
+                maybe = tun_out_prio_rx.recv() => match maybe {
+                    Some(b) => b,
+                    None => break,
+                },
+                maybe = tun_out_rx.recv() => match maybe {
+                    Some(mut b) => {
+                        while b.len() < super::tun_io::TUN_BATCH {
+                            match tun_out_rx.try_recv() {
+                                Ok(more) => b.extend(more),
+                                Err(_) => break,
+                            }
+                        }
+                        b
+                    }
+                    None => break,
+                },
+            };
             let tx_bytes: u64 = batch
                 .iter()
                 .map(|b| b.len().saturating_sub(HEADROOM) as u64)
@@ -386,10 +425,12 @@ async fn crypto_loop(
     mut udp_in_rx: mpsc::Receiver<Vec<Vec<u8>>>,
     mut tun_prio_rx: mpsc::Receiver<Vec<Vec<u8>>>,
     mut tun_bulk_rx: mpsc::Receiver<Vec<Vec<u8>>>,
+    tun_out_prio_tx: mpsc::Sender<Vec<Vec<u8>>>,
     tun_out_tx: mpsc::Sender<Vec<Vec<u8>>>,
     rx_pool: BufPool,
     tx_pool: BufPool,
     tun_pool: BufPool,
+    tun_tx_pool: BufPool,
 ) -> io::Result<()> {
     let mut ctrl_out = [0u8; 256];
     let mut tick = interval(Duration::from_millis(250));
@@ -483,6 +524,7 @@ async fn crypto_loop(
                     return Ok(());
                 };
                 let now = Instant::now();
+                let mut tun_prio_batch = Vec::new();
                 let mut tun_batch = Vec::with_capacity(rx_batch.len());
                 for datagram in &rx_batch {
                     if datagram.is_empty() {
@@ -490,7 +532,7 @@ async fn crypto_loop(
                     }
                     let mut raw: &[u8] = datagram;
                     loop {
-                        let mut dst = tun_pool.take();
+                        let mut dst = tun_tx_pool.take();
                         let need = HEADROOM + raw.len().max(148) + 64;
                         if dst.capacity() < need {
                             dst.reserve(need - dst.capacity());
@@ -564,9 +606,13 @@ async fn crypto_loop(
                         }
                         if let Some(pkt_len) = keep_len {
                             dst.truncate(HEADROOM + pkt_len);
-                            tun_batch.push(dst);
+                            if is_priority_inbound(&dst[HEADROOM..]) {
+                                tun_prio_batch.push(dst);
+                            } else {
+                                tun_batch.push(dst);
+                            }
                         } else {
-                            tun_pool.put(dst);
+                            tun_tx_pool.put(dst);
                         }
                         if done_packet {
                             break;
@@ -579,7 +625,11 @@ async fn crypto_loop(
                 }
                 rx_pool.put_batch(&mut rx_batch);
                 flush_udp_batch(&udp, &mut enc_batch, &tx_pool).await?;
-                enqueue_nonblocking(&tun_out_tx, tun_batch, &tun_pool, &cfg.plane);
+                if !tun_prio_batch.is_empty() && tun_out_prio_tx.send(tun_prio_batch).await.is_err()
+                {
+                    return Ok(());
+                }
+                enqueue_nonblocking(&tun_out_tx, tun_batch, &tun_tx_pool, &cfg.plane);
             }
             prio_batch = tun_prio_rx.recv() => {
                 let Some(mut prio_batch) = prio_batch else {
@@ -722,6 +772,14 @@ mod tests {
         assert!(!is_priority_outbound(&gre));
         assert!(!is_priority_outbound(&[0x60; 40]));
         assert!(!is_priority_outbound(&[0x45; 10]));
+
+        assert!(is_priority_inbound(&dns));
+        assert!(is_priority_inbound(&bulk_udp));
+        assert!(is_priority_inbound(&icmp));
+        assert!(is_priority_inbound(&syn));
+        assert!(!is_priority_inbound(&ack));
+        assert!(!is_priority_inbound(&gre));
+        assert!(!is_priority_inbound(&[0x60; 40]));
     }
 
     #[test]
@@ -916,9 +974,22 @@ mod tests {
                                     {
                                         srv_sock.send(b).await.unwrap();
                                     }
+                                    for seq in [2u32, 302u32] {
+                                        let mut data_ack = Vec::new();
+                                        PacketBuilder::ipv4(peer_ip.octets(), ip.octets(), 64)
+                                            .tcp(443, sport, seq, 65535)
+                                            .ack(2)
+                                            .write(&mut data_ack, &[0x42; 300])
+                                            .unwrap();
+                                        if let TunnResult::WriteToNetwork(b) =
+                                            srv.encapsulate(&data_ack, &mut enc)
+                                        {
+                                            srv_sock.send(b).await.unwrap();
+                                        }
+                                    }
                                     let mut fin = Vec::new();
                                     PacketBuilder::ipv4(peer_ip.octets(), ip.octets(), 64)
-                                        .tcp(443, sport, 2, 65535)
+                                        .tcp(443, sport, 602, 65535)
                                         .fin()
                                         .ack(2)
                                         .write(&mut fin, &[])
@@ -969,6 +1040,7 @@ mod tests {
             to_tun_tx.send(bulk_udp).await.unwrap();
 
             let mut got_udp_reply = false;
+            let mut got_bulk_tcp = false;
             let mut got_deferred_synack = false;
             for _ in 0..200 {
                 let pkt = tokio::time::timeout(Duration::from_secs(2), from_tun_rx.recv())
@@ -979,15 +1051,19 @@ mod tests {
                     got_udp_reply = true;
                 } else if pkt[9] == 6 && pkt.len() >= 40 {
                     let dport = u16::from_be_bytes([pkt[22], pkt[23]]);
+                    if pkt.len() > 100 && pkt[33] & 0x07 == 0 {
+                        got_bulk_tcp = true;
+                    }
                     if dport >= 20065 {
                         got_deferred_synack = true;
                     }
                 }
-                if got_udp_reply && got_deferred_synack {
+                if got_udp_reply && got_bulk_tcp && got_deferred_synack {
                     break;
                 }
             }
             assert!(got_udp_reply);
+            assert!(got_bulk_tcp);
             assert!(got_deferred_synack);
             drop(to_tun_tx);
         };

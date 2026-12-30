@@ -14,14 +14,24 @@ pub(crate) const DEFAULT_BUF_CAP: usize = 2048;
 /// so one burst cannot permanently pin megabytes in the pool.
 const MAX_RECYCLED_CAP: usize = 4096;
 
+/// Buffer capacity allowing Linux `tun-rs` TCP GRO to coalesce up to a full
+/// 64 KiB super-frame in place (`2 * HEADROOM + u16::MAX`).
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const TUN_GRO_BUF_CAP: usize = 65_536 + 2 * HEADROOM;
+
 /// Upper bound on cached buffers per pool (~1 MiB at 2 KiB each).
 const MAX_POOLED_BUFS: usize = 512;
+
+/// Upper bound on cached 64 KiB TUN GRO TX buffers (~4 MiB on Linux).
+#[cfg(any(target_os = "linux", test))]
+const MAX_GRO_POOLED_BUFS: usize = 64;
 
 #[derive(Clone)]
 pub(crate) struct BufPool {
     inner: Arc<Mutex<Vec<Vec<u8>>>>,
     max_pooled: usize,
     default_cap: usize,
+    max_recycled_cap: usize,
 }
 
 impl Default for BufPool {
@@ -36,7 +46,21 @@ impl BufPool {
             inner: Arc::new(Mutex::new(Vec::with_capacity(max_pooled.min(256)))),
             max_pooled,
             default_cap,
+            max_recycled_cap: default_cap.max(MAX_RECYCLED_CAP),
         }
+    }
+
+    /// Pool sized for TUN write buffers. On Linux this provides 64 KiB capacity
+    /// so `tun-rs::send_multiple` can coalesce TCP segments via `IFF_VNET_HDR` GRO
+    /// without hitting `InsufficientCap` or reallocating.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn tun_tx() -> Self {
+        Self::new(MAX_GRO_POOLED_BUFS, TUN_GRO_BUF_CAP)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn tun_tx() -> Self {
+        Self::default()
     }
 
     #[inline]
@@ -52,7 +76,7 @@ impl BufPool {
 
     #[inline]
     pub(crate) fn put(&self, mut buf: Vec<u8>) {
-        if buf.capacity() == 0 || buf.capacity() > MAX_RECYCLED_CAP {
+        if buf.capacity() == 0 || buf.capacity() > self.max_recycled_cap {
             return;
         }
         buf.clear();
@@ -97,7 +121,7 @@ impl BufPool {
                 if guard.len() >= self.max_pooled {
                     break;
                 }
-                if buf.capacity() > 0 && buf.capacity() <= MAX_RECYCLED_CAP {
+                if buf.capacity() > 0 && buf.capacity() <= self.max_recycled_cap {
                     buf.clear();
                     guard.push(buf);
                 }
@@ -148,5 +172,17 @@ mod tests {
         assert_eq!(batch.len(), 5);
         assert_eq!(pool.len(), 0);
         pool.put_batch(&mut Vec::new());
+
+        let gro = BufPool::tun_tx();
+        let b = gro.take();
+        assert!(b.capacity() >= DEFAULT_BUF_CAP);
+        gro.put(b);
+        assert_eq!(gro.len(), 1);
+
+        let large = BufPool::new(MAX_GRO_POOLED_BUFS, TUN_GRO_BUF_CAP);
+        let lb = large.take();
+        assert!(lb.capacity() >= TUN_GRO_BUF_CAP);
+        large.put(lb);
+        assert_eq!(large.len(), 1);
     }
 }
