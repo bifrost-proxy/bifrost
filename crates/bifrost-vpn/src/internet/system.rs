@@ -108,7 +108,13 @@ impl Stack {
         };
         Some((SocketAddr::new(self.peer.into(), port), self.local))
     }
-    pub fn translate(&mut self, pair: Pair, syn: bool, packet: &[u8]) -> Option<Vec<u8>> {
+    pub fn translate(
+        &mut self,
+        pair: Pair,
+        syn: bool,
+        packet: &[u8],
+        mut output: Vec<u8>,
+    ) -> Option<Vec<u8>> {
         let (mut ip, body) = Ipv4Header::from_slice(packet).ok()?;
         if ip.is_fragmenting_payload()
             || usize::from(ip.total_len) != packet.len()
@@ -126,7 +132,8 @@ impl Stack {
         tcp.source_port = src.port();
         tcp.destination_port = dst.port();
         tcp.checksum = tcp.calc_checksum_ipv4(&ip, payload).ok()?;
-        let mut output = Vec::with_capacity(packet.len());
+        output.clear();
+        output.reserve(packet.len());
         output.extend_from_slice(&ip.to_bytes());
         output.extend_from_slice(&tcp.to_bytes());
         output.extend_from_slice(payload);
@@ -203,7 +210,9 @@ mod tests {
         let other = (orig.0, "192.0.2.2:443".parse().unwrap());
         assert!(stack.reflect(orig, false).is_none());
         assert!(stack.reflect((orig.1, orig.0), true).is_none());
-        let outgoing = stack.translate(orig, true, &packet(orig)).unwrap();
+        let outgoing = stack
+            .translate(orig, true, &packet(orig), vec![255; 1500])
+            .unwrap();
         let mapped = stack.reflect(orig, true).unwrap();
         assert_eq!(outgoing, packet(mapped));
         stack.next = mapped.0.port();
@@ -215,12 +224,14 @@ mod tests {
         assert!(stack.reflect((previous.1, previous.0), false).is_none());
         let reply = (mapped.1, mapped.0);
         assert_eq!(
-            stack.translate(reply, false, &packet(reply)).unwrap(),
+            stack
+                .translate(reply, false, &packet(reply), vec![])
+                .unwrap(),
             packet((orig.1, orig.0))
         );
         let mut short = packet(orig);
         short.pop();
-        assert!(stack.translate(orig, false, &short).is_none());
+        assert!(stack.translate(orig, false, &short, vec![]).is_none());
         for i in 1..=1022 {
             assert!(stack
                 .reflect((SocketAddr::new(orig.0.ip(), i), orig.1), true)

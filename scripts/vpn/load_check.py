@@ -53,7 +53,12 @@ def check(rows, suite, minutes, tail_ms):
             problems.append(f"{key} slow tuple reuse")
         if r["label"] == "competing":
             other = r["second"]
-            if other["ok"] != 96 or not other["udp_ok"] or other["p99"] > 2000:
+            if (
+                other["ok"] != 96
+                or not other["udp_ok"]
+                or other["p99"] is None
+                or other["p99"] >= 1000
+            ):
                 problems.append(f"{key} second client {other}")
         if r["errors"] or r["ok"] != r["n"] or r["mbps"] <= 0:
             problems.append(f"{key} {r['ok']}/{r['n']} {r['errors']}")

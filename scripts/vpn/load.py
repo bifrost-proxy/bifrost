@@ -163,7 +163,7 @@ def setup(args, root):
             device("allow", "second", "receiver", "--tcp", "47801", "--udp", "47805")
         connect(extra, args.bin, root, "second", mode, dest)
     proc = connect(client, args.bin, root, protocol, mode, dest)
-    return client, dest, proc, gateway, server, extra
+    return client, dest, proc, gateway, server, extra, peer
 
 
 def connect(client, binary, root, profile, mode, dest):
@@ -193,7 +193,7 @@ def connect(client, binary, root, profile, mode, dest):
 
 
 def run(args, root):
-    client, dest, proc, gateway, _server, extra = setup(args, root)
+    client, dest, proc, gateway, _server, extra, peer = setup(args, root)
     started = time.monotonic()
 
     def bench(n, size, direction="down", label="bulk", limit=20):
@@ -249,6 +249,21 @@ def run(args, root):
             i["ifname"]: i["stats64"]["tx"]["dropped"]
             for i in json.loads(call(*client, "ip", "-j", "-s", "link"))
         }
+        row["udp_rcvbuf_errors"] = {}
+        for role, prefix in (
+            ("gateway", []),
+            ("client", client),
+            ("peer", peer),
+            ("second", extra),
+        ):
+            if prefix is None or (role == "peer" and not prefix):
+                continue
+            header, counters = [
+                line.split()
+                for line in call(*prefix, "cat", "/proc/net/snmp").decode().splitlines()
+                if line.startswith("Udp:")
+            ]
+            row["udp_rcvbuf_errors"][role] = int(counters[header.index("RcvbufErrors")])
         status = json.loads(call(*client, args.bin, "vpn", "status"))
         row["plane"] = status.get("data_plane", {})
         row["peers"] = [

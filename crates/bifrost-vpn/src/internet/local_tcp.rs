@@ -31,14 +31,18 @@ impl Pool {
         syn: bool,
         packet: &[u8],
         exit: &Arc<Exit>,
-        output: &Packets,
+        output: &mut egress::Output,
     ) {
         let plane = &exit.plane;
         if let Some(tx) = self.entries.get(&key).filter(|tx| !tx.is_closed()) {
             // The socket retransmits its own SYN-ACK. Sending another SYN to
             // netstack would allocate a duplicate listener for this tuple.
-            if !syn && tx.try_send(packet.to_vec()).is_err() {
-                plane.tcp_full.fetch_add(1, Relaxed);
+            if !syn {
+                if let Ok(slot) = tx.try_reserve() {
+                    slot.send(packet.to_vec());
+                } else {
+                    plane.tcp_full.fetch_add(1, Relaxed);
+                }
             }
             return;
         }
@@ -60,7 +64,7 @@ impl Pool {
         let (src, dst) = key;
         let meter = flows::Meter::start(src, dst, "TCP", exit.protocol);
         let exit = exit.clone();
-        let output = output.clone();
+        let output = output.assign();
         let mtu = self.mtu;
         self.tasks.spawn(async move {
             let r = bifrost_proxy::vpn_egress::client_flow(rx, output, mtu, |io| {

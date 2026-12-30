@@ -6,6 +6,8 @@ mod obfs;
 mod security;
 use crate::proxy::encrypted::multiplex;
 pub use crate::proxy::encrypted::sniff::tcp_hint;
+#[cfg(target_os = "linux")]
+pub use crate::proxy::encrypted::tunnels::receive_headroom;
 pub use crate::proxy::encrypted::tunnels::wireguard::tcp::{client_flow, client_tuple};
 use crate::proxy::encrypted::{ss, trojan, tunnels::quic_client as quic, Downstream, UdpFlow};
 pub use datagram::HysteriaOptions;

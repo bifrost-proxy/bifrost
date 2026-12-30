@@ -58,6 +58,12 @@ class PressureGates(unittest.TestCase):
         rows[1]["udp_p99"] = 30
         self.assertFalse(check(rows, "soak", 1, 9000))
 
+    def test_second_client_stalls_despite_successful_transfers(self):
+        rows = sample("multi")
+        for delay in [None, 1000, 1067.2]:
+            rows[1]["second"] = {"ok": 96, "udp_ok": 1, "p99": delay}
+            self.assertTrue(check(rows, "multi", 1, 9000))
+
     def test_per_peer_and_payload_caps(self):
         rows = sample("multi")
         rows[1]["second"] = {"ok": 96, "udp_ok": 1, "p99": 1}

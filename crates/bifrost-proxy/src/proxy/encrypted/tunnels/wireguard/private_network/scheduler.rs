@@ -18,14 +18,23 @@ struct Lane {
     packets: VecDeque<Entry>,
     credit: usize,
     above: Option<Instant>,
+    interval: Option<Duration>,
+}
+#[derive(Default)]
+struct Peer {
+    flows: VecDeque<Tuple>,
+    credit: usize,
 }
 #[derive(Default)]
 struct Queue {
     lanes: HashMap<Tuple, Lane>,
-    active: VecDeque<Tuple>,
+    active: VecDeque<Ipv4Addr>,
+    peers: HashMap<Ipv4Addr, Peer>,
     spare: VecDeque<Entry>,
     len: usize,
     bytes: usize,
+    // Limit bulk admission by measured time in queue, not link speed.
+    congested: bool,
 }
 impl Queue {
     fn push(&mut self, key: Tuple, entry: Entry, stats: &WireguardPlane) -> bool {
@@ -34,7 +43,16 @@ impl Queue {
             return false;
         }
         let lane = self.lanes.entry(key).or_insert_with(|| {
-            self.active.push_back(key);
+            // One outer turn per authenticated source, however many ports
+            // it opens. The inner ring still orders packets within each flow.
+            let peer = self.peers.entry(key.src).or_insert_with(|| {
+                self.active.push_back(key.src);
+                Peer {
+                    credit: QUANTUM,
+                    ..Peer::default()
+                }
+            });
+            peer.flows.push_back(key);
             Lane {
                 credit: QUANTUM,
                 packets: std::mem::take(&mut self.spare),
@@ -44,12 +62,17 @@ impl Queue {
         lane.packets.push_back(entry);
         self.len += 1;
         self.bytes += size;
+        stats
+            .sources_peak
+            .fetch_max(self.peers.len() as u64, Relaxed);
         stats.queue_peak.fetch_max(self.len as u64, Relaxed);
         stats.bytes_peak.fetch_max(self.bytes as u64, Relaxed);
         true
     }
     fn pop(&mut self, now: Instant, stats: &WireguardPlane) -> Option<Forwarded> {
-        while let Some(key) = self.active.pop_front() {
+        while let Some(src) = self.active.pop_front() {
+            let peer = self.peers.get_mut(&src).unwrap();
+            let key = peer.flows.pop_front().unwrap();
             let lane = self.lanes.get_mut(&key).unwrap();
             let entry = lane.packets.pop_front().unwrap();
             let size = entry.packet.bytes.len();
@@ -57,7 +80,16 @@ impl Queue {
             stats
                 .max_delay_us
                 .fetch_max(delay.as_micros() as u64, Relaxed);
+            if delay >= TARGET {
+                self.congested = true;
+                stats.delayed_packets.fetch_add(1, Relaxed);
+            } else if delay < TARGET / 2 && self.len < QUEUE / 8 {
+                self.congested = false;
+            }
             self.len -= 1;
+            if self.len == 0 {
+                self.congested = false;
+            }
             self.bytes -= size;
             lane.credit -= size;
             let mut shed = false;
@@ -66,25 +98,41 @@ impl Queue {
                 // FIN, SYN, RST, pure ACKs and bridge delivery untouched.
                 if delay < TARGET || lane.packets.len() < 2 {
                     lane.above = None;
+                    lane.interval = None;
                 } else if now >= *lane.above.get_or_insert(now + INTERVAL)
                     && matches!(entry.packet.origin, ForwardOrigin::Wireguard { .. })
                     && (key.proto == 17
                         || (key.proto == 6 && size > 80 && entry.packet.bytes[33] & 7 == 0))
                 {
                     shed = true;
-                    lane.above = Some(now + INTERVAL);
+                    // Shorten feedback only for sustained overload on this
+                    // flow. Restore the full grace period when it drains.
+                    let interval = (lane.interval.unwrap_or(INTERVAL) / 2).max(TARGET * 2);
+                    lane.interval = Some(interval);
+                    lane.above = Some(now + interval);
                 }
                 if next.packet.bytes.len() <= lane.credit {
-                    self.active.push_front(key);
+                    peer.flows.push_front(key);
                 } else {
                     lane.credit += QUANTUM;
-                    self.active.push_back(key);
+                    peer.flows.push_back(key);
                 }
             } else {
                 if lane.packets.capacity() <= 32 {
                     self.spare = std::mem::take(&mut lane.packets);
                 }
                 self.lanes.remove(&key);
+            }
+            if let Some(next) = peer.flows.front() {
+                peer.credit -= size;
+                if self.lanes[next].packets[0].packet.bytes.len() <= peer.credit {
+                    self.active.push_front(src);
+                } else {
+                    peer.credit += QUANTUM;
+                    self.active.push_back(src);
+                }
+            } else {
+                self.peers.remove(&src);
             }
             if !shed {
                 return Some(entry.packet);
@@ -136,6 +184,25 @@ impl Sender {
         let mut queue = self.shared.queue.lock();
         if self.is_closed() {
             return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        // A saturated bulk sender should not crowd out handshakes or
+        // sparse sources. Only signal congestion on established data flows.
+        let watermark = if queue.congested {
+            QUEUE / 4
+        } else {
+            QUEUE / 2
+        };
+        if queue.len >= watermark
+            && key.proto == 6
+            && packet.bytes.len() >= 40
+            && packet.bytes[33] & 7 == 0
+            && matches!(packet.origin, ForwardOrigin::Wireguard { .. })
+            && queue.lanes.get(&key).is_some_and(|lane| {
+                lane.packets.len() >= 8 && (packet.bytes.len() > 80 || queue.len >= QUEUE * 3 / 4)
+            })
+        {
+            self.shared.stats.delay_drops.fetch_add(1, Relaxed);
+            return Err(io::ErrorKind::WouldBlock.into());
         }
         let wake = queue.len == 0;
         if !queue.push(
@@ -241,6 +308,81 @@ mod tests {
             drop(tx);
         });
         assert!(v.is_none());
+    }
+    #[test]
+    fn many_ports_share_one_source_quantum() {
+        let stats = WireguardPlane::default();
+        let mut q = Queue::default();
+        let at = Instant::now();
+        for i in 0..32 {
+            assert!(q.push(
+                tuple(i),
+                Entry {
+                    packet: packet(i as u8, MTU),
+                    at
+                },
+                &stats
+            ));
+        }
+        let mut other = tuple(1);
+        other.src = Ipv4Addr::new(10, 77, 0, 4);
+        assert!(q.push(
+            other,
+            Entry {
+                packet: packet(99, 60),
+                at
+            },
+            &stats
+        ));
+        for seq in [0, 1, 99].into_iter().chain(2..32) {
+            assert_eq!(q.pop(at + TARGET, &stats).unwrap().bytes[0], seq);
+        }
+        assert!(q.peers.is_empty());
+        assert_eq!(stats.sources_peak.load(Relaxed), 2);
+        assert_eq!(stats.delayed_packets.load(Relaxed), 33);
+    }
+    #[test]
+    fn high_water_mark_preserves_sparse_data_and_control_packets() {
+        let (_dir, _center, source, _, _) = super::super::flow_tests::setup_three_peers();
+        let a = Arc::new(source);
+        let make = |flags| {
+            let mut p = packet(0, 128);
+            p.bytes[33] = flags;
+            p.origin = ForwardOrigin::Wireguard {
+                source: a.clone(),
+                source_ip: tuple(1).src,
+                source_generation: 0,
+                target_generation: 1,
+            };
+            p
+        };
+        let mut bulk = tuple(1);
+        bulk.proto = 6;
+        let (tx, mut rx) = channel(Arc::default());
+        for _ in 0..QUEUE / 2 {
+            tx.enqueue(bulk, make(16)).unwrap();
+        }
+        assert_eq!(
+            tx.enqueue(bulk, make(16)).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        for flags in [1, 2, 4] {
+            tx.enqueue(bulk, make(flags)).unwrap();
+        }
+        tx.enqueue(Tuple { sport: 2, ..bulk }, make(16)).unwrap();
+        assert_eq!(tx.shared.stats.delay_drops.load(Relaxed), 1);
+        let later = Instant::now() + TARGET;
+        {
+            let mut q = tx.shared.queue.lock();
+            for _ in 0..8 {
+                q.pop(later, &tx.shared.stats).unwrap();
+            }
+            assert!(q.congested);
+        }
+        assert!(tx.enqueue(bulk, make(16)).is_err());
+        while rx.try_recv().is_ok() {}
+        assert!(!tx.shared.queue.lock().congested);
+        tx.enqueue(bulk, make(16)).unwrap();
     }
     #[test]
     fn persistent_delay_sheds_only_data_and_resets_when_drained() {

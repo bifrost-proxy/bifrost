@@ -953,7 +953,7 @@ async fn tcp_syn_retries_and_full_queues_do_not_allocate_more_stacks() {
     use std::sync::atomic::Ordering::Relaxed;
     let exit = Arc::new(fixture("profile", fake()).await);
     let mut pool = local_tcp::Pool::default();
-    let (out, _rx) = mpsc::channel(1);
+    let (mut out, _rx) = egress::channel(1);
     let key = (
         "198.18.0.1:3000".parse().unwrap(),
         "192.0.2.1:53".parse().unwrap(),
@@ -965,20 +965,20 @@ async fn tcp_syn_retries_and_full_queues_do_not_allocate_more_stacks() {
         .write(&mut syn, &[])
         .unwrap();
     // No await on the current-thread executor until the queues fill.
-    pool.forward(key, false, &[], &exit, &out);
+    pool.forward(key, false, &[], &exit, &mut out);
     assert_eq!(exit.plane.tcp_admitted.load(Relaxed), 0);
     for _ in 0..2 {
-        pool.forward(key, true, &syn, &exit, &out);
+        pool.forward(key, true, &syn, &exit, &mut out);
     }
     assert_eq!(exit.plane.tcp_admitted.load(Relaxed), 1);
     for _ in 0..64 {
-        pool.forward(key, false, &[], &exit, &out);
+        pool.forward(key, false, &[], &exit, &mut out);
     }
     assert_eq!(exit.plane.tcp_full.load(Relaxed), 1);
     for port in 3001..=4024 {
         let mut src = key.0;
         src.set_port(port);
-        pool.forward((src, key.1), true, &syn, &exit, &out);
+        pool.forward((src, key.1), true, &syn, &exit, &mut out);
     }
     assert_eq!(exit.plane.tcp_admitted.load(Relaxed), 1024);
     assert_eq!(exit.plane.flow_limit.load(Relaxed), 1);
@@ -1042,7 +1042,7 @@ async fn system_listener_accepts_only_a_mapped_peer() {
         .unwrap();
     let src = "127.0.0.1:15000".parse().unwrap();
     let dst = "192.0.2.3:80".parse().unwrap();
-    let reflected = stack.translate((src, dst), true, &syn).unwrap();
+    let reflected = stack.translate((src, dst), true, &syn, vec![]).unwrap();
     let mapped = bifrost_proxy::vpn_egress::client_tuple(&reflected)
         .unwrap()
         .0;

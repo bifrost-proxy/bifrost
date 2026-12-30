@@ -72,6 +72,9 @@ parking_lot = "0.12"
 etherparse = "0.16"
 ureq.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { version = "0.30", default-features = false, features = ["socket"] }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

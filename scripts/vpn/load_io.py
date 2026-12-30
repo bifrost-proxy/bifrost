@@ -76,6 +76,8 @@ async def run(host, count, size, direction, limit):
     up = size if direction != "down" else 0
     down = size if direction != "up" else 0
     times = []
+    connects = []
+    transfers = []
     probes = []
     sent = 0
     errors = {}
@@ -86,6 +88,7 @@ async def run(host, count, size, direction, limit):
         t = now()
         local = ("0.0.0.0", 43001) if direction == "reuse" else None
         r, w = await aio.open_connection(host, 47801, local_addr=local)
+        connected = now()
         try:
             paced = direction == "paced"
             w.write(HEADER.pack(up | (int(paced) << 63), down))
@@ -96,7 +99,10 @@ async def run(host, count, size, direction, limit):
             # before rebinding, so the source does not enter TIME_WAIT.
             if local and await r.read(1):
                 raise ValueError("unexpected data after ack")
-            times.append(now() - t)
+            done = now()
+            times.append(done - t)
+            connects.append(connected - t)
+            transfers.append(done - connected)
         finally:
             w.close()
 
@@ -146,6 +152,8 @@ async def run(host, count, size, direction, limit):
                 "mbps": round(len(times) * (up + down) * 8 / elapsed / 1e6, 2),
                 "p50": pct(times, 0.5),
                 "p99": pct(times, 0.99),
+                "connect_p99_ms": pct(connects, 0.99),
+                "transfer_p99_ms": pct(transfers, 0.99),
                 "max_ms": pct(times, 1),
                 "udp_sent": sent,
                 "udp_ok": len(probes),
