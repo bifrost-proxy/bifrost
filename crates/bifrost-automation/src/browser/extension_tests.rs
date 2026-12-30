@@ -15,15 +15,16 @@ use crate::browser::extension::{
     bifrost_extension_dir, bridge_endpoint_file_path, build_extension_wire_request,
     codex_backup_file_path, detect_codex_extension_installed_in, enable_codex_compat_bridge_in,
     enable_codex_compat_bridge_in_with_registry, extract_bifrost_extension, extract_cdp_push_event,
+    find_stale_upstream_codex_host_pids, forward_to_upstream_or_clear,
     install_bifrost_native_host_in, install_bifrost_native_host_in_with_registry,
     native_messaging_host_dirs, normalize_extension_tabs, paths_equivalent_for_registry,
     probe_extension_bridge_status_with_dirs, probe_extension_bridge_status_with_dirs_and_registry,
-    read_native_message, restore_codex_native_host_in, restore_codex_native_host_in_with_registry,
-    run_browser_host_with_io, uninstall_bifrost_native_host_in,
-    uninstall_bifrost_native_host_in_with_registry, windows_native_host_registry_subkey,
-    write_native_message, BridgeEndpointFile, BridgeProtocolMode, CodexBackupRecord,
-    ExtensionBridgeClient, NativeHostRegistry, BIFROST_NATIVE_HOST_NAME, CODEX_EXTENSION_IDS,
-    CODEX_NATIVE_HOST_NAME, MAX_HOST_TAB_EVENTS,
+    read_native_message, restart_stale_upstream_codex_hosts, restore_codex_native_host_in,
+    restore_codex_native_host_in_with_registry, run_browser_host_with_io,
+    uninstall_bifrost_native_host_in, uninstall_bifrost_native_host_in_with_registry,
+    windows_native_host_registry_subkey, write_native_message, BridgeEndpointFile,
+    BridgeProtocolMode, CodexBackupRecord, ExtensionBridgeClient, NativeHostRegistry,
+    BIFROST_NATIVE_HOST_NAME, CODEX_EXTENSION_IDS, CODEX_NATIVE_HOST_NAME, MAX_HOST_TAB_EVENTS,
 };
 use crate::browser::BrowserService;
 use crate::config::AutomationConfig;
@@ -492,6 +493,195 @@ async fn extension_bridge_client_errors_and_status_branches() {
             .display()
             .to_string()
     );
+
+    // Branch D: Codex compat enabled on disk, bridge not currently connected
+    enable_codex_compat_bridge_in(status_dir.path(), &fake_bin, &host_dirs).unwrap();
+    let st_compat_down =
+        probe_extension_bridge_status_with_dirs(status_dir.path(), &host_dirs).await;
+    assert!(st_compat_down.codex_compat_enabled);
+    assert!(!st_compat_down.bridge_connected);
+    assert!(st_compat_down
+        .recommended_action
+        .contains("codex_compat_enabled=true"));
+    assert!(!st_compat_down
+        .recommended_action
+        .contains("Install Local Extension"));
+
+    // Branch E: Codex manifest drifted back (backup exists, compat now disabled)
+    let codex_manifest = host_dir.join(format!("{CODEX_NATIVE_HOST_NAME}.json"));
+    std::fs::write(
+        &codex_manifest,
+        json!({
+            "name": CODEX_NATIVE_HOST_NAME,
+            "path": "/Applications/Codex/ChatGPT for Chrome",
+            "type": "stdio",
+            "allowed_origins": [format!("chrome-extension://{}/", CODEX_EXTENSION_IDS[0])]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let st_drifted = probe_extension_bridge_status_with_dirs(status_dir.path(), &host_dirs).await;
+    assert!(st_drifted.codex_extension_installed);
+    assert!(st_drifted.codex_backup_exists);
+    assert!(!st_drifted.codex_compat_enabled);
+    assert!(st_drifted.recommended_action.contains("drifted back"));
+    assert!(st_drifted
+        .recommended_action
+        .contains("Enable Codex Extension Bridge"));
+}
+
+#[test]
+fn find_and_restart_stale_upstream_codex_hosts_filters_managed_children() {
+    let upstream = "/Users/test/.codex/plugins/chrome/ChatGPT for Chrome";
+    let ps_output = "
+        bad line
+        100 1 /Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge
+        200 100 /Users/test/.codex/plugins/chrome/ChatGPT for Chrome
+        300 100 /Users/test/.local/bin/bifrost remote browser-host --codex-compat
+        301 300 /Users/test/.codex/plugins/chrome/ChatGPT for Chrome
+        400 100 /other/path/ChatGPT for Chrome --flag
+        1001 1 /Users/test/.codex/plugins/chrome/ChatGPT for Chrome
+        500 100 /Users/test/.codex/plugins/chrome/ChatGPT for Chrome
+";
+
+    let pids = find_stale_upstream_codex_host_pids(ps_output, upstream, 500);
+    assert_eq!(pids, vec![200, 400, 1001]);
+    assert!(find_stale_upstream_codex_host_pids(ps_output, "   ", 500).is_empty());
+
+    let dir = tempdir().unwrap();
+    // Missing backup -> empty
+    assert!(restart_stale_upstream_codex_hosts(dir.path()).is_empty());
+    // Invalid backup JSON -> empty
+    let bp = codex_backup_file_path(dir.path());
+    std::fs::create_dir_all(bp.parent().unwrap()).unwrap();
+    std::fs::write(&bp, "not-json").unwrap();
+    assert!(restart_stale_upstream_codex_hosts(dir.path()).is_empty());
+    // Valid backup with no upstream_host_path -> empty
+    std::fs::write(
+        &bp,
+        serde_json::to_string(&CodexBackupRecord::default()).unwrap(),
+    )
+    .unwrap();
+    assert!(restart_stale_upstream_codex_hosts(dir.path()).is_empty());
+    // Valid backup with non-existent process name -> exercises ps scan without signaling
+    let record = CodexBackupRecord {
+        upstream_host_path: Some("/nonexistent/unique-codex-host-binary-9f8e7d".to_string()),
+        ..Default::default()
+    };
+    std::fs::write(&bp, serde_json::to_string(&record).unwrap()).unwrap();
+    assert!(restart_stale_upstream_codex_hosts(dir.path()).is_empty());
+
+    // Live unix child signal test using a unique disposable script path
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let sleeper = dir.path().join("fake-codex-upstream-sleeper.sh");
+        std::fs::write(&sleeper, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&sleeper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut child = std::process::Command::new(&sleeper)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let child_pid = child.id();
+        let live_record = CodexBackupRecord {
+            upstream_host_path: Some(sleeper.display().to_string()),
+            ..Default::default()
+        };
+        std::fs::write(&bp, serde_json::to_string(&live_record).unwrap()).unwrap();
+        let signaled = restart_stale_upstream_codex_hosts(dir.path());
+        assert!(
+            signaled.contains(&child_pid),
+            "signaled={signaled:?}, child_pid={child_pid}"
+        );
+        let _ = child.wait();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn run_browser_host_codex_compat_fails_over_heartbeat_when_upstream_exits() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir().unwrap();
+    // Create a tiny upstream stub that exits immediately so stdout EOF + broken pipe failover trigger.
+    let stub = dir.path().join("fake-upstream-host.sh");
+    std::fs::write(&stub, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let bp = codex_backup_file_path(dir.path());
+    std::fs::create_dir_all(bp.parent().unwrap()).unwrap();
+    let backup = CodexBackupRecord {
+        upstream_host_path: Some(stub.display().to_string()),
+        ..Default::default()
+    };
+    std::fs::write(&bp, serde_json::to_string(&backup).unwrap()).unwrap();
+
+    let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>();
+    let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>();
+    let data_dir = dir.path().to_path_buf();
+    let handle = tokio::spawn(async move {
+        let _ = run_browser_host_with_io(
+            &data_dir,
+            BridgeProtocolMode::CodexCompat,
+            ChannelReader {
+                rx: in_rx,
+                buf: Vec::new(),
+                pos: 0,
+            },
+            ChannelWriter { tx: out_tx },
+            Duration::from_secs(2),
+        )
+        .await;
+    });
+
+    // Wait for host endpoint file and upstream exit
+    let ep_path = bridge_endpoint_file_path(dir.path());
+    for _ in 0..40 {
+        if ep_path.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(ep_path.exists(), "browser-host.json should be written");
+    // Send periodic heartbeat pings until the short-lived upstream stub exits and Bifrost takes over.
+    let mut received = Vec::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let mut next_id = 77i64;
+    let pong = loop {
+        let _ = in_tx.send(encode_native_frame(
+            &json!({ "jsonrpc": "2.0", "id": next_id, "method": "ping" }),
+        ));
+        next_id += 1;
+        if let Ok(chunk) = out_rx.recv_timeout(Duration::from_millis(100)) {
+            received.extend_from_slice(&chunk);
+            let mut cur = Cursor::new(&received);
+            if let Ok(Some(msg)) = read_native_message(&mut cur) {
+                break msg;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for standalone pong after upstream exit"
+        );
+    };
+    assert!(pong["id"].as_i64().is_some_and(|id| id >= 77));
+    assert_eq!(pong["result"], "pong");
+
+    drop(in_tx);
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+
+    // Part 2: broken upstream write pipe clears upstream_stdin deterministically
+    let failing_slot = parking_lot::Mutex::new(Some(FailingWriter));
+    assert!(!forward_to_upstream_or_clear(
+        &failing_slot,
+        &json!({ "jsonrpc": "2.0", "id": 79, "method": "ping" }),
+    ));
+    assert!(failing_slot.lock().is_none());
+    assert!(!forward_to_upstream_or_clear(
+        &failing_slot,
+        &json!({ "jsonrpc": "2.0", "id": 80, "method": "ping" }),
+    ));
 }
 
 #[tokio::test]

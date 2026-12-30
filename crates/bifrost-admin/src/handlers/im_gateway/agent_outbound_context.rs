@@ -294,6 +294,7 @@ fn render_im_agent_outbound_context_with_manager_for_platform(
     }
     lines.push(crate::im_gateway::owner_auth::render_trusted_caller_context(provider, event));
     lines.extend([
+        "For browser automation in IM turns (reusing logged-in Chrome/Edge tabs, even when the screen is locked), prefer Bifrost Browser Use (`mcp__bifrost` `browser_status`/`automation_docs`/`automation_repl` or `bifrost browser ...`). Do NOT call Codex desktop `cua_repl` (`mcp__cua_repl__js`) or emit `::browser-complete{...}` commentary tags in IM replies.".to_string(),
         "After a send, inspect bundle status, every receipt, warnings/errors, and all failed items in partial_success. On failure, preserve the route, report the exact error, and never claim success.".to_string(),
         "[End Bifrost IM Outbound Context]".to_string(),
     ]);
@@ -615,5 +616,8 @@ mod tests {
         );
         assert!(unix_ctx.contains("--post <MARKDOWN> or --post-file <PATH>"));
         assert!(!unix_ctx.contains("PowerShell:"));
+        assert!(unix_ctx.contains("mcp__bifrost"));
+        assert!(unix_ctx.contains("Do NOT call Codex desktop `cua_repl`"));
+        assert!(unix_ctx.contains("::browser-complete"));
     }
 }

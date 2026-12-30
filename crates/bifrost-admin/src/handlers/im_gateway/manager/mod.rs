@@ -1110,6 +1110,9 @@ fn build_worker_runtime_instructions(task: &ManagerTask, cli_prefix: &str) -> St
         "- Complete your assigned task thoroughly and return a concise structured summary (outcome, changed files/artifacts, verification results, and any remaining risks).".to_string(),
         "- Do NOT call `bifrost agent spawn` to create recursive sub-workers.".to_string(),
         format!(
+            "- For browser tasks (reusing logged-in Chrome/Edge tabs, even when the screen is locked), use Bifrost Browser Use (`mcp__bifrost` `browser_status`/`automation_docs`/`automation_repl` or `{cli_prefix} browser ...`). Do NOT call desktop-only `cua_repl` (`mcp__cua_repl__js`) or emit `::browser-complete{{...}}` markers in headless worker turns."
+        ),
+        format!(
             "- If you are genuinely blocked on a user decision, you may either call `AskUserQuestion` (rendered directly as an interactive Feishu Choice Card) or run: {cli_prefix} agent ask {} --question \"<question>\" --option \"<choice1>\" --option \"<choice2>\"",
             task.task_id
         ),
@@ -3990,5 +3993,54 @@ mod tests {
             default_task_name("  \n  单行   短任务  \n第二行"),
             "单行 短任务"
         );
+    }
+
+    #[test]
+    fn worker_runtime_instructions_route_browser_tasks_to_bifrost_bua() {
+        let task = ManagerTask {
+            task_id: "wt_bua123".to_string(),
+            provider_id: "feishu-main".to_string(),
+            parent_session_key: "feishu-main:ou_owner".to_string(),
+            worker_session_key: "mgr-worker:feishu-main:wt_bua123".to_string(),
+            name: "测试 BUA 路由".to_string(),
+            role: ManagerTaskRole::Worker,
+            depth: 1,
+            runner_id: "codex".to_string(),
+            adapter: "codex".to_string(),
+            model: None,
+            reasoning_effort: None,
+            prompt: "抓取网页".to_string(),
+            work_dir: std::env::temp_dir().display().to_string(),
+            source_repo_dir: None,
+            worktree_path: None,
+            worktree_branch: None,
+            device_selector: None,
+            device_name: None,
+            remote_call_id: None,
+            status: ManagerTaskStatus::Running,
+            im_receive_id_type: None,
+            im_receive_id: None,
+            im_reply_to_message_id: None,
+            im_reply_in_thread: false,
+            im_thread_id: None,
+            progress_card_message_id: None,
+            show_progress_card: true,
+            notify_parent: true,
+            pending_question: None,
+            latest_run_id: None,
+            summary: None,
+            error: None,
+            last_event_summary: None,
+            adopted_external_session_id: None,
+            created_at: 0,
+            updated_at: 0,
+            started_at: None,
+            finished_at: None,
+        };
+        let instructions = build_worker_runtime_instructions(&task, "/usr/local/bin/bifrost");
+        assert!(instructions.contains("mcp__bifrost"));
+        assert!(instructions.contains("/usr/local/bin/bifrost browser"));
+        assert!(instructions.contains("Do NOT call desktop-only `cua_repl`"));
+        assert!(instructions.contains("::browser-complete"));
     }
 }

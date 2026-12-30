@@ -1939,9 +1939,18 @@ fn map_js_failure_to_automation_error(
         return AutomationError::coded(code, kind, failure.message, hint, false, details);
     }
     if failure.is_syntax_error {
-        let hint = failure
-            .hint
-            .unwrap_or_else(|| "Fix the JavaScript syntax error and retry.".to_string());
+        let hint = failure.hint.unwrap_or_else(|| {
+            if failure
+                .message
+                .to_ascii_lowercase()
+                .contains("return not in a function")
+            {
+                "Top-level `return` is invalid in QuickJS REPL; return a value via the final expression (for example `({ ok: true });`) or wrap in an IIFE."
+                    .to_string()
+            } else {
+                "Fix the JavaScript syntax error and retry.".to_string()
+            }
+        });
         return AutomationError::coded(
             "REPL_SYNTAX_ERROR",
             "invalid_argument",
@@ -1959,16 +1968,21 @@ fn map_js_failure_to_automation_error(
         Some("browser_cdp") => AutomationError::BrowserCdp(failure.message),
         Some("unsupported") => AutomationError::Unsupported(failure.message),
         Some("not_found") => AutomationError::NotFound(failure.message),
-        _ => AutomationError::coded(
-            "REPL_RUNTIME_ERROR",
-            "repl_runtime",
-            failure.message,
-            failure.hint.unwrap_or_else(|| {
-                "Inspect `details.stack` and `details.logs` to fix the script error.".to_string()
-            }),
-            false,
-            details,
-        ),
+        _ => {
+            let default_hint = if failure.message.contains("TypeError: not a function") {
+                "TypeError: not a function. Note that `browser.tabs()` returns `{ endpoint, tabs: [...] }` (use `.tabs`), `browser.state()` returns `{ ax_text, snapshot: { elements } }`, and `browser.openTab(url)` opens a tab. Inspect `details.stack` and `details.logs`."
+            } else {
+                "Inspect `details.stack` and `details.logs` to fix the script error."
+            };
+            AutomationError::coded(
+                "REPL_RUNTIME_ERROR",
+                "repl_runtime",
+                failure.message,
+                failure.hint.unwrap_or_else(|| default_hint.to_string()),
+                false,
+                details,
+            )
+        }
     }
 }
 

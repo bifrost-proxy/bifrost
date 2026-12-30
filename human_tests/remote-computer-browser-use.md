@@ -417,3 +417,16 @@
    - 预期：`browser launch` 直接复用已连通的用户浏览器，返回 `already_running: true`、`profile_mode: "default"`、`connection_mode: "codex_extension"` 或 `"bifrost_extension"`，且**不会**启动新的隔离 Chrome 窗口或创建 `~/.bifrost/browser-profile`。
 2. 运行 `./target/debug/bifrost browser launch --help`，核对帮助信息明确包含 `--isolated-profile`（别名 `--isolated`）、`--profile-dir` 与 `--profile-directory`，并说明默认复用已打开浏览器或用户默认 profile。
 3. 在隔离临时数据目录（`BIFROST_DATA_DIR=/tmp/...`）中验证显式隔离模式：启动独立无头 Chromium 或调用 `./target/debug/bifrost browser launch --isolated-profile --profile-dir <临时profile目录>`（配合自定义 `managed_cdp_port`），核对仅在显式传 `--isolated-profile` / `--profile-dir` 时才会创建目标隔离目录并传 `--user-data-dir`，返回 `profile_mode: "isolated"` 与对应 `profile_dir`；随后停止该测试浏览器并清理临时目录。
+
+### TC-RCB-26：Codex 任务 BUA 路由、CodexCompat 断连诊断与 REPL 易用性回归
+
+1. 构建本次修改后的 CLI（`cargo build -p bifrost-cli --bin bifrost`），使用临时数据目录执行 `./target/debug/bifrost browser status --verbose`。
+   - 预期：当 `codex_compat_enabled=true` 且 `bridge_connected=false` 时，`extension.recommended_action` 与顶层 `setup_guidance` 明确提示兼容桥接已配置但未连接（含重载扩展或重跑 `bifrost remote setup --enable-codex-compat`），且**不再**误导用户执行 `--install-extension` 安装另一套未打包扩展。
+2. 执行 `./target/debug/bifrost repl --docs browser` 与 `./target/debug/bifrost repl --docs computer`。
+   - 预期：`browser` 文档明确标出 `tabs(opts?)` 数组位于 `.tabs`、`state(...)` 元素位于 `snapshot.elements`、`openTab` 兼容别名 `newTab`、禁止顶层 `return` 及 Codex 扩展约 `10s` 单条 CDP 超时说明；`computer` 文档明确标出 `coordinate_space?:'logical'|'image'`。
+3. 在隔离数据目录执行 REPL 语法/运行时报错与别名验证：
+   - `./target/debug/bifrost repl --code 'const a = 1; return a;'` 应返回 `REPL_SYNTAX_ERROR` 且 `hint` 提示改用末尾表达式。
+   - `./target/debug/bifrost repl --code 'const obj = { tabs: [] }; obj.filter(x => x);'` 应返回 `REPL_RUNTIME_ERROR` 且 `hint` 提示 `browser.tabs()` 返回 `{ endpoint, tabs: [...] }` 与 `browser.state()` 返回 `{ ax_text, snapshot: { elements } }`。
+   - `./target/debug/bifrost repl --code '({ sync: typeof browser.newTab, async: typeof browser.async.newTab })'` 应返回 `{"sync":"function","async":"function"}`。
+4. 启动一次 stdio MCP 握手（`./target/debug/bifrost mcp --mode repl`，发送 `initialize` 与 `tools/list`）：
+   - 预期：`automation_repl` 描述明确说明支持复用已登录 Chrome/Edge 标签页、锁屏可用、`browser.tabs().tabs` 与 `browser.state()` 返回结构；`browser_status` 描述明确说明锁屏可用与按 `setup_guidance` 恢复连接。

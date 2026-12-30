@@ -1267,6 +1267,7 @@ async fn click_handles_background_tab_activation_and_hidden_tab_dom_fallback() {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("visibilityState='hidden'"));
+    assert!(err.to_string().contains("activateTab"));
     let hover_err = svc
         .execute_command(
             "hover",
