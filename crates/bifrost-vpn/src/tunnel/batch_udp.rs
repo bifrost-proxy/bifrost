@@ -1,10 +1,11 @@
 //! Batched UDP I/O for the WireGuard client.
 //!
-//! On Linux, uses `recvmmsg` / `sendmmsg` to amortize syscall overhead across
-//! up to 64 datagrams per call, with best-effort `UDP_GRO` receive splitting
-//! and `UDP_SEGMENT` transmit GSO that degrade cleanly on kernels or NICs
-//! without offload support. On macOS and Windows, drains up to 64 datagrams
-//! per readiness event via non-blocking `try_recv` / `try_send`.
+//! On Linux, uses `recvmmsg` / `sendmmsg` with reusable `UdpRecvScratch` and
+//! stack-allocated `iovec`/`mmsghdr` arrays (zero heap allocations per syscall),
+//! plus best-effort `UDP_GRO` receive splitting and `UDP_SEGMENT` transmit GSO
+//! that degrade cleanly on unsupported kernels or NICs. On macOS and Windows,
+//! drains up to 64 datagrams per readiness event via non-blocking `try_recv` /
+//! `try_send`.
 use super::pool::BufPool;
 use std::{
     io,
@@ -26,6 +27,42 @@ const MIN_GSO_SEG_LEN: usize = 64;
 #[cfg(any(target_os = "linux", test))]
 const MAX_GSO_SEG_LEN: usize = 1500;
 const RX_SLOT_CAP: usize = 2048;
+
+/// Reusable receive scratch owned by one UDP reader loop so Linux `recvmmsg`
+/// + `UDP_GRO` never allocates or frees 64 KiB pages on the hot path.
+pub(crate) struct UdpRecvScratch {
+    #[cfg(target_os = "linux")]
+    bufs: Vec<Vec<u8>>,
+    #[cfg(target_os = "linux")]
+    cmsgs: Vec<[u64; 4]>,
+    #[cfg(target_os = "linux")]
+    meta: Vec<(usize, usize)>,
+    #[cfg(target_os = "linux")]
+    gro_mode: bool,
+    #[cfg(not(target_os = "linux"))]
+    _portable: (),
+}
+
+impl UdpRecvScratch {
+    pub(crate) fn new(gro_enabled: bool) -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            let slots = if gro_enabled { 16 } else { UDP_BATCH };
+            let cap = if gro_enabled { 65_536 } else { RX_SLOT_CAP };
+            Self {
+                bufs: (0..slots).map(|_| vec![0u8; cap]).collect(),
+                cmsgs: vec![[0u64; 4]; slots],
+                meta: Vec::with_capacity(slots),
+                gro_mode: gro_enabled,
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = gro_enabled;
+            Self { _portable: () }
+        }
+    }
+}
 
 /// Describe a contiguous prefix of `packets` eligible for Linux `UDP_SEGMENT`
 /// transmit GSO: all segments except possibly the last share the exact same
@@ -71,22 +108,22 @@ pub(crate) fn plan_gso_run(packets: &[Vec<u8>]) -> Option<GsoRun> {
     })
 }
 
-/// Split a coalesced UDP_GRO payload into individual WireGuard datagrams using
-/// pooled buffers. When `gro_size == 0` or `data.len() <= gro_size`, returns
-/// the datagram unchanged.
+/// Copy one received datagram (splitting `UDP_GRO` coalesced payloads when
+/// `gro_size > 0`) into pooled buffers in `out`.
 #[cfg(any(target_os = "linux", test))]
-pub(crate) fn split_gro_datagram(
-    data: Vec<u8>,
+pub(crate) fn copy_gro_datagram(
+    data: &[u8],
     gro_size: usize,
     out: &mut Vec<Vec<u8>>,
     pool: &BufPool,
 ) {
+    if data.is_empty() {
+        return;
+    }
     if gro_size == 0 || data.len() <= gro_size {
-        if !data.is_empty() {
-            out.push(data);
-        } else {
-            pool.put(data);
-        }
+        let mut buf = pool.take();
+        buf.extend_from_slice(data);
+        out.push(buf);
         return;
     }
     for chunk in data.chunks(gro_size) {
@@ -94,7 +131,6 @@ pub(crate) fn split_gro_datagram(
         buf.extend_from_slice(chunk);
         out.push(buf);
     }
-    pool.put(data);
 }
 
 pub(crate) struct BatchUdp {
@@ -122,12 +158,24 @@ impl BatchUdp {
         }
     }
 
+    pub(crate) fn make_recv_scratch(&self) -> UdpRecvScratch {
+        #[cfg(target_os = "linux")]
+        {
+            UdpRecvScratch::new(self.gro_enabled)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            UdpRecvScratch::new(false)
+        }
+    }
+
     pub(crate) fn peer_addr(&self) -> io::Result<SocketAddr> {
         self.socket.peer_addr()
     }
 
     pub(crate) async fn recv_batch(
         &self,
+        scratch: &mut UdpRecvScratch,
         out: &mut Vec<Vec<u8>>,
         pool: &BufPool,
         max_packets: usize,
@@ -136,7 +184,9 @@ impl BatchUdp {
         let before = out.len();
         #[cfg(target_os = "linux")]
         {
-            match linux::recv_batch_linux(&self.socket, out, pool, limit, self.gro_enabled).await {
+            match linux::recv_batch_linux(&self.socket, scratch, out, pool, limit, self.gro_enabled)
+                .await
+            {
                 Ok(n) => return Ok(n),
                 Err(err)
                     if matches!(
@@ -146,6 +196,7 @@ impl BatchUdp {
                 Err(err) => return Err(err),
             }
         }
+        let _ = scratch;
         self.recv_batch_portable(out, pool, limit).await?;
         Ok(out.len() - before)
     }
@@ -171,9 +222,7 @@ impl BatchUdp {
                         out.push(buf);
                         received += 1;
                     }
-                    Ok(_) => {
-                        pool.put(buf);
-                    }
+                    Ok(_) => pool.put(buf),
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                         pool.put(buf);
                         break;
@@ -233,7 +282,6 @@ mod linux {
     const LINUX_SOL_UDP: libc::c_int = libc::IPPROTO_UDP;
     const LINUX_UDP_SEGMENT: libc::c_int = 103;
     const LINUX_UDP_GRO: libc::c_int = 104;
-    const GRO_RX_BUF: usize = 65_536;
 
     pub(super) fn try_enable_udp_gro(socket: &UdpSocket) -> bool {
         let enable: libc::c_int = 1;
@@ -255,7 +303,7 @@ mod linux {
             return 0;
         }
         // SAFETY: `msg` was populated by the kernel `recvmmsg` call with a valid
-        // aligned control buffer owned by the caller.
+        // aligned control buffer owned by `UdpRecvScratch`.
         unsafe {
             let mut cmsg = libc::CMSG_FIRSTHDR(msg);
             while !cmsg.is_null() {
@@ -275,44 +323,34 @@ mod linux {
         0
     }
 
-    /// Perform one non-blocking `recvmmsg` syscall synchronously so no raw
-    /// `iovec` or `mmsghdr` pointers ever live across an `.await` point.
+    /// Perform one non-blocking `recvmmsg` using stack arrays and persistent
+    /// `UdpRecvScratch` buffers (zero heap allocations, no raw pointers across `.await`).
     fn try_recvmmsg_once(
         socket: &UdpSocket,
-        bufs: &mut [Vec<u8>],
+        scratch: &mut UdpRecvScratch,
+        slots: usize,
         gro_enabled: bool,
-    ) -> io::Result<Vec<(usize, usize)>> {
+    ) -> io::Result<usize> {
+        let n = slots.min(scratch.bufs.len()).min(UDP_BATCH);
         let cmsg_len = unsafe { libc::CMSG_SPACE(std::mem::size_of::<u16>() as u32) as usize };
-        let mut cmsgs = vec![vec![0u64; cmsg_len.div_ceil(8)]; bufs.len()];
-        let mut iovecs: Vec<libc::iovec> = bufs
-            .iter_mut()
-            .map(|b| libc::iovec {
-                iov_base: b.as_mut_ptr().cast(),
-                iov_len: b.len(),
-            })
-            .collect();
-        let mut msgs: Vec<libc::mmsghdr> = iovecs
-            .iter_mut()
-            .zip(cmsgs.iter_mut())
-            .map(|(iov, cmsg)| {
-                let mut m: libc::mmsghdr = unsafe { MaybeUninit::zeroed().assume_init() };
-                m.msg_hdr.msg_iov = iov;
-                m.msg_hdr.msg_iovlen = 1;
-                if gro_enabled {
-                    m.msg_hdr.msg_control = cmsg.as_mut_ptr().cast();
-                    m.msg_hdr.msg_controllen = cmsg_len as _;
-                }
-                m
-            })
-            .collect();
+        let mut iovecs: [libc::iovec; UDP_BATCH] = unsafe { MaybeUninit::zeroed().assume_init() };
+        let mut msgs: [libc::mmsghdr; UDP_BATCH] = unsafe { MaybeUninit::zeroed().assume_init() };
+        for i in 0..n {
+            iovecs[i].iov_base = scratch.bufs[i].as_mut_ptr().cast();
+            iovecs[i].iov_len = scratch.bufs[i].len();
+            msgs[i].msg_hdr.msg_iov = &mut iovecs[i];
+            msgs[i].msg_hdr.msg_iovlen = 1;
+            if gro_enabled {
+                msgs[i].msg_hdr.msg_control = scratch.cmsgs[i].as_mut_ptr().cast();
+                msgs[i].msg_hdr.msg_controllen = cmsg_len as _;
+            }
+        }
         let count = socket.try_io(Interest::READABLE, || {
-            // SAFETY: `msgs`, `iovecs`, `bufs`, and `cmsgs` live on this synchronous
-            // stack frame for the entire duration of the non-blocking syscall.
             let rc = unsafe {
                 libc::recvmmsg(
                     socket.as_raw_fd(),
                     msgs.as_mut_ptr(),
-                    msgs.len() as libc::c_uint,
+                    n as libc::c_uint,
                     libc::MSG_DONTWAIT,
                     ptr::null_mut(),
                 )
@@ -323,82 +361,63 @@ mod linux {
                 Ok(rc as usize)
             }
         })?;
-        let mut meta = Vec::with_capacity(count);
+        scratch.meta.clear();
         for m in &msgs[..count] {
             let gro = if gro_enabled {
                 parse_gro_cmsg(&m.msg_hdr)
             } else {
                 0
             };
-            meta.push((m.msg_len as usize, gro));
+            scratch.meta.push((m.msg_len as usize, gro));
         }
-        Ok(meta)
+        Ok(count)
     }
 
     pub(super) async fn recv_batch_linux(
         socket: &UdpSocket,
+        scratch: &mut UdpRecvScratch,
         out: &mut Vec<Vec<u8>>,
         pool: &BufPool,
         limit: usize,
         gro_enabled: bool,
     ) -> io::Result<usize> {
-        let slot_cap = if gro_enabled { GRO_RX_BUF } else { RX_SLOT_CAP };
-        let batch_slots = if gro_enabled { limit.min(16) } else { limit };
-        let mut bufs: Vec<Vec<u8>> = Vec::with_capacity(batch_slots);
-        if gro_enabled {
-            for _ in 0..batch_slots {
-                bufs.push(vec![0u8; slot_cap]);
-            }
-        } else {
-            pool.take_batch(&mut bufs, batch_slots);
-            for b in &mut bufs {
-                if b.capacity() < slot_cap {
-                    b.reserve(slot_cap - b.capacity());
-                }
-                b.resize(slot_cap, 0);
-            }
+        if scratch.gro_mode != gro_enabled {
+            *scratch = UdpRecvScratch::new(gro_enabled);
         }
-
-        let meta = loop {
+        let slots = if gro_enabled {
+            limit.min(16)
+        } else {
+            limit.min(UDP_BATCH)
+        };
+        let count = loop {
             socket.readable().await?;
-            match try_recvmmsg_once(socket, &mut bufs, gro_enabled) {
-                Ok(m) if !m.is_empty() => break m,
+            match try_recvmmsg_once(socket, scratch, slots, gro_enabled) {
+                Ok(n) if n > 0 => break n,
                 Ok(_) => continue,
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
-                Err(err) => {
-                    if !gro_enabled {
-                        pool.put_batch(&mut bufs);
-                    }
-                    return Err(err);
-                }
+                Err(err) => return Err(err),
             }
         };
-
         let before = out.len();
-        for (i, mut buf) in bufs.into_iter().enumerate() {
-            if let Some(&(len, gro)) = meta.get(i) {
-                buf.truncate(len);
-                split_gro_datagram(buf, gro, out, pool);
-            } else if !gro_enabled {
-                pool.put(buf);
-            }
+        for i in 0..count {
+            let (len, gro) = scratch.meta[i];
+            copy_gro_datagram(&scratch.bufs[i][..len], gro, out, pool);
         }
         Ok(out.len() - before)
     }
 
     fn try_send_gso(socket: &UdpSocket, packets: &[Vec<u8>], run: &GsoRun) -> io::Result<()> {
-        let mut iovecs: Vec<libc::iovec> = packets[..run.count]
-            .iter()
-            .map(|p| libc::iovec {
-                iov_base: p.as_ptr().cast_mut().cast(),
-                iov_len: p.len(),
-            })
-            .collect();
+        let mut iovecs: [libc::iovec; MAX_GSO_SEGMENTS] =
+            unsafe { MaybeUninit::zeroed().assume_init() };
+        for (i, p) in packets[..run.count].iter().enumerate() {
+            iovecs[i].iov_base = p.as_ptr().cast_mut().cast();
+            iovecs[i].iov_len = p.len();
+        }
         let cmsg_space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<u16>() as u32) as usize };
-        let mut ctrl = vec![0u64; cmsg_space.div_ceil(8)];
+        let mut ctrl = [0u64; 4];
         let mut msg: libc::msghdr = unsafe { MaybeUninit::zeroed().assume_init() };
         msg.msg_iov = iovecs.as_mut_ptr();
-        msg.msg_iovlen = iovecs.len() as _;
+        msg.msg_iovlen = run.count as _;
         msg.msg_control = ctrl.as_mut_ptr().cast();
         msg.msg_controllen = cmsg_space as _;
         unsafe {
@@ -422,31 +441,23 @@ mod linux {
         })
     }
 
-    /// Perform one non-blocking `sendmmsg` syscall synchronously so no raw
-    /// `iovec` or `mmsghdr` pointers ever live across an `.await` point.
+    /// Perform one non-blocking `sendmmsg` using stack arrays (zero heap allocation).
     fn try_sendmmsg_once(socket: &UdpSocket, slice: &[Vec<u8>]) -> io::Result<usize> {
-        let mut iovecs: Vec<libc::iovec> = slice
-            .iter()
-            .map(|p| libc::iovec {
-                iov_base: p.as_ptr().cast_mut().cast(),
-                iov_len: p.len(),
-            })
-            .collect();
-        let mut msgs: Vec<libc::mmsghdr> = iovecs
-            .iter_mut()
-            .map(|iov| {
-                let mut m: libc::mmsghdr = unsafe { MaybeUninit::zeroed().assume_init() };
-                m.msg_hdr.msg_iov = iov;
-                m.msg_hdr.msg_iovlen = 1;
-                m
-            })
-            .collect();
+        let n = slice.len().min(UDP_BATCH);
+        let mut iovecs: [libc::iovec; UDP_BATCH] = unsafe { MaybeUninit::zeroed().assume_init() };
+        let mut msgs: [libc::mmsghdr; UDP_BATCH] = unsafe { MaybeUninit::zeroed().assume_init() };
+        for i in 0..n {
+            iovecs[i].iov_base = slice[i].as_ptr().cast_mut().cast();
+            iovecs[i].iov_len = slice[i].len();
+            msgs[i].msg_hdr.msg_iov = &mut iovecs[i];
+            msgs[i].msg_hdr.msg_iovlen = 1;
+        }
         socket.try_io(Interest::WRITABLE, || {
             let rc = unsafe {
                 libc::sendmmsg(
                     socket.as_raw_fd(),
                     msgs.as_mut_ptr(),
-                    msgs.len() as libc::c_uint,
+                    n as libc::c_uint,
                     libc::MSG_DONTWAIT,
                 )
             };
@@ -502,15 +513,12 @@ mod linux {
                                     | Some(libc::EMSGSIZE)
                             ) =>
                         {
-                            // Permanently disable GSO on this socket and fall back to sendmmsg.
                             gso_enabled.store(false, Ordering::Relaxed);
                         }
                         Err(err) => return Err(err),
                     }
                 }
             }
-            // Send either the rest of the batch (if GSO is disabled) or up to the
-            // next eligible GSO run using sendmmsg.
             let end = if gso_enabled.load(Ordering::Relaxed) {
                 let mut next = offset + 1;
                 while next < packets.len() && plan_gso_run(&packets[next..]).is_none() {
@@ -565,17 +573,17 @@ mod tests {
     fn gro_splitter_preserves_single_and_splits_coalesced_payloads() {
         let pool = BufPool::new(16, 2048);
         let mut out = Vec::new();
-        split_gro_datagram(vec![], 0, &mut out, &pool);
+        copy_gro_datagram(&[], 0, &mut out, &pool);
         assert!(out.is_empty());
 
-        split_gro_datagram(vec![1, 2, 3], 0, &mut out, &pool);
+        copy_gro_datagram(&[1, 2, 3], 0, &mut out, &pool);
         assert_eq!(out, vec![vec![1, 2, 3]]);
         out.clear();
 
         let mut coalesced = vec![10u8; 100];
         coalesced.extend_from_slice(&[20u8; 100]);
         coalesced.extend_from_slice(&[30u8; 40]);
-        split_gro_datagram(coalesced, 100, &mut out, &pool);
+        copy_gro_datagram(&coalesced, 100, &mut out, &pool);
         assert_eq!(out.len(), 3);
         assert_eq!(out[0], vec![10u8; 100]);
         assert_eq!(out[1], vec![20u8; 100]);
@@ -593,6 +601,7 @@ mod tests {
 
         let tx = BatchUdp::new(a);
         let rx = BatchUdp::new(b);
+        let mut scratch = rx.make_recv_scratch();
         assert_eq!(tx.peer_addr().unwrap(), b_addr);
         assert_eq!(tx.send_batch(&[]).await.unwrap(), 0);
 
@@ -606,7 +615,7 @@ mod tests {
         let mut received = Vec::new();
         while received.len() < sent.len() {
             let n = rx
-                .recv_batch(&mut received, &pool, UDP_BATCH)
+                .recv_batch(&mut scratch, &mut received, &pool, UDP_BATCH)
                 .await
                 .unwrap();
             assert!(n > 0);
@@ -622,21 +631,44 @@ mod tests {
         a.connect(b.local_addr().unwrap()).await.unwrap();
         b.connect(a.local_addr().unwrap()).await.unwrap();
 
-        let mut tx = BatchUdp::new(a);
+        let tx = BatchUdp::new(a);
         let mut rx = BatchUdp::new(b);
         tx.gso_enabled.store(false, Ordering::Relaxed);
         rx.gro_enabled = false;
+        let mut scratch = UdpRecvScratch::new(true);
 
         let sent = vec![vec![0x11; 1312], vec![0x22; 1312], vec![0x33; 180]];
         assert_eq!(tx.send_batch(&sent).await.unwrap(), 3);
         let pool = BufPool::default();
         let mut received = Vec::new();
         while received.len() < 3 {
-            rx.recv_batch(&mut received, &pool, UDP_BATCH)
+            rx.recv_batch(&mut scratch, &mut received, &pool, UDP_BATCH)
                 .await
                 .unwrap();
         }
         assert_eq!(received, sent);
         pool.put_batch(&mut received);
+    }
+
+    #[tokio::test]
+    async fn portable_recv_batch_drains_multiple_datagrams() {
+        let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        a.connect(b.local_addr().unwrap()).await.unwrap();
+        b.connect(a.local_addr().unwrap()).await.unwrap();
+        let rx = BatchUdp::new(b);
+        for msg in [b"p1".as_slice(), b"p2", b"p3"] {
+            a.send(msg).await.unwrap();
+        }
+        let pool = BufPool::new(8, 64);
+        let mut got = Vec::new();
+        while got.len() < 3 {
+            let n = rx
+                .recv_batch_portable(&mut got, &pool, UDP_BATCH)
+                .await
+                .unwrap();
+            assert!(n > 0);
+        }
+        assert_eq!(got, vec![b"p1".to_vec(), b"p2".to_vec(), b"p3".to_vec()]);
     }
 }

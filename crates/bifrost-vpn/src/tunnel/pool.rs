@@ -64,7 +64,7 @@ impl BufPool {
     }
 
     /// Pop up to `count` buffers in one lock acquisition and allocate the rest.
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(test)]
     pub(crate) fn take_batch(&self, out: &mut Vec<Vec<u8>>, count: usize) {
         if count == 0 {
             return;

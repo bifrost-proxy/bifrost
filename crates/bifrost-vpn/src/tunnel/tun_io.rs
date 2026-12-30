@@ -102,6 +102,31 @@ pub(crate) fn copy_split_packets(
     }
 }
 
+/// Drain an initial GSO-split batch plus any immediately queued split batches
+/// up to `TUN_BATCH` packets.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn drain_split_batch(
+    first: usize,
+    bufs: &mut [Vec<u8>],
+    sizes: &mut [usize],
+    mut try_next: impl FnMut(&mut [Vec<u8>], &mut [usize]) -> io::Result<usize>,
+    out: &mut Vec<Vec<u8>>,
+    pool: &BufPool,
+) -> usize {
+    if first == 0 {
+        return 0;
+    }
+    let before = out.len();
+    copy_split_packets(bufs, sizes, first, out, pool);
+    while out.len() - before < TUN_BATCH {
+        match try_next(bufs, sizes) {
+            Ok(n) if n > 0 => copy_split_packets(bufs, sizes, n, out, pool),
+            _ => break,
+        }
+    }
+    out.len() - before
+}
+
 /// Generic portable batch reader drain: stores the already-received first
 /// packet from `scratch.single[..first_n]` and drains up to `TUN_BATCH - 1`
 /// additional packets via `try_recv_one`.
@@ -187,7 +212,6 @@ pub(crate) async fn read_batch_device(
     out: &mut Vec<Vec<u8>>,
     pool: &BufPool,
 ) -> io::Result<usize> {
-    let before = out.len();
     let first = dev
         .recv_multiple(
             &mut scratch.raw,
@@ -196,24 +220,14 @@ pub(crate) async fn read_batch_device(
             0,
         )
         .await?;
-    if first == 0 {
-        return Ok(0);
-    }
-    copy_split_packets(&scratch.split_bufs, &scratch.split_sizes, first, out, pool);
-    while out.len() - before < TUN_BATCH {
-        match dev.try_recv_multiple(
-            &mut scratch.raw,
-            &mut scratch.split_bufs,
-            &mut scratch.split_sizes,
-            0,
-        ) {
-            Ok(n) if n > 0 => {
-                copy_split_packets(&scratch.split_bufs, &scratch.split_sizes, n, out, pool)
-            }
-            _ => break,
-        }
-    }
-    Ok(out.len() - before)
+    Ok(drain_split_batch(
+        first,
+        &mut scratch.split_bufs,
+        &mut scratch.split_sizes,
+        |b, sz| dev.try_recv_multiple(&mut scratch.raw, b, sz, 0),
+        out,
+        pool,
+    ))
 }
 
 #[cfg(target_os = "linux")]
@@ -222,10 +236,9 @@ pub(crate) async fn write_batch_device(
     scratch: &mut TunWriteScratch,
     batch: &mut [Vec<u8>],
 ) -> io::Result<usize> {
-    if batch.is_empty() {
-        return Ok(0);
+    if !batch.is_empty() {
+        dev.send_multiple(&mut scratch.gro, batch, HEADROOM).await?;
     }
-    dev.send_multiple(&mut scratch.gro, batch, HEADROOM).await?;
     Ok(batch.len())
 }
 
@@ -237,16 +250,21 @@ pub(crate) async fn read_single_device(
     if !dev.tcp_gso() {
         return dev.recv(buf).await;
     }
-    let mut raw = vec![0u8; tun_rs::VIRTIO_NET_HDR_LEN + buf.len()];
-    let mut one = [vec![0u8; buf.len()]];
-    let mut sizes = [0usize; 1];
-    let count = dev.recv_multiple(&mut raw, &mut one, &mut sizes, 0).await?;
-    let len = if count == 0 {
+    let mut scratch = TunReadScratch::default();
+    let n = dev
+        .recv_multiple(
+            &mut scratch.raw,
+            &mut scratch.split_bufs,
+            &mut scratch.split_sizes,
+            0,
+        )
+        .await?;
+    let len = if n == 0 {
         0
     } else {
-        sizes[0].min(buf.len())
+        scratch.split_sizes[0].min(buf.len())
     };
-    buf[..len].copy_from_slice(&one[0][..len]);
+    buf[..len].copy_from_slice(&scratch.split_bufs[0][..len]);
     Ok(len)
 }
 
@@ -452,5 +470,37 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn drain_split_batch_merges_queued_gso_chunks_and_handles_eof() {
+        let pool = BufPool::default();
+        let mut bufs = vec![b"p1".to_vec(), b"p2".to_vec()];
+        let mut sizes = vec![2, 2];
+        let mut out = Vec::new();
+        let mut round = 0usize;
+        let count = drain_split_batch(
+            2,
+            &mut bufs,
+            &mut sizes,
+            |b, sz| {
+                round += 1;
+                if round == 1 {
+                    b[0] = b"p3".to_vec();
+                    sz[0] = 2;
+                    Ok(1)
+                } else {
+                    Err(io::ErrorKind::WouldBlock.into())
+                }
+            },
+            &mut out,
+            &pool,
+        );
+        assert_eq!(count, 3);
+        assert_eq!(out, vec![b"p1".to_vec(), b"p2".to_vec(), b"p3".to_vec()]);
+        assert_eq!(
+            drain_split_batch(0, &mut bufs, &mut sizes, |_, _| Ok(0), &mut out, &pool),
+            0
+        );
     }
 }
