@@ -2,6 +2,7 @@ mod accept;
 mod device;
 pub(crate) mod inspect;
 mod meter;
+pub(crate) mod multiplex;
 mod private_reply_io;
 mod routing;
 pub(crate) mod sniff;

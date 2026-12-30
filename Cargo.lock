@@ -770,6 +770,7 @@ dependencies = [
  "bifrost-script",
  "bifrost-storage",
  "bifrost-tls",
+ "blake2",
  "boringtun",
  "brotli",
  "bytes",

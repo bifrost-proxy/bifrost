@@ -1,4 +1,7 @@
 use super::*;
+mod datagram;
+mod framing;
+use bifrost_proxy::vpn_egress::HysteriaOptions;
 use bifrost_proxy::vpn_egress::{CongestionControl, Transport};
 #[derive(Clone)]
 pub struct Gateway {
@@ -11,6 +14,10 @@ pub struct Gateway {
     pub(super) ca: Option<String>,
     pub(super) pins: Vec<[u8; 32]>,
     pub(super) websocket: Option<String>,
+    pub(super) hy: Option<HysteriaOptions>,
+    pub(super) early: bool,
+    pub(super) mux: bool,
+    pub(super) http_obfs: Option<String>,
 }
 impl Gateway {
     pub fn extract(out: &[serde_json::Value]) -> Option<Self> {
@@ -18,7 +25,7 @@ impl Gateway {
         let g = gateways.next()?;
         let tls = &g["tls"];
         if !g.as_object()?.keys().all(|k| {
-            "type tag server server_port connect_timeout transport tls password method uuid udp_relay_mode congestion_control"
+            "type tag server server_port connect_timeout transport tls password method uuid udp_relay_mode congestion_control obfs server_ports hop_interval zero_rtt_handshake plugin plugin_opts multiplex"
                 .split_whitespace()
                 .any(|v| v == k)
         }) {
@@ -39,9 +46,7 @@ impl Gateway {
             || gateways.next().is_some()
             || !profile::valid_host(host)
             || tag.is_empty()
-            || ["obfs", "server_ports", "detour", "hop_interval"]
-                .iter()
-                .any(|key| g.get(*key).is_some())
+            || (g["type"] != "tuic" && g.get("zero_rtt_handshake").is_some())
             || [
                 "certificate_path",
                 "ech",
@@ -78,14 +83,18 @@ impl Gateway {
                 },
             },
             "trojan" => Transport::Trojan,
-            "shadowsocks" if g.get("plugin").is_none() => Transport::Shadowsocks {
+            "shadowsocks" => Transport::Shadowsocks {
                 method: g["method"].as_str()?.into(),
             },
             _ => return None,
         };
         let name = tls["server_name"].as_str().unwrap_or(host);
         let password = g["password"].as_str()?;
-        let port = u16::try_from(g["server_port"].as_u64()?).ok()?;
+        let (port, hy) = datagram::parse(g)?;
+        let early = match g.get("zero_rtt_handshake") {
+            None => false,
+            Some(v) => v.as_bool()?,
+        };
         let ca = match &tls["certificate"] {
             serde_json::Value::Null => None,
             serde_json::Value::String(s) => Some(s.clone()),
@@ -160,6 +169,10 @@ impl Gateway {
         Some(Self {
             pins,
             websocket,
+            mux: framing::multiplex(g)?,
+            http_obfs: framing::obfs(g, host, port)?,
+            hy,
+            early,
             protocol,
             host: host.to_owned(),
             tag: tag.to_owned(),

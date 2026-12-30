@@ -112,6 +112,13 @@ For profile and public sessions, enable the optional loopback Clash controller w
 
 For HY2, TUIC and Trojan, set TLS `certificate_public_key_sha256` to one Base64 SHA-256 SPKI digest or an array of up to 32 digests. Pins apply to the leaf certificate after chain and name validation. Trojan supports `{"type":"ws","path":"/relay"}` under `transport` and an optional `headers.Host` override. Only binary WebSocket data is accepted.
 
+Additional native client outbound options include the following.
+
+- Hysteria 2 accepts `"obfs":{"type":"salamander","password":"replace-with-server-obfs-secret"}`. For hopping use `"server_ports":["443:450"],"hop_interval":"30s"` and omit `server_port`. Forward all UDP aliases to the same server. The default interval is 30 seconds and the minimum is 5 seconds. Hopping requires a direct UDP uplink and cannot follow a fixed-destination detour.
+- TUIC supports `"zero_rtt_handshake":true`. The first handshake is conventional. On resumption only a heartbeat can use early data. Authentication and application data wait for handshake confirmation and pin checks.
+- Trojan supports `"multiplex":{"enabled":true}` with a compatible server. TCP and UDP streams share the default H2Mux transport without padding.
+- Shadowsocks supports `"plugin":"obfs-local","plugin_opts":"obfs=http;obfs-host=example.org"`. The host override is optional. Built-in HTTP framing applies to TCP only. UDP uses ordinary Shadowsocks. No external plugin executable is launched.
+
 Custom remote binary rule sets use the authenticated gateway and require HTTPS on port 443 with a trusted certificate and no redirects. The reader supports unions of domain, suffix, keyword, regex and destination IP ranges in SRS v1/v2. Malformed or unsupported updates preserve the active rules.
 
 Connect runs in the foreground and retries after connection loss. Use another terminal for these controls. Verify the assigned address with `ifconfig`, `ipconfig` or `ip addr`. Ctrl+C or disconnect releases the adapter.

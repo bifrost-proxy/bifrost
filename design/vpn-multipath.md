@@ -255,3 +255,35 @@ Without one, local processes can read metadata, but cannot change the selector
 or initiate network probes. Bound concurrent connections, header time and
 request sizes. This subset does not serve a dashboard, support WebSockets,
 replace profiles or operate the private-only WireGuard session.
+
+### Native QUIC transport options
+
+Keep the logical QUIC peer stable while a datagram adapter maps its packets
+to HY2 port aliases. Accept only the resolved server IP and configured ports.
+Keep normal uplink pinning, TLS authentication, and the single UDP dispatcher.
+Apply Salamander to individual QUIC datagrams after segmentation. Discard
+malformed packets without exposing them to Quinn. The 8-byte envelope is
+outside QUIC's payload budget. An encrypted parent with a fixed destination
+may carry Salamander, but cannot carry a rotating port set. Reject that
+combination before installing routes.
+
+The pool identity includes the wire options without retaining the raw secret
+in the key. TUIC resumption state belongs to one immutable client. Only send
+a replay-safe heartbeat before handshake confirmation. Application bytes and
+the exporter-based authentication frame wait for confirmation and pin checks.
+No replay of connection requests or UDP payloads on early-data rejection.
+
+### Native stream framing
+
+A Trojan node with default multiplexing opens the sing-mux reserved destination
+over its existing authenticated stream. One h2 session per resolved client
+carries independent CONNECT streams with per-stream destination and response
+framing. TCP uses flow control. Each UDP association has a dedicated stream
+with length-prefixed datagrams. Losing the session fails existing streams and
+new calls reconnect. Never retry transmitted application bytes.
+
+Shadowsocks obfs-local HTTP is a built-in TCP framing option. It wraps the
+first encrypted write, bounds and consumes the response header, and keeps
+subsequent bytes intact. UDP continues to use normal Shadowsocks. Profile
+input cannot name an executable. Reject other plugins, unknown options,
+unsupported multiplexers, and invalid combinations.

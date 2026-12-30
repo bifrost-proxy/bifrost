@@ -129,6 +129,13 @@ bifrost vpn connect laptop --mode private
 
 HY2、TUIC 和 Trojan 可以在 TLS 中用 `certificate_public_key_sha256` 固定叶证书的公钥。值为一个 Base64 编码的 SHA-256 SPKI 摘要或最多 32 个摘要的数组，仍需通过证书链和主机名校验。Trojan 的 `transport` 支持 `{"type":"ws","path":"/relay"}` 和可选的 `headers.Host`。仅接受二进制 WebSocket 数据。
 
+原生客户端还支持以下出站选项。
+
+- Hysteria 2 可配置 `"obfs":{"type":"salamander","password":"替换为服务端混淆口令"}`。使用 `"server_ports":["443:450"],"hop_interval":"30s"` 时省略 `server_port`，所有 UDP 端口须转发到同一服务。默认间隔 30 秒，最短 5 秒。跳端口需要直连 UDP，不能放在固定目标的 detour 后面。
+- TUIC 可设置 `"zero_rtt_handshake":true`。首次使用正常握手，服务端允许时复用会话票据，只在早期发送心跳。业务流量和身份认证等待握手和公钥检查完成。
+- Trojan 可配置 `"multiplex":{"enabled":true}`，服务端要启用对应的多路复用。当前支持默认的 H2Mux，无填充，TCP 与 UDP 共用载体。
+- Shadowsocks 支持 `"plugin":"obfs-local","plugin_opts":"obfs=http;obfs-host=example.org"`，可省略 `obfs-host`。内置 HTTP 封装只用于 TCP，UDP 仍由 Shadowsocks 直接处理。不会运行外部插件。
+
 自定义远端二进制规则集通过已认证的网关下载，要求 HTTPS 443、可信证书且无重定向。支持 SRS v1/v2 中域名、后缀、关键词、正则及目标 IP 范围的并集。格式错误或含未支持的条件时，刷新失败并保留当前规则。
 
 在同一用户、同一数据目录下通过 `bifrost vpn connect` 前台连接后，可以在「工具箱 → VPN 客户端」查看状态、刷新规则、重连或断开。`bifrost vpn state` 以 `foreground: true` 标记此会话。前台连接不采用管理器上次保存的选择，切换配置前请先断开。
