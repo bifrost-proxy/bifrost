@@ -407,7 +407,7 @@ async fn exchange<L: Link>(
             Event::Sync(packet) => queries.push(packet),
             Event::Opens => {
                 for bytes in opens.drain(Instant::now()) {
-                    if let Some(packet) = Packet::parse(&bytes, p.ip, false) {
+                    if let Some(packet) = Packet::parse_for(&bytes, p.ip, false, p.mtu) {
                         filter.outbound(&packet, Instant::now());
                         send(&socket, tunnel.encapsulate(&bytes, &mut out)).await?;
                         meters.packet(p.ip, packet.flow, bytes.len(), 0);
