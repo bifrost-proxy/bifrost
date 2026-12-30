@@ -157,9 +157,6 @@ export default function AccountsWorkspace({
       <section className="policy-panel">
         <div className="policy-panel-head">
           <div>
-            <Typography.Title level={5} style={{ margin: 0 }}>
-              {t("policy.accounts.title")}
-            </Typography.Title>
             <Typography.Text type="secondary" style={{ fontSize: 13 }}>
               {t("policy.accounts.subtitle")}
             </Typography.Text>

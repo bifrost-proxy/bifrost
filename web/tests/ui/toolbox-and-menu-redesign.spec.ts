@@ -547,18 +547,38 @@ test("toolbox routes have one return link and an explicit scroll container", asy
   await expect(cards).toHaveCount(9);
   const pageScroll = new Set(["vpn-client", "automation", "remote-invoke"]);
   for (const card of await cards.all()) {
-    const id = (await card.getAttribute("data-testid"))!.slice("toolbox-card-".length);
+    const id = (await card.getAttribute("data-testid"))!.slice(
+      "toolbox-card-".length,
+    );
     await card.click();
     const breadcrumb = page.getByTestId("toolbox-breadcrumb");
     await expect(breadcrumb).toHaveCount(1);
     await expect(breadcrumb.getByRole("link")).toHaveCount(1);
     if (id === "ai") {
-      await expect(page.getByTestId("ai-module-hub")).toHaveCSS("overflow-y", "auto");
+      await expect(page.getByTestId("ai-module-hub")).toHaveCSS(
+        "overflow-y",
+        "auto",
+      );
     } else {
       await expect(page.getByTestId("toolbox-tool-body")).toHaveCSS(
         "overflow-y",
         pageScroll.has(id) ? "auto" : "hidden",
       );
+    }
+    if (id === "policy") {
+      const center = page.getByTestId("policy-center-root");
+      await expect(
+        center.getByRole("heading", { name: "Policies", exact: true }),
+      ).toHaveCount(1);
+      await expect(center).toHaveCSS("overflow-y", "auto");
+      await center.getByRole("tab", { name: /Devices & Accounts/ }).click();
+      await expect(center.getByTestId("accounts-workspace")).toBeVisible();
+      await expect(
+        center.getByRole("heading", {
+          name: "Devices & Accounts",
+          exact: true,
+        }),
+      ).toHaveCount(0);
     }
     await breadcrumb.getByTestId("toolbox-back-link").click();
     await expect(page.getByTestId("toolbox-page")).toBeVisible();

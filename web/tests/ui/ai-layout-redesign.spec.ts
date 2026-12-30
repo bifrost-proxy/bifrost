@@ -490,3 +490,118 @@ test("legacy chat and detail links resolve to the summary-only run list", async 
   await expect(page.getByTestId("agent-run-summaries")).toBeVisible();
   await expect(page.getByTestId("agent-chat-messages")).toHaveCount(0);
 });
+test("manager keeps long workers and schedules compact at desktop and phone widths", async ({
+  page,
+}) => {
+  const providerId = "feishu-project";
+  const longPath =
+    "/Users/test/work/" + "isolated-workspace/".repeat(15) + "bifrost";
+  const workers = Array.from({ length: 17 }, (_, index) => ({
+    taskId: "wt_" + index,
+    name: index === 0 ? "Review deployment status" : "Worker " + index,
+    providerId,
+    runnerId: "codex",
+    role: "worker",
+    status: index === 0 ? "running" : "completed",
+    workDir: longPath,
+    worktreeBranch: "feat/" + "task".repeat(40),
+    deviceName: "office-desktop",
+    lastEventSummary: "Processing a long message " + "x".repeat(600),
+  }));
+  let count = 1;
+  await page.route("**/_bifrost/api/im-gateway/manager/**", async (route) => {
+    const url = new URL(route.request().url());
+    const status = url.searchParams.get("status");
+    const data = {
+      workspaces: {
+        workspaces: [
+          {
+            providerId,
+            displayName: "Project",
+            workspacePath: longPath,
+            mode: "manager",
+            activeTaskCount: 1,
+            maxConcurrency: 4,
+            totalTaskCount: count,
+          },
+        ],
+      },
+      tasks: {
+        tasks: workers
+          .slice(0, count)
+          .filter((item) => !status || item.status === status),
+      },
+      devices: {
+        devices: [
+          {
+            id: "local",
+            deviceName: "Studio",
+            platform: "macOS",
+            isLocal: true,
+          },
+        ],
+      },
+      schedules: {
+        schedules: [
+          {
+            id: "sc_1",
+            name: "Check build results",
+            enabled: true,
+            trigger: { type: "cron", expr: "0 9 * * *", timezone: "UTC" },
+            message_channel: { provider_id: providerId },
+          },
+        ],
+      },
+      wt_0: { task: workers[0], events: [] },
+    };
+    const key = url.pathname.split("/").pop() as keyof typeof data;
+    await route.fulfill({ json: data[key] ?? {} });
+  });
+  const panel = page.getByTestId("agent-manager-panel");
+  const list = page.getByTestId("manager-workers-table");
+  const rows = list
+    .getByRole("listitem")
+    .filter({ has: page.locator('[data-testid^="manager-task-inspect-"]') });
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({ width, height: 850 });
+    await openPage(page, "ai/manager");
+    await expect(rows).toHaveCount(1);
+    await expect(page.getByTestId("manager-schedules-table")).toContainText(
+      "Check build results",
+    );
+    await expect(page.getByTestId("manager-task-stop-wt_0")).toBeVisible();
+    expect(await rows.first().evaluate((el) => el.clientHeight)).toBeLessThan(
+      width === 390 ? 290 : 150,
+    );
+    expect(
+      await panel.evaluate((el) => el.scrollWidth - el.clientWidth),
+    ).toBeLessThanOrEqual(1);
+    expect(
+      await rows.first().evaluate((el) => el.scrollWidth - el.clientWidth),
+    ).toBeLessThanOrEqual(1);
+  }
+  count = 17;
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.reload();
+  await expect(rows).toHaveCount(15);
+  await list.locator(".ant-pagination-item-2").click();
+  await expect(rows).toHaveCount(2);
+  const retry = page.getByTestId("manager-task-retry-wt_16");
+  const remove = page.getByTestId("manager-task-delete-wt_16");
+  await expect(retry).toBeInViewport();
+  await expect(remove).toBeInViewport();
+  expect((await remove.boundingBox())!.y).toBeCloseTo(
+    (await retry.boundingBox())!.y,
+    0,
+  );
+  await panel.getByRole("combobox", { name: "Status", exact: true }).click();
+  await page
+    .locator(".ant-select-dropdown")
+    .getByText("Running", { exact: true })
+    .click();
+  await expect(rows).toHaveCount(1);
+  await page.getByTestId("manager-task-inspect-wt_0").click();
+  await expect(page.getByRole("dialog")).toContainText(
+    "Review deployment status",
+  );
+});

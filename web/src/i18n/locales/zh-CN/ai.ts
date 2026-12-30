@@ -30,7 +30,7 @@ const zhCN: Record<keyof typeof en, string> = {
   "module.runs.description": "仅保留会话摘要，不保存消息、推理过程和执行细节。",
   "module.manager.title": "Agent Manager",
   "module.manager.cardDescription": "管理按 Provider 隔离的 Manager 工作区、后台 Worker、并行 worktree、本机 CLI 会话与跨设备调度。",
-  "module.manager.description": "统一编排多 Provider 隔离工作区、异步 Worker 任务、飞书进度卡话题调度与跨设备派发。",
+  "module.manager.description": "管理各连接的工作区，派发任务并查看执行进度。",
   "hub.metric.workspaces": "工作区",
   "hub.metric.activeWorkers": "活跃 Worker",
 
