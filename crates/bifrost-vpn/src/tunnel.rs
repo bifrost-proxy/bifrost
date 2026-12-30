@@ -235,6 +235,20 @@ impl Status {
     }
 }
 
+// Leave room for one gateway burst while the TUN writer is descheduled.
+// The OS may clamp or reject SO_RCVBUF. Keep the existing socket usable.
+const WIREGUARD_RECV_BYTES: usize = 4 * 1024 * 1024;
+
+fn buffer_wireguard_bursts(socket: &UdpSocket) {
+    let sock = socket2::SockRef::from(socket);
+    if sock
+        .recv_buffer_size()
+        .is_ok_and(|size| size < WIREGUARD_RECV_BYTES)
+    {
+        let _ = sock.set_recv_buffer_size(WIREGUARD_RECV_BYTES);
+    }
+}
+
 async fn udp(p: &Profile, retry: u64) -> io::Result<UdpSocket> {
     let addrs: Vec<_> = timeout(
         Duration::from_secs(8),
@@ -252,6 +266,7 @@ async fn udp(p: &Profile, retry: u64) -> io::Result<UdpSocket> {
         "[::]:0"
     };
     let socket = UdpSocket::bind(bind).await?;
+    buffer_wireguard_bursts(&socket);
     if let Some(index) = p.uplink {
         crate::routes::bind(&socket2::SockRef::from(&socket), index, target.is_ipv6())?;
     }
@@ -466,6 +481,25 @@ async fn exchange<L: Link>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn wireguard_burst_buffer_respects_socket_limits() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sock = socket2::SockRef::from(&socket);
+        sock.set_recv_buffer_size(8192).unwrap();
+        let before = sock.recv_buffer_size().unwrap();
+        buffer_wireguard_bursts(&socket);
+        let after = sock.recv_buffer_size().unwrap();
+        assert!(after >= before);
+        // Compare against the same kernel's effective cap, including Linux doubling.
+        let reference = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let reference = socket2::SockRef::from(&reference);
+        if reference.set_recv_buffer_size(WIREGUARD_RECV_BYTES).is_ok() {
+            assert_eq!(after, reference.recv_buffer_size().unwrap());
+        }
+        buffer_wireguard_bursts(&socket);
+        assert_eq!(sock.recv_buffer_size().unwrap(), after);
+    }
+
     #[tokio::test]
     async fn preflight_and_route_validation() {
         let ip = Ipv4Addr::new(10, 77, 0, 254);

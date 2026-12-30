@@ -358,7 +358,9 @@ impl Listener {
                             presence: account.wireguard_session(),
                             ingress: tokio::sync::watch::channel(None).0,
                         };
-                        let (tx, rx) = mpsc::channel(512);
+                        let private_peer =
+                            self.private_network.is_some() && account.address.is_some();
+                        let (tx, rx) = mpsc::channel(ingress_capacity(private_peer));
                         let routes = routes.clone();
                         workers.spawn(async move {
                             super::super::device::run(&account, worker.serve(routes, rx)).await
@@ -370,7 +372,7 @@ impl Listener {
                 }
             };
             if let Some(tx) = senders.get(&id) {
-                let _ = tx.try_send((buf[..len].to_vec(), addr));
+                queue_packet(tx, &buf[..len], addr);
             }
         }
     }
@@ -389,6 +391,31 @@ async fn serve_readiness(
     }).await;
 }
 type PacketBytes = (Vec<u8>, SocketAddr);
+
+const INGRESS_PACKETS: usize = 512;
+// Only allow MTU-sized datagrams into the extra burst slots. The receiver
+// index is known before authentication, so arbitrary 64 KiB datagrams must
+// not multiply the per-peer memory bound.
+const BURST_DATAGRAM_BYTES: usize = 1500;
+
+fn ingress_capacity(private_peer: bool) -> usize {
+    if private_peer {
+        private_network::QUEUE
+    } else {
+        INGRESS_PACKETS
+    }
+}
+
+fn queue_packet(tx: &mpsc::Sender<PacketBytes>, packet: &[u8], addr: SocketAddr) {
+    if packet.len() > BURST_DATAGRAM_BYTES && tx.max_capacity() - tx.capacity() >= INGRESS_PACKETS {
+        return;
+    }
+    // The shared UDP reader must never wait on one slow peer.
+    if let Ok(slot) = tx.try_reserve() {
+        slot.send((packet.to_vec(), addr));
+    }
+}
+
 impl Peer {
     fn received(&mut self, addr: SocketAddr, len: usize) {
         if self.connected.as_ref().is_none_or(|(old, _)| *old != addr) {
@@ -762,6 +789,36 @@ mod udp_tunnel_tests {
     use std::sync::Arc;
     use tokio::time::timeout;
     const SRC: [u8; 4] = [10, 31, 0, 2];
+    #[test]
+    fn private_ingress_absorbs_mtu_bursts_but_bounds_large_datagrams() {
+        let addr = "127.0.0.1:51820".parse().unwrap();
+        assert_eq!(ingress_capacity(false), 512);
+        let (tx, mut rx) = mpsc::channel(ingress_capacity(true));
+        let large = [0; BURST_DATAGRAM_BYTES + 1];
+        for _ in 0..=512 {
+            queue_packet(&tx, &large, addr);
+        }
+        assert_eq!(rx.len(), 512);
+
+        for seq in 512u32..=2048 {
+            let mut packet = [0; BURST_DATAGRAM_BYTES];
+            packet[..4].copy_from_slice(&seq.to_be_bytes());
+            queue_packet(&tx, &packet, addr);
+        }
+        assert_eq!(rx.len(), 2048);
+        for _ in 0..512 {
+            assert_eq!(rx.try_recv().unwrap().0.len(), large.len());
+        }
+        for seq in 512u32..2048 {
+            let (packet, from) = rx.try_recv().unwrap();
+            assert_eq!(from, addr);
+            assert_eq!(&packet[..4], &seq.to_be_bytes());
+        }
+        assert!(rx.is_empty());
+        queue_packet(&tx, &large, addr);
+        assert_eq!(rx.try_recv().unwrap().0, large);
+    }
+
     fn creds(name: &str) -> Option<String> {
         let client = StaticSecret::from([22; 32]);
         match name {
