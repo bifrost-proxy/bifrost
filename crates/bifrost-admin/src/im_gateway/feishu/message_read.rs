@@ -1,4 +1,5 @@
-use super::message_content::field;
+pub(super) use super::message_content::extract_card_text;
+use super::message_content::{field, is_downgrade_placeholder_card};
 use super::*;
 use serde_json::{json, Value};
 
@@ -342,7 +343,9 @@ impl FeishuProvider {
                 let needs_hydration = item["deleted"] != true
                     && hydrated_count < MAX_THREAD_ITEM_HYDRATIONS
                     && (parsed.msg_type == "merge_forward"
-                        || (is_card(item) && extract_card_text(&parsed.raw_content).is_empty()));
+                        || (is_card(item)
+                            && (extract_card_text(&parsed.raw_content).is_empty()
+                                || is_downgrade_placeholder_card(&parsed.raw_content))));
                 if needs_hydration {
                     hydrated_count += 1;
                     match self.fetch_message(config, message_id).await {
@@ -557,123 +560,6 @@ pub(super) fn message_read_permission_help(app_id: Option<&str>) -> String {
     format!(
         "当前飞书机器人{app}没有读取被引用群消息的权限。请在飞书开放平台进入该应用的「权限管理」，申请 `im:message:readonly`（获取单聊、群组消息）和 `im:message.group_msg`（获取群组中所有消息），然后创建并发布新版本使权限生效。权限生效后重新引用这条消息并 @ 机器人。"
     )
-}
-
-pub(super) fn extract_card_text(card: &serde_json::Value) -> String {
-    const MAX_CARD_TEXT_CHARS: usize = 16_000;
-
-    fn collect(value: &serde_json::Value, field: Option<&str>, parts: &mut Vec<String>) {
-        match value {
-            serde_json::Value::Object(map) => {
-                let tag = map
-                    .get("tag")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default();
-                if matches!(
-                    tag,
-                    "button"
-                        | "action"
-                        | "select_static"
-                        | "multi_select_static"
-                        | "overflow"
-                        | "date_picker"
-                        | "picker_time"
-                        | "picker_datetime"
-                ) {
-                    return;
-                }
-                if tag == "a" && (value["text"].is_string() || value["href"].is_string()) {
-                    let link = message_content::extract_feishu_message_text(value, &[]);
-                    if !link.is_empty() && parts.last() != Some(&link) {
-                        parts.push(link);
-                    }
-                    return;
-                }
-                if tag == "table" {
-                    if let (Some(columns), Some(rows)) =
-                        (value["columns"].as_array(), value["rows"].as_array())
-                    {
-                        for row in rows {
-                            let cells = columns
-                                .iter()
-                                .filter_map(|col| {
-                                    let name = message_content::field(col, "name")?;
-                                    let text = message_content::scalar(&row[name]);
-                                    let label =
-                                        message_content::field(col, "display_name").unwrap_or(name);
-                                    (!text.is_empty()).then(|| format!("{label}={text}"))
-                                })
-                                .collect::<Vec<_>>();
-                            if !cells.is_empty() {
-                                parts.push(cells.join(" | "));
-                            }
-                        }
-                    }
-                    return;
-                }
-                if matches!(tag, "img" | "image") {
-                    parts.push("[卡片图片]".to_owned());
-                }
-                if tag == "at" {
-                    if let Some(user) = message_content::field(value, "user_name")
-                        .or_else(|| message_content::field(value, "user_id"))
-                    {
-                        parts.push(user.to_owned());
-                    }
-                }
-                // Walk only display containers. Callback payloads, behaviour,
-                // configuration, URLs and template variables are not text.
-                for key in [
-                    "header",
-                    "title",
-                    "subtitle",
-                    "body",
-                    "elements",
-                    "columns",
-                    "text_tag_list",
-                    "img_list",
-                    "fields",
-                    "rows",
-                    "summary",
-                    "content",
-                    "text",
-                    "alt",
-                    "i18n_elements",
-                    "i18n_content",
-                    "i18n_text",
-                ] {
-                    if let Some(child) = map.get(key) {
-                        if key.starts_with("i18n_") {
-                            collect(message_content::locale(child), Some("content"), parts);
-                        } else {
-                            collect(child, Some(key), parts);
-                        }
-                    }
-                }
-            }
-            serde_json::Value::Array(items) => {
-                for item in items {
-                    collect(item, field, parts);
-                }
-            }
-            serde_json::Value::String(text)
-                if matches!(
-                    field,
-                    Some("content" | "text" | "title" | "summary" | "subtitle" | "alt")
-                ) =>
-            {
-                let text = text.trim();
-                if !text.is_empty() && parts.last().is_none_or(|last| last != text) {
-                    parts.push(text.to_string());
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let mut parts = Vec::new();
-    collect(card, None, &mut parts);
-    bifrost_core::text::truncate_chars(&parts.join("\n"), MAX_CARD_TEXT_CHARS)
 }
 
 // GET returns a flat list. Only follow upper_message_id edges reachable

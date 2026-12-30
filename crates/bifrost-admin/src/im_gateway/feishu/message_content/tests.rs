@@ -322,3 +322,368 @@ fn test_feishu_message_parser_edge_cases_and_fallbacks() {
     assert_eq!(imgs.len(), 1);
     assert_eq!(files.len(), 1);
 }
+#[test]
+fn interactive_card_user_dsl_string_overrides_downgrade_placeholder_consistently() {
+    let user_dsl = json!({
+        "schema": "2.0",
+        "header": {
+            "title": {"tag": "plain_text", "content": "MR 审核超时提醒"},
+            "subtitle": {"tag": "plain_text", "content": "Code Review Bot"},
+            "text_tag_list": [
+                {"tag": "text_tag", "text": {"tag": "plain_text", "content": "超时"}}
+            ]
+        },
+        "body": {
+            "elements": [
+                {
+                    "tag": "markdown",
+                    "content": "<at id=ou_28209f6777a5cdcedd182ac73650ae7d mention_key=@_user_1></at> MR 审核请求已超过 3 小时，请尽快处理"
+                }
+            ]
+        }
+    });
+    let card_payload = json!({
+        "elements": [[
+            {"image_key": "img_v3_0218s_3ee58619-76fa-4a23-97dc-2ddc1ad42f6g", "tag": "img"},
+            {"tag": "text", "text": "请升级至最新版本客户端，以查看内容"},
+            {"tag": "text", "text": ""}
+        ]],
+        "title": null,
+        "user_dsl": user_dsl.to_string()
+    });
+    let inbound_raw = json!({
+        "header": {"event_id": "evt_card2", "event_type": "im.message.receive_v1"},
+        "event": {
+            "message": {
+                "message_id": "om_card2",
+                "chat_id": "oc_group",
+                "message_type": "interactive",
+                "content": card_payload.to_string(),
+                "mentions": [{
+                    "key": "@_user_1",
+                    "id": {"open_id": "ou_28209f6777a5cdcedd182ac73650ae7d"},
+                    "name": "Alice"
+                }]
+            },
+            "sender": {"sender_id": {"open_id": "ou_sender"}, "sender_type": "app"}
+        }
+    });
+    let inbound = normalize_feishu_event(&inbound_raw, "p")
+        .expect("normalize interactive card event")
+        .message
+        .expect("message payload");
+    let fetched = message_read::parse_items(
+        "om_card2",
+        &[json!({
+            "message_id": "om_card2",
+            "chat_id": "oc_group",
+            "msg_type": "interactive",
+            "mentions": [{
+                "key": "@_user_1",
+                "id": "ou_28209f6777a5cdcedd182ac73650ae7d",
+                "name": "Alice"
+            }],
+            "body": {"content": card_payload.to_string()}
+        })],
+    )
+    .expect("parse fetched interactive card");
+
+    assert_eq!(inbound.text, fetched.text);
+    assert_eq!(
+        inbound.text,
+        "MR 审核超时提醒\nCode Review Bot\n超时\n@_user_1 MR 审核请求已超过 3 小时，请尽快处理"
+    );
+    assert!(!inbound.text.contains("请升级至最新版本客户端"));
+    assert!(!inbound.text.contains("[卡片图片]"));
+    assert!(inbound.images.is_empty());
+    assert!(fetched.images.is_empty());
+    let (att_images, att_files) = parse_feishu_message_attachments("interactive", &card_payload);
+    assert!(att_images.is_empty());
+    assert!(att_files.is_empty());
+
+    // Without mentions list, `<at ...>` canonicalizes to `<at id=ou_...></at>` without dangling mention_key.
+    let without_mentions = parse_message("interactive", &card_payload, &[]);
+    assert!(without_mentions
+        .text
+        .contains("<at id=ou_28209f6777a5cdcedd182ac73650ae7d></at> MR 审核请求已超过 3 小时"));
+    assert!(!without_mentions.text.contains("mention_key="));
+}
+
+#[test]
+fn interactive_card_user_dsl_object_nested_components_and_business_images() {
+    let mentions = vec![ImMention {
+        key: "@_user_2".into(),
+        open_id: Some("ou_alice".into()),
+        name: Some("Alice".into()),
+        ..Default::default()
+    }];
+    let card_payload = json!({
+        "elements": [[
+            {"image_key": "img_v3_downgrade_stub", "tag": "img"},
+            {"tag": "text", "text": "请升级至最新版本客户端，以查看内容"}
+        ]],
+        "title": null,
+        "user_dsl": {
+            "schema": "2.0",
+            "header": {
+                "title": {"tag": "plain_text", "i18n": {"zh_cn": "发布报告", "en_us": "Release Report"}},
+                "i18n_text_tag_list": {
+                    "zh_cn": [{"tag": "text_tag", "text": {"tag": "plain_text", "content": "P1"}}]
+                }
+            },
+            "body": {
+                "elements": [
+                    {"tag": "hr"},
+                    {
+                        "tag": "column_set",
+                        "columns": [
+                            {
+                                "tag": "column",
+                                "elements": [
+                                    {"tag": "markdown", "content": "主图 ![chart](img_v3_md_chart)"},
+                                    {"tag": "plain_text", "content": "环境：prod"}
+                                ]
+                            },
+                            {
+                                "tag": "column",
+                                "elements": [
+                                    {"tag": "at", "id": "ou_alice", "mention_key": "@_user_2"}
+                                ]
+                            }
+                        ]
+                    },
+                    {"tag": "hr"},
+                    {
+                        "tag": "collapsible_panel",
+                        "header": {"title": {"tag": "plain_text", "content": "展开详情"}},
+                        "elements": [
+                            {
+                                "tag": "div",
+                                "text": {"tag": "lark_md", "content": "**摘要** 正常"},
+                                "fields": [
+                                    {"is_short": true, "text": {"tag": "lark_md", "content": "附图 ![f](img_v3_field_md)"}}
+                                ],
+                                "extra": {"tag": "img", "img_key": "img_v3_div_extra"}
+                            }
+                        ]
+                    },
+                    {
+                        "tag": "form",
+                        "elements": [
+                            {
+                                "tag": "note",
+                                "elements": [
+                                    {"tag": "plain_text", "content": "备注信息"},
+                                    {"tag": "img", "img_key": "img_v3_note", "alt": {"tag": "plain_text", "content": "备注图"}}
+                                ]
+                            },
+                            {"tag": "action", "actions": [{"tag": "button", "text": {"tag": "plain_text", "content": "隐藏按钮"}}]},
+                            {"tag": "button", "text": {"tag": "plain_text", "content": "提交"}, "url": "https://secret.example"}
+                        ]
+                    },
+                    {
+                        "tag": "img_combination",
+                        "img_list": [
+                            {"img_key": "img_v3_combo_1"},
+                            {"img_key": "img_v3_combo_2", "alt": {"tag": "plain_text", "content": "组合图"}}
+                        ]
+                    },
+                    {
+                        "tag": "table",
+                        "columns": [
+                            {"name": "owner", "display_name": "负责人"},
+                            {"name": "artifact", "display_name": "截图"},
+                            {"name": "gallery", "display_name": "图集"}
+                        ],
+                        "rows": [
+                            {
+                                "owner": "<at id=ou_alice mention_key=@_user_2></at>",
+                                "artifact": "![tbl](img_v3_tbl_md)",
+                                "gallery": [{"img_key": "img_v3_tbl_obj", "content": "![nested](img_v3_tbl_nested)"}],
+                                "hidden": "secret_cell"
+                            }
+                        ]
+                    },
+                    {"tag": "hr"}
+                ]
+            }
+        }
+    });
+
+    let parsed = parse_message("interactive", &card_payload, &mentions);
+    assert!(parsed.text.contains("发布报告"));
+    assert!(parsed.text.contains("P1"));
+    assert!(parsed.text.contains("主图 ![chart](img_v3_md_chart)"));
+    assert!(parsed.text.contains("环境：prod"));
+    assert!(parsed.text.contains("\n---\n"));
+    assert!(!parsed.text.starts_with("---"));
+    assert!(!parsed.text.ends_with("---"));
+    assert!(parsed.text.contains("展开详情"));
+    assert!(parsed.text.contains("**摘要** 正常"));
+    assert!(parsed.text.contains("备注信息"));
+    assert!(parsed.text.contains("备注图"));
+    assert!(parsed.text.contains("组合图"));
+    assert!(parsed.text.contains("负责人=@_user_2"));
+    assert!(!parsed.text.contains("隐藏按钮"));
+    assert!(!parsed.text.contains("提交"));
+    assert!(!parsed.text.contains("secret.example"));
+    assert!(!parsed.text.contains("secret_cell"));
+    assert!(!parsed.text.contains("请升级至最新版本客户端"));
+
+    let image_keys: Vec<&str> = parsed.images.iter().map(|i| i.file_key.as_str()).collect();
+    assert_eq!(
+        image_keys,
+        vec![
+            "img_v3_md_chart",
+            "img_v3_field_md",
+            "img_v3_div_extra",
+            "img_v3_note",
+            "img_v3_combo_1",
+            "img_v3_combo_2",
+            "img_v3_tbl_md",
+            "img_v3_tbl_obj",
+            "img_v3_tbl_nested",
+        ]
+    );
+    assert!(!image_keys.contains(&"img_v3_downgrade_stub"));
+
+    let (att_images, _) = parse_feishu_message_attachments("interactive", &card_payload);
+    assert_eq!(
+        att_images
+            .iter()
+            .map(|i| i.file_key.as_str())
+            .collect::<Vec<_>>(),
+        image_keys
+    );
+}
+
+#[test]
+fn interactive_card_malformed_empty_user_dsl_and_card_1_0_fallbacks() {
+    for bad_dsl in [
+        json!(null),
+        json!(""),
+        json!("   "),
+        json!("{not-valid-json"),
+        json!("[1, 2, 3]"),
+        json!({}),
+        json!({"body": {"elements": [{"tag": "button", "text": {"tag": "plain_text", "content": "点我"}}]}}),
+    ] {
+        let card = json!({
+            "header": {"title": {"tag": "plain_text", "content": "兼容标题"}},
+            "elements": [
+                {"tag": "div", "text": {"tag": "lark_md", "content": "兼容正文 ![pic](img_v3_v1)"}}
+            ],
+            "user_dsl": bad_dsl
+        });
+        let parsed = parse_message("interactive", &card, &[]);
+        assert_eq!(parsed.text, "兼容标题\n兼容正文 ![pic](img_v3_v1)");
+        assert_eq!(parsed.images.len(), 1);
+        assert_eq!(parsed.images[0].file_key, "img_v3_v1");
+    }
+
+    // Pure downgrade card without user_dsl falls back to readable downgrade text and skips stub image attachment.
+    let pure_downgrade_zh = json!({
+        "elements": [[
+            {"image_key": "img_v3_stub", "tag": "img"},
+            {"tag": "text", "text": "请升级至最新版本客户端，以查看内容"}
+        ]],
+        "title": null
+    });
+    assert!(is_downgrade_placeholder_card(&pure_downgrade_zh));
+    let parsed_stub = parse_message("interactive", &pure_downgrade_zh, &[]);
+    assert_eq!(
+        parsed_stub.text,
+        "[卡片图片]\n请升级至最新版本客户端，以查看内容"
+    );
+    assert!(parsed_stub.images.is_empty());
+
+    let pure_downgrade_en = json!({
+        "elements": [[
+            {"tag": "text", "text": "Please upgrade to the latest version of Feishu to view"}
+        ]]
+    });
+    assert!(is_downgrade_placeholder_card(&pure_downgrade_en));
+    assert!(!is_downgrade_placeholder_card(&json!({})));
+    assert!(!is_downgrade_placeholder_card(&json!({
+        "elements": [[{"tag": "text", "text": "请升级至最新版本客户端"}, {"tag": "text", "text": "真实业务内容"}]]
+    })));
+
+    // Image-only user_dsl still takes precedence over downgrade placeholder.
+    let image_only_dsl = json!({
+        "elements": [[
+            {"image_key": "img_v3_stub", "tag": "img"},
+            {"tag": "text", "text": "请升级至最新版本客户端，以查看内容"}
+        ]],
+        "user_dsl": json!({
+            "body": {"elements": [{"tag": "img", "img_key": "img_v3_only_biz"}]}
+        }).to_string()
+    });
+    assert!(!is_downgrade_placeholder_card(&image_only_dsl));
+    let parsed_img_only = parse_message("interactive", &image_only_dsl, &[]);
+    assert_eq!(parsed_img_only.text, "[卡片图片]");
+    assert_eq!(parsed_img_only.images.len(), 1);
+    assert_eq!(parsed_img_only.images[0].file_key, "img_v3_only_biz");
+
+    // Card 1.0 i18n_elements + localized markdown image extraction.
+    let i18n_card = json!({
+        "i18n_elements": {
+            "zh_cn": [
+                {"tag": "markdown", "i18n_content": {"zh_cn": "说明 ![i18n](img_v3_i18n)"}}
+            ]
+        }
+    });
+    let parsed_i18n = parse_message("card", &i18n_card, &[]);
+    assert_eq!(parsed_i18n.text, "说明 ![i18n](img_v3_i18n)");
+    assert_eq!(parsed_i18n.images.len(), 1);
+    assert_eq!(parsed_i18n.images[0].file_key, "img_v3_i18n");
+}
+
+#[test]
+fn markdown_mention_normalization_handles_attributes_duplicate_names_and_fallbacks() {
+    let mentions = vec![
+        ImMention {
+            key: "@_user_1".into(),
+            open_id: Some("ou_alice".into()),
+            name: Some("Alice".into()),
+            ..Default::default()
+        },
+        ImMention {
+            key: "@_user_2".into(),
+            open_id: None,
+            name: Some("Bob".into()),
+            ..Default::default()
+        },
+    ];
+    // Duplicate display name with a different open_id must not steal Alice's mention key.
+    assert_eq!(
+        normalize_markdown_mentions(r#"<at id="ou_other">Alice</at>"#, &mentions),
+        "<at id=ou_other>Alice</at>"
+    );
+    // Name-only or open_id-less mention matches by name.
+    assert_eq!(
+        normalize_markdown_mentions(
+            r#"<at user_name="Alice"></at> <at id="ou_bob">Bob</at>"#,
+            &mentions
+        ),
+        "@_user_1 @_user_2"
+    );
+    // mention_key match works with mentions and falls back cleanly without mentions.
+    assert_eq!(
+        normalize_markdown_mentions(r#"<at mention_key="@_user_1"></at>"#, &mentions),
+        "@_user_1"
+    );
+    assert_eq!(
+        normalize_markdown_mentions(r#"<at mention_key="@_user_9"></at>"#, &[]),
+        "@_user_9"
+    );
+    // Unrecognized attributes without id/mention_key stay verbatim.
+    assert_eq!(
+        normalize_markdown_mentions(r#"<at email="a@b.com"></at>"#, &[]),
+        r#"<at email="a@b.com"></at>"#
+    );
+    // Empty attribute value is ignored without panic.
+    assert_eq!(
+        normalize_markdown_mentions(r#"<at id="" user_id='ou_alice'></at>"#, &mentions),
+        "@_user_1"
+    );
+}
