@@ -82,7 +82,7 @@ fn browser_section(scope: AutomationScope) -> String {
     } else {
         out.push_str("Control methods require `browser_use=control`.\n");
     }
-    out.push_str("Recovery & limits: `browser.status()` auto-enables `codex_compat`; if disconnected relay `recommended_actions`/`next_steps`. Codex bridge ~10s/CDP timeout; `browser.async.*` runs concurrently.\n");
+    out.push_str("Recovery: `status()` auto-enables `codex_compat` / returns `recommended_actions`. Codex ~10s per-CDP-command timeout; `browser.async.*` concurrent.\n");
     out
 }
 

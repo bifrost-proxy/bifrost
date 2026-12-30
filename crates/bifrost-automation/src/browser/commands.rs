@@ -200,7 +200,18 @@ impl BrowserService {
             "batch" => {
                 return Box::pin(self.exec_batch(args, scope, config, data_dir, proxy_port)).await;
             }
-            _ => {}
+            "claim_tab" | "tabs" | "open_tab" | "close_tab" | "finalize_tabs" | "state"
+            | "navigate" | "back" | "forward" | "reload" | "activate_tab" | "screenshot"
+            | "extract_content" | "click" | "hover" | "drag" | "type_text" | "select_text"
+            | "set_value" | "select_option" | "upload_file" | "press_key" | "scroll"
+            | "handle_dialog" | "wait_for" | "wait_for_response" | "console" | "downloads"
+            | "cookies" | "storage" | "set_viewport" | "print_pdf" | "history" | "eval" | "cdp" => {
+            }
+            other => {
+                return Err(AutomationError::InvalidArgument(format!(
+                    "unknown browser_use command '{other}'"
+                )));
+            }
         }
 
         let endpoint = Box::pin(self.resolve_endpoint(args, config, data_dir)).await?;
@@ -550,9 +561,9 @@ impl BrowserService {
                     res
                 }
             }
-            other => Err(AutomationError::InvalidArgument(format!(
-                "unknown browser_use command '{other}'"
-            ))),
+            other => {
+                unreachable!("unknown browser_use command '{other}' should be rejected earlier")
+            }
         }
     }
 
