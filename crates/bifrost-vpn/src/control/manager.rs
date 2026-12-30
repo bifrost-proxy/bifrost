@@ -150,6 +150,16 @@ async fn foreground_action(dir: &Path, path: &str, online: bool) -> io::Result<V
                 "status":status, "error":null
             }));
         }
+        "/metrics" => {
+            let diagnostics: Value = serde_json::from_str(&request(dir, Command::Metrics).await?)?;
+            return Ok(json!({
+                "manager_online": online,
+                "foreground": true,
+                "system": false,
+                "running": true,
+                "diagnostics": diagnostics
+            }));
+        }
         "/disconnect" => Command::Disconnect,
         "/reconnect" => Command::Reconnect,
         _ => return Err(invalid("Disconnect the foreground VPN first")),
@@ -209,6 +219,22 @@ impl Manager {
         let dir = &self.root;
         match path {
             "/flows" => return Ok(serde_json::to_value(self.journal.snapshot())?),
+            "/metrics" => {
+                let diagnostics = if self.running.is_some() {
+                    request(dir, Command::Metrics)
+                        .await
+                        .ok()
+                        .and_then(|v| serde_json::from_str::<Value>(&v).ok())
+                } else {
+                    None
+                };
+                return Ok(json!({
+                    "manager_online": true,
+                    "running": self.running.is_some(),
+                    "system": self.system,
+                    "diagnostics": diagnostics
+                }));
+            }
             "/state" => {
                 let status = if self.running.is_some() {
                     request(dir, Command::Status)
@@ -688,7 +714,12 @@ mod tests {
         )
         .unwrap();
         let serve = async {
-            for expected in ["/rules/refresh", "/rules/select/2/1"] {
+            for expected in [
+                "/rules/refresh",
+                "/rules/select/2/1",
+                "/metrics",
+                "/metrics",
+            ] {
                 let (socket, _) = listener.accept().await.unwrap();
                 let svc = hyper::service::service_fn(
                     move |r: Request<hyper::body::Incoming>| async move {
@@ -725,7 +756,18 @@ mod tests {
                 "/rules/select/2/1"
             );
             assert!(manager.action("/rules/invalid", &[]).await.is_err());
+            let metrics = manager.action("/metrics", &[]).await.unwrap();
+            assert_eq!(metrics["running"], true);
+            assert_eq!(metrics["diagnostics"]["path"], "/metrics");
             manager.stop().await;
+            let stopped_metrics = manager.action("/metrics", &[]).await.unwrap();
+            assert_eq!(stopped_metrics["running"], false);
+            assert!(stopped_metrics["diagnostics"].is_null());
+            let fg_metrics = foreground_action(&manager.root, "/metrics", true)
+                .await
+                .unwrap();
+            assert_eq!(fg_metrics["foreground"], true);
+            assert_eq!(fg_metrics["diagnostics"]["path"], "/metrics");
         };
         timeout(Duration::from_secs(5), async {
             tokio::join!(serve, check);

@@ -220,6 +220,8 @@ fn relay(
         last: last.clone(),
     };
     (sender, async move {
+        let _active_udp = exit.plane.enter_udp();
+        meter.attach_plane(exit.plane.clone());
         let (back, mut replies) = mpsc::channel(32);
         let worker = exit.udp_from(Some(src), dst, rx, back, &meter);
         let idle = Duration::from_secs(60);
@@ -340,12 +342,16 @@ async fn forward(
             if count == 0 {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
+            let mut rx_pkts = 0u64;
+            let mut rx_bytes = 0u64;
             for pkt in batch.drain(..) {
                 let packet = pkt.as_slice();
                 if packet.is_empty() {
                     rx_pool.put(pkt);
                     return Err(io::ErrorKind::UnexpectedEof.into());
                 }
+                rx_pkts += 1;
+                rx_bytes += packet.len() as u64;
                 if packet[0] >> 4 == 6 && adapter.is_some_and(|a| a.strict && a.v6.is_none()) {
                     rx_pool.put(pkt);
                     continue;
@@ -381,6 +387,7 @@ async fn forward(
                     rx_pool.put(pkt);
                 }
             }
+            plane.read_tun_batch(rx_pkts, rx_bytes);
             tokio::task::consume_budget().await;
         }
     };
@@ -392,8 +399,10 @@ async fn forward(
         let mut write_batch = Vec::with_capacity(crate::tunnel::tun_io::TUN_BATCH);
         while let Some(chunk) = chunks.next().await {
             write_batch.clear();
+            let mut tx_bytes = 0u64;
             for item in chunk {
                 let packet = item?;
+                tx_bytes += packet.len() as u64;
                 write_batch.push(crate::tunnel::tun_io::pack_with_headroom(
                     tx_pool_ref,
                     &packet,
@@ -405,7 +414,7 @@ async fn forward(
             if !write_batch.is_empty() {
                 let start = Instant::now();
                 let written = dev.write_batch(&mut scratch, &mut write_batch).await?;
-                plane.written_batch(written as u64, start.elapsed());
+                plane.written_batch(written as u64, tx_bytes, start.elapsed());
                 tx_pool_ref.put_batch(&mut write_batch);
             }
         }
@@ -430,6 +439,7 @@ async fn forward(
                         plane.flow_limit.fetch_add(1, Relaxed);
                         continue;
                     }
+                    plane.udp_admitted.fetch_add(1, Relaxed);
                     let meter=flows::Meter::start(src,dst,"UDP",exit.protocol);
                     let reply_tx = if priority { prio_out.clone() } else { bulk_out.clone() };
                     let (tx,worker)=relay(exit.clone(),src,dst,reply_tx,meter);

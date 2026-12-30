@@ -665,7 +665,7 @@ impl Plan {
         let rules=self.routes.iter().enumerate().map(|(i,(_,d))|serde_json::json!({"index":i,"action":format!("{d:?}"),"enabled":!off.contains(&i),"locked":*d==Decision::Reject})).collect::<Vec<_>>();
         drop(off);
         let feeds=self.sources.iter().filter(|s|s["type"]=="remote").map(|s|serde_json::json!({"tag":s["tag"],"update_interval":s["update_interval"],"http_client":s["http_client"]})).collect::<Vec<_>>();
-        serde_json::json!({"feeds":feeds,"rules":rules,"outbounds":self.paths.report(),"refresh":self.updates.status(),"sets":self.sources.len(),"interval_seconds":900})
+        serde_json::json!({"feeds":feeds,"rules":rules,"outbounds":self.paths.report(),"routing_decisions":self.paths.decisions_report(),"routing_summary":self.paths.summary_report(),"refresh":self.updates.status(),"sets":self.sources.len(),"interval_seconds":900})
     }
 }
 pub struct Snapshot(Sets, pub Value);

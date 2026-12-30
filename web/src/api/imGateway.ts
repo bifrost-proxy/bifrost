@@ -41,6 +41,7 @@ export interface ImProviderConfig {
     mode?: ImProviderAgentMode;
     manager_workspace?: string;
     manager_max_concurrency?: number;
+    chat_max_concurrency?: number;
     manager_show_worker_progress_card?: boolean;
     group_reply_in_thread?: boolean;
     runner?: string;

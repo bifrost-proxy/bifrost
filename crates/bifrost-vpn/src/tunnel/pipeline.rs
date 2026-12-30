@@ -202,6 +202,7 @@ pub(super) async fn exchange<L: Link>(
     };
 
     let tun_read_pool = tun_pool.clone();
+    let tun_read_plane = p.plane.clone();
     let tun_reader = async {
         let mut scratch = TunReadScratch::default();
         let mut batch = Vec::with_capacity(super::tun_io::TUN_BATCH);
@@ -215,13 +216,18 @@ pub(super) async fn exchange<L: Link>(
             if n == 0 {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
+            let mut rx_pkts = 0u64;
+            let mut rx_bytes = 0u64;
             for pkt in batch.drain(..) {
+                rx_pkts += 1;
+                rx_bytes += pkt.len() as u64;
                 if is_priority_outbound(&pkt) {
                     prio.push(pkt);
                 } else {
                     bulk.push(pkt);
                 }
             }
+            tun_read_plane.read_tun_batch(rx_pkts, rx_bytes);
             if !prio.is_empty() && tun_prio_tx.send(std::mem::take(&mut prio)).await.is_err() {
                 return Ok(());
             }
@@ -236,9 +242,14 @@ pub(super) async fn exchange<L: Link>(
     let tun_writer = async {
         let mut scratch = TunWriteScratch::default();
         while let Some(mut batch) = tun_out_rx.recv().await {
+            let tx_bytes: u64 = batch
+                .iter()
+                .map(|b| b.len().saturating_sub(HEADROOM) as u64)
+                .sum();
             let start = Instant::now();
             let written = dev.write_batch(&mut scratch, &mut batch).await?;
-            plane.written_batch(written as u64, start.elapsed());
+            plane.written_batch(written as u64, tx_bytes, start.elapsed());
+            plane.protocols.record_bytes("wireguard", 0, tx_bytes);
             tun_write_pool.put_batch(&mut batch);
         }
         Ok::<(), io::Error>(())
@@ -345,6 +356,7 @@ fn process_outbound_batch(
     tx_pool: &BufPool,
     now: Instant,
 ) -> io::Result<()> {
+    let mut tx_bytes = 0u64;
     for bytes in batch {
         let Some(packet) = cfg.parse(bytes, false) else {
             continue;
@@ -357,7 +369,11 @@ fn process_outbound_batch(
         }
         filter.outbound(&packet, now);
         push_encapsulated(tunnel, bytes, enc, tx_pool)?;
+        tx_bytes += bytes.len() as u64;
         meters.packet_at(cfg.ip, packet.flow, bytes.len(), 0, now);
+    }
+    if tx_bytes != 0 {
+        cfg.plane.protocols.record_bytes("wireguard", tx_bytes, 0);
     }
     Ok(())
 }

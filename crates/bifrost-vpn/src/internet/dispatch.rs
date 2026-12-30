@@ -370,14 +370,15 @@ impl Exit {
             .select(dst, network, name, source, protocol)
             .await
             .and_then(|choice| self.path(choice));
-        meter.label(
-            name,
-            match &resolved {
-                Ok(path) if path.path.is_empty() => Some("Direct"),
-                Ok(path) => self.plan.paths.protocol(path),
-                Err(_) => Some("Rejected"),
-            },
-        );
+        let label = match &resolved {
+            Ok(path) if path.path.is_empty() => Some("Direct"),
+            Ok(path) => self.plan.paths.protocol(path),
+            Err(_) => Some("Rejected"),
+        };
+        meter.label(name, label);
+        if let Some(proto) = label {
+            self.plane.protocols.record_connection(proto);
+        }
         resolved
     }
     #[cfg(test)]
@@ -441,7 +442,22 @@ impl Exit {
         } else {
             dst.ip().to_string()
         };
-        let up = timeout(Duration::from_secs(30), self.open_tcp(&path, dst, &host)).await??;
+        let proto = if path.path.is_empty() {
+            "direct"
+        } else {
+            self.plan.paths.protocol(&path).unwrap_or(self.protocol)
+        };
+        let _proto_active = crate::metrics::ProtocolMetrics::enter_active(&self.plane, proto);
+        let up = match timeout(Duration::from_secs(30), self.open_tcp(&path, dst, &host)).await {
+            Ok(res) => res?,
+            Err(elapsed) => {
+                if !path.path.is_empty() {
+                    self.plan.paths.record_connect_failure(&path, true);
+                }
+                self.plane.protocols.record_error(proto);
+                return Err(elapsed.into());
+            }
+        };
         // Meter successful upstream writes and reads, including any replayed prefix.
         let mut up = meter.stream(up);
         tokio::select! {
@@ -449,7 +465,15 @@ impl Exit {
                 up.write_all(&prefix).await?;
                 tokio::io::copy_bidirectional_with_sizes(&mut stream, &mut up, 32768, 32768).await?;
                 Ok(())
-            }=>result,
+            }=>{
+                if !path.path.is_empty() {
+                    self.plan.paths.record_forward_result(&path, result.is_ok());
+                }
+                if result.is_err() {
+                    self.plane.protocols.record_error(proto);
+                }
+                result
+            },
             _=path.interrupted()=>Err(io::ErrorKind::ConnectionAborted.into())
         }
     }
@@ -465,18 +489,53 @@ impl Exit {
         dst: SocketAddr,
         host: &str,
     ) -> io::Result<bifrost_proxy::vpn_egress::Connection> {
+        let start = Instant::now();
         if path.path.is_empty() {
             if synthetic(dst.ip()) {
                 return Err(invalid("Direct path cannot dial a synthetic address"));
             }
-            Ok(Box::new(self.direct_tcp(dst).await?))
+            let res = self.direct_tcp(dst).await;
+            match res {
+                Ok(stream) => {
+                    self.plane
+                        .protocols
+                        .record_connect_latency("direct", start.elapsed());
+                    Ok(Box::new(stream))
+                }
+                Err(err) => {
+                    self.plane.protocols.record_error("direct");
+                    Err(err)
+                }
+            }
         } else {
-            self.plan
-                .paths
-                .client(path)
-                .await?
-                .tcp(host, dst.port())
-                .await
+            let proto = self.plan.paths.protocol(path).unwrap_or(self.protocol);
+            let client = match self.plan.paths.client(path).await {
+                Ok(c) => c,
+                Err(err) => {
+                    self.plan
+                        .paths
+                        .record_connect_failure(path, err.kind() == io::ErrorKind::TimedOut);
+                    self.plane.protocols.record_error(proto);
+                    return Err(err);
+                }
+            };
+            match client.tcp(host, dst.port()).await {
+                Ok(conn) => {
+                    let elapsed = start.elapsed();
+                    self.plan
+                        .paths
+                        .record_connect_success(path, elapsed.as_millis() as u64);
+                    self.plane.protocols.record_connect_latency(proto, elapsed);
+                    Ok(conn)
+                }
+                Err(err) => {
+                    self.plan
+                        .paths
+                        .record_connect_failure(path, err.kind() == io::ErrorKind::TimedOut);
+                    self.plane.protocols.record_error(proto);
+                    Err(err)
+                }
+            }
         }
     }
     #[cfg(test)]
@@ -516,9 +575,26 @@ impl Exit {
             .observe_path(&mut dst, "udp", &name, source, "", meter)
             .await?;
         if !path.path.is_empty() {
-            let gateway = self.plan.paths.client(&path).await?;
+            let proto = self.plan.paths.protocol(&path).unwrap_or(self.protocol);
+            let _proto_active = crate::metrics::ProtocolMetrics::enter_active(&self.plane, proto);
+            let gateway = match self.plan.paths.client(&path).await {
+                Ok(g) => g,
+                Err(err) => {
+                    self.plan
+                        .paths
+                        .record_connect_failure(&path, err.kind() == io::ErrorKind::TimedOut);
+                    self.plane.protocols.record_error(proto);
+                    return Err(err);
+                }
+            };
             return tokio::select! {
-                r=gateway.udp_target(dst,synthetic(dst.ip()).then_some(name.as_str()),rx,tx)=>r,
+                r=gateway.udp_target(dst,synthetic(dst.ip()).then_some(name.as_str()),rx,tx)=>{
+                    self.plan.paths.record_forward_result(&path, r.is_ok());
+                    if r.is_err() {
+                        self.plane.protocols.record_error(proto);
+                    }
+                    r
+                },
                 _=path.interrupted()=>Err(io::ErrorKind::ConnectionAborted.into())
             };
         }

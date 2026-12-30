@@ -5,6 +5,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
     State,
+    Metrics,
     Import {
         name: String,
         content: String,
@@ -117,6 +118,19 @@ async fn manage<F: std::future::Future<Output = io::Result<()>>>(
             .unwrap_or_else(
                 |_| json!({"system":true,"offline":true,"profiles":[],"running":false}),
             ));
+    }
+    if matches!(action, Action::Metrics) {
+        if !enabled {
+            return Ok(serde_json::from_str(
+                &cli::dispatch(dir, "/metrics".into(), vec![], true).await?,
+            )?);
+        }
+        return match system(endpoint).await {
+            Ok((local, _)) => Ok(serde_json::from_str(
+                &cli::send(&local, "/metrics", vec![]).await?,
+            )?),
+            Err(_) => Ok(json!({"system":true,"offline":true,"running":false,"diagnostics":null})),
+        };
     }
 
     // Serialize scope changes and writes across tabs. Never reinterpret a
@@ -310,6 +324,9 @@ mod tests {
         let call = |input| toolbox(tmp.path().to_owned(), input);
         let state = json!({"action":"state"});
         assert_eq!(call(state.clone()).await.unwrap()["profiles"], json!([]));
+        let metrics = call(json!({"action":"metrics"})).await.unwrap();
+        assert_eq!(metrics["running"], false);
+        assert!(metrics["diagnostics"].is_null());
         for bad in [
             json!({"action":"service"}),
             json!({"action":"import","file":"x"}),
@@ -530,8 +547,18 @@ mod service_tests {
             );
             request(json!({"action":"setup"})).await.unwrap();
             assert_eq!(prompts.get(), 1);
+            let sys_metrics = request(json!({"action":"metrics","system":true}))
+                .await
+                .unwrap();
+            assert_eq!(sys_metrics["system"], true);
             fs::remove_file(&endpoint).unwrap();
             assert_eq!(state().await.unwrap()["offline"], true);
+            assert_eq!(
+                request(json!({"action":"metrics","system":true}))
+                    .await
+                    .unwrap()["offline"],
+                true
+            );
             assert!(
                 request(json!({"action":"remove","system":true,"name":"one"}))
                     .await

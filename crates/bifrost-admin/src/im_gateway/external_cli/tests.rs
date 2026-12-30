@@ -7497,3 +7497,117 @@ fn retired_builtin_ids_cannot_be_implicitly_replaced_by_default_insertion() {
         store.save(migrated).unwrap();
     }
 }
+
+#[tokio::test]
+async fn queued_session_reports_queued_only_and_guide_reason() {
+    let _guard = external_cli_env_guard_async().await;
+    let session_key = format!("queued-guide-{}", uuid::Uuid::new_v4());
+    let _cancel_tx = test_mark_worker_session_queued(&session_key);
+    assert!(is_worker_session_active(&session_key));
+    assert!(is_worker_session_queued_only(&session_key));
+
+    let guide = request_managed_session_guide(
+        &session_key,
+        "guide-queued-1".to_string(),
+        "follow up while queued".to_string(),
+    )
+    .await
+    .expect("guide result for queued session");
+    assert!(!guide.accepted);
+    assert_eq!(
+        guide.reason.as_deref(),
+        Some(EXTERNAL_CLI_GUIDE_SESSION_QUEUED_REASON)
+    );
+
+    test_clear_worker_session_queued(&session_key);
+    assert!(!is_worker_session_queued_only(&session_key));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn runtime_worker_queues_when_full_allows_same_session_replacement_and_honors_explicit_timeout(
+) {
+    let temp_dir = tempfile::tempdir().unwrap();
+    // Use an isolated per-test pool so parallel tests never observe drained global permits
+    // or modified global environment variables.
+    let local_pool = ExternalCliConcurrencyPool::new(ExternalCliPoolKind::Chat, 2, 1, 8);
+    // With max_concurrency=2 and reserved=1, 1 GroupInteractive permit fills the non-owner cap.
+    let holder_permit = match local_pool
+        .try_acquire_or_enqueue(ExternalCliQueuePriority::GroupInteractive, None)
+        .unwrap()
+    {
+        super::concurrency_pool::PoolAcquireStart::Acquired(p) => p,
+        super::concurrency_pool::PoolAcquireStart::Queued(_) => {
+            panic!("first group permit must acquire immediately")
+        }
+    };
+
+    let runtime =
+        ExternalCliRuntime::with_test_pool(temp_dir.path().join("runs"), local_pool.clone(), None);
+    let session_a = format!("im:test:group:replace-{}", uuid::Uuid::new_v4());
+    let mut req1 = worker_exec_request(Some(session_a.clone()), "first");
+    set_external_cli_queue_priority(&mut req1, ExternalCliQueuePriority::GroupInteractive);
+
+    let rt1 = runtime.clone();
+    let task1 = tokio::spawn(async move { rt1.run_with_progress(req1, None).await });
+
+    // Wait until task1 is registered in QUEUED_WORKER_SESSIONS.
+    timeout(Duration::from_secs(3), async {
+        while !is_worker_session_queued_only(&session_a) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("task1 should enter queued state");
+
+    // Same-session replacement while task1 is queued must NOT deadlock on WORKER_SESSION_LOCKS!
+    let mut req2 = worker_exec_request(Some(session_a.clone()), "replacement");
+    set_external_cli_queue_priority(&mut req2, ExternalCliQueuePriority::GroupInteractive);
+    let rt2 = runtime.clone();
+    let task2 = tokio::spawn(async move { rt2.run_with_progress(req2, None).await });
+
+    let err1 = timeout(Duration::from_secs(3), task1)
+        .await
+        .expect("task1 cancelled promptly by same-session replacement")
+        .unwrap()
+        .expect_err("task1 must return cancelled error");
+    assert_eq!(err1, EXTERNAL_CLI_CANCELLED_WHILE_QUEUED_ERROR);
+
+    // Explicit timeout override is honored for queued runs.
+    let timeout_runtime = ExternalCliRuntime::with_test_pool(
+        temp_dir.path().join("runs"),
+        local_pool.clone(),
+        Some(Duration::from_secs(1)),
+    );
+    let session_timeout = format!("im:test:group:timeout-{}", uuid::Uuid::new_v4());
+    let mut req_to = worker_exec_request(Some(session_timeout), "will-timeout");
+    set_external_cli_queue_priority(&mut req_to, ExternalCliQueuePriority::GroupInteractive);
+    let err_to = timeout_runtime
+        .run_with_progress(req_to, None)
+        .await
+        .expect_err("explicit 1s queue timeout should error");
+    assert!(
+        err_to.contains("external CLI queue timed out after 1 seconds"),
+        "{err_to}"
+    );
+
+    // Cancel task2 cleanly via request_worker_session_stop while queued.
+    timeout(Duration::from_secs(3), async {
+        while !is_worker_session_queued_only(&session_a) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("task2 queued");
+    assert!(request_worker_session_stop(&session_a).await);
+    let err2 = timeout(Duration::from_secs(3), task2)
+        .await
+        .expect("task2 cancelled cleanly")
+        .unwrap()
+        .expect_err("task2 cancelled error");
+    assert_eq!(err2, EXTERNAL_CLI_CANCELLED_WHILE_QUEUED_ERROR);
+
+    drop(holder_permit);
+    assert_eq!(local_pool.snapshot().active_total, 0);
+    assert_eq!(local_pool.snapshot().queued_len, 0);
+}

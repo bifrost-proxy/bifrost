@@ -295,107 +295,137 @@ async fn handle_busy_guide_command_with_attachments(
             images,
             files,
             None,
+            false,
         )
         .await;
     }
 
+    let mut queued_for_concurrency = false;
     if ctx.default_mode == BusyMessageDefaultMode::ExternalGuide {
-        let guide_id = format!("guide-{}", uuid::Uuid::new_v4());
-        let guide_payload = if images.is_empty() && files.is_empty() {
-            guide_text.to_string()
+        // When the session is still waiting in the global concurrency queue and
+        // has not spawned an active external runner yet, skip live-guide
+        // attachment materialization and queue the follow-up cleanly in FIFO.
+        if !crate::worker_runtime::im_gateway::is_im_gateway_worker_process()
+            && crate::im_gateway::external_cli::is_worker_session_queued_only(session_key)
+        {
+            queued_for_concurrency = true;
+            info!(
+                session_key = %session_key,
+                guide_msg_len = guide_text.len(),
+                "session is queued for a concurrency slot; queueing follow-up message in order"
+            );
         } else {
-            match crate::im_gateway::external_cli::prepare_live_guide_prompt(
+            let guide_id = format!("guide-{}", uuid::Uuid::new_v4());
+            let guide_payload = if images.is_empty() && files.is_empty() {
+                guide_text.to_string()
+            } else {
+                match crate::im_gateway::external_cli::prepare_live_guide_prompt(
+                    session_key,
+                    &guide_id,
+                    guide_text,
+                    &images,
+                    &files,
+                )
+                .await
+                {
+                    Ok(prompt) => prompt,
+                    Err(error) => {
+                        warn!(
+                            session_key = %session_key,
+                            error = %error,
+                            "failed to prepare live guide attachments; falling back to queue"
+                        );
+                        return queue_busy_guide_with_attachments(
+                            guide_text,
+                            session_key,
+                            ctx,
+                            images,
+                            files,
+                            Some(format!("实时引导附件准备失败：{error}")),
+                            false,
+                        )
+                        .await;
+                    }
+                }
+            };
+            match crate::im_gateway::external_cli::request_managed_session_guide(
                 session_key,
-                &guide_id,
-                guide_text,
-                &images,
-                &files,
+                guide_id,
+                guide_payload,
             )
             .await
             {
-                Ok(prompt) => prompt,
+                Ok(result) if result.accepted => {
+                    if let Some(turn_id) = ctx.group_turn_id {
+                        ctx.queue_manager
+                            .track_live_guide_turn(session_key, turn_id.to_string());
+                    }
+                    info!(
+                        session_key = %session_key,
+                        thread_id = ?result.thread_id,
+                        turn_id = ?result.turn_id,
+                        guide_msg_len = guide_text.len(),
+                        "guide message delivered to active external runner session"
+                    );
+                    let reply = "🔀 已发送到当前 Runner session，将按 Runner 的实时引导语义生效";
+                    let updated = ctx
+                        .progress_registry
+                        .update_queue_state(
+                            session_key,
+                            ctx.queue_manager.queue_status(session_key),
+                            false,
+                            Some(format!("已收到引导：{}", truncate_str(guide_text, 48))),
+                        )
+                        .await;
+                    if !updated && !ctx.provider.is_manager_mode() {
+                        send_agent_reply(
+                            ctx.client,
+                            ctx.provider,
+                            ctx.event,
+                            reply,
+                            ctx.message_log_store,
+                        )
+                        .await;
+                    }
+                    return;
+                }
+                Ok(result)
+                    if result.reason.as_deref()
+                        == Some(
+                            crate::im_gateway::external_cli::EXTERNAL_CLI_GUIDE_SESSION_QUEUED_REASON,
+                        ) =>
+                {
+                    queued_for_concurrency = true;
+                    info!(
+                        session_key = %session_key,
+                        guide_msg_len = guide_text.len(),
+                        "session is queued for a concurrency slot; queueing follow-up message in order"
+                    );
+                }
+                Ok(result) => {
+                    warn!(
+                        session_key = %session_key,
+                        reason = ?result.reason,
+                        "active external runner rejected guide; falling back to queue"
+                    );
+                }
                 Err(error) => {
                     warn!(
                         session_key = %session_key,
                         error = %error,
-                        "failed to prepare live guide attachments; falling back to queue"
+                        "active external runner guide request failed"
                     );
-                    return queue_busy_guide_with_attachments(
-                        guide_text,
-                        session_key,
-                        ctx,
-                        images,
-                        files,
-                        Some(format!("实时引导附件准备失败：{error}")),
-                    )
-                    .await;
-                }
-            }
-        };
-        match crate::im_gateway::external_cli::request_managed_session_guide(
-            session_key,
-            guide_id,
-            guide_payload,
-        )
-        .await
-        {
-            Ok(result) if result.accepted => {
-                if let Some(turn_id) = ctx.group_turn_id {
-                    ctx.queue_manager
-                        .track_live_guide_turn(session_key, turn_id.to_string());
-                }
-                info!(
-                    session_key = %session_key,
-                    thread_id = ?result.thread_id,
-                    turn_id = ?result.turn_id,
-                    guide_msg_len = guide_text.len(),
-                    "guide message delivered to active external runner session"
-                );
-                let reply = "🔀 已发送到当前 Runner session，将按 Runner 的实时引导语义生效";
-                let updated = ctx
-                    .progress_registry
-                    .update_queue_state(
-                        session_key,
-                        ctx.queue_manager.queue_status(session_key),
-                        false,
-                        Some(format!("已收到引导：{}", truncate_str(guide_text, 48))),
-                    )
-                    .await;
-                if !updated && !ctx.provider.is_manager_mode() {
+                    release_busy_group_turn(ctx, "external runner guide control failed");
                     send_agent_reply(
                         ctx.client,
                         ctx.provider,
                         ctx.event,
-                        reply,
+                        &format!("❌ 发送实时引导失败：{error}"),
                         ctx.message_log_store,
                     )
                     .await;
+                    return;
                 }
-                return;
-            }
-            Ok(result) => {
-                warn!(
-                    session_key = %session_key,
-                    reason = ?result.reason,
-                    "active external runner rejected guide; falling back to queue"
-                );
-            }
-            Err(error) => {
-                warn!(
-                    session_key = %session_key,
-                    error = %error,
-                    "active external runner guide request failed"
-                );
-                release_busy_group_turn(ctx, "external runner guide control failed");
-                send_agent_reply(
-                    ctx.client,
-                    ctx.provider,
-                    ctx.event,
-                    &format!("❌ 发送实时引导失败：{error}"),
-                    ctx.message_log_store,
-                )
-                .await;
-                return;
             }
         }
     }
@@ -407,6 +437,7 @@ async fn handle_busy_guide_command_with_attachments(
             images,
             files,
             None,
+            queued_for_concurrency,
         )
         .await;
     }
@@ -459,26 +490,35 @@ async fn handle_busy_guide_command_with_attachments(
                 session_key = %session_key,
                 guide_msg_len = guide_text.len(),
                 queue_len = items.len(),
-                "guide command queued because active runner does not support guide injection"
+                queued_for_concurrency,
+                "follow-up message queued for busy/queued external runner session"
             );
             let guide_pending = !ctx.queue_manager.guide_status(session_key).is_empty();
-            let updated = ctx
-                .progress_registry
-                .update_queue_state(
-                    session_key,
-                    items.clone(),
-                    guide_pending,
-                    Some(format!(
+            let (status_line, reply) = if queued_for_concurrency {
+                (
+                    format!("当前任务排队中，后续消息已排队：{}", truncate_str(guide_text, 48)),
+                    format!(
+                        "⏳ 当前任务正在排队等待空闲槽位，你的后续消息已按顺序加入排队（排队 {} 条）",
+                        items.len()
+                    ),
+                )
+            } else {
+                (
+                    format!(
                         "Runner 不支持运行中引导，已排队：{}",
                         truncate_str(guide_text, 48)
-                    )),
+                    ),
+                    format!(
+                        "⚠️ 当前 Runner 不支持运行中引导，已作为排队消息处理（排队 {} 条）",
+                        items.len()
+                    ),
                 )
+            };
+            let updated = ctx
+                .progress_registry
+                .update_queue_state(session_key, items.clone(), guide_pending, Some(status_line))
                 .await;
             if !updated && !ctx.provider.is_manager_mode() {
-                let reply = format!(
-                    "⚠️ 当前 Runner 不支持运行中引导，已作为排队消息处理（排队 {} 条）",
-                    items.len()
-                );
                 send_agent_reply(
                     ctx.client,
                     ctx.provider,
@@ -510,6 +550,7 @@ async fn queue_busy_guide_with_attachments(
     images: Vec<bifrost_agent::ChatImageInput>,
     files: Vec<crate::im_gateway::external_cli::ExternalCliFileInput>,
     preparation_error: Option<String>,
+    queued_for_concurrency: bool,
 ) {
     match ctx.queue_manager.push_queue_with_attachments_and_context(
         session_key,
@@ -528,6 +569,16 @@ async fn queue_busy_guide_with_attachments(
                         truncate_str(guide_text, 48)
                     ),
                     format!("⚠️ {error}，已保留附件并排队（排队 {} 条）", items.len()),
+                ),
+                None if queued_for_concurrency => (
+                    format!(
+                        "当前任务排队中，已保留附件并排队：{}",
+                        truncate_str(guide_text, 48)
+                    ),
+                    format!(
+                        "⏳ 当前任务正在排队等待空闲槽位，已保留附件并按顺序加入排队（排队 {} 条）",
+                        items.len()
+                    ),
                 ),
                 None => (
                     format!(

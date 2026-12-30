@@ -8,6 +8,7 @@ import {
   Select,
   Space,
   Switch,
+  Tag,
   Typography,
 } from "antd";
 import { useI18n } from "../../i18n";
@@ -32,6 +33,18 @@ export default function LiveRules({
     rule: t("vpnClient.ruleChange"),
     selection: t("vpnClient.selectionChange"),
     reconnect: t("vpnClient.reconnect"),
+  };
+  const selectionReason = (code?: string) => {
+    if (!code) return null;
+    const key = `vpnClient.reason_${code}` as Parameters<typeof t>[0];
+    const translated = t(key);
+    return translated === key ? code : translated;
+  };
+  const healthColor = (score: number, status: string) => {
+    if (status === "circuit_open" || status === "poor") return "error";
+    if (status === "half_open" || status === "degraded") return "warning";
+    if (status === "disabled") return "default";
+    return score >= 75 ? "success" : "warning";
   };
   const updating = r.loading || r.pending;
   const toggle = (
@@ -104,13 +117,27 @@ export default function LiveRules({
             justify="space-between"
             gap={6}
           >
-            <Space>
+            <Space wrap size={6}>
               <Typography.Text strong>{o.tag}</Typography.Text>
               <Typography.Text type="secondary">
                 {o.type}
                 {o.detour != null ? " via " + items[o.detour]?.tag : ""}
-                {o.latency_ms != null ? " · " + o.latency_ms + " ms" : ""}
+                {o.quality?.ewma_rtt_ms != null
+                  ? ` · ${o.quality.ewma_rtt_ms.toFixed(1)} ms`
+                  : o.latency_ms != null
+                    ? " · " + o.latency_ms + " ms"
+                    : ""}
               </Typography.Text>
+              {o.quality && o.type !== "selector" && o.type !== "urltest" && (
+                <Tag color={healthColor(o.quality.health_score, o.quality.status)}>
+                  {o.quality.health_score}
+                  {o.quality.circuit_state === "open"
+                    ? ` · ${t("vpnClient.circuit_open")}`
+                    : o.quality.circuit_state === "half_open"
+                      ? ` · ${t("vpnClient.circuit_half_open")}`
+                      : ""}
+                </Tag>
+              )}
             </Space>
             {o.type === "selector" ? (
               <Select
@@ -128,8 +155,11 @@ export default function LiveRules({
                 }))}
               />
             ) : o.type === "urltest" ? (
-              <Space>
-                {items[o.selected!]?.tag}
+              <Space wrap size={4}>
+                <span>{o.selected_tag ?? items[o.selected!]?.tag}</span>
+                {o.selection_reason && (
+                  <Tag color="blue">{selectionReason(o.selection_reason)}</Tag>
+                )}
                 <Button
                   size="small"
                   disabled={busy}

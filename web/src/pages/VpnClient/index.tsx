@@ -22,6 +22,7 @@ import { post } from "../../api/client";
 import { useI18n } from "../../i18n";
 import { isDesktopShell } from "../../runtime";
 import LiveRules from "./LiveRules";
+import PerformanceCenter from "./PerformanceCenter";
 import Settings from "./Settings";
 import {
   isLocal,
@@ -204,7 +205,7 @@ function Manager() {
         : "vpnClient.connecting";
   return (
     <div
-      style={{ width: "100%", maxWidth: 1080, margin: "0 auto" }}
+      style={{ width: "100%", maxWidth: 1240, margin: "0 auto" }}
       data-testid="vpn-client-page"
     >
       <Typography.Title level={4} style={{ marginTop: 0 }}>
@@ -412,6 +413,16 @@ function Manager() {
               )}
             </Space>
           </Col>
+          {(active?.diagnostics || active?.policy) && (
+            <Col xs={24}>
+              <PerformanceCenter
+                diagnostics={active?.diagnostics}
+                policy={active?.policy}
+                busy={busy}
+                submit={submit}
+              />
+            </Col>
+          )}
         </Row>
       )}
     </div>

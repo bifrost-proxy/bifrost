@@ -759,3 +759,40 @@ pub(super) async fn schedule_agent_persists_codex_thread_id_for_next_run() {
         Some("thread-schedule-1")
     );
 }
+
+#[test]
+fn schedule_external_run_request_sets_background_priority_and_preserves_it_with_conversation_ref() {
+    let settings = crate::im_gateway::external_cli::ExternalCliAgentSettings {
+        enabled: true,
+        adapter: "codex".to_string(),
+        ..Default::default()
+    };
+    let conv_ref = crate::im_gateway::types::ScheduleConversationRef {
+        adapter: "codex".to_string(),
+        conversation_id: None,
+        thread_id: Some("thread-sched-1".to_string()),
+        updated_at: 1,
+    };
+    let req = super::super::schedules::external_schedule_run_request(
+        super::super::schedules::ExternalScheduleRunRequestParams {
+            message: "daily check".to_string(),
+            provider_id: Some("feishu-main".to_string()),
+            session_key: Some("feishu-main:ou_owner".to_string()),
+            runner_id: "Codex",
+            settings: &settings,
+            work_dir: None,
+            schedule_id: "sched-1",
+            conversation_ref: Some(&conv_ref),
+        },
+    );
+    assert_eq!(
+        crate::im_gateway::external_cli::external_cli_queue_priority_for_request(&req),
+        crate::im_gateway::external_cli::ExternalCliQueuePriority::Background
+    );
+    assert_eq!(
+        req.params
+            .get("threadId")
+            .and_then(serde_json::Value::as_str),
+        Some("thread-sched-1")
+    );
+}

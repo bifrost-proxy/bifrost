@@ -812,6 +812,17 @@ pub(super) fn apply_provider_patch(provider: &mut ImProviderConfig, patch: &serd
                     agent_config.manager_max_concurrency = Some(clamped);
                 }
             }
+            if let Some(chat_concurrency_value) = agent_config_obj.get("chat_max_concurrency") {
+                if chat_concurrency_value.is_null() {
+                    agent_config.chat_max_concurrency = None;
+                } else if let Some(value) = chat_concurrency_value.as_u64() {
+                    let clamped = (value as usize).clamp(
+                        crate::im_gateway::types::MIN_CHAT_MAX_CONCURRENCY,
+                        crate::im_gateway::types::MAX_CHAT_MAX_CONCURRENCY,
+                    );
+                    agent_config.chat_max_concurrency = Some(clamped);
+                }
+            }
             if let Some(show_card_value) = agent_config_obj.get("manager_show_worker_progress_card")
             {
                 if show_card_value.is_null() {
@@ -1042,6 +1053,12 @@ pub(super) fn normalize_provider_agent_config(provider: &mut ImProviderConfig) {
             crate::im_gateway::types::MAX_MANAGER_MAX_CONCURRENCY,
         ));
     }
+    if let Some(concurrency) = agent_config.chat_max_concurrency {
+        agent_config.chat_max_concurrency = Some(concurrency.clamp(
+            crate::im_gateway::types::MIN_CHAT_MAX_CONCURRENCY,
+            crate::im_gateway::types::MAX_CHAT_MAX_CONCURRENCY,
+        ));
+    }
     agent_config.work_dir = agent_config
         .work_dir
         .as_deref()
@@ -1069,6 +1086,7 @@ pub(super) fn normalize_provider_agent_config(provider: &mut ImProviderConfig) {
     if agent_config.mode.is_none()
         && agent_config.manager_workspace.is_none()
         && agent_config.manager_max_concurrency.is_none()
+        && agent_config.chat_max_concurrency.is_none()
         && agent_config.manager_show_worker_progress_card.is_none()
         && agent_config.group_reply_in_thread.is_none()
         && agent_config.work_dir.is_none()

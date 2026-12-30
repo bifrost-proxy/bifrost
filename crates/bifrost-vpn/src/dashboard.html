@@ -138,6 +138,27 @@
     p {
       margin: 8px 0 0;
     }
+    .pill {
+      display: inline-block;
+      padding: 2px 9px;
+      border-radius: 99px;
+      font-size: 12px;
+      border: 1px solid var(--line);
+      background: var(--paper);
+    }
+    .pill.ok {
+      background: var(--wash);
+      color: var(--accent);
+      border-color: transparent;
+    }
+    .pill.warn {
+      color: light-dark(#9a5b00, #ffd27d);
+      border-color: light-dark(#f0c36d, #6b5220);
+    }
+    .pill.bad {
+      color: light-dark(#b32c30, #ff9999);
+      border-color: light-dark(#e3a0a2, #6f2b2e);
+    }
   </style>
   <main>
     <header>
@@ -173,6 +194,34 @@
           <small data-zh="私网 DNS">Private DNS</small><b id="dns">—</b>
         </div>
       </div>
+    </section>
+    <section id="perf" hidden>
+      <div class="bar">
+        <h2 style="margin: 0" data-zh="性能观测中心">
+          Performance observability
+        </h2>
+        <span id="overload" class="pill">—</span>
+      </div>
+      <div class="stats" style="margin-top: 14px">
+        <div>
+          <small data-zh="TUN 吞吐 (读/写)">TUN RX / TX</small
+          ><b id="tun-rate">—</b>
+        </div>
+        <div>
+          <small data-zh="活跃连接 (TCP/UDP)">Active flows</small
+          ><b id="flows-active">—</b>
+        </div>
+        <div>
+          <small data-zh="丢包与背压">Drops / limit</small><b id="drops">—</b>
+        </div>
+        <div>
+          <small data-zh="TUN 写延迟 (均/峰)">TUN write µs</small
+          ><b id="write-us">—</b>
+        </div>
+      </div>
+      <div id="bottlenecks"></div>
+      <div id="nodes"></div>
+      <div id="decisions"></div>
     </section>
     <section>
       <h2 data-zh="可访问的服务">Authorized services</h2>
@@ -227,6 +276,7 @@
       );
       $("state").className = "";
       $("services").replaceChildren();
+      $("perf").hidden = true;
       for (const id of [
         "ip",
         "tx",
@@ -239,6 +289,69 @@
       ])
         $(id).textContent = "—";
       $("refresh").disabled = $("stop").disabled = true;
+    }
+    function renderPerf(diag) {
+      $("perf").hidden = !diag;
+      if (!diag) return;
+      const lvl = diag.overload?.level || "normal";
+      const ov = $("overload");
+      ov.textContent =
+        lvl === "overloaded"
+          ? t("Overloaded", "严重过载")
+          : lvl === "elevated"
+            ? t("Elevated", "轻度过载")
+            : t("Healthy", "正常");
+      ov.className =
+        "pill " + (lvl === "overloaded" ? "bad" : lvl === "elevated" ? "warn" : "ok");
+      const tun = diag.tun || {};
+      const conn = diag.connections || {};
+      $("tun-rate").textContent =
+        format(tun.rx_bps || 0) + "/s / " + format(tun.tx_bps || 0) + "/s";
+      $("flows-active").textContent =
+        (conn.active_tcp || 0) + " / " + (conn.active_udp || 0);
+      $("drops").textContent =
+        ((tun.tcp_drops || 0) + (tun.udp_drops || 0) + (tun.private_drops || 0)) +
+        " / " +
+        (conn.flow_limit_hits || 0);
+      $("write-us").textContent =
+        (tun.avg_write_us || 0) + " / " + (tun.max_write_us || 0) + " µs";
+      const bn = $("bottlenecks");
+      bn.replaceChildren();
+      for (const b of diag.overload?.bottlenecks || []) {
+        const p = document.createElement("p");
+        p.textContent = "⚠ " + b.code + " (" + b.count + ")";
+        bn.append(p);
+      }
+      const nodes = $("nodes");
+      nodes.replaceChildren();
+      for (const o of diag.routing?.outbounds || []) {
+        const row = document.createElement("div");
+        row.className = "row";
+        const left = document.createElement("strong");
+        left.textContent = o.tag + " (" + o.type + ")";
+        const right = document.createElement("small");
+        const q = o.quality || {};
+        const rtt =
+          q.ewma_rtt_ms != null
+            ? q.ewma_rtt_ms.toFixed(1) + " ms"
+            : o.latency_ms != null
+              ? o.latency_ms + " ms"
+              : "—";
+        const extra = o.selected_tag
+          ? " → " + o.selected_tag + " [" + (o.selection_reason || "default") + "]"
+          : " · " + (q.health_score ?? "—") + "/100 · " + (q.circuit_state || "closed");
+        right.textContent = rtt + extra;
+        row.append(left, right);
+        nodes.append(row);
+      }
+      const decs = $("decisions");
+      decs.replaceChildren();
+      for (const d of (diag.routing?.decisions || []).slice(-5).reverse()) {
+        const p = document.createElement("p");
+        p.textContent =
+          d.group_tag + ": " + d.from_tag + " → " + d.to_tag + " (" + d.reason + ")";
+        decs.append(p);
+      }
     }
     async function poll() {
       try {
@@ -288,6 +401,7 @@
           row.append(label, addr);
           $("services").append(row);
         }
+        renderPerf(data.diagnostics);
         $("refresh").disabled = $("stop").disabled = false;
       } catch {
         off();

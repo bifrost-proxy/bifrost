@@ -331,6 +331,9 @@ pub struct Status {
     resolved: BTreeSet<Ipv4Addr>,
 }
 impl Status {
+    pub(crate) fn plane(&self) -> &std::sync::Arc<flows::Plane> {
+        &self.data_plane
+    }
     pub fn new(p: &Profile, interface: &str) -> Self {
         Self {
             data_plane: p.plane.clone(),

@@ -208,6 +208,7 @@ struct ProviderAddArgs {
     mode: Option<String>,
     manager_workspace: Option<String>,
     manager_max_concurrency: Option<usize>,
+    chat_max_concurrency: Option<usize>,
     show_worker_progress_card: Option<bool>,
     group_reply_in_thread: Option<bool>,
     brand: Option<String>,
@@ -280,6 +281,9 @@ impl ProviderAddArgs {
         if let Some(value) = self.manager_max_concurrency {
             agent_cfg.insert("manager_max_concurrency".to_string(), json!(value));
         }
+        if let Some(value) = self.chat_max_concurrency {
+            agent_cfg.insert("chat_max_concurrency".to_string(), json!(value));
+        }
         if let Some(value) = self.show_worker_progress_card {
             agent_cfg.insert(
                 "manager_show_worker_progress_card".to_string(),
@@ -320,6 +324,7 @@ fn parse_provider_add_args(name: &str, args: &[String]) -> Result<ProviderAddArg
         mode: None,
         manager_workspace: None,
         manager_max_concurrency: None,
+        chat_max_concurrency: None,
         show_worker_progress_card: None,
         group_reply_in_thread: None,
         brand: None,
@@ -419,6 +424,17 @@ fn parse_provider_add_args(name: &str, args: &[String]) -> Result<ProviderAddArg
                         ))
                     })?;
                     parsed.manager_max_concurrency = Some(n);
+                }
+            }
+            "--chat-max-concurrency" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    let n = v.parse::<usize>().map_err(|_| {
+                        bifrost_core::BifrostError::Config(format!(
+                            "invalid --chat-max-concurrency '{v}': expected positive integer"
+                        ))
+                    })?;
+                    parsed.chat_max_concurrency = Some(n);
                 }
             }
             "--show-worker-progress-card" => {
@@ -946,6 +962,17 @@ fn parse_provider_update_args(args: &[String]) -> Result<Value> {
                         ))
                     })?;
                     agent_cfg.insert("manager_max_concurrency".to_string(), json!(n));
+                }
+            }
+            "--chat-max-concurrency" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    let n = v.parse::<usize>().map_err(|_| {
+                        bifrost_core::BifrostError::Config(format!(
+                            "invalid --chat-max-concurrency '{v}': expected positive integer"
+                        ))
+                    })?;
+                    agent_cfg.insert("chat_max_concurrency".to_string(), json!(n));
                 }
             }
             "--show-worker-progress-card" => {

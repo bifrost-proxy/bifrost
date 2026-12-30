@@ -2489,6 +2489,20 @@ pub(super) async fn run_external_cli_agent_chat(
         let approval_handler = non_owner_enforcement
             .as_ref()
             .and_then(|guard| guard.app_server_approval_handler.clone());
+        let queue_priority = resolve_external_cli_queue_priority(
+            &latest_provider_for_auth,
+            &current_event,
+            &input.session_key,
+            input.passive_auto_follow,
+        );
+        crate::im_gateway::external_cli::set_external_cli_queue_priority(
+            &mut request,
+            queue_priority,
+        );
+        crate::im_gateway::external_cli::set_external_cli_chat_max_concurrency(
+            &mut request,
+            latest_provider_for_auth.configured_chat_max_concurrency(),
+        );
         let request_for_progress = request.clone();
         // Keep the runner control loop independently polled while this task
         // handles a default Guide message (or a legacy inbound /g). Awaiting the
@@ -2505,12 +2519,44 @@ pub(super) async fn run_external_cli_agent_chat(
                 .await
         });
         let _run_task_guard = AbortTaskOnDrop(run_task.abort_handle());
+        let mut queue_wait_notice_sent = false;
         let result = loop {
             tokio::select! {
-                result = &mut run_task => break result
-                    .map_err(|error| format!("external runner task failed: {error}"))
-                    .and_then(|result| result),
+                result = &mut run_task => {
+                    let resolved = result
+                        .map_err(|error| format!("external runner task failed: {error}"))
+                        .and_then(|result| result);
+                    break normalize_external_cli_run_outcome(
+                        resolved,
+                        request.session_key.clone(),
+                        &request.adapter,
+                    );
+                }
                 Some(progress_event) = external_progress_rx.recv() => {
+                    if maybe_send_queue_waiting_notice(
+                        &progress_event,
+                        QueueWaitingNoticeParams {
+                            client: ctx.client,
+                            provider: ctx.provider,
+                            event: &current_event,
+                            message_log_store: ctx.message_log_store,
+                            group_context_store: ctx.group_context_store,
+                            session_key: &input.session_key,
+                            runner_id: &effective.runner_id,
+                            adapter: &settings.adapter,
+                            external_thread_id: session.external_thread_id.as_deref(),
+                            work_dir: request.work_dir.as_deref(),
+                            progress_enabled,
+                            already_sent: queue_wait_notice_sent,
+                            passive_auto_follow: input.passive_auto_follow,
+                            is_manager_natural_chat,
+                            delivery_mode,
+                        },
+                    )
+                    .await
+                    {
+                        queue_wait_notice_sent = true;
+                    }
                     if let Some(prompt) =
                         crate::im_gateway::external_cli::parse_user_input_request_event(
                             &progress_event,
@@ -3860,6 +3906,149 @@ pub(super) fn format_runner_model_source(source: &str) -> String {
     }
 }
 
+pub(super) fn resolve_external_cli_queue_priority(
+    provider: &ImProviderConfig,
+    event: &ImEvent,
+    session_key: &str,
+    passive_auto_follow: bool,
+) -> crate::im_gateway::external_cli::ExternalCliQueuePriority {
+    use crate::im_gateway::external_cli::ExternalCliQueuePriority;
+    if passive_auto_follow {
+        return ExternalCliQueuePriority::Background;
+    }
+    if is_feishu_doc_comment_event(event)
+        || crate::im_gateway::group_context::is_feishu_group_event(event)
+    {
+        return ExternalCliQueuePriority::GroupInteractive;
+    }
+    let owner_configured = provider
+        .owner_open_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty());
+    let is_owner = !owner_configured
+        || crate::im_gateway::owner_auth::resolve_caller_role(
+            provider,
+            event.source.user_id.as_deref(),
+        ) == crate::im_gateway::owner_auth::CallerRole::Owner
+        || session_key == manager_primary_session_key(provider, None);
+    if is_owner {
+        ExternalCliQueuePriority::OwnerP2p
+    } else {
+        ExternalCliQueuePriority::GroupInteractive
+    }
+}
+
+pub(super) fn format_queue_waiting_notice(
+    info: &crate::im_gateway::external_cli::ExternalCliQueueWaitingInfo,
+) -> String {
+    if info.ahead == 0 {
+        format!(
+            "⏳ 当前并发槽位已满（{}/{}），正在排队等待空闲槽位，马上轮到你处理。",
+            info.active, info.max_concurrency
+        )
+    } else {
+        format!(
+            "⏳ 当前并发槽位已满（{}/{}），正在排队等待执行（前方还有 {} 个任务），轮到后会自动开始处理。",
+            info.active, info.max_concurrency, info.ahead
+        )
+    }
+}
+
+pub(super) fn normalize_external_cli_run_outcome(
+    resolved: Result<crate::im_gateway::external_cli::ExternalCliRunResult, String>,
+    session_key: Option<String>,
+    adapter: &str,
+) -> Result<crate::im_gateway::external_cli::ExternalCliRunResult, String> {
+    match resolved {
+        Err(error)
+            if error
+                == crate::im_gateway::external_cli::EXTERNAL_CLI_CANCELLED_WHILE_QUEUED_ERROR =>
+        {
+            Ok(
+                crate::im_gateway::external_cli::ExternalCliRunResult::stopped(
+                    session_key,
+                    adapter.to_string(),
+                ),
+            )
+        }
+        other => other,
+    }
+}
+
+pub(super) struct QueueWaitingNoticeParams<'a> {
+    pub(super) client: &'a ImProviderClient,
+    pub(super) provider: &'a ImProviderConfig,
+    pub(super) event: &'a ImEvent,
+    pub(super) message_log_store: &'a Arc<ImMessageLogStore>,
+    pub(super) group_context_store: &'a Arc<ImGroupContextStore>,
+    pub(super) session_key: &'a str,
+    pub(super) runner_id: &'a str,
+    pub(super) adapter: &'a str,
+    pub(super) external_thread_id: Option<&'a str>,
+    pub(super) work_dir: Option<&'a std::path::Path>,
+    pub(super) progress_enabled: bool,
+    pub(super) already_sent: bool,
+    pub(super) passive_auto_follow: bool,
+    pub(super) is_manager_natural_chat: bool,
+    pub(super) delivery_mode: crate::im_gateway::external_cli::ExternalCliDeliveryMode,
+}
+
+pub(super) async fn maybe_send_queue_waiting_notice(
+    progress_event: &crate::im_gateway::external_cli::ExternalCliProgressEvent,
+    params: QueueWaitingNoticeParams<'_>,
+) -> bool {
+    let Some(queue_info) =
+        crate::im_gateway::external_cli::parse_queue_waiting_event(progress_event)
+    else {
+        return false;
+    };
+    if params.progress_enabled
+        || params.already_sent
+        || params.passive_auto_follow
+        || is_feishu_doc_comment_event(params.event)
+        || matches!(
+            params.delivery_mode,
+            crate::im_gateway::external_cli::ExternalCliDeliveryMode::NoIm
+        )
+    {
+        return false;
+    }
+    let notice = format_queue_waiting_notice(&queue_info);
+    let receipt = if params.is_manager_natural_chat {
+        send_manager_natural_reply_with_receipt(
+            params.client,
+            params.provider,
+            params.event,
+            &notice,
+            params.message_log_store,
+            params.work_dir,
+        )
+        .await
+    } else {
+        send_agent_reply_from_work_dir_with_receipt(
+            params.client,
+            params.provider,
+            params.event,
+            &notice,
+            params.message_log_store,
+            params.work_dir,
+        )
+        .await
+    };
+    capture_auto_thread_binding_from_event(
+        params.group_context_store,
+        params.provider,
+        params.event,
+        receipt.thread_id.as_deref(),
+        Some(params.session_key),
+        Some(params.runner_id),
+        Some(params.adapter),
+        params.external_thread_id,
+    );
+    true
+}
+
 pub(super) async fn maybe_stop_external_cli_for_event(event: &ImEvent, active_session_key: &str) {
     let Some(message) = event.message.as_ref() else {
         return;
@@ -3909,5 +4098,339 @@ pub(super) fn session_key_for_event(event: &ImEvent) -> String {
         }
     } else {
         build_session_key(&event.provider_id, event.source.user_id.as_deref())
+    }
+}
+
+#[cfg(test)]
+mod queue_priority_tests {
+    use super::*;
+    use crate::im_gateway::external_cli::{ExternalCliQueuePriority, ExternalCliQueueWaitingInfo};
+
+    fn feishu_provider(owner_open_id: Option<&str>) -> ImProviderConfig {
+        ImProviderConfig {
+            id: "feishu-main".to_string(),
+            provider_type: ImProviderType::Feishu,
+            display_name: "Feishu".to_string(),
+            enabled: true,
+            base_url: None,
+            app_id: Some("app".to_string()),
+            secret_ref: Some("sec".to_string()),
+            owner_open_id: owner_open_id.map(ToString::to_string),
+            owner_auth_enabled: true,
+            non_owner_dm_policy: crate::im_gateway::types::NonOwnerDmPolicy::Deny,
+            event_connection_enabled: true,
+            event_types: Vec::new(),
+            agent_config: None,
+            group_thread_auto_follow: None,
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    fn event(chat_type: &str, user_id: &str, doc: bool) -> ImEvent {
+        ImEvent {
+            event_id: "ev-1".to_string(),
+            provider_id: "feishu-main".to_string(),
+            provider_type: ImProviderType::Feishu,
+            event_type: if doc {
+                "drive.comment.receive".to_string()
+            } else {
+                "message.receive".to_string()
+            },
+            source: crate::im_gateway::types::ImEventSource {
+                chat_id: Some("oc_1".to_string()),
+                chat_type: Some(chat_type.to_string()),
+                user_id: Some(user_id.to_string()),
+                user_name: None,
+                sender_type: Some("user".to_string()),
+                message_id: Some("om_1".to_string()),
+            },
+            message: Some(crate::im_gateway::types::ImEventMessage {
+                text: "hi".to_string(),
+                doc_comment: if doc {
+                    Some(crate::im_gateway::types::ImDocCommentContext {
+                        file_token: "tok".to_string(),
+                        file_type: "docx".to_string(),
+                        comment_id: "c1".to_string(),
+                        reply_id: None,
+                        quote: None,
+                        is_whole: false,
+                        notice_type: None,
+                        is_mentioned: true,
+                        to_open_id: None,
+                    })
+                } else {
+                    None
+                },
+                ..Default::default()
+            }),
+            received_at: 0,
+            raw_digest: None,
+        }
+    }
+
+    #[test]
+    fn resolve_queue_priority_distinguishes_owner_p2p_group_doc_and_background() {
+        let provider = feishu_provider(Some("ou_owner"));
+        assert_eq!(
+            resolve_external_cli_queue_priority(
+                &provider,
+                &event("p2p", "ou_owner", false),
+                "feishu-main:ou_owner",
+                false
+            ),
+            ExternalCliQueuePriority::OwnerP2p
+        );
+        assert_eq!(
+            resolve_external_cli_queue_priority(
+                &provider,
+                &event("p2p", "ou_guest", false),
+                "feishu-main:ou_guest",
+                false
+            ),
+            ExternalCliQueuePriority::GroupInteractive
+        );
+        assert_eq!(
+            resolve_external_cli_queue_priority(
+                &provider,
+                &event("group", "ou_owner", false),
+                "im:feishu-main:group:oc_1",
+                false
+            ),
+            ExternalCliQueuePriority::GroupInteractive
+        );
+        assert_eq!(
+            resolve_external_cli_queue_priority(
+                &provider,
+                &event("p2p", "ou_owner", true),
+                "im:feishu-main:doc:docx:tok:c1",
+                false
+            ),
+            ExternalCliQueuePriority::GroupInteractive
+        );
+        assert_eq!(
+            resolve_external_cli_queue_priority(
+                &provider,
+                &event("group", "ou_owner", false),
+                "im:feishu-main:group:oc_1",
+                true
+            ),
+            ExternalCliQueuePriority::Background
+        );
+        let no_owner_provider = feishu_provider(None);
+        assert_eq!(
+            resolve_external_cli_queue_priority(
+                &no_owner_provider,
+                &event("p2p", "ou_anyone", false),
+                "feishu-main:ou_anyone",
+                false
+            ),
+            ExternalCliQueuePriority::OwnerP2p
+        );
+    }
+
+    #[test]
+    fn format_queue_waiting_notice_handles_zero_and_nonzero_ahead() {
+        let zero = format_queue_waiting_notice(&ExternalCliQueueWaitingInfo {
+            pool: "chat".to_string(),
+            priority: "owner_p2p".to_string(),
+            ahead: 0,
+            position: 1,
+            active: 4,
+            max_concurrency: 4,
+            waited_secs: 6,
+        });
+        assert!(zero.contains("4/4"));
+        assert!(zero.contains("马上轮到你处理"));
+
+        let ahead = format_queue_waiting_notice(&ExternalCliQueueWaitingInfo {
+            pool: "chat".to_string(),
+            priority: "group_interactive".to_string(),
+            ahead: 2,
+            position: 3,
+            active: 4,
+            max_concurrency: 4,
+            waited_secs: 8,
+        });
+        assert!(ahead.contains("前方还有 2 个任务"));
+    }
+
+    #[test]
+    fn normalize_external_cli_run_outcome_converts_queued_cancel_to_stopped() {
+        let stopped = normalize_external_cli_run_outcome(
+            Err(
+                crate::im_gateway::external_cli::EXTERNAL_CLI_CANCELLED_WHILE_QUEUED_ERROR
+                    .to_string(),
+            ),
+            Some("feishu-main:ou_owner".to_string()),
+            "codex",
+        )
+        .expect("cancelled while queued should become stopped");
+        assert_eq!(
+            stopped.status,
+            crate::im_gateway::external_cli::ExternalCliRunStatus::Stopped
+        );
+        assert_eq!(stopped.session_key.as_deref(), Some("feishu-main:ou_owner"));
+
+        let other_err = normalize_external_cli_run_outcome(
+            Err("boom".to_string()),
+            Some("feishu-main:ou_owner".to_string()),
+            "codex",
+        )
+        .expect_err("non-cancel errors must pass through");
+        assert_eq!(other_err, "boom");
+    }
+
+    #[tokio::test]
+    async fn maybe_send_queue_waiting_notice_guards_duplicates_and_modes() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = crate::handlers::im_gateway::ImGatewayService::new(temp.path());
+        let mut provider = feishu_provider(Some("ou_owner"));
+        provider.base_url = Some("http://127.0.0.1:9".to_string());
+        let client =
+            ImProviderClient::Feishu(Arc::clone(service.connection_manager.feishu_provider()));
+        let ev = event("p2p", "ou_owner", false);
+        let queue_event = crate::im_gateway::external_cli::build_queue_waiting_progress_event(
+            crate::im_gateway::external_cli::ExternalCliPoolKind::Chat,
+            ExternalCliQueuePriority::OwnerP2p,
+            1,
+            4,
+            4,
+            6,
+        );
+        let non_queue_event = crate::im_gateway::external_cli::ExternalCliProgressEvent {
+            event_type: crate::im_gateway::external_cli::ExternalCliProgressEventType::Status,
+            content: "running".to_string(),
+            title: None,
+            raw: serde_json::json!({}),
+        };
+
+        // Non-queue event returns false
+        assert!(
+            !maybe_send_queue_waiting_notice(
+                &non_queue_event,
+                QueueWaitingNoticeParams {
+                    client: &client,
+                    provider: &provider,
+                    event: &ev,
+                    message_log_store: &service.message_log_store,
+                    group_context_store: &service.group_context_store,
+                    session_key: "feishu-main:ou_owner",
+                    runner_id: "Codex",
+                    adapter: "codex",
+                    external_thread_id: None,
+                    work_dir: None,
+                    progress_enabled: false,
+                    already_sent: false,
+                    passive_auto_follow: false,
+                    is_manager_natural_chat: true,
+                    delivery_mode:
+                        crate::im_gateway::external_cli::ExternalCliDeliveryMode::ProgressCard,
+                },
+            )
+            .await
+        );
+
+        // Suppressed when progress_enabled, already_sent, passive_auto_follow, or NoIm
+        for (progress_enabled, already_sent, passive_auto_follow, delivery_mode) in [
+            (
+                true,
+                false,
+                false,
+                crate::im_gateway::external_cli::ExternalCliDeliveryMode::ProgressCard,
+            ),
+            (
+                false,
+                true,
+                false,
+                crate::im_gateway::external_cli::ExternalCliDeliveryMode::ProgressCard,
+            ),
+            (
+                false,
+                false,
+                true,
+                crate::im_gateway::external_cli::ExternalCliDeliveryMode::ProgressCard,
+            ),
+            (
+                false,
+                false,
+                false,
+                crate::im_gateway::external_cli::ExternalCliDeliveryMode::NoIm,
+            ),
+        ] {
+            assert!(
+                !maybe_send_queue_waiting_notice(
+                    &queue_event,
+                    QueueWaitingNoticeParams {
+                        client: &client,
+                        provider: &provider,
+                        event: &ev,
+                        message_log_store: &service.message_log_store,
+                        group_context_store: &service.group_context_store,
+                        session_key: "feishu-main:ou_owner",
+                        runner_id: "Codex",
+                        adapter: "codex",
+                        external_thread_id: None,
+                        work_dir: None,
+                        progress_enabled,
+                        already_sent,
+                        passive_auto_follow,
+                        is_manager_natural_chat: true,
+                        delivery_mode,
+                    },
+                )
+                .await
+            );
+        }
+
+        // Sends in manager natural chat mode and in non-manager direct mode
+        assert!(
+            maybe_send_queue_waiting_notice(
+                &queue_event,
+                QueueWaitingNoticeParams {
+                    client: &client,
+                    provider: &provider,
+                    event: &ev,
+                    message_log_store: &service.message_log_store,
+                    group_context_store: &service.group_context_store,
+                    session_key: "feishu-main:ou_owner",
+                    runner_id: "Codex",
+                    adapter: "codex",
+                    external_thread_id: None,
+                    work_dir: None,
+                    progress_enabled: false,
+                    already_sent: false,
+                    passive_auto_follow: false,
+                    is_manager_natural_chat: true,
+                    delivery_mode:
+                        crate::im_gateway::external_cli::ExternalCliDeliveryMode::FinalReply,
+                },
+            )
+            .await
+        );
+        assert!(
+            maybe_send_queue_waiting_notice(
+                &queue_event,
+                QueueWaitingNoticeParams {
+                    client: &client,
+                    provider: &provider,
+                    event: &ev,
+                    message_log_store: &service.message_log_store,
+                    group_context_store: &service.group_context_store,
+                    session_key: "feishu-main:ou_owner",
+                    runner_id: "Codex",
+                    adapter: "codex",
+                    external_thread_id: None,
+                    work_dir: None,
+                    progress_enabled: false,
+                    already_sent: false,
+                    passive_auto_follow: false,
+                    is_manager_natural_chat: false,
+                    delivery_mode:
+                        crate::im_gateway::external_cli::ExternalCliDeliveryMode::FinalReply,
+                },
+            )
+            .await
+        );
     }
 }

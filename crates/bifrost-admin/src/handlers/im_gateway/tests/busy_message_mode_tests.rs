@@ -1389,3 +1389,93 @@ async fn busy_thread_bare_mention_sends_non_empty_guide_and_empty_guide_is_guard
     assert!(delivered
         .contains(crate::im_gateway::group_context::FEISHU_THREAD_BARE_MENTION_INSTRUCTION));
 }
+
+#[tokio::test]
+async fn queued_external_session_enqueues_consecutive_text_and_image_messages_cleanly() {
+    let _external_cli_guard = crate::im_gateway::external_cli::external_cli_test_env_lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let _data_dir_guard = EnvGuard::set_data_dir(temp.path());
+    let _worker_env = EnvVarGuard::remove("BIFROST_IM_GATEWAY_WORKER");
+    let service = crate::handlers::im_gateway::ImGatewayService::new(temp.path());
+    let mut provider = test_provider();
+    provider.agent_config = Some(crate::im_gateway::types::ImProviderAgentConfig {
+        mode: Some(crate::im_gateway::types::ImProviderAgentMode::Direct),
+        ..Default::default()
+    });
+    let client = ImProviderClient::Feishu(Arc::clone(service.connection_manager.feishu_provider()));
+    let agent_config = service.agent_config_store.load();
+    let session_key =
+        crate::im_gateway::group_context::build_group_session_key(&provider.id, "queued-followup");
+
+    let _cancel_tx = crate::im_gateway::external_cli::test_mark_worker_session_queued(&session_key);
+    assert!(crate::im_gateway::external_cli::is_worker_session_queued_only(&session_key));
+
+    let text_event = busy_group_event("queued-followup-text", "先帮我看下这个日志", 20);
+    handle_busy_default_message(
+        "先帮我看下这个日志",
+        &session_key,
+        &BusyMessageContext {
+            queue_manager: &service.queue_manager,
+            client: &client,
+            provider: &provider,
+            event: &text_event,
+            message_log_store: &service.message_log_store,
+            agent_session_manager: &service.agent_session_manager,
+            progress_registry: &service.progress_registry,
+            external_cli_config_store: &service.external_cli_config_store,
+            agent_config: &agent_config,
+            group_context_store: &service.group_context_store,
+            group_turn_id: None,
+            default_mode: BusyMessageDefaultMode::ExternalGuide,
+            status_context: Default::default(),
+            default_work_dir: None,
+        },
+    )
+    .await;
+
+    let img_event = busy_group_image_event(
+        "queued-followup-img",
+        "补一张报错截图",
+        21,
+        "cXVldWVkLWltZy1ieXRlcw==",
+    );
+    handle_busy_default_message(
+        "补一张报错截图",
+        &session_key,
+        &BusyMessageContext {
+            queue_manager: &service.queue_manager,
+            client: &client,
+            provider: &provider,
+            event: &img_event,
+            message_log_store: &service.message_log_store,
+            agent_session_manager: &service.agent_session_manager,
+            progress_registry: &service.progress_registry,
+            external_cli_config_store: &service.external_cli_config_store,
+            agent_config: &agent_config,
+            group_context_store: &service.group_context_store,
+            group_turn_id: None,
+            default_mode: BusyMessageDefaultMode::ExternalGuide,
+            status_context: Default::default(),
+            default_work_dir: None,
+        },
+    )
+    .await;
+
+    crate::im_gateway::external_cli::test_clear_worker_session_queued(&session_key);
+
+    let first = service
+        .queue_manager
+        .pop_queue_item(&session_key)
+        .expect("first follow-up queued");
+    assert_eq!(first.message, "先帮我看下这个日志");
+    assert!(first.images.is_empty());
+
+    let second = service
+        .queue_manager
+        .pop_queue_item(&session_key)
+        .expect("second follow-up with image queued");
+    assert_eq!(second.message, "补一张报错截图");
+    assert_eq!(second.images.len(), 1);
+    assert_eq!(second.images[0].data, "cXVldWVkLWltZy1ieXRlcw==");
+    assert!(service.queue_manager.queue_status(&session_key).is_empty());
+}

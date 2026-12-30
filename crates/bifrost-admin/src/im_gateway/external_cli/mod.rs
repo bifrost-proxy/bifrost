@@ -18,6 +18,20 @@ use tokio::time::{sleep, timeout};
 use bifrost_agent::{PlanStep, PlanStepStatus};
 use bifrost_core::EXTERNAL_CLI_WORKER_ENV;
 
+mod concurrency_pool;
+pub use concurrency_pool::{
+    build_queue_waiting_progress_event, external_cli_chat_max_concurrency_hint,
+    external_cli_pool_for_session, external_cli_pool_kind_for_session,
+    external_cli_queue_priority_for_request, infer_queue_priority_from_session_key,
+    parse_queue_waiting_event, set_external_cli_chat_max_concurrency,
+    set_external_cli_queue_priority, sync_provider_chat_max_concurrency,
+    ExternalCliConcurrencyPool, ExternalCliPoolKind, ExternalCliPoolPermit,
+    ExternalCliPoolSnapshot, ExternalCliQueuePriority, ExternalCliQueueWaitingInfo,
+    DEFAULT_EXTERNAL_CLI_MAX_QUEUE_SIZE, DEFAULT_EXTERNAL_CLI_OWNER_RESERVED_SLOTS,
+    DEFAULT_EXTERNAL_CLI_QUEUE_NOTICE_DELAY_SECS, EXTERNAL_CLI_CANCELLED_WHILE_QUEUED_ERROR,
+    EXTERNAL_CLI_GUIDE_SESSION_QUEUED_REASON,
+};
+
 mod local_sessions;
 #[cfg(test)]
 pub(crate) use local_sessions::local_session_test_env_lock;
@@ -107,7 +121,6 @@ const EXTERNAL_CLI_WORKER_HEARTBEAT_TIMEOUT_SECS: u64 = 45;
 // long-running agent block every unrelated IM conversation.
 const DEFAULT_EXTERNAL_CLI_MAX_CONCURRENCY: usize = 4;
 const DEFAULT_EXTERNAL_CLI_WORKER_MAX_CONCURRENCY: usize = 16;
-const DEFAULT_EXTERNAL_CLI_QUEUE_TIMEOUT_SECS: u64 = 30;
 pub const EXTERNAL_CLI_PROGRESS_CHANNEL_CAPACITY: usize = 256;
 const CODEX_WEEKLY_WINDOW_MINUTES: u64 = 7 * 24 * 60;
 #[cfg(unix)]
@@ -126,15 +139,7 @@ static EXTERNAL_CLI_TEST_ENV_LOCK: once_cell::sync::Lazy<tokio::sync::Mutex<()>>
 static QUEUED_WORKER_SESSIONS: once_cell::sync::Lazy<
     dashmap::DashMap<String, QueuedExternalCliWorkerControl>,
 > = once_cell::sync::Lazy::new(dashmap::DashMap::new);
-static EXTERNAL_CLI_RUN_SEMAPHORE: once_cell::sync::Lazy<tokio::sync::Semaphore> =
-    once_cell::sync::Lazy::new(|| tokio::sync::Semaphore::new(external_cli_max_concurrency()));
-// Background Agent Manager workers (`mgr-worker:*`) use a dedicated concurrency
-// pool so parallel workers never starve interactive Manager/Direct chat turns
-// and align with per-provider `manager_max_concurrency` (up to 16 by default).
-static EXTERNAL_CLI_WORKER_RUN_SEMAPHORE: once_cell::sync::Lazy<tokio::sync::Semaphore> =
-    once_cell::sync::Lazy::new(|| {
-        tokio::sync::Semaphore::new(external_cli_worker_max_concurrency())
-    });
+
 static ACTIVE_WORKERS: once_cell::sync::Lazy<
     dashmap::DashMap<u32, mpsc::UnboundedSender<oneshot::Sender<()>>>,
 > = once_cell::sync::Lazy::new(dashmap::DashMap::new);
@@ -434,6 +439,13 @@ async fn stop_worker_sessions(keys: HashSet<String>) -> usize {
 /// runtime is torn down. This registry includes sessionless direct API runs,
 /// which are intentionally absent from `ACTIVE_WORKER_SESSIONS`.
 pub async fn shutdown_all_active_runs() {
+    let queued_entries = QUEUED_WORKER_SESSIONS
+        .iter()
+        .map(|entry| entry.value().cancel_tx.clone())
+        .collect::<Vec<_>>();
+    for cancel_tx in queued_entries {
+        let _ = cancel_tx.send(true);
+    }
     let workers = ACTIVE_WORKERS
         .iter()
         .map(|entry| (*entry.key(), entry.value().clone()))
@@ -477,6 +489,16 @@ pub fn is_worker_session_active(session_key: &str) -> bool {
         return false;
     }
     ACTIVE_WORKER_SESSIONS.contains_key(key) || QUEUED_WORKER_SESSIONS.contains_key(key)
+}
+
+/// Returns true when `session_key` is currently waiting in the concurrency queue
+/// and has not yet spawned an active external runner process.
+pub fn is_worker_session_queued_only(session_key: &str) -> bool {
+    let key = session_key.trim();
+    if key.is_empty() {
+        return false;
+    }
+    QUEUED_WORKER_SESSIONS.contains_key(key) && !ACTIVE_WORKER_SESSIONS.contains_key(key)
 }
 
 #[cfg(test)]
@@ -560,10 +582,23 @@ pub async fn request_worker_session_guide(
     if message.trim().is_empty() {
         return Err("guide message cannot be empty".to_string());
     }
-    let handle = ACTIVE_WORKER_SESSIONS
+    let Some(handle) = ACTIVE_WORKER_SESSIONS
         .get(session_key)
         .map(|entry| entry.clone())
-        .ok_or_else(|| format!("no active external runner for session '{session_key}'"))?;
+    else {
+        if QUEUED_WORKER_SESSIONS.contains_key(session_key) {
+            return Ok(ExternalCliGuideResult {
+                guide_id,
+                accepted: false,
+                thread_id: None,
+                turn_id: None,
+                reason: Some(EXTERNAL_CLI_GUIDE_SESSION_QUEUED_REASON.to_string()),
+            });
+        }
+        return Err(format!(
+            "no active external runner for session '{session_key}'"
+        ));
+    };
     let (ack_tx, ack_rx) = oneshot::channel();
     handle
         .guide_tx
@@ -1782,7 +1817,7 @@ pub struct ExternalCliRunResult {
 }
 
 impl ExternalCliRunResult {
-    fn stopped(session_key: Option<String>, adapter: String) -> Self {
+    pub(crate) fn stopped(session_key: Option<String>, adapter: String) -> Self {
         let now = now_ms();
         Self {
             run_id: format!("stopped-{now}"),
@@ -2074,9 +2109,23 @@ async fn run_command_output_with_timeout(
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ExternalCliRuntime {
     runs_root: PathBuf,
+    #[cfg(test)]
+    test_pool_override: Option<std::sync::Arc<ExternalCliConcurrencyPool>>,
+    #[cfg(test)]
+    test_queue_timeout_override: Option<Option<Duration>>,
+    #[cfg(test)]
+    test_force_worker_process: bool,
+}
+
+impl std::fmt::Debug for ExternalCliRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExternalCliRuntime")
+            .field("runs_root", &self.runs_root)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2422,6 +2471,26 @@ impl ExternalCliRuntime {
     pub fn new(runs_root: impl Into<PathBuf>) -> Self {
         Self {
             runs_root: runs_root.into(),
+            #[cfg(test)]
+            test_pool_override: None,
+            #[cfg(test)]
+            test_queue_timeout_override: None,
+            #[cfg(test)]
+            test_force_worker_process: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_pool(
+        runs_root: impl Into<PathBuf>,
+        pool: std::sync::Arc<ExternalCliConcurrencyPool>,
+        queue_timeout: Option<Duration>,
+    ) -> Self {
+        Self {
+            runs_root: runs_root.into(),
+            test_pool_override: Some(pool),
+            test_queue_timeout_override: Some(queue_timeout),
+            test_force_worker_process: true,
         }
     }
 
@@ -2540,7 +2609,11 @@ impl ExternalCliRuntime {
         registry_id: Option<&str>,
         approval_handler: Option<AppServerApprovalHandler>,
     ) -> Result<ExternalCliRunResult, String> {
-        if should_run_external_cli_in_current_process() {
+        #[cfg(test)]
+        let force_worker_process = self.test_force_worker_process;
+        #[cfg(not(test))]
+        let force_worker_process = false;
+        if !force_worker_process && should_run_external_cli_in_current_process() {
             if let Some(registry_id) = registry_id {
                 crate::worker_runtime::mark_worker_job_running(registry_id);
             }
@@ -2560,21 +2633,11 @@ impl ExternalCliRuntime {
                     .to_string(),
             );
         }
+        concurrency_pool::apply_request_pool_concurrency_hint(&request);
         let session_lock_index = request
             .session_key
             .as_deref()
             .map(worker_session_lock_index);
-        let session_lock_guard = match session_lock_index {
-            Some(index) => Some(WORKER_SESSION_LOCKS[index].lock().await),
-            None => None,
-        };
-        // Preserve the historical same-session replacement behavior: stop the
-        // prior worker before waiting for the global concurrency slot, otherwise
-        // a concurrency=1 replacement can queue behind the very run it must stop.
-        if let Some(session_key) = request.session_key.as_deref() {
-            let _ = request_worker_session_stop(session_key).await;
-        }
-        let queue_timeout_secs = external_cli_queue_timeout_secs();
         let queue_id = uuid::Uuid::new_v4().to_string();
         let control_key = request
             .session_key
@@ -2585,42 +2648,76 @@ impl ExternalCliRuntime {
             session_key: control_key.clone(),
             queue_id: queue_id.clone(),
         };
-        if let Some(session_key) = control_key.as_deref() {
-            QUEUED_WORKER_SESSIONS.insert(
-                session_key.to_string(),
-                QueuedExternalCliWorkerControl {
-                    queue_id,
-                    cancel_tx: queue_cancel_tx,
-                },
-            );
-        }
-        let semaphore =
-            external_cli_semaphore_for_session(request.session_key.as_deref().unwrap_or_default());
-        let acquire = semaphore.acquire();
-        tokio::pin!(acquire);
-        let queue_timeout = tokio::time::sleep(Duration::from_secs(queue_timeout_secs));
-        tokio::pin!(queue_timeout);
-        let _run_permit = tokio::select! {
-            result = &mut acquire => result
-                .map_err(|_| "external CLI concurrency semaphore is closed".to_string())?,
-            _ = &mut queue_timeout => {
-                return Err(format!(
-                    "external CLI queue timed out after {queue_timeout_secs} seconds"
-                ));
+        #[cfg(test)]
+        let pool_override = self.test_pool_override.clone();
+        #[cfg(test)]
+        let pool = pool_override.as_ref().unwrap_or_else(|| {
+            external_cli_pool_for_session(request.session_key.as_deref().unwrap_or_default())
+        });
+        #[cfg(not(test))]
+        let pool =
+            external_cli_pool_for_session(request.session_key.as_deref().unwrap_or_default());
+        let priority = external_cli_queue_priority_for_request(&request);
+        let acquire_start = {
+            let _session_lock_guard = match session_lock_index {
+                Some(index) => Some(WORKER_SESSION_LOCKS[index].lock().await),
+                None => None,
+            };
+            // Preserve the historical same-session replacement behavior: stop the
+            // prior worker (active or queued) before waiting for the concurrency
+            // slot, otherwise a concurrency=1 replacement can queue behind the
+            // very run it must stop. Release the striped lock immediately after
+            // registering so queued turns never block unrelated sessions or
+            // subsequent same-session replacements.
+            if let Some(session_key) = request.session_key.as_deref() {
+                let _ = request_worker_session_stop(session_key).await;
             }
-            changed = queue_cancel_rx.changed() => {
-                if changed.is_ok() && *queue_cancel_rx.borrow() {
-                    return Err("external CLI run cancelled while queued".to_string());
-                }
-                return Err("external CLI queue cancellation channel closed".to_string());
+            if let Some(session_key) = control_key.as_deref() {
+                QUEUED_WORKER_SESSIONS.insert(
+                    session_key.to_string(),
+                    QueuedExternalCliWorkerControl {
+                        queue_id,
+                        cancel_tx: queue_cancel_tx,
+                    },
+                );
+            }
+            pool.try_acquire_or_enqueue(priority, control_key.clone())?
+        };
+        let _run_permit = match acquire_start {
+            concurrency_pool::PoolAcquireStart::Acquired(permit) => permit,
+            concurrency_pool::PoolAcquireStart::Queued(ticket) => {
+                ticket
+                    .wait(
+                        &mut queue_cancel_rx,
+                        {
+                            #[cfg(test)]
+                            {
+                                self.test_queue_timeout_override
+                                    .unwrap_or_else(concurrency_pool::external_cli_queue_timeout)
+                            }
+                            #[cfg(not(test))]
+                            {
+                                concurrency_pool::external_cli_queue_timeout()
+                            }
+                        },
+                        concurrency_pool::external_cli_queue_notice_delay(),
+                        progress_tx.as_ref(),
+                    )
+                    .await?
             }
         };
-        drop(queue_guard);
+        let session_lock_guard = match session_lock_index {
+            Some(index) => Some(WORKER_SESSION_LOCKS[index].lock().await),
+            None => None,
+        };
+        if *queue_cancel_rx.borrow() {
+            return Err(EXTERNAL_CLI_CANCELLED_WHILE_QUEUED_ERROR.to_string());
+        }
         if let Some(registry_id) = registry_id {
             crate::worker_runtime::mark_worker_job_running(registry_id);
         }
         let worker_client = ExternalCliWorkerClient::current_exe()?;
-        let worker = worker_client
+        let mut worker = worker_client
             .spawn(self.runs_root.clone(), request.clone())
             .await?;
         let worker_pid = worker.child_id();
@@ -2651,8 +2748,15 @@ impl ExternalCliRuntime {
             session_key: control_key,
             stop_tx: stop_tx.clone(),
         });
+        drop(queue_guard);
+        if *queue_cancel_rx.borrow() {
+            let _ = worker.request_stop().await;
+            if let Some(pid) = worker_pid {
+                let _ = terminate_process(pid);
+            }
+            return Err(EXTERNAL_CLI_CANCELLED_WHILE_QUEUED_ERROR.to_string());
+        }
         drop(session_lock_guard);
-        let mut worker = worker;
         let mut stop_rx = stop_rx;
         let mut guide_rx = guide_rx;
         let mut model_rx = model_rx;
@@ -6465,43 +6569,6 @@ fn remove_active_session_if_owned(session_key: &str, run_id: &str) -> bool {
     ACTIVE_SESSIONS
         .remove_if(session_key, |_, owner| owner == run_id)
         .is_some()
-}
-
-fn external_cli_max_concurrency() -> usize {
-    std::env::var("BIFROST_EXTERNAL_CLI_MAX_CONCURRENCY")
-        .ok()
-        .and_then(|value| value.trim().parse::<usize>().ok())
-        .filter(|value| *value > 0)
-        .map(|value| value.min(16))
-        .unwrap_or(DEFAULT_EXTERNAL_CLI_MAX_CONCURRENCY)
-}
-
-fn external_cli_worker_max_concurrency() -> usize {
-    std::env::var("BIFROST_EXTERNAL_CLI_WORKER_MAX_CONCURRENCY")
-        .ok()
-        .and_then(|value| value.trim().parse::<usize>().ok())
-        .filter(|value| *value > 0)
-        .map(|value| value.min(32))
-        .unwrap_or(DEFAULT_EXTERNAL_CLI_WORKER_MAX_CONCURRENCY)
-}
-
-pub(crate) fn external_cli_semaphore_for_session(
-    session_key: &str,
-) -> &'static tokio::sync::Semaphore {
-    if session_key.starts_with("mgr-worker:") {
-        &EXTERNAL_CLI_WORKER_RUN_SEMAPHORE
-    } else {
-        &EXTERNAL_CLI_RUN_SEMAPHORE
-    }
-}
-
-fn external_cli_queue_timeout_secs() -> u64 {
-    std::env::var("BIFROST_EXTERNAL_CLI_QUEUE_TIMEOUT_SECS")
-        .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .filter(|value| *value > 0)
-        .map(|value| value.min(600))
-        .unwrap_or(DEFAULT_EXTERNAL_CLI_QUEUE_TIMEOUT_SECS)
 }
 
 fn compact_external_cli_worker_progress(
