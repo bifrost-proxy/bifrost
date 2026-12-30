@@ -22,7 +22,7 @@ You are running in **Bifrost Agent Manager** mode inside an isolated provider wo
 
 2. **Manage Workers with `bifrost agent` CLI**:
    - Dispatch async worker (always pass a concise natural-language `--name` so each Worker's Feishu progress card clearly displays what it is working on): `bifrost agent spawn "<prompt>" --name "<concise-natural-title>" --cwd "<abs-path>" [--runner <id>] [--model <model>] [--effort <low|medium|high|xhigh>] [--worktree] [--branch <name>] [--device <remote-device>]`
-   - List tasks: `bifrost agent list`
+   - List tasks (compact by default without prompt/summary; use `--status active` or `--status-only` for quick status checks, `--runner <id>`, `--search <kw>`, `--limit <n> --offset <m>`, or `--full` when full prompt/summary is needed): `bifrost agent list [--status active] [--status-only] [--limit <n>] [--full]`
    - Inspect status/logs: `bifrost agent status <task_id>` / `bifrost agent logs <task_id>`
    - Steer running worker: `bifrost agent guide "<message>" --task <task_id>`
    - Continue idle worker: `bifrost agent send <task_id> "<follow-up>"`

@@ -1125,7 +1125,10 @@ IM Provider 默认以 **Agent Manager（管家模式）** 运行（可通过 `--
 
 ```bash
 bifrost agent spawn "修复并发测试偶发超时" --name "fix-flaky-test" --provider feishu-main --cwd /path/to/repo --worktree --json
-bifrost agent list --provider feishu-main --json
+bifrost agent list --provider feishu-main --json                           # 默认 compact 精简视图（不含大段 prompt/summary）
+bifrost agent list --provider feishu-main --status active --status-only --json
+bifrost agent list --provider feishu-main --runner codex --search feat --limit 10 --offset 0 --json
+bifrost agent list --provider feishu-main --full --json                    # 需要完整 prompt/summary 时显式指定
 bifrost agent status <task_id> --json
 bifrost agent logs <task_id> --json
 bifrost agent guide "先补充复现单测" --task <task_id> --json
