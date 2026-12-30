@@ -62,6 +62,10 @@ pub(super) async fn dispatch(
         }
     }
 
+    let system = dir == startup::root().join("vpn");
+    if !system && foreground_active(dir)? {
+        return Ok(foreground_action(dir, &path, false).await?.to_string());
+    }
     if embedded && matches!(path.as_str(), "/connect" | "/switch") {
         let local = toolbox::launch(dir.to_owned(), lock).await?;
         return send(&local, &path, data).await;
@@ -78,9 +82,9 @@ pub(super) async fn dispatch(
         selected: read_selection(dir)?,
         running: None,
         failure: None,
-        system: dir == startup::root().join("vpn"),
+        system,
     };
-    let mut result = offline.action(&path, &data).await?;
+    let mut result = offline.apply(&path, &data).await?;
     if path == "/state" {
         result["manager_online"] = json!(false);
     }

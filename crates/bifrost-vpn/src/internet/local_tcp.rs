@@ -5,13 +5,26 @@ use std::sync::atomic::Ordering::Relaxed;
 
 type Packets = mpsc::Sender<Vec<u8>>;
 const MAX_STREAMS: usize = 1024;
-#[derive(Default)]
 pub(super) struct Pool {
+    mtu: u16,
     entries: HashMap<(SocketAddr, SocketAddr), Packets>,
     tasks: JoinSet<()>,
 }
 
+impl Default for Pool {
+    fn default() -> Self {
+        Self::new(MTU)
+    }
+}
+
 impl Pool {
+    pub(super) fn new(mtu: u16) -> Self {
+        Self {
+            mtu,
+            entries: HashMap::new(),
+            tasks: JoinSet::new(),
+        }
+    }
     pub(super) fn forward(
         &mut self,
         key: (SocketAddr, SocketAddr),
@@ -48,9 +61,10 @@ impl Pool {
         let meter = flows::Meter::start(src, dst, "TCP", exit.protocol);
         let exit = exit.clone();
         let output = output.clone();
+        let mtu = self.mtu;
         self.tasks.spawn(async move {
-            let r = bifrost_proxy::vpn_egress::client_flow(rx, output, MTU, |io| {
-                exit.tcp(io, dst, &meter)
+            let r = bifrost_proxy::vpn_egress::client_flow(rx, output, mtu, |io| {
+                exit.tcp_from(Some(src), io, dst, &meter)
             })
             .await;
             if r.is_err() {

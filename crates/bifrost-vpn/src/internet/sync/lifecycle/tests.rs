@@ -74,7 +74,7 @@ async fn profile_sync_real_wireguard_trial_and_recovery() {
     let opts = options();
     tokio::select! {
         _=gateway_with_sync(sock,&visible,false,lookup)=>panic!(),
-        r=st.run(config,rt,dir,&opts,&dev,"fixture")=>panic!("{r:?}"),
+        r=st.run(config,rt,dir,&opts,std::slice::from_ref(&dev),"fixture")=>panic!("{r:?}"),
         _=sleep(Duration::from_secs(15))=>panic!("no receipt"),
         _=async{
             loop{
@@ -178,7 +178,7 @@ async fn profile_sync_gateway_pins_identity_and_preflights() {
     let root = tempfile::tempdir().unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let cfg = json!({"outbounds":[{"type":"shadowsocks","tag":"gateway","server":"127.0.0.1","server_port":99,"method":"2022-blake3-aes-128-gcm","password":STANDARD.encode([1;16])}],"route":{"rule_set":[{"tag":"one","type":"remote","format":"source","url":"http://rules.bifrost.invalid/v1/rules?x=1"}]}});
+    let cfg = json!({"inbounds":[{"type":"tun","address":"172.19.23.1/30","mtu":1394}],"outbounds":[{"type":"shadowsocks","tag":"gateway","server":"127.0.0.1","server_port":99,"method":"2022-blake3-aes-128-gcm","password":STANDARD.encode([1;16])}],"route":{"rule_set":[{"tag":"one","type":"remote","format":"source","url":"http://rules.bifrost.invalid/v1/rules?x=1"}]}});
     let mut st = state(root.path(), &cfg);
     let p = st.assemble(None, false).unwrap();
     let mut v = version(&p);
@@ -187,6 +187,7 @@ async fn profile_sync_gateway_pins_identity_and_preflights() {
     v.snapshot.sources = cfg["route"]["rule_set"].clone();
     assert!(st.assemble(Some(&v), true).is_ok());
     let candidate = st.assemble(Some(&v), false).unwrap();
+    assert_eq!(candidate.plan.adapters[0].mtu, 1394);
     assert_eq!(candidate.gateway.as_ref().unwrap().port, port);
     let config = ModeConfig {
         mode: "smart",
@@ -444,7 +445,7 @@ async fn profile_sync_five_listeners() {
             let (dev, _app) = memory().await;
             let opts = options();
             tokio::select! {
-                r=st.run(config,rt,dir,&opts,&dev,"memory")=>panic!("{r:?}"),
+                r=st.run(config,rt,dir,&opts,std::slice::from_ref(&dev),"memory")=>panic!("{r:?}"),
                 _=sleep(Duration::from_secs(45))=>panic!("{proto} {phase} timed out"),
                 _=async{
                     loop{

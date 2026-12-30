@@ -121,6 +121,18 @@ bifrost vpn probe laptop --resolve studio
 bifrost vpn connect laptop --mode private
 ```
 
+使用仅含本机代理入站的配置时，运行 `bifrost vpn connect local --mode profile`，其中 `local` 是导入名称。HTTP、SOCKS5 和 mixed 必须显式指定回环地址和端口，最多 16 个。可以按入站标签分流，用 `users` 配置 HTTP Basic 或 SOCKS5 用户名和密码。未配置用户时，其他本机进程也能使用这些端口。没有 TUN 入站时不创建网卡或更改系统路由。托管 WireGuard 使用单独配置。
+
+路由规则可按 `process_name` 匹配本机可执行文件名，例如 `"process_name": ["curl"]`。Windows 使用含 .exe 的文件名。TCP 按连接、UDP 按本地套接字、SOCKS5 UDP 按控制连接识别。找不到唯一归属进程时拒绝连接，请检查进程查看权限。此类配置用实际连接验证，离线预览没有来源进程。进程名不能替代认证。
+
+在 profile 或公网会话中，可设置 `"experimental":{"clash_api":{"external_controller":"127.0.0.1:9090","secret":"替换为随机口令"}}`。控制器默认关闭，只接受回环 IP。请求带 `Authorization: Bearer <口令>`，Host 必须与监听地址一致。省略口令后本机进程可读取连接信息，不能切换或测速。支持 GET `/version`、`/connections`、`/traffic`（逐行 JSON）、`/proxies` 和 `/proxies/{组名}`。用 PUT `/proxies/{组名}` 提交 `{"name":"成员标签"}` 切换，用 GET `/proxies/{节点}/delay?url=...&timeout=5000` 测速。名称和 URL 应进行百分号编码。此接口不提供浏览器面板、WebSocket 或配置写入。
+
+HY2、TUIC 和 Trojan 可以在 TLS 中用 `certificate_public_key_sha256` 固定叶证书的公钥。值为一个 Base64 编码的 SHA-256 SPKI 摘要或最多 32 个摘要的数组，仍需通过证书链和主机名校验。Trojan 的 `transport` 支持 `{"type":"ws","path":"/relay"}` 和可选的 `headers.Host`。仅接受二进制 WebSocket 数据。
+
+自定义远端二进制规则集通过已认证的网关下载，要求 HTTPS 443、可信证书且无重定向。支持 SRS v1/v2 中域名、后缀、关键词、正则及目标 IP 范围的并集。格式错误或含未支持的条件时，刷新失败并保留当前规则。
+
+在同一用户、同一数据目录下通过 `bifrost vpn connect` 前台连接后，可以在「工具箱 → VPN 客户端」查看状态、刷新规则、重连或断开。`bifrost vpn state` 以 `foreground: true` 标记此会话。前台连接不采用管理器上次保存的选择，切换配置前请先断开。
+
 连接命令在前台运行，网关失联后会重试。另开终端执行以下命令。用 `ifconfig`、`ipconfig` 或 `ip addr` 检查本机私网地址。按 Ctrl+C 或使用 `disconnect` 释放网卡。
 
 ```bash
@@ -139,6 +151,25 @@ bifrost vpn disconnect
 - **指定端口**。默认拒绝未获授权的流量。单向端口规则仍要求接收端指定本机端口。例如网关执行 `bifrost device allow laptop studio --tcp 7455,8080`，接收端执行 `bifrost vpn connect studio --listen-tcp 7455,8080`。UDP 使用 `--udp` 和 `--listen-udp`。显式指定端口也会限制完全互通设备的入站访问，并关闭入站 Ping。使用 `--outbound-only` 可拒绝所有主动入站。
 - 旧网关无法下发完全互通授权。旧客户端及 sing-box 仍按原有接收配置工作。仅支持 IPv4 Echo 请求和匹配的应答，不转发广播或组播。仅监听回环的服务无法直接访问。
 - 如需自动启动，可将已验证的前台连接命令交给 macOS 的 launchd、Windows 任务计划程序或 Linux 的 systemd。使用受保护的可执行文件及同一服务账号和数据目录，避免重复启动。Bifrost 不会自动安装启动项。
+
+### 在线刷新规则与切换节点
+
+在工具箱的 VPN 客户端中打开当前会话，点击「立即刷新」。也可以在另一个终端操作。先用 `status` 确认当前索引，以下数字仅作示例。
+
+```bash
+bifrost vpn rules status
+bifrost vpn rules refresh
+bifrost vpn rules rule 0 false
+bifrost vpn rules rule 0 true
+bifrost vpn rules node 1 false
+bifrost vpn rules node 1 true
+bifrost vpn rules select 2 1
+bifrost vpn rules test
+```
+
+`refresh` 提交刷新请求。查看 `status` 中的 `pending`、`loading`、`failed` 和 `applied` 确认结果。首次连接加载一次，之后每 900 秒刷新。重连、启停规则或协议节点、切换出口也会触发刷新。停用订阅所需的节点可能导致刷新失败，此时保留上一次完整规则。仅导入文件或打开页面不会下载订阅。
+
+`rule` 和 `node` 的开关只影响这次会话。停用规则会改变后续选路，停用节点还会中断经过它的连接。拒绝规则和私网入站权限不能通过这些命令关闭。纯私网模式没有公网规则刷新面板。`select` 的两个参数分别是选择组和成员的出站索引。`test` 会立即对自动组测速。要经 A 转发到 B，在 B 出站设置 `"detour": "A"` 并将流量路由到 B。
 
 ## 全局参数
 

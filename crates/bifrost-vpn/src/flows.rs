@@ -55,7 +55,13 @@ pub struct Flow {
     pub elapsed_ms: u64,
     pub open: bool,
 }
+#[derive(Default)]
+struct Totals {
+    sent: AtomicU64,
+    received: AtomicU64,
+}
 struct Entry {
+    totals: Arc<Totals>,
     flow: Mutex<Flow>,
     labeled: AtomicBool,
     start: Instant,
@@ -63,12 +69,21 @@ struct Entry {
     down: AtomicU64,
 }
 #[derive(Default, Clone)]
-pub(crate) struct Journal(Arc<Mutex<Vec<Arc<Entry>>>>);
+pub(crate) struct Journal(Arc<Mutex<Vec<Arc<Entry>>>>, Arc<Totals>);
 tokio::task_local! {pub(crate) static CURRENT: Journal;}
 const LIMIT: usize = 1024;
 
 impl Journal {
+    pub fn totals(&self) -> (u64, u64) {
+        (self.1.sent.load(Relaxed), self.1.received.load(Relaxed))
+    }
+    pub fn active(&self) -> Vec<Flow> {
+        self.view(false)
+    }
     pub fn snapshot(&self) -> Vec<Flow> {
+        self.view(true)
+    }
+    fn view(&self, drain: bool) -> Vec<Flow> {
         let mut rows = vec![];
         self.0.lock().unwrap().retain(|entry| {
             let meta = entry.flow.lock().unwrap();
@@ -86,8 +101,10 @@ impl Journal {
             row.down = entry.down.load(Relaxed);
             row.elapsed_ms = entry.start.elapsed().as_millis() as u64;
             let open = row.open;
-            rows.push(row);
-            open
+            if open || drain {
+                rows.push(row);
+            }
+            open || !drain
         });
         rows
     }
@@ -107,6 +124,7 @@ impl Journal {
             }
         }
         let entry = Arc::new(Entry {
+            totals: self.1.clone(),
             flow: Mutex::new(Flow {
                 id: uuid::Uuid::new_v4().simple().to_string(),
                 source,
@@ -158,9 +176,11 @@ impl Meter {
         if let Some(e) = &self.0 {
             if up != 0 {
                 e.up.fetch_add(up as u64, Relaxed);
+                e.totals.sent.fetch_add(up as u64, Relaxed);
             }
             if down != 0 {
                 e.down.fetch_add(down as u64, Relaxed);
+                e.totals.received.fetch_add(down as u64, Relaxed);
             }
         }
     }

@@ -19,6 +19,7 @@ describe("VPN client", () => {
   };
   it("limits routing choices to profile capabilities and remembers settings", () => {
     expect(modes(gateway)).toEqual(["profile", "smart", "global"]);
+    expect(modes({ ...gateway, protocol: "direct" })).toEqual(["profile"]);
     expect(defaults(gateway).mode).toBe("profile");
     const combined = { ...gateway, private: true };
     expect(defaults(combined).mode).toBe("private");

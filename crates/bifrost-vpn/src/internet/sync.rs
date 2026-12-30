@@ -168,7 +168,10 @@ impl State {
             if original.gateway.is_some() {
                 let mut gateway = cfg["outbounds"]
                     .as_array()
-                    .and_then(|a| a.iter().find(|o| o["type"] != "direct"))
+                    .and_then(|a| {
+                        a.iter()
+                            .find(|o| o["tag"] == original.gateway.as_ref().unwrap().tag)
+                    })
                     .cloned()
                     .ok_or_else(bad)?;
                 if let Some(port) = s.gateway_port {
@@ -181,7 +184,22 @@ impl State {
                 if out.iter().any(|o| o["type"] != "direct") {
                     return Err(bad());
                 }
-                out.push(gateway);
+                for entry in cfg["outbounds"].as_array().ok_or_else(bad)? {
+                    if entry["type"] == "direct" {
+                        continue;
+                    }
+                    out.push(if entry["tag"] == gateway["tag"] {
+                        gateway.clone()
+                    } else {
+                        entry.clone()
+                    });
+                }
+                // The OS interfaces belong to the import, never to a remote update.
+                if let Some(adapters) = cfg.get("inbounds") {
+                    next["inbounds"] = adapters.clone();
+                } else {
+                    next.as_object_mut().ok_or_else(bad)?.remove("inbounds");
+                }
                 if !next["route"].is_object()
                     || next["route"]["rule_set"]
                         .as_array()

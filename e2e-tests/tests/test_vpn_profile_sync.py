@@ -100,6 +100,18 @@ def test_one(binary, protocol, root):
                         assert status["active"] == active
                         if not private:
                             verify_dns(fake)
+                            if want in ("off", "rules_only"):
+                                assert cli("rules", "refresh").returncode == 0
+                                for _ in range(80):
+                                    state = json.loads(cli("rules", "status").stdout)["refresh"]
+                                    if not state["pending"] and not state["loading"]:
+                                        break
+                                    time.sleep(.1)
+                                assert not state["pending"] and not state["loading"], state
+                                assert state["reason"] == "manual" and not state["failed"], state
+                                assert json.loads(cli("status").stdout)["profile_sync"]["active"] == active
+                                verify_dns(fake)
+                                print(f"PASS {label} manual refresh in {want}", flush=True)
                         print(f"PASS {label} {want} target={generation} active={active} interface={info['interface']}", flush=True)
                         if live and not switched:
                             # No reconnect, manual refresh or CLI call to trigger the update.

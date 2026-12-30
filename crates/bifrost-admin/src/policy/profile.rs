@@ -45,6 +45,16 @@ pub fn compile(doc: &Document, feed: &Feed) -> Result<Value, String> {
         return Err("Device needs an auto binding".into());
     }
     for g in &doc.groups {
+        if g.is_pool() {
+            // Automatic routing happens at the ingress, including on legacy clients.
+            // No private downstream credentials are exported.
+            if !choices.contains_key(&g.id) {
+                out.push(
+                    json!({"type":"selector","tag":g.id,"outbounds":["auto"],"default":"auto"}),
+                );
+            }
+            continue;
+        }
         let options = if g.mode == "fixed" {
             std::slice::from_ref(&g.default)
         } else {
@@ -289,6 +299,13 @@ mod tests {
         assert_eq!(v["outbounds"][4]["default"], "sg");
         assert_eq!(v["route"]["rule_set"][1]["http_client"], "updates");
         assert!(!v.to_string().contains(&token));
+        let mut pooled = doc.clone();
+        pooled.groups[0].mode = "least".into();
+        pooled.groups[0].options = vec!["sg".into()];
+        pooled.bindings.retain(|b| b.target == "auto");
+        let cfg = get(&pooled).unwrap();
+        assert_eq!(cfg["outbounds"][2]["outbounds"], json!(["auto"]));
+        assert!(!cfg["outbounds"].to_string().contains("sg"));
         doc.groups[0].mode = "urltest".into();
         assert_eq!(get(&doc).unwrap()["outbounds"][4]["type"], "urltest");
         doc.groups[0].mode = "fixed".into();

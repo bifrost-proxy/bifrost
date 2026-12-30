@@ -94,16 +94,20 @@ def running_profile(directory, command, port, protocol):
     shadowaead_2022/method.go assigns requestSalt after Conn.Write, while
     concurrent Read may already check the authenticated response. Retain
     the first-attempt symptom in CI logs and require an actual successful
-    second startup. Never retry ordinary startup failures or data probes.
+    second startup. On recovery only, run the pinned client with one Go
+    scheduler P to reduce concurrent access during profile bootstrap. This
+    does not serialize Bifrost or change any credentials or probes. Never
+    retry ordinary startup failures or data probes.
     """
     with ExitStack() as stack:
         for attempt in range(2):
             try:
-                log = stack.enter_context(running(directory, command, port))
+                recovery = {"GOMAXPROCS": "1"} if attempt else {}
+                log = stack.enter_context(running(directory, command, port, **recovery))
             except RuntimeError as exc:
                 if protocol != "ss" or attempt != 0 or "bad request salt" not in str(exc):
                     raise
-                print("WARN sing-box SS2022 first profile startup: bad request salt; retrying once with a fresh client process", flush=True)
+                print("WARN sing-box SS2022 first profile startup: bad request salt; retrying once with a fresh client process (GOMAXPROCS=1)", flush=True)
                 continue
             break
         yield log

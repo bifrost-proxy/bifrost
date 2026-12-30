@@ -18,12 +18,16 @@ pub struct Packet {
 }
 
 impl Packet {
+    #[cfg(test)]
     pub fn parse(bytes: &[u8], own: Ipv4Addr, inbound: bool) -> Option<Self> {
+        Self::parse_for(bytes, own, inbound, MTU)
+    }
+    pub fn parse_for(bytes: &[u8], own: Ipv4Addr, inbound: bool, mtu: u16) -> Option<Self> {
         let h = Ipv4HeaderSlice::from_slice(bytes).ok()?;
         if h.ihl() != 5
             || h.is_fragmenting_payload()
             || bytes.len() != usize::from(h.total_len())
-            || bytes.len() > MTU as usize
+            || bytes.len() > mtu as usize
         {
             return None;
         }

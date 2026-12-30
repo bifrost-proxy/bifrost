@@ -1,12 +1,15 @@
 //! Adapter from native VPN flows to the existing encrypted client implementations.
+pub(crate) mod circuit;
+mod security;
 pub use crate::proxy::encrypted::sniff::tcp_hint;
 pub use crate::proxy::encrypted::tunnels::wireguard::tcp::{client_flow, client_tuple};
 use crate::proxy::encrypted::{ss, trojan, tunnels::quic_client as quic, Downstream, UdpFlow};
 use rustls::pki_types::{pem::PemObject, CertificateDer, ServerName};
+pub(crate) use security::verify_key;
 use std::{io, net::SocketAddr, sync::Arc};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    net::{TcpSocket, TcpStream},
+    net::TcpSocket,
     sync::mpsc,
     time::{timeout, Duration},
 };
@@ -20,12 +23,20 @@ pub struct Uplink {
 }
 tokio::task_local! { pub(crate) static UPLINK: Uplink; }
 
+pub use bifrost_storage::CongestionControl;
+
 #[derive(Clone)]
 pub enum Transport {
     Hysteria2,
-    Tuic { uuid: Uuid, reliable: bool },
+    Tuic {
+        uuid: Uuid,
+        reliable: bool,
+        congestion: Option<CongestionControl>,
+    },
     Trojan,
-    Shadowsocks { method: String },
+    Shadowsocks {
+        method: String,
+    },
 }
 impl Transport {
     pub fn name(&self) -> &'static str {
@@ -42,14 +53,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Stream for S {}
 pub type Connection = Box<dyn Stream>;
 pub struct Client {
     ss_sessions: Arc<tokio::sync::Semaphore>,
+    parent: Option<circuit::Parent>,
     server: SocketAddr,
     password: String,
     transport: Transport,
     uplink: Uplink,
     name: String,
     ca: Option<String>,
+    pins: Vec<[u8; 32]>,
+    websocket: Option<String>,
 }
 impl Client {
+    /// A connected datagram transport for a single QUIC destination.
+    /// Dropping the transport cancels its forwarding worker.
+    pub fn quic_socket(self: Arc<Self>, remote: SocketAddr) -> Arc<dyn quinn::AsyncUdpSocket> {
+        Arc::new(circuit::Pipe::via(self, remote))
+    }
+
     pub fn new(
         server: SocketAddr,
         name: String,
@@ -60,6 +80,9 @@ impl Client {
     ) -> Self {
         Self {
             ss_sessions: Arc::new(tokio::sync::Semaphore::new(ss::CLIENT_TCP_SLOTS)),
+            parent: None,
+            pins: vec![],
+            websocket: None,
             server,
             name,
             password,
@@ -68,9 +91,31 @@ impl Client {
             uplink,
         }
     }
+    pub fn with_tls_options(mut self, pins: Vec<[u8; 32]>, websocket: Option<String>) -> Self {
+        self.pins = pins;
+        self.websocket = websocket;
+        self
+    }
+    pub fn via(mut self, parent: Arc<Self>) -> Self {
+        self.parent = Some((Uuid::new_v4(), parent, self.server));
+        self
+    }
+    async fn scoped<T>(&self, f: impl std::future::Future<Output = T>) -> T {
+        circuit::PARENT
+            .scope(self.parent.clone(), UPLINK.scope(self.uplink, f))
+            .await
+    }
     fn quic(&self) -> quic::QuicUpstreamSpec {
+        let mut tuning = bifrost_storage::QuicTuning::default();
         let (protocol, uuid, reliable) = match self.transport {
-            Transport::Tuic { uuid, reliable } => {
+            Transport::Tuic {
+                uuid,
+                reliable,
+                congestion,
+            } => {
+                if let Some(value) = congestion {
+                    tuning.congestion_control = value;
+                }
                 (quic::QuicUpstreamProtocol::Tuic, Some(uuid), reliable)
             }
             _ => (quic::QuicUpstreamProtocol::Hysteria2, None, false),
@@ -83,24 +128,32 @@ impl Client {
             uuid,
             password: self.password.clone(),
             ca_pem: self.ca.clone(),
+            pins: self.pins.clone(),
             udp_relay_mode: if reliable {
                 quic::TuicUdpRelayMode::Quic
             } else {
                 quic::TuicUdpRelayMode::Native
             },
-            tuning: Default::default(),
+            tuning,
         }
     }
-    async fn dial(&self) -> io::Result<TcpStream> {
+    async fn dial(&self, nodelay: bool) -> io::Result<Connection> {
+        if let Some((_, parent, addr)) = &self.parent {
+            return Box::pin(parent.tcp(&addr.ip().to_string(), addr.port())).await;
+        }
         let s = if self.server.is_ipv4() {
             TcpSocket::new_v4()?
         } else {
             TcpSocket::new_v6()?
         };
         (self.uplink.tcp)(&s, self.uplink.index, self.server.is_ipv6())?;
-        timeout(Duration::from_secs(10), s.connect(self.server)).await?
+        let stream = timeout(Duration::from_secs(10), s.connect(self.server)).await??;
+        if nodelay {
+            stream.set_nodelay(true)?;
+        }
+        Ok(Box::new(stream))
     }
-    async fn tls(&self) -> io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
+    async fn tls(&self, nodelay: bool) -> io::Result<Connection> {
         crate::ensure_crypto_provider();
         let mut roots = rustls::RootCertStore::empty();
         if let Some(pem) = &self.ca {
@@ -117,21 +170,30 @@ impl Client {
             .with_no_client_auth();
         let name = ServerName::try_from(self.name.clone()).map_err(io::Error::other)?;
         let tls = tokio_rustls::TlsConnector::from(Arc::new(cfg));
-        timeout(
+        let stream = timeout(
             Duration::from_secs(10),
-            tls.connect(name, self.dial().await?),
+            tls.connect(name, self.dial(nodelay).await?),
         )
-        .await?
+        .await??;
+        verify_key(&self.pins, stream.get_ref().1.peer_certificates())?;
+        if let Some(url) = &self.websocket {
+            return timeout(
+                Duration::from_secs(10),
+                security::websocket(Box::new(stream), url),
+            )
+            .await?;
+        }
+        Ok(Box::new(stream))
     }
     pub async fn ready(&self) -> io::Result<()> {
         match &self.transport {
-            Transport::Trojan => self.tls().await.map(drop),
+            Transport::Trojan => self.tls(false).await.map(drop),
             Transport::Shadowsocks { method } => {
                 ss::config(self.server, method, &self.password)?;
-                self.dial().await.map(drop)
+                self.dial(false).await.map(drop)
             }
-            _ => UPLINK
-                .scope(self.uplink, quic::authenticate(&self.quic()))
+            _ => self
+                .scoped(quic::authenticate(&self.quic()))
                 .await
                 .map_err(io::Error::other),
         }
@@ -139,9 +201,9 @@ impl Client {
     pub async fn tcp(&self, host: &str, port: u16) -> io::Result<Connection> {
         match &self.transport {
             Transport::Trojan => {
-                let mut s = self.tls().await?;
+                let mut s = self.tls(false).await?;
                 trojan::handshake(&mut s, &self.password, host, port, false).await?;
-                Ok(Box::new(s))
+                Ok(s)
             }
             Transport::Shadowsocks { method } => {
                 // Wait before opening the socket. Never replay an encrypted
@@ -152,14 +214,20 @@ impl Client {
                 )
                 .await?
                 .map_err(io::Error::other)?;
-                let mut stream =
-                    ss::client(self.dial().await?, method, &self.password, host, port).await?;
+                let mut stream = ss::client_over(
+                    self.dial(false).await?,
+                    self.server,
+                    method,
+                    &self.password,
+                    host,
+                    port,
+                )
+                .await?;
                 stream.session = Some(slot);
                 Ok(Box::new(stream))
             }
             _ => Ok(Box::new(
-                UPLINK
-                    .scope(self.uplink, quic::open_tcp(&self.quic(), host, port, None))
+                self.scoped(quic::open_tcp(&self.quic(), host, port, None))
                     .await
                     .map_err(io::Error::other)?,
             )),
@@ -168,10 +236,9 @@ impl Client {
     async fn associate(&self, ip: &str, port: u16, flow: UdpFlow) -> io::Result<()> {
         match &self.transport {
             Transport::Trojan => {
-                let stream = self.tls().await?;
                 // Trojan writes the datagram header and payload separately. Don't
                 // hold the payload until the peer sends a delayed TCP ACK.
-                stream.get_ref().0.set_nodelay(true)?;
+                let stream = self.tls(true).await?;
                 trojan::associate(stream, &self.password, ip, port, flow).await
             }
             Transport::Shadowsocks { method } => {
@@ -213,7 +280,7 @@ impl Client {
         let ip = domain
             .map(str::to_owned)
             .unwrap_or_else(|| dst.ip().to_string());
-        let run = UPLINK.scope(self.uplink, self.associate(&ip, dst.port(), flow));
+        let run = self.scoped(self.associate(&ip, dst.port(), flow));
         tokio::pin!(run);
         loop {
             tokio::select! {
@@ -280,5 +347,38 @@ mod tests {
         client.uplink.tcp = |_, _, _| Err(io::ErrorKind::PermissionDenied.into());
         assert!(client.tcp("192.0.2.1", 443).await.is_err());
         assert_eq!(slots.available_permits(), ss::CLIENT_TCP_SLOTS);
+    }
+
+    #[test]
+    fn tuic_controller_reaches_quinn_settings() {
+        for congestion in [
+            None,
+            Some(CongestionControl::Cubic),
+            Some(CongestionControl::NewReno),
+            Some(CongestionControl::Bbr),
+        ] {
+            let t = Transport::Tuic {
+                uuid: Uuid::nil(),
+                reliable: false,
+                congestion,
+            };
+            let client = Client::new(
+                "127.0.0.1:1234".parse().unwrap(),
+                "test".into(),
+                "test".into(),
+                None,
+                t,
+                Uplink {
+                    index: 1,
+                    bind: |_, _| Ok(()),
+                    tcp: |_, _, _| Ok(()),
+                },
+            );
+            assert_eq!(
+                client.quic().tuning.congestion_control,
+                congestion
+                    .unwrap_or_else(|| bifrost_storage::QuicTuning::default().congestion_control)
+            );
+        }
     }
 }

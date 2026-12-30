@@ -1,6 +1,7 @@
 use super::*;
 use crate::tunnel::Link;
 use bifrost_proxy::vpn_egress::Transport;
+use bifrost_proxy::vpn_egress::Uplink;
 use etherparse::PacketBuilder;
 use hickory_proto::{
     op::Query,
@@ -37,7 +38,7 @@ async fn fixture(mode: &str, dns: Value) -> Exit {
     Exit {
         plane: Default::default(),
         protocol: "trojan",
-        gateway,
+        gateway: Some(Arc::new(gateway)),
         plan,
         snapshot,
         mode: mode.into(),
@@ -58,7 +59,7 @@ fn question() -> Vec<u8> {
 }
 
 fn fake() -> Value {
-    json!({"servers":[{"type":"fakeip","tag":"fake","inet4_range":"198.18.0.0/15","inet6_range":"2001:2::/48"}],"final":"fake"})
+    json!({"servers":[{"type":"fakeip","tag":"fake","inet4_range":"198.18.0.0/15","inet6_range":"2001:2::/48"},{"type":"local","tag":"system"}],"final":"system","rules":[{"query_type":["A","AAAA"],"server":"fake"}]})
 }
 
 #[tokio::test]
@@ -272,7 +273,7 @@ async fn userspace_stack_separates_private_and_dns_frames() {
         assert_eq!(buf[33] & 0x12, 0x12);
     };
     tokio::select! {
-        r=flows::CURRENT.scope(journal.clone(),super::super::forward(&dev,exit,tx))=>panic!("unexpected exit {r:?}"),
+        r=flows::CURRENT.scope(journal.clone(),super::super::forward(&dev,exit,tx,crate::MTU))=>panic!("unexpected exit {r:?}"),
         r=timeout(Duration::from_secs(5),scenario)=>r.unwrap()
     }
 }
@@ -344,6 +345,450 @@ async fn logical_rules_match_ipv6_private_ranges() {
     assert!(!exit
         .decision("[2001:db8::1]:443".parse().unwrap(), "tcp", "")
         .unwrap());
+}
+
+#[tokio::test]
+async fn encrypted_exit_and_wireguard_detour_stop_when_disabled() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let node = json!({"type":"shadowsocks","tag":"entry","server":"127.0.0.1","server_port":listener.local_addr().unwrap().port(),"method":"aes-256-gcm","password":"test-secret"});
+    let mut cfg = json!({"outbounds":[node,{"type":"selector","tag":"main","outbounds":["entry"]}],"route":{"final":"main"}});
+    let mut p = profile::parse(&serde_json::to_vec(&cfg).unwrap()).unwrap();
+    let target = "127.0.0.1:9876".parse().unwrap();
+    let status = preview(&mut p, target, "app.test", "tcp").await.unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&status).unwrap()["path"],
+        json!(["entry"])
+    );
+    let exit = Exit::open(
+        &mut p,
+        routes::Split::new(false, vec![]).unwrap(),
+        "profile",
+    )
+    .await
+    .unwrap();
+    let path = exit
+        .path(exit.destination(target, "tcp", "").unwrap())
+        .unwrap();
+    exit.open_tcp(&path, target, "app.test").await.unwrap();
+    let (_send, rx) = mpsc::channel(2);
+    let (back, _recv) = mpsc::channel(2);
+    p.detour_index = Some(1);
+    let bridge = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    p.port = 9876;
+    let cancel = async {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        p.plan.change("/rules/node/0/false").unwrap();
+    };
+    let meter = flows::Meter::start(target, target, "UDP", exit.protocol);
+    let (a, b, _) = timeout(
+        Duration::from_secs(3),
+        Box::pin(async {
+            tokio::join!(
+                Box::pin(detour(&p, bridge)),
+                Box::pin(exit.udp(target, rx, back, &meter)),
+                cancel
+            )
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(a.unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+    assert_eq!(b.unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+    cfg["outbounds"][0]["detour"] = json!("main");
+    assert!(profile::parse(&serde_json::to_vec(&cfg).unwrap()).is_err());
+}
+
+#[tokio::test]
+async fn provisioning_is_transactional_and_every_stack_is_polled() {
+    use crate::tunnel::Device;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex as StdMutex,
+    };
+    static OPEN: AtomicUsize = AtomicUsize::new(0);
+    static EVENTS: StdMutex<Vec<(String, String, bool)>> = StdMutex::new(vec![]);
+    struct TestLink(usize);
+    impl Link for TestLink {
+        async fn read(&self, _: &mut [u8]) -> io::Result<usize> {
+            if self.0 == 0 {
+                std::future::pending().await
+            } else {
+                Err(io::ErrorKind::ConnectionReset.into())
+            }
+        }
+        async fn write(&self, _: &[u8]) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    impl Device for TestLink {
+        fn create(_: tun_rs::DeviceBuilder) -> io::Result<Self> {
+            Ok(Self(OPEN.fetch_add(1, Ordering::SeqCst)))
+        }
+        fn add_private(&self, _: Ipv4Addr) -> io::Result<()> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+        fn inspect(&self) -> io::Result<(String, u16, Vec<IpAddr>)> {
+            Ok(match self.0 {
+                0 => (
+                    "bfrTestA".into(),
+                    1380,
+                    vec!["172.19.1.1".parse().unwrap(), "fd11::1".parse().unwrap()],
+                ),
+                _ => ("bfrTestB".into(), 1400, vec!["172.20.1.1".parse().unwrap()]),
+            })
+        }
+    }
+    fn apply(dev: &str, net: &str, add: bool) -> io::Result<()> {
+        EVENTS
+            .lock()
+            .unwrap()
+            .push((dev.to_owned(), net.to_owned(), add));
+        Ok(())
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut p = crate::tests::test_profile();
+    p.keys = None;
+    p.ip = "172.19.1.1".parse().unwrap();
+    p.uplink = Some(1);
+    let v = json!({"inbounds":[
+        {"type":"tun","interface_name":"bfrTestA","address":["172.19.1.1/30","fd11::1/126"],"mtu":1380,"auto_route":true,"route_address":"203.0.113.40/32"},
+        {"type":"tun","interface_name":"bfrTestB","address":"172.20.1.1/30","mtu":1400,"auto_route":true,"route_address":"203.0.113.44/32"}
+    ]});
+    p.plan = Arc::new(policy::Plan::parse(&v).unwrap());
+    let exit = Arc::new(fixture("profile", fake()).await);
+    let result = timeout(
+        Duration::from_secs(3),
+        super::super::run_adapters::<TestLink>(dir.path(), &p, &Options::default(), exit, apply),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::ConnectionReset);
+    assert!(!dir.path().join("session.json").exists());
+    let events = EVENTS.lock().unwrap().clone();
+    assert_eq!(events.len(), 4);
+    for (name, net, add) in &events[..2] {
+        assert!(*add);
+        assert!(events[2..].contains(&(name.clone(), net.clone(), false)));
+    }
+    let first = &p.plan.adapters[0];
+    assert!(
+        tunnel::adapter_for::<TestLink>(p.ip, true, Some(first), p.mtu)
+            .await
+            .is_err()
+    );
+    drop(routes::Routes::install("test".into(), None, apply).unwrap());
+    assert_eq!(EVENTS.lock().unwrap().len(), 12);
+}
+
+#[tokio::test]
+async fn dns_rules_emit_static_and_refused_responses_and_cache_only_answers() {
+    let dst = "192.0.2.1:53".parse().unwrap();
+    let q = question();
+    let static_hosts =
+        json!({"type":"hosts","tag":"hosts","predefined":{"policy.test":"192.0.2.99"}});
+    let exit = fixture("profile", json!({"servers":[static_hosts]})).await;
+    let reply = Message::from_vec(&exit.resolve(dst, q.clone()).await.unwrap()).unwrap();
+    assert_eq!(reply.answers.len(), 1);
+    let ip = "192.0.2.99".parse().unwrap();
+    assert_eq!(exit.names.lookup(ip).as_deref(), Some("policy.test"));
+    let denied=fixture("profile",json!({"servers":[static_hosts],"rules":[{"action":"reject","domain_regex":"^policy[.]test$"}]})).await;
+    let r = Message::from_vec(&denied.resolve(dst, q).await.unwrap()).unwrap();
+    assert_eq!(
+        r.metadata.response_code,
+        hickory_proto::op::ResponseCode::Refused
+    );
+    assert!(r.answers.is_empty() && denied.names.lookup(ip).is_none());
+}
+
+#[tokio::test]
+async fn verify_dns_stream_framing_and_failed_tls_does_not_fallback() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut exit = fixture(
+        "profile",
+        json!({"servers":[{"type":"local","tag":"test"}]}),
+    )
+    .await;
+    let q = question();
+    let expected = policy::dns::local(
+        &Message::from_vec(&q).unwrap(),
+        &["192.0.2.8".parse().unwrap()],
+        false,
+    )
+    .unwrap();
+    let dest = "192.0.2.1:53".parse().unwrap();
+    Arc::get_mut(&mut exit.plan).unwrap().dns = policy::dns::Config::for_test(Resolver::Tcp(addr));
+    let (result, ()) = tokio::join!(exit.resolve(dest, q.clone()), async {
+        let mut stream = listener.accept().await.unwrap().0;
+        let mut data = vec![0; stream.read_u16().await.unwrap() as usize];
+        stream.read_exact(&mut data).await.unwrap();
+        assert_eq!(data, q);
+        stream.write_u16(expected.len() as u16).await.unwrap();
+        stream.write_all(&expected).await.unwrap();
+    });
+    assert_eq!(result.unwrap(), expected);
+    Arc::get_mut(&mut exit.plan).unwrap().dns =
+        policy::dns::Config::for_test(Resolver::Tls(addr, "resolver.test".into(), None));
+    let (result, _) = tokio::join!(exit.resolve(dest, q.clone()), async {
+        let mut stream = listener.accept().await.unwrap().0;
+        assert_eq!(stream.read_u8().await.unwrap(), 22);
+        stream.shutdown().await.unwrap();
+    });
+    assert!(result.is_err());
+    let udp = UdpSocket::bind(addr).await.unwrap();
+    Arc::get_mut(&mut exit.plan).unwrap().dns = policy::dns::Config::for_test(Resolver::Udp(addr));
+    let (result, ()) = tokio::join!(exit.resolve(dest, q.clone()), async {
+        let mut data = [0; 512];
+        let (n, peer) = udp.recv_from(&mut data).await.unwrap();
+        assert_eq!(&data[..n], q);
+        udp.send_to(&expected, peer).await.unwrap();
+    });
+    assert_eq!(result.unwrap(), expected);
+}
+
+#[tokio::test]
+async fn direct_profile_requires_explicit_outbounds_and_no_remote_dependency() {
+    for outbounds in [json!([]), json!([{"tag":"local","type":"direct"}])] {
+        let cfg = json!({"outbounds":outbounds,"route":{"rule_set":[{"type":"inline","tag":"blocked","rules":[{"domain":"blocked.test"}]}],"rules":[{"rule_set":"blocked","action":"reject"}]}});
+        let p = profile::parse(cfg.to_string().as_bytes()).unwrap();
+        assert!(p.gateway.is_none() && p.keys.is_none());
+        let snap = p.plan.load_from(None).await.unwrap();
+        assert_eq!(snap.len(), 1);
+        let mut exit = fixture("profile", Value::Null).await;
+        exit.plan = p.plan;
+        exit.gateway = None;
+        *exit.snapshot.write().unwrap() = snap;
+        let dst = "203.0.113.1:1234".parse().unwrap();
+        assert!(exit.decision(dst, "tcp", "").unwrap());
+        assert!(exit.decision(dst, "udp", "blocked.test").is_err());
+    }
+    for cfg in [
+        json!({}),
+        json!({"outbounds":[{"type":"unknown"}]}),
+        json!({"outbounds":[],"route":{"rule_set":[{"type":"remote","format":"source","tag":"x","url":"http://rules.bifrost.invalid/v1/rules?id=demo"}]}}),
+        json!({"outbounds":[],"route":{"final":"missing"}}),
+    ] {
+        assert!(profile::parse(cfg.to_string().as_bytes()).is_err());
+    }
+}
+
+#[tokio::test]
+async fn direct_preview_reports_transport_without_records_or_certificates() {
+    let dst = "203.0.113.3:123".parse().unwrap();
+    for (label, server) in [
+        (
+            "Hosts",
+            json!({"tag":"s","type":"hosts","predefined":{"internal.test":"192.0.2.5"}}),
+        ),
+        (
+            "Https",
+            json!({"tag":"s","type":"https","server":"192.0.2.5","tls":{"enabled":true,"server_name":"internal.test"}}),
+        ),
+        ("System", json!({"tag":"s","type":"local"})),
+    ] {
+        let cfg = json!({"outbounds":[],"dns":{"servers":[server],"final":"s"}});
+        let mut p = profile::parse(cfg.to_string().as_bytes()).unwrap();
+        let text = crate::internet::preview(&mut p, dst, "site.test", "udp")
+            .await
+            .unwrap();
+        assert!(!text.contains("internal.test") && !text.contains("192.0.2.5"));
+        let result: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(result["dns"], label);
+        assert_eq!(result["route"], "Direct");
+    }
+}
+
+#[tokio::test]
+async fn global_dns_sends_encrypted_datagrams_only_to_the_configured_gateway() {
+    let gateway = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let resolver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let dest = resolver.local_addr().unwrap();
+    let cfg = json!({"outbounds":[{"type":"shadowsocks","tag":"proxy","server":"127.0.0.1","server_port":gateway.local_addr().unwrap().port(),"method":"aes-256-gcm","password":"fixture"}],"route":{"final":"proxy"}});
+    let mut exit = fixture("global", Value::Null).await;
+    let mut plan = profile::parse(cfg.to_string().as_bytes()).unwrap().plan;
+    plan.paths.prepare().await.unwrap();
+    Arc::get_mut(&mut plan).unwrap().dns = policy::dns::Config::for_test(Resolver::Udp(dest));
+    exit.plan = plan;
+    let q = question();
+    let mut buffer = [0; 2048];
+    let mut clear = [0; 2048];
+    tokio::select! {
+        result=exit.resolve(dest,q.clone())=>panic!("unexpected reply {result:?}"),
+        _=resolver.recv_from(&mut clear)=>panic!("direct DNS leak"),
+        packet=gateway.recv_from(&mut buffer)=>{
+            let (n,_)=packet.unwrap();
+            assert!(n>q.len());
+            assert!(!buffer[..n].windows(q.len()).any(|part|part==q));
+        },
+        _=tokio::time::sleep(Duration::from_secs(3))=>panic!("missing datagram"),
+    }
+}
+
+#[tokio::test]
+async fn doh_bootstrap_and_certificate_errors_never_fall_back() {
+    use policy::dns::{Config, Endpoint};
+    let mut exit = fixture("profile", Value::Null).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let setup = |endpoint, ca, detour: Option<String>| {
+        Config::for_test(Resolver::Https {
+            h3: false,
+            addr: endpoint,
+            name: "resolver.test".into(),
+            path: "/dns-query".into(),
+            ca,
+            proxy: detour.is_some(),
+            detour,
+        })
+    };
+    let slot = Arc::new(std::sync::OnceLock::new());
+    let blocked = Endpoint::Bootstrap("localhost".into(), 443, slot);
+    assert!(setup(blocked.clone(), None, None).prepare().await.is_err());
+    assert!(blocked.resolved().is_err());
+    let valid = Endpoint::Bootstrap("192.0.2.1".into(), 8443, Default::default());
+    let config = setup(valid.clone(), None, None);
+    config.prepare().await.unwrap();
+    config.prepare().await.unwrap();
+    assert_eq!(valid.resolved().unwrap(), "192.0.2.1:8443".parse().unwrap());
+    Arc::get_mut(&mut exit.plan).unwrap().dns =
+        setup(Endpoint::Ip(addr), None, Some("missing".into()));
+    assert!(exit.resolve(addr, question()).await.is_err());
+    for pem in [
+        "",
+        "-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----",
+    ] {
+        Arc::get_mut(&mut exit.plan).unwrap().dns =
+            setup(Endpoint::Ip(addr), Some(pem.into()), None);
+        assert!(exit.resolve(addr, question()).await.is_err());
+        let (mut stream, _) = timeout(Duration::from_secs(1), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut buf = [0; 32];
+        assert_eq!(stream.read(&mut buf).await.unwrap(), 0);
+    }
+    for (resolver, label) in [
+        (Resolver::Empty, "Empty"),
+        (Resolver::Refused, "Refused"),
+        (Resolver::Private, "Private"),
+        (Resolver::Fake, "Fake"),
+    ] {
+        assert_eq!(resolver.label(), label);
+    }
+}
+mod quic_dns;
+
+#[tokio::test]
+async fn resolve_then_route_by_address_without_redirecting_sniffed_ips() {
+    let mut cfg = json!({
+        "outbounds":[{"type":"direct","tag":"local"},{"type":"trojan","tag":"gate"}],
+        "dns":{"servers":[{"type":"hosts","tag":"names","predefined":{"hit.test":["192.0.2.42","2001:db8::42"],"local.test":"127.0.0.1"}},{"type":"local","tag":"sys"}],"final":"names"},
+        "route":{"rules":[{"action":"resolve","server":"names"},{"action":"route-options","override_port":9090},{"ip_cidr":["192.0.2.0/24","2001:db8::/32"],"outbound":"local"},{"action":"reject"}]}
+    });
+    let mut exit = fixture("profile", Value::Null).await;
+    exit.plan = Arc::new(policy::Plan::parse(&cfg).unwrap());
+    for net in ["tcp", "udp"] {
+        for (before, after) in [
+            ("203.0.113.1:80", "203.0.113.1:9090"),
+            ("198.19.0.3:80", "192.0.2.42:9090"),
+            ("[2001:2::3]:80", "[2001:db8::42]:9090"),
+        ] {
+            let mut dst = before.parse().unwrap();
+            assert_eq!(
+                exit.select(&mut dst, net, "hit.test", None, "")
+                    .await
+                    .unwrap(),
+                None
+            );
+            assert_eq!(dst, after.parse().unwrap());
+        }
+    }
+    let mut dst = "203.0.113.1:443".parse().unwrap();
+    for name in ["", "invalid.test", "local.test", "127.0.0.1"] {
+        assert!(exit.select(&mut dst, "tcp", name, None, "").await.is_err());
+    }
+    exit.plan.change("/rules/rule/0/false").unwrap();
+    assert!(exit
+        .select(&mut dst, "tcp", "hit.test", None, "")
+        .await
+        .is_err());
+    exit.plan.change("/rules/rule/0/true").unwrap();
+    cfg["route"]["rules"][0] = json!({"action":"resolve"});
+    exit.plan = Arc::new(policy::Plan::parse(&cfg).unwrap());
+    assert_eq!(
+        exit.select(&mut dst, "tcp", "hit.test", None, "")
+            .await
+            .unwrap(),
+        None
+    );
+    cfg["route"]["rules"][0]["server"] = json!("sys");
+    exit.plan = Arc::new(policy::Plan::parse(&cfg).unwrap());
+    assert!(exit
+        .select(&mut dst, "tcp", "localhost", None, "")
+        .await
+        .is_err());
+    cfg["route"]["rules"][0]["server"] = json!("missing");
+    assert!(policy::Plan::parse(&cfg).is_err());
+}
+
+#[tokio::test]
+async fn observe_path_reports_actual_selected_outbound_protocol() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let cfg = json!({
+        "outbounds": [
+            {"type":"direct","tag":"local"},
+            {"type":"shadowsocks","tag":"primary","server":"127.0.0.1","server_port":port,"method":"aes-256-gcm","password":"secret"},
+            {"type":"trojan","tag":"secondary","server":"127.0.0.1","server_port":port,"password":"secret","tls":{"enabled":true}}
+        ],
+        "route": {
+            "final": "primary",
+            "rules": [
+                {"domain":"alt.test","outbound":"secondary"},
+                {"domain":"direct.test","outbound":"local"},
+                {"domain":"deny.test","action":"reject"}
+            ]
+        }
+    });
+    let mut p = profile::parse(&serde_json::to_vec(&cfg).unwrap()).unwrap();
+    let exit = Exit::open(
+        &mut p,
+        routes::Split::new(false, vec![]).unwrap(),
+        "profile",
+    )
+    .await
+    .unwrap();
+    assert_eq!(exit.protocol, "shadowsocks");
+    let journal = flows::Journal::default();
+    let src: SocketAddr = "198.18.0.1:12345".parse().unwrap();
+    flows::CURRENT
+        .scope(journal.clone(), async {
+            let mut dst: SocketAddr = "203.0.113.10:443".parse().unwrap();
+            let secondary = flows::Meter::start(src, dst, "TCP", exit.protocol);
+            assert!(exit
+                .observe_path(&mut dst, "tcp", "alt.test", None, "", &secondary)
+                .await
+                .is_ok());
+            let direct = flows::Meter::start(src, dst, "TCP", exit.protocol);
+            assert!(exit
+                .observe_path(&mut dst, "tcp", "direct.test", None, "", &direct)
+                .await
+                .is_ok());
+            let denied = flows::Meter::start(src, dst, "TCP", exit.protocol);
+            assert!(exit
+                .observe_path(&mut dst, "tcp", "deny.test", None, "", &denied)
+                .await
+                .is_err());
+        })
+        .await;
+    let rows = journal.snapshot();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].host, "alt.test");
+    assert_eq!(rows[0].route, "trojan");
+    assert_eq!(rows[1].host, "direct.test");
+    assert_eq!(rows[1].route, "Direct");
+    assert_eq!(rows[2].host, "deny.test");
+    assert_eq!(rows[2].route, "Rejected");
 }
 
 // Driven by test_native_vpn.py. Only the adapter side is in memory. Use the
@@ -457,7 +902,7 @@ async fn blocked_tun_write_does_not_stall_ingress() {
         send.send(Vec::new()).await.unwrap();
     };
     let (result, ()) = timeout(Duration::from_secs(2), async {
-        tokio::join!(super::super::forward(&dev, exit, tx), scenario)
+        tokio::join!(super::super::forward(&dev, exit, tx, crate::MTU), scenario)
     })
     .await
     .expect("blocked output stalled the adapter reader or shutdown");
@@ -534,4 +979,42 @@ async fn tcp_syn_retries_and_full_queues_do_not_allocate_more_stacks() {
     }
     assert_eq!(exit.plane.tcp_admitted.load(Relaxed), 1024);
     assert_eq!(exit.plane.flow_limit.load(Relaxed), 1);
+}
+
+#[tokio::test]
+async fn process_name_matches_live_tcp_and_udp_and_rejects_missing_owners() {
+    let exe = std::env::current_exe()
+        .unwrap()
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let mut cfg = json!({
+        "outbounds":[{"type":"direct","tag":"local"}],
+        "route":{"rules":[{"type":"logical","mode":"and","rules":[{"process_name":[exe]},{"process_name":"different","invert":true}],"outbound":"local"},{"action":"reject"}]}
+    });
+    let mut exit = fixture("profile", Value::Null).await;
+    exit.plan = Arc::new(policy::Plan::parse(&cfg).unwrap());
+    assert!(exit.plan.needs_process);
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dst = server.local_addr().unwrap();
+    let client = tokio::net::TcpStream::connect(dst).await.unwrap();
+    let (_stream, src) = server.accept().await.unwrap();
+    assert_eq!(client.local_addr().unwrap(), src);
+    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    for (net, origin) in [("tcp", src), ("udp", udp.local_addr().unwrap())] {
+        let mut address = dst;
+        assert_eq!(
+            exit.select(&mut address, net, "", Some(origin), "")
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(exit.select(&mut address, net, "", None, "").await.is_err());
+    }
+    for bad in [json!(""), json!([]), json!("a/b"), json!(false)] {
+        cfg["route"]["rules"][0]["rules"][0]["process_name"] = bad;
+        assert!(policy::Plan::parse(&cfg).is_err());
+    }
 }

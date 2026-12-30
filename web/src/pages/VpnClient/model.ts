@@ -16,14 +16,44 @@ export type Profile = {
   ip: string;
   settings: Selection | null;
 };
+export type LivePolicy = {
+  refresh: {
+    loading: boolean;
+    pending: boolean;
+    applied: number;
+    last_success: number;
+    failed: boolean;
+    reason: string;
+  };
+  sets: number;
+  interval_seconds?: number;
+  feeds?: {
+    tag: string;
+    update_interval: string | null;
+    http_client: string | null;
+  }[];
+  outbounds: {
+    index: number;
+    type: string;
+    tag: string;
+    enabled: boolean;
+    members?: number[];
+    selected?: number;
+    latency_ms: number | null;
+    detour?: number | null;
+  }[];
+  rules: { index: number; action: string; enabled: boolean; locked: boolean }[];
+};
 export type ManagerState = {
   system: boolean;
   offline?: boolean;
+  foreground?: boolean;
   running: boolean;
   selection: Selection | null;
   profiles: Profile[];
   error: string | null;
   status: {
+    policy?: LivePolicy;
     state: string;
     interface?: string;
     ip?: string;
@@ -45,6 +75,9 @@ export type Notice = { type: "error" | "success"; message: string };
 export type Operation =
   | { action: "save" | "connect"; settings: Selection }
   | { action: "remove" | "switch"; name: string }
+  | { action: "refresh_rules" | "test_groups" }
+  | { action: "set_rule" | "set_node"; index: number; enabled: boolean }
+  | { action: "select_member"; group: number; member: number }
   | { action: "disconnect" | "reconnect" | "personal" }
   | { action: "setup"; settings?: Selection; connect?: boolean };
 
@@ -64,6 +97,7 @@ export function defaults(profile: Profile): Selection {
 
 export function modes(profile: Profile): Mode[] {
   const choices: Mode[] = profile.private ? ["private"] : [];
+  if (profile.protocol === "direct") return ["profile"];
   if (profile.protocol) choices.push("profile", "smart", "global");
   return choices;
 }

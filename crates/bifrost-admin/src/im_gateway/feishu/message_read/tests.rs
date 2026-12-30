@@ -986,3 +986,218 @@ async fn fetch_thread_messages_enforces_limits_truncation_hydration_fallback_and
             || net_err.contains("token request failed")
     );
 }
+#[tokio::test]
+async fn fetch_container_messages_parses_user_dsl_without_hydration_and_hydrates_pure_downgrade_card(
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dsl_card_content = json!({
+        "elements": [[
+            {"image_key": "img_v3_downgrade_skip", "tag": "img"},
+            {"tag": "text", "text": "请升级至最新版本客户端，以查看内容"}
+        ]],
+        "title": null,
+        "user_dsl": json!({
+            "schema": "2.0",
+            "header": {"title": {"tag": "plain_text", "content": "告警通知"}},
+            "body": {"elements": [
+                {"tag": "markdown", "content": "<at id=ou_oncall mention_key=@_user_1></at> CPU 超过 90%"},
+                {"tag": "img", "img_key": "img_v3_cpu_graph"}
+            ]}
+        }).to_string()
+    });
+    let pure_downgrade_content = json!({
+        "elements": [[
+            {"image_key": "img_v3_stub_only", "tag": "img"},
+            {"tag": "text", "text": "请升级至最新版本客户端，以查看内容"}
+        ]],
+        "title": null
+    });
+    let hydrated_card_content = json!({
+        "schema": "2.0",
+        "header": {"title": {"tag": "plain_text", "content": "补全后的卡片"}},
+        "body": {"elements": [{"tag": "markdown", "content": "真实业务结论"}]}
+    });
+
+    let list_body = json!({
+        "code": 0,
+        "data": {
+            "has_more": false,
+            "items": [
+                {
+                    "message_id": "om_with_dsl",
+                    "chat_id": "oc_card2",
+                    "msg_type": "interactive",
+                    "sender": {"id": "cli_bot", "sender_type": "app"},
+                    "mentions": [{"key": "@_user_1", "id": "ou_oncall", "name": "Oncall"}],
+                    "body": {"content": dsl_card_content.to_string()},
+                    "create_time": "100"
+                },
+                {
+                    "message_id": "om_pure_downgrade",
+                    "chat_id": "oc_card2",
+                    "msg_type": "interactive",
+                    "sender": {"id": "cli_bot", "sender_type": "app"},
+                    "body": {"content": pure_downgrade_content.to_string()},
+                    "create_time": "200"
+                }
+            ]
+        }
+    })
+    .to_string();
+    let hydrate_body = json!({
+        "code": 0,
+        "data": {
+            "items": [{
+                "message_id": "om_pure_downgrade",
+                "chat_id": "oc_card2",
+                "msg_type": "interactive",
+                "sender": {"id": "cli_bot", "sender_type": "app"},
+                "body": {"content": hydrated_card_content.to_string()},
+                "create_time": "200"
+            }]
+        }
+    })
+    .to_string();
+
+    let dsl_hydrate_calls = Arc::new(AtomicUsize::new(0));
+    let pure_hydrate_calls = Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server_dsl_calls = Arc::clone(&dsl_hydrate_calls);
+    let server_pure_calls = Arc::clone(&pure_hydrate_calls);
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let list_body = list_body.clone();
+            let hydrate_body = hydrate_body.clone();
+            let dsl_calls = Arc::clone(&server_dsl_calls);
+            let pure_calls = Arc::clone(&server_pure_calls);
+            tokio::spawn(async move {
+                let service = service_fn(move |request: Request<Incoming>| {
+                    let list_body = list_body.clone();
+                    let hydrate_body = hydrate_body.clone();
+                    let dsl_calls = Arc::clone(&dsl_calls);
+                    let pure_calls = Arc::clone(&pure_calls);
+                    async move {
+                        let path = request.uri().path();
+                        let body = if path.ends_with("/auth/v3/tenant_access_token/internal") {
+                            r#"{"code":0,"tenant_access_token":"tok","expire":7200}"#.to_string()
+                        } else if path.ends_with("/im/v1/messages") {
+                            list_body
+                        } else if path.ends_with("/im/v1/messages/om_with_dsl") {
+                            dsl_calls.fetch_add(1, Ordering::SeqCst);
+                            r#"{"code":500,"msg":"should not hydrate card with user_dsl"}"#
+                                .to_string()
+                        } else if path.ends_with("/im/v1/messages/om_pure_downgrade") {
+                            pure_calls.fetch_add(1, Ordering::SeqCst);
+                            hydrate_body
+                        } else {
+                            r#"{"code":404,"msg":"unexpected"}"#.to_string()
+                        };
+                        Ok::<_, hyper::Error>(Response::new(Full::new(Bytes::from(body))))
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+
+    let page = FeishuProvider::new()
+        .fetch_container_messages(
+            &config(format!("http://{address}/open-apis")),
+            &FeishuContainerMessagesQuery {
+                container_id_type: "chat",
+                container_id: "oc_card2",
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("fetch chat messages");
+    task.abort();
+
+    assert_eq!(dsl_hydrate_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(pure_hydrate_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(page.messages.len(), 2);
+
+    let first = &page.messages[0];
+    assert_eq!(first.message_id, "om_with_dsl");
+    assert_eq!(first.text, "告警通知\n@_user_1 CPU 超过 90%\n[卡片图片]");
+    assert_eq!(first.images.len(), 1);
+    assert_eq!(first.images[0].file_key, "img_v3_cpu_graph");
+
+    let second = &page.messages[1];
+    assert_eq!(second.message_id, "om_pure_downgrade");
+    assert_eq!(second.text, "补全后的卡片\n真实业务结论");
+    assert!(second.images.is_empty());
+
+    // Confirm inbound event normalization produces the exact same output as container read.
+    let inbound_raw = json!({
+        "header": {"event_id": "evt_same", "event_type": "im.message.receive_v1"},
+        "event": {
+            "message": {
+                "message_id": "om_with_dsl",
+                "chat_id": "oc_card2",
+                "message_type": "interactive",
+                "content": dsl_card_content.to_string(),
+                "mentions": [{"key": "@_user_1", "id": {"open_id": "ou_oncall"}, "name": "Oncall"}]
+            },
+            "sender": {"sender_id": {"open_id": "cli_bot"}, "sender_type": "app"}
+        }
+    });
+    let inbound = normalize_feishu_event(&inbound_raw, "p")
+        .expect("inbound event")
+        .message
+        .expect("inbound message");
+    assert_eq!(inbound.text, first.text);
+    assert_eq!(
+        inbound
+            .images
+            .iter()
+            .map(|i| &i.file_key)
+            .collect::<Vec<_>>(),
+        first.images.iter().map(|i| &i.file_key).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn merge_forward_child_card_with_user_dsl_renders_mentions_and_keeps_only_business_images() {
+    let child_card = json!({
+        "elements": [[
+            {"image_key": "img_v3_downgrade_child", "tag": "img"},
+            {"tag": "text", "text": "请升级至最新版本客户端，以查看内容"}
+        ]],
+        "title": null,
+        "user_dsl": json!({
+            "schema": "2.0",
+            "header": {"title": {"tag": "plain_text", "content": "转发卡片"}},
+            "body": {"elements": [
+                {"tag": "markdown", "content": "<at id=ou_bob mention_key=@_user_1></at> 请查看 ![chart](img_v3_child_biz)"}
+            ]}
+        }).to_string()
+    });
+    let root = json!({"message_id": "mf_root", "chat_id": "oc_chat", "msg_type": "merge_forward"});
+    let child = json!({
+        "message_id": "om_child_card",
+        "upper_message_id": "mf_root",
+        "chat_id": "oc_chat",
+        "msg_type": "interactive",
+        "sender": {"id": "cli_bot", "sender_type": "app"},
+        "mentions": [{"key": "@_user_1", "id": "ou_bob", "name": "Bob"}],
+        "body": {"content": child_card.to_string()}
+    });
+    let parsed = parse_items("mf_root", &[root, child]).expect("parse merge_forward with card2");
+    assert!(parsed.text.contains("转发卡片"));
+    assert!(parsed.text.contains("<at id=ou_bob>Bob</at> 请查看"));
+    assert!(!parsed.text.contains("请升级至最新版本客户端"));
+    assert_eq!(parsed.images.len(), 1);
+    assert_eq!(parsed.images[0].file_key, "img_v3_child_biz");
+    assert_eq!(
+        parsed.images[0].source_message_id.as_deref(),
+        Some("om_child_card")
+    );
+}

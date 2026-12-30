@@ -32,7 +32,9 @@ impl Selection {
         let p = profile::load(dir, &self.profile)?;
         if (self.mode != "smart" && !self.direct.is_empty())
             || !matches!(&*self.mode, "global" | "private" | "smart" | "profile")
-            || (self.mode != "private" && p.gateway.is_none())
+            || (self.mode != "private"
+                && p.gateway.is_none()
+                && (p.keys.is_some() || self.mode != "profile"))
             || (self.mode == "private" && p.keys.is_none())
             || self.direct.len() > 128
             || self.listen_tcp.len() + self.listen_udp.len() > 128
@@ -107,7 +109,7 @@ fn profiles(dir: &Path) -> io::Result<Vec<Value>> {
                         Some(c) => Some(c.clone()),
                         None => saved_options(dir, name)?,
                     };
-                    list.push(json!({"name":name,"settings":settings,"ip":p.ip,"protocol":p.gateway.as_ref().map(|g|g.protocol.name()),"private":p.keys.is_some(),"detour":p.detour}));
+                    list.push(json!({"name":name,"settings":settings,"ip":p.ip,"protocol":p.gateway.as_ref().map(|g|g.protocol.name()).or_else(||p.keys.is_none().then_some("direct")),"private":p.keys.is_some(),"detour":p.detour}));
                 }
             }
         }
@@ -130,6 +132,30 @@ fn read_selection(root: &Path) -> io::Result<Option<Selection>> {
     }
     Ok(Some(serde_json::from_slice(&profile::bytes(&path)?)?))
 }
+// A foreground client owns the adapter lock but has no managed selection.
+// Never infer its profile from a saved selection or trust a stale descriptor.
+fn foreground_active(dir: &Path) -> io::Result<bool> {
+    Ok(dir.join("session.json").try_exists()? && try_session_lock(dir)?.is_none())
+}
+
+async fn foreground_action(dir: &Path, path: &str, online: bool) -> io::Result<Value> {
+    let command = match path {
+        "/state" => {
+            let status: Value = serde_json::from_str(&request(dir, Command::Status).await?)?;
+            return Ok(json!({
+                "manager_online":online, "foreground":true, "system":false,
+                "running":true, "selection":null, "profiles":profiles(dir)?,
+                "status":status, "error":null
+            }));
+        }
+        "/disconnect" => Command::Disconnect,
+        "/reconnect" => Command::Reconnect,
+        _ => return Err(invalid("Disconnect the foreground VPN first")),
+    };
+    request(dir, command).await?;
+    Ok(json!({"ok":true}))
+}
+
 impl Manager {
     fn start(&mut self, config: &Selection) -> io::Result<()> {
         if self.running.is_some() {
@@ -167,6 +193,17 @@ impl Manager {
     }
     async fn action(&mut self, path: &str, data: &[u8]) -> io::Result<Value> {
         self.check().await;
+        if !self.system
+            && self.running.is_none()
+            && path != "/flows"
+            && foreground_active(&self.root)?
+        {
+            return foreground_action(&self.root, path, true).await;
+        }
+        self.apply(path, data).await
+    }
+
+    async fn apply(&mut self, path: &str, data: &[u8]) -> io::Result<Value> {
         let dir = &self.root;
         match path {
             "/flows" => return Ok(serde_json::to_value(self.journal.snapshot())?),
@@ -231,6 +268,17 @@ impl Manager {
             "/setup" if !self.system && self.running.is_none() && data.is_empty() => {
                 startup::open().await?;
             }
+            _ if self.running.is_some()
+                && (path == "/refresh-rules" || path.starts_with("/rules/")) =>
+            {
+                let action = if path == "/refresh-rules" {
+                    crate::RulesAction::Refresh
+                } else {
+                    parse_rules_path(path)?
+                };
+                let raw = request(dir, Command::Rules { action }).await?;
+                return Ok(serde_json::from_str(&raw)?);
+            }
             "/disconnect" => self.stop().await,
             "/reconnect" => {
                 let config = self
@@ -274,6 +322,28 @@ impl Manager {
         }
         Ok(json!({"ok":true}))
     }
+}
+fn parse_rules_path(path: &str) -> io::Result<crate::RulesAction> {
+    let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    let idx = |s: &str| s.parse::<usize>().map_err(|_| invalid("Invalid index"));
+    let flag = |s: &str| s.parse::<bool>().map_err(|_| invalid("Invalid flag"));
+    Ok(match parts.as_slice() {
+        ["rules", "refresh"] => crate::RulesAction::Refresh,
+        ["rules", "test"] => crate::RulesAction::Test,
+        ["rules", "rule", i, on] => crate::RulesAction::Rule {
+            index: idx(i)?,
+            enabled: flag(on)?,
+        },
+        ["rules", "node", i, on] => crate::RulesAction::Node {
+            index: idx(i)?,
+            enabled: flag(on)?,
+        },
+        ["rules", "select", g, m] => crate::RulesAction::Select {
+            group: idx(g)?,
+            member: idx(m)?,
+        },
+        _ => return Err(invalid("Unknown rules action")),
+    })
 }
 type Shared = Rc<tokio::sync::Mutex<Manager>>;
 fn response(code: u16, mime: &str, body: impl Into<Bytes>) -> Response<Full<Bytes>> {
@@ -597,5 +667,68 @@ mod tests {
             }
         };
         tokio::select! {r=run(&dir,true)=>panic!("{r:?}"),r=timeout(Duration::from_secs(5),check)=>r.unwrap()}
+    }
+
+    #[tokio::test]
+    async fn manager_forwards_live_rule_requests_to_active_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("vpn");
+        profile::prepare(&dir).unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let local = Local {
+            port: listener.local_addr().unwrap().port(),
+            token: uuid::Uuid::new_v4().to_string(),
+        };
+        profile::persist(
+            &dir,
+            &dir.join("session.json"),
+            &serde_json::to_vec(&local).unwrap(),
+        )
+        .unwrap();
+        let serve = async {
+            for expected in ["/rules/refresh", "/rules/select/2/1"] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let svc = hyper::service::service_fn(
+                    move |r: Request<hyper::body::Incoming>| async move {
+                        assert_eq!(r.uri().path(), expected);
+                        Ok::<_, Infallible>(response(
+                            200,
+                            "application/json",
+                            json!({"path":expected}).to_string(),
+                        ))
+                    },
+                );
+                hyper::server::conn::http1::Builder::new()
+                    .keep_alive(false)
+                    .serve_connection(TokioIo::new(socket), svc)
+                    .await
+                    .unwrap();
+            }
+        };
+        let mut manager = Manager {
+            journal: Default::default(),
+            root: dir,
+            selected: None,
+            running: Some(tokio::spawn(std::future::pending())),
+            failure: None,
+            system: true,
+        };
+        let check = async {
+            assert_eq!(
+                manager.action("/refresh-rules", &[]).await.unwrap()["path"],
+                "/rules/refresh"
+            );
+            assert_eq!(
+                manager.action("/rules/select/2/1", &[]).await.unwrap()["path"],
+                "/rules/select/2/1"
+            );
+            assert!(manager.action("/rules/invalid", &[]).await.is_err());
+            manager.stop().await;
+        };
+        timeout(Duration::from_secs(5), async {
+            tokio::join!(serve, check);
+        })
+        .await
+        .unwrap();
     }
 }

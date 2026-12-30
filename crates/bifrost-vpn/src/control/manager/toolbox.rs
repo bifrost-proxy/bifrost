@@ -30,6 +30,20 @@ enum Action {
         connect: bool,
     },
     Personal,
+    RefreshRules,
+    TestGroups,
+    SelectMember {
+        group: usize,
+        member: usize,
+    },
+    SetRule {
+        index: usize,
+        enabled: bool,
+    },
+    SetNode {
+        index: usize,
+        enabled: bool,
+    },
 }
 
 /// A local WebUI can manage the invoking user's profiles, but cannot supply
@@ -171,6 +185,37 @@ async fn manage<F: std::future::Future<Output = io::Result<()>>>(
     } else {
         None
     };
+    let rules = match action {
+        Action::RefreshRules => Some(("/rules/refresh".into(), crate::RulesAction::Refresh)),
+        Action::TestGroups => Some(("/rules/test".into(), crate::RulesAction::Test)),
+        Action::SetRule { index, enabled } => Some((
+            format!("/rules/rule/{index}/{enabled}"),
+            crate::RulesAction::Rule { index, enabled },
+        )),
+        Action::SetNode { index, enabled } => Some((
+            format!("/rules/node/{index}/{enabled}"),
+            crate::RulesAction::Node { index, enabled },
+        )),
+        Action::SelectMember { group, member } => Some((
+            format!("/rules/select/{group}/{member}"),
+            crate::RulesAction::Select { group, member },
+        )),
+        _ => None,
+    };
+    if let Some((rules_path, rules_action)) = rules {
+        let raw = if let Some((local, _)) = service {
+            cli::send(&local, &rules_path, vec![]).await?
+        } else {
+            crate::control::request(
+                dir,
+                Command::Rules {
+                    action: rules_action,
+                },
+            )
+            .await?
+        };
+        return Ok(serde_json::from_str(&raw)?);
+    }
     let (path, data) = match action {
         Action::Import { name, content } => {
             let dest = profile::path(dir, &name)?;
@@ -496,5 +541,82 @@ mod service_tests {
             assert_eq!(profiles(&dir).unwrap().len(), 2);
         };
         tokio::select! {r=run(&machine,true)=>panic!("{r:?}"),r=timeout(Duration::from_secs(10),check)=>r.unwrap()}
+    }
+
+    #[tokio::test]
+    async fn system_service_forwards_live_rule_actions_and_rejects_bad_paths() {
+        assert!(parse_rules_path("/rules/unknown").is_err());
+        assert!(parse_rules_path("/rules/rule/x/true").is_err());
+        assert!(parse_rules_path("/rules/node/0/maybe").is_err());
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("personal");
+        let endpoint = tmp.path().join("grant");
+        profile::prepare(&dir).unwrap();
+        fs::write(dir.join("use-service"), []).unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let local = Local {
+            port: listener.local_addr().unwrap().port(),
+            token: uuid::Uuid::new_v4().to_string(),
+        };
+        fs::write(&endpoint, serde_json::to_vec(&local).unwrap()).unwrap();
+        let expected = [
+            "/rules/refresh",
+            "/rules/test",
+            "/rules/rule/0/false",
+            "/rules/node/1/true",
+            "/rules/select/2/1",
+        ];
+        let serve = async {
+            for target in expected {
+                for _ in 0..2 {
+                    let (socket, _) = listener.accept().await.unwrap();
+                    let service = hyper::service::service_fn(
+                        move |r: Request<hyper::body::Incoming>| async move {
+                            let path = r.uri().path();
+                            let body = if path == "/state" {
+                                json!({"system":true,"manager_online":true,"running":true,"profiles":[]})
+                            } else {
+                                assert_eq!(path, target);
+                                assert!(parse_rules_path(path).is_ok());
+                                json!({"forwarded":path})
+                            };
+                            Ok::<_, Infallible>(response(200, "application/json", body.to_string()))
+                        },
+                    );
+                    hyper::server::conn::http1::Builder::new()
+                        .keep_alive(false)
+                        .serve_connection(TokioIo::new(socket), service)
+                        .await
+                        .unwrap();
+                }
+            }
+        };
+        let check = async {
+            let call = |v| manage(&dir, &endpoint, v, || async { Ok(()) });
+            for (payload, target) in [
+                (json!({"action":"refresh_rules","system":true}), expected[0]),
+                (json!({"action":"test_groups","system":true}), expected[1]),
+                (
+                    json!({"action":"set_rule","index":0,"enabled":false,"system":true}),
+                    expected[2],
+                ),
+                (
+                    json!({"action":"set_node","index":1,"enabled":true,"system":true}),
+                    expected[3],
+                ),
+                (
+                    json!({"action":"select_member","group":2,"member":1,"system":true}),
+                    expected[4],
+                ),
+            ] {
+                let res = call(payload).await.unwrap();
+                assert_eq!(res["forwarded"], target);
+            }
+        };
+        timeout(Duration::from_secs(10), async {
+            tokio::join!(serve, check);
+        })
+        .await
+        .unwrap();
     }
 }

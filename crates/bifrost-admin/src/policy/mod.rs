@@ -12,7 +12,9 @@ use std::{
     sync::Arc,
 };
 mod account;
+mod balance;
 pub use account::{Assignment, Override, Plan};
+pub use balance::Reservation;
 pub mod devices;
 mod profile;
 pub mod profile_sync;
@@ -72,6 +74,8 @@ pub struct Group {
     pub options: Vec<String>,
     pub default: String,
     pub mode: String,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub weights: std::collections::BTreeMap<String, u16>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -206,7 +210,10 @@ impl Document {
         let target =
             |s: &str| matches!(s, "auto" | "direct") || self.nodes.iter().any(|n| n.id == s);
         for g in &self.groups {
-            if !matches!(g.mode.as_str(), "select" | "fixed" | "urltest")
+            if !matches!(
+                g.mode.as_str(),
+                "select" | "fixed" | "urltest" | "weighted" | "affinity" | "least"
+            ) || !g.valid_members(self)
                 || !g.options.contains(&g.default)
                 || g.options.iter().any(|x| x != "local" && !target(x))
                 || g.options.iter().collect::<HashSet<_>>().len() != g.options.len()
@@ -234,7 +241,7 @@ impl Document {
             ) || !valid(&b.user)
                 || (!b.device.is_empty() && !valid(&b.device))
                 || !users.insert((&b.protocol, &b.user))
-                || (!target(&b.target) && b.target != "deny")
+                || (!target(&b.target) && b.target != "deny" && self.pool(&b.target).is_none())
             {
                 return Err(format!("Invalid binding {}", b.user));
             }
@@ -256,6 +263,7 @@ impl Document {
     pub fn decide_target<'a>(&'a self, mut target: &'a str, host: &str) -> Decision<'a> {
         if !matches!(target, "inherit" | "auto" | "direct" | "deny")
             && !self.nodes.iter().any(|n| n.id == target)
+            && self.pool(target).is_none()
         {
             target = "deny";
         }
@@ -275,7 +283,9 @@ impl Document {
                         break;
                     };
                     matched = Some(r.set.as_str());
-                    if !matches!(g.default.as_str(), "auto" | "local") {
+                    if g.is_pool() {
+                        target = &g.id;
+                    } else if !matches!(g.default.as_str(), "auto" | "local") {
                         target = &g.default
                     }
                     break;
@@ -308,12 +318,15 @@ pub struct View {
     history: Vec<(u64, Document)>,
     #[serde(skip)]
     pub broken: bool,
+    #[serde(skip)]
+    distribution: balance::Distribution,
 }
 #[derive(Default)]
 pub struct Center {
     pub devices: devices::Devices,
     path: PathBuf,
     current: RwLock<Arc<View>>,
+    pool_permits: Mutex<balance::Permits>,
     writer: Mutex<()>,
     receipts: Mutex<std::collections::BTreeMap<String, profile_sync::Receipt>>,
     fetches: Mutex<account::Ledger>,
@@ -365,6 +378,7 @@ impl Center {
             devices: devices::Devices::open(dir),
             path,
             current: RwLock::new(Arc::new(state)),
+            pool_permits: Default::default(),
             writer: Mutex::new(()),
             observed: Default::default(),
             receipts: Default::default(),
@@ -436,6 +450,7 @@ impl Center {
             next.history.remove(0);
         }
         next.document = document;
+        next.distribution = Default::default();
         next.revision = revision.checked_add(1).ok_or("Revision overflow")?;
         let save = || -> std::io::Result<()> {
             let mut file = tempfile::NamedTempFile::new_in(
@@ -451,7 +466,9 @@ impl Center {
         save().map_err(|_| "Cannot persist policy")?;
         let next = Arc::new(next);
         let mut counts = self.observed.lock();
+        let mut permits = self.pool_permits.lock();
         *self.current.write() = next.clone();
+        permits.revoke(&next.document);
         counts.clear();
         Ok(next)
     }

@@ -169,9 +169,9 @@ pub(crate) fn config(
 }
 
 #[derive(Debug)]
-pub(crate) struct ClientStream {
+pub(crate) struct ClientStream<T = TcpStream> {
     pub(crate) session: Option<tokio::sync::OwnedSemaphorePermit>,
-    inner: CryptoStream<TcpStream>,
+    inner: CryptoStream<T>,
     check_request_salt: bool,
     write_limit: usize,
 }
@@ -182,7 +182,7 @@ impl ClientStream {
     }
 }
 
-impl AsyncRead for ClientStream {
+impl<T: AsyncRead + AsyncWrite + Unpin> AsyncRead for ClientStream<T> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
@@ -205,7 +205,7 @@ impl AsyncRead for ClientStream {
     }
 }
 
-impl AsyncWrite for ClientStream {
+impl<T: AsyncRead + AsyncWrite + Unpin> AsyncWrite for ClientStream<T> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
@@ -239,7 +239,18 @@ pub(crate) async fn client(
     host: &str,
     port: u16,
 ) -> io::Result<ClientStream> {
-    let config = config(stream.peer_addr()?, method, password)?;
+    let server = stream.peer_addr()?;
+    client_over(stream, server, method, password, host, port).await
+}
+pub(crate) async fn client_over<T: AsyncRead + AsyncWrite + Unpin>(
+    stream: T,
+    server: SocketAddr,
+    method: &str,
+    password: &str,
+    host: &str,
+    port: u16,
+) -> io::Result<ClientStream<T>> {
+    let config = config(server, method, password)?;
     let addr = target(host, port)?;
     let is_2022 = config.method().is_aead_2022();
     let mut request = BytesMut::with_capacity(addr.serialized_len() + 2);
@@ -307,7 +318,12 @@ pub(crate) async fn associate(
         .map_err(|_| io::Error::other("Invalid Shadowsocks server"))?;
     let cfg = config(endpoint, method, password)?;
     let dest = target(host, port)?;
-    let socket = connected_udp(server).await?;
+    let pipe = crate::vpn_egress::circuit::Pipe::current();
+    let socket = if pipe.is_none() {
+        Some(connected_udp(server).await?)
+    } else {
+        None
+    };
     let mut control = UdpSocketControlData::default();
     control.client_session_id = rand::random();
     if !cfg.identity_keys().is_empty() {
@@ -321,11 +337,11 @@ pub(crate) async fn associate(
                 let Some(payload) = input else { return Ok(()) };
                 packet.clear();
                 encrypt_client_payload(&CLIENT, cfg.method(), cfg.key(), &dest, &control, cfg.identity_keys(), &payload, &mut packet);
-                socket.send(&packet).await?;
+                if let Some(pipe)=&pipe {pipe.send(&packet).await?}else{socket.as_ref().unwrap().send(&packet).await?;}
                 flow.sent(payload.len());
                 control.packet_id += 1;
             }
-            n = socket.recv(&mut buf) => {
+            n = async {match &pipe {Some(p)=>p.receive(&mut buf).await,None=>socket.as_ref().unwrap().recv(&mut buf).await}} => {
                 let Some((len, src, _)) = decode(&CLIENT, &cfg, &mut buf[..n?], Some(&control)) else {
                     continue;
                 };
@@ -388,6 +404,22 @@ pub(crate) struct Listener {
     dns: Arc<crate::dns::DnsResolver>,
 }
 
+// TCP and UDP allocate ephemeral ports independently. Keep the TCP
+// reservation until both sockets are bound. Never move a configured port.
+async fn pair_udp(addr: SocketAddr, mut tcp: TcpListener) -> io::Result<(TcpListener, UdpSocket)> {
+    let mut retries = if addr.port() == 0 { 15 } else { 0 };
+    loop {
+        match UdpSocket::bind(tcp.local_addr()?).await {
+            Ok(udp) => return Ok((tcp, udp)),
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse && retries > 0 => {
+                retries -= 1;
+                tcp = TcpListener::bind(addr).await?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 pub(crate) async fn bind(
     addr: SocketAddr,
     method: &str,
@@ -424,7 +456,7 @@ pub(crate) async fn bind(
         config.set_user_manager(manager);
     }
     let tcp = TcpListener::bind(addr).await?;
-    let udp = UdpSocket::bind(tcp.local_addr()?).await?;
+    let (tcp, udp) = pair_udp(addr, tcp).await?;
     Ok(Listener {
         inspection: None,
         policies: Default::default(),
@@ -776,7 +808,7 @@ impl Listener {
                         Some((_, socket,meter)) => {
                             let n = socket.recv(&mut buf).await?;
                             if let Some(m)=meter{m.add(0,n as u64);}
-                            Ok::<_, io::Error>((Address::SocketAddress(socket.peer_addr()?), buf[..n].to_vec()))
+                            Ok::<_, io::Error>((Address::SocketAddress(routing::reply_source(&dst, socket.peer_addr()?)), buf[..n].to_vec()))
                         }
                         None => std::future::pending().await,
                     }
@@ -838,6 +870,23 @@ mod tests {
     const KEY_128: &str = "AAECAwQFBgcICQoLDA0ODw==";
     const KEY_256: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
     const LOCAL: &str = "127.0.0.1:0";
+
+    #[tokio::test]
+    async fn ephemeral_pair_retries_udp_collision_but_fixed_port_fails() -> io::Result<()> {
+        let ephemeral: SocketAddr = LOCAL.parse().unwrap();
+        let (tcp, occupied) = pair_udp(ephemeral, TcpListener::bind(ephemeral).await?).await?;
+        let first = occupied.local_addr()?;
+        assert_eq!(tcp.local_addr()?, first);
+        let (new_tcp, new_udp) = pair_udp(ephemeral, tcp).await?;
+        assert_ne!(new_tcp.local_addr()?, first);
+        assert_eq!(new_tcp.local_addr()?, new_udp.local_addr()?);
+        let retry = TcpListener::bind(first).await?;
+        let error = pair_udp(first, retry).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
+        // No TCP listener may survive the failed pair.
+        let _released = TcpListener::bind(first).await?;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn unbound_private_tcp_and_udp_are_denied_before_ordinary_routing() -> io::Result<()> {
@@ -1116,9 +1165,9 @@ mod tests {
     }
 
     async fn exercise_client(addr: SocketAddr, method: &str, pass: &str) -> io::Result<()> {
-        let origin = TcpListener::bind(LOCAL).await?;
+        let (origin, udp) =
+            pair_udp(LOCAL.parse().unwrap(), TcpListener::bind(LOCAL).await?).await?;
         let dst = origin.local_addr()?;
-        let udp = UdpSocket::bind(dst).await?;
         let stream = TcpStream::connect(addr).await?;
         let mut io = client(stream, method, pass, "127.0.0.1", dst.port()).await?;
         let (mut peer, _) = timeout(CONNECT_TIMEOUT, origin.accept()).await??;

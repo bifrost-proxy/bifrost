@@ -91,3 +91,9 @@ Set BIFROST_BIN and SING_BOX_BIN to the two executables and run
 1. The first scenario starts four Bifrost processes, one client, one entry and two exits. Use an exact east.example rule and a **.west.example wildcard matching api.v1.west.example on explicit port 443. Each exit rewrites the destination to a different loopback origin. Keep both connections open and verify each origin receives only its own hostname, reading the replies in reverse order.
 2. Repeat all four Trojan and Shadowsocks entry and exit combinations with a sing-box client. With an invalid exit password, neither TCP nor UDP may reach the domain target. With the correct password both must echo. Unmatched IPv4 traffic must echo in both runs.
 3. For IP-only targets verify a real TLS ClientHello and an HTTP request select the hostname rule and preserve the original bytes. Verify route diagnostics include timing and identification source without exposing passwords or profile URLs. Expect 26 PASS lines and a successful exit.
+
+## TC-EPI-14 — Dual transport port allocation
+
+1. With an isolated data directory and system proxy changes disabled, start a local Shadowsocks listener at `127.0.0.1:0`. Inspect the process sockets. TCP and UDP must share one allocated port.
+2. Hold a UDP socket open on loopback. Request that exact port for Shadowsocks. Startup must fail and another TCP listener must be able to bind it immediately.
+3. Release the socket and run `test_sing_box_encrypted.py --protocol shadowsocks --role server --method aes-256-gcm`. Verify TCP and UDP payloads against the reference client.
