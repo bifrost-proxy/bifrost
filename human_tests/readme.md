@@ -209,6 +209,7 @@
 | [vpn-profile-sync.md](./vpn-profile-sync.md) | VPN 全量配置同步 | 4 | 真实 TUN 五协议、组合连接、在线升级、回滚和策略发布 |
 | [vpn-client-manager.md](./vpn-client-manager.md) | 原生 VPN 管理 | 5 | 文件导入、CLI 与浏览器联动、隔离网关和虚拟机系统服务 |
 | [toolbox-vpn-client.md](./toolbox-vpn-client.md) | 工具箱 VPN 客户端 | 8 | 导入、CLI 联动、授权续连、服务离线、网络与观测统计、四协议双向字节核对 |
+| [vpn-tuning-reload.md](./vpn-tuning-reload.md) | VPN 配置热更新 | 1 | 相同修改时间与大小的编辑、无效值、保存和重启 |
 | [vpn-macos-strict.md](./vpn-macos-strict.md) | macOS 严格路由 | 1 | 单栈 TUN 的 IPv6 保护、IPv4 收发与退出恢复 |
 | [vpn-system-ech.md](./vpn-system-ech.md) | 原生 VPN 路由与 ECH | 5 | 系统 TCP、严格路由、WireGuard 多对端和全局路由、ECH 握手及错误配置 |
 | [vpn-multipath.md](./vpn-multipath.md) | 多节点与规则刷新 | 23 | 前台会话联动、网关分发、多跳回滚、真实订阅刷新、工具箱、UDP 改写与撤权、HY2 容量与 TUN 路由、匹配与 DNS、本机代理、自定义 SRS、公钥固定、WebSocket、进程分流、本机 Clash 控制、HY2 跳端口、TUIC 会话恢复、H2Mux、SS HTTP 封装与 WireGuard 跨网段回程 |

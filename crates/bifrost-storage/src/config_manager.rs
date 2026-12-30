@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use bifrost_core::{BifrostError, Result};
+use sha2::{Digest, Sha256};
 use tokio::sync::{broadcast, RwLock};
 use tracing::info;
 
@@ -69,11 +70,15 @@ impl ConfigChangeEvent {
     }
 }
 
+// Equal-length edits can share an mtime, especially on Windows. Compare the
+// bytes we parse, including when suppressing a previously invalid edit.
+type TuningStamp = [u8; 32];
+
 #[derive(Debug, Default)]
 struct DiskTuningWatch {
     last_checked: Option<std::time::Instant>,
-    last_stamp: Option<(std::time::SystemTime, u64)>,
-    last_invalid_stamp: Option<(std::time::SystemTime, u64)>,
+    last_stamp: Option<TuningStamp>,
+    last_invalid_stamp: Option<TuningStamp>,
 }
 
 #[derive(serde::Deserialize, Default)]
@@ -177,14 +182,23 @@ impl ConfigManager {
         self.config.try_read().ok().map(|g| g.clone())
     }
 
-    fn read_file_stamp(path: &Path) -> Option<(std::time::SystemTime, u64)> {
-        let meta = std::fs::metadata(path).ok()?;
-        let modified = meta.modified().ok()?;
-        Some((modified, meta.len()))
+    fn read_file_stamp(path: &Path) -> Option<TuningStamp> {
+        Some(Sha256::digest(std::fs::read(path).ok()?).into())
+    }
+
+    fn tuning_changed(&self, stamp: TuningStamp) -> bool {
+        let watch = self
+            .disk_tuning_watch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Some(stamp) != watch.last_stamp && Some(stamp) != watch.last_invalid_stamp
     }
 
     fn record_disk_stamp(&self) {
-        let stamp = Self::read_file_stamp(&self.data_dir.join("config.toml"));
+        self.record_tuning_stamp(Self::read_file_stamp(&self.data_dir.join("config.toml")));
+    }
+
+    fn record_tuning_stamp(&self, stamp: Option<TuningStamp>) {
         let mut watch = self
             .disk_tuning_watch
             .lock()
@@ -197,7 +211,7 @@ impl ConfigManager {
     fn record_invalid_disk_tuning(
         &self,
         config_path: &Path,
-        stamp: Option<(std::time::SystemTime, u64)>,
+        stamp: Option<TuningStamp>,
         reason: &str,
     ) {
         let mut watch = self
@@ -217,20 +231,12 @@ impl ConfigManager {
 
     fn merge_disk_vpn_tuning_if_modified(&self, target: &mut UnifiedConfig) {
         let config_path = self.data_dir.join("config.toml");
-        let stamp = Self::read_file_stamp(&config_path);
-        let modified = {
-            let watch = self
-                .disk_tuning_watch
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            stamp != watch.last_stamp && stamp != watch.last_invalid_stamp
-        };
-        if !modified {
-            return;
-        }
         let Ok(content) = std::fs::read_to_string(&config_path) else {
             return;
         };
+        if !self.tuning_changed(Sha256::digest(content.as_bytes()).into()) {
+            return;
+        }
         let Ok(parsed) = toml::from_str::<DiskVpnTuningFile>(&content) else {
             return;
         };
@@ -255,11 +261,19 @@ impl ConfigManager {
     /// Reload `[vpn.quic]` and `[vpn.tunnel]` from `config.toml` if valid.
     /// Returns `true` when in-memory settings changed.
     pub async fn reload_vpn_tuning_from_disk(&self) -> bool {
+        self.reload_vpn_tuning(false).await
+    }
+
+    async fn reload_vpn_tuning(&self, only_changed: bool) -> bool {
         let config_path = self.data_dir.join("config.toml");
-        let stamp = Self::read_file_stamp(&config_path);
         let Ok(content) = std::fs::read_to_string(&config_path) else {
             return false;
         };
+        let digest = Sha256::digest(content.as_bytes()).into();
+        if only_changed && !self.tuning_changed(digest) {
+            return false;
+        }
+        let stamp = Some(digest);
         let parsed: DiskVpnTuningFile = match toml::from_str(&content) {
             Ok(v) => v,
             Err(err) => {
@@ -268,7 +282,7 @@ impl ConfigManager {
             }
         };
         let Some(vpn) = parsed.vpn else {
-            self.record_disk_stamp();
+            self.record_tuning_stamp(stamp);
             return false;
         };
         if let Some(quic) = vpn.quic {
@@ -301,8 +315,8 @@ impl ConfigManager {
                 changed = true;
             }
         }
+        self.record_tuning_stamp(stamp);
         drop(config);
-        self.record_disk_stamp();
         if changed {
             tracing::info!(
                 path = %config_path.display(),
@@ -334,12 +348,11 @@ impl ConfigManager {
                 false
             } else {
                 watch.last_checked = Some(now);
-                let current_stamp = Self::read_file_stamp(&self.data_dir.join("config.toml"));
-                current_stamp != watch.last_stamp && current_stamp != watch.last_invalid_stamp
+                true
             }
         };
         if should_reload {
-            let _ = self.reload_vpn_tuning_from_disk().await;
+            let _ = self.reload_vpn_tuning(true).await;
         }
     }
 
