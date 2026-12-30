@@ -30,12 +30,29 @@ cleanup() {
 }
 trap cleanup EXIT
 
+HEALTH_PORT=""
 wait_for_admin() {
     local deadline=$((SECONDS + 45))
+    local status
     while (( SECONDS < deadline )); do
         if env NO_PROXY="*" no_proxy="*" curl -fsS --max-time 2 \
-            "http://127.0.0.1:${PROXY_PORT}/_bifrost/api/auth/status" >/dev/null 2>&1; then
-            return 0
+            "http://127.0.0.1:${PROXY_PORT}/_bifrost/api/auth/status" >/dev/null 2>&1 &&
+            # The admin socket can accept requests before runtime metadata is published.
+            HEALTH_PORT="$(jq -er --argjson pid "$PROXY_PID" --argjson port "$PROXY_PORT" '
+                select(.pid == $pid and .port == $port)
+                | .health_port | select(type == "number" and . > 0 and . <= 65535)
+            ' "${TEST_DATA_DIR}/runtime.json" 2>/dev/null)"; then
+            # Remote Invoke initializes asynchronously after the admin listener.
+            # Only its startup response is transient. Keep the later 200 assertion.
+            status="$(request_admin_status GET /api/remote-invoke/status)"
+            if [[ "$status" == 200 ]]; then
+                return 0
+            fi
+            if [[ "$status" != 503 ]] || ! jq -e '.error == "Remote invoke not enabled"' \
+                "${TEST_DATA_DIR}/last-admin-response.json" >/dev/null; then
+                echo "[FAIL] unexpected Remote Invoke startup status $status" >&2
+                return 1
+            fi
         fi
         if [[ -n "$PROXY_PID" ]] && ! kill -0 "$PROXY_PID" 2>/dev/null; then
             cat "${TEST_DATA_DIR}/proxy.log" || true
@@ -43,6 +60,7 @@ wait_for_admin() {
         fi
         sleep 0.2
     done
+    echo "[FAIL] timed out waiting for admin, Remote Invoke and runtime health port for PID $PROXY_PID" >&2
     cat "${TEST_DATA_DIR}/proxy.log" || true
     return 1
 }
@@ -148,13 +166,6 @@ export BIFROST_RESOURCE_PRESSURE_OVERRIDE=critical
     >"${TEST_DATA_DIR}/proxy.log" 2>&1 &
 PROXY_PID=$!
 wait_for_admin
-
-HEALTH_PORT="$("$PYTHON_BIN" - "${TEST_DATA_DIR}/runtime.json" <<'PY'
-import json, sys
-with open(sys.argv[1], encoding="utf-8") as handle:
-    print(json.load(handle)["health_port"])
-PY
-)"
 
 HEALTH_JSON="$(env NO_PROXY="*" no_proxy="*" curl -fsS \
     "http://127.0.0.1:${HEALTH_PORT}/health")"
