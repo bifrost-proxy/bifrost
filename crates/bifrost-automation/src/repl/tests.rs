@@ -2281,3 +2281,73 @@ async fn repl_wait_for_element_and_signature_hints_work_sync_and_async() {
     }
     assert!(super::repl_method_signature_hint("unknown", "noop").is_none());
 }
+
+#[tokio::test]
+async fn repl_docs_and_error_hints_cover_tabs_state_shapes_new_tab_alias_and_top_level_return() {
+    let (_dir, mgr, _backend) = make_test_manager();
+
+    let browser_docs = super::render_repl_docs(
+        Some("browser"),
+        AutomationScope::Control,
+        AutomationScope::Control,
+    );
+    assert!(browser_docs.contains("no top-level `return`"));
+    assert!(browser_docs.contains("array is `.tabs`"));
+    assert!(browser_docs.contains("snapshot?:{elements}"));
+    assert!(browser_docs.contains("alias `newTab`"));
+    assert!(browser_docs.contains("~10s per-CDP-command timeout"));
+
+    let computer_docs = super::render_repl_docs(
+        Some("computer"),
+        AutomationScope::Control,
+        AutomationScope::Control,
+    );
+    assert!(computer_docs.contains("coordinate_space?:'logical'|'image'"));
+
+    // Top-level return syntax error includes trailing-expression hint
+    let syn_err = mgr
+        .execute_repl(
+            &json!({ "session_id": "ergo-ret", "code": "const a = 1; return a;" }),
+            AutomationScope::Observe,
+            AutomationScope::Observe,
+        )
+        .await
+        .unwrap_err()
+        .to_structured();
+    assert_eq!(syn_err.error_code, "REPL_SYNTAX_ERROR");
+    assert!(syn_err
+        .hint
+        .as_deref()
+        .is_some_and(|h| h.contains("final expression")));
+
+    // TypeError: not a function includes tabs/state shape hint
+    let type_err = mgr
+        .execute_repl(
+            &json!({ "session_id": "ergo-type", "code": "const obj = { tabs: [] }; obj.filter(x => x);" }),
+            AutomationScope::Observe,
+            AutomationScope::Observe,
+        )
+        .await
+        .unwrap_err()
+        .to_structured();
+    assert_eq!(type_err.error_code, "REPL_RUNTIME_ERROR");
+    assert!(type_err
+        .hint
+        .as_deref()
+        .is_some_and(|h| h.contains("browser.tabs()") && h.contains("browser.state()")));
+
+    // browser.newTab is bound as an alias for browser.openTab (sync + async)
+    let alias_check = mgr
+        .execute_repl(
+            &json!({
+                "session_id": "ergo-alias",
+                "code": "({ sync: typeof browser.newTab, async: typeof browser.async.newTab })"
+            }),
+            AutomationScope::Observe,
+            AutomationScope::Control,
+        )
+        .await
+        .expect("alias check");
+    assert_eq!(alias_check["value"]["sync"], "function");
+    assert_eq!(alias_check["value"]["async"], "function");
+}

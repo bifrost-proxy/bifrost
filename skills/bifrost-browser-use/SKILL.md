@@ -27,21 +27,27 @@ bifrost install-mcp
 
 ## 黄金最佳实践（必须遵守）
 
-1. **先查 `tabs` 并优先复用已有已登录标签页**
-   - 执行任何浏览器任务前，先运行 `bifrost browser tabs`（或在 REPL 中调用 `browser.tabs()`）查看当前打开的页面。
+1. **锁屏可用且在无界面/IM/Worker 任务中统一走 Bifrost BUA**
+   - BUA 底层走浏览器扩展桥接或原生 CDP，**即使宿主机处于锁屏状态（`screen_locked: true`）仍可直接操控已打开的 Chrome/Edge 标签页**。
+   - 在 Codex 无界面会话、IM Gateway 或后台 Worker 中，统一使用 `mcp__bifrost`（`browser_status`/`automation_docs`/`automation_repl`）或 `bifrost browser` CLI，切勿切到 Codex 桌面端 `cua_repl`（`mcp__cua_repl__js`），避免泄漏 `::browser-complete{...}` 标记导致回合提前结束。
+   - 若 `browser_status` 显示 `codex_compat_enabled: true` 但 `bridge_connected: false`，说明兼容桥接已配置但扩展尚未重连，先重载 Chrome/Edge 中的 ChatGPT/Codex 扩展或重新执行 `bifrost remote setup --enable-codex-compat` 重启残留旧原生宿主进程；若 `codex_backup_exists: true` 且 `codex_compat_enabled: false`，说明清单被 Codex 覆盖漂移，重新执行 `bifrost remote setup --enable-codex-compat` 即可恢复。
+2. **先查 `tabs` 并优先复用已有已登录标签页**
+   - 执行任何浏览器任务前，先运行 `bifrost browser tabs`（或在 REPL 中调用 `browser.tabs().tabs`）查看当前打开的页面。
    - 若目标站点已登录并打开，优先通过 `--tab-id` 直接复用或先 `claim-tab <tab_id>` 认领，避免盲目新开未登录浏览器或重复登录。
-2. **多步交互与文件下载首选持久化 JS REPL（`bifrost repl` / MCP `automation_repl`）**
+3. **多步交互与文件下载首选持久化 JS REPL（`bifrost repl` / MCP `automation_repl`）**
    - 需要连续执行“查标签 → `browser.waitForElement({ query })` → 点击/输入 → 等待响应 → 截图”或“设置下载目录 → 点击下载链接 → 等待下载完成（`browser.downloads({ download_dir, wait_ms })`）”时，优先使用 `bifrost repl --session <name> --code '...'` 或 MCP `automation_repl`，在单个长连接 CDP 会话内完成编排与 `try/catch` 重试，避免跨 CLI 短连接进程切换时浏览器重置 CDP 下载行为或丢失下载进度事件（`automation_repl` 还会按 `session_id` 自动记忆已绑定的远端 `device`）。
+   - **关键返回值与语法约定**：`browser.tabs()` 返回 `{ endpoint, tabs: [...] }`（数组在 `.tabs`）；`browser.state({ include_snapshot: true })` 返回 `{ snapshot_id, ax_text, element_count, snapshot: { elements } }`（数组在 `.snapshot.elements`）；打开新标签使用 `browser.openTab(url)`（兼容别名 `browser.newTab(url)`）；返回值用末尾表达式，禁止顶层 `return`。
+   - **Codex 扩展单条 CDP 10 秒超时上限**：在 `codex_extension` 模式下单条 `browser.eval` / `fetch` 超过约 10 秒会返回 `CDP_TIMEOUT`（桥接本身仍在线），长耗时查询请拆分为多个短步骤。
    - 随时按需查阅 API：`bifrost repl --docs browser` 或 MCP `automation_docs({ topic: "browser" })`。
-3. **优先用结构化 AX 树与正文提取，减少盲目坐标点击**
+4. **优先用结构化 AX 树与正文提取，减少盲目坐标点击**
    - 用 `bifrost browser state --interactive-only --query "<关键词>"` 定位 `element_index` 与 `snapshot_id`（过滤静态布局节点并保留原始 1-based 索引，操作时传 `--snapshot-id` 防 DOM 重排误点），或使用 `--selector "<css>"`（快路径穿透 Open Shadow DOM 与同源 iframe，未命中时自动通过 CDP 穿透 Closed Shadow DOM；AX 状态同时穿透跨进程 OOPIF iframe，自带可操作性与遮挡校验）。
    - 普通文本沿用默认输入。控件依赖键盘事件时才传 `--dispatch-key-events`（REPL/MCP 用 `dispatch_key_events: true`）。ASCII 按美式键位发送，Unicode 字符不模拟输入法组合。收到 `status: partial` 和 `pending_dialog` 时先处理弹窗并检查输入框，避免重输。
    - 需要放大局部细节时，先按需用 `--max-width` 限制预览大小，再用 `--region x,y,width,height` 裁剪。截图会返回 `screenshot_id` 与坐标映射元数据，按像素点击/悬停/拖拽/滚动时直接传 `--coordinate-space image`（可选 `--screenshot-id`），由引擎自动完成 `origin + pixel / scale` 以及 `--full-page` 滚动偏移换算（文档坐标也可传 `--coordinate-space document`）。若目标在视口外或页面已滚动，滚动到目标后重新定位。
    - 阅读文章/文档页优先用 `bifrost browser extract-content`（默认 Readability 正文提纯 + Markdown 表格），需要整页再加 `--full-page`。
-4. **破坏性或不可逆操作必须先向用户确认**
+5. **破坏性或不可逆操作必须先向用户确认**
    - 涉及提交支付/下单、删除数据、发布内容、发送消息/邮件、修改账号安全配置或清理 Cookie/Storage（`cookies --action clear`、`storage --action clear`）前，先说明目标页面与动作并征得用户确认。
    - `cookies --action clear` 必须传入 `--url`、`--domain` 或 `--name` 限定删除范围；仅当用户明确要求清空整个浏览器全部 Cookie 时才可传 `--all`（JSON: `"all": true`）。
-5. **任务收尾及时释放标签页**
+6. **任务收尾及时释放标签页**
    - 认领过标签页（`claim-tab`）或临时新开标签页后，完成后调用 `bifrost browser release-tab <tab_id>`（或 `bifrost browser finalize-tabs`）归还控制权，不要误关用户日常标签页。
 
 ## 常用本机 CLI 命令

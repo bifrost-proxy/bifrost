@@ -275,12 +275,15 @@ impl AutomationManager {
                 bifrost_exe,
                 &host_dirs,
             )?;
+            let restarted_upstream_pids =
+                browser::extension::restart_stale_upstream_codex_hosts(&self.data_dir);
             Ok(serde_json::json!({
                 "enabled": true,
                 "registered_manifests": manifests
                     .into_iter()
                     .map(|p| p.display().to_string())
                     .collect::<Vec<_>>(),
+                "restarted_upstream_pids": restarted_upstream_pids,
             }))
         } else {
             let restored =

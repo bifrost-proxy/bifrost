@@ -608,6 +608,44 @@ fn classify_browser_cdp_message(msg: String, lower: &str) -> StructuredAutomatio
             None,
         );
     }
+    if lower.contains("cdpcommandtimeouterror")
+        || lower.contains("chrome_cdp_command_timeout")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+    {
+        let hint = if lower.contains("extension bridge")
+            || lower.contains("cdpcommandtimeouterror")
+            || lower.contains("chrome_cdp_command_timeout")
+        {
+            "Single CDP command timed out (the Codex browser extension enforces a ~10s per-command limit). Split large `browser.eval`/fetch calls or narrow DOM queries and retry; check `browser.status()` only if subsequent calls also fail."
+        } else {
+            "Verify no modal JS dialog is blocking the tab, then retry or increase `timeout_ms`."
+        };
+        return StructuredAutomationError::new(
+            "CDP_TIMEOUT",
+            "timeout",
+            true,
+            msg,
+            Some(hint.to_string()),
+            None,
+        );
+    }
+    if lower.contains("detached while handling command")
+        || lower.contains("target closed")
+        || lower.contains("session closed")
+    {
+        return StructuredAutomationError::new(
+            "CDP_EXECUTION_ERROR",
+            "browser_cdp",
+            true,
+            msg,
+            Some(
+                "The target tab detached during the CDP command (the bridge itself may still be connected). Re-check `browser.tabs()` and retry on an active tab."
+                    .to_string(),
+            ),
+            None,
+        );
+    }
     if lower.contains("extension bridge")
         || lower.contains("cdp connect")
         || lower.contains("cdp version probe")
@@ -622,19 +660,6 @@ fn classify_browser_cdp_message(msg: String, lower: &str) -> StructuredAutomatio
             msg,
             Some(
                 "Run `bifrost browser status` to inspect connectivity, `bifrost browser launch --isolated-profile` for Direct CDP, or reload the browser extension."
-                    .to_string(),
-            ),
-            None,
-        );
-    }
-    if lower.contains("timed out") || lower.contains("timeout") {
-        return StructuredAutomationError::new(
-            "CDP_TIMEOUT",
-            "timeout",
-            true,
-            msg,
-            Some(
-                "Verify no modal JS dialog is blocking the tab, then retry or increase `timeout_ms`."
                     .to_string(),
             ),
             None,
@@ -665,12 +690,17 @@ fn classify_computer_use_message(msg: String, lower: &str) -> StructuredAutomati
         );
     }
     if lower.contains("syntaxerror:") {
+        let hint = if lower.contains("return not in a function") {
+            "Top-level `return` is invalid in QuickJS REPL; return a value via the final expression (for example `({ ok: true });`) or wrap in an IIFE."
+        } else {
+            "Fix the JavaScript syntax error and retry."
+        };
         return StructuredAutomationError::new(
             "REPL_SYNTAX_ERROR",
             "invalid_argument",
             false,
             msg,
-            Some("Fix the JavaScript syntax error and retry.".to_string()),
+            Some(hint.to_string()),
             None,
         );
     }
@@ -934,5 +964,55 @@ mod tests {
                 .as_deref()
                 .is_some_and(|h| h.contains("bifrost remote setup --launch-helper --open")));
         }
+    }
+
+    #[test]
+    fn classifies_extension_cdp_timeout_and_detach_without_false_bridge_disconnect() {
+        let cdp_timeout = AutomationError::BrowserCdp(
+            r#"extension bridge 'executeCdp' error: {"code":1,"data":{"browser_error":{"message":"Timed out after 10000ms waiting for CDP command Runtime.evaluate.","name":"CdpCommandTimeoutError"},"browser_failure":{"reason":"chrome_cdp_command_timeout"}}}"#.into(),
+        )
+        .to_structured();
+        assert_eq!(cdp_timeout.error_code, "CDP_TIMEOUT");
+        assert_eq!(cdp_timeout.kind, "timeout");
+        assert!(cdp_timeout.retryable);
+        assert_eq!(cdp_timeout.exit_code(), 5);
+        assert_eq!(cdp_timeout.http_status_code(), 408);
+        assert!(cdp_timeout
+            .hint
+            .as_deref()
+            .is_some_and(|h| h.contains("10s")));
+
+        let list_tabs_timeout = AutomationError::BrowserCdp(
+            r#"extension bridge 'listTabs' error: "extension timed out handling 'listTabs'""#
+                .into(),
+        )
+        .to_structured();
+        assert_eq!(list_tabs_timeout.error_code, "CDP_TIMEOUT");
+
+        let detached = AutomationError::BrowserCdp(
+            r#"extension bridge 'executeCdp' error: {"code":1,"message":"Detached while handling command."}"#.into(),
+        )
+        .to_structured();
+        assert_eq!(detached.error_code, "CDP_EXECUTION_ERROR");
+        assert!(detached.retryable);
+        assert!(detached
+            .hint
+            .as_deref()
+            .is_some_and(|h| h.contains("browser.tabs()")));
+
+        let real_disconnect = AutomationError::BrowserCdp(
+            r#"extension bridge 'executeCdp' error: "automation config io error: Broken pipe (os error 32)""#.into(),
+        )
+        .to_structured();
+        assert_eq!(real_disconnect.error_code, "BRIDGE_DISCONNECTED");
+
+        let top_level_return =
+            AutomationError::ComputerUse("SyntaxError: return not in a function".into())
+                .to_structured();
+        assert_eq!(top_level_return.error_code, "REPL_SYNTAX_ERROR");
+        assert!(top_level_return
+            .hint
+            .as_deref()
+            .is_some_and(|h| h.contains("final expression")));
     }
 }

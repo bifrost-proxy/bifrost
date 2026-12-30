@@ -205,6 +205,25 @@ fn release_pending_dialog_waiters(
     }
 }
 
+pub(crate) fn forward_to_upstream_or_clear<W: Write>(
+    upstream_stdin: &Mutex<Option<W>>,
+    msg: &Value,
+) -> bool {
+    let mut guard = upstream_stdin.lock();
+    if let Some(ref mut up_in) = *guard {
+        match write_native_message_with_limit(up_in, msg, MAX_NATIVE_READ_BYTES) {
+            Ok(()) => true,
+            Err(err) => {
+                warn!(error = %err, "upstream codex native host pipe failed; switching to standalone heartbeat");
+                *guard = None;
+                false
+            }
+        }
+    } else {
+        false
+    }
+}
+
 pub(crate) async fn run_browser_host_with_io<R, W>(
     data_dir: &Path,
     mode: BridgeProtocolMode,
@@ -263,6 +282,7 @@ where
                             *upstream_stdin.lock() = child_in;
                             if let Some(mut reader) = child_out {
                                 let stdout_fwd = stdout_lock.clone();
+                                let upstream_in_on_exit = upstream_stdin.clone();
                                 std::thread::spawn(move || {
                                     while let Ok(Some(msg)) = read_native_message(&mut reader) {
                                         let mut out = stdout_fwd.lock();
@@ -273,6 +293,9 @@ where
                                                 warn!(error = %err, "dropped oversized upstream native host frame (>1 MiB)");
                                             }
                                         }
+                                    }
+                                    if upstream_in_on_exit.lock().take().is_some() {
+                                        warn!("upstream codex native host exited; switching to standalone heartbeat");
                                     }
                                 });
                             }
@@ -327,12 +350,13 @@ where
                     continue;
                 }
             }
-            // In standalone CodexCompat mode (no upstream Codex host), answer the extension's
-            // 30s heartbeat ping directly so the extension does not auto-detach all debuggers.
-            if mode == BridgeProtocolMode::CodexCompat
+            // Forward non-Bifrost frames to the upstream Codex host when alive; if the upstream
+            // pipe fails or already closed, clear it so Bifrost seamlessly takes over heartbeat.
+            let forwarded = forward_to_upstream_or_clear(&upstream_in_reader, &msg);
+            if !forwarded
+                && mode == BridgeProtocolMode::CodexCompat
                 && msg.get("method").and_then(Value::as_str) == Some("ping")
                 && msg.get("id").is_some()
-                && upstream_in_reader.lock().is_none()
             {
                 let pong = json!({
                     "jsonrpc": "2.0",
@@ -341,11 +365,6 @@ where
                 });
                 let mut out = stdout_reader.lock();
                 let _ = write_native_message(&mut *out, &pong);
-                continue;
-            }
-            // Not a Bifrost-originated response -> forward transparently to upstream Codex host if running.
-            if let Some(ref mut up_in) = *upstream_in_reader.lock() {
-                let _ = write_native_message_with_limit(up_in, &msg, MAX_NATIVE_READ_BYTES);
             }
         }
         let _ = shutdown_tx.send(());

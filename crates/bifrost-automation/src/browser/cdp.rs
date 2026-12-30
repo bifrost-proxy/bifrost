@@ -1300,8 +1300,13 @@ impl CdpSession {
             .get("reason")
             .and_then(Value::as_str)
             .unwrap_or("target element not found");
+        let recovery = if reason.contains("no DOM element at coordinates") {
+            ". Call `browser.activateTab(tab_id)` first or click by `selector`/`element_index` so out-of-viewport targets scroll into view"
+        } else {
+            ""
+        };
         Err(AutomationError::BrowserCdp(format!(
-            "tab is hidden (visibilityState='hidden') and DOM click fallback at ({sx}, {sy}) failed: {reason}"
+            "tab is hidden (visibilityState='hidden') and DOM click fallback at ({sx}, {sy}) failed: {reason}{recovery}"
         )))
     }
 

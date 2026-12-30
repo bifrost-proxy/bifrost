@@ -1983,4 +1983,15 @@ fn lean_mcp_schema_has_complete_descriptions_and_extended_remote_actions() {
         .as_str()
         .unwrap_or("")
         .is_empty());
+
+    let repl_tool = arr.iter().find(|t| t["name"] == "automation_repl").unwrap();
+    let repl_desc = repl_tool["description"].as_str().unwrap_or("");
+    assert!(repl_desc.contains("browser.tabs()"));
+    assert!(repl_desc.contains("browser.state()"));
+    assert!(repl_desc.contains("screen is locked"));
+
+    let bstatus_tool = arr.iter().find(|t| t["name"] == "browser_status").unwrap();
+    let bstatus_desc = bstatus_tool["description"].as_str().unwrap_or("");
+    assert!(bstatus_desc.contains("setup_guidance"));
+    assert!(bstatus_desc.contains("screen is locked"));
 }

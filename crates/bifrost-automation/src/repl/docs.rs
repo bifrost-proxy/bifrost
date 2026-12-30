@@ -31,11 +31,11 @@ fn scope_note(surface: &str, scope: AutomationScope) -> &'static str {
 fn header_section(computer_scope: AutomationScope, browser_scope: AutomationScope) -> String {
     format!(
         "# Bifrost Automation JS REPL\n\
-         Persistent QuickJS session (bindings survive calls in same `session_id`; top-level `const`/`let` may be redeclared; pass `reset:true` to clear).\n\
+         Persistent QuickJS session (`session_id` keeps bindings; top-level `const`/`let` redeclarable; `reset:true` clears; final expression is return value, no top-level `return`).\n\
          Scopes -> {comp} | {brow}\n\
          Runtime -> 32 MiB mem, 1 MiB stack, `timeout_ms` (default 30000, 100..=120000) & Esc/AbortSwitch interrupt loops/awaits immediately.\n\
-         Errors -> Host failures throw/reject `Error` (catchable via `try/catch`; `e.code`, `e.error_code`, `e.retryable`, `e.hint` include method signature hints on invalid args).\n\
-         Async -> Promises & top-level `await` auto-resolve; returned screenshots lift into `images`. Use `browser.async.*`, `computer.async.*`, `asyncSleep(ms)`, `parallel(tasks)` for concurrent multi-tab/desktop I/O.\n\
+         Errors -> Host calls throw/reject `Error` (`e.code`, `e.error_code`, `e.retryable`, `e.hint`).\n\
+         Async -> Promises & top-level `await` auto-resolve; screenshots lift into `images`. Use `*.async.*`, `asyncSleep(ms)`, `parallel(tasks)` for concurrency.\n\
          Globals -> `sleep(ms)`, `asyncSleep(ms)`, `parallel(tasks)`, `emitImage(shot)` (up to 8/call), `console.log|info|warn|error(...)`, `help(topic?)` (`all|computer|browser|examples`).\n",
         comp = scope_note("computer", computer_scope),
         brow = scope_note("browser", browser_scope),
@@ -54,7 +54,7 @@ fn computer_section(scope: AutomationScope) -> String {
     );
     if scope.allows_control() {
         out.push_str(
-            "Control: `activate(app)`, `launchApp(app)`, `click({element_index,snapshot_id?}|{x,y,coordinate_space?,button?,modifiers?}|{target})`, `mouseMove(opts)`, `setValue({element_index,value,snapshot_id?})`, `performAction({element_index,action,snapshot_id?})`, `performSecondaryAction(opts)`, `selectText(opts)`, `typeText(text,opts?)`, `pressKey(key,opts?)`, `keyDown/keyUp(key,opts?)`, `scroll({direction,amount,x,y,coordinate_space?,app?})`, `drag({from,to,...})`, `dragStart/dragMove/dragEnd(opts)`, `paste(text,opts?)`, `clipboardGet()`, `clipboardSet(text,opts?)`, `windowManage(opts)`, `approveApp/denyApp/clearAppApproval(app)`, `abort(opts?)`, `batch(steps,opts?)`, `call(op,args)`.\n",
+            "Control: `activate(app)`, `launchApp(app)`, `click({element_index,snapshot_id?}|{x,y,coordinate_space?:'logical'|'image',button?,modifiers?}|{target})`, `mouseMove(opts)`, `setValue({element_index,value,snapshot_id?})`, `performAction({element_index,action,snapshot_id?})`, `performSecondaryAction(opts)`, `selectText(opts)`, `typeText(text,opts?)`, `pressKey(key,opts?)`, `keyDown/keyUp(key,opts?)`, `scroll({direction,amount,x,y,coordinate_space?:'logical'|'image',app?})`, `drag({from,to,coordinate_space?:'logical'|'image',...})`, `dragStart/dragMove/dragEnd(opts)`, `paste(text,opts?)`, `clipboardGet()`, `clipboardSet(text,opts?)`, `windowManage(opts)`, `approveApp/denyApp/clearAppApproval(app)`, `abort(opts?)`, `batch(steps,opts?)`, `call(op,args)`.\n",
         );
     } else {
         out.push_str("Control methods require `computer_use=control`.\n");
@@ -73,16 +73,16 @@ fn browser_section(scope: AutomationScope) -> String {
         return out;
     }
     out.push_str(
-        "Observe: `status(opts?)`, `tabs(opts?)`, `state({tab_id,query,interactive_only,disable_diff,include_snapshot,include_screenshot})` (`snapshot_id`), `waitForElement({tab_id?,query?,selector?,timeout_ms?,interactive_only?})`, `screenshot({tab_id,full_page,max_width,region})` (`screenshot_id`), `console(opts?)`, `extractContent(opts?)`, `profiles()`, `history(opts?)`, `printPdf(opts?)`, `waitForResponse(opts?)`.\n",
+        "Observe: `status(opts?)`, `tabs(opts?)` -> `{endpoint,tabs:[{id,tab_id,title,url,claimed}]}` (array is `.tabs`), `state({tab_id,query,interactive_only,disable_diff,include_snapshot,include_screenshot})` -> `{tab_id,snapshot_id,ax_text,element_count,total_element_count,snapshot?:{elements}}`, `waitForElement({tab_id?,query?,selector?,timeout_ms?,interactive_only?})`, `screenshot({tab_id,full_page,max_width,region})` (`screenshot_id`), `console(opts?)`, `extractContent(opts?)`, `profiles()`, `history(opts?)`, `printPdf(opts?)`, `waitForResponse(opts?)`.\n",
     );
     if scope.allows_control() {
         out.push_str(
-            "Control: `launch({url?,isolated_profile?,profile_dir?,profile_directory?,proxy_port?}?)` (reuses already-open browser / default profile unless `isolated_profile:true`), `openTab(url,opts?)`, `closeTab/activateTab(tabId)`, `navigate(url,opts?)`, `back/forward/reload(opts?)`, `click({element_index,snapshot_id?}|{selector}|{x,y,coordinate_space?:'viewport'|'document'|'image',screenshot_id?}|{target})`, `hover(opts)`, `drag({from,to}|{from_selector,from_x,from_y,to_selector,to_x,to_y},coordinate_space?,steps?,duration_ms?)`, `typeText(text,{dispatch_key_events?})`, `setValue(opts)`, `selectText(opts)`, `selectOption({element_index|selector,value|label|index|values|labels|indices/*single or array*/,additive?})`, `uploadFile(opts)`, `pressKey(key,opts?)`, `scroll(opts)`, `handleDialog({accept?,prompt_text?,tab_id?})`, `waitFor(opts)`, `downloads(opts?)`, `cookies({action:\"get\"|\"set\"|\"clear\",url?,name?,value?,domain?,all?})`, `storage({storage_type|kind:\"local\"|\"session\",action,key?,value?})`, `setViewport(opts)`, `claimTab/releaseTab(tabId)`, `finalizeTabs()`, `eval(expr,opts?)`, `cdp(method,params?,opts?)`, `batch(steps,opts?)`, `call(op,args)`.\n",
+            "Control: `launch({url?,isolated_profile?,profile_dir?,profile_directory?,proxy_port?}?)` (reuses already-open browser / default profile unless `isolated_profile:true`), `openTab(url,opts?)` (alias `newTab`) -> `{tab_id,id,url,claimed}`, `closeTab/activateTab(tabId)`, `navigate(url,opts?)`, `back/forward/reload(opts?)`, `click({element_index,snapshot_id?}|{selector}|{x,y,coordinate_space?:'viewport'|'document'|'image',screenshot_id?}|{target})`, `hover(opts)`, `drag({from,to}|{from_selector,from_x,from_y,to_selector,to_x,to_y},coordinate_space?,steps?,duration_ms?)`, `typeText(text,{dispatch_key_events?})`, `setValue(opts)`, `selectText(opts)`, `selectOption({element_index|selector,value|label|index|values|labels|indices/*single or array*/,additive?})`, `uploadFile(opts)`, `pressKey(key,opts?)`, `scroll(opts)`, `handleDialog({accept?,prompt_text?,tab_id?})`, `waitFor(opts)`, `downloads(opts?)`, `cookies({action:\"get\"|\"set\"|\"clear\",url?,name?,value?,domain?,all?})`, `storage({storage_type|kind:\"local\"|\"session\",action,key?,value?})`, `setViewport(opts)`, `claimTab/releaseTab(tabId)`, `finalizeTabs()`, `eval(expr,opts?)`, `cdp(method,params?,opts?)`, `batch(steps,opts?)`, `call(op,args)`.\n",
         );
     } else {
         out.push_str("Control methods require `browser_use=control`.\n");
     }
-    out.push_str("Async mirror: `browser.async.*` returns Promises running concurrently across independent tabs.\n");
+    out.push_str("Limits & async: Codex extension has ~10s per-CDP-command timeout (split slow `browser.eval`). `browser.async.*` runs concurrently across tabs.\n");
     out
 }
 
@@ -427,6 +427,7 @@ pub(crate) const BOOTSTRAP_JS: &str = r#"
       launch: function (opts) { return invoke('launch', strOrObj(opts, 'url')); },
       tabs: function (opts) { return invoke('tabs', opts || {}); },
       openTab: function (url, opts) { return invoke('open_tab', strOrObj(url, 'url', opts)); },
+      newTab: function (url, opts) { return invoke('open_tab', strOrObj(url, 'url', opts)); },
       closeTab: function (tabId) { return invoke('close_tab', strOrObj(tabId, 'tab_id')); },
       activateTab: function (tabId) { return invoke('activate_tab', strOrObj(tabId, 'tab_id')); },
       navigate: function (url, opts) { return invoke('navigate', strOrObj(url, 'url', opts)); },

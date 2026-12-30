@@ -725,7 +725,7 @@ fn repl_mcp_tools_schema() -> Vec<Value> {
     build_tool_schemas(&[
         (
             "automation_repl",
-            "Execute JavaScript in a persistent async QuickJS Computer Use + Browser Use VM session (globals: computer.*, computer.async.*, browser.*, browser.async.*, sleep(), asyncSleep(), parallel(), emitImage(), console.log). Supports top-level await, waitForElement(), coordinate_space:'image', snapshot_id guards, and session-level device binding (once a session_id is called with `device`, subsequent turns reuse that device automatically until overridden or closed).",
+            "Primary Browser Use + Computer Use tool for controlling the user's running local Chrome/Edge tabs (reusing logged-in sessions; works even while the screen is locked) and paired remote devices via a persistent async QuickJS VM (globals: browser.*, browser.async.*, computer.*, computer.async.*, sleep(), asyncSleep(), parallel(), emitImage(), console.log). Key shapes: `browser.tabs()` returns `{ endpoint, tabs: [...] }` (use `.tabs`), `browser.state()` returns `{ snapshot_id, ax_text, element_count, snapshot?: { elements } }`, `browser.openTab(url)` opens a tab, and return values come from the final expression (no top-level `return`). Supports top-level await, waitForElement(), coordinate_space:'image', snapshot_id guards, and session-level device binding.",
             &[],
             &[
                 ("code", "string"),
@@ -1063,7 +1063,7 @@ fn browser_mcp_tools_schema() -> Vec<Value> {
     const CONSOLE_LEVEL: &[&str] = &["error", "warn", "info", "log", "debug"];
 
     build_tool_schemas(&[
-        ("browser_status", "Check Browser Use CDP connectivity, installed Chromium browsers, and open tab count.", &[], &[("verbose", "boolean")], &[]),
+        ("browser_status", "Check Bifrost Browser Use connectivity (extension bridge or CDP, works even when the screen is locked), installed Chromium browsers, and open tab count. When disconnected, follow `setup_guidance` to enable or reconnect the bridge.", &[], &[("verbose", "boolean")], &[]),
         ("browser_launch", "Attach to the user's already-open browser or launch using the user's default profile. Pass isolated_profile=true (or profile_dir) only when explicitly requesting a clean isolated profile.", &[], &[("url", "string"), ("proxy_port", "integer"), ("isolated_profile", "boolean"), ("profile_dir", "string"), ("profile_directory", "string")], &[]),
         ("browser_tabs", "List open browser page tabs, optionally filtered to tabs claimed by the current session.", &[], &[("claimed_only", "boolean")], &[]),
         ("browser_profiles", "Discover local Chromium browser profiles available on the machine.", &[], &[], &[]),

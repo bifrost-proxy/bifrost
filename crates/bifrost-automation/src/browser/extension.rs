@@ -725,6 +725,108 @@ pub fn enable_codex_compat_bridge_in_with_registry(
     Ok(written)
 }
 
+/// Extracts standalone upstream Codex native host PIDs from `ps -eo pid=,ppid=,command=` output.
+/// Skips any process already spawned as a child of `bifrost remote browser-host` and `current_pid`.
+pub(crate) fn find_stale_upstream_codex_host_pids(
+    ps_output: &str,
+    upstream_host_path: &str,
+    current_pid: u32,
+) -> Vec<u32> {
+    let target_full = upstream_host_path.trim();
+    if target_full.is_empty() {
+        return Vec::new();
+    }
+    let target_name = Path::new(target_full)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(target_full);
+
+    let mut parsed: Vec<(u32, u32, &str)> = Vec::new();
+    let mut bifrost_host_pids = std::collections::HashSet::new();
+    for raw_line in ps_output.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(pid_str) = parts.next() else {
+            continue;
+        };
+        let Some(ppid_str) = parts.next() else {
+            continue;
+        };
+        let (Ok(pid), Ok(ppid)) = (pid_str.parse::<u32>(), ppid_str.parse::<u32>()) else {
+            continue;
+        };
+        let after_pid = line[pid_str.len()..].trim_start();
+        let Some(cmd_raw) = after_pid.strip_prefix(ppid_str) else {
+            continue;
+        };
+        let cmd = cmd_raw.trim();
+        if cmd.contains("browser-host") {
+            bifrost_host_pids.insert(pid);
+        }
+        parsed.push((pid, ppid, cmd));
+    }
+
+    parsed
+        .into_iter()
+        .filter(|(pid, ppid, cmd)| {
+            *pid != current_pid
+                && !bifrost_host_pids.contains(ppid)
+                && !cmd.contains("browser-host")
+                && (cmd.contains(target_full)
+                    || (!target_name.is_empty() && cmd.contains(target_name)))
+        })
+        .map(|(pid, _, _)| pid)
+        .collect()
+}
+
+/// Gracefully signals standalone upstream Codex native host processes so Chrome/Edge immediately
+/// respawns `com.openai.codexextension` through Bifrost's compat wrapper.
+pub fn restart_stale_upstream_codex_hosts(data_dir: &Path) -> Vec<u32> {
+    if std::env::var("BIFROST_AUTOMATION_NO_PROCESS_RESTART").as_deref() == Ok("1") {
+        return Vec::new();
+    }
+    let backup_path = codex_backup_file_path(data_dir);
+    let Ok(raw) = std::fs::read_to_string(&backup_path) else {
+        return Vec::new();
+    };
+    let Ok(backup) = serde_json::from_str::<CodexBackupRecord>(&raw) else {
+        return Vec::new();
+    };
+    let Some(upstream_path) = backup.upstream_host_path.as_deref() else {
+        return Vec::new();
+    };
+    #[cfg(unix)]
+    {
+        let Ok(out) = std::process::Command::new("ps")
+            .args(["-eo", "pid=,ppid=,command="])
+            .output()
+        else {
+            return Vec::new();
+        };
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let pids = find_stale_upstream_codex_host_pids(&stdout, upstream_path, std::process::id());
+        let mut signaled = Vec::new();
+        for pid in pids {
+            if std::process::Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .status()
+                .is_ok_and(|s| s.success())
+            {
+                signaled.push(pid);
+            }
+        }
+        signaled
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = upstream_path;
+        Vec::new()
+    }
+}
+
 /// Restores original `com.openai.codexextension.json` manifests (and Windows HKCU registry keys)
 /// from backup, or removes Bifrost's compat manifest and registry entry if no prior Codex host existed.
 pub fn restore_codex_native_host_in(
@@ -1286,6 +1388,10 @@ pub(crate) async fn probe_extension_bridge_status_with_dirs_and_registry(
         host_version_warning
             .clone()
             .unwrap_or_else(|| "Extension bridge is connected and ready.".to_string())
+    } else if codex_compat_enabled {
+        "Codex extension bridge is configured (`codex_compat_enabled=true`) but not currently connected. Keep Chrome/Edge open, reload the ChatGPT/Codex extension (or click its toolbar icon), or re-run `bifrost remote setup --enable-codex-compat` to restart any stale upstream native host process.".to_string()
+    } else if codex_extension_installed && !codex_compat_enabled && codex_backup_exists {
+        "Codex Chrome/Edge extension detected and its native host manifest drifted back (`codex_backup_exists=true`, `codex_compat_enabled=false`). Click 'Enable Codex Extension Bridge' or run `bifrost remote setup --enable-codex-compat` to restore the transparent bridge immediately.".to_string()
     } else if codex_extension_installed && !codex_compat_enabled {
         "Codex Chrome/Edge extension detected! Click 'Enable Codex Extension Bridge' or run `bifrost remote setup --enable-codex-compat` to reuse it immediately with zero new plugins (transparently coexists with Codex).".to_string()
     } else if !bifrost_extension_extracted || !bifrost_native_host_registered {
@@ -1323,8 +1429,8 @@ pub(crate) async fn probe_extension_bridge_status_with_dirs_and_registry(
 pub use crate::browser::extension_host::run_browser_host_stdio;
 #[cfg(test)]
 pub(crate) use crate::browser::extension_host::{
-    extract_cdp_push_event, remove_bridge_endpoint_if_owned, resolve_host_request_timeout,
-    run_browser_host_with_io, write_bridge_endpoint_atomic,
+    extract_cdp_push_event, forward_to_upstream_or_clear, remove_bridge_endpoint_if_owned,
+    resolve_host_request_timeout, run_browser_host_with_io, write_bridge_endpoint_atomic,
 };
 
 #[cfg(test)]
