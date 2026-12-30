@@ -119,7 +119,7 @@ impl WeixinProvider {
         .unwrap_or_else(|_| json!({"local_estimate":true,"error":"store unavailable"}))
     }
 
-    pub(super) async fn accept_inbound(
+    pub(crate) async fn accept_inbound(
         &self,
         config: &ImProviderConfig,
         update: &mut Value,
@@ -172,6 +172,7 @@ impl WeixinProvider {
         }
         let pending = self.window(config, &user, true, |state| {
             if state.receive(&id, token, at) {
+                state.refresh_questions(now, self.question_lookup.get().map(Box::as_ref))?;
                 Ok(state.catch_up(now))
             } else {
                 Ok(None)
@@ -419,6 +420,24 @@ impl WeixinProvider {
             .await
     }
 
+    pub(crate) async fn send_worker_decisions(
+        &self,
+        config: &ImProviderConfig,
+        target: &ImTarget,
+        id: &str,
+        updates: &[crate::im_gateway::delivery::WorkerUpdate],
+    ) -> Result<SendResult> {
+        Self::bot_token(config)?;
+        let mut updates = updates.to_vec();
+        for update in &mut updates {
+            update.text = Self::render_text_for_weixin(&update.text);
+        }
+        let text = updates.iter().map(|update| update.text.as_str()).collect();
+        let mut job = Pending::new(id, text, Intent::Decision);
+        job.updates = updates;
+        self.deliver_text(config, target, job, false).await
+    }
+
     async fn deliver_text(
         &self,
         config: &ImProviderConfig,
@@ -519,7 +538,13 @@ impl WeixinProvider {
                 let mut error = None;
                 match response {
                     Ok(receipt) => {
-                        job.parts.pop_front();
+                        let (_, sent) = job.parts.pop_front().unwrap();
+                        if !job.parts.is_empty() && !job.updates.is_empty() {
+                            let payload = sent
+                                .split_once("\n\n")
+                                .map_or(sent.as_str(), |(_, body)| body);
+                            job.advance_updates(payload.len());
+                        }
                         first.get_or_insert(receipt);
                         if job.parts.is_empty() {
                             state.confirm(
@@ -557,10 +582,11 @@ impl WeixinProvider {
                             ))));
                         }
                         split_total = chunks.len();
+                        let base_id = job.parts[0].0.clone();
                         job.parts = chunks
                             .into_iter()
                             .enumerate()
-                            .map(|(i, text)| (format!("{}-part-{}", job.ids[0], i + 1), text))
+                            .map(|(i, text)| (format!("{}-part-{}", base_id, i + 1), text))
                             .collect();
                     }
                     Err(failure) => {

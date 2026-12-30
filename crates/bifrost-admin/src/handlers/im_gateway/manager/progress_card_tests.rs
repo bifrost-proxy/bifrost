@@ -1359,3 +1359,94 @@ async fn delivery_policy_adoption_binds_once_and_feishu_progress_preserves_threa
     assert!(reply.body.to_string().contains("turn_2"));
     assert!(!calls.iter().any(|c| c.path.ends_with("/im/v1/messages")));
 }
+
+#[tokio::test]
+async fn delivery_policy_discards_answered_and_replaced_questions_without_losing_results() {
+    use super::callbacks::{
+        dispatch_manager_callback_turn, CallbackBucketKey, CallbackRoute, WorkerCallbackNotice,
+    };
+    use crate::im_gateway::{
+        manager_store::PendingWorkerQuestion, weixin::weixin_tests::delivery_mock,
+    };
+    let _guard = env_lock().lock().await;
+    let _local = ScopedEnvVar::set("BIFROST_E2E_ALLOW_WEIXIN_LOOPBACK_BASE_URL", "1");
+    let dir = tempfile::tempdir().unwrap();
+    let service = Arc::new(ImGatewayService::new(dir.path()));
+    let (mut cfg, sent) = delivery_mock().await;
+    cfg.event_connection_enabled = false;
+    service.provider_store.add(cfg.clone()).unwrap();
+    let user = cfg.owner_open_id.clone().unwrap();
+    let wx = service.connection_manager.weixin_provider();
+    let route = CallbackRoute {
+        im_receive_id: Some(user.clone()),
+        im_receive_id_type: Some("open_id".into()),
+        ..Default::default()
+    };
+    let key = CallbackBucketKey {
+        provider_id: cfg.id.clone(),
+        parent_session_key: format!("{}:{user}", cfg.id),
+        route: route.clone(),
+    };
+    let mut notices = Vec::new();
+    let question = |name: &str| PendingWorkerQuestion {
+        input_prompt_id: None,
+        question: name.to_owned(),
+        options: vec!["继续".into()],
+        choice_card_message_id: None,
+        created_at: 42,
+    };
+    for id in ["wt_answered", "wt_replaced", "wt_still_live", "wt_result"] {
+        let mut task = sample_task(None, None, None);
+        task.task_id = id.to_owned();
+        task.provider_id = cfg.id.clone();
+        task.worker_session_key = format!("worker:{id}");
+        task.parent_session_key = key.parent_session_key.clone();
+        task.im_receive_id = Some(user.clone());
+        task.summary = Some("durable report".into());
+        if id != "wt_result" {
+            task.status = ManagerTaskStatus::NeedsInput;
+            task.pending_question = Some(question(id));
+        }
+        service.manager_store.create_task(&task).unwrap();
+        wx.worker_binding(&cfg, &user, id, true).unwrap();
+        notices.push(WorkerCallbackNotice::from_task(&task));
+    }
+    dispatch_manager_callback_turn(&service, &key, &route, &notices, Duration::ZERO).await;
+    assert_eq!(wx.estimate(&cfg)["pending"], 1);
+    assert!(sent.lock().is_empty());
+    service
+        .manager_store
+        .set_pending_question(
+            "wt_answered",
+            None,
+            Some(ManagerTaskStatus::Running),
+            now_ms(),
+        )
+        .unwrap();
+    service
+        .manager_store
+        .set_pending_question(
+            "wt_replaced",
+            Some(&question("new question")),
+            None,
+            now_ms(),
+        )
+        .unwrap();
+    for mid in ["a", "b"] {
+        wx.accept_inbound(&cfg,&mut json!({"message_type":1,"message_id":mid,"context_token":"ctx","from_user_id":user,"text":"hi"})).await.unwrap();
+    }
+    assert_eq!(wx.estimate(&cfg)["pending"], 0);
+    let records = sent.lock();
+    assert_eq!(records.len(), 1);
+    let text = records[0]["msg"]["item_list"][0]["text_item"]["text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        !text.contains("wt_answered") && !text.contains("wt_replaced"),
+        "{text}"
+    );
+    assert!(
+        text.contains("durable report") && text.contains("/manager_choice wt_still_live 0"),
+        "{text}"
+    );
+}

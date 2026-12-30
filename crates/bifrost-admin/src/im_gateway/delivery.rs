@@ -110,8 +110,34 @@ impl Budget {
     }
 }
 
+pub(crate) type QuestionLookup = dyn Fn(&str) -> Result<Option<String>> + Send + Sync;
+
+/// A callback may contain multiple independent results and mutable questions.
+/// Keep their boundaries out of user-controlled text.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct WorkerUpdate {
+    pub text: String,
+    pub question: Option<(String, String)>,
+}
+
+impl WorkerUpdate {
+    pub fn revision(question: &super::manager_store::PendingWorkerQuestion) -> String {
+        digest(
+            serde_json::json!([
+                question.created_at,
+                question.input_prompt_id,
+                question.question,
+                question.options
+            ])
+            .to_string(),
+        )
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Pending {
+    #[serde(default)]
+    pub updates: Vec<WorkerUpdate>,
     pub ids: Vec<String>,
     pub intent: Intent,
     pub parts: VecDeque<(String, String)>,
@@ -121,8 +147,20 @@ pub(super) struct Pending {
 }
 
 impl Pending {
+    // Advance by the original payload size, excluding the numbered chunk header.
+    // A changed question must not cause an already confirmed result to be repeated.
+    pub fn advance_updates(&mut self, mut bytes: usize) {
+        self.updates.retain_mut(|update| {
+            let consumed = bytes.min(update.text.len());
+            update.text.drain(..consumed);
+            bytes -= consumed;
+            !update.text.is_empty()
+        });
+    }
+
     pub fn new(id: &str, text: String, intent: Intent) -> Self {
         Self {
+            updates: Vec::new(),
             ids: vec![id.to_string()],
             intent,
             fingerprint: digest(text.trim()),
@@ -317,6 +355,39 @@ impl Window {
             && self.proactive.contains(&job.fingerprint)
     }
 
+    pub fn refresh_questions(&mut self, now: u64, lookup: Option<&QuestionLookup>) -> Result<()> {
+        for job in &mut self.pending {
+            if job.updates.is_empty() || job.lease_until > now {
+                continue;
+            }
+            let mut valid = Vec::new();
+            for update in &job.updates {
+                if let Some((task_id, revision)) = &update.question {
+                    let current = lookup
+                        .ok_or_else(|| BifrostError::Storage("worker store unavailable".into()))?(
+                        task_id,
+                    )?;
+                    if current.as_ref() != Some(revision) {
+                        continue;
+                    }
+                }
+                valid.push(update.clone());
+            }
+            if valid.len() == job.updates.len() {
+                continue;
+            }
+            job.updates = valid;
+            job.parts.clear();
+            if !job.updates.is_empty() {
+                let text: String = job.updates.iter().map(|u| u.text.as_str()).collect();
+                job.parts
+                    .push_back((format!("revised-{}", uuid::Uuid::new_v4()), text));
+            }
+        }
+        self.pending.retain(|job| !job.parts.is_empty());
+        Ok(())
+    }
+
     // Only merge unsent jobs. An ambiguous in-flight request must keep its exact client ID and body.
     pub fn catch_up(&mut self, now: u64) -> Option<Pending> {
         // Live input commands belong to the process holding the runner. Never
@@ -331,10 +402,11 @@ impl Window {
             .sort_by_key(|job| std::cmp::Reverse(job.intent.priority()));
         let index = self.pending.iter().position(|job| job.lease_until <= now)?;
         let mut job = self.pending.remove(index);
-        if !job.attempted && job.intent != Intent::LiveDecision {
+        if !job.attempted && job.intent != Intent::LiveDecision && job.updates.is_empty() {
             let mut text = job.parts[0].1.clone();
             self.pending.retain(|other| {
-                if other.intent == Intent::LiveDecision
+                if !other.updates.is_empty()
+                    || other.intent == Intent::LiveDecision
                     || other.attempted
                     || other.lease_until > now
                     || text.len() + other.parts[0].1.len() > 2800

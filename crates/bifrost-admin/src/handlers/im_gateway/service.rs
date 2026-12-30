@@ -599,6 +599,23 @@ impl ImGatewayService {
             crate::im_gateway::OwnerApprovalCoordinator::new(Arc::clone(&owner_grant_store)),
         );
         let manager_store = Arc::new(crate::im_gateway::ImManagerStore::new(data_dir));
+        let connection_manager = Arc::new(ImConnectionManager::new_with_data_dir(data_dir));
+        let questions = manager_store.clone();
+        let _ = connection_manager
+            .weixin_provider()
+            .question_lookup
+            .set(Box::new(move |id| {
+                Ok(questions
+                    .get_task(id)
+                    .map_err(bifrost_core::BifrostError::Storage)?
+                    .filter(|task| {
+                        task.status
+                            == crate::im_gateway::manager_store::ManagerTaskStatus::NeedsInput
+                    })
+                    .and_then(|task| task.pending_question)
+                    .as_ref()
+                    .map(crate::im_gateway::delivery::WorkerUpdate::revision))
+            }));
         if !crate::worker_runtime::im_gateway::is_im_gateway_worker_process() {
             match manager_store.reconcile_interrupted_tasks(now_ms()) {
                 Ok(count) if count > 0 => {
@@ -634,7 +651,7 @@ impl ImGatewayService {
             manager_store,
             manager_callbacks: Arc::new(manager::ManagerCallbackDispatcher::new()),
             active_manager_workers: Arc::new(manager::ActiveManagerWorkers::new()),
-            connection_manager: Arc::new(ImConnectionManager::new_with_data_dir(data_dir)),
+            connection_manager,
             agent_config_store,
             agent_session_manager: Arc::new(ImAgentSessionManager::new(
                 agent_config.get_session_ttl_secs(),

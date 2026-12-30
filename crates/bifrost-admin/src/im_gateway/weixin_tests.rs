@@ -3628,3 +3628,42 @@ async fn delivery_policy_replays_only_live_questions_and_keeps_durable_outcomes(
         pending_user_inputs().remove(&key);
     }
 }
+
+#[tokio::test]
+async fn delivery_policy_revises_only_unconfirmed_worker_fragments() {
+    use crate::im_gateway::delivery::WorkerUpdate;
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, requests) = delivery_mock().await;
+    let target = test_target();
+    let wx = WeixinProvider::new_with_data_dir(dir.path());
+    wx.question_lookup.set(Box::new(|_| Ok(None))).ok().unwrap();
+    wx.store_context_for_test(&cfg, &target.receive_id, "ctx")
+        .unwrap();
+    let updates = [
+        WorkerUpdate {
+            text: "confirmed result\n".into(),
+            question: None,
+        },
+        WorkerUpdate {
+            text: "旧问题".repeat(950),
+            question: Some(("task".into(), "old".into())),
+        },
+        WorkerUpdate {
+            text: "queued result".into(),
+            question: None,
+        },
+    ];
+    assert!(matches!(
+        wx.send_worker_decisions(&cfg, &target, "split", &updates)
+            .await,
+        Err(bifrost_core::BifrostError::DeliveryDeferred(_))
+    ));
+    let mut event = serde_json::json!({"message_type":1,"message_id":"in","from_user_id":target.receive_id,"text":"next","context_token":"token"});
+    wx.accept_inbound(&cfg, &mut event).await.unwrap();
+    let records = requests.lock();
+    assert_eq!(records.len(), 4);
+    assert_eq!(
+        records[3]["msg"]["item_list"][0]["text_item"]["text"],
+        "queued result"
+    );
+}

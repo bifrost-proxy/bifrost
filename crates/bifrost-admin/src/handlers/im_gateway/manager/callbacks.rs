@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::{info, warn};
 
+use crate::im_gateway::delivery::WorkerUpdate;
 use crate::im_gateway::external_cli::ExternalCliRunStatus;
 use crate::im_gateway::manager_store::{ManagerTask, ManagerTaskStatus};
 use crate::im_gateway::manager_workspace::ensure_manager_workspace;
@@ -649,16 +650,27 @@ pub(super) async fn dispatch_manager_callback_turn(
                 .collect::<Vec<_>>();
             let safe = crate::im_gateway::owner_auth::redact_outbound_credentials(&detail, &extra);
             current.push(WorkerCallbackNotice::from_task(&task));
-            updates.push(format!(
-                "{} · {}\n{}",
-                notice.task_id,
-                notice.status.as_str(),
-                safe
-            ));
+            updates.push(WorkerUpdate {
+                text: format!(
+                    "{} · {}\n{}\n\n",
+                    notice.task_id,
+                    notice.status.as_str(),
+                    safe
+                ),
+                question: task
+                    .pending_question
+                    .as_ref()
+                    .map(|question| (task.task_id.clone(), WorkerUpdate::revision(question))),
+            });
         }
         if !updates.is_empty() {
-            let text = format!("{}\n\n回复任务号和新指令可继续。", updates.join("\n\n"));
-            deliver_manager_callback_to_im(
+            updates
+                .last_mut()
+                .unwrap()
+                .text
+                .push_str("回复任务号和新指令可继续。");
+            let text: String = updates.iter().map(|u| u.text.as_str()).collect();
+            deliver_callback_parts(
                 service,
                 &provider,
                 route,
@@ -666,6 +678,7 @@ pub(super) async fn dispatch_manager_callback_turn(
                 &current,
                 &text,
                 false,
+                &updates,
             )
             .await;
         }
@@ -1318,6 +1331,30 @@ pub(in crate::handlers::im_gateway) async fn deliver_manager_callback_to_im(
     text: &str,
     consume_pending: bool,
 ) {
+    deliver_callback_parts(
+        service,
+        provider,
+        route,
+        parent_session_key,
+        notices,
+        text,
+        consume_pending,
+        &[],
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn deliver_callback_parts(
+    service: &SharedImGatewayService,
+    provider: &ImProviderConfig,
+    route: &CallbackRoute,
+    parent_session_key: &str,
+    notices: &[WorkerCallbackNotice],
+    text: &str,
+    consume_pending: bool,
+    updates: &[WorkerUpdate],
+) {
     let Some(receive_id) = route
         .im_receive_id
         .as_deref()
@@ -1415,39 +1452,42 @@ pub(in crate::handlers::im_gateway) async fn deliver_manager_callback_to_im(
                 ),
             }
         }
-        _ => match client
-            .send_intent(
-                provider,
-                &target,
-                text,
-                Some(&format!("callback-{}", {
-                    let mut hash = blake3::Hasher::new();
-                    hash.update(text.as_bytes());
-                    for notice in notices {
-                        if let Ok(Some(task)) = service.manager_store.get_task(&notice.task_id) {
-                            hash.update(
-                                task.latest_run_id.as_deref().unwrap_or_default().as_bytes(),
-                            );
-                            hash.update(
-                                &task
-                                    .pending_question
-                                    .map_or(task.created_at, |q| q.created_at)
-                                    .to_be_bytes(),
-                            );
-                        }
+        _ => match async {
+            let id = format!("callback-{}", {
+                let mut hash = blake3::Hasher::new();
+                hash.update(text.as_bytes());
+                for notice in notices {
+                    if let Ok(Some(task)) = service.manager_store.get_task(&notice.task_id) {
+                        hash.update(task.latest_run_id.as_deref().unwrap_or_default().as_bytes());
+                        hash.update(
+                            &task
+                                .pending_question
+                                .map_or(task.created_at, |q| q.created_at)
+                                .to_be_bytes(),
+                        );
                     }
-                    hash.finalize().to_hex()
-                })),
-                if notices
-                    .iter()
-                    .any(|n| n.status == ManagerTaskStatus::NeedsInput)
-                {
-                    crate::im_gateway::delivery::Intent::Decision
-                } else {
-                    crate::im_gateway::delivery::Intent::WorkerResult
-                },
-            )
-            .await
+                }
+                hash.finalize().to_hex()
+            });
+            if let Some(wx) = client
+                .weixin()
+                .filter(|_| updates.iter().any(|u| u.question.is_some()))
+            {
+                return wx
+                    .send_worker_decisions(provider, &target, &id, updates)
+                    .await;
+            }
+            client
+                .send_intent(
+                    provider,
+                    &target,
+                    text,
+                    Some(&id),
+                    crate::im_gateway::delivery::Intent::WorkerResult,
+                )
+                .await
+        }
+        .await
         {
             Ok(res) => (
                 MessageStatus::Success,
