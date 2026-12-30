@@ -10,7 +10,9 @@ import tempfile
 import time
 
 CLIENT = "10.88.0.3"
-PEER = "10.77.0.212"
+PEER = sys.argv[2] if len(sys.argv) == 3 else "10.77.0.212"
+EXTRA = "10.78.0.212"
+WIDE = "192.0.2.212"
 DNS = "10.77.0.1"
 
 
@@ -32,6 +34,8 @@ def peer():
     assert sys.stdin.readline().strip() == "start"
     run("ip", "addr", "add", DNS + "/24", "dev", "wgtest")
     run("ip", "addr", "add", PEER + "/32", "dev", "wgtest")
+    if PEER != EXTRA:
+        run("ip", "addr", "add", WIDE + "/32", "dev", "wgtest")
     run("ip", "link", "set", "wgtest", "up")
     run("ip", "route", "add", CLIENT + "/32", "dev", "wgtest", "src", PEER)
     with socket.socket() as tcp, socket.socket(type=socket.SOCK_DGRAM) as udp, socket.socket(type=socket.SOCK_DGRAM) as dns:
@@ -65,7 +69,7 @@ def peer():
                     source.sendto(data, addr)
 
 
-def exercise(root, server):
+def exercise(root, server, second):
     binary = Path(os.environ["BIFROST_BIN"]).resolve()
     wg = Path(os.environ.get("WG_BIN", "/usr/bin/wg")).resolve()
     env = dict(os.environ, BIFROST_DATA_DIR=str(root / "data"), BIFROST_DISABLE_TRAY="1")
@@ -82,12 +86,36 @@ def exercise(root, server):
     endpoint = dict(type="wireguard", tag="private", address=[CLIENT + "/32"],
                     private_key=local, peers=[dict(address="127.0.0.1", port=51820,
                     public_key=run(wg, "pubkey", input=remote), allowed_ips=["10.77.0.0/24"])])
-    profile = root / "separate.json"
-    profile.write_text(json.dumps(dict(endpoints=[endpoint])))
-    run(*vpn, "import", profile, env=env)
+    # A second kernel peer has a different key and network namespace.
+    other = run(wg, "genkey")
+    key.write_text(other)
+    run("ip", "link", "add", "wgtest", "type", "wireguard")
+    run(wg, "set", "wgtest", "private-key", key, "listen-port", "51821",
+        "peer", run(wg, "pubkey", input=local), "allowed-ips", CLIENT + "/32")
+    run("ip", "link", "set", "wgtest", "netns", str(second.pid))
+    print("start", file=second.stdin, flush=True)
+    assert second.stdout.readline().strip() == "listening"
     before = run("ip", "route")
-    for attempt in range(2):
-        proc = sp.Popen([*vpn, "connect", "separate", "--mode", "private",
+    primary = endpoint["peers"][0]
+    for attempt in ("private", "private", "multi", "wide"):
+        endpoint["peers"] = [primary]
+        if attempt == "multi":
+            endpoint["peers"].append(dict(address="127.0.0.1", port=51821,
+                                          public_key=run(wg, "pubkey", input=other),
+                                          allowed_ips=["10.78.0.0/24"]))
+        if attempt == "wide":
+            endpoint["peers"] = [dict(primary, allowed_ips=["0.0.0.0/0"])]
+        profile = root / (attempt + ".json")
+        if not profile.exists():
+            profile.write_text(json.dumps(dict(endpoints=[endpoint])))
+            run(*vpn, "import", profile, env=env)
+        mode = "global" if attempt == "wide" else "private"
+        if attempt == "wide":
+            denied = sp.run([*vpn, "connect", attempt, "--mode", "private"],
+                            timeout=5, env=env, capture_output=True, text=True)
+            assert denied.returncode and "requires explicit global mode" in denied.stderr
+            assert run("ip", "route") == before
+        proc = sp.Popen([*vpn, "connect", attempt, "--mode", mode,
                          "--listen-tcp", "8080"], env=env)
         try:
             for _ in range(100):
@@ -102,6 +130,17 @@ def exercise(root, server):
             assert state["state"] == "connected" and state["ip"] == CLIENT
             assert f"src {CLIENT}" in run("ip", "route", "get", PEER)
             assert "10.88.0.0/24" not in run("ip", "route")
+            if attempt == "multi":
+                run("ping", "-c", "1", "-W", "4", EXTRA)
+                with socket.create_connection((EXTRA, 7455), 5) as additional:
+                    additional.sendall(b"peer2")
+                    assert receive(additional, 5) == b"peer2"
+                second.stdin.close()
+                assert second.wait(5) == 0
+            if attempt == "wide":
+                assert "0.0.0.0/1 " in run("ip", "route")
+                assert "128.0.0.0/1" in run("ip", "route")
+                run("ping", "-c", "1", "-W", "4", WIDE)
             run("ping", "-c", "1", "-W", "4", PEER)
             with socket.create_connection((PEER, 7455), 5) as tcp, socket.socket(type=socket.SOCK_DGRAM) as udp:
                 tcp.sendall(b"hello")
@@ -121,7 +160,7 @@ def exercise(root, server):
             run(*vpn, "disconnect", env=env)
             assert proc.wait(10) == 0
             assert run("ip", "route") == before
-            print("PASS", attempt + 1, "kernel peer, DNS, ping, TCP both directions, UDP, cleanup")
+            print("PASS", attempt, "kernel peer, DNS, ping, TCP both directions, UDP, cleanup")
         finally:
             if proc.poll() is None:
                 proc.kill()
@@ -131,19 +170,25 @@ def exercise(root, server):
 if __name__ == "__main__":
     if [link["ifname"] for link in json.loads(run("ip", "-j", "link"))] != ["lo"]:
         raise SystemExit("Requires a fresh Linux network namespace")
-    if sys.argv[1:] == ["peer"]:
+    if sys.argv[1:2] == ["peer"]:
         peer()
     else:
         run("ip", "link", "set", "lo", "up")
         with tempfile.TemporaryDirectory() as tmp, sp.Popen(
             ["unshare", "--net", sys.executable, __file__, "peer"],
             stdin=sp.PIPE, stdout=sp.PIPE, text=True
-        ) as child:
+        ) as child, sp.Popen(
+            ["unshare", "--net", sys.executable, __file__, "peer", EXTRA],
+            stdin=sp.PIPE, stdout=sp.PIPE, text=True
+        ) as second:
             try:
                 assert child.stdout.readline().strip() == "ready"
-                exercise(Path(tmp), child)
+                assert second.stdout.readline().strip() == "ready"
+                exercise(Path(tmp), child, second)
                 child.stdin.close()
                 assert child.wait(5) == 0
             finally:
+                if second.poll() is None:
+                    second.kill()
                 if child.poll() is None:
                     child.kill()

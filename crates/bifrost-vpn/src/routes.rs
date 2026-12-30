@@ -1,5 +1,6 @@
 //! Only add routes tied to our ephemeral adapter. Never replace a default.
 use super::*;
+mod strict;
 use socket2::Socket;
 use std::{
     net::{IpAddr, SocketAddr},
@@ -118,6 +119,7 @@ fn command<'a>(os: &str, dev: &'a str, net: &'a str, add: bool) -> (&'static str
     }
 }
 pub struct Routes {
+    _strict: Option<strict::Guard>,
     dev: String,
     installed: Vec<String>,
     apply: fn(&str, &str, bool) -> io::Result<()>,
@@ -132,7 +134,10 @@ impl Routes {
             Some(a) => a.routes.iter().map(ToString::to_string).collect(),
             None => NETWORKS.map(String::from).to_vec(),
         };
-        Self::with(dev, networks, apply)
+        let guard = strict::install(&dev, plan)?;
+        let mut routes = Self::with(dev, networks, apply)?;
+        routes._strict = guard;
+        Ok(routes)
     }
     pub(super) fn with(
         dev: String,
@@ -140,6 +145,7 @@ impl Routes {
         apply: fn(&str, &str, bool) -> io::Result<()>,
     ) -> io::Result<Self> {
         let mut guard = Self {
+            _strict: None,
             dev,
             installed: vec![],
             apply,

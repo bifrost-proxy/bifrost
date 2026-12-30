@@ -74,6 +74,7 @@ mod tests {
             server_name: "localhost".into(),
             uuid: Some(Uuid::new_v4()),
             password: "secret".into(),
+            ech: None,
             ca_pem: Some(leaf.cert.pem()),
             pins: vec![],
             options: Options::Plain,

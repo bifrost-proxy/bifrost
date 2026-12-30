@@ -24,5 +24,11 @@ pub use rustls::pki_types;
 pub use rustls::sign::CertifiedKey;
 
 pub fn init_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // ECH enables the AWS-LC HPKE suites alongside ring. Rustls cannot
+    // infer a default provider when both backends are present. Honor a
+    // provider already installed by an embedding application.
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
 }

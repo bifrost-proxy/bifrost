@@ -1,5 +1,6 @@
 use super::*;
 mod datagram;
+mod ech;
 mod framing;
 use bifrost_proxy::vpn_egress::HysteriaOptions;
 use bifrost_proxy::vpn_egress::{CongestionControl, Transport};
@@ -12,6 +13,7 @@ pub struct Gateway {
     pub(super) name: String,
     pub(super) password: String,
     pub(super) ca: Option<String>,
+    pub(super) ech: ech::Source,
     pub(super) pins: Vec<[u8; 32]>,
     pub(super) websocket: Option<String>,
     pub(super) hy: Option<HysteriaOptions>,
@@ -33,7 +35,7 @@ impl Gateway {
         }
         if !tls.is_null()
             && !tls.as_object()?.keys().all(|k| {
-                "enabled insecure server_name alpn certificate certificate_public_key_sha256"
+                "enabled insecure server_name ech alpn certificate certificate_public_key_sha256"
                     .split_whitespace()
                     .any(|v| v == k)
             })
@@ -49,7 +51,6 @@ impl Gateway {
             || (g["type"] != "tuic" && g.get("zero_rtt_handshake").is_some())
             || [
                 "certificate_path",
-                "ech",
                 "reality",
                 "client_certificate",
                 "client_key",
@@ -167,6 +168,7 @@ impl Gateway {
             None
         };
         Some(Self {
+            ech: ech::Source::parse(tls, name)?,
             pins,
             websocket,
             mux: framing::multiplex(g)?,

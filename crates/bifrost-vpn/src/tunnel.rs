@@ -1,4 +1,5 @@
 mod opens;
+mod peers;
 use super::*;
 use crate::{
     directory::{Directory, Service},
@@ -6,6 +7,7 @@ use crate::{
     profile::Profile,
 };
 use boringtun::noise::{Tunn, TunnResult};
+pub(crate) use peers::pin_members;
 use std::{
     collections::{BTreeSet, HashMap},
     net::{IpAddr, SocketAddr},
@@ -298,14 +300,18 @@ fn buffer_wireguard_bursts(socket: &UdpSocket) {
     }
 }
 
-async fn udp(p: &Profile, retry: u64) -> io::Result<UdpSocket> {
-    let addrs: Vec<_> = timeout(
-        Duration::from_secs(8),
-        lookup_host((p.host.as_str(), p.port)),
-    )
-    .await??
-    .filter(|s| profile::valid_gateway(s.ip()) && s.ip().to_canonical() != p.ip)
-    .collect();
+async fn udp(p: &Profile, retry: u64, index: usize) -> io::Result<UdpSocket> {
+    let (host, port, uplink) = match index {
+        0 => (&p.host, p.port, p.uplink),
+        i => {
+            let m = &p.peers.members[i - 1];
+            (&m.host, m.port, m.uplink)
+        }
+    };
+    let addrs: Vec<_> = timeout(Duration::from_secs(8), lookup_host((host.as_str(), port)))
+        .await??
+        .filter(|s| profile::valid_gateway(s.ip()) && s.ip().to_canonical() != p.ip)
+        .collect();
     let target = addrs
         .get(retry as usize % addrs.len().max(1))
         .ok_or_else(|| invalid("No valid direct gateway address"))?;
@@ -316,7 +322,7 @@ async fn udp(p: &Profile, retry: u64) -> io::Result<UdpSocket> {
     };
     let socket = UdpSocket::bind(bind).await?;
     buffer_wireguard_bursts(&socket);
-    if let Some(index) = p.uplink {
+    if let Some(index) = uplink {
         crate::routes::bind(&socket2::SockRef::from(&socket), index, target.is_ipv6())?;
     }
     socket.connect(target).await?;
@@ -361,11 +367,14 @@ pub async fn session<L: Link>(
         client.connect(bridge.local_addr()?).await?;
         bridge.connect(client.local_addr()?).await?;
         return tokio::select! {
-            r=exchange(p,options,dev,tx,client)=>r,
+            r=exchange(p,options,dev,tx,client,0)=>r,
             r=Box::pin(crate::internet::detour(p,bridge))=>r
         };
     }
-    exchange(p, options, dev, tx, udp(p, retry).await?).await
+    if !p.peers.members.is_empty() && !L::PROBE {
+        return peers::run(p, options, dev, tx, retry).await;
+    }
+    exchange(p, options, dev, tx, udp(p, retry, 0).await?, 0).await
 }
 async fn exchange<L: Link>(
     p: &Profile,
@@ -373,17 +382,30 @@ async fn exchange<L: Link>(
     dev: &L,
     tx: &watch::Sender<Status>,
     socket: UdpSocket,
+    index: usize,
 ) -> io::Result<()> {
     let (private, public) = p
         .keys
         .as_ref()
         .ok_or_else(|| invalid("Missing WireGuard keys"))?;
     let remote: SocketAddr = socket.peer_addr()?;
+    let main = index == 0;
+    let (public, psk, keepalive) = if main {
+        (*public, p.preshared, p.keepalive)
+    } else {
+        let m = &p.peers.members[index - 1];
+        (m.public, m.psk, m.keepalive)
+    };
+    let parse = |bytes: &[u8], inbound| {
+        Packet::scoped(bytes, p.ip, inbound, p.mtu, |a| {
+            p.peers.owner(a) == Some(index)
+        })
+    };
     let mut tunnel = Tunn::new(
         private.clone(),
-        *public,
-        p.preshared,
-        p.keepalive,
+        public,
+        psk,
+        keepalive,
         rand::random::<u32>() >> 8,
         None,
     );
@@ -413,7 +435,7 @@ async fn exchange<L: Link>(
         let mut queries = vec![];
         let event = tokio::select! {
             _ = tick.tick() => Event::Tick,
-            Some(packet) = async {match &p.channel{Some(pipe)=>pipe.next().await,None=>std::future::pending().await}}, if tunnel.time_since_last_handshake().is_some()=>Event::Sync(packet),
+            Some(packet) = async {match &p.channel{Some(pipe)=>pipe.next().await,None=>std::future::pending().await}}, if main && tunnel.time_since_last_handshake().is_some()=>Event::Sync(packet),
             _ = opens.ready(), if opens.pending() => Event::Opens,
             n = dev.read(&mut frame) => Event::Local(n?),
             n = socket.recv(&mut incoming) => Event::Network(n?),
@@ -426,14 +448,14 @@ async fn exchange<L: Link>(
                     return Err(inactive());
                 }
                 send(&socket, tunnel.update_timers(&mut out)).await?;
-                if online && now >= next_lookup {
+                if main && online && now >= next_lookup {
                     let mut next = Directory::new(p.ip);
                     next.peers.clone_from(&dir.peers);
                     previous = Some((dir, now + Duration::from_secs(1)));
                     dir = next;
                     queries = dir.start(options)?;
                     next_lookup = now + Duration::from_secs(4);
-                } else if online && !dir.done() {
+                } else if main && online && !dir.done() {
                     queries = dir.retry(now);
                 }
                 if now >= next_publish {
@@ -445,14 +467,16 @@ async fn exchange<L: Link>(
                         .filter(|(_, until)| now < *until && !dir.done())
                         .map(|(d, _)| d)
                         .unwrap_or(&dir);
-                    tx.send_modify(|s| s.update(&tunnel, visible, &seen));
+                    if main {
+                        tx.send_modify(|s| s.update(&tunnel, visible, &seen));
+                    }
                     next_publish = now + Duration::from_secs(1);
                 }
             }
             Event::Sync(packet) => queries.push(packet),
             Event::Opens => {
                 for bytes in opens.drain(Instant::now()) {
-                    if let Some(packet) = Packet::parse_for(&bytes, p.ip, false, p.mtu) {
+                    if let Some(packet) = parse(&bytes, false) {
                         filter.outbound(&packet, Instant::now());
                         send(&socket, tunnel.encapsulate(&bytes, &mut out)).await?;
                         meters.packet(p.ip, packet.flow, bytes.len(), 0);
@@ -464,7 +488,7 @@ async fn exchange<L: Link>(
                     return Err(io::ErrorKind::UnexpectedEof.into());
                 }
                 let bytes = &frame[..n];
-                let Some(packet) = Packet::parse_for(bytes, p.ip, false, p.mtu) else {
+                let Some(packet) = parse(bytes, false) else {
                     continue;
                 };
                 if packet.new_syn && opens.defer(packet.flow, bytes, Instant::now()) {
@@ -490,14 +514,15 @@ async fn exchange<L: Link>(
                         }
                         TunnResult::WriteToTunnelV4(bytes, _) => {
                             last = Instant::now();
-                            if bifrost_proxy::vpn_egress::sync_packet::is_reply(bytes, p.ip) {
+                            if main && bifrost_proxy::vpn_egress::sync_packet::is_reply(bytes, p.ip)
+                            {
                                 if let Some(pipe) = &p.channel {
                                     pipe.accept(bytes)
                                 }
                                 break;
                             }
-                            if let Some(packet) = Packet::parse_for(bytes, p.ip, true, p.mtu) {
-                                if dir.owns(&packet.flow) {
+                            if let Some(packet) = parse(bytes, true) {
+                                if main && dir.owns(&packet.flow) {
                                     queries = dir.answer(&bytes[28..])?;
                                     p.private_ready
                                         .store(dir.responded, std::sync::atomic::Ordering::Release);
@@ -513,7 +538,7 @@ async fn exchange<L: Link>(
                                     last,
                                     dir.peers.current(last)
                                         && dir.peers.full.contains(&packet.flow.peer),
-                                    p.plan.allows(&packet.flow),
+                                    in_net(packet.flow.peer) && p.plan.allows(&packet.flow),
                                 ) {
                                     if opens.pending()
                                         && packet.flow.protocol == 6

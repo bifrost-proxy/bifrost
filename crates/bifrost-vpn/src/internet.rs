@@ -4,6 +4,7 @@ mod dispatch;
 pub(crate) mod local;
 mod local_tcp;
 pub(crate) mod sync;
+mod system;
 use super::*;
 use bifrost_proxy::vpn_egress::Client;
 use futures_util::{stream, SinkExt, StreamExt, TryStreamExt};
@@ -235,7 +236,9 @@ async fn forward(
     exit: Arc<Exit>,
     private: mpsc::Sender<Vec<u8>>,
     mtu: u16,
+    adapter: Option<&policy::adapters::Adapter>,
 ) -> io::Result<()> {
+    let mut system = system::Stack::open(adapter).await?;
     use std::sync::atomic::Ordering::Relaxed;
     let plane = &*exit.plane;
     let (stack, _, udp, _) = netstack_smoltcp::StackBuilder::default()
@@ -260,10 +263,20 @@ async fn forward(
         let mut streams = local_tcp::Pool::new(mtu);
         let mut frame = vec![0; 65536];
         loop {
-            let n = dev.read(&mut frame).await?;
+            let n = if let Some(stack) = system.as_mut() {
+                tokio::select! {
+                    n=dev.read(&mut frame)=>n?,
+                    accepted=stack.listener.accept()=>{stack.accept(accepted?,&exit);continue},
+                }
+            } else {
+                dev.read(&mut frame).await?
+            };
             let packet = &frame[..n];
             if packet.is_empty() {
                 return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            if packet[0] >> 4 == 6 && adapter.is_some_and(|a| a.strict && a.v6.is_none()) {
+                continue;
             }
             if packet[0] >> 4 == 4 && packet.get(16..19) == Some(&[10, 77, 0]) {
                 if let Ok(slot) = private.try_reserve() {
@@ -273,7 +286,15 @@ async fn forward(
                 }
             } else if let Some((src, dst, syn)) = bifrost_proxy::vpn_egress::client_tuple(packet) {
                 if public(dst.ip()) {
-                    streams.forward((src, dst), syn, packet, &exit, &output);
+                    if let Some(stack) = system.as_mut() {
+                        if let Some(data) = stack.translate((src, dst), syn, packet) {
+                            if output.try_send(data).is_err() {
+                                plane.tcp_full.fetch_add(1, Relaxed);
+                            }
+                        }
+                    } else {
+                        streams.forward((src, dst), syn, packet, &exit, &output);
+                    }
                 }
             } else if matches!(packet[0] >> 4, 4 | 6) {
                 feed.send(packet.to_vec()).await?;
@@ -450,6 +471,7 @@ async fn run_stack(
             exit.clone(),
             tx.clone(),
             plans.get(i).map_or(p.mtu, |a| a.mtu),
+            plans.get(i),
         ));
     }
     tokio::select! {

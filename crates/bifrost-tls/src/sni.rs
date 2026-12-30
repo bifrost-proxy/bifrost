@@ -59,6 +59,7 @@ impl SniResolver {
 
         let cert_key = self.resolve(server_name)?;
 
+        crate::init_crypto_provider();
         let mut config = ServerConfig::builder()
             .with_no_client_auth()
             .with_cert_resolver(Arc::new(SingleCertResolver {
@@ -115,6 +116,7 @@ impl ResolvesServerCert for SingleCertResolver {
 }
 
 pub fn build_sni_server_config(resolver: Arc<SniResolver>) -> Arc<ServerConfig> {
+    crate::init_crypto_provider();
     let config = ServerConfig::builder()
         .with_no_client_auth()
         .with_cert_resolver(resolver);

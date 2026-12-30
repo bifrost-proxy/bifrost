@@ -343,11 +343,12 @@ async fn execute_inner(cmd: Command, dir: &Path) -> io::Result<String> {
             options.listen_udp = listen_udp;
             options.validate()?;
             let _lock = control::lock(dir)?;
-            let conf = profile::load(dir, &profile)?;
+            let mut conf = profile::load(dir, &profile)?;
+            tunnel::pin_members(&mut conf, &mode).await?;
             if let Some(sync) = internet::sync::State::open(dir, &profile, &conf)? {
                 return sync.connect(dir, &options, &mode, direct).await;
             }
-            if mode != "private" {
+            if mode != "private" && !conf.peers.wide {
                 return internet::connect(dir, conf, &options, &mode, direct).await;
             }
             if !direct.is_empty() {
@@ -357,9 +358,12 @@ async fn execute_inner(cmd: Command, dir: &Path) -> io::Result<String> {
                 return Err(invalid("Proxy-only profile requires global or smart mode"));
             }
             let (tun, name, _route) = tunnel::adapter(conf.ip, conf.mtu).await?;
+            let networks = conf.peers.routes();
+            let _extra = routes::Routes::with(name.clone(), networks.clone(), routes::change)?;
             eprintln!(
-                "Private VPN · {name} · {} → 10.77.0.0/24 · Ctrl+C to stop",
-                conf.ip
+                "WireGuard · {name} · {} → 10.77.0.0/24 {} · Ctrl+C to stop",
+                conf.ip,
+                networks.join(",")
             );
             control::serve(dir, &conf, &options, &tun, &name).await?;
             Ok(String::new())

@@ -103,6 +103,11 @@ impl State {
         if !(managed || private) {
             return Ok(None);
         }
+        if p.peers.wide || !p.peers.members.is_empty() {
+            return Err(invalid(
+                "Managed sync requires a single private WireGuard subnet",
+            ));
+        }
         let original = wire::digest(&bytes);
         let saved = if path.try_exists()? {
             let mut b = vec![];

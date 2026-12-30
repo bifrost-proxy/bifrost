@@ -69,6 +69,7 @@ pub(crate) struct QuicUpstreamSpec {
     pub server_name: String,
     pub uuid: Option<Uuid>,
     pub password: String,
+    pub ech: Option<crate::vpn_egress::ech::Config>,
     pub ca_pem: Option<String>,
     pub pins: Vec<[u8; 32]>,
     pub options: Options,
@@ -105,6 +106,10 @@ impl QuicUpstreamSpec {
         }
 
         let mut th = Sha256::new();
+        if let Some(ech) = &self.ech {
+            th.update(b"ech");
+            th.update(ech.wire());
+        }
         if let Ok(bytes) = serde_json::to_vec(&self.tuning) {
             th.update(&bytes);
         }
@@ -289,9 +294,17 @@ fn build_client_config(spec: &QuicUpstreamSpec) -> Result<quinn::ClientConfig> {
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     }
 
-    let mut tls = rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let mut tls = if let Some(ech) = &spec.ech {
+        rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_ech(ech.mode())
+        .map_err(|e| BifrostError::Tls(e.to_string()))?
+    } else {
+        rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+    }
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     tls.enable_early_data = matches!(spec.options, Options::TuicEarly(_));
     tls.alpn_protocols = vec![b"h3".to_vec()];
     let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
@@ -742,6 +755,7 @@ mod tests {
             server_name: "localhost".into(),
             uuid: None,
             password: "secret".into(),
+            ech: None,
             ca_pem: None,
             pins: vec![],
             options: Default::default(),
@@ -753,6 +767,12 @@ mod tests {
             ..spec_before.clone()
         };
         assert_ne!(spec_before.pool_key(), spec_after.pool_key());
+        let mut encrypted = spec_before.clone();
+        use base64::Engine;
+        let wire=base64::engine::general_purpose::STANDARD.decode("AEb+DQBCAAAgACAKBd3IWxN8r8tM7M84drdS0l5+DD2oMWxNFwZzWIGkYAAMAAEAAQABAAIAAQADAAtwdWJsaWMudGVzdAAA").unwrap();
+        encrypted.ech = Some(crate::vpn_egress::ech::Config::parse(&wire).unwrap());
+        assert_ne!(spec_before.pool_key(), encrypted.pool_key());
+        build_client_config(&encrypted).unwrap();
         let mut pinned = spec_before.clone();
         pinned.pins.push([1; 32]);
         assert_ne!(spec_before.pool_key(), pinned.pool_key());

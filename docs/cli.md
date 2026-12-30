@@ -108,9 +108,14 @@ bifrost device advertise studio --clear
 
 ## 原生私网客户端
 
-在 macOS、Windows 或 Linux 上使用 Bifrost 连接私网，无需运行 sing-box。该命令只接管 `10.77.0.0/24`，不修改默认路由、系统代理和系统 DNS。网关端继续使用 `start --vpn`。
+在 macOS、Windows 或 Linux 上使用 Bifrost 连接私网，无需运行 sing-box。默认私网配置只接管 `10.77.0.0/24`，不修改默认路由、系统代理和系统 DNS。网关端继续使用 `start --vpn`。
 
-WireGuard 客户端也可在独立网卡上使用网段外的 RFC 1918 地址，例如 `10.88.0.3/32`。末段限 2 至 254，不能与已有接口的地址或直连网段冲突。对端仍为单个 Peer，`allowed_ips` 必须是 `["10.77.0.0/24"]`。对端须单独授权该客户端地址并配置回程。不会自动更改 SG 的地址分配或授权。这种用法不能与显式 TUN 入站共用网卡。
+WireGuard 客户端也可在独立网卡上使用网段外的 RFC 1918 地址，例如 `10.88.0.3/32`。末段限 2 至 254，不能与已有接口的地址或直连网段冲突。默认首个 Peer 使用 `allowed_ips` 为 `["10.77.0.0/24"]`。对端须单独授权该客户端地址并配置回程。不会自动更改 SG 的地址分配或授权。这种用法不能与显式 TUN 入站共用网卡。
+
+- 私网模式允许再添加最多 15 个独立公钥的直连 Peer，共计最多 128 个额外 RFC 1918 IPv4 前缀。排除管理子网和本机地址，重叠前缀按最长匹配。附加网段仅允许本机发起的会话回包。
+- 如果首个 Peer 的 `allowed_ips` 是 `["0.0.0.0/0"]`，请明确执行 `bifrost vpn connect laptop --mode global`。IPv4 由 WireGuard 转发，原有更具体路由仍生效，IPv6 保持原状。扩展 Peer 和全局 WireGuard 均不支持 detour 或托管同步。
+- TUN 的 `stack: "system"` 使用系统 TCP 和原生 UDP 转发，要求仅配置 IPv4 并保留可用的第二个地址。Windows 使用系统 PowerShell 为本程序、网卡、地址对和临时 TCP 端口建立会话防火墙规则。退出后删除。单个 `auto_route` 网卡可启用 `strict_route`，缺失 IPv6 时添加两条 IPv6 半网路由并丢弃所捕获的 IPv6 包。Windows 同时阻断其他接口的 53 端口连接。
+- Trojan、HY2、TUIC 支持 `tls.ech.enabled`。可内嵌 PEM 格式的 `config`，或在启动时通过系统 DNS 查询 HTTPS 记录。缺失配置或握手被拒时连接失败。证书校验保持启用，拒绝 `insecure: true` 和 `utls` 配置。
 
 1. 确认网关已启用私网，客户端能直接访问其 WireGuard UDP 端口。在网关上执行 `bifrost device add laptop --private --system-interface --host vpn.example.com --export laptop.bpf`，替换为可达的网关地址。每台设备使用独立身份。请通过安全渠道传输配置。经代理转发的 `--via-proxy` 配置和全局路由配置无法导入。
 2. 在客户端使用同一系统账号、权限和数据目录执行以下命令。macOS 需要创建 utun 的权限。Linux 需要 TUN 设备和 CAP_NET_ADMIN。Windows 需以管理员身份运行，将[官方 Wintun](https://www.wintun.net/) 中与架构匹配的已签名 `wintun.dll` 放在受保护的 `bifrost.exe` 同目录。

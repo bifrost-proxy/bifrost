@@ -27,6 +27,7 @@ struct PinnedVerifier {
 
 impl super::TlsConfig {
     pub fn build_pinned_client_config(pin: ProxyPin) -> Arc<ClientConfig> {
+        crate::init_crypto_provider();
         let builder = ClientConfig::builder();
         let algorithms = builder.crypto_provider().signature_verification_algorithms;
         Arc::new(
