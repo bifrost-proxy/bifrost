@@ -19,6 +19,9 @@ vi.mock("../../api/remoteInvoke", async () => {
     installCuaHelperApp: vi.fn(),
     launchCuaHelperApp: vi.fn(),
     updateAutomationConfig: vi.fn(),
+    installLocalBrowserExtension: vi.fn(),
+    openBrowserExtensionDir: vi.fn(),
+    setCodexCompatBridge: vi.fn(),
     runLocalBrowserCommand: vi.fn(),
     setAutomationAbort: vi.fn(),
     setAutomationAppApproval: vi.fn(),
@@ -708,5 +711,175 @@ describe.each(appearances)("AutomationPanel (%s)", (appearance) => {
       '[data-testid="automation-cua-helper-upgrade-btn"]',
     )!;
     expect(retryBtn.textContent).toContain("Update & Launch Helper");
+  });
+
+  it("recommends both the ChatGPT browser extension and the built-in Bifrost extension on the BUA panel", async () => {
+    const helper = buildHelperStatus({ automation_permission: "granted" });
+    const initial = buildStatusReport("granted", helper);
+    initial.browser = {
+      ...initial.browser,
+      connected: false,
+      open_tabs: 0,
+      extension: {
+        bifrost_extension_id: "cblkmjdalimhfdnhdlcgglookeejlflo",
+        bifrost_extension_dir: "~/.bifrost/browser-extension",
+        bifrost_extension_extracted: false,
+        bifrost_native_host_registered: false,
+        codex_extension_installed: false,
+        codex_compat_enabled: false,
+        codex_backup_exists: false,
+        bridge_connected: false,
+        recommended_action: "Install an extension.",
+        chrome_store_codex_url:
+          "https://chromewebstore.google.com/detail/chatgpt/hehggadaopoacecdllhhajmbjkdcmajg",
+        edge_addons_codex_url:
+          "https://microsoftedge.microsoft.com/addons/detail/odlomjlbamekndcpllcnffbgeohgkmjh",
+      },
+    };
+    const extracted = buildStatusReport("granted", helper);
+    extracted.browser = {
+      ...initial.browser,
+      extension: {
+        ...initial.browser.extension!,
+        bifrost_extension_extracted: true,
+        bifrost_native_host_registered: true,
+      },
+    };
+
+    vi.mocked(remoteInvokeApi.getAutomationStatus)
+      .mockResolvedValueOnce(initial)
+      .mockResolvedValueOnce(extracted);
+    vi.mocked(remoteInvokeApi.installLocalBrowserExtension).mockResolvedValue({
+      success: true,
+      data: {
+        extension_id: "cblkmjdalimhfdnhdlcgglookeejlflo",
+        extension_dir: "~/.bifrost/browser-extension",
+        registered_manifests: [],
+      },
+    });
+    vi.mocked(remoteInvokeApi.openBrowserExtensionDir).mockResolvedValue({
+      success: true,
+      opened_path: "~/.bifrost/browser-extension",
+    });
+
+    await renderPanel();
+
+    const section = container.querySelector(
+      '[data-testid="automation-browser-extensions"]',
+    );
+    expect(section).not.toBeNull();
+
+    const chromeLink = container.querySelector<HTMLAnchorElement>(
+      '[data-testid="automation-chatgpt-chrome-store-link"]',
+    );
+    expect(chromeLink?.getAttribute("href")).toBe(
+      "https://chromewebstore.google.com/detail/chatgpt/hehggadaopoacecdllhhajmbjkdcmajg",
+    );
+    const edgeLink = container.querySelector<HTMLAnchorElement>(
+      '[data-testid="automation-chatgpt-edge-addons-link"]',
+    );
+    expect(edgeLink?.getAttribute("href")).toBe(
+      "https://microsoftedge.microsoft.com/addons/detail/odlomjlbamekndcpllcnffbgeohgkmjh",
+    );
+
+    const bifrostCard = container.querySelector(
+      '[data-testid="automation-bifrost-extension-card"]',
+    );
+    expect(bifrostCard?.textContent).toContain("Bifrost Browser Extension");
+    expect(bifrostCard?.textContent).toContain("~/.bifrost/browser-extension");
+
+    const installBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="automation-install-bifrost-extension-btn"]',
+    )!;
+    expect(installBtn.textContent).toContain("Extract & Register");
+    await act(async () => {
+      installBtn.click();
+    });
+    await flushMicrotasks();
+
+    expect(remoteInvokeApi.installLocalBrowserExtension).toHaveBeenCalledTimes(
+      1,
+    );
+    expect(
+      container.querySelector('[data-testid="automation-bifrost-extension-card"]')
+        ?.textContent,
+    ).toContain("Ready to Load");
+
+    const openDirBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="automation-open-bifrost-extension-dir-btn"]',
+    )!;
+    await act(async () => {
+      openDirBtn.click();
+    });
+    await flushMicrotasks();
+    expect(remoteInvokeApi.openBrowserExtensionDir).toHaveBeenCalledTimes(1);
+  });
+
+  it("enables and restores the ChatGPT extension bridge when detected on the BUA panel", async () => {
+    const helper = buildHelperStatus({ automation_permission: "granted" });
+    const detected = buildStatusReport("granted", helper);
+    detected.browser = {
+      ...detected.browser,
+      connected: false,
+      open_tabs: 0,
+      codex_extension_detected: true,
+      extension: {
+        bifrost_extension_id: "cblkmjdalimhfdnhdlcgglookeejlflo",
+        bifrost_extension_dir: "~/.bifrost/browser-extension",
+        bifrost_extension_extracted: false,
+        bifrost_native_host_registered: false,
+        codex_extension_installed: true,
+        codex_compat_enabled: false,
+        codex_backup_exists: false,
+        bridge_connected: false,
+        recommended_action: "Enable bridge.",
+        chrome_store_codex_url:
+          "https://chromewebstore.google.com/detail/chatgpt/hehggadaopoacecdllhhajmbjkdcmajg",
+        edge_addons_codex_url:
+          "https://microsoftedge.microsoft.com/addons/detail/odlomjlbamekndcpllcnffbgeohgkmjh",
+      },
+    };
+    const enabled = buildStatusReport("granted", helper);
+    enabled.browser = {
+      ...detected.browser,
+      extension: {
+        ...detected.browser.extension!,
+        codex_compat_enabled: true,
+        codex_backup_exists: true,
+      },
+    };
+
+    vi.mocked(remoteInvokeApi.getAutomationStatus)
+      .mockResolvedValueOnce(detected)
+      .mockResolvedValueOnce(enabled)
+      .mockResolvedValueOnce(detected);
+    vi.mocked(remoteInvokeApi.setCodexCompatBridge).mockResolvedValue({
+      success: true,
+      data: {},
+    });
+
+    await renderPanel();
+
+    const enableBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="automation-enable-chatgpt-bridge-btn"]',
+    )!;
+    expect(enableBtn).not.toBeNull();
+    await act(async () => {
+      enableBtn.click();
+    });
+    await flushMicrotasks();
+
+    expect(remoteInvokeApi.setCodexCompatBridge).toHaveBeenCalledWith(true);
+
+    const restoreBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="automation-restore-chatgpt-bridge-btn"]',
+    )!;
+    expect(restoreBtn).not.toBeNull();
+    await act(async () => {
+      restoreBtn.click();
+    });
+    await flushMicrotasks();
+
+    expect(remoteInvokeApi.setCodexCompatBridge).toHaveBeenLastCalledWith(false);
   });
 });
