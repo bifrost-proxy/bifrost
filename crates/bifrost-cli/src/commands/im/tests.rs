@@ -2682,3 +2682,28 @@ fn delivery_policy_cli_progress_requires_complete_pairs_and_preserves_order() {
             .contains("deferred")
     );
 }
+
+#[test]
+fn delivery_policy_cli_owner_window_reports_unavailable_and_quick_card_degrades_in_order() {
+    for delivery in [
+        json!({"local_estimate":true,"error":"store unavailable"}),
+        json!({"local_estimate":true,"policy":{"limit":8},"attempts":6,"pending":2,"reserved_tool_finishes":0,"proactive_block":"reserved for final reply"}),
+    ] {
+        print_provider_capabilities(&json!({"provider_id":"wx","delivery":delivery}), "human")
+            .unwrap();
+    }
+    let caps = json!({"parts":{"card":{"support":"degraded"},"image":{"support":"native"}}});
+    let args = parse_send_args(&[
+        "wx".into(),
+        "--owner".into(),
+        "--card-image-key".into(),
+        "img".into(),
+        "--card-text".into(),
+        "note".into(),
+    ])
+    .unwrap();
+    let parts = prepare_send_parts("127.0.0.1", 1, "wx", &args, &caps).unwrap();
+    assert_eq!(parts[0], json!({"type":"image","image_key":"img"}));
+    assert_eq!(parts[1]["type"], "card");
+    assert_eq!(parts[1]["card"]["elements"][0]["content"], "note");
+}

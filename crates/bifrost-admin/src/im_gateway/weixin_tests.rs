@@ -3323,3 +3323,80 @@ async fn delivery_policy_media_keys_expire_and_are_scoped_to_provider_identity()
     assert!(wx.media_kind(&cfg, &key).is_none());
     assert!(requests.lock().is_empty());
 }
+
+#[tokio::test]
+async fn delivery_policy_rejects_orphans_and_duplicates_then_retains_terminal_on_provider_errors() {
+    use bifrost_core::BifrostError;
+    let temp = tempfile::tempdir().unwrap();
+    let (cfg, requests) = delivery_mock().await;
+    let target = test_target();
+    let wx = WeixinProvider::new_with_data_dir(temp.path());
+    wx.store_context_for_test(&cfg, &target.receive_id, "ctx")
+        .unwrap();
+    let tool = |finished_status: Option<&'static str>| WeixinToolProgress {
+        channel_run_id: "run",
+        client_msg_id: if finished_status.is_some() {
+            "done"
+        } else {
+            "start"
+        },
+        tool_name: "read_file",
+        tool_call_id: Some("unique"),
+        finished_status,
+    };
+    assert!(wx
+        .send_tool_progress(&cfg, &target, tool(Some("success")))
+        .await
+        .is_err());
+    wx.send_tool_progress(&cfg, &target, tool(None))
+        .await
+        .unwrap();
+    assert!(wx
+        .send_tool_progress(&cfg, &target, tool(None))
+        .await
+        .is_err());
+    wx.send_tool_progress(&cfg, &target, tool(Some("success")))
+        .await
+        .unwrap();
+    assert!(wx
+        .send_tool_progress(&cfg, &target, tool(Some("failed")))
+        .await
+        .is_err());
+    assert!(wx
+        .text_intent(&cfg, &target, "  ", None, Intent::Summary)
+        .await
+        .is_err());
+    let error = wx
+        .text_intent(
+            &cfg,
+            &target,
+            "progress",
+            Some("temporary"),
+            Intent::Summary,
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("temporary provider failure"));
+    assert_eq!(requests.lock().len(), 3);
+    for _ in 0..2 {
+        let err = wx
+            .text_intent(
+                &cfg,
+                &target,
+                "short but rejected",
+                Some("split"),
+                Intent::Final,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BifrostError::DeliveryDeferred(_)));
+    }
+    assert_eq!(requests.lock().len(), 4);
+    wx.window(&cfg, &target.receive_id, false, |state| {
+        assert_eq!(state.pending.len(), 1);
+        assert_eq!(state.pending[0].parts[0].1, "short but rejected");
+        assert!(state.blocked.is_none());
+        Ok(())
+    })
+    .unwrap();
+}

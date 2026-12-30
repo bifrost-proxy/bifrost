@@ -1202,3 +1202,93 @@ async fn delivery_policy_api_negotiates_fallbacks_native_pairs_and_deferred_rece
     );
     assert_eq!(records[2]["msg"]["run_id"], records[3]["msg"]["run_id"]);
 }
+
+#[tokio::test]
+async fn delivery_policy_mock_worker_runs_and_schedule_share_manager_context() {
+    use crate::im_gateway::{
+        types::{
+            ImMessageChannelBinding, ImSchedule, MessageStatus, MessageTargetMode, ScheduleTrigger,
+        },
+        weixin::weixin_tests::delivery_mock,
+    };
+    let _guard = env_lock().lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let _dir = crate::test_env::BifrostDataDirGuard::set(temp.path());
+    let _local = ScopedEnvVar::set("BIFROST_E2E_ALLOW_WEIXIN_LOOPBACK_BASE_URL", "1");
+    let (mut cfg, requests) = delivery_mock().await;
+    cfg.event_connection_enabled = false;
+    cfg.agent_config = Some(ImProviderAgentConfig {
+        mode: Some(ImProviderAgentMode::Manager),
+        manager_show_worker_progress_card: Some(true),
+        manager_max_concurrency: Some(4),
+        ..Default::default()
+    });
+    let service = Arc::new(ImGatewayService::new(temp.path()));
+    service.provider_store.add(cfg.clone()).unwrap();
+    let cfg = service.provider_store.get(&cfg.id).unwrap();
+    assert!(cfg
+        .base_url
+        .as_deref()
+        .unwrap()
+        .starts_with("http://127.0.0.1:"));
+    configure_mock_runner(
+        &service,
+        r#"import json, sys, time
+sys.stdin.buffer.read()
+print(json.dumps({"type":"tool_started","tool_name":"read_file","arguments":"PRIVATE_ARGS"}))
+time.sleep(0.45)
+print(json.dumps({"type":"tool_finished","tool_name":"read_file","arguments":"PRIVATE_ARGS","result":"PRIVATE_OUTPUT","success":True}))
+print(json.dumps({"type":"assistant_final","content":"PUBLIC_RESULT"}))
+"#,
+    );
+    let (addr, _server) = spawn_im_gateway_server(service.clone()).await;
+    let owner = cfg.owner_open_id.as_deref().unwrap();
+    let wx = service.connection_manager.weixin_provider();
+    let mut schedule: ImSchedule = serde_json::from_value(
+        json!({"id":"report","name":"daily","trigger":ScheduleTrigger::Interval{every_ms:300000}}),
+    )
+    .unwrap();
+    let channel = ImMessageChannelBinding {
+        provider_id: cfg.id.clone(),
+        target_id: "owner".into(),
+        target_mode: MessageTargetMode::Owner,
+    };
+    schedule.message_channel = Some(channel);
+    super::schedule_exec::send_schedule_auto_paused_alert(&service, &schedule, "no inbound").await;
+    assert_eq!(wx.estimate(&cfg)["pending"], 1);
+    assert_eq!(
+        service.message_log_store.list()[0].status,
+        MessageStatus::Deferred
+    );
+    wx.store_context_for_test(&cfg, owner, "local-only")
+        .unwrap();
+    super::schedule_exec::send_schedule_auto_paused_alert(&service, &schedule, "test alarm").await;
+    assert_eq!(wx.estimate(&cfg)["attempts"], 1);
+    let mut ids = vec![];
+    for name in ["first", "second"] {
+        let (status,body)=http_json(addr,"POST","/api/im-gateway/manager/tasks/spawn",Some(json!({
+            "providerId":cfg.id,"name":name,"prompt":"fake runner","workDir":temp.path().display().to_string(),
+            "parentSessionKey":format!("{}:{owner}",cfg.id),"runnerId":"mock-rollover",
+            "receiveIdType":"open_id","receiveId":owner,"notifyParent":false
+        }))).await;
+        assert_eq!(status, 202, "{body}");
+        let id = body["task"]["taskId"].as_str().unwrap().to_owned();
+        assert!(wx.worker_binding(&cfg, owner, &id, false).unwrap());
+        ids.push(id);
+    }
+    assert_ne!(ids[0], ids[1]);
+    for id in ids {
+        wait_for_task_status_and_summary(addr, &id, "completed", Some("PUBLIC_RESULT")).await;
+    }
+    assert_eq!(wx.estimate(&cfg)["active_tasks"], 0);
+    let records = requests.lock();
+    assert!(records.iter().any(|body| body["status"] == 1));
+    assert_eq!(
+        records
+            .iter()
+            .filter(|body| body.get("msg").is_some())
+            .count(),
+        1
+    );
+    assert!(!format!("{records:?}").contains("PRIVATE"));
+}
