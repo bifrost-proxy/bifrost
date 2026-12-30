@@ -2623,6 +2623,15 @@ mod tests {
 
     #[tokio::test]
     async fn event_loop_owner_open_id_hot_reloads_from_provider_store() {
+        use crate::handlers::im_gateway::tests::{EnvVarGuard, IM_GATEWAY_TEST_ENV_LOCK};
+
+        // The event loop re-reads the normalized provider for each message.
+        // Keep both replies on the mock instead of retrying a blocked SaaS endpoint.
+        let _test_guard = IM_GATEWAY_TEST_ENV_LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
+        let _loopback_guard = EnvVarGuard::set("BIFROST_E2E_ALLOW_FEISHU_LOOPBACK_BASE_URL", "1");
         let server = spawn_ux_mock_server(0).await;
         let temp = tempfile::tempdir().unwrap();
         let service = Arc::new(ImGatewayService::new(temp.path()));
@@ -2638,6 +2647,9 @@ mod tests {
         let mut updated_provider = initial_provider.clone();
         updated_provider.owner_open_id = Some("ou_new_owner".to_string());
         service.provider_store.update(updated_provider).unwrap();
+
+        let stored = service.provider_store.get(&initial_provider.id).unwrap();
+        assert_eq!(stored.base_url.as_deref(), Some(server.base_url.as_str()));
 
         let client =
             ImProviderClient::Feishu(Arc::clone(service.connection_manager.feishu_provider()));
@@ -2709,5 +2721,16 @@ mod tests {
                 && l.direction == MessageDirection::Inbound
                 && l.status == MessageStatus::Success
         }));
+
+        let calls = server.calls.lock().unwrap();
+        for message_id in ["om_ev_old", "om_ev_new"] {
+            let reply = format!("/open-apis/im/v1/messages/{message_id}/reply");
+            assert!(
+                calls
+                    .iter()
+                    .any(|(method, path, _)| method == "POST" && path == &reply),
+                "mock did not receive the reply to {message_id}"
+            );
+        }
     }
 }
