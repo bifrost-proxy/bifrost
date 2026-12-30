@@ -624,6 +624,13 @@ pub(crate) async fn associate_udp(
         let dispatcher = pooled
             .udp
             .get_or_init(|| udp::Dispatcher::new(pooled.connection.clone(), hy));
+        if reliable {
+            // TCP and native associations can create this pool entry first.
+            // Raise reply credit only on demand, keeping H3 defaults intact.
+            pooled
+                .connection
+                .set_max_concurrent_uni_streams(super::quic::TUIC_RELAY_CREDIT.into());
+        }
         if let Some(assoc) = dispatcher.register(reliable) {
             break (pooled, assoc);
         }

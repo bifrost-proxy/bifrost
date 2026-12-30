@@ -68,7 +68,7 @@ fn congestion_label(cc: bifrost_storage::CongestionControl) -> &'static str {
 // Allow about one 100 Mbps × 100 ms flight of MTU-sized packets. Advertise
 // this in the handshake: clients can enqueue their first burst with auth.
 // Credit bounds streams in flight, not the number of simultaneous reader tasks.
-const TUIC_RELAY_CREDIT: u32 = 1024;
+pub(super) const TUIC_RELAY_CREDIT: u32 = 1024;
 const UNI_READERS: usize = 32;
 
 // TUIC packet header, maximum domain/address and a complete UDP payload.
@@ -468,6 +468,9 @@ async fn session(
     let revoked = account.revoked();
     tokio::pin!(revoked);
     let mut streams = JoinSet::new();
+    // Only poll a bounded number of writers. A blocked open_uni must
+    // neither take TCP slots nor cause the next reliable reply to be dropped.
+    let mut replies = FuturesUnordered::new();
     let mut uni = JoinSet::new();
     // Stop consuming completed reads at the bound. Continue servicing replies,
     // TCP, native datagrams and revocation while a relay drains its channel.
@@ -476,6 +479,7 @@ async fn session(
     let mut fragments = Reassembly::default();
     let mut seq = 0u16;
     loop {
+        let can_write = replies.len() < MAX_FLOWS;
         let (data, reliable) = tokio::select! {
             _=&mut revoked=>{
                 record(flows.active_len());
@@ -493,6 +497,17 @@ async fn session(
                 }
                 continue
             },
+            Some(result) = replies.next(), if !replies.is_empty() => {
+                match result {
+                    Ok(len) => {
+                        if let Some(h) = &metrics {
+                            h.add_payload_bytes(0, len);
+                        }
+                    }
+                    Err(e) => tracing::debug!(error=%e, "TUIC reply failed"),
+                }
+                continue;
+            }
             Some(result) = streams.join_next() => {
                 if let Ok(Err(e)) = result {
                     tracing::debug!(error=%e, "QUIC relay closed");
@@ -515,7 +530,7 @@ async fn session(
                 (bytes::Bytes::from(data), true)
             }
             data = c.read_datagram() => (data?, false),
-            Some(((id, reliable), (addr, payload, permit))) = flows.receive() => {
+            Some(((id, reliable), (addr, payload, permit))) = flows.receive_ready(can_write) => {
                 if permit.as_ref().is_some_and(|permit| !permit.permitted()) { continue; }
                 let payload_len = payload.len() as u64;
                 seq = seq.wrapping_add(1);
@@ -544,11 +559,10 @@ async fn session(
                         } else {
                             sent_any = true;
                         }
-                    } else if streams.len() < MAX_FLOWS {
-                        streams.spawn(send_uni(c.clone(), pkt, permit.clone()));
-                        sent_any = true;
-                    } else if let Some(h) = &metrics {
-                        h.record_udp_queue_overflow();
+                    } else {
+                        // MAX_FRAME fits a complete TUIC reply in one stream.
+                        let send = send_uni(c.clone(), pkt, permit.clone());
+                        replies.push(async move { send.await.map(|()| payload_len) });
                     }
                 }
                 if sent_any {
@@ -563,7 +577,7 @@ async fn session(
         match fragments.parse(&data, hy).await {
             Ok(Event::Packet(id, (addr, data))) => {
                 let payload_len = data.len() as u64;
-                let result = flows.try_forward(&ctx, (id, reliable), addr, data);
+                let result = flows.try_forward(&ctx, (id, reliable), addr, data, reliable);
                 handle_admission(result, reliable, payload_len, metrics.as_ref(), |packet| {
                     blocked.push(retry_packet(packet, metrics.clone()));
                 });

@@ -207,7 +207,7 @@
 | [udp-endpoints.md](./udp-endpoints.md) | Hysteria 2, TUIC v5 and WireGuard | 6 | Listener opt-in, certificate export, sing-box TCP/UDP routing, source filtering and device bindings |
 | [managed-devices.md](./managed-devices.md) | 设备管理与私网配置导出 | 4 | 新建、增删改、配置下载、私网授权与撤销 |
 | [private-discovery.md](./private-discovery.md) | 私网服务发现 | 3 | 在线登记、撤权、系统网卡配置、管理端与本机 Bonjour |
-| [tuic-relay-burst.md](./tuic-relay-burst.md) | TUIC 可靠 UDP 突发 | 1 | 握手流额度、冷启动与回包完整性 |
+| [tuic-relay-burst.md](./tuic-relay-burst.md) | TUIC 可靠 UDP 突发 | 2 | 握手流额度、冷启动、回包背压与完整性 |
 | [vpn-data-plane.md](./vpn-data-plane.md) | VPN 数据面压力与恢复 | 7 | 五协议隔离 TUN、双设备建连延迟、4096 过载恢复、端口复用、30 分钟双向长稳、1024 并发、netem、1 GiB |
 | [vpn-profile-sync.md](./vpn-profile-sync.md) | VPN 全量配置同步 | 4 | 真实 TUN 五协议、组合连接、在线升级、回滚和策略发布 |
 | [vpn-client-manager.md](./vpn-client-manager.md) | 原生 VPN 管理 | 5 | 文件导入、CLI 与浏览器联动、隔离网关和虚拟机系统服务 |

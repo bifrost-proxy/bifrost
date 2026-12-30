@@ -31,11 +31,14 @@ struct Flow {
     state: State,
 }
 
+type Replies<K> = mpsc::Receiver<(Id, K, FlowReply)>;
+
 pub(super) struct Flows<K> {
     map: HashMap<(K, Address), Flow>,
     tasks: JoinSet<io::Result<()>>,
     tx: ReplyQueue<K>,
-    rx: mpsc::Receiver<(Id, K, FlowReply)>,
+    rx: Replies<K>,
+    reliable: Option<(ReplyQueue<K>, Replies<K>)>,
     hy: bool,
     limit: usize,
     flow_channel_capacity: usize,
@@ -65,6 +68,7 @@ impl<K: Copy + Eq + Hash + Send + 'static> Flows<K> {
             tasks: JoinSet::new(),
             tx,
             rx,
+            reliable: None,
             hy,
             limit: if hy {
                 limit(
@@ -94,7 +98,20 @@ impl<K: Copy + Eq + Hash + Send + 'static> Flows<K> {
     }
     // Queued replies may outlive a close and subsequent reuse of the tuple.
     pub(super) async fn receive(&mut self) -> Option<(K, FlowReply)> {
-        while let Some((generation, key, reply)) = self.rx.recv().await {
+        self.receive_ready(true).await
+    }
+
+    // A peer can withhold TUIC stream credit indefinitely. Leave those replies
+    // in a bounded channel so native datagrams can still make progress.
+    pub(super) async fn receive_ready(&mut self, can_write: bool) -> Option<(K, FlowReply)> {
+        loop {
+            let (generation, key, reply) = match &mut self.reliable {
+                Some((_, reliable)) if can_write => tokio::select! {
+                    message = reliable.recv() => message,
+                    message = self.rx.recv() => message,
+                },
+                _ => self.rx.recv().await,
+            }?;
             if self
                 .map
                 .get(&(key, reply.0.clone()))
@@ -103,7 +120,6 @@ impl<K: Copy + Eq + Hash + Send + 'static> Flows<K> {
                 return Some((key, reply));
             }
         }
-        None
     }
     pub(super) fn delivered(&mut self, key: K, addr: Address) {
         if let Some(f) = self.map.get_mut(&(key, addr)) {
@@ -145,7 +161,7 @@ impl<K: Copy + Eq + Hash + Send + 'static> Flows<K> {
         addr: Address,
         data: Vec<u8>,
     ) -> Admission {
-        self.try_forward(s, key, addr, data)
+        self.try_forward(s, key, addr, data, false)
             .unwrap_or(Admission::Busy)
     }
 
@@ -155,6 +171,7 @@ impl<K: Copy + Eq + Hash + Send + 'static> Flows<K> {
         key: K,
         addr: Address,
         data: Vec<u8>,
+        reliable: bool,
     ) -> Result<Admission, BlockedPacket> {
         while let Some(result) = self.tasks.try_join_next() {
             if matches!(result, Ok(Err(_))) {
@@ -186,12 +203,20 @@ impl<K: Copy + Eq + Hash + Send + 'static> Flows<K> {
         } else {
             State::Persistent
         };
+        let replies = if reliable {
+            &self
+                .reliable
+                .get_or_insert_with(|| mpsc::channel(self.tx.max_capacity()))
+                .0
+        } else {
+            &self.tx
+        };
         let task = self.tasks.spawn(relay(
             s.clone(),
             key,
             addr,
             rx,
-            self.tx.clone(),
+            replies.clone(),
             self.tuning,
         ));
         self.map.insert(tuple, Flow { tx, task, state });
@@ -242,6 +267,24 @@ mod tests {
         }
         assert_eq!(flows.receive().await.unwrap().0, 0);
         assert!(flows.rx.is_empty());
+        // Saturating the reliable writers must not consume (or lose) the
+        // queued reply. A stale generation must still be rejected on resume.
+        let (tx, rx) = mpsc::channel(2);
+        for (id, byte) in [(stale, 1), (live, 2)] {
+            tx.send((id, 0, (addr.clone(), vec![byte], None)))
+                .await
+                .unwrap();
+        }
+        flows.reliable = Some((tx, rx));
+        flows
+            .tx
+            .send((live, 0, (addr.clone(), vec![3], None)))
+            .await
+            .unwrap();
+        let (_, (_, native, _)) = flows.receive_ready(false).await.unwrap();
+        let (_, (_, reliable, _)) = flows.receive_ready(true).await.unwrap();
+        assert_eq!(native, [3]);
+        assert_eq!(reliable, [2]);
         flows.remove(0);
         assert_eq!(flows.active_len(), 1);
         assert_eq!(flows.make_room(), Admission::Accepted);
@@ -300,6 +343,20 @@ mod tests {
             flows.remove(0);
             flows.remove(2);
             assert_eq!(flows.active_len(), 0);
+            assert!(matches!(
+                flows.try_forward(&session, 4, addr.clone(), vec![4], true),
+                Ok(Admission::Accepted)
+            ));
+            let mut packet = [0; 2];
+            let (n, peer) = echo.recv_from(&mut packet).await.unwrap();
+            echo.send_to(&packet[..n], peer).await.unwrap();
+            assert!(
+                timeout(Duration::from_millis(30), flows.receive_ready(false))
+                    .await
+                    .is_err()
+            );
+            let (key, (_, data, _)) = flows.receive_ready(true).await.unwrap();
+            assert_eq!((key, data), (4, vec![4]));
         })
         .await
         .unwrap();
