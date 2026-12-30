@@ -287,3 +287,15 @@ first encrypted write, bounds and consumes the response header, and keeps
 subsequent bytes intact. UDP continues to use normal Shadowsocks. Profile
 input cannot name an executable. Reject other plugins, unknown options,
 unsupported multiplexers, and invalid combinations.
+
+### WireGuard interface and peer prefixes
+
+A local private IPv4 /32 can sit outside the managed peer prefix. Keep
+10.77.0.0/24 as the only allowed destination network and 10.77.0.1 as its
+DNS server. Reject an overlapping local interface or explicit TUN inbound.
+Install the peer route only after checking the dedicated interface address.
+Check OS source selection for DNS and a second destination before publishing
+the session. Hold the route guard through reconnects and drop it on setup
+failure or shutdown. Continue to check both packet addresses against the
+configured local IP and the managed peer scope. The server must support
+this return address independently of the client.

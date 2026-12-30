@@ -392,7 +392,9 @@ async fn open_adapters<D: tunnel::Device>(
     for i in 0..plans.len().max(1) {
         let a = plans.get(i);
         let ip = if i == 0 { p.ip } else { plans[i].v4.addr() };
-        let (dev, name) = tunnel::adapter_for::<D>(ip, true, a, p.mtu).await?;
+        let (dev, name, private) =
+            tunnel::adapter_for::<D>(ip, true, a, p.mtu, i == 0 && p.keys.is_some()).await?;
+        guards.extend(private);
         guards.push(routes::Routes::install(name.clone(), a, apply)?);
         names.push(name);
         devices.push(dev);

@@ -472,7 +472,7 @@ async fn provisioning_is_transactional_and_every_stack_is_polled() {
     }
     let first = &p.plan.adapters[0];
     assert!(
-        tunnel::adapter_for::<TestLink>(p.ip, true, Some(first), p.mtu)
+        tunnel::adapter_for::<TestLink>(p.ip, true, Some(first), p.mtu, false)
             .await
             .is_err()
     );

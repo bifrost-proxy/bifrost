@@ -110,6 +110,8 @@ bifrost device advertise studio --clear
 
 在 macOS、Windows 或 Linux 上使用 Bifrost 连接私网，无需运行 sing-box。该命令只接管 `10.77.0.0/24`，不修改默认路由、系统代理和系统 DNS。网关端继续使用 `start --vpn`。
 
+WireGuard 客户端也可在独立网卡上使用网段外的 RFC 1918 地址，例如 `10.88.0.3/32`。末段限 2 至 254，不能与已有接口的地址或直连网段冲突。对端仍为单个 Peer，`allowed_ips` 必须是 `["10.77.0.0/24"]`。对端须单独授权该客户端地址并配置回程。不会自动更改 SG 的地址分配或授权。这种用法不能与显式 TUN 入站共用网卡。
+
 1. 确认网关已启用私网，客户端能直接访问其 WireGuard UDP 端口。在网关上执行 `bifrost device add laptop --private --system-interface --host vpn.example.com --export laptop.bpf`，替换为可达的网关地址。每台设备使用独立身份。请通过安全渠道传输配置。经代理转发的 `--via-proxy` 配置和全局路由配置无法导入。
 2. 在客户端使用同一系统账号、权限和数据目录执行以下命令。macOS 需要创建 utun 的权限。Linux 需要 TUN 设备和 CAP_NET_ADMIN。Windows 需以管理员身份运行，将[官方 Wintun](https://www.wintun.net/) 中与架构匹配的已签名 `wintun.dll` 放在受保护的 `bifrost.exe` 同目录。
 3. `check` 只读校验。导入会在数据目录的 `vpn` 子目录保存一份私有副本，不覆盖同名文件。更新时使用新名称。不要把密钥、配置或管理链接发给别人。连接前先停用相同身份的其他客户端，包括使用该身份的 SFM。`probe` 会真实握手并查询私网 DNS，可能迁移原会话，但不创建网卡。
