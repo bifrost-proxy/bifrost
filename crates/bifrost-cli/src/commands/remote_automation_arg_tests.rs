@@ -880,17 +880,18 @@ fn browser_launch_cli_defaults_to_default_profile_and_supports_isolated_opt_in()
     assert_eq!(args_named["profile_directory"], "Profile 1");
     assert!(args_named.get("isolated_profile").is_none());
 
+    let clean_dir = std::env::temp_dir().join("clean-bua").display().to_string();
     let (op_iso, args_iso) = parse_argv(&[
         "launch",
         "--isolated-profile",
         "--profile-dir",
-        "/tmp/clean-bua",
+        &clean_dir,
         "--url",
         "https://example.com",
     ]);
     assert_eq!(op_iso, "launch");
     assert_eq!(args_iso["isolated_profile"], true);
-    assert_eq!(args_iso["profile_dir"], "/tmp/clean-bua");
+    assert_eq!(args_iso["profile_dir"], clean_dir);
 
     let (op_alias, args_alias) = parse_argv(&["launch", "--isolated"]);
     assert_eq!(op_alias, "launch");

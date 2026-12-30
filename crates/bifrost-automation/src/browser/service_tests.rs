@@ -1423,15 +1423,19 @@ async fn default_profile_priority_and_explicit_isolated_profile_launch() {
     assert_eq!(named.profile_directory.as_deref(), Some("Profile 2"));
     let explicit_def = parse_launch_options(&json!({"profile": "default"}), None).unwrap();
     assert!(!explicit_def.isolated_profile);
+    let custom_clean = std::env::temp_dir().join("bifrost-custom-clean");
+    let custom_clean_str = custom_clean.display().to_string();
     let custom_dir_opts =
-        parse_launch_options(&json!({"profile_dir": "/tmp/custom-clean"}), None).unwrap();
+        parse_launch_options(&json!({"profile_dir": custom_clean_str}), None).unwrap();
     assert!(custom_dir_opts.isolated_profile);
     assert_eq!(
         custom_dir_opts.profile_dir.as_deref(),
-        Some(std::path::Path::new("/tmp/custom-clean"))
+        Some(custom_clean.as_path())
     );
+    let conflict_dir = std::env::temp_dir().join("bifrost-conflict-x");
+    let conflict_dir_str = conflict_dir.display().to_string();
     assert!(parse_launch_options(
-        &json!({"isolated_profile": false, "profile_dir": "/tmp/x"}),
+        &json!({"isolated_profile": false, "profile_dir": conflict_dir_str}),
         None
     )
     .is_err());
@@ -1446,7 +1450,7 @@ async fn default_profile_priority_and_explicit_isolated_profile_launch() {
     )
     .is_err());
     assert!(parse_launch_options(
-        &json!({"profile": "default", "profile_dir": "/tmp/x"}),
+        &json!({"profile": "default", "profile_dir": conflict_dir_str}),
         None
     )
     .is_err());
@@ -1503,7 +1507,7 @@ async fn default_profile_priority_and_explicit_isolated_profile_launch() {
         port: user_devtools_port,
         ws_url: format!("ws://127.0.0.1:{user_devtools_port}/devtools/browser/user"),
         http_endpoint: format!("http://127.0.0.1:{user_devtools_port}"),
-        file_path: "/tmp/user/DevToolsActivePort".to_string(),
+        file_path: dir.path().join("DevToolsActivePort").display().to_string(),
     }];
     *service.active_ports_override.lock() = Some(active_ports.clone());
 
