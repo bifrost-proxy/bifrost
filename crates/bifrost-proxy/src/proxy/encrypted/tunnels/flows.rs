@@ -18,6 +18,13 @@ enum State {
     Persistent,
 }
 
+// Keep the original sender: an association may close and reuse its tuple
+// while a reliable packet waits for space.
+pub(super) struct BlockedPacket {
+    pub(super) tx: mpsc::Sender<Vec<u8>>,
+    pub(super) data: Vec<u8>,
+}
+
 struct Flow {
     tx: mpsc::Sender<Vec<u8>>,
     task: AbortHandle,
@@ -138,6 +145,17 @@ impl<K: Copy + Eq + Hash + Send + 'static> Flows<K> {
         addr: Address,
         data: Vec<u8>,
     ) -> Admission {
+        self.try_forward(s, key, addr, data)
+            .unwrap_or(Admission::Busy)
+    }
+
+    pub(super) fn try_forward(
+        &mut self,
+        s: &Session,
+        key: K,
+        addr: Address,
+        data: Vec<u8>,
+    ) -> Result<Admission, BlockedPacket> {
         while let Some(result) = self.tasks.try_join_next() {
             if matches!(result, Ok(Err(_))) {
                 tracing::debug!(protocol = s.protocol, "UDP flow stopped");
@@ -146,19 +164,22 @@ impl<K: Copy + Eq + Hash + Send + 'static> Flows<K> {
         let tuple = (key, addr.clone());
         if let Some(f) = self.map.get_mut(&tuple).filter(|f| !f.tx.is_closed()) {
             f.state = State::Persistent;
-            return if f.tx.try_send(data).is_ok() {
-                Admission::Accepted
-            } else {
-                Admission::Busy
+            return match f.tx.try_send(data) {
+                Ok(()) => Ok(Admission::Accepted),
+                Err(mpsc::error::TrySendError::Full(data)) => Err(BlockedPacket {
+                    tx: f.tx.clone(),
+                    data,
+                }),
+                Err(mpsc::error::TrySendError::Closed(_)) => Ok(Admission::Busy),
             };
         }
         let admission = self.make_room();
         if admission == Admission::Full {
-            return admission;
+            return Ok(admission);
         }
         let (tx, rx) = mpsc::channel(self.flow_channel_capacity);
         if tx.try_send(data).is_err() {
-            return Admission::Busy;
+            return Ok(Admission::Busy);
         }
         let state = if self.hy && !routing::is_private_overlay_host(&addr.host()) {
             State::Waiting
@@ -174,7 +195,7 @@ impl<K: Copy + Eq + Hash + Send + 'static> Flows<K> {
             self.tuning,
         ));
         self.map.insert(tuple, Flow { tx, task, state });
-        admission
+        Ok(admission)
     }
 }
 

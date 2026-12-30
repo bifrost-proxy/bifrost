@@ -213,7 +213,7 @@ impl QuicListener {
         let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
             .map_err(|e| BifrostError::Config(e.to_string()))?;
         let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(crypto));
-        cfg.transport_config(quic::transport(tuning));
+        cfg.transport_config(auth.transport(tuning));
         let endpoint = quic::socket::bind_server_endpoint(cfg.clone(), addr, tuning)?;
         Ok(Self {
             identity,
