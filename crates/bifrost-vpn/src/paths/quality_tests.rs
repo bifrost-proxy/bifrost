@@ -438,3 +438,56 @@ fn choose_member_handles_latency_upgrade_and_missing_current() {
     assert!(!g.reevaluate_group(0, None, t0));
     assert!(!g.reevaluate_group(4, None, t0));
 }
+
+#[test]
+fn probeable_members_skips_open_circuits_until_half_open_recovery() {
+    let g = parse_graph(smart_config());
+    let t0 = Instant::now();
+    // Initially both node 0 and node 1 are probeable.
+    assert_eq!(g.probeable_members(&[0, 1], t0), vec![0, 1]);
+    assert!(!g.is_circuit_open(0, t0));
+
+    // Trip node 0 circuit breaker via 3 consecutive probe failures.
+    for _ in 0..CIRCUIT_FAILURE_THRESHOLD {
+        g.items[0]
+            .state
+            .lock()
+            .unwrap()
+            .quality
+            .record_probe_failure(true, t0);
+    }
+    assert!(g.is_circuit_open(0, t0));
+    assert!(!g.is_circuit_open(1, t0));
+    // During the 15s cooldown window, node 0 must be excluded from probes.
+    assert_eq!(
+        g.probeable_members(&[0, 1], t0 + Duration::from_secs(5)),
+        vec![1]
+    );
+    assert_eq!(
+        g.probeable_members(&[0, 1], t0 + Duration::from_secs(14)),
+        vec![1]
+    );
+
+    // Once cooldown expires, advance_expired_circuits transitions node 0 -> HalfOpen,
+    // making it eligible for its half-open recovery probe.
+    let t_recover = t0 + BASE_COOLDOWN + Duration::from_secs(1);
+    assert_eq!(g.advance_expired_circuits(t_recover), vec![0]);
+    assert!(!g.is_circuit_open(0, t_recover));
+    assert_eq!(g.probeable_members(&[0, 1], t_recover), vec![0, 1]);
+
+    // If the half-open probe fails, circuit re-opens with doubled 30s backoff and is skipped again.
+    assert!(g.items[0]
+        .state
+        .lock()
+        .unwrap()
+        .quality
+        .record_probe_failure(true, t_recover));
+    assert!(g.is_circuit_open(0, t_recover + Duration::from_secs(20)));
+    assert_eq!(
+        g.probeable_members(&[0, 1], t_recover + Duration::from_secs(20)),
+        vec![1]
+    );
+    let t_recover2 = t_recover + BASE_COOLDOWN * 2 + Duration::from_secs(1);
+    assert_eq!(g.advance_expired_circuits(t_recover2), vec![0]);
+    assert_eq!(g.probeable_members(&[0, 1], t_recover2), vec![0, 1]);
+}
