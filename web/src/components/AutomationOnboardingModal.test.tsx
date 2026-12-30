@@ -470,5 +470,46 @@ describe.each(["light", "dark"] as const)(
       ).toBeNull();
       expect(document.body.textContent).toContain("Ready");
     });
+
+    it("recommends both the ChatGPT and Bifrost browser extensions when browser is disconnected", async () => {
+      const helper = buildHelper({ automation_permission: "granted" });
+      const report = buildReport("granted", helper);
+      report.browser = {
+        ...report.browser,
+        connected: false,
+        open_tabs: 0,
+        extension: {
+          bifrost_extension_id: "cblkmjdalimhfdnhdlcgglookeejlflo",
+          bifrost_extension_dir: "~/.bifrost/browser-extension",
+          bifrost_extension_extracted: false,
+          bifrost_native_host_registered: false,
+          codex_extension_installed: false,
+          codex_compat_enabled: false,
+          codex_backup_exists: false,
+          bridge_connected: false,
+          recommended_action: "Install an extension.",
+          chrome_store_codex_url:
+            "https://chromewebstore.google.com/detail/chatgpt/hehggadaopoacecdllhhajmbjkdcmajg",
+          edge_addons_codex_url:
+            "https://microsoftedge.microsoft.com/addons/detail/odlomjlbamekndcpllcnffbgeohgkmjh",
+        },
+      };
+
+      vi.mocked(remoteInvokeApi.getAutomationStatus).mockResolvedValue(report);
+
+      await renderModal();
+
+      const chromeLink = document.body.querySelector<HTMLAnchorElement>(
+        '[data-testid="onboarding-chatgpt-chrome-store-link"]',
+      );
+      expect(chromeLink?.getAttribute("href")).toBe(
+        "https://chromewebstore.google.com/detail/chatgpt/hehggadaopoacecdllhhajmbjkdcmajg",
+      );
+      expect(
+        document.body.querySelector(
+          '[data-testid="onboarding-bifrost-extension-card"]',
+        )?.textContent,
+      ).toContain("Bifrost Browser Extension");
+    });
   },
 );

@@ -33,6 +33,7 @@ import {
 import LocalAgentsMcpSection from "../../components/LocalAgentsMcpSection";
 import { useAutomationPermissions } from "../../hooks/useAutomationPermissions";
 import ComputerUsePermissions from "../../components/ComputerUsePermissions";
+import BrowserExtensionSection from "../../components/BrowserExtensionSection";
 import { isCuaHelperUpgradeRequired } from "../../utils/automationPermissions";
 
 const { Text } = Typography;
@@ -711,7 +712,7 @@ export default function AutomationPanel() {
           >
             <Space>
               <GlobalOutlined />
-              <Text strong>Browser Use (CDP)</Text>
+              <Text strong>Browser Use (Extension / CDP)</Text>
               {report.browser.connected ? (
                 <Tag color="success">
                   Connected ({report.browser.open_tabs} tabs)
@@ -755,6 +756,11 @@ export default function AutomationPanel() {
                   : "None detected"}
               </Text>
             </Space>
+            <BrowserExtensionSection
+              prefix="automation"
+              browser={report.browser}
+              onRefresh={refreshStatusOnly}
+            />
             <div>
               <Text type="secondary" style={{ fontSize: 12 }}>
                 Explicit CDP Endpoint (optional, overrides managed port)
@@ -814,7 +820,7 @@ export default function AutomationPanel() {
                 type="info"
                 showIcon
                 style={{ fontSize: 12 }}
-                message="Browser CDP Setup"
+                message="Browser Setup Guidance"
                 description={report.browser.setup_guidance}
               />
             )}
