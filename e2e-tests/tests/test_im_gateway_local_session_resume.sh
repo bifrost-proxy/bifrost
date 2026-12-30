@@ -125,7 +125,7 @@ if "--version" in args or args[:2] == ["debug", "models"]:
     print(f"{adapter} mock 1.0")
     raise SystemExit(0)
 
-if adapter == "traex" and args[:1] == ["app-server"]:
+if adapter in ("traex", "codex") and args[:1] == ["app-server"]:
     def send(value):
         print(json.dumps(value, separators=(",", ":")), flush=True)
 
@@ -137,13 +137,18 @@ if adapter == "traex" and args[:1] == ["app-server"]:
         request_id = frame.get("id")
         if method == "initialize":
             send({"jsonrpc": "2.0", "id": request_id, "result": {}})
+        elif method == "thread/resume" and adapter == "codex" and frame["params"]["threadId"].startswith("11111111"):
+            parent = frame["params"]["threadId"]
+            send({"id": request_id, "error": {"code": -32600, "message": f"thread {parent} already has an active writer"}})
+        elif method == "thread/fork":
+            send({"id": request_id, "result": {"thread": {"id": "child-thread"}}})
         elif method in ("thread/start", "thread/resume"):
             selected = frame.get("params", {}).get("threadId", "new-traex-thread")
             send({"jsonrpc": "2.0", "id": request_id, "result": {"thread": {"id": selected}}})
         elif method == "turn/start":
             selected = frame["params"]["threadId"]
             send({"jsonrpc": "2.0", "id": request_id, "result": {"turn": {"id": "traex-e2e-turn"}}})
-            send({"jsonrpc": "2.0", "method": "item/completed", "params": {"threadId": selected, "turnId": "traex-e2e-turn", "item": {"id": "message", "type": "agentMessage", "text": "TRAEX_RESUME_OK"}}})
+            send({"jsonrpc": "2.0", "method": "item/completed", "params": {"threadId": selected, "turnId": "traex-e2e-turn", "item": {"id": "message", "type": "agentMessage", "text": adapter.upper() + "_RESUME_OK"}}})
             send({"jsonrpc": "2.0", "method": "turn/completed", "params": {"threadId": selected, "turn": {"id": "traex-e2e-turn", "status": "completed"}}})
         elif method == "account/rateLimits/read":
             send({"jsonrpc": "2.0", "id": request_id, "error": {"code": -32601, "message": "unsupported"}})
@@ -226,6 +231,11 @@ for runner_id, adapter, *_ in providers:
         "deliveryMode": "final_reply",
     }
 
+config["runners"]["codex-writer"] = dict(config["runners"]["codex-resume"])
+config["runners"]["codex-writer"]["adapterConfig"] = dict(
+    config["runners"]["codex-resume"]["adapterConfig"], transport="app_server"
+)
+
 request = urllib.request.Request(
     api + "/config",
     data=json.dumps(config).encode(),
@@ -301,6 +311,22 @@ for runner_id, adapter, session_id, title, expected in providers:
         assert len(turns) == 1 and turns[0]["params"]["threadId"] == session_id, frames
     else:
         assert "resume" in args and session_id in args, args
+
+key = "e2e:codex-writer"
+parent = providers[0][2]
+assert parent in final(stream("codex-writer", key, f"/resume {parent}"))
+offset = len(pathlib.Path(rpc_log).read_text().splitlines())
+first = final(stream("codex-writer", key, "continue from locked thread"))
+assert first.count("已切换") == 1 and "CODEX_RESUME_OK" in first, first
+second = final(stream("codex-writer", key, "continue on child"))
+assert second == "CODEX_RESUME_OK", second
+frames = [json.loads(line) for line in pathlib.Path(rpc_log).read_text().splitlines()[offset:]]
+calls = [(f["method"], f["params"].get("threadId")) for f in frames
+         if f["method"].startswith(("thread/", "turn/"))]
+assert calls == [
+    ("thread/resume", parent), ("thread/fork", parent), ("turn/start", "child-thread"),
+    ("thread/resume", "child-thread"), ("turn/start", "child-thread"),
+], calls
 
 bad = stream("traex-resume", "e2e:traex-bad", "/resume 11111111-1111", expected_status=400)
 assert bad[0]["eventType"] == "run_failed", bad

@@ -3131,6 +3131,16 @@ impl ExternalCliRuntime {
                 &stderr_text,
                 &events,
             );
+            let response = if request.adapter == DEFAULT_ADAPTER
+                && external_cli_transport == ExternalCliTransport::AppServer
+                && status == ExternalCliRunStatus::Succeeded
+                && events.iter().any(is_writer_conflict_fork)
+                && !crate::im_gateway::is_no_action_response(&response)
+            {
+                format!("原 Codex 会话正被占用，已切换到保留上下文的新分支。后续消息将在此分支继续。\n\n{response}")
+            } else {
+                response
+            };
             AdapterRunOutput {
                 status,
                 exit_code: if was_stopped {
@@ -3912,6 +3922,10 @@ fn append_external_cli_metadata(
     }
 }
 
+fn is_writer_conflict_fork(event: &ExternalCliProgressEvent) -> bool {
+    event.raw["type"] == "turn_started" && event.raw["writerConflictFork"] == true
+}
+
 pub fn merge_external_cli_progress_metadata(
     adapter: &str,
     event: &ExternalCliProgressEvent,
@@ -3921,7 +3935,9 @@ pub fn merge_external_cli_progress_metadata(
         return false;
     }
     let before = metadata.clone();
-    if !metadata.contains_key("threadId") {
+    // A thread/started notification from the failed resume may have named the parent.
+    let switched = adapter == DEFAULT_ADAPTER && is_writer_conflict_fork(event);
+    if !metadata.contains_key("threadId") || switched {
         if let Some(thread_id) = event
             .raw
             .get("thread_id")
@@ -3935,7 +3951,7 @@ pub fn merge_external_cli_progress_metadata(
             metadata.insert("threadId".to_string(), thread_id.to_string());
         }
     }
-    if !metadata.contains_key("turnId") {
+    if !metadata.contains_key("turnId") || switched {
         if let Some(turn_id) = event
             .raw
             .get("turnId")
