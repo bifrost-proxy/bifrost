@@ -5,7 +5,7 @@ pub struct RemoteSetupArgs {
     /// Reinstall and launch the macOS helper, then request only its missing permissions
     #[arg(long)]
     pub open: bool,
-    /// Launch or verify the Bifrost-managed browser profile with CDP enabled
+    /// Attach to an already-open browser or launch with the user's default profile
     #[arg(long)]
     pub launch_browser: bool,
     /// Extract Bifrost built-in MV3 browser extension to ~/.bifrost/browser-extension and register Native Messaging Host
@@ -1130,10 +1130,19 @@ pub enum RemoteBrowserAction {
         #[arg(long)]
         verbose: bool,
     },
-    /// Launch or attach to the Bifrost-managed persistent browser profile
+    /// Attach to the user's already-open browser or launch using the user's default profile (pass --isolated-profile for a clean isolated profile)
     Launch {
         #[arg(long)]
         url: Option<String>,
+        /// Explicitly launch a separate clean isolated profile instead of using the user's default profile
+        #[arg(long, alias = "isolated")]
+        isolated_profile: bool,
+        /// Custom user-data-dir for an isolated browser profile (implies --isolated-profile)
+        #[arg(long)]
+        profile_dir: Option<String>,
+        /// Named Chromium profile directory inside the default user data dir (e.g. "Default", "Profile 1")
+        #[arg(long)]
+        profile_directory: Option<String>,
     },
     /// List open browser page tabs
     Tabs {

@@ -253,6 +253,16 @@ pub struct BrowserService {
     network_broadcasters: Mutex<
         HashMap<String, tokio::sync::broadcast::Sender<crate::browser::cdp::NetworkResponseEvent>>,
     >,
+    #[cfg(test)]
+    pub(crate) active_ports_override: Mutex<Option<Vec<DevToolsActivePortInfo>>>,
+}
+
+pub(crate) struct ProbedBrowserTarget {
+    pub(crate) endpoint: String,
+    pub(crate) connection_mode: String,
+    pub(crate) browser_version: String,
+    pub(crate) user_agent: Option<String>,
+    pub(crate) open_tabs: usize,
 }
 
 impl BrowserService {
@@ -272,7 +282,65 @@ impl BrowserService {
             sessions: tokio::sync::Mutex::new(HashMap::new()),
             tab_locks: Mutex::new(HashMap::new()),
             network_broadcasters: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            active_ports_override: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn discover_active_ports(&self) -> Vec<DevToolsActivePortInfo> {
+        #[cfg(test)]
+        if let Some(override_ports) = self.active_ports_override.lock().clone() {
+            return override_ports;
+        }
+        discover_devtools_active_ports()
+    }
+
+    pub(crate) async fn probe_devtools_active_ports(
+        &self,
+        active_ports: &[DevToolsActivePortInfo],
+        include_tab_count: bool,
+    ) -> Option<ProbedBrowserTarget> {
+        for port_info in active_ports {
+            if let Ok(ver) = self.http.probe_version(&port_info.http_endpoint).await {
+                let open_tabs = if include_tab_count {
+                    self.http
+                        .list_tabs(&port_info.http_endpoint)
+                        .await
+                        .map(|t| t.len())
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                return Some(ProbedBrowserTarget {
+                    endpoint: port_info.http_endpoint.clone(),
+                    connection_mode: "http_cdp".to_string(),
+                    browser_version: ver.browser,
+                    user_agent: (!ver.user_agent.is_empty()).then_some(ver.user_agent),
+                    open_tabs,
+                });
+            }
+            if let Ok(mut session) = CdpSession::connect(&port_info.ws_url).await {
+                if let Ok((ver, ua)) = session.browser_version_info().await {
+                    let open_tabs = if include_tab_count {
+                        session
+                            .list_page_targets(&port_info.ws_url)
+                            .await
+                            .map(|t| t.len())
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    return Some(ProbedBrowserTarget {
+                        endpoint: port_info.ws_url.clone(),
+                        connection_mode: "devtools_active_port".to_string(),
+                        browser_version: ver,
+                        user_agent: (!ua.is_empty()).then_some(ua),
+                        open_tabs,
+                    });
+                }
+            }
+        }
+        None
     }
 
     pub(crate) fn tab_lock_for(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -535,7 +603,7 @@ impl BrowserService {
         data_dir: &Path,
         endpoint_override: Option<&str>,
     ) -> BrowserStatusReport {
-        let active_ports = discover_devtools_active_ports();
+        let active_ports = self.discover_active_ports();
         self.status_with_active_ports(config, data_dir, endpoint_override, active_ports)
             .await
     }
@@ -547,16 +615,20 @@ impl BrowserService {
         endpoint_override: Option<&str>,
         active_ports: Vec<DevToolsActivePortInfo>,
     ) -> BrowserStatusReport {
-        let mut endpoint = endpoint_override
+        let explicit_endpoint = endpoint_override
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| s.trim_end_matches('/').to_string())
-            .unwrap_or_else(|| {
-                normalize_cdp_endpoint(
-                    config.browser_use.cdp_endpoint.as_deref(),
-                    config.browser_use.managed_cdp_port,
-                )
+            .or_else(|| {
+                config
+                    .browser_use
+                    .cdp_endpoint
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
             });
+        let mut endpoint = explicit_endpoint
+            .map(|s| s.trim_end_matches('/').to_string())
+            .unwrap_or_else(|| normalize_cdp_endpoint(None, config.browser_use.managed_cdp_port));
         let installed = detect_installed_browsers();
         let extension = probe_extension_bridge_status(data_dir).await;
         let codex_extension_detected =
@@ -568,10 +640,7 @@ impl BrowserService {
         let mut user_agent = None;
         let mut open_tabs = 0usize;
 
-        if endpoint_override.is_none()
-            && config.browser_use.cdp_endpoint.is_none()
-            && extension.bridge_connected
-        {
+        if explicit_endpoint.is_none() && extension.bridge_connected {
             if let Some(client) = ExtensionBridgeClient::load_from(data_dir) {
                 let label = match client.mode {
                     BridgeProtocolMode::Bifrost => "bifrost_extension",
@@ -586,6 +655,19 @@ impl BrowserService {
                     .await
                     .map(|v| normalize_extension_tabs(&v).len())
                     .unwrap_or(0);
+            }
+        }
+
+        // Prefer the user's already-open browser via DevToolsActivePort before falling back
+        // to the managed CDP port when no explicit endpoint override was requested.
+        if !connected && explicit_endpoint.is_none() {
+            if let Some(target) = self.probe_devtools_active_ports(&active_ports, true).await {
+                endpoint = target.endpoint;
+                connected = true;
+                connection_mode = target.connection_mode;
+                browser_version = Some(target.browser_version);
+                user_agent = target.user_agent;
+                open_tabs = target.open_tabs;
             }
         }
 
@@ -615,38 +697,6 @@ impl BrowserService {
                     .await
                     .map(|t| t.len())
                     .unwrap_or(0);
-            } else if endpoint_override.is_none() && config.browser_use.cdp_endpoint.is_none() {
-                for port_info in &active_ports {
-                    if let Ok(ver) = self.http.probe_version(&port_info.http_endpoint).await {
-                        endpoint = port_info.http_endpoint.clone();
-                        connected = true;
-                        connection_mode = "http_cdp".to_string();
-                        browser_version = Some(ver.browser);
-                        user_agent = (!ver.user_agent.is_empty()).then_some(ver.user_agent);
-                        open_tabs = self
-                            .http
-                            .list_tabs(&endpoint)
-                            .await
-                            .map(|t| t.len())
-                            .unwrap_or(0);
-                        break;
-                    }
-                    if let Ok(mut session) = CdpSession::connect(&port_info.ws_url).await {
-                        if let Ok((ver, ua)) = session.browser_version_info().await {
-                            endpoint = port_info.ws_url.clone();
-                            connected = true;
-                            connection_mode = "devtools_active_port".to_string();
-                            browser_version = Some(ver);
-                            user_agent = (!ua.is_empty()).then_some(ua);
-                            open_tabs = session
-                                .list_page_targets(&endpoint)
-                                .await
-                                .map(|t| t.len())
-                                .unwrap_or(0);
-                            break;
-                        }
-                    }
-                }
             }
         }
 
@@ -679,7 +729,6 @@ impl BrowserService {
 
     async fn resolve_endpoint(
         &self,
-        op: &str,
         args: &Value,
         config: &AutomationConfig,
         data_dir: &Path,
@@ -696,7 +745,13 @@ impl BrowserService {
             config.browser_use.cdp_endpoint.as_deref(),
             config.browser_use.managed_cdp_port,
         );
-        if op == "launch" || config.browser_use.cdp_endpoint.is_some() {
+        if config
+            .browser_use
+            .cdp_endpoint
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+        {
             return default_ep;
         }
         if let Some(client) = ExtensionBridgeClient::load_from(data_dir) {
@@ -708,15 +763,11 @@ impl BrowserService {
                 return format!("{EXTENSION_ENDPOINT_PREFIX}{label}");
             }
         }
-        if self.http.probe_version(&default_ep).await.is_ok() {
-            return default_ep;
+        let active_ports = self.discover_active_ports();
+        if let Some(target) = self.probe_devtools_active_ports(&active_ports, false).await {
+            return target.endpoint;
         }
-        let report = self.status_for_endpoint(config, data_dir, None).await;
-        if report.connected {
-            report.endpoint
-        } else {
-            default_ep
-        }
+        default_ep
     }
 
     pub async fn execute_command(
@@ -881,13 +932,17 @@ impl BrowserService {
                     "was_claimed": was_claimed,
                 }));
             }
+            "launch" => {
+                let options = crate::browser::proxy_trust::parse_launch_options(args, proxy_port)?;
+                return Box::pin(self.launch_browser(config, data_dir, options)).await;
+            }
             "batch" => {
                 return Box::pin(self.exec_batch(args, scope, config, data_dir, proxy_port)).await;
             }
             _ => {}
         }
 
-        let endpoint = Box::pin(self.resolve_endpoint(op, args, config, data_dir)).await;
+        let endpoint = Box::pin(self.resolve_endpoint(args, config, data_dir)).await;
         debug!(op = %op, endpoint = %endpoint, "executing browser use operation");
 
         match op {
@@ -970,21 +1025,6 @@ impl BrowserService {
                     "title": matched_tab.title,
                     "claimed": true,
                 }))
-            }
-            "launch" => {
-                let url = args.get("url").and_then(Value::as_str);
-                let override_port = args
-                    .get("proxy_port")
-                    .and_then(Value::as_u64)
-                    .and_then(|p| u16::try_from(p).ok())
-                    .filter(|&p| p > 0);
-                Box::pin(self.launch_managed_browser(
-                    config,
-                    data_dir,
-                    override_port.or(proxy_port),
-                    url,
-                ))
-                .await
             }
             "tabs" => {
                 let claimed_only = args
@@ -1436,7 +1476,7 @@ impl BrowserService {
         if endpoint.starts_with(EXTENSION_ENDPOINT_PREFIX) {
             let client = ExtensionBridgeClient::load_from(data_dir).ok_or_else(|| {
                 AutomationError::BrowserCdp(
-                    "extension bridge is not running. Run `bifrost browser status` to inspect connectivity, `bifrost remote setup --install-extension` to set up the extension bridge, or `bifrost browser launch` to start a managed browser."
+                    "extension bridge is not running. Run `bifrost browser status` to inspect connectivity, `bifrost remote setup --install-extension` to set up the extension bridge, or `bifrost browser launch --isolated-profile` to start an isolated browser."
                         .to_string(),
                 )
             })?;
@@ -1454,7 +1494,7 @@ impl BrowserService {
         }
     }
 
-    async fn open_tab_any_with_active(
+    pub(crate) async fn open_tab_any_with_active(
         &self,
         endpoint: &str,
         data_dir: &Path,
@@ -1466,7 +1506,7 @@ impl BrowserService {
         if endpoint.starts_with(EXTENSION_ENDPOINT_PREFIX) {
             let client = ExtensionBridgeClient::load_from(data_dir).ok_or_else(|| {
                 AutomationError::BrowserCdp(
-                    "extension bridge is not running. Run `bifrost browser status` to inspect connectivity, `bifrost remote setup --install-extension` to set up the extension bridge, or `bifrost browser launch` to start a managed browser."
+                    "extension bridge is not running. Run `bifrost browser status` to inspect connectivity, `bifrost remote setup --install-extension` to set up the extension bridge, or `bifrost browser launch --isolated-profile` to start an isolated browser."
                         .to_string(),
                 )
             })?;
@@ -1572,7 +1612,7 @@ impl BrowserService {
         if endpoint.starts_with(EXTENSION_ENDPOINT_PREFIX) {
             let client = ExtensionBridgeClient::load_from(data_dir).ok_or_else(|| {
                 AutomationError::BrowserCdp(
-                    "extension bridge is not running. Run `bifrost browser status` to inspect connectivity, `bifrost remote setup --install-extension` to set up the extension bridge, or `bifrost browser launch` to start a managed browser."
+                    "extension bridge is not running. Run `bifrost browser status` to inspect connectivity, `bifrost remote setup --install-extension` to set up the extension bridge, or `bifrost browser launch --isolated-profile` to start an isolated browser."
                         .to_string(),
                 )
             })?;

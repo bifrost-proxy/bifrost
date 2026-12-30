@@ -94,6 +94,7 @@ async fn browser_service_ws_devtools_active_port_policy_launch_and_errors() {
     let dir = tempdir().unwrap();
     let abort = AbortSwitch::new();
     let service = BrowserService::new(abort.clone());
+    *service.active_ports_override.lock() = Some(Vec::new());
     let mut cfg = AutomationConfig::default();
     cfg.browser_use.cdp_endpoint = Some(ws_endpoint.clone());
 
@@ -1376,4 +1377,510 @@ async fn browser_service_p0_p1_navigation_oopif_shadow_content_actionability_dow
         obs("extract_content", json!({}), &ro_cfg).await,
         Err(AutomationError::PolicyDenied(_))
     ));
+}
+
+#[tokio::test]
+async fn default_profile_priority_and_explicit_isolated_profile_launch() {
+    use crate::browser::extension::{
+        bridge_endpoint_file_path, BridgeEndpointFile, BridgeProtocolMode,
+    };
+    use crate::browser::proxy_trust::{parse_launch_options, BrowserLaunchOptions};
+
+    // 1. Validate parse_launch_options defaults, aliases, and conflict detection.
+    let def = parse_launch_options(&json!({}), Some(9900)).unwrap();
+    assert!(!def.isolated_profile);
+    assert_eq!(def.proxy_port, Some(9900));
+    assert!(def.profile_dir.is_none());
+    assert!(def.profile_directory.is_none());
+
+    assert!(
+        parse_launch_options(&json!({"isolated_profile": true}), None)
+            .unwrap()
+            .isolated_profile
+    );
+    assert!(
+        parse_launch_options(&json!({"isolated": true}), None)
+            .unwrap()
+            .isolated_profile
+    );
+    assert!(
+        parse_launch_options(&json!({"profile": "isolated"}), None)
+            .unwrap()
+            .isolated_profile
+    );
+    assert!(
+        parse_launch_options(&json!({"profile": "clean"}), None)
+            .unwrap()
+            .isolated_profile
+    );
+    assert!(
+        parse_launch_options(&json!({"profile": "managed"}), None)
+            .unwrap()
+            .isolated_profile
+    );
+    let named = parse_launch_options(&json!({"profile": "Profile 2"}), None).unwrap();
+    assert!(!named.isolated_profile);
+    assert_eq!(named.profile_directory.as_deref(), Some("Profile 2"));
+    let explicit_def = parse_launch_options(&json!({"profile": "default"}), None).unwrap();
+    assert!(!explicit_def.isolated_profile);
+    let custom_dir_opts =
+        parse_launch_options(&json!({"profile_dir": "/tmp/custom-clean"}), None).unwrap();
+    assert!(custom_dir_opts.isolated_profile);
+    assert_eq!(
+        custom_dir_opts.profile_dir.as_deref(),
+        Some(std::path::Path::new("/tmp/custom-clean"))
+    );
+    assert!(parse_launch_options(
+        &json!({"isolated_profile": false, "profile_dir": "/tmp/x"}),
+        None
+    )
+    .is_err());
+    assert!(parse_launch_options(
+        &json!({"isolated_profile": false, "profile": "isolated"}),
+        None
+    )
+    .is_err());
+    assert!(parse_launch_options(
+        &json!({"isolated_profile": true, "profile": "default"}),
+        None
+    )
+    .is_err());
+    assert!(parse_launch_options(
+        &json!({"profile": "default", "profile_dir": "/tmp/x"}),
+        None
+    )
+    .is_err());
+
+    // Helper to spawn a lightweight mock HTTP CDP server with distinct browser name and tab ID.
+    async fn spawn_http_cdp(browser_name: &'static str, tab_id: &'static str) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let path = first.split_whitespace().nth(1).unwrap_or("/");
+                    let body = if path.starts_with("/json/version") {
+                        format!(r#"{{"Browser":"{browser_name}","Protocol-Version":"1.3"}}"#)
+                    } else if path.starts_with("/json/list") {
+                        format!(
+                            r#"[{{"id":"{tab_id}","type":"page","title":"{browser_name}","url":"https://example.com"}}]"#
+                        )
+                    } else if path.starts_with("/json/new") {
+                        format!(
+                            r#"{{"id":"{tab_id}_new","type":"page","title":"Opened","url":"https://example.com/opened"}}"#
+                        )
+                    } else {
+                        "[]".to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        port
+    }
+
+    let user_devtools_port = spawn_http_cdp("UserDailyChrome/149", "user_tab_1").await;
+    let managed_port = spawn_http_cdp("IsolatedManagedChrome/149", "managed_tab_1").await;
+
+    let dir = tempdir().unwrap();
+    let mut cfg = AutomationConfig::default();
+    cfg.browser_use.cdp_endpoint = None;
+    cfg.browser_use.managed_cdp_port = managed_port;
+    cfg.browser_use.preferred_browser = "/nonexistent/should-not-spawn".to_string();
+
+    let service = BrowserService::new(AbortSwitch::new());
+    let active_ports = vec![DevToolsActivePortInfo {
+        browser_name: "Google Chrome".to_string(),
+        port: user_devtools_port,
+        ws_url: format!("ws://127.0.0.1:{user_devtools_port}/devtools/browser/user"),
+        http_endpoint: format!("http://127.0.0.1:{user_devtools_port}"),
+        file_path: "/tmp/user/DevToolsActivePort".to_string(),
+    }];
+    *service.active_ports_override.lock() = Some(active_ports.clone());
+
+    // 2. status & resolve_endpoint (tabs) MUST prefer user DevToolsActivePort over managed_cdp_port.
+    let status = service
+        .status_with_active_ports(&cfg, dir.path(), None, active_ports)
+        .await;
+    assert!(status.connected);
+    assert_eq!(
+        status.endpoint,
+        format!("http://127.0.0.1:{user_devtools_port}")
+    );
+    assert_eq!(
+        status.browser_version.as_deref(),
+        Some("UserDailyChrome/149")
+    );
+
+    let tabs = service
+        .execute_command(
+            "tabs",
+            &json!({}),
+            AutomationScope::Observe,
+            &cfg,
+            dir.path(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(tabs["tabs"][0]["id"], "user_tab_1");
+
+    // 3. Default `launch` MUST reuse the user's already-open DevToolsActivePort browser (NOT managed_cdp_port, NOT spawning a new browser).
+    let reused_dt = service
+        .execute_command(
+            "launch",
+            &json!({"url": "https://example.com/opened"}),
+            AutomationScope::Control,
+            &cfg,
+            dir.path(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(reused_dt["already_running"], true);
+    assert_eq!(reused_dt["profile_mode"], "default");
+    assert_eq!(
+        reused_dt["endpoint"],
+        format!("http://127.0.0.1:{user_devtools_port}")
+    );
+    assert_eq!(reused_dt["tab_id"], "user_tab_1_new");
+
+    // 4. Explicit `isolated_profile: true` bypasses user DevToolsActivePort and targets managed_cdp_port.
+    let reused_iso = service
+        .execute_command(
+            "launch",
+            &json!({"isolated_profile": true, "url": "https://example.com/opened"}),
+            AutomationScope::Control,
+            &cfg,
+            dir.path(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(reused_iso["already_running"], true);
+    assert_eq!(reused_iso["profile_mode"], "isolated");
+    assert_eq!(
+        reused_iso["endpoint"],
+        format!("http://127.0.0.1:{managed_port}")
+    );
+    assert_eq!(reused_iso["tab_id"], "managed_tab_1_new");
+
+    // 5. Explicit `endpoint` override in `launch` attaches to that exact HTTP or WS endpoint.
+    let explicit_http = service
+        .execute_command(
+            "launch",
+            &json!({"endpoint": format!("http://127.0.0.1:{managed_port}")}),
+            AutomationScope::Control,
+            &cfg,
+            dir.path(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(explicit_http["already_running"], true);
+    assert_eq!(explicit_http["profile_mode"], "explicit_endpoint");
+    assert_eq!(
+        explicit_http["endpoint"],
+        format!("http://127.0.0.1:{managed_port}")
+    );
+
+    // Explicit reachable & unreachable WebSocket CDP endpoints in `launch`.
+    let ws_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_p = ws_l.local_addr().unwrap().port();
+    let ws_ep = format!("ws://127.0.0.1:{ws_p}/devtools/browser/explicit-ws");
+    tokio::spawn(async move {
+        if let Ok((stream, _)) = ws_l.accept().await {
+            if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
+                while let Some(Ok(tokio_tungstenite::tungstenite::Message::Text(txt))) =
+                    ws.next().await
+                {
+                    let req: Value = serde_json::from_str(&txt).unwrap_or_default();
+                    let id = req["id"].as_u64().unwrap_or(0);
+                    let resp = json!({"id": id, "result": {"product": "ExplicitWsChrome/149", "userAgent": "UA"}});
+                    let _ = ws
+                        .send(tokio_tungstenite::tungstenite::Message::Text(
+                            resp.to_string().into(),
+                        ))
+                        .await;
+                }
+            }
+        }
+    });
+    let explicit_ws = service
+        .execute_command(
+            "launch",
+            &json!({"endpoint": ws_ep}),
+            AutomationScope::Control,
+            &cfg,
+            dir.path(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(explicit_ws["already_running"], true);
+    assert_eq!(explicit_ws["connection_mode"], "devtools_active_port");
+    assert_eq!(explicit_ws["profile_mode"], "explicit_endpoint");
+
+    let dead_ws_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_ws_p = dead_ws_l.local_addr().unwrap().port();
+    drop(dead_ws_l);
+    let dead_ws_err = service
+        .execute_command(
+            "launch",
+            &json!({"endpoint": format!("ws://127.0.0.1:{dead_ws_p}/devtools/browser/dead")}),
+            AutomationScope::Control,
+            &cfg,
+            dir.path(),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(dead_ws_err.to_string().contains("not reachable"));
+
+    // Explicit custom `profile_dir` when `managed_cdp_port` is already occupied must fail honestly.
+    let busy_err = service
+        .execute_command(
+            "launch",
+            &json!({"isolated_profile": true, "profile_dir": dir.path().join("other-clean").display().to_string()}),
+            AutomationScope::Control,
+            &cfg,
+            dir.path(),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(busy_err.to_string().contains("already in use"));
+
+    // 6. Extension Bridge takes top priority over both DevToolsActivePort and managed_cdp_port in `launch`!
+    let ext_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ext_port = ext_listener.local_addr().unwrap().port();
+    let ext_token = "test-ext-token".to_string();
+    let ext_token_srv = ext_token.clone();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = ext_listener.accept().await {
+            let tok = ext_token_srv.clone();
+            tokio::spawn(async move {
+                use tokio::io::{AsyncBufReadExt, BufReader};
+                let (r, mut w) = sock.split();
+                let mut reader = BufReader::new(r);
+                let mut line = String::new();
+                while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                    let req: Value = serde_json::from_str(&line).unwrap_or_default();
+                    line.clear();
+                    if req["token"].as_str() != Some(tok.as_str()) {
+                        continue;
+                    }
+                    let id = req["id"].clone();
+                    let op = req["op"].as_str().unwrap_or("");
+                    let result = match op {
+                        "ping" => json!({"ok": true, "mode": "bifrost"}),
+                        "createTab" => json!({
+                            "id": "ext_tab_42",
+                            "title": "Ext Tab",
+                            "url": req["params"]["url"].as_str().unwrap_or("about:blank")
+                        }),
+                        "listTabs" => {
+                            json!({"tabs": [{"id": "ext_tab_1", "title": "Home", "url": "https://example.com"}]})
+                        }
+                        _ => json!({}),
+                    };
+                    let resp = json!({"id": id, "ok": true, "result": result});
+                    let _ = w.write_all(format!("{resp}\n").as_bytes()).await;
+                }
+            });
+        }
+    });
+    let ep_file = bridge_endpoint_file_path(dir.path());
+    std::fs::create_dir_all(ep_file.parent().unwrap()).unwrap();
+    let rec = BridgeEndpointFile {
+        port: ext_port,
+        token: ext_token,
+        mode: BridgeProtocolMode::Bifrost,
+        pid: std::process::id(),
+        host_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+    };
+    std::fs::write(&ep_file, serde_json::to_string(&rec).unwrap()).unwrap();
+
+    let reused_ext = service
+        .execute_command(
+            "launch",
+            &json!({"url": "https://example.com/via-ext"}),
+            AutomationScope::Control,
+            &cfg,
+            dir.path(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(reused_ext["already_running"], true);
+    assert_eq!(reused_ext["connection_mode"], "bifrost_extension");
+    assert_eq!(reused_ext["endpoint"], "extension://bifrost_extension");
+    assert_eq!(reused_ext["profile_mode"], "default");
+    assert_eq!(reused_ext["tab_id"], "ext_tab_42");
+    assert_eq!(reused_ext["url"], "https://example.com/via-ext");
+    let _ = std::fs::remove_file(&ep_file);
+
+    // 7. Launching with no running browser: default mode omits `--user-data-dir`, isolated mode passes `--user-data-dir`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        *service.active_ports_override.lock() = Some(Vec::new());
+
+        let argv_default = dir.path().join("argv-default.txt");
+        let exe_default = dir.path().join("mock-default-chrome.sh");
+        std::fs::write(
+            &exe_default,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{0}.tmp\" && mv \"{0}.tmp\" \"{0}\"\n",
+                argv_default.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&exe_default, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let free_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let default_launch_port = free_l.local_addr().unwrap().port();
+        drop(free_l);
+
+        let argv_default_wait = argv_default.clone();
+        tokio::spawn(async move {
+            for _ in 0..200 {
+                if argv_default_wait.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            if let Ok(l) = TcpListener::bind(format!("127.0.0.1:{default_launch_port}")).await {
+                if let Ok((mut sock, _)) = l.accept().await {
+                    let mut buf = [0u8; 512];
+                    let _ = sock.read(&mut buf).await;
+                    let body = r#"{"Browser":"DefaultProfileChrome/149","Protocol-Version":"1.3"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        cfg.browser_use.managed_cdp_port = default_launch_port;
+        cfg.browser_use.preferred_browser = exe_default.display().to_string();
+        cfg.browser_use.use_bifrost_proxy = false;
+
+        let launched_default = service
+            .execute_command(
+                "launch",
+                &json!({"profile_directory": "Profile 1"}),
+                AutomationScope::Control,
+                &cfg,
+                dir.path(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(launched_default["already_running"], false);
+        assert_eq!(launched_default["profile_mode"], "default");
+        assert_eq!(launched_default["profile_directory"], "Profile 1");
+        assert!(service.managed_child.lock().is_none());
+        let dumped_default = std::fs::read_to_string(&argv_default).unwrap();
+        assert!(!dumped_default.contains("--user-data-dir="));
+        assert!(dumped_default.contains("--profile-directory=Profile 1"));
+        assert!(!dir.path().join("browser-profile").exists());
+
+        // Timeout in default-profile mode must NOT store/kill managed_child and must return actionable guidance.
+        let dead_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_port = dead_l.local_addr().unwrap().port();
+        drop(dead_l);
+        cfg.browser_use.managed_cdp_port = dead_port;
+        let err = service
+            .launch_browser_with_poll(
+                &cfg,
+                dir.path(),
+                BrowserLaunchOptions::default(),
+                1,
+                Duration::from_millis(10),
+            )
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("default profile"));
+        assert!(msg.contains("--isolated-profile"));
+        assert!(service.managed_child.lock().is_none());
+
+        // Explicit isolated profile with custom `--profile-dir` creates that dir and passes `--user-data-dir=`.
+        let argv_iso = dir.path().join("argv-isolated.txt");
+        let exe_iso = dir.path().join("mock-isolated-chrome.sh");
+        std::fs::write(
+            &exe_iso,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{0}.tmp\" && mv \"{0}.tmp\" \"{0}\"\nsleep 2\n",
+                argv_iso.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&exe_iso, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let iso_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let iso_port = iso_l.local_addr().unwrap().port();
+        drop(iso_l);
+        let argv_iso_wait = argv_iso.clone();
+        tokio::spawn(async move {
+            for _ in 0..200 {
+                if argv_iso_wait.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            if let Ok(l) = TcpListener::bind(format!("127.0.0.1:{iso_port}")).await {
+                if let Ok((mut sock, _)) = l.accept().await {
+                    let mut buf = [0u8; 512];
+                    let _ = sock.read(&mut buf).await;
+                    let body = r#"{"Browser":"IsolatedChrome/149","Protocol-Version":"1.3"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let custom_profile = dir.path().join("my-clean-profile");
+        cfg.browser_use.managed_cdp_port = iso_port;
+        cfg.browser_use.preferred_browser = exe_iso.display().to_string();
+        let launched_iso = service
+            .execute_command(
+                "launch",
+                &json!({"isolated_profile": true, "profile_dir": custom_profile.display().to_string()}),
+                AutomationScope::Control,
+                &cfg,
+                dir.path(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(launched_iso["already_running"], false);
+        assert_eq!(launched_iso["profile_mode"], "isolated");
+        assert_eq!(
+            launched_iso["profile_dir"],
+            custom_profile.display().to_string()
+        );
+        assert!(custom_profile.is_dir());
+        let dumped_iso = std::fs::read_to_string(&argv_iso).unwrap();
+        assert!(dumped_iso.contains(&format!("--user-data-dir={}", custom_profile.display())));
+        service.terminate_managed_child();
+    }
 }

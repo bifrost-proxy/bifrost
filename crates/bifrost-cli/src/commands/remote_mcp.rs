@@ -1064,7 +1064,7 @@ fn browser_mcp_tools_schema() -> Vec<Value> {
 
     build_tool_schemas(&[
         ("browser_status", "Check Browser Use CDP connectivity, installed Chromium browsers, and open tab count.", &[], &[("verbose", "boolean")], &[]),
-        ("browser_launch", "Launch or attach to the Bifrost-managed persistent Chromium browser profile.", &[], &[("url", "string"), ("proxy_port", "integer")], &[]),
+        ("browser_launch", "Attach to the user's already-open browser or launch using the user's default profile. Pass isolated_profile=true (or profile_dir) only when explicitly requesting a clean isolated profile.", &[], &[("url", "string"), ("proxy_port", "integer"), ("isolated_profile", "boolean"), ("profile_dir", "string"), ("profile_directory", "string")], &[]),
         ("browser_tabs", "List open browser page tabs, optionally filtered to tabs claimed by the current session.", &[], &[("claimed_only", "boolean")], &[]),
         ("browser_profiles", "Discover local Chromium browser profiles available on the machine.", &[], &[], &[]),
         ("browser_claim_tab", "Claim ownership of a browser tab for the current automation session.", &["tab_id"], &[("tab_id", "string")], &[]),
@@ -1187,7 +1187,7 @@ pub fn enrich_mcp_error_guidance(tool_name: &str, err: String) -> String {
             return err;
         }
         return format!(
-            "{err}\nNext step: Run `bifrost browser status` to inspect connectivity, `bifrost remote setup --install-extension` (or `--enable-codex-compat`) to attach to Chrome/Edge, or `bifrost browser launch` to start a managed browser."
+            "{err}\nNext step: Run `bifrost browser status` to inspect connectivity, `bifrost remote setup --install-extension` (or `--enable-codex-compat`) to attach to your default Chrome/Edge, or `bifrost browser launch --isolated-profile` if you explicitly want a clean isolated browser."
         );
     }
     if lower.contains("automation aborted") {

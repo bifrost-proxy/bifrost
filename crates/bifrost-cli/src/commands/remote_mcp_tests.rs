@@ -1650,6 +1650,18 @@ fn prepare_remote_browser_args_strips_print_pdf_output_only() {
         launch["inputSchema"]["properties"]["proxy_port"]["type"],
         "integer"
     );
+    assert_eq!(
+        launch["inputSchema"]["properties"]["isolated_profile"]["type"],
+        "boolean"
+    );
+    assert_eq!(
+        launch["inputSchema"]["properties"]["profile_dir"]["type"],
+        "string"
+    );
+    assert_eq!(
+        launch["inputSchema"]["properties"]["profile_directory"]["type"],
+        "string"
+    );
 }
 
 #[test]

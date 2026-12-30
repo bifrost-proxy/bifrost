@@ -267,7 +267,7 @@ pub fn classify_automation_error(err: &AutomationError) -> StructuredAutomationE
                 false,
                 msg,
                 Some(
-                    "Use Browser Use via CDP on non-macOS platforms, or switch to Direct CDP (`bifrost browser launch`)."
+                    "Use Browser Use via CDP on non-macOS platforms, or switch to Direct CDP (`bifrost browser launch --isolated-profile`)."
                         .to_string(),
                 ),
                 None,
@@ -621,7 +621,7 @@ fn classify_browser_cdp_message(msg: String, lower: &str) -> StructuredAutomatio
             true,
             msg,
             Some(
-                "Run `bifrost browser status` to inspect connectivity, `bifrost browser launch` for Direct CDP, or reload the browser extension."
+                "Run `bifrost browser status` to inspect connectivity, `bifrost browser launch --isolated-profile` for Direct CDP, or reload the browser extension."
                     .to_string(),
             ),
             None,

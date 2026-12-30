@@ -217,6 +217,60 @@ pub fn build_managed_launch_args_with_spki(
     args
 }
 
+/// Builds Chromium launch arguments that reuse the user's default profile
+/// (omitting `--user-data-dir`) instead of creating a clean isolated profile directory.
+pub fn build_default_profile_launch_args(
+    cdp_port: u16,
+    profile_directory: Option<&str>,
+    proxy_port: Option<u16>,
+    headless: bool,
+    initial_url: Option<&str>,
+) -> Vec<String> {
+    build_default_profile_launch_args_with_spki(
+        cdp_port,
+        profile_directory,
+        proxy_port,
+        None,
+        headless,
+        initial_url,
+    )
+}
+
+pub fn build_default_profile_launch_args_with_spki(
+    cdp_port: u16,
+    profile_directory: Option<&str>,
+    proxy_port: Option<u16>,
+    ca_spki_hash: Option<&str>,
+    headless: bool,
+    initial_url: Option<&str>,
+) -> Vec<String> {
+    let mut args = vec![
+        format!("--remote-debugging-port={cdp_port}"),
+        "--remote-debugging-address=127.0.0.1".to_string(),
+        "--no-first-run".to_string(),
+        "--no-default-browser-check".to_string(),
+    ];
+    if let Some(dir) = profile_directory.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push(format!("--profile-directory={dir}"));
+    }
+    if let Some(p) = proxy_port {
+        args.push(format!("--proxy-server=http://127.0.0.1:{p}"));
+        if let Some(spki) = ca_spki_hash.map(str::trim).filter(|s| !s.is_empty()) {
+            args.push(format!("--ignore-certificate-errors-spki-list={spki}"));
+        }
+    }
+    if headless {
+        args.push("--headless=new".to_string());
+        args.push("--disable-gpu".to_string());
+        #[cfg(target_os = "macos")]
+        args.push("--disable-frame-rate-limit".to_string());
+    }
+    if let Some(url) = initial_url.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push(url.to_string());
+    }
+    args
+}
+
 pub fn normalize_cdp_endpoint(explicit: Option<&str>, managed_port: u16) -> String {
     if let Some(ep) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
         ep.trim_end_matches('/').to_string()
@@ -1178,5 +1232,49 @@ mod tests {
 
         // Exercise host wrapper gracefully without asserting local machine browser state.
         let _ = query_browser_history(Some("__bifrost_nonexistent_history_marker__"), 5);
+    }
+
+    #[test]
+    fn builds_default_profile_launch_args_without_isolated_user_data_dir() {
+        let default_args = build_default_profile_launch_args(9222, None, None, false, None);
+        assert!(default_args.contains(&"--remote-debugging-port=9222".to_string()));
+        assert!(default_args.contains(&"--remote-debugging-address=127.0.0.1".to_string()));
+        assert!(default_args.contains(&"--no-first-run".to_string()));
+        assert!(default_args.contains(&"--no-default-browser-check".to_string()));
+        assert!(!default_args
+            .iter()
+            .any(|arg| arg.starts_with("--user-data-dir=")));
+        assert!(!default_args
+            .iter()
+            .any(|arg| arg == "--disable-background-networking"));
+        assert!(!default_args.iter().any(|arg| arg == "about:blank"));
+
+        let full_args = build_default_profile_launch_args_with_spki(
+            9333,
+            Some("Profile 1"),
+            Some(9900),
+            Some("SPKI_HASH=="),
+            true,
+            Some("https://example.com"),
+        );
+        assert!(!full_args
+            .iter()
+            .any(|arg| arg.starts_with("--user-data-dir=")));
+        assert!(full_args.contains(&"--profile-directory=Profile 1".to_string()));
+        assert!(full_args.contains(&"--proxy-server=http://127.0.0.1:9900".to_string()));
+        assert!(
+            full_args.contains(&"--ignore-certificate-errors-spki-list=SPKI_HASH==".to_string())
+        );
+        assert!(full_args.contains(&"--headless=new".to_string()));
+        assert_eq!(
+            full_args
+                .iter()
+                .any(|arg| arg == "--disable-frame-rate-limit"),
+            cfg!(target_os = "macos")
+        );
+        assert_eq!(
+            full_args.last().map(String::as_str),
+            Some("https://example.com")
+        );
     }
 }
