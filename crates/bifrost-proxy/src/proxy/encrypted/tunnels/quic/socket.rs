@@ -1,7 +1,7 @@
 //! Optimized UDP socket builder for QUIC endpoints (server and upstream client).
 //!
 //! 1. Explicitly sizes `SO_RCVBUF` and `SO_SNDBUF` (default 4 MiB, best-effort capped
-//!    by OS `net.core.rmem_max` / `wmem_max`) instead of relying on tiny OS defaults
+//!    by OS limits with per-socket Linux receive headroom when permitted) instead of relying on tiny OS defaults
 //!    (e.g. 212 KiB on Linux) that overflow under high-BDP QUIC bursts.
 //! 2. On Apple platforms (`macos` / `ios`), bypasses `quinn-udp`'s `sendmsg_x`
 //!    batch-transmit wrapper with a plain `tokio::net::UdpSocket` adapter. Live WAN
@@ -39,6 +39,8 @@ pub(crate) fn bind_tuned_udp(
     }
     let buf_size = buffer_bytes as usize;
     let _ = sock.set_recv_buffer_size(buf_size);
+    #[cfg(target_os = "linux")]
+    super::super::receive_headroom(&sock, buf_size);
     let _ = sock.set_send_buffer_size(buf_size);
     sock.bind(&addr.into())?;
     Ok(sock.into())

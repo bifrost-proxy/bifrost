@@ -188,6 +188,8 @@ impl Listener {
             super::quic_client::current_tunnel_tuning().wireguard_socket_buffer_bytes as usize;
         let sock_ref = socket2::SockRef::from(&socket);
         let _ = sock_ref.set_recv_buffer_size(wg_buf);
+        #[cfg(target_os = "linux")]
+        super::receive_headroom(&socket, wg_buf);
         let _ = sock_ref.set_send_buffer_size(wg_buf);
         Ok(Self {
             socket: std::sync::Arc::new(socket),

@@ -796,6 +796,7 @@ dependencies = [
  "mockall",
  "netstack-smoltcp",
  "netstat2",
+ "nix 0.30.1",
  "parking_lot",
  "pin-project-lite",
  "quinn",

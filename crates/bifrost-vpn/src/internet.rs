@@ -1,6 +1,7 @@
 //! One public stack per adapter and one shared private path. WireGuard retries must not stall HY2.
 pub(crate) mod clash;
 mod dispatch;
+mod egress;
 pub(crate) mod local;
 mod local_tcp;
 pub(crate) mod sync;
@@ -246,11 +247,17 @@ async fn forward(
         .mtu(mtu as usize)
         .build()?;
     let (mut feed, frames) = stack.split();
-    let (output, mut tcp_frames) = mpsc::channel(1024);
-    let frames = stream::select(
-        frames,
-        stream::poll_fn(|cx| tcp_frames.poll_recv(cx)).map(Ok),
-    );
+    // System reflection has a single producer and needs strict ordering.
+    let workers = if system.is_some() {
+        1
+    } else {
+        tokio::runtime::Handle::current().metrics().num_workers()
+    };
+    let (mut output, tcp_frames) = egress::channel(workers);
+    let reflected = output.assign();
+    let frames = stream::select(frames, tcp_frames.map(Ok));
+    let (recycle, mut buffers) = mpsc::channel::<Vec<u8>>(32);
+    let native = system.is_some();
     let (mut udp_rx, udp_tx) = udp.unwrap().split();
     let (out, mut incoming) = mpsc::channel(256);
 
@@ -287,13 +294,16 @@ async fn forward(
             } else if let Some((src, dst, syn)) = bifrost_proxy::vpn_egress::client_tuple(packet) {
                 if public(dst.ip()) {
                     if let Some(stack) = system.as_mut() {
-                        if let Some(data) = stack.translate((src, dst), syn, packet) {
-                            if output.try_send(data).is_err() {
-                                plane.tcp_full.fetch_add(1, Relaxed);
+                        if let Ok(slot) = reflected.try_reserve() {
+                            let buf = buffers.try_recv().unwrap_or_default();
+                            if let Some(data) = stack.translate((src, dst), syn, packet, buf) {
+                                slot.send(data);
                             }
+                        } else {
+                            plane.tcp_full.fetch_add(1, Relaxed);
                         }
                     } else {
-                        streams.forward((src, dst), syn, packet, &exit, &output);
+                        streams.forward((src, dst), syn, packet, &exit, &mut output);
                     }
                 }
             } else if matches!(packet[0] >> 4, 4 | 6) {
@@ -302,10 +312,14 @@ async fn forward(
             tokio::task::consume_budget().await;
         }
     };
+    let recycle = &recycle;
     let egress = frames.try_for_each(|packet| async move {
         let start = Instant::now();
         dev.write(&packet).await?;
         plane.written(start.elapsed());
+        if native && packet.capacity() <= 2 * mtu as usize {
+            let _ = recycle.try_send(packet);
+        }
         Ok(())
     });
     let replies = stream::poll_fn(|cx| incoming.poll_recv(cx))

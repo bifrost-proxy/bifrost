@@ -297,6 +297,8 @@ fn buffer_wireguard_bursts(socket: &UdpSocket) {
         .is_ok_and(|size| size < WIREGUARD_RECV_BYTES)
     {
         let _ = sock.set_recv_buffer_size(WIREGUARD_RECV_BYTES);
+        #[cfg(target_os = "linux")]
+        bifrost_proxy::vpn_egress::receive_headroom(socket, WIREGUARD_RECV_BYTES);
     }
 }
 
@@ -595,9 +597,11 @@ mod tests {
         assert!(after >= before);
         // Compare against the same kernel's effective cap, including Linux doubling.
         let reference = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let reference = socket2::SockRef::from(&reference);
-        if reference.set_recv_buffer_size(WIREGUARD_RECV_BYTES).is_ok() {
-            assert_eq!(after, reference.recv_buffer_size().unwrap());
+        let size = socket2::SockRef::from(&reference);
+        if size.set_recv_buffer_size(WIREGUARD_RECV_BYTES).is_ok() {
+            #[cfg(target_os = "linux")]
+            bifrost_proxy::vpn_egress::receive_headroom(&reference, WIREGUARD_RECV_BYTES);
+            assert_eq!(after, size.recv_buffer_size().unwrap());
         }
         buffer_wireguard_bursts(&socket);
         assert_eq!(sock.recv_buffer_size().unwrap(), after);

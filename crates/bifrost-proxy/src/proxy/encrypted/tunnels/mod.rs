@@ -5,6 +5,24 @@ pub(crate) mod quic;
 pub(crate) mod quic_client;
 pub(crate) mod wireguard;
 
+// Linux silently clamps SO_RCVBUF at rmem_max. A shared gateway can
+// lose a quiet peer's SYN before the per-peer scheduler ever sees it.
+// Only use an already privileged process's per-socket allowance. Never
+// change sysctls or request more than the configured/default burst budget.
+#[cfg(target_os = "linux")]
+pub fn receive_headroom(socket: &impl std::os::fd::AsFd, requested: usize) {
+    use nix::sys::socket::{setsockopt, sockopt::RcvBufForce};
+    let bytes = requested.min(4 * 1024 * 1024);
+    if socket2::SockRef::from(socket)
+        .recv_buffer_size()
+        .is_ok_and(|size| size < bytes * 2)
+    {
+        if let Err(error) = setsockopt(socket, RcvBufForce, &bytes) {
+            tracing::debug!(%error, "VPN UDP receive buffer remains OS limited");
+        }
+    }
+}
+
 use super::routing::{self, DatagramRouter};
 use crate::{dns::DnsResolver, server::RulesResolver};
 use shadowsocks::relay::socks5::Address;
