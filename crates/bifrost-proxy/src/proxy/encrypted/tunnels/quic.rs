@@ -94,10 +94,19 @@ type Http3 = h3::server::Connection<h3_quinn::Connection, bytes::Bytes>;
 fn denied() -> io::Error {
     io::ErrorKind::PermissionDenied.into()
 }
+fn format_hysteria_cc_rx(cc_rx_bps: u64) -> String {
+    if cc_rx_bps > 0 {
+        cc_rx_bps.to_string()
+    } else {
+        "auto".to_string()
+    }
+}
+
 async fn hysteria(
     c: &Connection,
     accounts: &[bifrost_admin::policy::devices::Account],
     site: Option<&Site>,
+    cc_rx_bps: u64,
 ) -> io::Result<(Option<String>, Http3)> {
     let mut http: Http3 = h3::server::builder()
         // DATAGRAM frames belong to Hysteria itself. Advertising HTTP/3
@@ -128,7 +137,7 @@ async fn hysteria(
                 let response = hyper::Response::builder()
                     .status(233)
                     .header("hysteria-udp", "true")
-                    .header("hysteria-cc-rx", "auto")
+                    .header("hysteria-cc-rx", format_hysteria_cc_rx(cc_rx_bps))
                     .body(())
                     .map_err(io::Error::other)?;
                 stream
@@ -201,7 +210,17 @@ pub(crate) fn transport(settings: bifrost_storage::QuicTuning) -> Arc<quinn::Tra
         .max_concurrent_bidi_streams(128u32.into())
         .max_concurrent_uni_streams(32u32.into())
         .datagram_receive_buffer_size(Some(4 * 1024 * 1024))
-        .datagram_send_buffer_size(4 * 1024 * 1024);
+        .datagram_send_buffer_size(4 * 1024 * 1024)
+        .max_idle_timeout(
+            quinn::IdleTimeout::try_from(std::time::Duration::from_secs(
+                settings.max_idle_timeout_secs.into(),
+            ))
+            .ok(),
+        )
+        .keep_alive_interval(
+            (settings.keep_alive_interval_secs > 0)
+                .then(|| std::time::Duration::from_secs(settings.keep_alive_interval_secs.into())),
+        );
     Arc::new(config)
 }
 
@@ -247,7 +266,7 @@ pub(crate) async fn serve(
                 }
                 // Capture one immutable policy per connection. No lock or config
                 // parsing on the stream and datagram forwarding paths.
-                if let Some(cm) = &manager {
+                let tunnel_tuning = if let Some(cm) = &manager {
                     let next = cm.vpn_quic().await;
                     let settings = match auth.as_ref() {
                         Auth::Hysteria(_) => next.hysteria2,
@@ -257,7 +276,11 @@ pub(crate) async fn serve(
                         Arc::make_mut(&mut server_config).transport_config(transport(settings));
                         applied = settings;
                     }
-                }
+                    cm.vpn_tunnel().await
+                } else {
+                    bifrost_storage::TunnelTuning::default()
+                };
+                let hysteria_cc_rx_bps = applied.hysteria_cc_rx_bps;
                 let config = server_config.clone();
                 let accounts = auth.clone();
                 let site = site.clone();
@@ -313,9 +336,17 @@ pub(crate) async fn serve(
                             return Err(e.into());
                         }
                     };
-                    let result =
-                        session(c.clone(), &accounts, routes, site.as_deref(), &probe, handle.clone())
-                            .await;
+                    let result = session(
+                        c.clone(),
+                        &accounts,
+                        routes,
+                        site.as_deref(),
+                        &probe,
+                        handle.clone(),
+                        hysteria_cc_rx_bps,
+                        tunnel_tuning,
+                    )
+                    .await;
                     if let Some(h) = &handle {
                         h.record_sample(snapshot_connection(&c));
                         let reason = match &result {
@@ -333,6 +364,7 @@ pub(crate) async fn serve(
         }
     }
 }
+#[allow(clippy::too_many_arguments)]
 async fn session(
     c: Connection,
     auth: &Auth,
@@ -340,13 +372,16 @@ async fn session(
     site: Option<&Site>,
     probe: &Loopback,
     metrics: Option<QuicConnectionHandle>,
+    hysteria_cc_rx_bps: u64,
+    tunnel_tuning: bifrost_storage::TunnelTuning,
 ) -> io::Result<()> {
     // Dropping the HTTP/3 connection also closes its underlying QUIC connection.
     let accounts = routes.policies.devices.accounts(auth.protocol());
     let auth_start = Instant::now();
     let (user, _http) = match auth {
         Auth::Hysteria(_) => {
-            let (user, http) = timeout(HANDSHAKE, hysteria(&c, &accounts, site)).await??;
+            let (user, http) =
+                timeout(HANDSHAKE, hysteria(&c, &accounts, site, hysteria_cc_rx_bps)).await??;
             let Some(user) = user else {
                 drop(accounts);
                 return web::serve(site.ok_or_else(denied)?, http).await;
@@ -399,11 +434,15 @@ async fn session(
             h.record_sample(snapshot_connection(&c));
         }
     };
+    let session_cm = routes
+        .inspection
+        .as_ref()
+        .and_then(|i| i.state.config_manager.clone());
     let revoked = account.revoked();
     tokio::pin!(revoked);
     let mut streams = JoinSet::new();
     let mut uni = JoinSet::new();
-    let mut flows = Flows::new(hy);
+    let mut flows = Flows::new_with_tuning(hy, tunnel_tuning);
     let mut fragments = Reassembly::default();
     let mut seq = 0u16;
     loop {
@@ -417,7 +456,13 @@ async fn session(
                 return Ok(())
             },
             _ = c.closed() => {record(flows.active_len());return Ok(())},
-            _ = tick.tick()=>{record(flows.active_len());continue},
+            _ = tick.tick()=>{
+                record(flows.active_len());
+                if let Some(cm) = &session_cm {
+                    let _ = cm.vpn_tunnel().await;
+                }
+                continue
+            },
             Some(result) = streams.join_next() => {
                 if let Ok(Err(e)) = result {
                     tracing::debug!(error=%e, "QUIC relay closed");
@@ -649,5 +694,28 @@ async fn serve_rules(c: Connection, feed: bifrost_admin::policy::TuicRuleFeed) -
                 }));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod transport_tuning_tests {
+    use super::*;
+
+    #[test]
+    fn hysteria_cc_rx_formats_auto_and_explicit_cap() {
+        assert_eq!(format_hysteria_cc_rx(0), "auto");
+        assert_eq!(format_hysteria_cc_rx(12_500_000), "12500000");
+    }
+
+    #[test]
+    fn transport_config_accepts_idle_timeout_and_keepalive_variants() {
+        let mut settings = bifrost_storage::QuicTuning::default();
+        let _default_cfg = transport(settings);
+        settings.max_idle_timeout_secs = 180;
+        settings.keep_alive_interval_secs = 0;
+        let _no_keepalive_cfg = transport(settings);
+        settings.keep_alive_interval_secs = 25;
+        settings.congestion_control = bifrost_storage::CongestionControl::Bbr;
+        let _bbr_cfg = transport(settings);
     }
 }

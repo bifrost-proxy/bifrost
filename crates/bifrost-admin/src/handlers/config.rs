@@ -228,6 +228,9 @@ pub async fn handle_config(
         "/api/config/vpn/quic" | "/api/config/vpn/quic/" => {
             crate::vpn::quic::handle(req, state).await
         }
+        "/api/config/vpn/tunnel" | "/api/config/vpn/tunnel/" => {
+            crate::vpn::tunnel::handle(req, state).await
+        }
         "/api/config/vpn" | "/api/config/vpn/" => crate::vpn::handle(req, state).await,
         "/api/config/tls" | "/api/config/tls/" => match method {
             Method::GET => get_tls_config(state).await,
@@ -2674,6 +2677,41 @@ mod coverage_boost_v2 {
             serde_json::from_str(&updated.into_string().unwrap()).unwrap();
         assert_eq!(actual["tuic"]["packet_threshold"], 7);
         assert_eq!(actual["hysteria2"], initial["hysteria2"]);
+        assert_eq!(put_json(&url, patch).status(), 409);
+        assert_eq!(
+            put_json(&url, json!({"data":"x".repeat(4096)})).status(),
+            400
+        );
+        assert!(matches!(
+            client.post(&url).call(),
+            Err(ureq::Error::Status(405, _))
+        ));
+    }
+
+    #[tokio::test]
+    async fn tunnel_tuning_http_contract() {
+        let harness = TestAdminState::builder().build();
+        let (base, _handle) = spawn_config_api_server(harness.state().clone()).await;
+        let url = format!("{base}/api/config/vpn/tunnel");
+        let client = ureq::AgentBuilder::new().build();
+        let body = client.get(&url).call().unwrap().into_string().unwrap();
+        let initial: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(initial, json!(bifrost_storage::TunnelTuning::default()));
+        let patch = json!({
+            "expected": initial,
+            "changes": {
+                "udp_relay_socket_buffer_bytes": 4_194_304,
+                "udp_relay_loopback_idle_timeout_secs": 420,
+                "udp_flow_channel_capacity": 512
+            }
+        });
+        let updated = put_json(&url, patch.clone());
+        assert_eq!(updated.status(), 200);
+        let actual: serde_json::Value =
+            serde_json::from_str(&updated.into_string().unwrap()).unwrap();
+        assert_eq!(actual["udp_relay_socket_buffer_bytes"], 4_194_304);
+        assert_eq!(actual["udp_relay_loopback_idle_timeout_secs"], 420);
+        assert_eq!(actual["udp_flow_channel_capacity"], 512);
         assert_eq!(put_json(&url, patch).status(), 409);
         assert_eq!(
             put_json(&url, json!({"data":"x".repeat(4096)})).status(),

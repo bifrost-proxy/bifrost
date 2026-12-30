@@ -31,18 +31,28 @@ pub(super) struct Flows<K> {
     rx: mpsc::Receiver<(Id, K, FlowReply)>,
     hy: bool,
     limit: usize,
+    flow_channel_capacity: usize,
+    tuning: bifrost_storage::TunnelTuning,
 }
 
-fn limit(value: Option<&str>) -> usize {
+fn limit(value: Option<&str>, default_limit: usize) -> usize {
     value
         .and_then(|v| v.parse().ok())
-        .filter(|v| (8..=512).contains(v))
-        .unwrap_or(MAX_FLOWS)
+        .filter(|v| (8..=2048).contains(v))
+        .unwrap_or(default_limit)
 }
 
 impl<K: Copy + Eq + Hash + Send + 'static> Flows<K> {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn new(hy: bool) -> Self {
-        let (tx, rx) = mpsc::channel(256);
+        Self::new_with_tuning(hy, bifrost_storage::TunnelTuning::default())
+    }
+
+    pub(super) fn new_with_tuning(hy: bool, tuning: bifrost_storage::TunnelTuning) -> Self {
+        let reply_cap = (tuning.udp_reply_queue_capacity as usize).max(64);
+        let flow_cap = (tuning.udp_flow_channel_capacity as usize).max(32);
+        let default_limit = (tuning.udp_max_flows as usize).max(16);
+        let (tx, rx) = mpsc::channel(reply_cap);
         Self {
             map: HashMap::new(),
             tasks: JoinSet::new(),
@@ -50,10 +60,15 @@ impl<K: Copy + Eq + Hash + Send + 'static> Flows<K> {
             rx,
             hy,
             limit: if hy {
-                limit(std::env::var("BIFROST_HY2_UDP_FLOWS").ok().as_deref())
+                limit(
+                    std::env::var("BIFROST_HY2_UDP_FLOWS").ok().as_deref(),
+                    default_limit,
+                )
             } else {
-                MAX_FLOWS
+                default_limit
             },
+            flow_channel_capacity: flow_cap,
+            tuning,
         }
     }
 
@@ -141,7 +156,7 @@ impl<K: Copy + Eq + Hash + Send + 'static> Flows<K> {
         if admission == Admission::Full {
             return admission;
         }
-        let (tx, rx) = mpsc::channel(64);
+        let (tx, rx) = mpsc::channel(self.flow_channel_capacity);
         if tx.try_send(data).is_err() {
             return Admission::Busy;
         }
@@ -150,9 +165,14 @@ impl<K: Copy + Eq + Hash + Send + 'static> Flows<K> {
         } else {
             State::Persistent
         };
-        let task = self
-            .tasks
-            .spawn(relay(s.clone(), key, addr, rx, self.tx.clone()));
+        let task = self.tasks.spawn(relay(
+            s.clone(),
+            key,
+            addr,
+            rx,
+            self.tx.clone(),
+            self.tuning,
+        ));
         self.map.insert(tuple, Flow { tx, task, state });
         admission
     }
@@ -163,9 +183,9 @@ mod tests {
     use super::*;
     #[tokio::test]
     async fn bounded_admission_preserves_busy_flows_and_rejects_stale_replies() {
-        assert_eq!(limit(Some("0")), 128);
-        assert_eq!(limit(Some("129")), 129);
-        assert_eq!(limit(Some("513")), 128);
+        assert_eq!(limit(Some("0"), MAX_FLOWS), 128);
+        assert_eq!(limit(Some("129"), MAX_FLOWS), 129);
+        assert_eq!(limit(Some("2049"), MAX_FLOWS), 128);
         let mut flows = Flows::new(true);
         flows.limit = 3;
         let addr = Address::SocketAddress("127.0.0.1:53".parse().unwrap());
@@ -246,7 +266,7 @@ mod tests {
                 flows.forward(&session, 3, addr.clone(), vec![3]),
                 Admission::Full
             );
-            for _ in 0..64 {
+            for _ in 0..flows.flow_channel_capacity {
                 assert_eq!(
                     flows.forward(&session, 0, addr.clone(), vec![0]),
                     Admission::Accepted

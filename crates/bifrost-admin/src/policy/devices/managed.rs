@@ -209,6 +209,9 @@ impl Network {
         if self.via_proxy {
             let endpoint = &mut config["endpoints"][0];
             endpoint["detour"] = json!("gateway");
+            // Keep nested WireGuard packets below the outer QUIC/Hysteria 2
+            // unfragmented datagram ceiling (~1305 B) to avoid 2-for-1 fragmentation.
+            endpoint["mtu"] = json!(1200);
             endpoint["peers"][0]["address"] = json!("127.0.0.1");
         }
         if self.system_interface {

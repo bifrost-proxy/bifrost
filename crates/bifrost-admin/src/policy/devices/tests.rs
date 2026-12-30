@@ -2114,3 +2114,98 @@ fn profile_sync_template_boundary() {
         assert!(doc.validate().is_err())
     }
 }
+
+#[test]
+fn export_public_ip_adds_direct_bypass_and_via_proxy_lowers_mtu() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = setup(dir.path());
+    c.publish(0, super::super::tests::fixture()).unwrap();
+    c.seed_private_network_policy(
+        Some(PrivateNetworkPolicySpec {
+            enabled: true,
+            ..Default::default()
+        }),
+        false,
+    )
+    .unwrap();
+    c.devices.set_private_policy_runtime(true);
+    c.devices.attach(
+        "wireguard",
+        51820,
+        Endpoint::Wireguard {
+            public_key: "public".into(),
+            reserved: vec![[10, 77, 0, 2].into()],
+            private_network: true,
+        },
+        vec![("phone".into(), "private-bootstrap".into())],
+    );
+    let created = apply(
+        &c,
+        json!({
+            "action": "create",
+            "name": "vm-pair",
+            "target": "auto",
+            "protocol": "hysteria2",
+            "network": {"ip": "10.77.0.12", "via_proxy": true}
+        }),
+    )
+    .unwrap();
+    let id = created["created_id"].as_str().unwrap();
+
+    // Public IPv4 host gets a DIRECT /32 bypass rule and nested via_proxy MTU=1200.
+    let exported = apply(
+        &c,
+        json!({"action": "export", "id": id, "host": "43.160.209.254"}),
+    )
+    .unwrap();
+    let cfg = &exported["config"];
+    assert_eq!(cfg["endpoints"][0]["mtu"], 1200);
+    assert_eq!(cfg["endpoints"][0]["detour"], "gateway");
+    let rules = cfg["route"]["rules"].as_array().unwrap();
+    assert!(rules.iter().any(|r| {
+        r.get("ip_cidr") == Some(&json!(["43.160.209.254/32"]))
+            && r.get("outbound") == Some(&json!("DIRECT"))
+    }));
+
+    // Public IPv6 host gets a DIRECT /128 bypass rule.
+    let exported_v6 = apply(
+        &c,
+        json!({"action": "export", "id": id, "host": "2001:4860:4860::8888"}),
+    )
+    .unwrap();
+    let rules_v6 = exported_v6["config"]["route"]["rules"].as_array().unwrap();
+    assert!(rules_v6.iter().any(|r| {
+        r.get("ip_cidr") == Some(&json!(["2001:4860:4860::8888/128"]))
+            && r.get("outbound") == Some(&json!("DIRECT"))
+    }));
+
+    // Private LAN IP does not add a redundant /32 bypass rule.
+    let exported_lan = apply(
+        &c,
+        json!({"action": "export", "id": id, "host": "192.168.1.50"}),
+    )
+    .unwrap();
+    let rules_lan = exported_lan["config"]["route"]["rules"].as_array().unwrap();
+    assert!(!rules_lan
+        .iter()
+        .any(|r| r.get("ip_cidr") == Some(&json!(["192.168.1.50/32"]))));
+
+    // Disabling via_proxy restores standard 1280 MTU.
+    apply(
+        &c,
+        json!({
+            "action": "edit",
+            "id": id,
+            "name": "vm-pair",
+            "target": "auto",
+            "network": {"ip": "10.77.0.12", "via_proxy": false}
+        }),
+    )
+    .unwrap();
+    let direct_wg = apply(
+        &c,
+        json!({"action": "export", "id": id, "host": "43.160.209.254"}),
+    )
+    .unwrap();
+    assert_eq!(direct_wg["config"]["endpoints"][0]["mtu"], 1280);
+}

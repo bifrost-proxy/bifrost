@@ -262,20 +262,42 @@ pub(crate) async fn connect_direct(
 
 // A non-responsive first family must not stall the other. Only the winning
 // TCP socket leaves this function, so no application bytes can be duplicated.
-pub(crate) async fn race_addresses(
-    mut addresses: Vec<SocketAddr>,
-) -> std::io::Result<tokio::net::TcpStream> {
-    use crate::utils::upstream_stability::connect_tcp;
-    use futures_util::stream::{FuturesUnordered, StreamExt};
+pub(crate) fn order_race_addresses(addresses: &mut [SocketAddr], prefer_ipv4: bool) {
     let Some(first) = addresses.first().copied() else {
-        return Err(std::io::ErrorKind::AddrNotAvailable.into());
+        return;
     };
+    if prefer_ipv4 && first.is_ipv6() {
+        if let Some(i) = addresses.iter().position(SocketAddr::is_ipv4) {
+            addresses.swap(0, i);
+        }
+    }
+    let first = addresses[0];
     if let Some(i) = addresses
         .iter()
         .position(|a| a.is_ipv6() != first.is_ipv6())
     {
         addresses.swap(1, i);
     }
+}
+
+pub(crate) async fn race_addresses(
+    addresses: Vec<SocketAddr>,
+) -> std::io::Result<tokio::net::TcpStream> {
+    let prefer_ipv4 =
+        crate::proxy::encrypted::tunnels::quic_client::current_tunnel_tuning().prefer_ipv4_direct;
+    race_addresses_with_preference(addresses, prefer_ipv4).await
+}
+
+pub(crate) async fn race_addresses_with_preference(
+    mut addresses: Vec<SocketAddr>,
+    prefer_ipv4: bool,
+) -> std::io::Result<tokio::net::TcpStream> {
+    use crate::utils::upstream_stability::connect_tcp;
+    use futures_util::stream::{FuturesUnordered, StreamExt};
+    if addresses.is_empty() {
+        return Err(std::io::ErrorKind::AddrNotAvailable.into());
+    }
+    order_race_addresses(&mut addresses, prefer_ipv4);
     let mut attempts = FuturesUnordered::new();
     let mut todo = addresses.into_iter();
     attempts.push(connect_tcp(todo.next().unwrap()));
@@ -1081,5 +1103,26 @@ mod private_reservation_tests {
             dns.resolve("ordinary.invalid", &servers).await.unwrap(),
             Some("127.0.0.1".parse().unwrap())
         );
+    }
+
+    #[test]
+    fn order_race_addresses_honors_prefer_ipv4_flag() {
+        let v6_a: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        let v6_b: SocketAddr = "[2001:db8::2]:443".parse().unwrap();
+        let v4_a: SocketAddr = "1.1.1.1:443".parse().unwrap();
+
+        let mut prefer = vec![v6_a, v6_b, v4_a];
+        order_race_addresses(&mut prefer, true);
+        assert_eq!(prefer[0], v4_a);
+        assert!(prefer[1].is_ipv6());
+
+        let mut keep_order = vec![v6_a, v6_b, v4_a];
+        order_race_addresses(&mut keep_order, false);
+        assert_eq!(keep_order[0], v6_a);
+        assert_eq!(keep_order[1], v4_a);
+
+        let mut empty: Vec<SocketAddr> = vec![];
+        order_race_addresses(&mut empty, true);
+        assert!(empty.is_empty());
     }
 }

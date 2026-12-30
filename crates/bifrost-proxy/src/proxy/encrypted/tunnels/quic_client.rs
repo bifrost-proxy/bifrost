@@ -240,6 +240,20 @@ pub(crate) fn current_upstream_tuning(
     }
 }
 
+/// Resolve the live `TunnelTuning` from the registered `ConfigManager`,
+/// falling back to `TunnelTuning::default()` when unavailable.
+pub(crate) fn current_tunnel_tuning() -> bifrost_storage::TunnelTuning {
+    let cm = UPSTREAM_CONFIG
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(std::sync::Weak::upgrade);
+    match cm {
+        Some(cm) => cm.try_vpn_tunnel(),
+        None => bifrost_storage::TunnelTuning::default(),
+    }
+}
+
 /// Drop all pooled upstream QUIC connections (e.g. on config reload or rollback).
 #[allow(dead_code)]
 pub(crate) async fn clear_pool() {
@@ -750,6 +764,27 @@ mod tests {
         assert_eq!(
             current_upstream_tuning(QuicUpstreamProtocol::Tuic),
             bifrost_storage::QuicTuning::default()
+        );
+    }
+
+    #[tokio::test]
+    async fn current_tunnel_tuning_tracks_registered_config_manager() {
+        let _guard = UPSTREAM_CONFIG_TEST_LOCK.lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let cm = Arc::new(bifrost_storage::ConfigManager::new(tmp.path().into()).unwrap());
+        register_config_manager(&cm);
+        let old = cm.vpn_tunnel().await;
+        assert_eq!(current_tunnel_tuning(), old);
+        let mut next = old;
+        next.udp_relay_socket_buffer_bytes = 4_194_304;
+        next.upstream_connect_timeout_secs = 15;
+        next.prefer_ipv4_direct = false;
+        assert!(cm.replace_vpn_tunnel(old, next).await.unwrap());
+        assert_eq!(current_tunnel_tuning(), next);
+        drop(cm);
+        assert_eq!(
+            current_tunnel_tuning(),
+            bifrost_storage::TunnelTuning::default()
         );
     }
 }

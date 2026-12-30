@@ -1,7 +1,9 @@
 mod quic;
+mod tunnel;
 pub use quic::{CongestionControl, QuicTuning, VpnQuic};
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr};
+pub use tunnel::TunnelTuning;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -102,6 +104,7 @@ pub struct VpnConfig {
     #[serde(default)]
     pub enabled: VpnEnabled,
     pub quic: VpnQuic,
+    pub tunnel: TunnelTuning,
 }
 
 impl Default for VpnConfig {
@@ -112,6 +115,7 @@ impl Default for VpnConfig {
             ports: VpnPorts::default(),
             enabled: VpnEnabled::default(),
             quic: VpnQuic::default(),
+            tunnel: TunnelTuning::default(),
         }
     }
 }

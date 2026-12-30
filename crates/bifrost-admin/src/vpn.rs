@@ -2,6 +2,7 @@
 pub mod health;
 pub(crate) mod quic;
 pub mod quic_metrics;
+pub(crate) mod tunnel;
 use crate::{
     handlers::{error_response, json_response, method_not_allowed, BoxBody},
     state::SharedAdminState,
