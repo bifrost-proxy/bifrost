@@ -425,5 +425,50 @@ describe.each(["light", "dark"] as const)(
         mode: "repl",
       });
     });
+
+    it("surfaces Update Helper inside onboarding when the running helper is outdated", async () => {
+      const outdated = buildHelper({
+        running: true,
+        protocol_version: 2,
+        required_protocol_version: 3,
+        upgrade_required: true,
+      });
+      const upgraded = buildHelper({
+        running: true,
+        protocol_version: 3,
+        required_protocol_version: 3,
+        upgrade_required: false,
+      });
+
+      vi.mocked(remoteInvokeApi.getAutomationStatus)
+        .mockResolvedValueOnce(buildReport("granted", outdated))
+        .mockResolvedValueOnce(buildReport("granted", upgraded));
+      vi.mocked(remoteInvokeApi.launchCuaHelperApp).mockResolvedValue({
+        success: true,
+        data: upgraded,
+      });
+
+      await renderModal();
+
+      expect(document.body.textContent).toContain("Update Required");
+      const upgradeBtn = document.body.querySelector<HTMLButtonElement>(
+        '[data-testid="onboarding-cua-helper-upgrade-btn"]',
+      )!;
+      expect(upgradeBtn).not.toBeNull();
+      expect(upgradeBtn.textContent).toContain("Update Helper");
+
+      await act(async () => {
+        upgradeBtn.click();
+      });
+      await flushMicrotasks();
+
+      expect(remoteInvokeApi.launchCuaHelperApp).toHaveBeenCalledTimes(1);
+      expect(
+        document.body.querySelector(
+          '[data-testid="onboarding-cua-helper-upgrade-alert"]',
+        ),
+      ).toBeNull();
+      expect(document.body.textContent).toContain("Ready");
+    });
   },
 );

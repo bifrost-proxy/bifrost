@@ -121,3 +121,33 @@ export function formatPermissionOpenFeedback(
     text: "Opened macOS System Settings. Status will refresh automatically once granted.",
   };
 }
+
+export function isCuaHelperUpgradeRequired(
+  helper: CuaHelperStatus | null | undefined,
+): boolean {
+  if (!helper) {
+    return false;
+  }
+  if (helper.upgrade_required) {
+    return true;
+  }
+  if (
+    typeof helper.required_protocol_version === "number" &&
+    typeof helper.protocol_version === "number"
+  ) {
+    return helper.protocol_version < helper.required_protocol_version;
+  }
+  return false;
+}
+
+export function formatCuaHelperUpgradeNotice(helper: CuaHelperStatus): string {
+  const required = helper.required_protocol_version;
+  const actual = helper.protocol_version;
+  if (typeof actual === "number" && typeof required === "number") {
+    return `Bifrost Computer Use.app is outdated (protocol v${actual}, requires v${required}). Update and relaunch the helper to restore full compatibility.`;
+  }
+  if (typeof required === "number") {
+    return `Bifrost Computer Use.app is outdated (requires protocol v${required}). Update and relaunch the helper to restore full compatibility.`;
+  }
+  return "Bifrost Computer Use.app is outdated. Update and relaunch the helper to restore full compatibility.";
+}

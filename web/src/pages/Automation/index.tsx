@@ -33,6 +33,7 @@ import {
 import LocalAgentsMcpSection from "../../components/LocalAgentsMcpSection";
 import { useAutomationPermissions } from "../../hooks/useAutomationPermissions";
 import ComputerUsePermissions from "../../components/ComputerUsePermissions";
+import { isCuaHelperUpgradeRequired } from "../../utils/automationPermissions";
 
 const { Text } = Typography;
 
@@ -366,15 +367,19 @@ export default function AutomationPanel() {
         />
       )}
 
-      {report.permissions.carrier.warning && (
-        <Alert
-          type="warning"
-          showIcon
-          style={{ marginBottom: 12 }}
-          message={`Carrier: ${report.permissions.carrier.display_name}`}
-          description={report.permissions.carrier.warning}
-        />
-      )}
+      {report.permissions.carrier.warning &&
+        !(
+          report.permissions.platform === "macos" &&
+          isCuaHelperUpgradeRequired(report.cua_helper)
+        ) && (
+          <Alert
+            type="warning"
+            showIcon
+            style={{ marginBottom: 12 }}
+            message={`Carrier: ${report.permissions.carrier.display_name}`}
+            description={report.permissions.carrier.warning}
+          />
+        )}
 
       <Row gutter={[16, 16]}>
         <Col xs={24} lg={12}>
@@ -388,7 +393,10 @@ export default function AutomationPanel() {
             <Space>
               <DesktopOutlined />
               <Text strong>Computer Use</Text>
-              {report.permissions.computer_use_ready ? (
+              {report.permissions.platform === "macos" &&
+              isCuaHelperUpgradeRequired(report.cua_helper) ? (
+                <Tag color="warning">Update Required</Tag>
+              ) : report.permissions.computer_use_ready ? (
                 <Tag color="success">Permissions Ready</Tag>
               ) : (
                 <Tag color="warning">

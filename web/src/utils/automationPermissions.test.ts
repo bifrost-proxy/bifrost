@@ -4,8 +4,10 @@ import type {
   CuaHelperStatus,
 } from "../api/remoteInvoke";
 import {
+  formatCuaHelperUpgradeNotice,
   formatPermissionOpenFeedback,
   getHelperPermissionItems,
+  isCuaHelperUpgradeRequired,
   isPermissionGranted,
 } from "./automationPermissions";
 
@@ -183,5 +185,57 @@ describe("automationPermissions helpers", () => {
     expect(formatPermissionOpenFeedback("screen_recording", "local", false).text).toContain(
       "refresh automatically",
     );
+  });
+
+  it("detects when the CUA helper requires an upgrade and formats the notice", () => {
+    expect(isCuaHelperUpgradeRequired(null)).toBe(false);
+    expect(isCuaHelperUpgradeRequired(undefined)).toBe(false);
+    expect(
+      isCuaHelperUpgradeRequired(
+        makeHelper({
+          protocol_version: 3,
+          required_protocol_version: 3,
+          upgrade_required: false,
+        }),
+      ),
+    ).toBe(false);
+    expect(
+      isCuaHelperUpgradeRequired(
+        makeHelper({
+          protocol_version: 2,
+          required_protocol_version: 3,
+          upgrade_required: true,
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      isCuaHelperUpgradeRequired(
+        makeHelper({
+          protocol_version: 2,
+          required_protocol_version: 3,
+          upgrade_required: false,
+        }),
+      ),
+    ).toBe(true);
+
+    expect(
+      formatCuaHelperUpgradeNotice(
+        makeHelper({
+          protocol_version: 2,
+          required_protocol_version: 3,
+          upgrade_required: true,
+        }),
+      ),
+    ).toContain("protocol v2, requires v3");
+    expect(
+      formatCuaHelperUpgradeNotice(
+        makeHelper({
+          protocol_version: null,
+          required_protocol_version: 3,
+          upgrade_required: true,
+        }),
+      ),
+    ).toContain("requires protocol v3");
+    expect(formatCuaHelperUpgradeNotice(makeHelper())).toContain("outdated");
   });
 });

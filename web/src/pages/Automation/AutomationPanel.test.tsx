@@ -569,4 +569,144 @@ describe.each(appearances)("AutomationPanel (%s)", (appearance) => {
       mode: "repl",
     });
   });
+
+  it("shows an Update Helper button when a running helper has a protocol mismatch and upgrades it on click", async () => {
+    const outdated = buildHelperStatus({
+      running: true,
+      bundle_version: "0.0.229",
+      protocol_version: 2,
+      required_protocol_version: 3,
+      upgrade_required: true,
+    });
+    const upgraded = buildHelperStatus({
+      running: true,
+      bundle_version: "0.0.233",
+      protocol_version: 3,
+      required_protocol_version: 3,
+      upgrade_required: false,
+    });
+    const outdatedReport = buildStatusReport("granted", outdated);
+    outdatedReport.permissions.carrier.warning =
+      "Bifrost Computer Use.app helper protocol v2 is older than required v3.";
+    const upgradedReport = buildStatusReport("granted", upgraded);
+
+    vi.mocked(remoteInvokeApi.getAutomationStatus)
+      .mockResolvedValueOnce(outdatedReport)
+      .mockResolvedValueOnce(upgradedReport);
+    vi.mocked(remoteInvokeApi.launchCuaHelperApp).mockResolvedValue({
+      success: true,
+      data: upgraded,
+    });
+
+    await renderPanel();
+
+    expect(container.textContent).toContain("Update Required");
+    expect(container.textContent).not.toContain("Permissions Ready");
+    expect(container.textContent).not.toContain("Carrier: Bifrost Computer Use.app");
+    const upgradeAlert = container.querySelector(
+      '[data-testid="automation-cua-helper-upgrade-alert"]',
+    );
+    expect(upgradeAlert).not.toBeNull();
+    expect(upgradeAlert?.textContent).toContain("protocol v2, requires v3");
+
+    const upgradeBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="automation-cua-helper-upgrade-btn"]',
+    )!;
+    expect(upgradeBtn.textContent).toContain("Update Helper");
+
+    await act(async () => {
+      upgradeBtn.click();
+    });
+    await flushMicrotasks();
+
+    expect(remoteInvokeApi.installCuaHelperApp).not.toHaveBeenCalled();
+    expect(remoteInvokeApi.launchCuaHelperApp).toHaveBeenCalledTimes(1);
+    expect(
+      container.querySelector('[data-testid="automation-cua-helper-upgrade-alert"]'),
+    ).toBeNull();
+    expect(container.textContent).toContain("Permissions Ready");
+  });
+
+  it("shows Update & Launch Helper when a stopped installed helper requires an upgrade", async () => {
+    const stoppedOutdated = buildHelperStatus({
+      installed: true,
+      running: false,
+      protocol_version: 2,
+      required_protocol_version: 3,
+      upgrade_required: true,
+    });
+    const upgraded = buildHelperStatus({
+      installed: true,
+      running: true,
+      protocol_version: 3,
+      required_protocol_version: 3,
+      upgrade_required: false,
+    });
+
+    vi.mocked(remoteInvokeApi.getAutomationStatus)
+      .mockResolvedValueOnce(buildStatusReport("unknown", stoppedOutdated))
+      .mockResolvedValueOnce(buildStatusReport("granted", upgraded));
+    vi.mocked(remoteInvokeApi.launchCuaHelperApp).mockResolvedValue({
+      success: true,
+      data: upgraded,
+    });
+
+    await renderPanel();
+
+    expect(container.textContent).toContain("Update Required");
+    const upgradeBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="automation-cua-helper-upgrade-btn"]',
+    )!;
+    expect(upgradeBtn.textContent).toContain("Update & Launch Helper");
+
+    await act(async () => {
+      upgradeBtn.click();
+    });
+    await flushMicrotasks();
+
+    expect(remoteInvokeApi.installCuaHelperApp).not.toHaveBeenCalled();
+    expect(remoteInvokeApi.launchCuaHelperApp).toHaveBeenCalledTimes(1);
+    expect(container.textContent).toContain("Permissions Ready");
+  });
+
+  it("refreshes helper status when Update Helper fails so stopped state stays recoverable", async () => {
+    const outdatedRunning = buildHelperStatus({
+      installed: true,
+      running: true,
+      protocol_version: 2,
+      required_protocol_version: 3,
+      upgrade_required: true,
+    });
+    const outdatedStopped = buildHelperStatus({
+      installed: true,
+      running: false,
+      protocol_version: 2,
+      required_protocol_version: 3,
+      upgrade_required: true,
+    });
+
+    vi.mocked(remoteInvokeApi.getAutomationStatus)
+      .mockResolvedValueOnce(buildStatusReport("granted", outdatedRunning))
+      .mockResolvedValueOnce(buildStatusReport("unknown", outdatedStopped));
+    vi.mocked(remoteInvokeApi.launchCuaHelperApp).mockRejectedValueOnce(
+      new Error("Previous helper did not exit."),
+    );
+
+    await renderPanel();
+
+    const upgradeBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="automation-cua-helper-upgrade-btn"]',
+    )!;
+    await act(async () => {
+      upgradeBtn.click();
+    });
+    await flushMicrotasks();
+
+    expect(remoteInvokeApi.launchCuaHelperApp).toHaveBeenCalledTimes(1);
+    expect(remoteInvokeApi.getAutomationStatus).toHaveBeenCalledTimes(2);
+    const retryBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="automation-cua-helper-upgrade-btn"]',
+    )!;
+    expect(retryBtn.textContent).toContain("Update & Launch Helper");
+  });
 });

@@ -150,6 +150,10 @@ export interface CuaHelperStatus {
   installed: boolean;
   app_path: string;
   bundle_id: string;
+  bundle_version?: string | null;
+  protocol_version?: number | null;
+  required_protocol_version?: number;
+  upgrade_required?: boolean;
   signed: boolean;
   running: boolean;
   pid?: number | null;
