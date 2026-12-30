@@ -410,3 +410,10 @@
 2. 分别对测试 CLI 正常发送 SIGINT 和模拟崩溃。确认最后一个宿主消失后，Helper 在约 3 秒后以状态 0 退出，`run/cua-helper.json` 消失。另在退出后立即用同一目录重启宿主，并访问上述接口。等待 4 秒后 PID 应保持不变，退出新宿主后应自动回收。
 3. 执行 `BIFROST_TEST_MACOS_LIFETIME=1 cargo test -p bifrost-cli --test macos_window_overlay native_helper_exits_on_last_owner_loss`。重复启动应被拒绝，第一个宿主正常退出后第二个宿主仍可使用原 Helper，第二个宿主意外退出后不留进程，随后同目录可再次启动和退出。
 4. 在另一独立目录单独运行测试 Helper，确认在授权等待期持续运行，约 5 分钟空闲后正常退出且连接文件清除。检查未遗留本用例的进程，清理临时目录。不要操作已有安装、用户授权或系统代理。
+
+### TC-RCB-25：BUA 默认优先复用用户已打开浏览器与默认 Profile，仅显式请求时启动独立 Profile
+
+1. 构建本次修改后的 CLI（`cargo build -p bifrost-cli --bin bifrost`）。在已通过扩展桥接连接用户日常 Chrome/Edge 的环境中运行 `./target/debug/bifrost browser status` 与 `./target/debug/bifrost browser launch`（不传 `--isolated-profile`）。
+   - 预期：`browser launch` 直接复用已连通的用户浏览器，返回 `already_running: true`、`profile_mode: "default"`、`connection_mode: "codex_extension"` 或 `"bifrost_extension"`，且**不会**启动新的隔离 Chrome 窗口或创建 `~/.bifrost/browser-profile`。
+2. 运行 `./target/debug/bifrost browser launch --help`，核对帮助信息明确包含 `--isolated-profile`（别名 `--isolated`）、`--profile-dir` 与 `--profile-directory`，并说明默认复用已打开浏览器或用户默认 profile。
+3. 在隔离临时数据目录（`BIFROST_DATA_DIR=/tmp/...`）中验证显式隔离模式：启动独立无头 Chromium 或调用 `./target/debug/bifrost browser launch --isolated-profile --profile-dir <临时profile目录>`（配合自定义 `managed_cdp_port`），核对仅在显式传 `--isolated-profile` / `--profile-dir` 时才会创建目标隔离目录并传 `--user-data-dir`，返回 `profile_mode: "isolated"` 与对应 `profile_dir`；随后停止该测试浏览器并清理临时目录。

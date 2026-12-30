@@ -31,7 +31,7 @@ bifrost remote setup --install-helper --launch-helper --install-extension
   - `--install-helper` / `--launch-helper`：安装、签名并启动独立载体 `Bifrost Computer Use.app`。
   - `--install-extension`：释放内置 MV3 浏览器扩展到 `~/.bifrost/browser-extension` 并注册 Native Messaging Host。
   - `--enable-codex-compat` / `--restore-codex-host`：开启或恢复与 Codex Chrome/Edge 扩展协议的透明兼容桥接。
-  - `--open`：自动打开缺失权限对应的 macOS 系统设置面板；`--launch-browser`：启动或校验 Bifrost 托管 CDP 浏览器；`--dismiss` / `--reset-onboarding` 控制启动引导提示；`--json` 输出结构化结果。
+  - `--open`：自动打开缺失权限对应的 macOS 系统设置面板；`--launch-browser`：复用用户已打开浏览器或以用户默认 profile 启动浏览器；`--dismiss` / `--reset-onboarding` 控制启动引导提示；`--json` 输出结构化结果。
 
 ## 多步交互首选：持久化 QuickJS REPL（`bifrost repl` / `remote repl`）
 
@@ -89,7 +89,7 @@ bifrost mcp --mode full --device <client-id前缀或设备名>
 支持 `--endpoint <cdp-url>` 显式指定 CDP 地址，大多数子命令支持 `--tab-id <id>`。
 
 - **观察（`observe`）**：`status`、`tabs [--claimed-only]`、`profiles`、`state [--query --interactive-only --max-depth --max-nodes --include-screenshot --disable-diff]`（返回 `snapshot_id`）、`extract-content [--selector --max-chars --full-page]`、`screenshot [--full-page --max-width 1920 --region x,y,width,height --output]`（返回 `screenshot_id` 与坐标映射元数据，配合 `--coordinate-space image` 由引擎自动完成截图坐标逆变换）、`history --scope tab|browser|all [--query --limit]`、`console [--level --clear]`、`downloads`。
-- **标签管理**：`launch [--url]`、`open-tab [url]`、`activate-tab <id>`、`close-tab <id>`、`claim-tab <id>`、`release-tab <id>`、`finalize-tabs`。
+- **标签管理**：`launch [--url] [--profile-directory <name>] [--isolated-profile] [--profile-dir <path>]`（默认复用用户已打开浏览器或用户默认 profile；仅显式传 `--isolated-profile` / `--profile-dir` 时启动独立干净 profile）、`open-tab [url]`、`activate-tab <id>`、`close-tab <id>`、`claim-tab <id>`、`release-tab <id>`、`finalize-tabs`。
 - **交互与高级能力（`control`）**：
   - 导航：`navigate <url> [--wait-until load|domcontentloaded|none --timeout-ms]`、`back`、`forward`、`reload [--ignore-cache]`。
   - 元素交互：支持 `--element-index`（可带 `--snapshot-id` 防过期误点）、`--selector` 或坐标（`click`/`hover`/`drag`/`scroll` 支持 `--coordinate-space viewport|document|image` 与 `--screenshot-id`，REPL/JSON 支持结构化 `{ target }` 与 `{ from, to }`；必要时 `--force` 跳过遮挡检测）：`click`、`hover`、`type-text [--dispatch-key-events]`、`set-value`、`select-option`、`drag`、`upload-file --files ...`、`press-key`、`scroll`。

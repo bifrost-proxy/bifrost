@@ -342,7 +342,7 @@ impl CdpSession {
             details["failed_requests"] = json!(failed);
         }
         let hint = if !self.event_stream_supported {
-            "Current browser bridge mode does not push CDP network events; use Direct CDP (`bifrost browser launch`) or Bifrost unpacked extension."
+            "Current browser bridge mode does not push CDP network events; use Direct CDP (`bifrost browser launch --isolated-profile`) or Bifrost unpacked extension."
         } else if self.network_responses().is_empty() {
             "No network responses were observed before timeout; trigger the request after attaching or check if the request fired."
         } else {

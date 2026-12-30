@@ -858,3 +858,42 @@ fn cli_accepts_device_target_and_client_id_uniformly_across_all_surfaces() {
         }
     }
 }
+
+#[test]
+fn browser_launch_cli_defaults_to_default_profile_and_supports_isolated_opt_in() {
+    let parse_argv = |argv: &[&str]| -> (String, Value) {
+        let mut full = vec!["browser"];
+        full.extend_from_slice(argv);
+        let parsed = TestBrowserCli::try_parse_from(full).expect("parse browser cli");
+        build_browser_remote_args(&parsed.args.action, parsed.args.endpoint.as_deref())
+            .expect("build browser args")
+    };
+
+    let (op_default, args_default) = parse_argv(&["launch", "--url", "https://example.com"]);
+    assert_eq!(op_default, "launch");
+    assert_eq!(args_default["url"], "https://example.com");
+    assert!(args_default.get("isolated_profile").is_none());
+    assert!(args_default.get("profile_dir").is_none());
+
+    let (op_named, args_named) = parse_argv(&["launch", "--profile-directory", "Profile 1"]);
+    assert_eq!(op_named, "launch");
+    assert_eq!(args_named["profile_directory"], "Profile 1");
+    assert!(args_named.get("isolated_profile").is_none());
+
+    let clean_dir = std::env::temp_dir().join("clean-bua").display().to_string();
+    let (op_iso, args_iso) = parse_argv(&[
+        "launch",
+        "--isolated-profile",
+        "--profile-dir",
+        &clean_dir,
+        "--url",
+        "https://example.com",
+    ]);
+    assert_eq!(op_iso, "launch");
+    assert_eq!(args_iso["isolated_profile"], true);
+    assert_eq!(args_iso["profile_dir"], clean_dir);
+
+    let (op_alias, args_alias) = parse_argv(&["launch", "--isolated"]);
+    assert_eq!(op_alias, "launch");
+    assert_eq!(args_alias["isolated_profile"], true);
+}

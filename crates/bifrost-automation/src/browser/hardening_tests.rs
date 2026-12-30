@@ -1790,6 +1790,7 @@ async fn managed_browser_launch_discovers_runtime_proxy_port_and_injects_ca_spki
         });
 
         let svc = BrowserService::new(AbortSwitch::new());
+        *svc.active_ports_override.lock() = Some(Vec::new());
         let launched = svc
             .execute_command(
                 "launch",
@@ -1815,6 +1816,15 @@ async fn managed_browser_launch_discovers_runtime_proxy_port_and_injects_ca_spki
                 "--ignore-certificate-errors-spki-list={expected_spki}"
             )),
             "Chrome must receive CA SPKI pin for managed profile: {dumped}"
+        );
+        assert_eq!(launched["profile_mode"], "default");
+        assert!(
+            !dumped.contains("--user-data-dir="),
+            "default launch must use user default profile without --user-data-dir: {dumped}"
+        );
+        assert!(
+            !dir.path().join("browser-profile").exists(),
+            "default launch must not create isolated browser-profile directory"
         );
 
         // Also verify missing ca.crt + explicit proxy_port override emits proxy_ca_warning.

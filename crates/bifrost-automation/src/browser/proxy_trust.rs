@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -6,11 +6,13 @@ use base64::Engine as _;
 use serde_json::{json, Value};
 use tracing::info;
 
+use crate::browser::cdp::CdpSession;
 use crate::browser::discovery::{
-    build_managed_launch_args_with_spki, detect_installed_browsers, normalize_cdp_endpoint,
-    select_browser_executable,
+    build_default_profile_launch_args_with_spki, build_managed_launch_args_with_spki,
+    detect_installed_browsers, normalize_cdp_endpoint, select_browser_executable,
 };
-use crate::browser::BrowserService;
+use crate::browser::extension::{BridgeProtocolMode, ExtensionBridgeClient};
+use crate::browser::{BrowserService, EXTENSION_ENDPOINT_PREFIX};
 use crate::config::{AutomationConfig, AutomationError, Result};
 use crate::policy::enforce_origin_policy;
 
@@ -203,7 +205,137 @@ fn sha256(data: &[u8]) -> [u8; 32] {
     out
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BrowserLaunchOptions {
+    pub initial_url: Option<String>,
+    pub proxy_port: Option<u16>,
+    /// Explicitly opt into launching a separate clean/isolated `--user-data-dir` profile.
+    /// Defaults to `false` so BUA reuses the user's already-open browser or default profile.
+    pub isolated_profile: bool,
+    /// Optional custom isolated `--user-data-dir` path (implies `isolated_profile = true`).
+    pub profile_dir: Option<PathBuf>,
+    /// Optional Chromium profile subdirectory inside the default user data dir
+    /// (for example `"Default"` or `"Profile 1"`), passed via `--profile-directory`.
+    pub profile_directory: Option<String>,
+    /// Optional explicit CDP endpoint override.
+    pub endpoint: Option<String>,
+}
+
+pub(crate) fn parse_launch_options(
+    args: &Value,
+    default_proxy_port: Option<u16>,
+) -> Result<BrowserLaunchOptions> {
+    let initial_url = args
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let proxy_port = args
+        .get("proxy_port")
+        .and_then(Value::as_u64)
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|&p| p > 0)
+        .or(default_proxy_port);
+    let endpoint = args
+        .get("endpoint")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty());
+    let profile_dir = args
+        .get("profile_dir")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let explicit_isolated = args
+        .get("isolated_profile")
+        .or_else(|| args.get("isolated"))
+        .and_then(Value::as_bool);
+    let mut profile_directory = args
+        .get("profile_directory")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let mut profile_requests_isolated = false;
+    let mut profile_requests_default = false;
+    if let Some(raw_profile) = args
+        .get("profile")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        match raw_profile.to_ascii_lowercase().as_str() {
+            "isolated" | "clean" | "managed" => profile_requests_isolated = true,
+            "default" => profile_requests_default = true,
+            _ => {
+                if profile_directory.is_none() {
+                    profile_directory = Some(raw_profile.to_string());
+                }
+            }
+        }
+    }
+
+    if explicit_isolated == Some(false) && (profile_dir.is_some() || profile_requests_isolated) {
+        return Err(AutomationError::InvalidArgument(
+            "conflicting launch arguments: isolated_profile=false cannot be combined with profile_dir or profile='isolated'".to_string(),
+        ));
+    }
+    if profile_requests_default && (explicit_isolated == Some(true) || profile_dir.is_some()) {
+        return Err(AutomationError::InvalidArgument(
+            "conflicting launch arguments: profile='default' cannot be combined with isolated_profile=true or profile_dir".to_string(),
+        ));
+    }
+
+    let isolated_profile =
+        explicit_isolated.unwrap_or(false) || profile_dir.is_some() || profile_requests_isolated;
+
+    Ok(BrowserLaunchOptions {
+        initial_url,
+        proxy_port,
+        isolated_profile,
+        profile_dir,
+        profile_directory,
+        endpoint,
+    })
+}
+
+fn append_proxy_launch_metadata(
+    out: &mut Value,
+    config: &AutomationConfig,
+    effective_proxy: Option<u16>,
+    ca_spki_hash: Option<&str>,
+) {
+    if let Some(p) = effective_proxy {
+        out["proxy_port"] = json!(p);
+        out["proxy_ca_spki_trusted"] = json!(ca_spki_hash.is_some());
+        if ca_spki_hash.is_none() {
+            out["proxy_ca_warning"] = json!(
+                "Bifrost proxy enabled for browser launch, but certs/ca.crt was not found or invalid; HTTPS MITM interception may fail unless the Bifrost CA is installed."
+            );
+        }
+    } else if config.browser_use.use_bifrost_proxy {
+        out["proxy_warning"] = json!(
+            "use_bifrost_proxy is enabled, but no running Bifrost proxy port was provided or found in runtime.json."
+        );
+    }
+}
+
 impl BrowserService {
+    /// Attaches to the user's already-open browser or launches with the user's default profile.
+    /// Only uses an isolated clean `--user-data-dir` when `options.isolated_profile` is true.
+    pub async fn launch_browser(
+        &self,
+        config: &AutomationConfig,
+        data_dir: &Path,
+        options: BrowserLaunchOptions,
+    ) -> Result<Value> {
+        self.launch_browser_with_poll(config, data_dir, options, 30, Duration::from_millis(200))
+            .await
+    }
+
     pub async fn launch_managed_browser(
         &self,
         config: &AutomationConfig,
@@ -231,29 +363,252 @@ impl BrowserService {
         max_attempts: usize,
         poll_interval: Duration,
     ) -> Result<Value> {
-        let endpoint = normalize_cdp_endpoint(
-            config.browser_use.cdp_endpoint.as_deref(),
-            config.browser_use.managed_cdp_port,
-        );
-        if let Ok(ver) = self.http.probe_version(&endpoint).await {
-            return Ok(json!({
-                "already_running": true,
-                "endpoint": endpoint,
-                "browser": ver.browser,
-            }));
+        let options = BrowserLaunchOptions {
+            initial_url: initial_url.map(str::to_string),
+            proxy_port,
+            isolated_profile: true,
+            ..BrowserLaunchOptions::default()
+        };
+        self.launch_browser_with_poll(config, data_dir, options, max_attempts, poll_interval)
+            .await
+    }
+
+    async fn probe_existing_default_browser(
+        &self,
+        data_dir: &Path,
+        explicit_endpoint: Option<&str>,
+        managed_endpoint: &str,
+    ) -> Option<(String, String, String, &'static str)> {
+        if let Some(ep) = explicit_endpoint {
+            if ep.starts_with("ws://") || ep.starts_with("wss://") {
+                if let Ok(mut session) = CdpSession::connect(ep).await {
+                    if let Ok((ver, _)) = session.browser_version_info().await {
+                        return Some((
+                            ep.to_string(),
+                            "devtools_active_port".to_string(),
+                            ver,
+                            "explicit_endpoint",
+                        ));
+                    }
+                }
+            } else if let Ok(ver) = self.http.probe_version(ep).await {
+                return Some((
+                    ep.to_string(),
+                    "http_cdp".to_string(),
+                    ver.browser,
+                    "explicit_endpoint",
+                ));
+            }
+            return None;
         }
 
-        if let Some(url) = initial_url {
+        if let Some(client) = ExtensionBridgeClient::load_from(data_dir) {
+            if client.ping().await {
+                let label = match client.mode {
+                    BridgeProtocolMode::Bifrost => "bifrost_extension",
+                    BridgeProtocolMode::CodexCompat => "codex_extension",
+                };
+                return Some((
+                    format!("{EXTENSION_ENDPOINT_PREFIX}{label}"),
+                    label.to_string(),
+                    format!("Browser Extension ({label})"),
+                    "default",
+                ));
+            }
+        }
+
+        let active_ports = self.discover_active_ports();
+        if let Some(target) = self.probe_devtools_active_ports(&active_ports, false).await {
+            return Some((
+                target.endpoint,
+                target.connection_mode,
+                target.browser_version,
+                "default",
+            ));
+        }
+
+        if let Ok(ver) = self.http.probe_version(managed_endpoint).await {
+            return Some((
+                managed_endpoint.to_string(),
+                "http_cdp".to_string(),
+                ver.browser,
+                "existing_cdp",
+            ));
+        }
+
+        None
+    }
+
+    pub(crate) async fn launch_browser_with_poll(
+        &self,
+        config: &AutomationConfig,
+        data_dir: &Path,
+        options: BrowserLaunchOptions,
+        max_attempts: usize,
+        poll_interval: Duration,
+    ) -> Result<Value> {
+        if let Some(url) = options.initial_url.as_deref() {
             enforce_origin_policy(&config.browser_use, url)?;
+        }
+
+        let explicit_ep = options
+            .endpoint
+            .as_deref()
+            .or(config.browser_use.cdp_endpoint.as_deref())
+            .map(|s| s.trim().trim_end_matches('/'))
+            .filter(|s| !s.is_empty());
+        let managed_endpoint =
+            normalize_cdp_endpoint(explicit_ep, config.browser_use.managed_cdp_port);
+
+        if !options.isolated_profile {
+            if let Some((endpoint, connection_mode, browser, profile_mode)) = self
+                .probe_existing_default_browser(data_dir, explicit_ep, &managed_endpoint)
+                .await
+            {
+                let mut out = json!({
+                    "already_running": true,
+                    "endpoint": endpoint,
+                    "connection_mode": connection_mode,
+                    "browser": browser,
+                    "profile_mode": profile_mode,
+                });
+                if let Some(url) = options.initial_url.as_deref() {
+                    let tab = self
+                        .open_tab_any_with_active(&endpoint, data_dir, url, Some(true), None, false)
+                        .await?;
+                    out["tab_id"] = json!(tab.id);
+                    out["url"] = json!(tab.url);
+                }
+                return Ok(out);
+            }
+            if let Some(ep) =
+                explicit_ep.filter(|ep| ep.starts_with("ws://") || ep.starts_with("wss://"))
+            {
+                return Err(AutomationError::BrowserCdp(format!(
+                    "explicit WebSocket CDP endpoint '{ep}' is not reachable"
+                )));
+            }
+
+            let installed = detect_installed_browsers();
+            let exe = select_browser_executable(&config.browser_use.preferred_browser, &installed)?;
+            let effective_proxy = if config.browser_use.use_bifrost_proxy {
+                options
+                    .proxy_port
+                    .or_else(|| read_runtime_proxy_port(data_dir))
+            } else {
+                None
+            };
+            let ca_spki_hash =
+                effective_proxy.and_then(|_| compute_ca_cert_spki_sha256_base64(data_dir));
+            let args = build_default_profile_launch_args_with_spki(
+                config.browser_use.managed_cdp_port,
+                options.profile_directory.as_deref(),
+                effective_proxy,
+                ca_spki_hash.as_deref(),
+                config.browser_use.headless,
+                options.initial_url.as_deref(),
+            );
+            info!(
+                executable = %exe.display(),
+                port = config.browser_use.managed_cdp_port,
+                profile_directory = ?options.profile_directory,
+                proxy_port = ?effective_proxy,
+                spki_trusted = ca_spki_hash.is_some(),
+                "launching browser with user default profile"
+            );
+
+            let mut child = Command::new(&exe)
+                .args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| {
+                    AutomationError::BrowserCdp(format!(
+                        "failed to launch browser '{}': {e}",
+                        exe.display()
+                    ))
+                })?;
+
+            for _ in 0..max_attempts {
+                tokio::time::sleep(poll_interval).await;
+                let _ = child.try_wait();
+                if let Some((endpoint, connection_mode, browser, _)) = self
+                    .probe_existing_default_browser(data_dir, explicit_ep, &managed_endpoint)
+                    .await
+                {
+                    let mut out = json!({
+                        "already_running": false,
+                        "endpoint": endpoint,
+                        "connection_mode": connection_mode,
+                        "browser": browser,
+                        "profile_mode": "default",
+                    });
+                    if let Some(ref dir) = options.profile_directory {
+                        out["profile_directory"] = json!(dir);
+                    }
+                    append_proxy_launch_metadata(
+                        &mut out,
+                        config,
+                        effective_proxy,
+                        ca_spki_hash.as_deref(),
+                    );
+                    return Ok(out);
+                }
+            }
+
+            // Never terminate a browser launched against the user's default profile.
+            let _ = child.try_wait();
+            return Err(AutomationError::BrowserCdp(format!(
+                "browser launched with your default profile, but neither an extension bridge nor a CDP debugging endpoint became ready at {managed_endpoint}. Modern Chrome/Edge (136+) ignores `--remote-debugging-port` for the default profile: attach via extension (`bifrost remote setup --enable-codex-compat` or `bifrost remote setup --install-extension`), enable `chrome://inspect/#remote-debugging`, or pass `--isolated-profile` (`isolated_profile: true`) if you explicitly want a separate clean profile."
+            )));
+        }
+
+        let custom_profile_dir = options.profile_dir.is_some();
+        let profile_dir = options
+            .profile_dir
+            .unwrap_or_else(|| config.managed_profile_dir(data_dir));
+        if let Ok(ver) = self.http.probe_version(&managed_endpoint).await {
+            if custom_profile_dir && explicit_ep.is_none() {
+                return Err(AutomationError::BrowserCdp(format!(
+                    "cannot launch isolated profile '{}' because CDP endpoint {managed_endpoint} is already in use by '{}'; configure a free managed_cdp_port or omit --profile-dir to reuse the running instance",
+                    profile_dir.display(),
+                    ver.browser
+                )));
+            }
+            let mut out = json!({
+                "already_running": true,
+                "endpoint": managed_endpoint,
+                "connection_mode": "http_cdp",
+                "browser": ver.browser,
+                "profile_mode": "isolated",
+                "profile_dir": profile_dir.display().to_string(),
+            });
+            if let Some(url) = options.initial_url.as_deref() {
+                let tab = self
+                    .open_tab_any_with_active(
+                        &managed_endpoint,
+                        data_dir,
+                        url,
+                        Some(true),
+                        None,
+                        false,
+                    )
+                    .await?;
+                out["tab_id"] = json!(tab.id);
+                out["url"] = json!(tab.url);
+            }
+            return Ok(out);
         }
 
         let installed = detect_installed_browsers();
         let exe = select_browser_executable(&config.browser_use.preferred_browser, &installed)?;
-        let profile_dir = config.managed_profile_dir(data_dir);
         std::fs::create_dir_all(&profile_dir)?;
 
         let effective_proxy = if config.browser_use.use_bifrost_proxy {
-            proxy_port.or_else(|| read_runtime_proxy_port(data_dir))
+            options
+                .proxy_port
+                .or_else(|| read_runtime_proxy_port(data_dir))
         } else {
             None
         };
@@ -265,9 +620,16 @@ impl BrowserService {
             effective_proxy,
             ca_spki_hash.as_deref(),
             config.browser_use.headless,
-            initial_url,
+            options.initial_url.as_deref(),
         );
-        info!(executable = %exe.display(), port = config.browser_use.managed_cdp_port, proxy_port = ?effective_proxy, spki_trusted = ca_spki_hash.is_some(), "launching managed browser for CDP");
+        info!(
+            executable = %exe.display(),
+            port = config.browser_use.managed_cdp_port,
+            profile_dir = %profile_dir.display(),
+            proxy_port = ?effective_proxy,
+            spki_trusted = ca_spki_hash.is_some(),
+            "launching isolated managed browser for CDP"
+        );
 
         let child = Command::new(&exe)
             .args(&args)
@@ -285,26 +647,21 @@ impl BrowserService {
 
         for _ in 0..max_attempts {
             tokio::time::sleep(poll_interval).await;
-            if let Ok(ver) = self.http.probe_version(&endpoint).await {
+            if let Ok(ver) = self.http.probe_version(&managed_endpoint).await {
                 let mut out = json!({
                     "already_running": false,
-                    "endpoint": endpoint,
+                    "endpoint": managed_endpoint,
+                    "connection_mode": "http_cdp",
                     "browser": ver.browser,
+                    "profile_mode": "isolated",
                     "profile_dir": profile_dir.display().to_string(),
                 });
-                if let Some(p) = effective_proxy {
-                    out["proxy_port"] = json!(p);
-                    out["proxy_ca_spki_trusted"] = json!(ca_spki_hash.is_some());
-                    if ca_spki_hash.is_none() {
-                        out["proxy_ca_warning"] = json!(
-                            "Bifrost proxy enabled for managed browser, but certs/ca.crt was not found or invalid; HTTPS MITM interception may fail unless the Bifrost CA is installed."
-                        );
-                    }
-                } else if config.browser_use.use_bifrost_proxy {
-                    out["proxy_warning"] = json!(
-                        "use_bifrost_proxy is enabled, but no running Bifrost proxy port was provided or found in runtime.json."
-                    );
-                }
+                append_proxy_launch_metadata(
+                    &mut out,
+                    config,
+                    effective_proxy,
+                    ca_spki_hash.as_deref(),
+                );
                 return Ok(out);
             }
         }
@@ -312,7 +669,7 @@ impl BrowserService {
         self.terminate_managed_child();
 
         Err(AutomationError::BrowserCdp(format!(
-            "managed browser launched but CDP endpoint {endpoint} did not become ready in time"
+            "isolated browser launched but CDP endpoint {managed_endpoint} did not become ready in time"
         )))
     }
 

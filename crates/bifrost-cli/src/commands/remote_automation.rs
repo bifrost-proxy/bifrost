@@ -479,7 +479,24 @@ pub fn build_browser_remote_args(
             }
             ("status".into(), payload)
         }
-        B::Launch { url } => ("launch".into(), json!({ "url": url })),
+        B::Launch {
+            url,
+            isolated_profile,
+            profile_dir,
+            profile_directory,
+        } => {
+            let mut body = json!({ "url": url });
+            if *isolated_profile {
+                body["isolated_profile"] = json!(true);
+            }
+            if let Some(dir) = profile_dir {
+                body["profile_dir"] = json!(dir);
+            }
+            if let Some(dir) = profile_directory {
+                body["profile_directory"] = json!(dir);
+            }
+            ("launch".into(), body)
+        }
         B::Tabs { claimed_only } => ("tabs".into(), json!({ "claimed_only": claimed_only })),
         B::Profiles => ("profiles".into(), json!({})),
         B::ClaimTab { tab_id } => ("claim_tab".into(), json!({ "tab_id": tab_id })),
@@ -1447,7 +1464,7 @@ pub fn format_doctor_report(report: &bifrost_automation::AutomationStatusReport)
     }
     if report.should_prompt_onboarding {
         lines.push(
-            "  Tip: Run `bifrost remote setup --open --launch-browser` to grant OS permissions and launch the managed browser."
+            "  Tip: Run `bifrost remote setup --open --launch-browser` to grant OS permissions and attach or launch your default browser."
                 .to_string(),
         );
     } else if !report.permissions.computer_use_supported || report.permissions.computer_use_ready {

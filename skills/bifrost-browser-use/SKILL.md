@@ -15,10 +15,11 @@ Bifrost Browser Use 通过原生 Rust CDP 与本地扩展桥接直接操控 **�
 # 1. 检查浏览器连通性、连接模式与已打开标签页
 bifrost browser status
 
-# 2. 若未连接，优先复用已安装的 Codex 扩展桥接或安装 Bifrost 本地扩展，或拉起托管浏览器
-bifrost remote setup --enable-codex-compat   # 已有 Codex 扩展时推荐（零新插件、与 Codex 共存）
+# 2. 若未连接，优先复用用户已打开的默认浏览器（扩展桥接 / DevToolsActivePort），不要擅自新开独立干净 profile
+bifrost remote setup --enable-codex-compat   # 已有 Codex 扩展时推荐（零新插件、与 Codex 共存，直连用户默认浏览器）
 bifrost remote setup --install-extension     # 提取内置 MV3 扩展并注册 Native Messaging Host
-bifrost browser launch                       # 启动持久化托管浏览器（默认 CDP 端口 9222）
+bifrost browser launch                       # 优先复用已打开的用户浏览器，或使用用户默认 profile 启动
+bifrost browser launch --isolated-profile    # 仅在用户明确要求干净独立 profile 时使用（可选 --profile-dir <path>）
 
 # 3. 为本机 Coding Agent 一键注册 MCP（默认精简 repl 模式）
 bifrost install-mcp

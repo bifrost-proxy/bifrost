@@ -655,7 +655,7 @@ pub(crate) async fn dispatch_tab_command(
             if !session.event_stream_supported {
                 out["event_stream_supported"] = json!(false);
                 out["warning"] = json!(
-                    "Current browser bridge mode does not push CDP console/network events; use Direct CDP (`bifrost browser launch`) or Bifrost unpacked extension for live console capture."
+                    "Current browser bridge mode does not push CDP console/network events; use Direct CDP (`bifrost browser launch --isolated-profile`) or Bifrost unpacked extension for live console capture."
                 );
             }
             if !session.disabled_domains.is_empty() {

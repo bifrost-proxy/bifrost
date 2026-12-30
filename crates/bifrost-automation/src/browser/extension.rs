@@ -1170,7 +1170,7 @@ pub(crate) fn annotate_codex_dialog_error(op: &str, err: AutomationError) -> Aut
     if is_codex_dialog_cleanup_error(&err) || (op == "handle_dialog" && lower.contains("timed out"))
     {
         return AutomationError::BrowserCdp(format!(
-            "{err}. Recovery: a modal JavaScript dialog (alert/confirm/prompt) blocked the Codex extension bridge; dismiss the prompt directly in Chrome/Edge or switch to Bifrost's unpacked extension (`bifrost remote setup --install-extension`) / direct CDP (`bifrost browser launch`)."
+            "{err}. Recovery: a modal JavaScript dialog (alert/confirm/prompt) blocked the Codex extension bridge; dismiss the prompt directly in Chrome/Edge or switch to Bifrost's unpacked extension (`bifrost remote setup --install-extension`) / direct CDP (`bifrost browser launch --isolated-profile`)."
         ));
     }
     err
@@ -1290,7 +1290,7 @@ pub(crate) async fn probe_extension_bridge_status_with_dirs_and_registry(
         "Codex Chrome/Edge extension detected! Click 'Enable Codex Extension Bridge' or run `bifrost remote setup --enable-codex-compat` to reuse it immediately with zero new plugins (transparently coexists with Codex).".to_string()
     } else if !bifrost_extension_extracted || !bifrost_native_host_registered {
         format!(
-            "Click 'Install Local Extension' or run `bifrost remote setup --install-extension` to extract Bifrost Browser Bridge into {}, then load unpacked in chrome://extensions or edge://extensions (or run `bifrost browser launch` for a managed browser).",
+            "Click 'Install Local Extension' or run `bifrost remote setup --install-extension` to extract Bifrost Browser Bridge into {}, then load unpacked in chrome://extensions or edge://extensions (or run `bifrost browser launch --isolated-profile` for a clean isolated browser).",
             ext_dir.display()
         )
     } else {
