@@ -134,6 +134,8 @@ mod linux {
     use std::{io, mem::MaybeUninit, os::fd::AsRawFd, ptr};
     use tokio::{io::Interest, net::UdpSocket};
 
+    // The mmsg flags parameter is unsigned on musl and signed on glibc.
+    // Let each libc binding select the type of MSG_DONTWAIT.
     fn try_recvmmsg_once(
         socket: &UdpSocket,
         scratch: &mut UdpRecvScratch,
@@ -154,7 +156,7 @@ mod linux {
                     socket.as_raw_fd(),
                     msgs.as_mut_ptr(),
                     n as libc::c_uint,
-                    libc::MSG_DONTWAIT,
+                    libc::MSG_DONTWAIT as _,
                     ptr::null_mut(),
                 )
             };
@@ -206,7 +208,7 @@ mod linux {
                     socket.as_raw_fd(),
                     msgs.as_mut_ptr(),
                     n as libc::c_uint,
-                    libc::MSG_DONTWAIT,
+                    libc::MSG_DONTWAIT as _,
                 )
             };
             if rc < 0 {
@@ -316,6 +318,10 @@ mod tests {
                 .await
                 .unwrap();
             assert!(n > 0);
+            for i in 0..n {
+                let index = got_many + i;
+                assert_eq!(scratch.packet(i), &many_bufs[index][..many_lens[index]]);
+            }
             got_many += n;
         }
     }
