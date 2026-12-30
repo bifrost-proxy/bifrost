@@ -775,6 +775,9 @@ async function installPolicyMocks(page: Page) {
     return route.fulfill({ json: {} });
   });
 
+  // HTTP routes do not intercept WebSockets. Keep real USB device
+  // notifications out of this mocked workspace, including the CA prompt.
+  await page.routeWebSocket(/\/api\/push/, () => {});
   await page.route("**/_bifrost/api/push**", (route) => route.abort());
 
   return { state, explainCalls, rollbackCalls, deviceActions, pageErrors };
@@ -894,9 +897,14 @@ test("new credential appears in private network grants and groups without a work
     const combo = panel.getByRole("combobox", { name: label });
     await combo.click();
     await expect(combo).toHaveAttribute("aria-expanded", "true");
-    // Ant Design retains the preceding dropdown during its exit transition.
-    // Wait for one active matching option before requiring visibility.
-    const option = page.locator(".ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item-option-content:visible")
+    // The previous dropdown can still be visible during its exit animation.
+    // Only the list controlled by this combobox can satisfy the assertion.
+    await expect(combo).toHaveAttribute("aria-controls", /.+/);
+    const listId = await combo.getAttribute("aria-controls");
+    const option = page
+      .locator(".ant-select-dropdown")
+      .filter({ has: page.locator(`[id="${listId}"]`) })
+      .locator(".ant-select-item-option-content")
       .filter({ hasText: "New WG tablet" });
     await expect(option).toHaveCount(1);
     await expect(option).toBeVisible();
