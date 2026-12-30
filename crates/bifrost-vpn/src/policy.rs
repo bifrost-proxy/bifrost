@@ -63,6 +63,7 @@ pub struct Target<'a> {
     pub network: &'a str,
     pub query: &'a str,
     pub inbound: &'a str,
+    pub process: &'a str,
 }
 #[derive(Default)]
 struct Matcher {
@@ -83,6 +84,7 @@ struct Matcher {
     networks: Vec<String>,
     queries: Vec<String>,
     inbounds: Vec<String>,
+    processes: Vec<String>,
     private: bool,
 }
 fn port_range(text: &str) -> io::Result<std::ops::RangeInclusive<u16>> {
@@ -102,6 +104,9 @@ fn port_range(text: &str) -> io::Result<std::ops::RangeInclusive<u16>> {
     Ok(start..=end)
 }
 impl Matcher {
+    fn needs_process(&self) -> bool {
+        !self.processes.is_empty() || self.terms.iter().any(Self::needs_process)
+    }
     fn inspects(&self) -> bool {
         !self.protocols.is_empty()
             || !self.patterns.is_empty()
@@ -125,7 +130,11 @@ impl Matcher {
     }
 
     fn compile(r: &Value) -> io::Result<Self> {
-        Self::route(r, &[])
+        let matcher = Self::route(r, &[])?;
+        if matcher.needs_process() {
+            return Err(invalid("process_name is supported in route rules only"));
+        }
+        Ok(matcher)
     }
     fn route(r: &Value, listeners: &[internet::local::Listener]) -> io::Result<Self> {
         let inbounds = strings(&r["inbound"])?;
@@ -138,7 +147,7 @@ impl Matcher {
         {
             return Err(bad());
         }
-        fields(r,"inbound type mode rules invert domain domain_suffix domain_keyword domain_regex ip_cidr source_ip_cidr ip_version protocol rule_set port port_range network query_type ip_is_private action outbound server rcode disable_cache")?;
+        fields(r,"process_name inbound type mode rules invert domain domain_suffix domain_keyword domain_regex ip_cidr source_ip_cidr ip_version protocol rule_set port port_range network query_type ip_is_private action outbound server rcode disable_cache")?;
         let lower = |key: &str| {
             strings(&r[key])?
                 .into_iter()
@@ -159,6 +168,16 @@ impl Matcher {
             return Err(bad());
         }
         let logical = r["type"] == "logical";
+        let processes = strings(&r["process_name"])?;
+        if r.get("process_name").is_some()
+            && (logical
+                || processes.is_empty()
+                || processes
+                    .iter()
+                    .any(|p| p.is_empty() || p.contains(['/', '\\', '\0'])))
+        {
+            return Err(invalid("Expected executable file names in process_name"));
+        }
         if logical
             && (!matches!(r["mode"].as_str(), Some("and" | "or")) || items(&r["rules"]).is_empty())
             || !logical && r.get("rules").is_some()
@@ -166,6 +185,7 @@ impl Matcher {
             return Err(bad());
         }
         Ok(Self {
+            processes,
             inbounds,
             terms: items(&r["rules"])
                 .iter()
@@ -226,6 +246,14 @@ impl Matcher {
             contains(&self.networks, t.network)
                 && contains(&self.queries, t.query)
                 && contains(&self.inbounds, t.inbound)
+                && (self.processes.is_empty()
+                    || self.processes.iter().any(|p| {
+                        if cfg!(windows) {
+                            p.eq_ignore_ascii_case(t.process)
+                        } else {
+                            p == t.process
+                        }
+                    }))
                 && self.version.is_none_or(|v4| v4 == ip.is_ipv4())
                 && contains(&self.protocols, t.protocol)
                 && (self.sources.is_empty()
@@ -304,6 +332,8 @@ pub struct Plan {
     routes: Vec<(Matcher, Decision)>,
     pub dns: dns::Config,
     pub inspect: bool,
+    pub needs_process: bool,
+    pub controller: Option<internet::clash::Controller>,
     pub listeners: Vec<internet::local::Listener>,
     pub adapters: Vec<adapters::Adapter>,
     final_route: Option<Decision>,
@@ -317,7 +347,7 @@ impl Plan {
             "log dns http_clients inbounds outbounds route experimental endpoints",
         )?;
         if let Some(e) = v.get("experimental") {
-            fields(e, "cache_file")?
+            fields(e, "cache_file clash_api")?
         }
         let (listeners, tun) = internet::local::parse(&v["inbounds"])?;
         let adapters = adapters::compile(&tun)?;
@@ -421,6 +451,11 @@ impl Plan {
             routes: vec![],
             dns,
             inspect: false,
+            needs_process: false,
+            controller: v["experimental"]
+                .get("clash_api")
+                .map(internet::clash::parse)
+                .transpose()?,
             adapters,
             listeners,
             final_route: route["final"].as_str().map(decision).transpose()?,
@@ -495,6 +530,7 @@ impl Plan {
                     let m = Matcher::route(&conditions, &plan.listeners)?;
                     m.check(&tags)?;
                     plan.inspect |= m.inspects();
+                    plan.needs_process |= m.needs_process();
                     plan.routes.push((m, Decision::OverridePort(port)));
                     continue;
                 }
@@ -505,6 +541,7 @@ impl Plan {
             let m = Matcher::route(r, &plan.listeners)?;
             m.check(&tags)?;
             plan.inspect |= m.inspects();
+            plan.needs_process |= m.needs_process();
             plan.routes.push((m, action));
         }
         Ok(plan)
@@ -693,6 +730,7 @@ mod tests {
             network: "tcp",
             query: "",
             inbound: "",
+            process: "",
             source: None,
             protocol: "",
         }));
@@ -780,6 +818,7 @@ mod tests {
             addr: "203.0.113.1:443".parse().unwrap(),
             query: "",
             inbound: "",
+            process: "",
             source: None,
             protocol: "",
         };
@@ -800,6 +839,7 @@ mod tests {
                         addr: "203.0.113.1:443".parse().unwrap(),
                         query: "",
                         inbound: "",
+                        process: "",
                         source: None,
                         protocol: "",
                     }
@@ -861,6 +901,7 @@ mod tests {
             network: "tcp",
             query: "",
             inbound: "",
+            process: "",
         };
         for (port, expected) in [
             (442, 442),

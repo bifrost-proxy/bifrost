@@ -540,7 +540,7 @@ impl Graph {
             force = tokio::select! {_=self.test.notified()=>true,_=tokio::time::sleep(Duration::from_secs(1))=>false};
         }
     }
-    async fn sample(&self, i: usize, uri: &hyper::Uri, index: u32) -> Option<u64> {
+    pub(crate) async fn sample(&self, i: usize, uri: &hyper::Uri, index: u32) -> Option<u64> {
         let route = self.route(i).ok()?;
         let tls = uri.scheme_str() == Some("https");
         let host = uri.host()?.trim_matches(['[', ']']);

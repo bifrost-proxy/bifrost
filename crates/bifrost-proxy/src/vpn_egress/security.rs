@@ -67,6 +67,75 @@ mod tests {
     use sha2::{Digest, Sha256};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    #[tokio::test]
+    async fn pinned_trojan_checks_the_key_before_websocket_or_password() {
+        crate::ensure_crypto_provider();
+        let leaf = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let pin: [u8; 32] = Sha256::digest(leaf.signing_key.subject_public_key_info()).into();
+        let config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![leaf.cert.der().clone()],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(leaf.signing_key.serialize_der())
+                    .into(),
+            )
+            .unwrap();
+        let accept = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let client = |p, ws| {
+            Client::new(
+                addr,
+                "localhost".into(),
+                "pw".into(),
+                Some(leaf.cert.pem()),
+                Transport::Trojan,
+                Uplink {
+                    index: 0,
+                    bind: |_, _| Ok(()),
+                    tcp: |_, _, _| Ok(()),
+                },
+            )
+            .with_tls_options(vec![p], ws)
+        };
+        let server = async {
+            for step in 0..3 {
+                let mut stream = accept.accept(l.accept().await.unwrap().0).await.unwrap();
+                if step == 2 {
+                    let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                    let bytes = socket.next().await.unwrap().unwrap().into_data();
+                    assert!(bytes.windows(11).any(|b| b == b"target.test"));
+                    socket.send(Message::binary(b"ok".to_vec())).await.unwrap();
+                } else {
+                    let mut first = [0; 1];
+                    match stream.read(&mut first).await {
+                        Ok(n) => assert_eq!(n, 0),
+                        Err(e) => assert!(matches!(
+                            e.kind(),
+                            io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+                        )),
+                    }
+                }
+            }
+        };
+        let clients = async {
+            let url = Some("wss://localhost/test".to_string());
+            client(pin, None).ready().await.unwrap();
+            assert!(client([0; 32], url.clone())
+                .tcp("target.test", 443)
+                .await
+                .is_err());
+            let mut s = client(pin, url).tcp("target.test", 443).await.unwrap();
+            let mut buf = [0; 2];
+            s.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"ok");
+        };
+        timeout(Duration::from_secs(6), async {
+            tokio::join!(server, clients)
+        })
+        .await
+        .unwrap();
+    }
     #[test]
     fn leaf_key_rotation_requires_a_matching_spki() {
         let a = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();

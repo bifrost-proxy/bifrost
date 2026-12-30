@@ -228,3 +228,30 @@ certificate and name checks and before gateway authentication. Include pins
 in QUIC pool identity. Trojan WebSocket upgrades an already verified TLS
 stream. Reject failed upgrades and non-binary traffic. Keep both halves of
 the connection owned by the flow so cancellation closes the tunnel.
+
+### Process rules
+
+Only profiles with process_name route rules request a socket owner. Match
+the original TCP tuple or UDP source before address rewriting. For a local
+proxy, use the TCP connection that negotiated the request or UDP association.
+Resolve a unique process and compare the executable basename. Missing or
+ambiguous ownership fails closed. Process names are routing hints and must
+never replace authentication. DNS rules and downloaded sets cannot request
+process inspection. Bound concurrent blocking lookups and never cache an
+owner across port reuse.
+
+### Optional Clash HTTP controller
+
+The public/profile session owns an optional loopback listener configured by
+`experimental.clash_api.external_controller`. It shares the route graph and
+flow journal with CLI and managed sessions. Worker tasks inherit the journal
+explicitly. Viewing active connections must preserve closed entries until the
+traffic store consumes them. The counter stream emits one NDJSON object per
+second. It ends on disconnect or after five minutes and can be reopened.
+
+Only the exact loopback Host is accepted. Requests carrying Origin, Sec-Fetch-Site
+or Upgrade are denied. With a secret, all requests require a Bearer token.
+Without one, local processes can read metadata, but cannot change the selector
+or initiate network probes. Bound concurrent connections, header time and
+request sizes. This subset does not serve a dashboard, support WebSockets,
+replace profiles or operate the private-only WireGuard session.

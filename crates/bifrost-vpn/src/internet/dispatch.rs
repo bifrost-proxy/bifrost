@@ -29,6 +29,7 @@ impl Exit {
             protocol: "",
             query: "",
             inbound: "",
+            process: "",
         };
         let result = self.plan.evaluate(
             &self.snapshot.read().unwrap(),
@@ -42,16 +43,25 @@ impl Exit {
         destination: &mut SocketAddr,
         network: &str,
         name: &str,
-        source: Option<IpAddr>,
+        source: Option<SocketAddr>,
         protocol: &str,
     ) -> io::Result<Option<usize>> {
+        let process = if self.plan.needs_process {
+            let source =
+                source.ok_or_else(|| invalid("process_name requires a live source socket"))?;
+            bifrost_proxy::utils::process_info::flow_process(source, *destination, network == "udp")
+                .await?
+        } else {
+            String::new()
+        };
         let mut t = Target {
             name,
             addr: *destination,
             network,
             query: "",
             inbound: "",
-            source,
+            process: &process,
+            source: source.map(|s| s.ip()),
             protocol,
         };
         let result = self.evaluate(&mut t, self.mode != "smart").await?;
@@ -352,7 +362,7 @@ impl Exit {
         dst: &mut SocketAddr,
         network: &str,
         name: &str,
-        source: Option<IpAddr>,
+        source: Option<SocketAddr>,
         protocol: &str,
         meter: &flows::Meter,
     ) -> io::Result<paths::Route> {
@@ -381,7 +391,7 @@ impl Exit {
     }
     pub(super) async fn tcp_from(
         &self,
-        source: Option<IpAddr>,
+        source: Option<SocketAddr>,
         mut stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
         dst: SocketAddr,
         meter: &flows::Meter,
@@ -481,7 +491,7 @@ impl Exit {
     }
     pub(super) async fn udp_from(
         &self,
-        source: Option<IpAddr>,
+        source: Option<SocketAddr>,
         dst: SocketAddr,
         mut rx: mpsc::Receiver<Vec<u8>>,
         tx: mpsc::Sender<Vec<u8>>,

@@ -383,6 +383,7 @@ impl Config {
             network: "udp",
             query: kind,
             inbound: "",
+            process: "",
             source: None,
             protocol: "",
         };

@@ -914,3 +914,41 @@ async fn blocked_tun_write_does_not_stall_ingress() {
     .expect("blocked output stalled the adapter reader or shutdown");
     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
 }
+
+#[tokio::test]
+async fn process_name_matches_live_tcp_and_udp_and_rejects_missing_owners() {
+    let exe = std::env::current_exe()
+        .unwrap()
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let mut cfg = json!({
+        "outbounds":[{"type":"direct","tag":"local"}],
+        "route":{"rules":[{"type":"logical","mode":"and","rules":[{"process_name":[exe]},{"process_name":"different","invert":true}],"outbound":"local"},{"action":"reject"}]}
+    });
+    let mut exit = fixture("profile", Value::Null).await;
+    exit.plan = Arc::new(policy::Plan::parse(&cfg).unwrap());
+    assert!(exit.plan.needs_process);
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dst = server.local_addr().unwrap();
+    let client = tokio::net::TcpStream::connect(dst).await.unwrap();
+    let (_stream, src) = server.accept().await.unwrap();
+    assert_eq!(client.local_addr().unwrap(), src);
+    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    for (net, origin) in [("tcp", src), ("udp", udp.local_addr().unwrap())] {
+        let mut address = dst;
+        assert_eq!(
+            exit.select(&mut address, net, "", Some(origin), "")
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(exit.select(&mut address, net, "", None, "").await.is_err());
+    }
+    for bad in [json!(""), json!([]), json!("a/b"), json!(false)] {
+        cfg["route"]["rules"][0]["rules"][0]["process_name"] = bad;
+        assert!(policy::Plan::parse(&cfg).is_err());
+    }
+}

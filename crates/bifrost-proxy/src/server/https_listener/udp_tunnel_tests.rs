@@ -780,6 +780,19 @@ async fn quic_upstream_hysteria2_and_tuic_tcp_udp_and_negative_cases() {
             }
         }
 
+        // A warm unpinned pool entry must never bypass the next user's pin.
+        for spec in [&hy_spec, &tuic_spec] {
+            let mut warm = quic_client::open_tcp(spec, "127.0.0.1", tcp_port, None)
+                .await
+                .unwrap();
+            warm.shutdown().await.unwrap();
+            let mut pinned = spec.clone();
+            pinned.pins = vec![[7; 32]];
+            assert!(quic_client::open_tcp(&pinned, "127.0.0.1", tcp_port, None)
+                .await
+                .is_err());
+        }
+
         // 3. Negative cases: wrong password (HY2 rejected immediately), wrong SNI rejected by TLS,
         // backoff prevents rapid retry, and HY2 rejects unreachable TCP target with feedback.
         #[derive(Debug)]

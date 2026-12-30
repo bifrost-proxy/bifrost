@@ -123,6 +123,10 @@ bifrost vpn connect laptop --mode private
 
 使用仅含本机代理入站的配置时，运行 `bifrost vpn connect local --mode profile`，其中 `local` 是导入名称。HTTP、SOCKS5 和 mixed 必须显式指定回环地址和端口，最多 16 个。可以按入站标签分流，用 `users` 配置 HTTP Basic 或 SOCKS5 用户名和密码。未配置用户时，其他本机进程也能使用这些端口。没有 TUN 入站时不创建网卡或更改系统路由。托管 WireGuard 使用单独配置。
 
+路由规则可按 `process_name` 匹配本机可执行文件名，例如 `"process_name": ["curl"]`。Windows 使用含 .exe 的文件名。TCP 按连接、UDP 按本地套接字、SOCKS5 UDP 按控制连接识别。找不到唯一归属进程时拒绝连接，请检查进程查看权限。此类配置用实际连接验证，离线预览没有来源进程。进程名不能替代认证。
+
+在 profile 或公网会话中，可设置 `"experimental":{"clash_api":{"external_controller":"127.0.0.1:9090","secret":"替换为随机口令"}}`。控制器默认关闭，只接受回环 IP。请求带 `Authorization: Bearer <口令>`，Host 必须与监听地址一致。省略口令后本机进程可读取连接信息，不能切换或测速。支持 GET `/version`、`/connections`、`/traffic`（逐行 JSON）、`/proxies` 和 `/proxies/{组名}`。用 PUT `/proxies/{组名}` 提交 `{"name":"成员标签"}` 切换，用 GET `/proxies/{节点}/delay?url=...&timeout=5000` 测速。名称和 URL 应进行百分号编码。此接口不提供浏览器面板、WebSocket 或配置写入。
+
 HY2、TUIC 和 Trojan 可以在 TLS 中用 `certificate_public_key_sha256` 固定叶证书的公钥。值为一个 Base64 编码的 SHA-256 SPKI 摘要或最多 32 个摘要的数组，仍需通过证书链和主机名校验。Trojan 的 `transport` 支持 `{"type":"ws","path":"/relay"}` 和可选的 `headers.Host`。仅接受二进制 WebSocket 数据。
 
 自定义远端二进制规则集通过已认证的网关下载，要求 HTTPS 443、可信证书且无重定向。支持 SRS v1/v2 中域名、后缀、关键词、正则及目标 IP 范围的并集。格式错误或含未支持的条件时，刷新失败并保留当前规则。

@@ -1,4 +1,5 @@
 //! One public stack per adapter and one shared private path. WireGuard retries must not stall HY2.
+pub(crate) mod clash;
 mod dispatch;
 pub(crate) mod local;
 pub(crate) mod sync;
@@ -165,7 +166,7 @@ async fn relay(
 ) -> io::Result<()> {
     let (tx, rx) = mpsc::channel(32);
     let (back, mut replies) = mpsc::channel(32);
-    let worker = exit.udp_from(Some(src.ip()), dst, rx, back, &meter);
+    let worker = exit.udp_from(Some(src), dst, rx, back, &meter);
     tokio::pin!(worker);
     loop {
         tokio::select! {
@@ -240,7 +241,7 @@ async fn forward(
                 if tasks.len()<1024&&public(dst.ip()){
                     let exit=exit.clone();
                     let meter=flows::Meter::start(src,dst,"TCP",exit.protocol);
-                    tasks.spawn(async move{exit.tcp_from(Some(src.ip()),io,dst,&meter).await});
+                    tasks.spawn(async move{exit.tcp_from(Some(src),io,dst,&meter).await});
                 }
             }
             Some((data,src,dst))=udp_rx.next()=>{
@@ -267,12 +268,18 @@ pub async fn preview(
     network: &str,
 ) -> io::Result<String> {
     let exit = Exit::open(p, routes::Split::new(false, vec![])?, "profile").await?;
+    if exit.plan.needs_process {
+        return Err(invalid(
+            "process_name requires a live socket. Use vpn connect to test this profile",
+        ));
+    }
     let mut target = policy::Target {
         name: domain,
         addr: dst,
         network,
         query: "",
         inbound: "",
+        process: "",
         source: None,
         protocol: "",
     };
@@ -349,11 +356,18 @@ async fn run_public(
     name: &str,
 ) -> io::Result<String> {
     let listeners = local::bind(&p.plan.listeners).await?;
-    tokio::select! {
-        r=local::run(listeners,exit.clone())=>r,
-        r=run_stack(dir,p,opts,exit,devices,name)=>r,
-        _=exit.test_groups()=>unreachable!(),
-    }
+    let controller = clash::bind(&p.plan).await?;
+    let journal = flows::CURRENT.try_with(Clone::clone).unwrap_or_default();
+    flows::CURRENT
+        .scope(journal.clone(), async {
+            tokio::select! {
+                r=clash::run(controller,exit.clone(),journal)=>r,
+                r=local::run(listeners,exit.clone())=>r,
+                r=run_stack(dir,p,opts,exit,devices,name)=>r,
+                _=exit.test_groups()=>unreachable!(),
+            }
+        })
+        .await
 }
 
 async fn run_stack(

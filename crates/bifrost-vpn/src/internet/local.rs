@@ -43,8 +43,10 @@ impl Listener {
     }
 }
 struct Inbound {
+    journal: flows::Journal,
     exit: Arc<Exit>,
     listener: Listener,
+    process: String,
 }
 pub(crate) fn parse(v: &Value) -> io::Result<(Vec<Listener>, Value)> {
     let mut tun = vec![];
@@ -121,7 +123,9 @@ pub(super) async fn run(sockets: Bound, exit: Arc<Exit>) -> io::Result<String> {
             sock,
             Arc::new(Inbound {
                 exit: exit.clone(),
+                journal: flows::CURRENT.try_with(Clone::clone).unwrap_or_default(),
                 listener,
+                process: String::new(),
             }),
         ))
     }
@@ -146,6 +150,19 @@ async fn accept(sock: TcpListener, exit: Arc<Inbound>) -> io::Result<String> {
 async fn session(stream: TcpStream, src: SocketAddr, exit: Arc<Inbound>) -> io::Result<()> {
     let mut first = [0u8];
     timeout(Duration::from_secs(10), stream.peek(&mut first)).await??;
+    let exit = if exit.exit.plan.needs_process {
+        let process =
+            bifrost_proxy::utils::process_info::flow_process(src, stream.local_addr()?, false)
+                .await?;
+        Arc::new(Inbound {
+            exit: exit.exit.clone(),
+            journal: exit.journal.clone(),
+            listener: exit.listener.clone(),
+            process,
+        })
+    } else {
+        exit
+    };
     match (exit.listener.kind, first[0]) {
         (Kind::Socks | Kind::Mixed, 5) => socks::serve(stream, src, exit).await,
         (Kind::Http | Kind::Mixed, b'A'..=b'Z') => http::serve(stream, src, exit).await,
@@ -195,6 +212,7 @@ impl Destination {
             network,
             query: "",
             inbound: ctx.listener.tag.as_deref().unwrap_or_default(),
+            process: &ctx.process,
             protocol,
         };
         let decision = exit.evaluate(&mut t, exit.mode != "smart").await?;
@@ -213,7 +231,7 @@ impl Destination {
         {
             return Err(invalid("Local proxy loop"));
         }
-        let meter = flows::Meter::start(
+        let meter = ctx.journal.begin(
             src,
             t.addr,
             if network == "tcp" { "TCP" } else { "UDP" },

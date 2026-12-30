@@ -46,6 +46,9 @@ async fn explicit_import_and_cleanup() {
         json!({"listen_port":0}),
         json!({"listen_port":65536}),
         json!({"users":[{"username":"missing"}]}),
+        json!({"tag":""}),
+        json!({"users":[{"username":"a","password":"a"},{"username":"a","password":"b"}]}),
+        json!({"users":[{"username":"a:b","password":"a"}]}),
         json!({"type":"ss"}),
     ] {
         let mut other = l.clone();
@@ -57,6 +60,8 @@ async fn explicit_import_and_cleanup() {
     }
     assert!(parse(&json!([l, l])).is_err());
     let mut c = json!({"outbounds":[{"type":"direct","tag":"local"}],"inbounds":[l]});
+    let owner = std::env::current_exe().unwrap();
+    c["route"] = json!({"rules":[{"type":"logical","mode":"or","rules":[{"process_name":owner.file_name().unwrap().to_str().unwrap()}],"action":"reject"}]});
     let mut p = profile::parse(c.to_string().as_bytes()).unwrap();
     assert!(bind(&p.plan.listeners).await.is_err());
     drop(a);
@@ -82,6 +87,14 @@ async fn explicit_import_and_cleanup() {
         }
         let status = control::request(dir, Command::Status).await.unwrap();
         assert!(status.contains("loopback"));
+        let target = TcpListener::bind(LOOP).await.unwrap();
+        let dest = target.local_addr().unwrap();
+        let reply = request(
+            ("127.0.0.1".parse::<std::net::IpAddr>().unwrap(), port).into(),
+            &format!("CONNECT {dest} HTTP/1.1\r\nHost: {dest}\r\n\r\n"),
+        )
+        .await;
+        assert!(reply.contains("502"));
         control::request(dir, Command::Disconnect).await.unwrap()
     };
     let (r, _) = timeout(Duration::from_secs(4), async {
@@ -281,4 +294,61 @@ async fn listener_tags_users_and_address_families() {
         assert!(request(addr, &req).await.starts_with("HTTP/1.1 502"));
     }
     task.abort();
+}
+
+#[tokio::test]
+async fn local_domain_routing_preserves_the_proxy_destination_and_rejects_self_loops() {
+    let proxy = TcpListener::bind(LOOP).await.unwrap();
+    let src = proxy.local_addr().unwrap();
+    let cfg = json!({
+        "inbounds":[{"type":"http","listen":"127.0.0.1","listen_port":12345}],
+        "outbounds":[{"type":"shadowsocks","tag":"gw","server":"127.0.0.1","server_port":src.port(),"method":"aes-256-gcm","password":"local-fixture"},{"type":"direct","tag":"direct"}],
+        "dns":{"servers":[{"type":"hosts","tag":"test","predefined":{"origin.test":["192.0.2.57","2001:db8::1"]}}]},
+        "route":{"rules":[{"domain":"proxy.test","outbound":"gw"}],"final":"direct"}
+    });
+    let mut p = profile::parse(cfg.to_string().as_bytes()).unwrap();
+    let exit = Exit::open(
+        &mut p,
+        routes::Split::new(false, vec![]).unwrap(),
+        "profile",
+    )
+    .await
+    .unwrap();
+    let ctx = Inbound {
+        exit: Arc::new(exit),
+        listener: p.plan.listeners[0].clone(),
+        journal: Default::default(),
+        process: String::new(),
+    };
+    let domain = Destination {
+        host: "origin.test".into(),
+        port: 443,
+    };
+    let (addr, path, _) = domain.route(&ctx, src, "tcp", "http").await.unwrap();
+    assert_eq!(addr, "192.0.2.57:443".parse().unwrap());
+    assert!(path.path.is_empty());
+    assert_eq!(
+        ctx.exit
+            .route_lookup("origin.test", true, Some(0))
+            .await
+            .unwrap(),
+        "2001:db8::1".parse::<IpAddr>().unwrap()
+    );
+    let own = Destination {
+        host: "127.0.0.1".into(),
+        port: 12345,
+    };
+    assert!(own.connect(&ctx, src, "http").await.is_err());
+    let proxied = Destination {
+        host: "proxy.test".into(),
+        port: 443,
+    };
+    let upstream = proxied.connect(&ctx, src, "http").await.unwrap();
+    assert_eq!(upstream.route.path, [0]);
+    let _preflight = proxy.accept().await.unwrap();
+    let _flow = timeout(Duration::from_secs(2), proxy.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(NoAdapter.write(b"no device").await.is_err());
 }

@@ -252,6 +252,26 @@ mod tests {
             assert!(Geo::parse(&encode(b)).is_err());
         }
     }
+
+    #[test]
+    fn regex_and_invalid_block_limits() {
+        let mut raw = encode(b"\x01\x00\x04\x01\x04^abc\xff\x00");
+        raw[3] = 1;
+        let geo = Geo::parse(&raw).unwrap();
+        let ip = "192.0.2.1".parse().unwrap();
+        assert!(geo.matches("abc.test", ip));
+        assert!(!geo.matches("zabc.test", ip));
+        for b in [
+            &[0][..],
+            &[1, 1],
+            &[1, 0, 4, 129, 4],
+            &[1, 0, 4, 1, 1, b'['],
+            &[1, 0, 6, 0],
+            &[1, 0, 2, 1],
+        ] {
+            assert!(Geo::parse(&encode(b)).is_err());
+        }
+    }
     #[test]
     fn overlap_does_not_hide_wider_ranges() {
         let mut b = vec![2];

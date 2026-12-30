@@ -349,6 +349,11 @@ def run(child, root):
                 echo(targets[0], True, direct=True)
                 echo(targets[0], False, direct=True)
         print("PASS explicit direct and empty outbound profiles, TCP and UDP")
+        for exe, direct in [(Path(sys.executable).resolve().name, False), ("other-process", True)]:
+            with active(a, rules=[dict(process_name=exe, outbound="gate")]):
+                for datagram in (False, True):
+                    echo(targets[0], datagram, direct=direct)
+        print("PASS TUN process_name TCP and UDP owner hit via gateway and miss via WAN")
         route_cases()
         dns_cases()
         with active(a, b):

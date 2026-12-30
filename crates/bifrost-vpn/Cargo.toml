@@ -11,6 +11,8 @@ h3 = "0.0.8"
 h3-quinn = "0.0.10"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 base64 = "0.22"
+url.workspace = true
+percent-encoding = "2"
 boringtun = { version = "0.7.1", default-features = false }
 clap.workspace = true
 etherparse = "0.16"

@@ -35,6 +35,7 @@ async fn routes_switch_without_reinstalling_adapter() {
         addr: "127.0.0.1:8080".parse().unwrap(),
         query: "",
         inbound: "",
+        process: "",
         source: None,
         protocol: "",
     };
@@ -163,4 +164,74 @@ async fn subscription_references_are_bound_to_their_own_outbounds() {
     }
     cfg["http_clients"] = json!([]);
     assert!(parse(cfg).is_err());
+}
+
+#[tokio::test]
+async fn live_gateway_updates_keep_the_original_address_and_interface() {
+    let old = parse(config()).unwrap();
+    let mut cfg = config();
+    cfg["outbounds"][0]["server_port"] = json!(4040);
+    let trial = parse(cfg.clone()).unwrap();
+    let pinned = &trial.plan.paths;
+    pinned.pin(&old.plan.paths, 42).unwrap();
+    let servers = pinned.servers.get().unwrap();
+    assert_eq!(servers[0], Some(("127.0.0.1:4040".parse().unwrap(), 42)));
+    assert_eq!(servers[1], Some(("127.0.0.1:3030".parse().unwrap(), 42)));
+    assert!(servers[2..].iter().all(Option::is_none));
+    assert!(pinned.pin(&old.plan.paths, 19).is_err());
+
+    old.plan.paths.prepare().await.unwrap();
+    let prepared = parse(cfg.clone()).unwrap();
+    prepared.plan.paths.pin(&old.plan.paths, 42).unwrap();
+    let (dst, index) = prepared.plan.paths.servers.get().unwrap()[0].unwrap();
+    assert_eq!(dst.port(), 4040);
+    assert_eq!(index, routes::uplink(dst).unwrap());
+    cfg["outbounds"][0]["server"] = json!("192.0.2.99");
+    assert!(parse(cfg)
+        .unwrap()
+        .plan
+        .paths
+        .pin(&old.plan.paths, 42)
+        .is_err());
+    let direct = parse(json!({"outbounds":[{"type":"direct","tag":"A"}]})).unwrap();
+    let fresh = parse(config()).unwrap();
+    assert!(fresh.plan.paths.pin(&direct.plan.paths, 42).is_err());
+    assert!(fresh.plan.paths.servers.get().is_none());
+    let mut invalid = Route::default();
+    invalid.path.push(3);
+    assert!(pinned.client(&invalid).await.is_err());
+    assert!(pinned.route(usize::MAX).is_err());
+}
+
+#[tokio::test]
+async fn preview_distinguishes_live_process_rules_and_selected_gateway_paths() {
+    let dst = "192.0.2.1:80".parse().unwrap();
+    let mut direct = parse(json!({"outbounds":[{"type":"direct","tag":"one"}]})).unwrap();
+    let out = internet::preview(&mut direct, dst, "test.invalid", "tcp")
+        .await
+        .unwrap();
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["route"], "Direct");
+    let mut live=parse(json!({"outbounds":[{"type":"direct","tag":"one"}],"route":{"rules":[{"process_name":"curl","action":"reject"}]}})).unwrap();
+    let err = internet::preview(&mut live, dst, "test.invalid", "tcp")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("process_name"));
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut cfg = config();
+    for i in 0..2 {
+        cfg["outbounds"][i]["server_port"] = json!(socket.local_addr().unwrap().port());
+    }
+    for (domain, expected) in [
+        ("test.invalid", json!(["A", "B"])),
+        ("deny.test", json!([])),
+    ] {
+        let mut p = parse(cfg.clone()).unwrap();
+        let out = internet::preview(&mut p, dst, domain, "tcp").await.unwrap();
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["path"], expected);
+        if domain == "deny.test" {
+            assert_eq!(v["route"], "Reject");
+        }
+    }
 }
