@@ -954,6 +954,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "ipnet",
+ "libc",
  "netstack-smoltcp",
  "percent-encoding",
  "quinn",
