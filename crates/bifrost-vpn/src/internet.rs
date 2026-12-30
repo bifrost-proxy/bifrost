@@ -3,7 +3,7 @@ mod dispatch;
 pub(crate) mod sync;
 use super::*;
 use bifrost_proxy::vpn_egress::Client;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{stream, SinkExt, StreamExt, TryStreamExt};
 use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr},
@@ -190,30 +190,51 @@ async fn forward(
     let (stack, runner, udp, tcp) = netstack_smoltcp::StackBuilder::default()
         .enable_tcp(true)
         .enable_udp(true)
+        // The stack terminates TCP on the local adapter. Its send and receive
+        // windows are each allocated twice (socket and application ring).
+        // Keep the local leg bounded independently of the remote transport.
+        .tcp_recv_buffer_size(64 * 1024)
+        .tcp_send_buffer_size(64 * 1024)
         .mtu(mtu as usize)
         .build()?;
-    let (mut feed, mut frames) = stack.split();
+    let (mut feed, frames) = stack.split();
     let mut runner = runner.unwrap();
     let mut tcp = tcp.unwrap();
-    let (mut udp_rx, mut udp_tx) = udp.unwrap().split();
+    let (mut udp_rx, udp_tx) = udp.unwrap().split();
     let (out, mut incoming) = mpsc::channel(256);
     let mut tasks = JoinSet::new();
     let mut flows = HashMap::<(SocketAddr, SocketAddr), mpsc::Sender<Vec<u8>>>::new();
-    let mut frame = vec![0; 65536];
+    // Never await a channel write inside the dispatch branches. The same
+    // task drives the consumers that free its capacity. Keep each pump pinned
+    // so other ready branches cannot cancel an in-flight frame.
+    let ingress = async {
+        let mut frame = vec![0; 65536];
+        loop {
+            let n = dev.read(&mut frame).await?;
+            let packet = &frame[..n];
+            if packet.is_empty() {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            if packet[0] >> 4 == 4 && packet.get(16..19) == Some(&[10, 77, 0]) {
+                let _ = private.try_send(packet.to_vec());
+            } else if matches!(packet[0] >> 4, 4 | 6) {
+                feed.send(packet.to_vec()).await?;
+            }
+            tokio::task::consume_budget().await;
+        }
+    };
+    let egress = frames.try_for_each(|packet| async move { dev.write(&packet).await });
+    let replies = stream::poll_fn(|cx| incoming.poll_recv(cx))
+        .map(Ok)
+        .forward(udp_tx);
+    tokio::pin!(ingress, egress, replies);
     let mut clean = tokio::time::interval(Duration::from_secs(5));
     loop {
         tokio::select! {
             r=&mut runner=>return r,
-            n=dev.read(&mut frame)=>{
-                let b=&frame[..n?];
-                if b.is_empty(){return Err(io::ErrorKind::UnexpectedEof.into())}
-                if b[0]>>4==4 && b.get(16..19)==Some(&[10,77,0]){
-                    let _=private.try_send(b.to_vec());
-                }else if matches!(b[0]>>4,4|6){
-                    feed.send(b.to_vec()).await?;
-                }
-            }
-            Some(packet)=frames.next()=>dev.write(&packet?).await?,
+            r=&mut ingress=>return r,
+            r=&mut egress=>return r,
+            r=&mut replies=>return r,
             Some((io,src,dst))=tcp.next()=>{
                 if tasks.len()<1024&&public(dst.ip()){
                     let exit=exit.clone();
@@ -233,7 +254,6 @@ async fn forward(
                 }
                 let _=flows[&key].try_send(data);
             }
-            Some(reply)=incoming.recv()=>udp_tx.send(reply).await?,
             _=clean.tick()=>flows.retain(|_,tx| !tx.is_closed()),
             Some(_)=tasks.join_next()=>{}
         }

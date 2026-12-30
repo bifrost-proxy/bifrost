@@ -24,8 +24,12 @@ The data plane checks the authenticated account's assigned source, retains
 one registered generation per IPv4 address, uses bounded queues and at most
 4096 associations (256 per initiating account), checks account revocation
 before enqueue and delivery, drops queued data after generation replacement, and never queues a private frame inside BoringTun without an established session.
-TCP state expires after two hours idle (30 seconds after both FINs), UDP after
-60 seconds; RST removes the flow. Forwarded packet TTL and IPv4 checksum are
+Established TCP entries expire after two hours idle. Unanswered SYNs and
+entries with FINs in both directions expire after 30 seconds. At capacity,
+the gateway can reuse the least recently active entry with both FINs after
+successfully queuing an authorized replacement. At the initiating account's
+limit, only that account's closed entries qualify. Half-closed and unanswered
+connections retain their slots. UDP expires after 60 seconds. RST removes the flow. Forwarded packet TTL and IPv4 checksum are
 updated. This is an access-control tuple tracker, not a full TCP firewall.
 The existing proxy/sniff/MITM/traffic recording pipeline is not used for these
 packets; the existing authenticated byte counters still apply. WireGuard

@@ -1171,21 +1171,31 @@ impl Network {
         if existing_reverse && parsed.syn && !permitted {
             return reject();
         }
+        let mut retire = None;
         if !existing_forward && !existing_reverse {
             state.flows.retain(|key, flow| {
                 flow.policy_revision == policy.revision
                     && flow.live(*key, now)
                     && self.valid_ha(&flow.ha)
             });
-            if state.flows.len() >= MAX_FLOWS
-                || state
+            let peer_full = state
+                .flows
+                .values()
+                .filter(|flow| flow.from == from_generation)
+                .count()
+                >= MAX_FLOWS_PER_PEER;
+            if peer_full || state.flows.len() >= MAX_FLOWS {
+                // Keep both-FIN entries for late ACKs when space permits. A
+                // full peer must free its own slot even at the global limit.
+                let Some((&key, _)) = state
                     .flows
-                    .values()
-                    .filter(|flow| flow.from == from_generation)
-                    .count()
-                    >= MAX_FLOWS_PER_PEER
-            {
-                return reject();
+                    .iter()
+                    .filter(|(_, f)| f.fin == 3 && (!peer_full || f.from == from_generation))
+                    .min_by_key(|(_, f)| f.last)
+                else {
+                    return reject();
+                };
+                retire = Some(key);
             }
         }
         if source.is_revoked() {
@@ -1252,6 +1262,10 @@ impl Network {
                     }
                 }
             } else {
+                // Only reclaim after the replacement passed policy and queued.
+                if let Some(old) = retire {
+                    state.flows.remove(&old);
+                }
                 state.flows.insert(
                     t,
                     Flow {

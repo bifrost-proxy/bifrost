@@ -57,6 +57,24 @@ Network shows an in-memory connection record with transport, destination, route,
 
 The journal holds up to 1,024 entries, prefers live flows and drops excess observations under load. A single reader receives cumulative totals while a flow is live and consumes its final snapshot on close. Core applies only positive deltas within the collector lifetime. Restarting Core during a live flow can count its previous bytes again. This is best-effort observability, unsuitable for billing.
 
+## Flow control under load
+
+Adapter reads, adapter writes and UDP reply delivery progress independently in the
+same forwarding task. Each operation stays pinned when another branch is ready.
+An awaited write inside a dispatch branch could block the consumer needed to
+free queue space. A full queue still applies backpressure to its own path.
+The forwarding task owns the pumps, so EOF or cancellation also stops pending I/O.
+
+The local TCP leg terminates at the userspace stack. Each direction uses a
+64 KiB socket buffer and a 64 KiB application ring (256 KiB total per socket).
+The remote transport negotiates its own window. The private WireGuard path
+forwards IP packets directly and does not allocate these buffers.
+
+Compare client and gateway counters using one isolated retention window per run.
+Observe aggregates the retained Network records. Once the oldest rows expire,
+subtracting snapshots no longer gives all bytes transferred since the first
+snapshot. See the [per-protocol load checks](../human_tests/vpn-load.md).
+
 ## Compatibility limits
 
 One Hysteria2, TUIC, Trojan or Shadowsocks gateway is supported with a restricted option set. Managed WireGuard expects one private peer, MTU 1280 and a configurable keepalive (default 25 seconds, zero disables it). Both managed system-interface and userspace exports use the native TUN when connected. Importing a profile does not create an adapter or grant access. General WireGuard default routes, selectors, VMess, VLESS, plugins, scripts and extensions are outside this implementation. DNS and binary rule sets support a subset of sing-box semantics. Do not assume arbitrary profiles are equivalent. Profile mode does not reproduce OS-level route exclusions.
