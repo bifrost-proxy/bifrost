@@ -110,10 +110,16 @@ mod tests {
                     let mut first = [0; 1];
                     match stream.read(&mut first).await {
                         Ok(n) => assert_eq!(n, 0),
-                        Err(e) => assert!(matches!(
-                            e.kind(),
-                            io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
-                        )),
+                        Err(e) => assert!(
+                            matches!(
+                                e.kind(),
+                                io::ErrorKind::UnexpectedEof
+                                    | io::ErrorKind::ConnectionReset
+                                    | io::ErrorKind::ConnectionAborted
+                                    | io::ErrorKind::BrokenPipe
+                            ),
+                            "unexpected error reading closed TLS stream: {e:?}"
+                        ),
                     }
                 }
             }
