@@ -22,6 +22,7 @@ import {
   sendDevtoolsCommand,
   type DevtoolsLiveMessage,
   type DebugNetworkEvent,
+  type DebugComputedStylesResult,
   type DebugPage,
   type DebugSession,
   type DevtoolsSnapshot,
@@ -59,6 +60,7 @@ export default function DevTools() {
   const [consoleEntries, setConsoleEntries] = useState<ConsoleUiEntry[]>([]);
   const [consoleRunning, setConsoleRunning] = useState(false);
   const [selectedNodeId, setSelectedNodeId] = useState<number | null>(null);
+  const [selectedNodeStyles, setSelectedNodeStyles] = useState<DebugComputedStylesResult | null>(null);
   const [elementInspecting, setElementInspecting] = useState(false);
   const [sessionWsReady, setSessionWsReady] = useState(false);
   const [expandedDomKeys, setExpandedDomKeys] = useState<Set<string>>(new Set());
@@ -393,6 +395,15 @@ export default function DevTools() {
     try {
       setSelectedNodeId(nodeId);
       await sendDevtoolsCommand(session.session_id, "dom.highlight", { node_id: nodeId });
+      void sendDevtoolsCommand(session.session_id, "dom.styles", { node_id: nodeId })
+        .then((res) => {
+          if (res?.ok && res.result && typeof res.result === "object") {
+            setSelectedNodeStyles(res.result as DebugComputedStylesResult);
+          }
+        })
+        .catch(() => {
+          setSelectedNodeStyles(null);
+        });
     } catch (error) {
       message.error(error instanceof Error ? error.message : t("devtools.highlightFailed"));
     }
@@ -778,7 +789,10 @@ export default function DevTools() {
               key: "elements",
               label: <TabLabel icon={<BranchesOutlined />} text={t("devtools.tab.elements")} />,
               children: (
-                <section data-testid="devtools-elements-panel" style={panelStyle}>
+                <section
+                  data-testid="devtools-elements-panel"
+                  style={selectedNodeStyles ? { ...panelStyle, display: "grid", gridTemplateColumns: "minmax(0, 1fr) 280px", gap: 12 } : panelStyle}
+                >
                   <DomTree
                     node={snapshot?.dom_tree ?? null}
                     html={snapshot?.dom_snapshot ?? ""}
@@ -798,6 +812,52 @@ export default function DevTools() {
                       });
                     }}
                   />
+                  {selectedNodeStyles ? (
+                    <aside
+                      data-testid="devtools-elements-styles-pane"
+                      style={{
+                        borderLeft: "1px solid var(--ant-color-border-secondary, rgba(128,128,128,0.2))",
+                        paddingLeft: 12,
+                        overflow: "auto",
+                        fontSize: 12,
+                      }}
+                    >
+                      <Typography.Text strong>{t("devtools.elements.computedStyles")}</Typography.Text>
+                      {selectedNodeStyles.rect ? (
+                        <div style={{ margin: "6px 0", opacity: 0.85 }}>
+                          {selectedNodeStyles.tag || "element"} · {selectedNodeStyles.rect.width} × {selectedNodeStyles.rect.height}
+                        </div>
+                      ) : null}
+                      {selectedNodeStyles.occluded_by ? (
+                        <Alert
+                          type="warning"
+                          showIcon
+                          style={{ marginBottom: 8 }}
+                          message={t("devtools.elements.occludedBy", { selector: selectedNodeStyles.occluded_by })}
+                        />
+                      ) : null}
+                      {selectedNodeStyles.box_model ? (
+                        <div style={{ marginBottom: 8, fontFamily: "monospace", fontSize: 11 }}>
+                          <div><strong>{t("devtools.elements.boxModel")}</strong></div>
+                          <div>margin: {selectedNodeStyles.box_model.margin || "0px"}</div>
+                          <div>border: {selectedNodeStyles.box_model.border || "0px"}</div>
+                          <div>padding: {selectedNodeStyles.box_model.padding || "0px"}</div>
+                          <div>
+                            scroll: {selectedNodeStyles.box_model.scroll_width ?? 0}×{selectedNodeStyles.box_model.scroll_height ?? 0}
+                            {" / "}client: {selectedNodeStyles.box_model.client_width ?? 0}×{selectedNodeStyles.box_model.client_height ?? 0}
+                          </div>
+                        </div>
+                      ) : null}
+                      <div style={{ fontFamily: "monospace", fontSize: 11 }}>
+                        {Object.entries(selectedNodeStyles.styles ?? {}).map(([k, v]) => (
+                          <div key={k} style={{ display: "flex", justifyContent: "space-between", gap: 8, padding: "2px 0" }}>
+                            <span style={{ opacity: 0.7 }}>{k}</span>
+                            <span style={{ wordBreak: "break-all", textAlign: "right" }}>{v}</span>
+                          </div>
+                        ))}
+                      </div>
+                    </aside>
+                  ) : null}
                 </section>
               ),
             },
@@ -812,6 +872,12 @@ export default function DevTools() {
                   <NetworkList
                     events={networkEvents}
                     searchQuery={panelSearch}
+                    onClear={() => {
+                      setSnapshot((prev) => (prev ? { ...prev, network: [] } : prev));
+                      setNetworkDetailEvent(null);
+                      setNetworkTrafficId(null);
+                      setNetworkRecord(null);
+                    }}
                     onOpenTraffic={(event) => {
                       void openNetworkTrafficRecord(event).catch((error) => {
                         message.warning(

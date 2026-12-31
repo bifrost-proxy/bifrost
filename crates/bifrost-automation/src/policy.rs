@@ -47,7 +47,8 @@ pub fn computer_action_tier(op: &str) -> ActionTier {
 pub fn browser_action_tier(op: &str) -> ActionTier {
     match op {
         "status" | "tabs" | "state" | "screenshot" | "console" | "extract_content" | "profiles"
-        | "history" | "print_pdf" | "wait_for_response" => ActionTier::Observe,
+        | "history" | "print_pdf" | "wait_for_response" | "network" | "network_detail"
+        | "inspect_style" | "diagnose" | "perf" => ActionTier::Observe,
         _ => ActionTier::Control,
     }
 }

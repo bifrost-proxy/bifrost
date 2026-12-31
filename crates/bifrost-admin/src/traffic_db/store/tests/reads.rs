@@ -314,3 +314,123 @@ fn test_get_by_ids_keeps_request_content_type_and_rule_summary() {
 
     cleanup_test_dir(&dir);
 }
+
+#[test]
+fn test_find_devtools_traffic_candidates_matches_window_and_skips_replays() {
+    let dir = create_test_dir();
+    let store = TrafficDbStore::new(dir.clone(), 100, 0, None).unwrap();
+
+    let mut rec1 = TrafficRecord::new(
+        "cand-1".to_string(),
+        "POST".to_string(),
+        "https://api.other.test/items".to_string(),
+    );
+    rec1.timestamp = 10_000;
+    rec1.status = 500;
+    rec1.duration_ms = 45;
+    rec1.response_size = 128;
+    store.record(rec1);
+
+    let mut rec2 = TrafficRecord::new(
+        "cand-replay".to_string(),
+        "POST".to_string(),
+        "https://api.other.test/items".to_string(),
+    );
+    rec2.timestamp = 10_010;
+    rec2.status = 200;
+    rec2.is_replay = true;
+    store.record(rec2);
+
+    let mut rec3 = TrafficRecord::new(
+        "cand-old".to_string(),
+        "POST".to_string(),
+        "https://api.other.test/items".to_string(),
+    );
+    rec3.timestamp = 1_000;
+    rec3.status = 200;
+    store.record(rec3);
+
+    let found = store.find_devtools_traffic_candidates(
+        "https://api.other.test/items",
+        "post",
+        10_100,
+        5_000,
+        5,
+    );
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0]["traffic_id"], "cand-1");
+    assert_eq!(found[0]["status"], 500);
+    assert_eq!(found[0]["time_delta_ms"], 100);
+
+    // Empty inputs return empty
+    assert!(store
+        .find_devtools_traffic_candidates("", "GET", 10_000, 5_000, 5)
+        .is_empty());
+
+    // Reopen from SQLite and clear in-memory LRU to exercise the SQLite query path
+    drop(store);
+    let reopened = TrafficDbStore::new(dir.clone(), 100, 0, None).unwrap();
+    reopened.memory.write().rows.clear();
+    let from_db = reopened.find_devtools_traffic_candidates(
+        "https://api.other.test/items",
+        "POST",
+        10_100,
+        5_000,
+        5,
+    );
+    assert_eq!(from_db.len(), 1);
+    assert_eq!(from_db[0]["traffic_id"], "cand-1");
+
+    // Exercise in-memory LRU window branch (replay skip, window skip, method/url skip, and live hit)
+    {
+        let mut mem = reopened.memory.write();
+        let mut m_replay = TrafficRecord::new(
+            "mem-replay".to_string(),
+            "POST".to_string(),
+            "https://api.other.test/items".to_string(),
+        );
+        m_replay.timestamp = 10_050;
+        m_replay.is_replay = true;
+        mem.rows.put("mem-replay".to_string(), m_replay);
+
+        let mut m_old = TrafficRecord::new(
+            "mem-old".to_string(),
+            "POST".to_string(),
+            "https://api.other.test/items".to_string(),
+        );
+        m_old.timestamp = 100;
+        mem.rows.put("mem-old".to_string(), m_old);
+
+        let mut m_wrong = TrafficRecord::new(
+            "mem-wrong".to_string(),
+            "GET".to_string(),
+            "https://api.other.test/items".to_string(),
+        );
+        m_wrong.timestamp = 10_050;
+        mem.rows.put("mem-wrong".to_string(), m_wrong);
+
+        let mut m_ok = TrafficRecord::new(
+            "mem-ok".to_string(),
+            "POST".to_string(),
+            "https://api.other.test/items".to_string(),
+        );
+        m_ok.timestamp = 10_090;
+        m_ok.status = 201;
+        m_ok.duration_ms = 12;
+        m_ok.response_size = 64;
+        mem.rows.put("mem-ok".to_string(), m_ok);
+    }
+    let from_mem_and_db = reopened.find_devtools_traffic_candidates(
+        "https://api.other.test/items",
+        "POST",
+        10_100,
+        5_000,
+        5,
+    );
+    assert_eq!(from_mem_and_db.len(), 2);
+    assert_eq!(from_mem_and_db[0]["traffic_id"], "mem-ok");
+    assert_eq!(from_mem_and_db[0]["time_delta_ms"], 10);
+    assert_eq!(from_mem_and_db[1]["traffic_id"], "cand-1");
+
+    cleanup_test_dir(&dir);
+}

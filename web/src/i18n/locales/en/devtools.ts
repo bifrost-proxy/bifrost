@@ -108,6 +108,16 @@ const en = {
   "elements.moreNodes": "... {count} more nodes",
   "elements.textNode": "Text node",
   "elements.view": "view",
+  "elements.computedStyles": "Computed Styles",
+  "elements.boxModel": "Box Model",
+  "elements.occludedBy": "Occluded by {selector}",
+  "network.filterAll": "All",
+  "network.filterFetch": "Fetch/XHR",
+  "network.filterErrors": "Errors",
+  "network.clear": "Clear",
+  "network.copyCurl": "Copy cURL",
+  "console.filterAll": "All",
+  "console.clear": "Clear",
 };
 
 export default en;

@@ -57,9 +57,9 @@ use super::breakpoint::{
     response_breakpoint_can_buffer_body,
 };
 use super::devtools::{
-    attach_devtools_client_req_id, devtools_bridge_requested, is_devtools_client_req_id_header,
-    maybe_inject_devtools_bridge_html, take_devtools_client_req_id,
-    take_devtools_client_req_id_from_uri,
+    attach_devtools_client_req_id, devtools_bridge_applicable_for_request,
+    is_devtools_client_req_id_header, maybe_inject_devtools_bridge_html_with_nonce,
+    relax_csp_for_devtools, take_devtools_client_req_id, take_devtools_client_req_id_from_uri,
 };
 use super::handler::decode::{apply_decode_scripts_for_storage, DecodeForStorageResult};
 use super::handler::{
@@ -1014,6 +1014,7 @@ pub(crate) async fn handle_connect_with_process_state(
         && !is_secure_proxy
         && is_local_client
         && host.eq_ignore_ascii_case(ADMIN_VIRTUAL_HOST)
+        && port != 80
         && tls_config.ca_cert.is_some()
     {
         intercept = true;
@@ -1054,6 +1055,10 @@ pub(crate) async fn handle_connect_with_process_state(
                 port
             );
         }
+    }
+
+    if host.eq_ignore_ascii_case(ADMIN_VIRTUAL_HOST) && port == 80 {
+        intercept = false;
     }
 
     if intercept {
@@ -4223,7 +4228,8 @@ pub(crate) async fn handle_decoded_request(
     let force_body_processing_for_badge =
         inject_bifrost_badge && res_content_type_str.starts_with("text/html");
     let force_body_processing_for_devtools =
-        devtools_bridge_requested(&resolved_rules) && res_content_type_str.starts_with("text/html");
+        devtools_bridge_applicable_for_request(&resolved_rules, &final_req_headers)
+            && res_content_type_str.starts_with("text/html");
     let is_websocket = res_parts.status == hyper::StatusCode::SWITCHING_PROTOCOLS
         && res_parts
             .headers
@@ -5311,61 +5317,65 @@ pub(crate) async fn handle_decoded_request(
     );
     let final_body = injection_result.body;
 
-    let mut final_body = if devtools_bridge_requested(&resolved_rules)
-        && res_content_type
-            .to_ascii_lowercase()
-            .starts_with("text/html")
-    {
-        res_parts.headers.insert(
-            hyper::header::CACHE_CONTROL,
-            HeaderValue::from_static("no-store, no-cache, must-revalidate, max-age=0"),
-        );
-        res_parts
-            .headers
-            .insert(hyper::header::PRAGMA, HeaderValue::from_static("no-cache"));
-        let final_res_headers: Vec<(String, String)> = res_parts
-            .headers
-            .iter()
-            .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
-            .collect();
-        if let Some(content_encoding) = get_content_encoding(&final_res_headers) {
-            match crate::transform::try_decompress_body_with_limit(
-                final_body.as_ref(),
-                &content_encoding,
-                10 * 1024 * 1024,
-            ) {
-                Ok(decompressed) => {
-                    let injected_body = maybe_inject_devtools_bridge_html(
-                        Bytes::from(decompressed),
-                        &res_content_type,
-                        &resolved_rules,
-                        admin_state.as_deref(),
-                        &original_uri,
-                        req_id,
-                    );
-                    match compress_body(injected_body.as_ref(), &content_encoding) {
-                        Ok(compressed) => Bytes::from(compressed),
-                        Err(_) => {
-                            res_parts.headers.remove(hyper::header::CONTENT_ENCODING);
-                            injected_body
+    let mut final_body =
+        if devtools_bridge_applicable_for_request(&resolved_rules, &final_req_headers)
+            && res_content_type
+                .to_ascii_lowercase()
+                .starts_with("text/html")
+        {
+            res_parts.headers.insert(
+                hyper::header::CACHE_CONTROL,
+                HeaderValue::from_static("no-store, no-cache, must-revalidate, max-age=0"),
+            );
+            res_parts
+                .headers
+                .insert(hyper::header::PRAGMA, HeaderValue::from_static("no-cache"));
+            let csp_nonce = relax_csp_for_devtools(&mut res_parts.headers, &resolved_rules);
+            let final_res_headers: Vec<(String, String)> = res_parts
+                .headers
+                .iter()
+                .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
+                .collect();
+            if let Some(content_encoding) = get_content_encoding(&final_res_headers) {
+                match crate::transform::try_decompress_body_with_limit(
+                    final_body.as_ref(),
+                    &content_encoding,
+                    10 * 1024 * 1024,
+                ) {
+                    Ok(decompressed) => {
+                        let injected_body = maybe_inject_devtools_bridge_html_with_nonce(
+                            Bytes::from(decompressed),
+                            &res_content_type,
+                            &resolved_rules,
+                            admin_state.as_deref(),
+                            &original_uri,
+                            req_id,
+                            csp_nonce.as_deref(),
+                        );
+                        match compress_body(injected_body.as_ref(), &content_encoding) {
+                            Ok(compressed) => Bytes::from(compressed),
+                            Err(_) => {
+                                res_parts.headers.remove(hyper::header::CONTENT_ENCODING);
+                                injected_body
+                            }
                         }
                     }
+                    Err(_) => final_body,
                 }
-                Err(_) => final_body,
+            } else {
+                maybe_inject_devtools_bridge_html_with_nonce(
+                    final_body,
+                    &res_content_type,
+                    &resolved_rules,
+                    admin_state.as_deref(),
+                    &original_uri,
+                    req_id,
+                    csp_nonce.as_deref(),
+                )
             }
         } else {
-            maybe_inject_devtools_bridge_html(
-                final_body,
-                &res_content_type,
-                &resolved_rules,
-                admin_state.as_deref(),
-                &original_uri,
-                req_id,
-            )
-        }
-    } else {
-        final_body
-    };
+            final_body
+        };
 
     let res_script_results = if has_res_scripts {
         let mut res_script_status = res_parts.status.as_u16();

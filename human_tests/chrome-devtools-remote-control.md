@@ -846,3 +846,47 @@ source ~/.zshrc && e2e-tests/tests/test_devtools_page_bridge_api.sh
 - 2026-05-01：通过。根据 CI #829 macOS aarch64 shell shard 3 新失败补充 TC-CDP-41，验证点击动态标签资源 Network 行时，WebUI 会短暂等待 `client_req_id -> traffic id` 映射落库，不因 page bridge network 事件先到而概率性固定为 fallback 详情。执行命令：`source ~/.zshrc && bash e2e-tests/tests/test_devtools_page_bridge_api.sh`。输出：`DevTools custom bridge E2E passed: WS-only page bridge, lightweight WebUI session snapshot refresh, elements/network/storage/console, Traffic-style network table with inline detail, structured console object expansion/copy, UI search/layout, page switching, reload recovery, and Chrome frontend cleanup passed`。
 - 2026-05-06：通过。根据 CI `25391191157` macOS aarch64 shell shard 3 的 Console 对象展开一次性等待超时，补充并执行 TC-CDP-42。执行命令：`bash -n e2e-tests/tests/test_devtools_page_bridge_api.sh`；随后执行 `pnpm --dir web install --frozen-lockfile`、`pnpm --dir web run build`、`cargo build --release --bin bifrost` 和 `SKIP_BUILD=true bash e2e-tests/tests/test_devtools_page_bridge_api.sh`。输出：`DevTools custom bridge E2E passed: WS-only page bridge, lightweight WebUI session snapshot refresh, elements/network/storage/console, Traffic-style network table with inline detail, structured console object expansion/copy, UI search/layout, page switching, reload recovery, and Chrome frontend cleanup passed`。
 - 2026-05-06：通过。根据 CI `25393907946` macOS aarch64 shell shard 3 的 Network `TrafficDetail` 等待超时，复核并执行 TC-CDP-41 / TC-CDP-30。执行命令：`pnpm --dir web run build`、`bash -n e2e-tests/tests/test_devtools_page_bridge_api.sh`，并确认 `findTrafficForDevtoolsRequestWithRetry` 的等待窗口扩展到 40 次 * 250ms；脚本中两处 `devtools-network-detail -> traffic-detail` 和两处 fallback detail 等待提升到 15000ms，覆盖慢映射与最终 fallback 两条路径。
+
+
+---
+
+### TC-CDP-43 同源桥接、HTTP POST 降级与 CSP / ES Module / `<a>` 路由零副作用
+
+- **前置条件**：启动临时 Bifrost 代理并配置 `devtools://`，构造包含 `Content-Security-Policy: default-src 'self'; script-src 'nonce-test123'`、`<script type="module" src="/esm.mjs">`、动态 `<a href="/dash">`（经 `setAttribute`）与 `XMLHttpRequest.DONE` 校验的测试页。
+- **操作步骤**：
+  1. 通过代理加载测试页，检查响应 CSP 与注入 `<script id="__bifrost_devtools_bridge__">` 属性。
+  2. 检查页面内 `XMLHttpRequest.DONE === 4`、动态 `<a>` 的 `href` 不含 `__bifrost_client_req_id`、ES Module 仅执行一次。
+  3. 检查 bridge 连接为同源 `location.host` 或在 WS 不可用时通过 `POST /_bifrost/api/devtools/bridge/:page_id/poll` 正常工作。
+- **预期结果**：页面脚本与路由零报错，bridge 成功上线并可执行 `dom.styles` 与 `diagnose`。
+
+### TC-CDP-44 未捕获 JS 异常、失败 `fetch` 与跨域重复请求不覆盖
+
+- **操作步骤**：
+  1. 在被代理页面触发一次未捕获异常、一次 `Promise.reject(new Error('async boom'))`、一次 `fetch` 网络失败以及两次同 URL 跨域 `POST`（一次 500、一次 200）。
+  2. 执行 `bifrost devtools diagnose --fresh --format json` 与 `bifrost devtools console list --level error --format json`。
+- **预期结果**：Console 含 `source: "exception"` 与 `unhandledrejection` 及真实 `stack`；刷新后日志不重复；Network 保留两次独立跨域请求记录且保留失败 `fetch` 的 `error_text`。
+
+### TC-CDP-45 全控 CDP 语义与无假数据真实计算样式
+
+- **操作步骤**：
+  1. 配置 `devtools://` 规则并上线页面，验证页面具备完整全控能力（不因历史只读配置将已加载页面焊死）。
+  2. 调用 `POST /_bifrost/api/devtools/pages/:id/commands` 执行 `runtime.evaluate`、`storage.set`、`storage.delete` 与 `dom.styles`。
+  3. 使用不带 `Origin` 头的本机 CDP 客户端连接 `/_bifrost/api/devtools/cdp/browser` 与 `/_bifrost/api/devtools/cdp/:page_id` 并调用 `CSS.getComputedStyleForNode`。
+- **预期结果**：`runtime.evaluate` 与存储读写全控放行并记录审计；`dom.styles` 与 CDP 计算样式返回真实页面样式（断连时返回错误而不是 `width: 0px` 假数据）；无 `Origin` 本机 CDP 客户端连接成功。
+
+### TC-CDP-46 跨域 Traffic 候选关联置信度与 WebUI 面板补强
+
+- **操作步骤**：
+  1. 对跨域请求执行 `bifrost devtools network get <id> --with-traffic --format json` 与 `GET /_bifrost/api/devtools/network/traffic-candidates`。
+  2. 在 WebUI DevTools 中点击 Elements 节点查看右侧 Computed Styles / Box Model 侧栏，验证 Network 类型/异常筛选、清空与复制 cURL、Console 级别筛选与清空。
+- **预期结果**：精确关联返回 `match_confidence: "exact"`，跨域候选返回 `match_confidence: "candidate"`；WebUI 样式侧栏与过滤/清空正常工作。
+
+### TC-CDP-47 可控 Chrome / Edge 反幻觉 DevTools 切片验证（`bifrost browser` & `automation_repl`）
+
+- **操作步骤**：
+  1. 对本机 Chrome 标签页依次执行 `browser.diagnose()`、`browser.network()`、`browser.networkDetail()`、`browser.console()`、`browser.inspectStyle()`、`browser.perf()`、`browser.emulate({ network: 'slow_3g', cpu_throttle: 2 })` 与 `browser.emulate({ reset: true })`。
+- **预期结果**：所有观测输出携带 `capture_window`，不可读 body 显式返回 `body_available: false` 与原因，未观测 Web Vitals 返回 `null`，`emulate` 每次回显 `active_emulation` 并在 `reset` 后清空。
+
+### 执行记录（TC-CDP-43 ~ TC-CDP-47）
+
+- 2026-12-31：通过。在本地 UTM macOS ARM64 虚拟机 (`utm-macos`, `192.168.64.4`) 内运行真实 `bifrost` 代理与真实 Google Chrome，结合宿主机双源 HTTP fixture（主源严格 CSP nonce + ES Module + 片段 HTML + SPA `history.pushState` + 遮挡按钮，跨域源两次同 URL POST 500/200），逐条真实执行 TC-CDP-43 ~ TC-CDP-47：验证 WebSocket 桥接上线与 WebSocket 被阻断时的 HTTP POST `/poll` 降级链路、严格 CSP nonce 复用、ES Module 单例、`<a>` `setAttribute` 与 `XMLHttpRequest.DONE`/`instanceof`、未捕获异常与 `unhandledrejection` 堆栈及刷新零重复、失败 `fetch` 与跨域两次 POST 的 `exact`/`candidate` Traffic 关联、真实 `dom.styles` 计算样式/盒模型/遮挡检测、无 `Origin` 本机 CDP `/api/devtools/cdp/browser` 与 `CSS.getComputedStyleForNode`、全控 CDP 能力放行（无只读锁死边界），以及 Phase 3 `automation_repl` 与 `bifrost browser` 的 `diagnose`/`network`/`networkDetail`/`console`/`inspectStyle`/`perf`/`emulate` 和 `devtools.*`/`traffic.*` 桥接。执行过程中发现并修复 4 个真实运行时问题（`router.rs` `check_browser_write_guard` 误拦 `/api/devtools/bridge/` POST、`tunnel/mod.rs` 对 `bifrost.local:80` 误触发 TLS 拦截、`cdp_actions.rs` 遗漏 5 个新 DevTools 命令转发、`cdp_devtools.rs` 调用 `deepQuerySelector` 拼写错误），修复后全量回归 100% 通过。

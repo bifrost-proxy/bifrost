@@ -478,12 +478,12 @@ pub fn build_browser_remote_args(
             }
             ("status".into(), payload)
         }
-        B::Launch {
+        B::Navigation(BrowserNavigationAction::Launch {
             url,
             isolated_profile,
             profile_dir,
             profile_directory,
-        } => {
+        }) => {
             let mut body = json!({ "url": url });
             if *isolated_profile {
                 body["isolated_profile"] = json!(true);
@@ -497,20 +497,28 @@ pub fn build_browser_remote_args(
             ("launch".into(), body)
         }
         B::Tabs { claimed_only } => ("tabs".into(), json!({ "claimed_only": claimed_only })),
-        B::Profiles => ("profiles".into(), json!({})),
+        B::Navigation(BrowserNavigationAction::Profiles) => ("profiles".into(), json!({})),
         B::ClaimTab { tab_id } => ("claim_tab".into(), json!({ "tab_id": tab_id })),
         B::ReleaseTab { tab_id } => ("release_tab".into(), json!({ "tab_id": tab_id })),
-        B::FinalizeTabs => ("finalize_tabs".into(), json!({})),
-        B::OpenTab { url } => ("open_tab".into(), json!({ "url": url })),
+        B::Navigation(BrowserNavigationAction::FinalizeTabs) => ("finalize_tabs".into(), json!({})),
+        B::Navigation(BrowserNavigationAction::OpenTab { url }) => {
+            ("open_tab".into(), json!({ "url": url }))
+        }
         B::CloseTab { tab_id } => ("close_tab".into(), json!({ "tab_id": tab_id })),
-        B::ActivateTab { tab_id } => ("activate_tab".into(), json!({ "tab_id": tab_id })),
-        B::Navigate(a) => (
+        B::Navigation(BrowserNavigationAction::ActivateTab { tab_id }) => {
+            ("activate_tab".into(), json!({ "tab_id": tab_id }))
+        }
+        B::Navigation(BrowserNavigationAction::Navigate(a)) => (
             "navigate".into(),
             json!({ "url": a.url, "tab_id": a.tab_id, "wait_until": a.wait_until, "timeout_ms": a.timeout_ms }),
         ),
-        B::Back { tab_id } => ("back".into(), json!({ "tab_id": tab_id })),
-        B::Forward { tab_id } => ("forward".into(), json!({ "tab_id": tab_id })),
-        B::History(a) => (
+        B::Navigation(BrowserNavigationAction::Back { tab_id }) => {
+            ("back".into(), json!({ "tab_id": tab_id }))
+        }
+        B::Navigation(BrowserNavigationAction::Forward { tab_id }) => {
+            ("forward".into(), json!({ "tab_id": tab_id }))
+        }
+        B::Navigation(BrowserNavigationAction::History(a)) => (
             "history".into(),
             json!({
                 "scope": a.scope,
@@ -519,11 +527,11 @@ pub fn build_browser_remote_args(
                 "tab_id": a.tab_id,
             }),
         ),
-        B::Reload(a) => (
+        B::Navigation(BrowserNavigationAction::Reload(a)) => (
             "reload".into(),
             json!({ "ignore_cache": a.ignore_cache, "wait_until": a.wait_until, "tab_id": a.tab_id }),
         ),
-        B::SetViewport(a) => (
+        B::Navigation(BrowserNavigationAction::SetViewport(a)) => (
             "set_viewport".into(),
             json!({
                 "width": a.width, "height": a.height,
@@ -539,7 +547,7 @@ pub fn build_browser_remote_args(
                 "tab_id": a.tab_id,
             }),
         ),
-        B::State(a) => {
+        B::Interaction(BrowserInteractionAction::State(a)) => {
             let mut payload = json!({
                 "tab_id": a.tab_id, "disable_diff": a.disable_diff, "include_screenshot": a.include_screenshot,
                 "query": a.query, "max_depth": a.max_depth, "max_nodes": a.max_nodes,
@@ -562,11 +570,11 @@ pub fn build_browser_remote_args(
             }
             ("extract_content".into(), p)
         }
-        B::Downloads(a) => (
+        B::Interaction(BrowserInteractionAction::Downloads(a)) => (
             "downloads".into(),
             json!({ "download_dir": a.download_dir, "wait_ms": a.wait_ms, "tab_id": a.tab_id }),
         ),
-        B::Cookies(a) => (
+        B::Interaction(BrowserInteractionAction::Cookies(a)) => (
             "cookies".into(),
             json!({
                 "action": a.action, "name": a.name, "value": a.value,
@@ -590,7 +598,7 @@ pub fn build_browser_remote_args(
             }
             ("screenshot".into(), payload)
         }
-        B::Click(a) => {
+        B::Interaction(BrowserInteractionAction::Click(a)) => {
             let mut payload = json!({
                 "tab_id": a.tab_id, "element_index": a.element_index, "selector": a.selector,
                 "x": a.x, "y": a.y, "button": a.button, "click_count": a.click_count,
@@ -607,7 +615,7 @@ pub fn build_browser_remote_args(
             }
             ("click".into(), payload)
         }
-        B::TypeText(a) => {
+        B::Interaction(BrowserInteractionAction::TypeText(a)) => {
             let mut payload = json!({
                 "text": a.text,
                 "tab_id": a.tab_id,
@@ -631,7 +639,7 @@ pub fn build_browser_remote_args(
                 "value": a.value, "tab_id": a.tab_id, "force": a.force,
             }),
         ),
-        B::Hover(a) => {
+        B::Interaction(BrowserInteractionAction::Hover(a)) => {
             let mut payload = json!({
                 "element_index": a.element_index, "selector": a.selector,
                 "x": a.x, "y": a.y, "tab_id": a.tab_id, "force": a.force,
@@ -647,7 +655,7 @@ pub fn build_browser_remote_args(
             }
             ("hover".into(), payload)
         }
-        B::Drag(a) => {
+        B::Interaction(BrowserInteractionAction::Drag(a)) => {
             let mut payload = json!({
                 "from_element_index": a.from_element_index, "from_selector": a.from_selector,
                 "from_x": a.from_x, "from_y": a.from_y, "to_element_index": a.to_element_index,
@@ -672,22 +680,22 @@ pub fn build_browser_remote_args(
                 "label": a.label, "index": a.index, "tab_id": a.tab_id, "force": a.force,
             }),
         ),
-        B::UploadFile(a) => (
+        B::Interaction(BrowserInteractionAction::UploadFile(a)) => (
             "upload_file".into(),
             json!({ "element_index": a.element_index, "selector": a.selector, "files": a.files, "tab_id": a.tab_id }),
         ),
-        B::HandleDialog(a) => (
+        B::Interaction(BrowserInteractionAction::HandleDialog(a)) => (
             "handle_dialog".into(),
             json!({ "accept": a.accept.unwrap_or(!a.dismiss), "prompt_text": a.prompt_text, "tab_id": a.tab_id }),
         ),
-        B::WaitFor(a) => (
+        B::Interaction(BrowserInteractionAction::WaitFor(a)) => (
             "wait_for".into(),
             json!({
                 "selector": a.selector, "text": a.text, "network_idle": a.network_idle,
                 "timeout_ms": a.timeout_ms, "tab_id": a.tab_id,
             }),
         ),
-        B::WaitForResponse(a) => (
+        B::Interaction(BrowserInteractionAction::WaitForResponse(a)) => (
             "wait_for_response".into(),
             json!({
                 "url_pattern": a.url_pattern, "status": a.status,
@@ -695,20 +703,87 @@ pub fn build_browser_remote_args(
                 "tab_id": a.tab_id,
             }),
         ),
-        B::Console(a) => (
-            "console".into(),
-            json!({ "level": a.level, "clear": a.clear, "tab_id": a.tab_id }),
-        ),
-        B::PressKey {
+        B::Devtools(dt) => match dt {
+            BrowserDevtoolsAction::Console(a) => (
+                "console".into(),
+                json!({
+                    "level": a.level,
+                    "query": a.query,
+                    "since_ms": a.since_ms,
+                    "limit": a.limit,
+                    "cursor": a.cursor,
+                    "clear": a.clear,
+                    "tab_id": a.tab_id,
+                }),
+            ),
+            BrowserDevtoolsAction::Network(a) => (
+                "network".into(),
+                json!({
+                    "failed_only": a.failed_only,
+                    "status": a.status,
+                    "url_pattern": a.url_pattern,
+                    "resource_type": a.resource_type,
+                    "method": a.method,
+                    "limit": a.limit,
+                    "cursor": a.cursor,
+                    "clear": a.clear,
+                    "tab_id": a.tab_id,
+                }),
+            ),
+            BrowserDevtoolsAction::NetworkDetail(a) => (
+                "network_detail".into(),
+                json!({
+                    "request_id": a.request_id,
+                    "include_body": a.include_body,
+                    "max_bytes": a.max_bytes,
+                    "tab_id": a.tab_id,
+                }),
+            ),
+            BrowserDevtoolsAction::InspectStyle(a) => {
+                let mut payload = json!({
+                    "selector": a.selector,
+                    "element_index": a.element_index,
+                    "tab_id": a.tab_id,
+                });
+                if let Some(sid) = a.snapshot_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                    payload["snapshot_id"] = json!(sid);
+                }
+                if !a.properties.is_empty() {
+                    payload["properties"] = json!(a.properties);
+                }
+                ("inspect_style".into(), payload)
+            }
+            BrowserDevtoolsAction::Diagnose(a) => (
+                "diagnose".into(),
+                json!({ "limit": a.limit, "tab_id": a.tab_id }),
+            ),
+            BrowserDevtoolsAction::Perf(a) => (
+                "perf".into(),
+                json!({ "top_n": a.top_n, "tab_id": a.tab_id }),
+            ),
+            BrowserDevtoolsAction::Emulate(a) => (
+                "emulate".into(),
+                json!({
+                    "network": a.network,
+                    "cpu_throttle": a.cpu_throttle,
+                    "user_agent": a.user_agent,
+                    "media": a.media,
+                    "reduced_motion": a.reduced_motion,
+                    "reset": a.reset,
+                    "tab_id": a.tab_id,
+                }),
+            ),
+        },
+        B::Interaction(BrowserInteractionAction::PressKey {
             key,
             tab_id,
             element_index,
             selector,
-        } => (
+        }) => (
             "press_key".into(),
             json!({ "key": key, "tab_id": tab_id, "element_index": element_index, "selector": selector }),
         ),
-        B::Scroll(a) => {
+        B::Interaction(BrowserInteractionAction::Scroll(a)) => {
             let mut payload = json!({
                 "direction": a.direction, "amount": a.amount, "tab_id": a.tab_id,
                 "element_index": a.element_index, "selector": a.selector, "x": a.x, "y": a.y,
@@ -724,7 +799,7 @@ pub fn build_browser_remote_args(
             }
             ("scroll".into(), payload)
         }
-        B::Eval { expression, tab_id } => (
+        B::Interaction(BrowserInteractionAction::Eval { expression, tab_id }) => (
             "eval".into(),
             json!({ "expression": expression, "tab_id": tab_id }),
         ),

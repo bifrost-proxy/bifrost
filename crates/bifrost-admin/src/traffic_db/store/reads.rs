@@ -430,6 +430,112 @@ impl TrafficDbStore {
         .flatten()
     }
 
+    pub fn find_devtools_traffic_candidates(
+        &self,
+        url: &str,
+        method: &str,
+        at_ms: u64,
+        window_ms: u64,
+        limit: usize,
+    ) -> Vec<serde_json::Value> {
+        let url = url.trim();
+        let method = method.trim().to_ascii_uppercase();
+        if url.is_empty() || method.is_empty() {
+            return Vec::new();
+        }
+        let max_items = limit.clamp(1, 20);
+        let half_window = window_ms.clamp(500, 60_000);
+        let min_ts = at_ms.saturating_sub(half_window);
+        let max_ts = at_ms.saturating_add(half_window);
+
+        let mut seen = std::collections::HashSet::new();
+        let mut results: Vec<(u64, serde_json::Value)> = Vec::new();
+
+        {
+            let mem = self.memory.read();
+            for (id, rec) in mem.rows.iter().rev() {
+                if rec.is_replay {
+                    continue;
+                }
+                if rec.timestamp < min_ts || rec.timestamp > max_ts {
+                    continue;
+                }
+                if !rec.method.eq_ignore_ascii_case(&method) || rec.url != url {
+                    continue;
+                }
+                if seen.insert(id.clone()) {
+                    let delta = rec.timestamp.abs_diff(at_ms);
+                    results.push((
+                        delta,
+                        serde_json::json!({
+                            "traffic_id": id,
+                            "method": rec.method,
+                            "url": rec.url,
+                            "status": rec.status,
+                            "timestamp": rec.timestamp,
+                            "duration_ms": rec.duration_ms,
+                            "response_size": rec.response_size,
+                            "time_delta_ms": delta,
+                        }),
+                    ));
+                }
+            }
+        }
+
+        let conn = self.read_pool.acquire();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT id, method, url, status, timestamp, duration_ms, response_size \
+             FROM traffic_records \
+             WHERE url = ?1 AND UPPER(method) = ?2 AND timestamp >= ?3 AND timestamp <= ?4 AND (flags & 32) = 0 \
+             ORDER BY ABS(timestamp - ?5) ASC LIMIT ?6",
+        ) {
+            if let Ok(rows) = stmt.query_map(
+                rusqlite::params![
+                    url,
+                    method,
+                    min_ts as i64,
+                    max_ts as i64,
+                    at_ms as i64,
+                    max_items as i64
+                ],
+                |row| {
+                    let id: String = row.get(0)?;
+                    let m: String = row.get(1)?;
+                    let u: String = row.get(2)?;
+                    let status: u16 = row.get(3)?;
+                    let ts: i64 = row.get(4)?;
+                    let dur: i64 = row.get(5)?;
+                    let size: i64 = row.get(6)?;
+                    Ok((id, m, u, status, ts.max(0) as u64, dur.max(0) as u64, size.max(0) as u64))
+                },
+            ) {
+                for row in rows.flatten() {
+                    let (id, m, u, status, ts, dur, size) = row;
+                    if seen.insert(id.clone()) {
+                        let delta = ts.abs_diff(at_ms);
+                        results.push((
+                            delta,
+                            serde_json::json!({
+                                "traffic_id": id,
+                                "method": m,
+                                "url": u,
+                                "status": status,
+                                "timestamp": ts,
+                                "duration_ms": dur,
+                                "response_size": size,
+                                "time_delta_ms": delta,
+                            }),
+                        ));
+                    }
+                }
+            }
+        }
+
+        results.sort_by_key(|(delta, _)| *delta);
+        results.truncate(max_items);
+        results.into_iter().map(|(_, item)| item).collect()
+    }
+
     pub(super) fn get_by_id_from_db(&self, id: &str) -> Option<TrafficRecord> {
         let conn = self.read_pool.acquire();
         Self::get_by_id_from_conn(&conn, id)
