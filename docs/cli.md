@@ -897,6 +897,8 @@ bifrost update
 
 `update` 是 `upgrade` 的等价别名，两者接受相同参数并进入同一升级流程。升级默认无交互执行，会自动识别 Homebrew、npm、pnpm、官方安装脚本或手动二进制来源；Homebrew/npm/pnpm 会沿原包管理器升级，脚本与手动安装使用 Bifrost 固定版本 release 的原子替换路径。如果检测到当前有代理在运行，会在升级成功后停止并重新拉起代理，让运行中的服务切换到新二进制。Windows 手动安装路径下，CLI 会先 stage 新的 `bifrost.exe`，等待当前 upgrade 进程退出后再替换自身，并用新的 exe 启动 daemon。
 
+Linux systemd 托管安装可由管理员按 [部署说明](https://github.com/bifrost-proxy/bifrost/tree/main/scripts/systemd) 一次性启用。随后用服务账号运行 `/opt/bifrost/current/bifrost upgrade`，或点击 WebUI 状态栏版本号 → **立即更新**。仅支持官方最新稳定版。更新会短暂重启 Bifrost 服务，启动检查失败会尝试切回原版本。
+
 ### 同步（sync）
 
 ```bash

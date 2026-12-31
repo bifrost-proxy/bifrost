@@ -50,6 +50,10 @@ The top-level help intentionally stays short. Exact flag parsing is defined by e
 | `metrics`, `completions` | View real-time/historical metrics and generate shell completion scripts. |
 | `agent` | Manage local agent sessions and runner workflows (`bifrost agent --help`). |
 
+## Managed systemd upgrades
+
+After [one-time setup](https://github.com/bifrost-proxy/bifrost/tree/main/scripts/systemd), run `/opt/bifrost/current/bifrost upgrade` as the service user or click the version in the WebUI status bar and choose **Update now**. This installs the latest official stable version, briefly restarts Bifrost and attempts rollback if startup checks fail.
+
 ## Device management
 
 Run these commands on a running gateway. Put `--port PORT` before `device` to select a different admin port. In Policy Center, open Devices & Accounts, choose New account and include a private WireGuard identity. Check the server address before scanning or downloading the combined profile. Grant access under Private Network.
