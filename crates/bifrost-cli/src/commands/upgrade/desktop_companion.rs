@@ -217,11 +217,55 @@ pub(super) fn macos_bundle_blockers(
     blockers
 }
 
+#[cfg(any(test, target_os = "macos"))]
+pub(super) fn macos_independent_bundle_user(
+    app_path: &Path,
+    executable: Option<&Path>,
+    name: &std::ffi::OsStr,
+    cmd: &[std::ffi::OsString],
+) -> bool {
+    let Some(executable) = executable.filter(|exe| path_is_within(exe, app_path)) else {
+        return false;
+    };
+    let shell = app_path.join("Contents/MacOS/bifrost-desktop");
+    if paths_match_after_canonicalization(executable, &shell) {
+        return false;
+    }
+    // A stdio MCP session belongs to the agent host even when that host is a
+    // descendant of Desktop. If arguments cannot be read, do not grant another
+    // bundled process Desktop ownership merely because of its ancestry.
+    name == "Bifrost MCP" || cmd.is_empty() || cmd.iter().skip(1).any(|arg| arg == "mcp")
+}
+
 #[cfg(target_os = "macos")]
 fn current_macos_bundle_blockers(app_path: &Path, allow_shell_descendants: bool) -> Vec<u32> {
-    use sysinfo::{ProcessesToUpdate, System};
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
     let mut system = System::new();
-    system.refresh_processes(ProcessesToUpdate::All);
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        ProcessRefreshKind::new().with_exe(UpdateKind::OnlyIfNotSet),
+    );
+    // sysinfo 0.31's default refresh_processes does not request command-line
+    // arguments. Limit argv access to executable paths inside this bundle;
+    // ancestry still uses the full process snapshot. Never disclose argv.
+    let bundle_pids: Vec<_> = system
+        .processes()
+        .iter()
+        .filter_map(|(pid, process)| {
+            process
+                .exe()
+                .filter(|exe| path_is_within(exe, app_path))
+                .map(|_| *pid)
+        })
+        .collect();
+    if !bundle_pids.is_empty() {
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&bundle_pids),
+            ProcessRefreshKind::new()
+                .with_exe(UpdateKind::Always)
+                .with_cmd(UpdateKind::Always),
+        );
+    }
     let processes: Vec<_> = system
         .processes()
         .values()
@@ -229,11 +273,12 @@ fn current_macos_bundle_blockers(app_path: &Path, allow_shell_descendants: bool)
             pid: process.pid().as_u32(),
             parent: process.parent().map(|pid| pid.as_u32()),
             start_time: process.start_time(),
-            // A stdio MCP session lives at the request of its agent host,
-            // even when that host happens to be a descendant of Desktop.
-            // Inspect only the role; never disclose command-line arguments.
-            independent_mcp: process.name() == "Bifrost MCP"
-                || process.cmd().iter().skip(1).any(|arg| arg == "mcp"),
+            independent_mcp: macos_independent_bundle_user(
+                app_path,
+                process.exe(),
+                process.name(),
+                process.cmd(),
+            ),
             executable: process.exe().map(Path::to_path_buf),
         })
         .collect();

@@ -835,7 +835,7 @@
 
 操作步骤：
 
-1. 在独立 macOS 测试 VM / 隔离 GUI 会话运行 `cargo test -p bifrost-cli --test macos_upgrade_bundle_user -- --nocapture`。用例在临时 bundle 中启动真实 MCP，以另一 CLI 调用 `app upgrade --no-cli`，对同一 MCP 会话前后执行 ping。
+1. 在独立 macOS 测试 VM / 隔离 GUI 会话运行 `cargo test -p bifrost-cli --test macos_upgrade_bundle_user -- --nocapture`。用例在临时 bundle 中启动真实 MCP，以另一 CLI 调用 `app upgrade --no-cli`，对同一 MCP 会话前后执行 ping。 同时覆盖 MCP 由临时 Desktop shell 派生的场景，验证真实父 PID、可执行路径和 argv；同一 shell 的普通子进程不在阻塞 PID 列表，且拒绝发生在停机请求前。
 2. 使用 TC-DAU-18 的临时 app fixture，启动旧壳和非默认端口、禁用系统代理的测试 Core。另从独立父进程启动 bundle 中的 MCP。分别尝试普通 CLI upgrade 和 app upgrade；记录旧 Core 端口、PID、owner、proxy intent 及 Admin 健康状态。
 3. 关闭测试 MCP 后重试；确认正常升级。另在 fixture 的 shutdown 请求处理中模拟 Core 已结束、shell 还在，以及 shell 已结束但有迟到的 bundle 使用者两种异常。
 4. 对照日志确认后者恢复请求指向旧 bundle；前者不启动第二个壳，未恢复的 Core 必须报告 recovery not verified。检查原 data-dir、端口、owner 及代理意图，不能只检查 `open` 返回码。

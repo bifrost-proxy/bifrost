@@ -1139,3 +1139,45 @@ fn recovery_snapshot_requires_live_admin_identity_not_just_runtime_file() {
         "dead admin cannot be adopted"
     );
 }
+
+#[test]
+fn independent_bundle_role_uses_argv_and_fails_closed_when_unavailable() {
+    use std::ffi::{OsStr, OsString};
+    let app = PathBuf::from("/Applications/Bifrost.app");
+    let shell = app.join("Contents/MacOS/bifrost-desktop");
+    let cli = app.join("Contents/Resources/resources/bin/bifrost");
+    let name = OsStr::new("bifrost");
+    let args = |words: &[&str]| words.iter().map(OsString::from).collect::<Vec<_>>();
+    assert!(macos_independent_bundle_user(
+        &app,
+        Some(&cli),
+        name,
+        &args(&["bifrost", "mcp", "--mode", "repl"]),
+    ));
+    assert!(macos_independent_bundle_user(
+        &app,
+        Some(&cli),
+        OsStr::new("Bifrost MCP"),
+        &args(&["bifrost"]),
+    ));
+    assert!(macos_independent_bundle_user(&app, Some(&cli), name, &[]));
+    assert!(!macos_independent_bundle_user(
+        &app,
+        Some(&cli),
+        name,
+        &args(&["bifrost", "start", "--port", "19876"]),
+    ));
+    assert!(!macos_independent_bundle_user(
+        &app,
+        Some(&shell),
+        name,
+        &[]
+    ));
+    assert!(!macos_independent_bundle_user(
+        &app,
+        Some(Path::new("/opt/codex")),
+        name,
+        &args(&["codex", "mcp"]),
+    ));
+    assert!(!macos_independent_bundle_user(&app, None, name, &[]));
+}

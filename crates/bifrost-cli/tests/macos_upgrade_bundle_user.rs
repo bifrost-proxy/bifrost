@@ -91,3 +91,172 @@ async fn app_upgrade_refuses_external_bundle_mcp_without_terminating_it() {
     }
     mcp.kill().await.unwrap();
 }
+
+/// An agent host may itself descend from Desktop. Verify the real process
+/// collector sees its MCP command line and refuses BEFORE attempting to stop
+/// the shell, not merely after the shell has already disappeared.
+#[tokio::test]
+async fn app_upgrade_refuses_live_nested_mcp_before_shutdown() {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+
+    let temp = tempfile::tempdir().unwrap();
+    let app_dir = temp.path().join("Applications");
+    let bundle = app_dir.join("Bifrost.app");
+    let shell_bin = bundle.join("Contents/MacOS/bifrost-desktop");
+    let bundled_cli = bundle.join("Contents/Resources/resources/bin/bifrost");
+    let ordinary_child = bundle.join("Contents/Resources/resources/bin/owned-fixture");
+    std::fs::create_dir_all(shell_bin.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(bundled_cli.parent().unwrap()).unwrap();
+    // A native executable at the exact Desktop shell path forms a genuine
+    // parent process without opening any installed application. The explicit
+    // wait prevents the shell optimizing its final command into exec().
+    std::fs::copy("/bin/sh", &shell_bin).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_bifrost"), &bundled_cli).unwrap();
+    std::fs::copy("/bin/sleep", &ordinary_child).unwrap();
+    let data_dir = temp.path().join("data");
+    let pid_file = temp.path().join("nested-mcp.pid");
+    let old_memento = bundle.join("Contents/test-marker");
+    std::fs::write(&old_memento, "old bundle").unwrap();
+    let mut shell = Command::new(&shell_bin)
+        .args(["-c", r#"exec 3<&0; "$3" 120 & ordinary=$!; "$1" mcp --mode repl <&3 & child=$!; printf '%s %s\n' "$child" "$ordinary" > "$2"; wait "$child"; status=$?; kill "$ordinary" 2>/dev/null || :; wait "$ordinary" 2>/dev/null || :; exit "$status""#, "bifrost-fixture"])
+        .arg(&bundled_cli)
+        .arg(&pid_file)
+        .arg(&ordinary_child)
+        .env("BIFROST_DATA_DIR", &data_dir)
+        .env("BIFROST_DISABLE_TRAY", "1")
+        .env("BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn().unwrap();
+
+    let shell_pid = shell.id().unwrap();
+    let mut writer = shell.stdin.take().unwrap();
+    let mut reader = BufReader::new(shell.stdout.take().unwrap());
+    let (mcp_pid, ordinary_pid) = timeout(Duration::from_secs(20), async {
+        loop {
+            if let Ok(pids) = std::fs::read_to_string(&pid_file) {
+                let pids: Vec<_> = pids
+                    .split_whitespace()
+                    .filter_map(|pid| pid.parse::<u32>().ok())
+                    .collect();
+                if let [mcp_pid, ordinary_pid] = pids.as_slice() {
+                    break (*mcp_pid, *ordinary_pid);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    writer
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n")
+        .await
+        .unwrap();
+    let mut line = String::new();
+    assert!(
+        timeout(Duration::from_secs(20), reader.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap()
+            > 0
+    );
+    let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(reply["id"], 1);
+
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[
+            Pid::from_u32(shell_pid),
+            Pid::from_u32(mcp_pid),
+            Pid::from_u32(ordinary_pid),
+        ]),
+        ProcessRefreshKind::new()
+            .with_exe(UpdateKind::Always)
+            .with_cmd(UpdateKind::Always),
+    );
+    let observed_shell = system.process(Pid::from_u32(shell_pid)).unwrap();
+    let observed_mcp = system.process(Pid::from_u32(mcp_pid)).unwrap();
+    let observed_ordinary = system.process(Pid::from_u32(ordinary_pid)).unwrap();
+    assert_eq!(
+        observed_shell.exe().unwrap().canonicalize().unwrap(),
+        shell_bin.canonicalize().unwrap()
+    );
+    assert_eq!(observed_mcp.parent().unwrap().as_u32(), shell_pid);
+    assert_eq!(
+        observed_mcp.exe().unwrap().canonicalize().unwrap(),
+        bundled_cli.canonicalize().unwrap()
+    );
+    assert!(observed_mcp.cmd().iter().skip(1).any(|arg| arg == "mcp"));
+    assert_eq!(observed_ordinary.parent().unwrap().as_u32(), shell_pid);
+    assert_eq!(
+        observed_ordinary.exe().unwrap().canonicalize().unwrap(),
+        ordinary_child.canonicalize().unwrap()
+    );
+    assert!(observed_ordinary
+        .cmd()
+        .iter()
+        .skip(1)
+        .any(|arg| arg == "120"));
+
+    let output = timeout(
+        Duration::from_secs(30),
+        Command::new(env!("CARGO_BIN_EXE_bifrost"))
+            .args([
+                "app",
+                "upgrade",
+                "--no-cli",
+                "--yes",
+                "--version",
+                "0.0.999",
+                "--app-dir",
+            ])
+            .arg(&app_dir)
+            .arg("--package")
+            .arg(temp.path().join("never-opened.dmg"))
+            .env("BIFROST_DATA_DIR", &data_dir)
+            .env("BIFROST_DISABLE_TRAY", "1")
+            .env("BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT", "1")
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("bundle is still in use"), "{stderr}");
+    // The production collector must actually obtain argv, not simply fail
+    // closed for every descendant with unknown arguments: the ordinary
+    // shell-owned sibling is not an independent user.
+    assert!(stderr.contains(&format!("PID(s) [{mcp_pid}]")), "{stderr}");
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains("Requesting the running desktop shell")
+    );
+    assert!(shell.try_wait().unwrap().is_none());
+    assert_eq!(std::fs::read_to_string(&old_memento).unwrap(), "old bundle");
+
+    writer
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n")
+        .await
+        .unwrap();
+    line.clear();
+    assert!(
+        timeout(Duration::from_secs(20), reader.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap()
+            > 0
+    );
+    let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(reply["id"], 2);
+    // Closing the fixture's pipe lets MCP exit normally; the shell then
+    // reaps it. kill_on_drop is only a fallback for a failing test.
+    drop(writer);
+    assert!(timeout(Duration::from_secs(20), shell.wait())
+        .await
+        .unwrap()
+        .unwrap()
+        .success());
+}
