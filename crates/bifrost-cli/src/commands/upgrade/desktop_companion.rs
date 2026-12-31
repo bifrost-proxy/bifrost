@@ -973,15 +973,14 @@ pub(super) fn update_desktop_app_with_runtime_and_package(
             "could not run desktop app update: {error}"
         ))),
     };
-    result.map_err(|error| {
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    let result = result.map_err(|error| {
         if let Some(snapshot) = &relaunch_snapshot {
             let path = parent_lock_data_dir.join("desktop-upgrade-relaunch.json");
             if fs::read_to_string(&path).ok().as_deref() == Some(snapshot.to_string().as_str()) {
                 let _ = fs::remove_file(path);
             }
         }
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
         if desktop_was_shut_down {
             return recover_desktop_after_failed_shutdown(
                 &app_path,
@@ -989,10 +988,9 @@ pub(super) fn update_desktop_app_with_runtime_and_package(
                 previous_runtime.as_ref(),
             );
         }
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        let _ = desktop_was_shut_down;
         error
-    })
+    });
+    result
 }
 
 pub(super) fn finish_already_latest_upgrade(
