@@ -1734,15 +1734,29 @@ impl BrowserDebugBroker {
         scope: Option<String>,
     ) -> Result<(), String> {
         let page_id = self.session_page_id(session_id)?;
-        let Some(sender) = self.bridge_senders.read().get(&page_id).cloned() else {
-            return Err("page bridge websocket is not connected".to_string());
-        };
-        sender
-            .try_send(BridgeServerMessage::SnapshotRequest {
-                scope,
-                request_id: None,
-            })
-            .map_err(|_| "page bridge websocket is not connected".to_string())
+        if let Some(sender) = self.bridge_senders.read().get(&page_id).cloned() {
+            return sender
+                .try_send(BridgeServerMessage::SnapshotRequest {
+                    scope,
+                    request_id: None,
+                })
+                .map_err(|_| "page bridge websocket is not connected".to_string());
+        }
+        let is_http_poll = self
+            .pages
+            .read()
+            .get(&page_id)
+            .and_then(|page| page.bridge_transport.as_deref())
+            == Some("http_poll");
+        if is_http_poll {
+            self.snapshot_pending
+                .write()
+                .entry(page_id)
+                .or_default()
+                .push((scope, None));
+            return Ok(());
+        }
+        Err("page bridge websocket is not connected".to_string())
     }
 
     pub async fn command(

@@ -492,7 +492,9 @@ pub async fn handle_devtools(
         };
         let action = parts.next().unwrap_or_default();
         return match (method, action) {
-            (Method::GET, "ws") => handle_bridge_websocket(req, state, page_id.to_string()).await,
+            (Method::GET | Method::CONNECT, "ws") => {
+                handle_bridge_websocket(req, state, page_id.to_string()).await
+            }
             (Method::POST, "hello") => {
                 let payload = match read_json::<BridgeHelloPayload>(req).await {
                     Ok(body) => body,
@@ -613,14 +615,13 @@ async fn handle_bridge_websocket(
     state: SharedAdminState,
     page_id: String,
 ) -> Response<BoxBody> {
-    let upgrade_header = req
-        .headers()
-        .get("Upgrade")
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("");
-    if !upgrade_header.eq_ignore_ascii_case("websocket") {
-        return error_response(StatusCode::BAD_REQUEST, "Invalid upgrade header");
-    }
+    let is_h2_websocket_connect = req.version() == hyper::Version::HTTP_2
+        && req.method() == Method::CONNECT
+        && req
+            .extensions()
+            .get::<hyper::ext::Protocol>()
+            .is_some_and(|protocol| protocol.as_str().eq_ignore_ascii_case("websocket"));
+
     // NOTE: No CSWSH origin guard here. The DevTools page bridge is injected
     // into arbitrary proxied pages, so it is cross-origin *by design* and the
     // browser always sends a foreign Origin / Sec-Fetch-Site: cross-site. It is
@@ -628,11 +629,26 @@ async fn handle_bridge_websocket(
     // first WS frame (see bridge_ws_attach), which an attacker page cannot
     // forge, so it is not CSWSH-exploitable. Applying the origin guard here
     // would break legitimate injected bridge connections.
-    let ws_key = match req.headers().get("Sec-WebSocket-Key") {
-        Some(key) => key.to_str().unwrap_or("").to_string(),
-        None => return error_response(StatusCode::BAD_REQUEST, "Missing Sec-WebSocket-Key header"),
+    let accept_key = if is_h2_websocket_connect {
+        None
+    } else {
+        let upgrade_header = req
+            .headers()
+            .get("Upgrade")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("");
+        if !upgrade_header.eq_ignore_ascii_case("websocket") {
+            return error_response(StatusCode::BAD_REQUEST, "Invalid upgrade header");
+        }
+        let ws_key = match req.headers().get("Sec-WebSocket-Key") {
+            Some(key) => key.to_str().unwrap_or("").to_string(),
+            None => {
+                return error_response(StatusCode::BAD_REQUEST, "Missing Sec-WebSocket-Key header")
+            }
+        };
+        Some(generate_accept_key(&ws_key))
     };
-    let accept_key = generate_accept_key(&ws_key);
+
     tokio::spawn(async move {
         let upgraded = match hyper::upgrade::on(req).await {
             Ok(upgraded) => upgraded,
@@ -650,13 +666,20 @@ async fn handle_bridge_websocket(
         handle_bridge_connection(ws_stream, state.devtools_broker.clone(), page_id).await;
     });
 
-    Response::builder()
-        .status(StatusCode::SWITCHING_PROTOCOLS)
-        .header("Upgrade", "websocket")
-        .header("Connection", "Upgrade")
-        .header("Sec-WebSocket-Accept", accept_key)
-        .body(BoxBody::default())
-        .unwrap()
+    if let Some(accept_key) = accept_key {
+        Response::builder()
+            .status(StatusCode::SWITCHING_PROTOCOLS)
+            .header("Upgrade", "websocket")
+            .header("Connection", "Upgrade")
+            .header("Sec-WebSocket-Accept", accept_key)
+            .body(BoxBody::default())
+            .unwrap()
+    } else {
+        Response::builder()
+            .status(StatusCode::OK)
+            .body(BoxBody::default())
+            .unwrap()
+    }
 }
 
 async fn handle_session_websocket(
@@ -4750,6 +4773,136 @@ mod coverage_boost {
             send_cdp(
                 state.clone(),
                 &format!("/api/devtools/cdp/{page_id}"),
+                &[
+                    ("host", "127.0.0.1:9900"),
+                    ("upgrade", "websocket"),
+                    ("connection", "Upgrade"),
+                    ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+                ],
+            )
+            .await,
+            StatusCode::SWITCHING_PROTOCOLS
+        );
+    }
+
+    #[tokio::test]
+    async fn bridge_ws_supports_http2_extended_connect_and_http1_upgrade() {
+        use hyper::client::conn::{http1 as client_http1, http2 as client_http2};
+        use hyper::server::conn::{http1 as server_http1, http2 as server_http2};
+        use hyper::service::service_fn;
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+
+        let state = Arc::new(AdminState::new(9900));
+        let (page_id, _token) =
+            state
+                .devtools_broker
+                .register_page_candidate(crate::devtools::RegisterPageInput {
+                    url: "https://h2-bridge.test/".to_string(),
+                    origin: "https://h2-bridge.test".to_string(),
+                    traffic_id: "t-h2-bridge".to_string(),
+                    mode: DevtoolsMode::Control,
+                    matched_rule: None,
+                });
+        let ws_path = format!("/api/devtools/bridge/{page_id}/ws");
+
+        // 1. RFC 8441 HTTP/2 Extended CONNECT (:protocol = websocket) -> 200 OK
+        {
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let srv_state = state.clone();
+            let srv_path = ws_path.clone();
+            let srv = tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let st = srv_state.clone();
+                    let p = srv_path.clone();
+                    async move { Ok::<_, hyper::Error>(handle_devtools(req, st, &p).await) }
+                });
+                let _ = server_http2::Builder::new(TokioExecutor::new())
+                    .enable_connect_protocol()
+                    .serve_connection(TokioIo::new(server_io), svc)
+                    .await;
+            });
+            let (mut sender, conn) = client_http2::Builder::new(TokioExecutor::new())
+                .handshake(TokioIo::new(client_io))
+                .await
+                .unwrap();
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let mut req = Request::builder()
+                .method(Method::CONNECT)
+                .uri(format!("https://h2-bridge.test{ws_path}"))
+                .body(http_body_util::Empty::<bytes::Bytes>::new())
+                .unwrap();
+            req.extensions_mut()
+                .insert(hyper::ext::Protocol::from_static("websocket"));
+            let resp = sender.send_request(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            drop(resp);
+            drop(sender);
+            let _ = srv.await;
+        }
+
+        // 2. HTTP/1.1 bridge WS validation + 101 Switching Protocols
+        async fn send_h1(
+            state: SharedAdminState,
+            path: &str,
+            headers: &[(&str, &str)],
+        ) -> StatusCode {
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let p_srv = path.to_string();
+            let srv = tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let st = state.clone();
+                    let p = p_srv.clone();
+                    async move { Ok::<_, hyper::Error>(handle_devtools(req, st, &p).await) }
+                });
+                let _ = server_http1::Builder::new()
+                    .serve_connection(TokioIo::new(server_io), svc)
+                    .with_upgrades()
+                    .await;
+            });
+            let (mut sender, conn) = client_http1::handshake(TokioIo::new(client_io))
+                .await
+                .unwrap();
+            tokio::spawn(async move {
+                let _ = conn.with_upgrades().await;
+            });
+            let mut builder = Request::builder().method(Method::GET).uri(path);
+            for (k, v) in headers {
+                builder = builder.header(*k, *v);
+            }
+            let req = builder
+                .body(http_body_util::Empty::<bytes::Bytes>::new())
+                .unwrap();
+            let resp = sender.send_request(req).await.unwrap();
+            let status = resp.status();
+            drop(resp);
+            drop(sender);
+            let _ = srv.await;
+            status
+        }
+
+        assert_eq!(
+            send_h1(state.clone(), &ws_path, &[("host", "127.0.0.1:9900")]).await,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            send_h1(
+                state.clone(),
+                &ws_path,
+                &[
+                    ("host", "127.0.0.1:9900"),
+                    ("upgrade", "websocket"),
+                    ("connection", "Upgrade"),
+                ],
+            )
+            .await,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            send_h1(
+                state.clone(),
+                &ws_path,
                 &[
                     ("host", "127.0.0.1:9900"),
                     ("upgrade", "websocket"),

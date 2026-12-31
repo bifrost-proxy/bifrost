@@ -1182,6 +1182,25 @@ async fn test_http_poll_fallback_handles_dom_query_eval_and_snapshot_refresh() {
         serde_json::json!(5)
     );
 
+    // Session-level request_snapshot_refresh also works over http_poll fallback
+    let session = broker.open_session(&page_id).unwrap();
+    broker
+        .request_snapshot_refresh(&session.session_id, Some("network".to_string()))
+        .expect("http_poll session refresh should queue snapshot");
+    let polled3 = broker
+        .bridge_poll_commands(
+            &page_id,
+            BridgeEvalPollPayload {
+                token: tok2.clone(),
+            },
+        )
+        .expect("poll3");
+    assert_eq!(polled3["snapshot_requests"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        polled3["snapshot_requests"][0]["scope"],
+        serde_json::json!("network")
+    );
+
     // Queue a dom_query & snapshot_request while in http_poll then attach WS to exercise drain helpers
     let _ = broker
         .bridge_poll_commands(
