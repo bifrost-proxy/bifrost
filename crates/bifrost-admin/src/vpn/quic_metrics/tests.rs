@@ -12,6 +12,33 @@ fn sample_meta(role: QuicHopRole, protocol: QuicProtocol, node: &str) -> QuicCon
 }
 
 #[test]
+fn credit_counters_preserve_the_wire_direction_in_json() {
+    let reg = QuicMetricsRegistry::new();
+    let handle = reg.register(sample_meta(
+        QuicHopRole::Upstream,
+        QuicProtocol::Hysteria2,
+        "gateway",
+    ));
+    let sample = handle.record_sample(TransportSnapshot {
+        tx_data_blocked_frames: 12,
+        rx_data_blocked_frames: 8,
+        tx_connection_data_blocked_frames: 2,
+        rx_connection_data_blocked_frames: 5,
+        tx_stream_data_blocked_frames: 10,
+        rx_stream_data_blocked_frames: 3,
+        ..Default::default()
+    });
+    let value = serde_json::to_value(sample).unwrap();
+    assert_eq!(value["tx_data_blocked_frames"], 12);
+    assert_eq!(value["rx_data_blocked_frames"], 8);
+    assert_eq!(value["tx_connection_data_blocked_frames"], 2);
+    assert_eq!(value["rx_connection_data_blocked_frames"], 5);
+    assert_eq!(value["tx_stream_data_blocked_frames"], 10);
+    assert_eq!(value["rx_stream_data_blocked_frames"], 3);
+    assert!(value["flow_control_blocked_ms"].is_null());
+}
+
+#[test]
 fn direction_perspective_separates_inbound_and_upstream() {
     let reg = QuicMetricsRegistry::new();
     let inbound = reg.register(sample_meta(

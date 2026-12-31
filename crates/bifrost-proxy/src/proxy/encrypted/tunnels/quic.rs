@@ -25,7 +25,10 @@ use tokio::{task::JoinSet, time::timeout};
 use uuid::Uuid;
 
 pub(crate) fn snapshot_connection(c: &Connection) -> TransportSnapshot {
-    let stats = c.stats();
+    snapshot_stats(c.stats())
+}
+
+fn snapshot_stats(stats: quinn::ConnectionStats) -> TransportSnapshot {
     let rtt_us = stats.path.rtt.as_micros();
     let min_rtt_us = stats.path.min_rtt.as_micros();
     TransportSnapshot {
@@ -49,6 +52,10 @@ pub(crate) fn snapshot_connection(c: &Connection) -> TransportSnapshot {
             .frame_rx
             .data_blocked
             .saturating_add(stats.frame_rx.stream_data_blocked),
+        tx_stream_data_blocked_frames: stats.frame_tx.stream_data_blocked,
+        rx_stream_data_blocked_frames: stats.frame_rx.stream_data_blocked,
+        tx_connection_data_blocked_frames: stats.frame_tx.data_blocked,
+        rx_connection_data_blocked_frames: stats.frame_rx.data_blocked,
         bytes_in_flight: None,
         flow_control_blocked_ms: None,
         recovery_events: None,
@@ -800,6 +807,25 @@ async fn serve_rules(c: Connection, feed: bifrost_admin::policy::TuicRuleFeed) -
 #[cfg(test)]
 mod transport_tuning_tests {
     use super::*;
+
+    #[test]
+    fn separate_stream_and_connection_credit_from_combined_totals() {
+        let mut stats = quinn::ConnectionStats::default();
+        stats.frame_tx.data_blocked = 2;
+        stats.frame_tx.stream_data_blocked = 11;
+        stats.frame_rx.data_blocked = 3;
+        stats.frame_rx.stream_data_blocked = 7;
+        let sample = snapshot_stats(stats);
+        assert_eq!(sample.tx_data_blocked_frames, 13);
+        assert_eq!(sample.rx_data_blocked_frames, 10);
+        assert_eq!(sample.tx_connection_data_blocked_frames, 2);
+        assert_eq!(sample.rx_connection_data_blocked_frames, 3);
+        assert_eq!(sample.tx_stream_data_blocked_frames, 11);
+        assert_eq!(sample.rx_stream_data_blocked_frames, 7);
+        assert_eq!(sample.flow_control_blocked_ms, None);
+        stats.frame_tx.stream_data_blocked = u64::MAX;
+        assert_eq!(snapshot_stats(stats).tx_data_blocked_frames, u64::MAX);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn reliable_packet_waits_for_capacity_but_expires_on_stall() {
