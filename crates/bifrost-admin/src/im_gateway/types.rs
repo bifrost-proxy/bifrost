@@ -156,11 +156,45 @@ impl ImProviderAgentMode {
     }
 }
 
+/// Session scoping policy for Agent Manager mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImProviderManagerSessionScope {
+    /// Converge all authorized Owner entry points onto the single primary Manager
+    /// session (`{provider_id}:{owner_open_id}`). Optional fallback mode.
+    Unified,
+    /// Isolate each normalized `ConversationScope` (P2P main, P2P topic, group,
+    /// group thread, doc comment, webhook event, web session) into its own concurrent
+    /// Manager session sharing the same Manager workspace directory (default).
+    #[default]
+    PerConversation,
+}
+
+impl ImProviderManagerSessionScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unified => "unified",
+            Self::PerConversation => "per_conversation",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "unified" => Some(Self::Unified),
+            "per_conversation" | "per-conversation" => Some(Self::PerConversation),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImProviderAgentConfig {
     /// Working mode for this provider: `manager` (default) or `direct`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<ImProviderAgentMode>,
+    /// Manager session scoping policy: `per_conversation` (default) or `unified`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manager_session_scope: Option<ImProviderManagerSessionScope>,
     /// Optional custom isolated workspace directory for Agent Manager mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manager_workspace: Option<String>,
@@ -418,6 +452,22 @@ impl ImProviderConfig {
 
     pub fn is_manager_mode(&self) -> bool {
         self.effective_agent_mode() == ImProviderAgentMode::Manager
+    }
+
+    /// Effective Manager session scoping policy; defaults to `per_conversation`.
+    pub fn effective_manager_session_scope(&self) -> ImProviderManagerSessionScope {
+        self.agent_config
+            .as_ref()
+            .and_then(|cfg| cfg.manager_session_scope)
+            .unwrap_or_default()
+    }
+
+    /// Returns `true` when this provider runs in Agent Manager mode with
+    /// `per_conversation` session scoping enabled.
+    pub fn is_per_conversation_manager_scope(&self) -> bool {
+        self.is_manager_mode()
+            && self.effective_manager_session_scope()
+                == ImProviderManagerSessionScope::PerConversation
     }
 
     pub fn allows_non_self_recall(&self) -> bool {

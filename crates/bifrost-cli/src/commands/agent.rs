@@ -258,10 +258,52 @@ pub fn handle_agent_command(
             json,
         ),
         AgentCommands::Sessions {
+            action,
             adapter,
+            workspace,
+            provider,
+            requester_session,
+            exclude,
             limit,
             json,
-        } => super::agent_manager::handle_agent_sessions(host, port, adapter, limit, json),
+        } => match action {
+            Some(crate::cli::AgentSessionsCommands::Read {
+                session_key,
+                tail,
+                max_chars,
+                workspace: read_ws,
+                provider: read_provider,
+                requester_session: read_requester,
+                json: read_json,
+            }) => super::agent_peer_sessions::handle_agent_peer_session_read(
+                host,
+                port,
+                &session_key,
+                tail,
+                max_chars,
+                read_ws.or(workspace),
+                read_provider.or(provider),
+                read_requester.or(requester_session),
+                read_json || json,
+            ),
+            None if workspace.is_some()
+                || provider.is_some()
+                || requester_session.is_some()
+                || exclude.is_some() =>
+            {
+                super::agent_peer_sessions::handle_agent_peer_sessions_list(
+                    host,
+                    port,
+                    workspace,
+                    provider,
+                    requester_session,
+                    exclude,
+                    limit,
+                    json,
+                )
+            }
+            None => super::agent_manager::handle_agent_sessions(host, port, adapter, limit, json),
+        },
         AgentCommands::Adopt {
             external_session_id,
             adapter,

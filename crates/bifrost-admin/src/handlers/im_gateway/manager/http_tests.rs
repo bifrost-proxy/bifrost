@@ -3793,11 +3793,14 @@ async fn feishu_doc_and_base_comment_mention_end_to_end_receive_hydrate_and_repl
     );
 
     // Verify follow-up reply in a thread where @bot appeared in reply #1 triggers hydration
-    // AND routes Owner's Manager-mode doc comment into the unified Manager primary session!
+    // AND routes Owner's Manager-mode doc comment into an isolated per-conversation session by default!
     let dispatch = prepare_feishu_doc_comment_dispatch(&client, &provider, &mut docx_event)
         .await
         .expect("follow-up reply in @bot comment thread must trigger");
-    assert_eq!(dispatch.session_key, "feishu-doc:ou_human_1");
+    assert_eq!(
+        dispatch.session_key,
+        "im:feishu-doc:doc:SHxgd1WADoS5CVxMUccczTnLnfg:7722853629824093424"
+    );
 
     // Non-owner doc comment with owner_auth_enabled MUST remain isolated from Owner's Manager session.
     let mut non_owner_doc_event = docx_event.clone();
@@ -5936,6 +5939,9 @@ async fn manager_mode_routes_all_authorized_sources_through_manager_with_model_i
         event_types: Vec::new(),
         agent_config: Some(ImProviderAgentConfig {
             mode: Some(ImProviderAgentMode::Manager),
+            manager_session_scope: Some(
+                crate::im_gateway::types::ImProviderManagerSessionScope::Unified,
+            ),
             ..Default::default()
         }),
         group_thread_auto_follow: None,

@@ -206,6 +206,7 @@ struct ProviderAddArgs {
     event_connection_enabled: Option<bool>,
     runner: Option<String>,
     mode: Option<String>,
+    manager_session_scope: Option<String>,
     manager_workspace: Option<String>,
     manager_max_concurrency: Option<usize>,
     chat_max_concurrency: Option<usize>,
@@ -275,6 +276,9 @@ impl ProviderAddArgs {
         if let Some(value) = self.mode {
             agent_cfg.insert("mode".to_string(), json!(value));
         }
+        if let Some(value) = self.manager_session_scope {
+            agent_cfg.insert("manager_session_scope".to_string(), json!(value));
+        }
         if let Some(value) = self.manager_workspace {
             agent_cfg.insert("manager_workspace".to_string(), json!(value));
         }
@@ -322,6 +326,7 @@ fn parse_provider_add_args(name: &str, args: &[String]) -> Result<ProviderAddArg
         event_connection_enabled: None,
         runner: None,
         mode: None,
+        manager_session_scope: None,
         manager_workspace: None,
         manager_max_concurrency: None,
         chat_max_concurrency: None,
@@ -409,6 +414,21 @@ fn parse_provider_add_args(name: &str, args: &[String]) -> Result<ProviderAddArg
                         )));
                     }
                     parsed.mode = Some(normalized);
+                }
+            }
+            "--manager-session-scope" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    let normalized = match v.trim().to_ascii_lowercase().as_str() {
+                        "unified" => "unified",
+                        "per_conversation" | "per-conversation" => "per_conversation",
+                        _ => {
+                            return Err(bifrost_core::BifrostError::Config(format!(
+                                "invalid --manager-session-scope '{v}': must be 'unified' or 'per_conversation'"
+                            )));
+                        }
+                    };
+                    parsed.manager_session_scope = Some(normalized.to_string());
                 }
             }
             "--manager-workspace" => {
@@ -933,6 +953,26 @@ fn parse_provider_update_args(args: &[String]) -> Result<Value> {
                         )));
                     }
                     agent_cfg.insert("mode".to_string(), json!(normalized));
+                }
+            }
+            "--manager-session-scope" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    let trimmed = v.trim();
+                    if trimmed.is_empty() {
+                        agent_cfg.insert("manager_session_scope".to_string(), Value::Null);
+                    } else {
+                        let normalized = match trimmed.to_ascii_lowercase().as_str() {
+                            "unified" => "unified",
+                            "per_conversation" | "per-conversation" => "per_conversation",
+                            _ => {
+                                return Err(bifrost_core::BifrostError::Config(format!(
+                                    "invalid --manager-session-scope '{v}': must be 'unified' or 'per_conversation'"
+                                )));
+                            }
+                        };
+                        agent_cfg.insert("manager_session_scope".to_string(), json!(normalized));
+                    }
                 }
             }
             "--manager-workspace" => {

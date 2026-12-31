@@ -1371,11 +1371,31 @@ pub enum AgentCommands {
         json: bool,
     },
     #[command(
-        about = "Discover local Codex / Traex / Claude Code CLI sessions available to adopt"
+        about = "Discover local CLI sessions, list Workspace Peer Manager sessions (--workspace), or read a peer session (`sessions read <SESSION_KEY>`)"
     )]
     Sessions {
-        #[arg(long, help = "Filter by adapter (codex, traex, claude-code)")]
+        #[command(subcommand)]
+        action: Option<AgentSessionsCommands>,
+        #[arg(
+            long,
+            help = "Filter local CLI sessions by adapter (codex, traex, claude-code)"
+        )]
         adapter: Option<String>,
+        #[arg(
+            long,
+            value_hint = ValueHint::DirPath,
+            help = "List peer Manager sessions sharing this workspace directory"
+        )]
+        workspace: Option<PathBuf>,
+        #[arg(long, help = "Resolve workspace from this IM provider ID")]
+        provider: Option<String>,
+        #[arg(
+            long = "requester-session",
+            help = "Calling Manager session key for same-workspace and Owner permission validation"
+        )]
+        requester_session: Option<String>,
+        #[arg(long, help = "Exclude a specific session key from peer listing")]
+        exclude: Option<String>,
         #[arg(long, default_value_t = 20, help = "Maximum sessions to return")]
         limit: usize,
         #[arg(long, help = "Output raw JSON")]
@@ -1431,6 +1451,43 @@ pub enum AgentCommands {
     },
     #[command(hide = true, about = "Run isolated external runner worker over stdio")]
     ExternalRunnerWorker,
+}
+
+#[derive(Subcommand, Clone, Debug)]
+pub enum AgentSessionsCommands {
+    #[command(
+        about = "Read recent redacted turns from a peer Manager session in the same workspace"
+    )]
+    Read {
+        #[arg(help = "Target peer session key")]
+        session_key: String,
+        #[arg(
+            long,
+            default_value_t = 10,
+            help = "Number of recent turns to return (1..=50)"
+        )]
+        tail: usize,
+        #[arg(
+            long = "max-chars",
+            help = "Maximum Unicode characters per turn (64..=2000)"
+        )]
+        max_chars: Option<usize>,
+        #[arg(
+            long,
+            value_hint = ValueHint::DirPath,
+            help = "Expected shared workspace directory"
+        )]
+        workspace: Option<PathBuf>,
+        #[arg(long, help = "Resolve expected workspace from this IM provider ID")]
+        provider: Option<String>,
+        #[arg(
+            long = "requester-session",
+            help = "Calling Manager session key for same-workspace and Owner permission validation"
+        )]
+        requester_session: Option<String>,
+        #[arg(long, help = "Output raw JSON")]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Clone)]

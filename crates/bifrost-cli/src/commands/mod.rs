@@ -3,6 +3,7 @@ mod admin;
 pub mod agent;
 pub mod agent_cli_http;
 mod agent_manager;
+mod agent_peer_sessions;
 pub(crate) mod agent_schedule;
 mod app;
 mod bifrost_file;

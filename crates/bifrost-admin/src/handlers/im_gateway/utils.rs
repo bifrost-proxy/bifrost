@@ -733,6 +733,23 @@ pub(super) fn validate_provider_patch(patch: &serde_json::Value) -> Result<(), S
             }
         }
     }
+    if let Some(agent_config_obj) = patch.get("agent_config").and_then(|v| v.as_object()) {
+        if let Some(scope_value) = agent_config_obj.get("manager_session_scope") {
+            if !scope_value.is_null() {
+                let Some(raw) = scope_value.as_str() else {
+                    return Err(
+                        "invalid agent_config.manager_session_scope: expected string ('unified' or 'per_conversation')"
+                            .to_string(),
+                    );
+                };
+                if crate::im_gateway::types::ImProviderManagerSessionScope::parse(raw).is_none() {
+                    return Err(format!(
+                        "invalid agent_config.manager_session_scope '{raw}': expected 'unified' or 'per_conversation'"
+                    ));
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -794,6 +811,17 @@ pub(super) fn apply_provider_patch(provider: &mut ImProviderConfig, patch: &serd
                         crate::im_gateway::types::ImProviderAgentMode::parse(raw_mode)
                     {
                         agent_config.mode = Some(parsed_mode);
+                    }
+                }
+            }
+            if let Some(scope_value) = agent_config_obj.get("manager_session_scope") {
+                if scope_value.is_null() {
+                    agent_config.manager_session_scope = None;
+                } else if let Some(raw_scope) = scope_value.as_str() {
+                    if let Some(parsed_scope) =
+                        crate::im_gateway::types::ImProviderManagerSessionScope::parse(raw_scope)
+                    {
+                        agent_config.manager_session_scope = Some(parsed_scope);
                     }
                 }
             }
@@ -1084,6 +1112,7 @@ pub(super) fn normalize_provider_agent_config(provider: &mut ImProviderConfig) {
         .filter(|value| !value.is_empty())
         .map(ToString::to_string);
     if agent_config.mode.is_none()
+        && agent_config.manager_session_scope.is_none()
         && agent_config.manager_workspace.is_none()
         && agent_config.manager_max_concurrency.is_none()
         && agent_config.chat_max_concurrency.is_none()

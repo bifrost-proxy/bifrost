@@ -37,6 +37,7 @@ pub(crate) mod devices;
 pub(crate) mod followups;
 #[cfg(test)]
 mod http_tests;
+pub(crate) mod peer_sessions;
 pub(crate) mod progress_card;
 #[cfg(test)]
 mod progress_card_tests;
@@ -328,6 +329,15 @@ pub(super) async fn handle_manager(
             Method::GET => handle_list_local_sessions(&req).await,
             _ => method_not_allowed(),
         };
+    }
+
+    if let Some(peer_rest) = rest.strip_prefix("/peer-sessions") {
+        if peer_rest.is_empty() || peer_rest.starts_with('/') {
+            return Box::pin(peer_sessions::handle_manager_peer_sessions(
+                req, service, peer_rest,
+            ))
+            .await;
+        }
     }
 
     if let Some(sched_rest) = rest.strip_prefix("/schedules") {
@@ -3977,6 +3987,22 @@ pub(super) fn render_manager_runtime_context_for_source(
                 serde_json::json!(truncate_str(&task.name, 80))
             ));
         }
+        if crate::im_gateway::can_session_view_peers(provider, session_key, is_group_route) {
+            let (ws_path, _) = resolve_manager_workspace_path(service_data_dir, provider);
+            let active_keys = std::collections::HashSet::new();
+            let peers = crate::im_gateway::list_workspace_peers(
+                &ws_path,
+                Some(session_key),
+                None,
+                &active_keys,
+                &[],
+                crate::im_gateway::peer_registry::MAX_PEER_SUMMARY_ENTRIES,
+            );
+            if let Some(peer_block) = crate::im_gateway::render_peer_sessions_summary_block(&peers)
+            {
+                facts.push(peer_block);
+            }
+        }
         return Some(facts.join("\n"));
     }
     let workspace_path = ensure_manager_workspace(service_data_dir, provider)
@@ -4117,6 +4143,24 @@ pub(super) fn render_manager_runtime_context_for_source(
             device.platform,
             if device.expired { "expired" } else { "ready" }
         ));
+    }
+
+    if crate::im_gateway::can_session_view_peers(provider, session_key, is_group_route) {
+        let active_keys = std::collections::HashSet::new();
+        let peers = crate::im_gateway::list_workspace_peers(
+            &workspace_path,
+            Some(session_key),
+            None,
+            &active_keys,
+            &[],
+            crate::im_gateway::peer_registry::MAX_PEER_SUMMARY_ENTRIES,
+        );
+        if let Some(peer_block) = crate::im_gateway::render_peer_sessions_summary_block(&peers) {
+            lines.push(peer_block);
+            lines.push(format!(
+                "Read peer session context on demand: {cli_prefix} agent sessions read <SESSION_KEY> --tail 10 --json"
+            ));
+        }
     }
 
     Some(lines.join("\n"))

@@ -771,7 +771,8 @@ def callback(row, option_value, event_id):
 group_row, group_value = choice("om_group_model", "/model gpt-unit")
 callback(group_row, group_value, "evt_click_group_model")
 PY
-wait_session_field "feishu-choice-e2e:ou_owner" modelOverride "gpt-unit"
+wait_session_field "im:feishu-choice-e2e:owner:group:oc_group" modelOverride "gpt-unit"
+wait_session_field "feishu-choice-e2e:ou_owner" modelOverride "__ABSENT__"
 
 python3 - "$BIFROST_PORT" "$FEISHU_DRY_RUN" <<'PY'
 import json
@@ -828,7 +829,7 @@ request = urllib.request.Request(
 with urllib.request.urlopen(request, timeout=30) as response:
     assert response.status == 200, response.read().decode("utf-8")
 PY
-wait_session_field "feishu-choice-e2e:ou_owner" modelOverride "__ABSENT__"
+wait_session_field "im:feishu-choice-e2e:owner:group:oc_group" modelOverride "__ABSENT__"
 
 python3 - "$BIFROST_PORT" <<'PY'
 import json

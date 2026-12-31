@@ -1191,6 +1191,44 @@ pub(in crate::handlers::im_gateway) fn resolve_external_cli_delivery_mode(
     settings.delivery_mode
 }
 
+#[allow(clippy::too_many_arguments)]
+fn record_manager_turn_peer_state(
+    ctx: &ExternalCliChatContext<'_>,
+    event: &ImEvent,
+    session_key: &str,
+    adapter: &str,
+    runner_id: &str,
+    workspace_dir: &Path,
+    status: &str,
+    user_message: Option<&str>,
+    assistant_response: Option<&str>,
+) {
+    let scope = crate::im_gateway::ConversationScope::from_im_event(
+        ctx.provider,
+        event,
+        is_feishu_group_auto_thread_event(ctx.provider, event)
+            .then_some(event.source.message_id.as_deref())
+            .flatten(),
+    );
+    let trust = crate::im_gateway::evaluate_event_peer_trust(
+        ctx.provider,
+        event,
+        Some(ctx.group_context_store),
+    );
+    crate::im_gateway::record_peer_session_activity(
+        session_key,
+        adapter,
+        Some(runner_id),
+        workspace_dir,
+        Some(ctx.provider),
+        &scope,
+        trust,
+        status,
+        user_message,
+        assistant_response,
+    );
+}
+
 pub(in crate::handlers::im_gateway) fn should_inject_manager_runtime_context(
     provider: &ImProviderConfig,
     event: &ImEvent,
@@ -2145,6 +2183,18 @@ pub(super) async fn run_external_cli_agent_chat(
                     managed_instructions::manager(&request),
                 ) {
                     Ok(ws_path) => {
+                        session.work_dir = Some(ws_path.display().to_string());
+                        record_manager_turn_peer_state(
+                            &ctx,
+                            &current_event,
+                            &input.session_key,
+                            &settings.adapter,
+                            &effective.runner_id,
+                            &ws_path,
+                            "running",
+                            Some(&current_message),
+                            None,
+                        );
                         request.work_dir = Some(ws_path.clone());
                         let mut allowed = vec![ws_path.display().to_string()];
                         if let Some(target_dir) = default_target_work_dir.as_ref() {
@@ -2998,6 +3048,21 @@ pub(super) async fn run_external_cli_agent_chat(
                         .map(|recorder| recorder.file_path().display().to_string()),
                     session.work_dir.clone(),
                 );
+                if allow_manager_context {
+                    if let Some(ws_str) = session.work_dir.as_deref() {
+                        record_manager_turn_peer_state(
+                            &ctx,
+                            &current_event,
+                            &input.session_key,
+                            &settings.adapter,
+                            &effective.runner_id,
+                            Path::new(ws_str),
+                            "idle",
+                            Some(&current_message),
+                            Some(&result.response),
+                        );
+                    }
+                }
                 if progress_enabled {
                     let runner_summary = external_cli_progress_runner_summary(
                         &effective.runner_id,
@@ -3181,6 +3246,21 @@ pub(super) async fn run_external_cli_agent_chat(
                 }
             }
             Err(error) => {
+                if allow_manager_context {
+                    if let Some(ws_str) = session.work_dir.as_deref() {
+                        record_manager_turn_peer_state(
+                            &ctx,
+                            &current_event,
+                            &input.session_key,
+                            &settings.adapter,
+                            &effective.runner_id,
+                            Path::new(ws_str),
+                            "idle",
+                            Some(&current_message),
+                            None,
+                        );
+                    }
+                }
                 if let (Some(chat_id), Some((thread_id, _))) = (
                     current_event.source.chat_id.as_deref(),
                     crate::im_gateway::group_context::feishu_thread_parts(&current_event),
@@ -3981,18 +4061,19 @@ pub(super) fn format_runner_model_source(source: &str) -> String {
     }
 }
 
-pub(super) fn resolve_external_cli_queue_priority(
+pub(in crate::handlers::im_gateway) fn resolve_external_cli_queue_priority(
     provider: &ImProviderConfig,
     event: &ImEvent,
     session_key: &str,
     passive_auto_follow: bool,
 ) -> crate::im_gateway::external_cli::ExternalCliQueuePriority {
     use crate::im_gateway::external_cli::ExternalCliQueuePriority;
-    if passive_auto_follow {
+    if passive_auto_follow || provider.provider_type == ImProviderType::Webhook {
         return ExternalCliQueuePriority::Background;
     }
     if is_feishu_doc_comment_event(event)
         || crate::im_gateway::group_context::is_feishu_group_event(event)
+        || event.source.chat_type.as_deref() == Some("group")
     {
         return ExternalCliQueuePriority::GroupInteractive;
     }

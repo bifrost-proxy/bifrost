@@ -2013,6 +2013,9 @@ pub fn canonical_group_session_key(session_key: &str) -> String {
         if let Some((pid, suffix)) = rest.split_once(":direct:") {
             return format!("im:{pid}:{suffix}");
         }
+        if let Some((pid, suffix)) = rest.split_once(":owner:") {
+            return format!("im:{pid}:{suffix}");
+        }
     }
     trimmed.to_string()
 }
