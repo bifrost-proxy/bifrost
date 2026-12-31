@@ -60,11 +60,13 @@ curl --http3-only --cacert hysteria2/ca.crt https://127.0.0.1:8445/
 
 两个入口监听（`hysteria2`、`tuic`）以及对应的上游客户端（`upstream_hysteria2`、`upstream_tuic`）均在 `config.toml` 中独立配置。缺省字段采用默认值。手动编辑文件后重启生效，仅保存配置不会打开监听端口。
 
+自动模式会向支持 ACK_FREQUENCY 的对端请求最多 5 ms 的确认延迟。对端不支持时沿用常规确认机制。已显式保存的窗口与丢包阈值保持原值。
+
 ```toml
 [vpn.quic.hysteria2]
 congestion_control = "auto"
 auto_cubic_max_rtt_ms = 5
-bbr_initial_window_bytes = 240000
+bbr_initial_window_bytes = 131072
 send_window_bytes = 16777216
 stream_receive_window_bytes = 4194304
 receive_window_bytes = 16777216
@@ -73,8 +75,8 @@ initial_mtu = 1350
 mtu_upper_bound = 1380
 max_udp_payload_size = 1380
 udp_socket_buffer_bytes = 4194304
-packet_threshold = 16
-time_threshold_permille = 2000
+packet_threshold = 8
+time_threshold_permille = 1250
 persistent_congestion_threshold = 3
 segmentation_offload = false
 
@@ -101,8 +103,8 @@ congestion_control = "auto"
 | `mtu_upper_bound` | PLPMTUD 探测上限，1200–1452 字节且不小于 `initial_mtu`（默认 1380） |
 | `max_udp_payload_size` | 向对端宣告的 QUIC `max_udp_payload_size` 上限，1200–1472 字节（默认 1380，避免对端探测过大 UDP 包在公网 NAT/GRO 路径触发校验和丢包；入站监听器需重启或重绑端口生效，上游客户端新建连接即生效） |
 | `udp_socket_buffer_bytes` | UDP 套接字 `SO_RCVBUF` / `SO_SNDBUF` 申请大小，65536–67108864 字节（默认 4 MiB，受操作系统 sysctl 上限约束；入站监听器需重启或重绑端口生效，上游客户端新建连接即生效） |
-| `packet_threshold` | 判定丢包的乱序包数阈值，3–64（默认 16，兼容公网 ECMP / Wi-Fi 乱序） |
-| `time_threshold_permille` | 判定丢包的时间阈值，1001–4000，单位为 RTT 的千分之一（默认 2000，即 2.0 倍 RTT） |
+| `packet_threshold` | 判定丢包的乱序包数阈值，3–64（默认 8） |
+| `time_threshold_permille` | 判定丢包的时间阈值，1001–4000，单位为 RTT 的千分之一（默认 1250，即 1.25 倍 RTT） |
 | `persistent_congestion_threshold` | 持续拥塞阈值，1–16 个探测超时周期 |
 | `segmentation_offload` | 是否启用 UDP 分段卸载（GSO），可选 `true`、`false`。默认 `false` 以避免云主机 `virtio_net` 软件 GSO 突发丢包；物理机支持硬件 UDP GSO 时可手动开启 |
 

@@ -53,11 +53,13 @@ curl --http3-only --cacert hysteria2/ca.crt https://127.0.0.1:8445/
 
 Both inbound listeners (`hysteria2`, `tuic`) and upstream clients (`upstream_hysteria2`, `upstream_tuic`) live in `<data_dir>/config.toml` alongside the existing `[vpn]` port and bind settings. Omitted fields inherit the defaults. When you edit `config.toml` directly on disk, the running instance hot-reloads validated `[vpn.quic.*]` and `[vpn.tunnel]` changes on a 2-second throttle while ignoring invalid or out-of-range edits. Saving settings alone does not enable a listener.
 
+Auto requests a maximum ACK delay of 5 ms when the peer supports ACK_FREQUENCY. Other peers use normal acknowledgments. Explicitly saved window and loss settings retain their values.
+
 ```toml
 [vpn.quic.hysteria2]
 congestion_control = "auto"
 auto_cubic_max_rtt_ms = 5
-bbr_initial_window_bytes = 65536
+bbr_initial_window_bytes = 131072
 send_window_bytes = 16777216
 stream_receive_window_bytes = 4194304
 receive_window_bytes = 16777216
@@ -66,7 +68,7 @@ initial_mtu = 1350
 mtu_upper_bound = 1380
 max_udp_payload_size = 1380
 udp_socket_buffer_bytes = 4194304
-packet_threshold = 6
+packet_threshold = 8
 time_threshold_permille = 1250
 persistent_congestion_threshold = 3
 segmentation_offload = false
@@ -88,7 +90,7 @@ congestion_control = "auto"
 | --- | --- |
 | `congestion_control` | Sender congestion control algorithm, `auto`, `bbr`, `cubic` or `newreno` |
 | `auto_cubic_max_rtt_ms` | In auto mode, select Cubic once if the first acknowledgement arrives within this interval and no congestion was reported. Otherwise keep BBR. Range 1–5000 ms |
-| `bbr_initial_window_bytes` | Initial congestion window for BBR, 12000–1048576 bytes (default 65536, 64 KiB) |
+| `bbr_initial_window_bytes` | Initial congestion window for BBR, 12000–1048576 bytes (default 131072, 128 KiB) |
 | `send_window_bytes` | Maximum buffered unacknowledged stream data per connection, 16384–67108864 bytes (default 16 MiB) |
 | `stream_receive_window_bytes` | Per-stream QUIC receive flow-control window, 65536–33554432 bytes (default 4 MiB) |
 | `receive_window_bytes` | Connection-level receive flow-control window, 262144–134217728 bytes and `>= stream_receive_window_bytes` (default 16 MiB) |
@@ -97,7 +99,7 @@ congestion_control = "auto"
 | `mtu_upper_bound` | PLPMTUD upper bound, 1200–1452 bytes and `>= initial_mtu` (default 1380) |
 | `max_udp_payload_size` | Advertised QUIC `max_udp_payload_size` limit sent to peers, 1200–1472 bytes (default 1380, takes effect on listener restart or rebind for inbound listeners and on new dials for upstream clients) |
 | `udp_socket_buffer_bytes` | Requested UDP socket `SO_RCVBUF` / `SO_SNDBUF` size, 65536–67108864 bytes (default 4 MiB, clamped by OS sysctl limits, takes effect on listener restart or rebind for inbound listeners and on new dials for upstream clients) |
-| `packet_threshold` | Packet reordering threshold for declaring loss, 3–64 (default 6) |
+| `packet_threshold` | Packet reordering threshold for declaring loss, 3–64 (default 8) |
 | `time_threshold_permille` | Time loss threshold as thousandths of RTT, 1001–4000 (default 1250, 1.25× RTT) |
 | `persistent_congestion_threshold` | Persistent congestion threshold in probe timeout periods, 1–16 |
 | `segmentation_offload` | Enable UDP segmentation offload (GSO), `true` or `false`. Defaults to `false` to prevent software GSO burst loss on cloud `virtio_net` NICs and can be enabled on bare-metal NICs with hardware UDP GSO |

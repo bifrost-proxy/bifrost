@@ -73,6 +73,7 @@ struct Load {
     net_rate: u64,
     loss_window: Option<u64>,
     pressured: bool,
+    can_probe: bool,
     headroom: u64,
 }
 
@@ -115,6 +116,7 @@ fn observe(old: ConnectionStats, now: ConnectionStats, elapsed: Duration) -> Opt
         rate,
         net_rate,
         loss_window,
+        can_probe: !delay && !severe && !min.is_zero() && rtt <= elapsed / 4 && net_rate > 0,
         pressured: delay || lost.saturating_mul(50) >= packets,
         headroom: bdp
             .saturating_mul(3)
@@ -204,9 +206,14 @@ impl Policy {
                 return Some(Some(current));
             }
         }
+        // After a loss burst the stream buffer can remain at its floor even
+        // as the path recovers. Moderate background loss still counts as
+        // pressure. Require room for the entire next step before probing.
+        let next = (current + current / 2).min(ceiling);
+        let probe = load.can_probe && next > current && load.headroom >= next;
         if self.cooldown > 0 {
             self.cooldown -= 1;
-        } else if load.pressured {
+        } else if load.pressured && !probe {
             self.good = 0;
             self.bad = self.bad.saturating_add(1);
             let sustained = self.previous_loss_window.zip(load.loss_window);
@@ -232,7 +239,7 @@ impl Policy {
             self.bad = 0;
             self.good = self.good.saturating_add(1);
             if self.good >= 3 {
-                self.change("recovery", (current + current / 2).min(ceiling), load.rate);
+                self.change("recovery", next, load.rate);
             }
         }
         None
@@ -303,6 +310,7 @@ mod tests {
             net_rate: rate,
             loss_window: None,
             pressured,
+            can_probe: false,
             headroom: FLOOR,
         })
     }
@@ -355,6 +363,51 @@ mod tests {
             policy.step(observe(old, now, SAMPLE), 1);
         }
         assert!(policy.decision.window_bytes < MAX);
+    }
+
+    #[test]
+    fn moderate_loss_reopens_a_stuck_stream_buffer_only_with_headroom() {
+        let old = ConnectionStats::default();
+        let mut now = old;
+        now.frame_tx.stream = 1000;
+        now.path.sent_packets = 1000;
+        now.path.lost_packets = 300;
+        now.path.min_rtt = Duration::from_millis(50);
+        now.path.rtt = now.path.min_rtt;
+        now.path.cwnd = 600_000;
+        now.udp_tx.bytes = 1_000_000;
+        now.path.lost_bytes = 300_000;
+        let mut policy = Policy::new(MAX, None);
+        for _ in 0..10 {
+            policy.step(observe(old, now, SAMPLE), 1);
+        }
+        assert_eq!(policy.decision.window_bytes, FLOOR);
+        now.path.lost_packets = 200;
+        now.path.lost_bytes = 200_000;
+        now.path.cwnd = 128_000;
+        for _ in 0..4 {
+            policy.step(observe(old, now, SAMPLE), 1);
+        }
+        assert_eq!(policy.decision.window_bytes, FLOOR);
+        now.path.cwnd = 600_000;
+        for _ in 0..2 {
+            policy.step(observe(old, now, SAMPLE), 1);
+        }
+        assert_eq!(policy.decision.window_bytes, FLOOR);
+        now.path.rtt = Duration::from_millis(85);
+        policy.step(observe(old, now, SAMPLE), 1);
+        now.path.rtt = now.path.min_rtt;
+        for _ in 0..2 {
+            policy.step(observe(old, now, SAMPLE), 1);
+        }
+        assert_eq!(policy.decision.window_bytes, FLOOR);
+        policy.step(observe(old, now, SAMPLE), 1);
+        assert_eq!(policy.decision.reason, "recovery");
+        assert_eq!(policy.decision.window_bytes, FLOOR + FLOOR / 2);
+        for _ in 0..6 {
+            policy.step(observe(old, now, SAMPLE), 128);
+        }
+        assert_eq!(policy.decision.window_bytes, BUDGET / 128);
     }
 
     #[test]
