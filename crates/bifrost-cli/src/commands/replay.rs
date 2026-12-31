@@ -804,6 +804,10 @@ mod tests {
 
     #[test]
     fn replay_cli_full_wiremock_suite() {
+        crate::run_with_large_stack(replay_cli_full_wiremock_suite_inner);
+    }
+
+    fn replay_cli_full_wiremock_suite_inner() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let server = rt.block_on(async {
             let server = MockServer::start().await;
@@ -969,6 +973,10 @@ mod tests {
 
     #[test]
     fn replay_exec_handles_sse_and_saved_form_bodies() {
+        crate::run_with_large_stack(replay_exec_handles_sse_and_saved_form_bodies_inner);
+    }
+
+    fn replay_exec_handles_sse_and_saved_form_bodies_inner() {
         assert_eq!(
             serialize_saved_replay_body(Some(&json!({
                 "type": "x-www-form-urlencoded",

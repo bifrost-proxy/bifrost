@@ -106,6 +106,18 @@ pub fn validate_admin_http_path(raw: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
+#[inline(never)]
+pub fn execute_admin_http_proxy_boxed<'a>(
+    http: &'a reqwest::Client,
+    admin_host: &'a str,
+    admin_port: u16,
+    args_json: &'a str,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send + 'a>> {
+    Box::pin(execute_admin_http_proxy(
+        http, admin_host, admin_port, args_json,
+    ))
+}
+
 pub async fn execute_admin_http_proxy(
     http: &reqwest::Client,
     admin_host: &str,

@@ -948,6 +948,10 @@ mod tests {
 
     #[test]
     fn rejects_automation_and_install_mcp_commands_in_client_mode() {
+        run_with_large_stack(rejects_automation_and_install_mcp_commands_in_client_mode_inner);
+    }
+
+    fn rejects_automation_and_install_mcp_commands_in_client_mode_inner() {
         for argv in [
             vec!["bifrost", "browser", "status"],
             vec!["bifrost", "computer", "status"],
