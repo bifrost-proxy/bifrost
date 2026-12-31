@@ -250,6 +250,30 @@ impl Client {
                 .map_err(io::Error::other),
         }
     }
+    /// On Hysteria 2 send the already buffered routing prefix with CONNECT.
+    /// Other transports leave it for the metered relay. Errors are terminal.
+    pub async fn tcp_with_prefix(
+        &self,
+        host: &str,
+        port: u16,
+        prefix: &mut &[u8],
+    ) -> io::Result<Connection> {
+        if prefix.is_empty() || !matches!(self.transport, Transport::Hysteria2) {
+            return self.tcp(host, port).await;
+        }
+        let stream = self
+            .scoped(quic::open_tcp_with_prefix(
+                &self.quic(),
+                host,
+                port,
+                None,
+                prefix,
+            ))
+            .await
+            .map_err(io::Error::other)?;
+        *prefix = &[];
+        Ok(Box::new(stream))
+    }
     pub async fn tcp(&self, host: &str, port: u16) -> io::Result<Connection> {
         match &self.transport {
             Transport::Trojan => {

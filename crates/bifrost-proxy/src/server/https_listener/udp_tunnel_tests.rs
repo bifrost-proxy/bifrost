@@ -784,6 +784,33 @@ async fn quic_upstream_hysteria2_and_tuic_tcp_udp_and_negative_cases() {
             }
         }
 
+        // The gateway must see the sniffed prefix exactly once, before subsequent writes.
+        let client = crate::vpn_egress::Client::new(
+            hy_addr,
+            "localhost".into(),
+            PASSWORD.into(),
+            Some(hy_ca.clone()),
+            crate::vpn_egress::Transport::Hysteria2,
+            crate::vpn_egress::Uplink {
+                index: 0,
+                bind: |_, _| Ok(()),
+                tcp: |_, _, _| Ok(()),
+            },
+        );
+        let mut prefix: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        let expected = [prefix, b"tail"].concat();
+        let mut early = client
+            .tcp_with_prefix("127.0.0.1", tcp_port, &mut prefix)
+            .await
+            .unwrap();
+        assert!(prefix.is_empty());
+        early.write_all(b"tail").await.unwrap();
+        let mut got = vec![0; expected.len()];
+        early.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, expected);
+        early.shutdown().await.unwrap();
+        drop(early);
+
         // A warm unpinned pool entry must never bypass the next user's pin.
         for spec in [&hy_spec, &tuic_spec] {
             let mut warm = quic_client::open_tcp(spec, "127.0.0.1", tcp_port, None)
@@ -834,6 +861,12 @@ async fn quic_upstream_hysteria2_and_tuic_tcp_udp_and_negative_cases() {
         let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let closed_port = closed_listener.local_addr().unwrap().port();
         drop(closed_listener);
+        let mut denied: &[u8] = b"not-replayed";
+        assert!(client
+            .tcp_with_prefix("127.0.0.1", closed_port, &mut denied)
+            .await
+            .is_err());
+        assert_eq!(denied, b"not-replayed");
         assert!(
             quic_client::open_tcp(&hy_spec, "127.0.0.1", closed_port, Some(&fb))
                 .await

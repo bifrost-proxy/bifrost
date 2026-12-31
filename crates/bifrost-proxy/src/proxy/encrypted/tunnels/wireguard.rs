@@ -709,12 +709,12 @@ impl Peer {
     }
 
     fn handle_connection_expired(&self, peer: &mut Option<SocketAddr>) {
+        let Some(expired) = peer.take() else { return };
         tracing::warn!(
             user = %self.user,
-            peer = ?*peer,
+            peer = %expired,
             "WireGuard peer connection expired; clearing stale endpoint"
         );
-        *peer = None;
         self.presence.disconnected();
     }
 
@@ -781,11 +781,17 @@ impl Peer {
                 }
                 forwarded = async {
                     match private_input.as_mut() {
-                        Some(rx) => rx.recv().await,
+                        Some(rx) => {
+                            // Leave packets in the bounded, fair scheduler under
+                            // socket backpressure. Never hold an ACL guard across
+                            // the wait, or cancel a dequeue after consuming a packet.
+                            self.socket.writable().await?;
+                            Ok::<_, io::Error>(rx.recv().await)
+                        },
                         None => std::future::pending().await,
                     }
                 } => {
-                    let Some(forwarded) = forwarded else {
+                    let Some(forwarded) = forwarded? else {
                         private_input = None;
                         continue;
                     };
@@ -1487,6 +1493,12 @@ mod udp_tunnel_tests {
         let mut active_peer = Some(endpoint);
         p.handle_connection_expired(&mut active_peer);
         assert!(active_peer.is_none());
+        // A stale timer must not publish another disconnect.
+        p.presence.authenticated(endpoint);
+        p.handle_connection_expired(&mut active_peer);
+        assert!(account.wireguard_status().online);
+        active_peer = Some(endpoint);
+        p.handle_connection_expired(&mut active_peer);
         assert!(!account.wireguard_status().online);
         let _ = policies;
     }
