@@ -130,6 +130,8 @@ bifrost vpn connect laptop --mode private
 
 使用仅含本机代理入站的配置时，运行 `bifrost vpn connect local --mode profile`，其中 `local` 是导入名称。HTTP、SOCKS5 和 mixed 必须显式指定回环地址和端口，最多 16 个。可以按入站标签分流，用 `users` 配置 HTTP Basic 或 SOCKS5 用户名和密码。未配置用户时，其他本机进程也能使用这些端口。没有 TUN 入站时不创建网卡或更改系统路由。托管 WireGuard 使用单独配置。
 
+原生客户端可在回环 `socks` 或 `mixed` 入站中加 `"bifrost_hysteria2_fast_open": true`。默认关闭。仅当 SOCKS5 CONNECT 选中单跳 Hysteria2 时生效。网关认证通过后，客户端提前向本机应用报告 SOCKS 成功，把应用首包与目标地址一起发出，通常可省一次往返。此时 SOCKS 成功只代表本机接受请求，目标拒绝或超时会直接断开。需要准确判断远端连接结果时请保留默认值。此字段是 Bifrost 扩展，给 sing-box 使用的配置应省略它。
+
 路由规则可按 `process_name` 匹配本机可执行文件名，例如 `"process_name": ["curl"]`。Windows 使用含 .exe 的文件名。TCP 按连接、UDP 按本地套接字、SOCKS5 UDP 按控制连接识别。找不到唯一归属进程时拒绝连接，请检查进程查看权限。此类配置用实际连接验证，离线预览没有来源进程。进程名不能替代认证。
 
 在 profile 或公网会话中，可设置 `"experimental":{"clash_api":{"external_controller":"127.0.0.1:9090","secret":"替换为随机口令"}}`。控制器默认关闭，只接受回环 IP。请求带 `Authorization: Bearer <口令>`，Host 必须与监听地址一致。省略口令后本机进程可读取连接信息，不能切换或测速。支持 GET `/version`、`/connections`、`/traffic`（逐行 JSON）、`/proxies` 和 `/proxies/{组名}`。用 PUT `/proxies/{组名}` 提交 `{"name":"成员标签"}` 切换，用 GET `/proxies/{节点}/delay?url=...&timeout=5000` 测速。名称和 URL 应进行百分号编码。此接口不提供浏览器面板、WebSocket 或配置写入。

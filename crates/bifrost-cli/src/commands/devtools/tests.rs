@@ -399,6 +399,10 @@ fn error_envelope_and_alias_parsing() {
 
 #[test]
 fn wiremock_covers_full_devtools_cli_suite() {
+    crate::run_with_large_stack(check_devtools_cli_suite);
+}
+
+fn check_devtools_cli_suite() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let server = rt.block_on(async {
         let server = MockServer::start().await;

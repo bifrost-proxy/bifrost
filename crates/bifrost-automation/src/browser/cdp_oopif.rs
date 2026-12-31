@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use crate::ax::AxElement;
 use crate::browser::cdp::{quad_rect, CdpSession, OopifSessionInfo};
 use crate::browser::cdp_actions::{
-    is_interactive_ax_role, parse_cdp_ax_nodes_with_password_ids, parse_dom_snapshot_bounds,
+    is_interactive_ax_role, parse_cdp_ax_nodes_with_options, parse_dom_snapshot_bounds,
     MAX_BOUNDS_ELEMENTS,
 };
 use crate::browser::cdp_ax::collect_frame_parent_map;
@@ -598,6 +598,7 @@ impl CdpSession {
         remaining: usize,
         start_index: usize,
         include_bounds: bool,
+        interactive_only: bool,
     ) -> Result<Vec<AxElement>> {
         self.detach_oopif_sessions().await;
         if !self.supports_oopif_sessions() || remaining == 0 {
@@ -735,12 +736,13 @@ impl CdpSession {
                             .as_ref()
                             .map(|snap| &snap.password_backend_ids)
                             .unwrap_or(&empty_pw);
-                        let (mut parsed, _) = parse_cdp_ax_nodes_with_password_ids(
+                        let (mut parsed, _) = parse_cdp_ax_nodes_with_options(
                             nodes,
                             Some(&frame_tag),
                             budget,
                             next_idx,
                             oopif_pw_ids,
+                            interactive_only,
                         );
                         if include_bounds {
                             for el in &mut parsed {

@@ -163,8 +163,8 @@ impl Default for ComputerUseConfig {
                 .map(|s| (*s).to_string())
                 .collect(),
             max_screenshot_width: 1920,
-            max_actions_per_minute: 120,
-            settle_ms: 250,
+            max_actions_per_minute: 300,
+            settle_ms: 80,
             block_high_risk_shortcuts: true,
             require_app_approval: false,
             approval_wait_timeout_ms: 0,
@@ -244,7 +244,7 @@ impl Default for BrowserUseConfig {
             origin_policies: Vec::new(),
             download_dir: None,
             headless: false,
-            max_actions_per_minute: 120,
+            max_actions_per_minute: 300,
             auto_enable_codex_compat: true,
         }
     }

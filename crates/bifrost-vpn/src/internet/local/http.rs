@@ -78,7 +78,7 @@ pub(super) async fn serve(
         let Ok(dest) = target(req.uri(), connect) else {
             return Ok::<_, io::Error>(response(StatusCode::BAD_REQUEST));
         };
-        let Ok(Ok(up)) = timeout(Duration::from_secs(15), dest.connect(&exit, src, "http")).await
+        let Ok(Ok(up)) = timeout(Duration::from_secs(15), dest.connect(&exit, src, None)).await
         else {
             return Ok(response(StatusCode::BAD_GATEWAY));
         };

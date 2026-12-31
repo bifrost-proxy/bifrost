@@ -37,7 +37,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    sync::{Mutex, Notify},
+    sync::{watch, Mutex},
     time::timeout,
 };
 use uuid::Uuid;
@@ -211,7 +211,7 @@ impl PooledConnection {
 #[derive(Default)]
 struct PoolEntry {
     conn: Option<Arc<PooledConnection>>,
-    connecting: Option<Arc<Notify>>,
+    connecting: Option<watch::Receiver<()>>,
     failures: u32,
     backoff_until: Option<Instant>,
 }
@@ -470,11 +470,13 @@ async fn acquire_connection(
 ) -> Result<Arc<PooledConnection>> {
     let key = spec.pool_key();
     loop {
-        let waiter = {
+        let dial = {
             let mut pool = POOL.lock().await;
             // Opportunistic eviction of stale/closed entries across the pool.
             pool.retain(|_, e| {
-                e.connecting.is_some()
+                e.connecting
+                    .as_ref()
+                    .is_some_and(|rx| rx.has_changed().is_ok())
                     || e.conn.as_ref().is_some_and(|c| c.is_usable())
                     || e.backoff_until.is_some_and(|t| Instant::now() < t)
             });
@@ -486,41 +488,44 @@ async fn acquire_connection(
                 return Ok(c);
             }
             entry.conn = None;
-            if let Some(notify) = entry.connecting.as_ref() {
-                // Subscribe while holding the pool lock so simultaneous UDP
-                // registrations cannot miss completion of the first dial.
-                Some(Arc::clone(notify).notified_owned())
-            } else {
-                if let Some(until) = entry.backoff_until {
-                    if Instant::now() < until {
-                        return Err(BifrostError::Network(
-                            "QUIC upstream in failure backoff; refusing rapid retry".into(),
-                        ));
-                    }
-                }
-                let notify = Arc::new(Notify::new());
-                entry.connecting = Some(notify);
-                None
+            if let Some(pending) = &entry.connecting {
+                let mut waiter = pending.clone();
+                drop(pool);
+                // The dial owns the only sender. Completion, timeout and
+                // cancellation all wake waiters even if no result was stored.
+                let _ = waiter.changed().await;
+                continue;
             }
+            if entry
+                .backoff_until
+                .is_some_and(|until| Instant::now() < until)
+            {
+                return Err(BifrostError::Network(
+                    "QUIC upstream in failure backoff; refusing rapid retry".into(),
+                ));
+            }
+            let (owner, pending) = watch::channel(());
+            entry.connecting = Some(pending);
+            owner
         };
-
-        if let Some(notified) = waiter {
-            notified.await;
-            continue;
-        }
 
         let dialed = dial_fresh(spec).await;
         let mut pool = POOL.lock().await;
-        let entry = pool.entry(key.clone()).or_default();
-        let notify = entry.connecting.take();
+        // Config reload can clear the pool and start a different dial.
+        let Some(entry) = pool.get_mut(&key).filter(|entry| {
+            entry
+                .connecting
+                .as_ref()
+                .is_some_and(|rx| rx.same_channel(&dial.subscribe()))
+        }) else {
+            return dialed;
+        };
+        entry.connecting = None;
         match dialed {
             Ok(conn) => {
                 entry.conn = Some(Arc::clone(&conn));
                 entry.failures = 0;
                 entry.backoff_until = None;
-                if let Some(n) = notify {
-                    n.notify_waiters();
-                }
                 return Ok(conn);
             }
             Err(err) => {
@@ -533,9 +538,6 @@ async fn acquire_connection(
                 entry.backoff_until = Some(Instant::now() + delay);
                 if let Some(fb) = feedback {
                     fb.failed();
-                }
-                if let Some(n) = notify {
-                    n.notify_waiters();
                 }
                 return Err(err);
             }
@@ -747,6 +749,43 @@ pub(crate) static UPSTREAM_CONFIG_TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancelled_quic_dial_releases_waiters_without_poisoning_pool() {
+        let sink = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let spec = QuicUpstreamSpec {
+            protocol: QuicUpstreamProtocol::Hysteria2,
+            host: "127.0.0.1".into(),
+            port: sink.local_addr().unwrap().port(),
+            server_name: "localhost".into(),
+            uuid: None,
+            password: "cancel-test".into(),
+            ech: None,
+            ca_pem: None,
+            pins: vec![],
+            options: Default::default(),
+            udp_relay_mode: TuicUdpRelayMode::Native,
+            tuning: Default::default(),
+        };
+        let mut first = Box::pin(authenticate(&spec));
+        let mut waiter = Box::pin(authenticate(&spec));
+        let mut packet = [0u8; 1500];
+        let first_peer = tokio::select! {
+            result = &mut first => panic!("unexpected handshake result {result:?}"),
+            result = timeout(Duration::from_secs(3), sink.recv_from(&mut packet)) => result.unwrap().unwrap().1,
+        };
+        assert!(futures_util::poll!(&mut waiter).is_pending());
+        drop(first);
+        // Ignore any remaining packets from the cancelled endpoint.
+        tokio::select! {
+            result = &mut waiter => panic!("unexpected handshake result {result:?}"),
+            result = timeout(Duration::from_secs(3), async {
+                while sink.recv_from(&mut packet).await.unwrap().1 == first_peer {}
+            }) => result.expect("stale pooled dial blocked retry"),
+        }
+        drop(waiter);
+        POOL.lock().await.remove(&spec.pool_key());
+    }
 
     #[tokio::test]
     async fn upstream_tuning_reads_registered_config_manager_and_isolates_pool_key() {

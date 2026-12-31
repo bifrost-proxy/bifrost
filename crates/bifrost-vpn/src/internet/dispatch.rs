@@ -499,7 +499,7 @@ impl Exit {
         self.open_tcp_with_prefix(path, dst, host, &mut &[][..])
             .await
     }
-    async fn open_tcp_with_prefix(
+    pub(super) async fn open_tcp_with_prefix(
         &self,
         path: &paths::Route,
         dst: SocketAddr,
