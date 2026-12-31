@@ -95,13 +95,16 @@ const zhCN: Record<keyof typeof en, string> = {
   "agent.workDirHelp": "传递给外部 Runner 的默认工作目录",
   "agent.baseInstructions": "基础指令 / 系统提示词",
   "agent.baseInstructionsPlaceholder": "可选，外部 Runner 的指令",
-  "agent.baseInstructionsHelp": "仅在新的外部 Runner 会话的第一条消息中发送。留空时 Bifrost 不会添加任何内容。",
+  "agent.baseInstructionsHelp":
+    "Codex 管家使用 app-server 时作为线程级指令生效。其他模式仅在新会话的首条消息中发送。",
   "agent.developerInstructions": "开发者指令",
   "agent.developerInstructionsPlaceholder": "可选，开发者级指令",
-  "agent.developerInstructionsHelp": "在每条外部 Runner 消息中发送，位于可选的基础指令之后。留空则不添加任何内容。",
+  "agent.developerInstructionsHelp":
+    "Codex 管家使用 app-server 时作为线程级指令生效。其他模式随每条外部 Runner 消息发送。",
   "agent.userInstructions": "用户指令",
   "agent.userInstructionsPlaceholder": "可选，用户级指令",
-  "agent.userInstructionsHelp": "在每条外部 Runner 消息中发送，位于开发者指令之后。留空则不添加任何内容。",
+  "agent.userInstructionsHelp":
+    "Codex 管家使用 app-server 时仅在首条消息中发送。其他模式随每条外部 Runner 消息发送。",
 
   // Long text modal field
   "longText.empty": "空",

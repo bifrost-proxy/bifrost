@@ -2489,6 +2489,13 @@ async fn manager_callbacks_store_worktree_and_direct_fallback_cover_edge_branche
             },
         );
         service.external_cli_config_store.save(ext).unwrap();
+        // A configured agent runner wins over the gateway default. Pin this
+        // fixture to the disabled runner so it cannot start a local Codex.
+        let mut agent = service.agent_config_store.load();
+        agent.runner = Some(bifrost_agent::AgentRunnerMode::Custom(
+            "disabled-runner".into(),
+        ));
+        service.agent_config_store.save(&agent).unwrap();
     }
     dispatch_manager_callback_turn(
         &service,
@@ -6102,7 +6109,7 @@ async fn manager_mode_routes_all_authorized_sources_through_manager_with_model_i
         None,
         None,
         false,
-        false,
+        managed_instructions::Mode::Full,
     )
     .expect("doc manager context");
     assert!(doc_mgr_ctx.contains("Manager Session Key: feishu-unify:ou_owner"));
@@ -6121,7 +6128,7 @@ async fn manager_mode_routes_all_authorized_sources_through_manager_with_model_i
         None,
         None,
         true,
-        false,
+        managed_instructions::Mode::Full,
     )
     .expect("group manager context");
     assert!(group_mgr_ctx.contains("Manager Session Key: feishu-unify:ou_owner"));
