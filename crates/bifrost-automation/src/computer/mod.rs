@@ -84,6 +84,11 @@ fn invalid_arg(msg: impl Into<String>) -> AutomationError {
 pub trait ComputerBackend: Send + Sync {
     fn list_apps(&self) -> Result<Vec<AppSummary>>;
     fn list_windows(&self) -> Result<Vec<WindowSummary>>;
+    /// Fast path listing only currently visible on-screen windows (skipping offscreen
+    /// minimized-window AX enumeration). Defaults to `list_windows()`.
+    fn list_on_screen_windows(&self) -> Result<Vec<WindowSummary>> {
+        self.list_windows()
+    }
     fn activate_app(&self, app: &str) -> Result<()>;
     fn get_ax_tree(
         &self,
@@ -374,6 +379,28 @@ impl Target<'_> {
 
 const SCREENSHOT_FRAME_AUTO_TTL: Duration = Duration::from_secs(60);
 
+thread_local! {
+    /// Per-request on-screen window memoization slot.
+    /// `None` means no active request scope; `Some(None)` means active scope not yet populated;
+    /// `Some(Some(wins))` means populated for the current single request.
+    static REQUEST_ON_SCREEN_WINDOWS: std::cell::RefCell<Option<Option<Vec<WindowSummary>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn with_request_on_screen_windows_scope<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<Option<Vec<WindowSummary>>>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            REQUEST_ON_SCREEN_WINDOWS.with(|slot| {
+                *slot.borrow_mut() = self.0.take();
+            });
+        }
+    }
+    let prev = REQUEST_ON_SCREEN_WINDOWS.with(|slot| slot.replace(Some(None)));
+    let _guard = Reset(prev);
+    f()
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct CachedScreenshotFrame {
     pub(crate) frame: ScreenshotFrame,
@@ -561,7 +588,9 @@ impl ComputerService {
         let normalized = normalize_computer_args(op, args);
         let ax_scope = ax_scope::AxScopeContext::from_args(&normalized);
         ax_scope::with_ax_scope(ax_scope, || {
-            self.execute_command_scoped(op, &normalized, scope, config)
+            with_request_on_screen_windows_scope(|| {
+                self.execute_command_scoped(op, &normalized, scope, config)
+            })
         })
     }
 
@@ -909,7 +938,9 @@ impl ComputerService {
         if let Some((key, mut positions)) = cursor {
             positions.insert(key, window_target::to_local((x, y)));
         }
-        self.settle_after_control(args, cfg)?;
+        if opt_bool(args, "settle") == Some(true) || opt_u64(args, "settle_ms").is_some() {
+            self.settle_after_control(args, cfg)?;
+        }
         Ok(json!({
             "moved": { "x": x, "y": y, "relative": is_relative, "coordinate_space": coord_space }
         }))
@@ -1520,6 +1551,21 @@ impl ComputerService {
         Ok(())
     }
 
+    pub(crate) fn request_on_screen_windows(&self) -> Result<Vec<WindowSummary>> {
+        if let Some(cached) =
+            REQUEST_ON_SCREEN_WINDOWS.with(|slot| slot.borrow().as_ref().and_then(|o| o.clone()))
+        {
+            return Ok(cached);
+        }
+        let wins = self.backend.list_on_screen_windows()?;
+        REQUEST_ON_SCREEN_WINDOWS.with(|slot| {
+            if let Some(inner) = slot.borrow_mut().as_mut() {
+                *inner = Some(wins.clone());
+            }
+        });
+        Ok(wins)
+    }
+
     fn enforce_point_policy(
         &self,
         args: &Value,
@@ -1528,7 +1574,7 @@ impl ComputerService {
         y: f64,
     ) -> Result<()> {
         let wait_ms = Self::approval_wait_ms(args, cfg);
-        let windows = self.backend.list_windows()?;
+        let windows = self.request_on_screen_windows()?;
         if let Some(w) = windows.iter().find(|w| {
             w.minimized != Some(true)
                 && x >= w.x
@@ -1704,7 +1750,7 @@ impl ComputerService {
         let fm = self.backend.frontmost_app().ok().flatten().map(|a| a.pid);
         let wins = self
             .backend
-            .list_windows()
+            .list_on_screen_windows()
             .unwrap_or_default()
             .into_iter()
             .take(16)
@@ -1741,14 +1787,21 @@ impl ComputerService {
         }
 
         let max_ms = total_ms.min(5_000);
-        let initial = max_ms.min(200);
+        let deadline = std::time::Instant::now() + Duration::from_millis(max_ms);
+        let initial = max_ms.min(50);
         self.sleep_abortable(initial)?;
-        let mut elapsed = initial;
         let (mut prev_busy, mut prev_sig) = self.poll_ui_settle();
-        while elapsed < max_ms {
-            let step = (max_ms - elapsed).min(100);
+        loop {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let remaining_ms = deadline.saturating_duration_since(now).as_millis() as u64;
+            if remaining_ms == 0 {
+                break;
+            }
+            let step = remaining_ms.min(50);
             self.sleep_abortable(step)?;
-            elapsed += step;
             let (busy, sig) = self.poll_ui_settle();
             if !busy && !prev_busy && sig == prev_sig {
                 break;

@@ -893,6 +893,7 @@ async fn cdp_actions_all_branches_errors_and_dispatch_paths() {
                 max_depth: 4,
                 max_nodes: 10,
                 include_bounds: false,
+                interactive_only: false,
             },
         )
         .await
@@ -1215,4 +1216,135 @@ fn parse_batch_steps_validates_limits_nesting_and_defaults() {
         frame_id: Some("oopif:frame-abc".to_string()),
     };
     assert_eq!(r_oo.oopif_target_id(), Some("frame-abc"));
+}
+
+#[test]
+fn parse_cdp_ax_nodes_interactive_only_filters_before_max_nodes_truncation() {
+    use crate::browser::cdp_ax::parse_cdp_ax_nodes_with_options;
+    use std::collections::HashSet;
+
+    // Simulate a large table: 1,500 non-interactive row/cell nodes followed by 40 interactive buttons.
+    let mut nodes = Vec::with_capacity(1545);
+    nodes.push(json!({
+        "nodeId": "root",
+        "role": { "type": "role", "value": "RootWebArea" },
+        "name": { "type": "computedString", "value": "Big Table" },
+        "properties": [{ "name": "focused", "value": { "type": "boolean", "value": true } }]
+    }));
+    for i in 0..1500 {
+        nodes.push(json!({
+            "nodeId": format!("row-{i}"),
+            "parentId": "root",
+            "role": { "type": "role", "value": if i % 5 == 0 { "row" } else { "cell" } },
+            "name": { "type": "computedString", "value": format!("Cell {i}") }
+        }));
+    }
+    for i in 0..40 {
+        nodes.push(json!({
+            "nodeId": format!("btn-{i}"),
+            "parentId": "root",
+            "role": { "type": "role", "value": "button" },
+            "name": { "type": "computedString", "value": format!("Action {i}") },
+            "backendDOMNodeId": 2000 + i
+        }));
+    }
+
+    let empty = HashSet::new();
+    // With interactive_only=false and max_nodes=1200, buttons after 1500 rows are truncated.
+    let (full_els, full_omitted) =
+        parse_cdp_ax_nodes_with_options(&nodes, None, 1200, 1, &empty, false);
+    assert_eq!(full_els.len(), 1200);
+    assert!(full_omitted > 0);
+    assert!(!full_els.iter().any(|e| e.role == "button"));
+
+    // With interactive_only=true and max_nodes=30, all non-interactive rows/cells are skipped
+    // before counting toward max_nodes, yielding focused root + 29 buttons (and 11 omitted).
+    let (inter_els, inter_omitted) =
+        parse_cdp_ax_nodes_with_options(&nodes, None, 30, 1, &empty, true);
+    assert_eq!(inter_els.len(), 30);
+    assert_eq!(inter_omitted, 11);
+    assert_eq!(inter_els.iter().filter(|e| e.role == "button").count(), 29);
+
+    // With interactive_only=true and max_nodes=100, all 40 buttons + focused root fit with 0 omitted.
+    let (inter_all, inter_all_omitted) =
+        parse_cdp_ax_nodes_with_options(&nodes, None, 100, 1, &empty, true);
+    assert_eq!(inter_all.len(), 41);
+    assert_eq!(inter_all_omitted, 0);
+    assert_eq!(inter_all.iter().filter(|e| e.role == "button").count(), 40);
+}
+
+#[tokio::test]
+async fn scroll_with_feedback_fast_exits_when_scroll_chain_already_at_boundary() {
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let eval_calls = Arc::new(AtomicUsize::new(0));
+    let eval_calls_srv = Arc::clone(&eval_calls);
+
+    let srv = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        while let Some(Ok(msg)) = ws.next().await {
+            if let tokio_tungstenite::tungstenite::Message::Text(txt) = msg {
+                let req: Value = serde_json::from_str(&txt).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                let method = req["method"].as_str().unwrap_or("");
+                let result = match method {
+                    "Runtime.evaluate" => {
+                        let expr = req["params"]["expression"].as_str().unwrap_or("");
+                        if expr.contains("visibilityState") {
+                            json!({ "result": { "value": false } })
+                        } else {
+                            eval_calls_srv.fetch_add(1, Ordering::SeqCst);
+                            json!({
+                                "result": {
+                                    "value": {
+                                        "scroll_pos_x": 0.0,
+                                        "scroll_pos_y": 0.0,
+                                        "chain_x": 0.0,
+                                        "chain_y": 0.0,
+                                        "max_scroll_x": 0.0,
+                                        "max_scroll_y": 0.0,
+                                        "at_top": true,
+                                        "at_bottom": true,
+                                        "can_scroll_up": false,
+                                        "can_scroll_down": false,
+                                        "can_scroll_left": false,
+                                        "can_scroll_right": false
+                                    }
+                                }
+                            })
+                        }
+                    }
+                    _ => json!({}),
+                };
+                let resp = json!({ "id": id, "result": result });
+                ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                    resp.to_string().into(),
+                ))
+                .await
+                .unwrap();
+            }
+        }
+    });
+
+    let mut session = CdpSession::connect(&format!("ws://{addr}")).await.unwrap();
+    let t0 = std::time::Instant::now();
+    let res = session
+        .scroll_with_feedback(100.0, 100.0, 0.0, 200.0)
+        .await
+        .unwrap();
+    let elapsed_ms = t0.elapsed().as_millis();
+    assert_eq!(res["at_bottom"], true);
+    // Only 2 metric reads (before + after); skipped all 4 retry sleeps and DOM fallback.
+    assert_eq!(eval_calls.load(Ordering::SeqCst), 2);
+    assert!(
+        elapsed_ms < 80,
+        "boundary fast-exit should not sleep 96ms, got {elapsed_ms}ms"
+    );
+    drop(session);
+    srv.abort();
 }

@@ -357,10 +357,22 @@ pub(crate) fn handle_helper_rpc_request(
                 .unwrap_or_else(|| AutomationConfig::load(data_dir).unwrap_or_default());
             macos_objc::sync_mouse_takeover_policy(cfg.computer_use.abort_on_mouse_takeover);
 
-            let windows = if matches!(op, "status" | "abort" | "apps" | "windows") {
+            let has_explicit_target = crate::computer::opt_u64(&args, "window_id").is_some()
+                || crate::computer::opt_u64(&args, "pid").is_some()
+                || crate::computer::opt_str(&args, "app").is_some()
+                || crate::computer::opt_str(&args, "bundle_id").is_some();
+            let needs_window_routing =
+                !matches!(op, "status" | "abort" | "apps" | "windows" | "batch")
+                    && (has_explicit_target || cursor::keyboard_input(op));
+            let windows = if !needs_window_routing {
                 Vec::new()
-            } else {
+            } else if matches!(op, "window_manage" | "state" | "screenshot") {
                 computer.backend.list_windows().unwrap_or_default()
+            } else {
+                computer
+                    .backend
+                    .list_on_screen_windows()
+                    .unwrap_or_default()
             };
             let target = window_target::resolve(&args, &windows);
             // Resolve a window selector to its actual owner before policy checks

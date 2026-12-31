@@ -353,6 +353,13 @@ static LAST_AUTOMATION_PERMISSION: std::sync::atomic::AtomicU8 =
     std::sync::atomic::AtomicU8::new(AUTOMATION_CACHE_NONE);
 
 #[cfg(any(target_os = "macos", test))]
+const AUTOMATION_PROBE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[cfg(target_os = "macos")]
+static LAST_AUTOMATION_PROBE_AT: parking_lot::Mutex<Option<(PermissionState, std::time::Instant)>> =
+    parking_lot::Mutex::new(None);
+
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn probe_automation_permission_cached_with<FProbe, FLaunch, FSleep>(
     cache: &std::sync::atomic::AtomicU8,
     ask_user_if_needed: bool,
@@ -822,14 +829,47 @@ pub(crate) fn macos_ae_determine_permission_for_bundle(
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn probe_automation_with_ttl<F>(
+    ttl_cache: &parking_lot::Mutex<Option<(PermissionState, std::time::Instant)>>,
+    ask_user_if_needed: bool,
+    ttl: std::time::Duration,
+    probe: F,
+) -> PermissionState
+where
+    F: FnOnce() -> PermissionState,
+{
+    if !ask_user_if_needed {
+        if let Some((cached, at)) = *ttl_cache.lock() {
+            if matches!(cached, PermissionState::Granted | PermissionState::Denied)
+                && at.elapsed() < ttl
+            {
+                return cached;
+            }
+        }
+    }
+    let state = probe();
+    if matches!(state, PermissionState::Granted | PermissionState::Denied) {
+        *ttl_cache.lock() = Some((state, std::time::Instant::now()));
+    }
+    state
+}
+
 #[cfg(target_os = "macos")]
 pub fn macos_probe_automation_permission(ask_user_if_needed: bool) -> PermissionState {
-    probe_automation_permission_cached_with(
-        &LAST_AUTOMATION_PERMISSION,
+    probe_automation_with_ttl(
+        &LAST_AUTOMATION_PROBE_AT,
         ask_user_if_needed,
-        |ask| macos_ae_determine_permission_for_bundle(SYSTEM_EVENTS_BUNDLE_ID, ask),
-        || launch_system_events_with(run_quiet_command),
-        || std::thread::sleep(std::time::Duration::from_millis(100)),
+        AUTOMATION_PROBE_TTL,
+        || {
+            probe_automation_permission_cached_with(
+                &LAST_AUTOMATION_PERMISSION,
+                ask_user_if_needed,
+                |ask| macos_ae_determine_permission_for_bundle(SYSTEM_EVENTS_BUNDLE_ID, ask),
+                || launch_system_events_with(run_quiet_command),
+                || std::thread::sleep(std::time::Duration::from_millis(100)),
+            )
+        },
     )
 }
 
@@ -1395,5 +1435,54 @@ mod tests {
             check_open_settings_status("x-apple://bad", bad_status),
             Err(AutomationError::ComputerUse(_))
         ));
+    }
+
+    #[test]
+    fn probe_automation_with_ttl_caches_definitive_passive_states_and_bypasses_when_interactive() {
+        let ttl_cache = parking_lot::Mutex::new(None);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+
+        // Unknown is never cached so subsequent passive probe retries live.
+        let s0 =
+            probe_automation_with_ttl(&ttl_cache, false, std::time::Duration::from_secs(5), || {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                PermissionState::Unknown
+            });
+        assert_eq!(s0, PermissionState::Unknown);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Granted is cached for passive probes within TTL.
+        let s1 =
+            probe_automation_with_ttl(&ttl_cache, false, std::time::Duration::from_secs(5), || {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                PermissionState::Granted
+            });
+        assert_eq!(s1, PermissionState::Granted);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        let s2 =
+            probe_automation_with_ttl(&ttl_cache, false, std::time::Duration::from_secs(5), || {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                PermissionState::Denied
+            });
+        assert_eq!(s2, PermissionState::Granted);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // Interactive probe (ask_user_if_needed=true) always bypasses cache and updates it.
+        let s3 =
+            probe_automation_with_ttl(&ttl_cache, true, std::time::Duration::from_secs(5), || {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                PermissionState::Denied
+            });
+        assert_eq!(s3, PermissionState::Denied);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+        // Zero TTL forces live refresh on passive probe.
+        let s4 = probe_automation_with_ttl(&ttl_cache, false, std::time::Duration::ZERO, || {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            PermissionState::Granted
+        });
+        assert_eq!(s4, PermissionState::Granted);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 4);
     }
 }

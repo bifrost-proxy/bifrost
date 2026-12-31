@@ -1419,18 +1419,39 @@ impl CdpSession {
             .await?;
             // The compositor acknowledges input before the next paint. An
             // immediate fallback applies the delta twice on a responsive tab.
+            // Skip polling + DOM fallback when the scroll chain is already at
+            // the boundary in the requested direction.
             if let Some(ref b) = before {
-                for attempt in 0..4 {
-                    tokio::time::sleep(Duration::from_millis(24)).await;
-                    let Some(a) = self.read_scroll_metrics_at_point(x, y).await else {
-                        break;
-                    };
-                    if moved(b, &a) {
-                        break;
-                    }
-                    if attempt == 3 {
-                        self.scroll_dom_at_point(x, y, delta_x, delta_y).await?;
-                        method = "dom_fallback";
+                let can_move_x = (delta_x > 0.0
+                    && b.get("can_scroll_right")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true))
+                    || (delta_x < 0.0
+                        && b.get("can_scroll_left")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true));
+                let can_move_y = (delta_y > 0.0
+                    && b.get("can_scroll_down")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true))
+                    || (delta_y < 0.0
+                        && b.get("can_scroll_up")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true));
+                if can_move_x || can_move_y {
+                    const POLL_DELAYS_MS: [u64; 4] = [12, 16, 20, 24];
+                    for (attempt, delay_ms) in POLL_DELAYS_MS.iter().enumerate() {
+                        tokio::time::sleep(Duration::from_millis(*delay_ms)).await;
+                        let Some(a) = self.read_scroll_metrics_at_point(x, y).await else {
+                            break;
+                        };
+                        if moved(b, &a) {
+                            break;
+                        }
+                        if attempt == POLL_DELAYS_MS.len() - 1 {
+                            self.scroll_dom_at_point(x, y, delta_x, delta_y).await?;
+                            method = "dom_fallback";
+                        }
                     }
                 }
             }

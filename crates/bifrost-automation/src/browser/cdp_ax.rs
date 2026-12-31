@@ -352,6 +352,24 @@ pub fn parse_cdp_ax_nodes_with_password_ids(
     start_index: usize,
     password_backend_ids: &HashSet<i64>,
 ) -> (Vec<AxElement>, usize) {
+    parse_cdp_ax_nodes_with_options(
+        nodes,
+        frame_id,
+        max_nodes,
+        start_index,
+        password_backend_ids,
+        false,
+    )
+}
+
+pub fn parse_cdp_ax_nodes_with_options(
+    nodes: &[Value],
+    frame_id: Option<&str>,
+    max_nodes: usize,
+    start_index: usize,
+    password_backend_ids: &HashSet<i64>,
+    interactive_only: bool,
+) -> (Vec<AxElement>, usize) {
     let mut depth_by_id: HashMap<String, usize> = HashMap::new();
     let mut parent_by_id: HashMap<&str, &str> = HashMap::new();
     let mut node_by_id: HashMap<&str, &Value> = HashMap::with_capacity(nodes.len());
@@ -457,6 +475,9 @@ pub fn parse_cdp_ax_nodes_with_password_ids(
                 &node_by_id,
             )
         {
+            continue;
+        }
+        if interactive_only && !focused && !is_interactive_ax_role(&role) {
             continue;
         }
         if elements.len() >= max_nodes {

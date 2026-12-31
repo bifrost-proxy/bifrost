@@ -8,19 +8,42 @@ impl ComputerService {
         t: Target<'_>,
     ) -> Result<Value> {
         let window_id = opt_u64(args, "window_id");
-        let focus = opt_bool(args, "focus").unwrap_or(false);
+        let mut focus = opt_bool(args, "focus").unwrap_or(false);
         let (x, y) = (opt_f64(args, "x"), opt_f64(args, "y"));
         let (width, height) = (opt_f64(args, "width"), opt_f64(args, "height"));
-        let action = opt_str(args, "action")
+        let mut action = opt_str(args, "action")
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_ascii_lowercase);
 
-        if let Some(ref act) = action {
-            if !matches!(act.as_str(), "minimize" | "close" | "fullscreen") {
-                return Err(invalid_arg(format!(
-                    "invalid window_manage action '{act}' (expected 'minimize', 'close', or 'fullscreen')"
-                )));
+        if let Some(act) = action.clone() {
+            match act.as_str() {
+                "minimize" | "close" | "fullscreen" => {}
+                "focus" | "unminimize" | "restore" => {
+                    focus = true;
+                    action = None;
+                }
+                "move" => {
+                    if x.is_none() || y.is_none() {
+                        return Err(invalid_arg(
+                            "window_manage action 'move' requires both 'x' and 'y'",
+                        ));
+                    }
+                    action = None;
+                }
+                "resize" => {
+                    if width.is_none() || height.is_none() {
+                        return Err(invalid_arg(
+                            "window_manage action 'resize' requires both 'width' and 'height'",
+                        ));
+                    }
+                    action = None;
+                }
+                _ => {
+                    return Err(invalid_arg(format!(
+                        "invalid window_manage action '{act}' (expected 'focus', 'move', 'resize', 'minimize', 'unminimize', 'restore', 'close', or 'fullscreen')"
+                    )));
+                }
             }
         }
         if x.is_some() != y.is_some() {
@@ -103,9 +126,10 @@ impl ComputerService {
 
         let scope = ax_scope::current_ax_scope();
         let base_key = snapshot_cache_key_for_window(app, pid, window_id, full.app.as_deref());
+        let mode_suffix = if interactive_only { "|interactive" } else { "" };
         let cache_key = match scope.session_id.as_deref() {
-            Some(sid) => format!("session:{sid}|{base_key}"),
-            None => base_key,
+            Some(sid) => format!("session:{sid}|{base_key}{mode_suffix}"),
+            None => format!("{base_key}{mode_suffix}"),
         };
         let snapshot_id = self.next_snapshot_id();
         let (returned, ax_text, is_diff) = {
@@ -114,9 +138,11 @@ impl ComputerService {
             let mut scoped_id_guard = self.scoped_snapshot_ids.write();
             let mut last_guard = self.last_snapshot.write();
             let mut last_id_guard = self.last_snapshot_id.write();
-            let prev = baselines
-                .get(&cache_key)
-                .or_else(|| scope.is_unscoped().then_some(last_guard.as_ref()).flatten());
+            let prev = baselines.get(&cache_key).or_else(|| {
+                (!interactive_only && scope.is_unscoped())
+                    .then_some(last_guard.as_ref())
+                    .flatten()
+            });
             let base_view = if interactive_only {
                 full.filter_interactive()
             } else {
@@ -127,8 +153,12 @@ impl ComputerService {
                 let text = filtered.render_full();
                 (filtered, text, false)
             } else if interactive_only {
-                let text = base_view.render_full();
-                (base_view, text, false)
+                let (text, diff) = if disable_diff {
+                    (base_view.render_full(), false)
+                } else {
+                    base_view.render_diff(prev)
+                };
+                (base_view.clone(), text, diff)
             } else {
                 let (text, diff) = if disable_diff {
                     (full.render_full(), false)
@@ -143,7 +173,14 @@ impl ComputerService {
                     baselines.remove(&evict_key);
                 }
             }
-            baselines.insert(cache_key, full.clone());
+            baselines.insert(
+                cache_key,
+                if interactive_only {
+                    base_view
+                } else {
+                    full.clone()
+                },
+            );
             scoped_guard.insert(&scope, full.app.as_deref(), pid, full.clone());
             scoped_id_guard.insert(&scope, full.app.as_deref(), pid, snapshot_id.clone());
             *last_guard = Some(full);
@@ -1189,5 +1226,108 @@ mod cua_regression_tests {
         assert_eq!(norm_target["x"], 15);
         assert_eq!(norm_target["y"], 25);
         assert_eq!(norm_target["coordinate_space"], "logical");
+    }
+
+    #[test]
+    fn state_interactive_only_supports_incremental_diff_with_isolated_baseline() {
+        let backend = Arc::new(TestComputerBackend::new());
+        let btn = AxElement {
+            index: 1,
+            depth: 1,
+            role: "AXButton".to_string(),
+            subrole: None,
+            name: Some("Submit".to_string()),
+            value: None,
+            placeholder: None,
+            description: None,
+            focused: false,
+            disabled: false,
+            selected: false,
+            expanded: None,
+            selected_text: None,
+            actions: vec!["AXPress".to_string()],
+            bounds: Some(AxRect {
+                x: 0.0,
+                y: 0.0,
+                width: 80.0,
+                height: 24.0,
+            }),
+            backend_id: Some("btn-1".to_string()),
+            frame_id: None,
+        };
+        let label = AxElement {
+            index: 2,
+            depth: 1,
+            role: "AXStaticText".to_string(),
+            subrole: None,
+            name: Some("Static Note".to_string()),
+            value: None,
+            placeholder: None,
+            description: None,
+            focused: false,
+            disabled: false,
+            selected: false,
+            expanded: None,
+            selected_text: None,
+            actions: vec![],
+            bounds: None,
+            backend_id: Some("lbl-2".to_string()),
+            frame_id: None,
+        };
+        *backend.snapshot.lock() = AxSnapshot {
+            title: Some("Form".to_string()),
+            url: None,
+            app: Some("Notes".to_string()),
+            focused_element: None,
+            elements: vec![btn, label],
+            ..Default::default()
+        };
+
+        let svc = ComputerService::new(backend, AbortSwitch::new());
+        let mut cfg = AutomationConfig::default();
+        cfg.computer_use.enabled = true;
+        cfg.computer_use.settle_ms = 0;
+
+        let s1 = svc
+            .execute_command(
+                "state",
+                &json!({ "app": "Notes", "interactive_only": true }),
+                AutomationScope::Observe,
+                &cfg,
+            )
+            .expect("1st interactive state");
+        assert_eq!(s1["is_diff"], false);
+        assert!(s1["ax_text"].as_str().unwrap().contains("Submit"));
+
+        let s2 = svc
+            .execute_command(
+                "state",
+                &json!({ "app": "Notes", "interactive_only": true }),
+                AutomationScope::Observe,
+                &cfg,
+            )
+            .expect("2nd interactive state");
+        assert_eq!(s2["is_diff"], true);
+
+        let s3 = svc
+            .execute_command(
+                "state",
+                &json!({ "app": "Notes", "interactive_only": true, "disable_diff": true }),
+                AutomationScope::Observe,
+                &cfg,
+            )
+            .expect("3rd interactive state with disable_diff");
+        assert_eq!(s3["is_diff"], false);
+
+        // Full mode baseline is isolated from interactive_only baseline.
+        let s_full = svc
+            .execute_command(
+                "state",
+                &json!({ "app": "Notes", "interactive_only": false }),
+                AutomationScope::Observe,
+                &cfg,
+            )
+            .expect("full mode first call");
+        assert!(s_full["ax_text"].as_str().unwrap().contains("Static Note"));
     }
 }
