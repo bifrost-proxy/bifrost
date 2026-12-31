@@ -12,14 +12,14 @@ pub fn handle_metrics_command(
     let client = ConfigApiClient::new(host, port);
 
     match action {
-        MetricsCommands::Summary => show_summary(&client),
-        MetricsCommands::Apps => show_apps(&client),
-        MetricsCommands::Hosts => show_hosts(&client),
-        MetricsCommands::History { limit } => show_history(&client, limit),
+        MetricsCommands::Summary { json } => show_summary(&client, json),
+        MetricsCommands::Apps { json } => show_apps(&client, json),
+        MetricsCommands::Hosts { json } => show_hosts(&client, json),
+        MetricsCommands::History { limit, json } => show_history(&client, limit, json),
     }
 }
 
-fn show_summary(client: &ConfigApiClient) -> bifrost_core::Result<()> {
+fn show_summary(client: &ConfigApiClient, json_output: bool) -> bifrost_core::Result<()> {
     let metrics = client
         .get_metrics()
         .map_err(bifrost_core::BifrostError::Config)?;
@@ -27,6 +27,13 @@ fn show_summary(client: &ConfigApiClient) -> bifrost_core::Result<()> {
         .get_system_overview()
         .map_err(bifrost_core::BifrostError::Config)?;
 
+    if json_output {
+        println!(
+            "{}",
+            serde_json::json!({ "overview": overview, "metrics": metrics })
+        );
+        return Ok(());
+    }
     println!("Bifrost Metrics Summary");
     println!("=======================");
 
@@ -92,11 +99,18 @@ fn show_summary(client: &ConfigApiClient) -> bifrost_core::Result<()> {
     Ok(())
 }
 
-fn show_apps(client: &ConfigApiClient) -> bifrost_core::Result<()> {
+fn show_apps(client: &ConfigApiClient, json_output: bool) -> bifrost_core::Result<()> {
     let apps = client
         .get_app_metrics()
         .map_err(bifrost_core::BifrostError::Config)?;
 
+    if json_output {
+        println!(
+            "{}",
+            serde_json::json!({ "apps": apps, "total": apps.len() })
+        );
+        return Ok(());
+    }
     if apps.is_empty() {
         println!("No application metrics available.");
         return Ok(());
@@ -146,11 +160,18 @@ fn show_apps(client: &ConfigApiClient) -> bifrost_core::Result<()> {
     Ok(())
 }
 
-fn show_hosts(client: &ConfigApiClient) -> bifrost_core::Result<()> {
+fn show_hosts(client: &ConfigApiClient, json_output: bool) -> bifrost_core::Result<()> {
     let hosts = client
         .get_host_metrics()
         .map_err(bifrost_core::BifrostError::Config)?;
 
+    if json_output {
+        println!(
+            "{}",
+            serde_json::json!({ "hosts": hosts, "total": hosts.len() })
+        );
+        return Ok(());
+    }
     if hosts.is_empty() {
         println!("No host metrics available.");
         return Ok(());
@@ -200,11 +221,22 @@ fn show_hosts(client: &ConfigApiClient) -> bifrost_core::Result<()> {
     Ok(())
 }
 
-fn show_history(client: &ConfigApiClient, limit: Option<usize>) -> bifrost_core::Result<()> {
+fn show_history(
+    client: &ConfigApiClient,
+    limit: Option<usize>,
+    json_output: bool,
+) -> bifrost_core::Result<()> {
     let history = client
         .get_metrics_history(limit)
         .map_err(bifrost_core::BifrostError::Config)?;
 
+    if json_output {
+        println!(
+            "{}",
+            serde_json::json!({ "history": history, "total": history.len() })
+        );
+        return Ok(());
+    }
     if history.is_empty() {
         println!("No metrics history available.");
         return Ok(());

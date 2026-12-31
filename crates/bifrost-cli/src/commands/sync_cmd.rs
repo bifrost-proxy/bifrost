@@ -12,7 +12,7 @@ pub fn handle_sync_command(
     let client = ConfigApiClient::new(host, port);
 
     match action {
-        SyncCommands::Status => show_status(&client),
+        SyncCommands::Status { json } => show_status(&client, json),
         SyncCommands::Login { token, url } => sync_login(&client, token, url),
         SyncCommands::Logout => sync_logout(&client),
         SyncCommands::Run => sync_run(&client),
@@ -24,11 +24,18 @@ pub fn handle_sync_command(
     }
 }
 
-fn show_status(client: &ConfigApiClient) -> bifrost_core::Result<()> {
+fn show_status(client: &ConfigApiClient, json_output: bool) -> bifrost_core::Result<()> {
     let status = client
         .get_sync_status()
         .map_err(bifrost_core::BifrostError::Config)?;
 
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string(&status).unwrap_or_else(|_| "{}".to_string())
+        );
+        return Ok(());
+    }
     println!("Sync Status");
     println!("============");
     println!("Enabled: {}", status.enabled);

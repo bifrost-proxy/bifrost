@@ -542,6 +542,19 @@ fn validate_client_command(command: &Commands) -> Result<()> {
         | Commands::Traffic { .. }
         | Commands::Capture { .. }
         | Commands::Devtools(_)
+        | Commands::Breakpoint(_)
+        | Commands::Replay(_)
+        | Commands::Workers(_)
+        | Commands::Notify(_)
+        | Commands::Diagnostics(_)
+        | Commands::Agent {
+            action: crate::cli::AgentCommands::Skills { .. },
+        }
+        | Commands::Ca {
+            action:
+                crate::cli::CaCommands::TrustProbe { .. }
+                | crate::cli::CaCommands::MobileDevices { .. },
+        }
         | Commands::Search(_)
         | Commands::Metrics { .. }
         | Commands::Login { .. }
@@ -578,7 +591,7 @@ fn validate_client_command(command: &Commands) -> Result<()> {
         | Commands::AuxiliaryWorker { .. } => Some("internal worker commands are local-only"),
         Commands::Setting { .. } => Some("Remote Invoke settings are not part of Client mode"),
         Commands::Im { .. } | Commands::Agent { .. } => {
-            Some("this management surface has not been migrated to Client transport yet")
+            Some("this gateway command does not route over Client transport yet")
         }
     };
     if let Some(reason) = unsupported {
@@ -649,11 +662,96 @@ pub fn handle_client(invocation: ClientInvocation) -> Result<()> {
     }
 }
 
+#[derive(Debug, Clone)]
+struct RuntimeDeviceTarget {
+    base_url: String,
+    token: Option<String>,
+}
+
+#[cfg(not(test))]
+static RUNTIME_DEVICE_TARGET: std::sync::OnceLock<
+    parking_lot::RwLock<Option<RuntimeDeviceTarget>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+thread_local! {
+    static TEST_RUNTIME_DEVICE_TARGET: std::cell::RefCell<Option<RuntimeDeviceTarget>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn set_runtime_device_target(target: Option<RuntimeDeviceTarget>) {
+    #[cfg(test)]
+    {
+        TEST_RUNTIME_DEVICE_TARGET.with(|slot| {
+            *slot.borrow_mut() = target;
+        });
+    }
+    #[cfg(not(test))]
+    {
+        let slot = RUNTIME_DEVICE_TARGET.get_or_init(|| parking_lot::RwLock::new(None));
+        *slot.write() = target;
+    }
+}
+
+fn get_runtime_device_target() -> Option<RuntimeDeviceTarget> {
+    #[cfg(test)]
+    {
+        TEST_RUNTIME_DEVICE_TARGET.with(|slot| slot.borrow().clone())
+    }
+    #[cfg(not(test))]
+    {
+        let slot = RUNTIME_DEVICE_TARGET.get_or_init(|| parking_lot::RwLock::new(None));
+        slot.read().clone()
+    }
+}
+
+pub fn activate_device_target(device: &str) -> Result<()> {
+    let trimmed = device.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("local") {
+        set_runtime_device_target(None);
+        return Ok(());
+    }
+    let targets: TargetStore = read_toml(&targets_path()).unwrap_or_default();
+    if let Ok(target) = select_target(&targets, Some(trimmed)) {
+        let token = credential_for(&target, true).ok();
+        set_runtime_device_target(Some(RuntimeDeviceTarget {
+            base_url: target.base_url,
+            token,
+        }));
+        return Ok(());
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") || trimmed.contains(':') {
+        let base_url = normalize_base_url(trimmed)?;
+        let token = std::env::var("BIFROST_ADMIN_TOKEN")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        set_runtime_device_target(Some(RuntimeDeviceTarget { base_url, token }));
+        return Ok(());
+    }
+    Err(BifrostError::Config(format!(
+        "device target '{trimmed}' not found in saved Client targets. Add it with `bifrost client target add {trimmed} --url http://<host>:<port>` or pass an http(s):// URL directly."
+    )))
+}
+
+#[cfg(test)]
+pub fn clear_runtime_device_target() {
+    set_runtime_device_target(None);
+}
+
 pub fn active_base_url() -> Option<String> {
+    if let Some(target) = get_runtime_device_target() {
+        return Some(target.base_url);
+    }
     std::env::var(CLIENT_BASE_URL_ENV).ok()
 }
 
 pub fn active_token() -> Option<String> {
+    if let Some(target) = get_runtime_device_target() {
+        if target.token.is_some() {
+            return target.token;
+        }
+    }
     std::env::var(CLIENT_TOKEN_ENV).ok()
 }
 
@@ -821,6 +919,19 @@ mod tests {
                 .expect_err("must reject in client mode");
             assert!(err.to_string().contains("not supported in Client mode"));
         }
+    }
+
+    #[test]
+    fn activate_device_target_handles_local_direct_url_and_unknown_name() {
+        activate_device_target("").unwrap();
+        assert!(active_base_url().is_none());
+        activate_device_target("local").unwrap();
+        assert!(active_base_url().is_none());
+        activate_device_target("http://127.0.0.1:19876").unwrap();
+        assert_eq!(active_base_url().as_deref(), Some("http://127.0.0.1:19876"));
+        clear_runtime_device_target();
+        assert!(active_base_url().is_none());
+        assert!(activate_device_target("definitely-nonexistent-device-target-xyz").is_err());
     }
 
     #[test]

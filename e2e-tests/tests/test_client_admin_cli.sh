@@ -349,12 +349,12 @@ assert_contains "$script_missing_type_output" "requires an explicit script type"
 client script update request "$SCRIPT_NAME" -c 'log.info("client-e2e-updated");' >/dev/null
 client script rename request "$SCRIPT_NAME" "${SCRIPT_NAME}_renamed" >/dev/null
 SCRIPT_NAME="${SCRIPT_NAME}_renamed"
-set +e
-script_run_output="$(client script run request "$SCRIPT_NAME" 2>&1)"
-script_run_rc=$?
-set -e
-[[ "$script_run_rc" -ne 0 ]] || fail "Client script run unexpectedly ran locally"
-assert_contains "$script_run_output" "not supported in Client mode" "Client script run fails closed"
+script_run_output="$(client script run request "$SCRIPT_NAME" --json)"
+assert_json "$script_run_output" '.ok == true and .result.success == true' "Client script run executes remotely via Admin API"
+assert_json "$(BIFROST_DATA_DIR="$CALLER_DATA_DIR" "$BIFROST_BIN" --device lan breakpoint status --json)" '.ok == true' "top-level --device routes breakpoint CLI to saved Client target"
+assert_json "$(BIFROST_DATA_DIR="$CALLER_DATA_DIR" "$BIFROST_BIN" workers list --device lan --json)" '.ok == true' "subcommand --device routes workers CLI to saved Client target"
+assert_json "$(BIFROST_DATA_DIR="$CALLER_DATA_DIR" "$BIFROST_BIN" notify list --device lan --json)" '.ok == true' "subcommand --device routes notify CLI to saved Client target"
+assert_json "$(BIFROST_DATA_DIR="$CALLER_DATA_DIR" "$BIFROST_BIN" diagnostics all --device lan --json)" '.ok == true' "subcommand --device routes diagnostics CLI to saved Client target"
 
 client whitelist add 192.0.2.10 >/dev/null
 assert_contains "$(client whitelist list)" "192.0.2.10" "remote whitelist mutation uses Admin API"

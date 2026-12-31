@@ -340,8 +340,69 @@ fn rename_offline_script(
 }
 
 pub fn handle_script_command(action: ScriptCommands) -> bifrost_core::Result<()> {
+    let port = if super::client::is_active() {
+        9900
+    } else {
+        crate::process::read_runtime_port().unwrap_or(9900)
+    };
+    handle_script_command_with_port(action, port)
+}
+
+pub fn handle_script_command_with_port(
+    action: ScriptCommands,
+    port: u16,
+) -> bifrost_core::Result<()> {
+    if let ScriptCommands::Run {
+        ref args,
+        ref traffic_id,
+        ref input_file,
+        json,
+    } = action
+    {
+        if traffic_id.is_some() || input_file.is_some() || super::client::is_active() {
+            let selection = parse_lookup_args(args, "run")?;
+            let (script_type, name) = match selection.script_type {
+                Some(t) => (t.to_string(), selection.name),
+                None => {
+                    if super::client::is_active() {
+                        return Err(bifrost_core::BifrostError::Config(
+                            "Explicit script type is required when running against a remote device or Client target (e.g. bifrost script run request <name>)"
+                                .to_string(),
+                        ));
+                    }
+                    let data_dir = bifrost_storage::data_dir();
+                    let engine = ScriptEngine::new(ScriptEngineConfig {
+                        scripts_dir: data_dir.join("scripts"),
+                        ..Default::default()
+                    });
+                    let rt = tokio::runtime::Runtime::new().map_err(|e| {
+                        bifrost_core::BifrostError::Config(format!(
+                            "failed to create tokio runtime: {e}"
+                        ))
+                    })?;
+                    rt.block_on(engine.init()).map_err(|e| {
+                        bifrost_core::BifrostError::Config(format!("failed to init scripts: {e}"))
+                    })?;
+                    let (t, resolved_name) = find_matching_script(&engine, &rt, &selection.name)?;
+                    (t.to_string(), resolved_name)
+                }
+            };
+            let code = super::traffic_frames::handle_script_test_via_api(
+                port,
+                &script_type,
+                &name,
+                traffic_id.as_deref(),
+                input_file.as_deref(),
+                json,
+            );
+            if code != 0 {
+                std::process::exit(code);
+            }
+            return Ok(());
+        }
+    }
     if super::client::is_active() {
-        return handle_client_script_command(action, &ConfigApiClient::new("127.0.0.1", 9900));
+        return handle_client_script_command(action, &ConfigApiClient::new("127.0.0.1", port));
     }
     handle_script_command_with_runtime(action, super::config::runtime::live_config_api_client)
 }
@@ -351,10 +412,21 @@ fn handle_client_script_command(
     client: &ConfigApiClient,
 ) -> bifrost_core::Result<()> {
     match action {
-        ScriptCommands::List { r#type } => {
+        ScriptCommands::List { r#type, json } => {
             let response: serde_json::Value = client
                 .get("/scripts")
                 .map_err(bifrost_core::BifrostError::Config)?;
+            if json {
+                if let Some(ref filter) = r#type {
+                    let filtered = serde_json::json!({
+                        filter: response.get(filter).cloned().unwrap_or_else(|| serde_json::json!([]))
+                    });
+                    println!("{}", serde_json::to_string_pretty(&filtered)?);
+                } else {
+                    println!("{}", serde_json::to_string_pretty(&response)?);
+                }
+                return Ok(());
+            }
             let selected = r#type.map(|value| vec![value]).unwrap_or_else(|| {
                 vec![
                     "request".to_string(),
@@ -385,7 +457,7 @@ fn handle_client_script_command(
             }
             Ok(())
         }
-        ScriptCommands::Show { args } => {
+        ScriptCommands::Show { args, json } => {
             let selection = parse_lookup_args(&args, "show/get")?;
             let Some(script_type) = selection.script_type else {
                 return Err(bifrost_core::BifrostError::Config(
@@ -395,6 +467,10 @@ fn handle_client_script_command(
             let response = client
                 .get_script(&script_type.to_string(), &selection.name)
                 .map_err(bifrost_core::BifrostError::Config)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&response)?);
+                return Ok(());
+            }
             println!("Script: {} ({})", selection.name, script_type);
             println!("Content:");
             println!(
@@ -406,10 +482,7 @@ fn handle_client_script_command(
             );
             Ok(())
         }
-        ScriptCommands::Run { .. } => Err(bifrost_core::BifrostError::Config(
-            "script run is not supported in Client mode yet; the command was not executed locally"
-                .to_string(),
-        )),
+        ScriptCommands::Run { .. } => unreachable!(),
         other => handle_online_script_command(other, client),
     }
 }
@@ -441,7 +514,7 @@ fn handle_script_command_with_runtime(
         .map_err(|e| bifrost_core::BifrostError::Config(format!("failed to init scripts: {e}")))?;
 
     match action {
-        ScriptCommands::List { r#type } => {
+        ScriptCommands::List { r#type, json } => {
             let types: Vec<ScriptType> = if let Some(ref t) = r#type {
                 vec![parse_script_type(t)?]
             } else {
@@ -452,6 +525,34 @@ fn handle_script_command_with_runtime(
                     ScriptType::Parser,
                 ]
             };
+
+            if json {
+                let mut map = serde_json::Map::new();
+                for script_type in &types {
+                    let scripts = rt
+                        .block_on(engine.list_scripts(*script_type))
+                        .map_err(|e| {
+                            bifrost_core::BifrostError::Config(format!(
+                                "failed to list {} scripts: {e}",
+                                script_type
+                            ))
+                        })?;
+                    let names: Vec<serde_json::Value> = scripts
+                        .iter()
+                        .map(|info| serde_json::json!({ "name": info.name }))
+                        .collect();
+                    map.insert(script_type.to_string(), serde_json::Value::Array(names));
+                }
+                map.insert(
+                    "scripts_dir".to_string(),
+                    serde_json::Value::String(scripts_dir.display().to_string()),
+                );
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::Value::Object(map))?
+                );
+                return Ok(());
+            }
 
             let mut total = 0;
             for script_type in &types {
@@ -536,7 +637,7 @@ fn handle_script_command_with_runtime(
                 })?;
             println!("Script '{}' ({}) deleted successfully.", name, script_type);
         }
-        ScriptCommands::Show { args } => {
+        ScriptCommands::Show { args, json } => {
             let selection = parse_lookup_args(&args, "show/get")?;
             let (script_type, name) = match selection.script_type {
                 Some(script_type) => (script_type, selection.name),
@@ -551,11 +652,27 @@ fn handle_script_command_with_runtime(
                         script_type, name
                     ))
                 })?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "name": name,
+                        "type": script_type.to_string(),
+                        "content": content,
+                    }))?
+                );
+                return Ok(());
+            }
             println!("Script: {} ({})", name, script_type);
             println!("Content:");
             println!("{}", content);
         }
-        ScriptCommands::Run { args } => {
+        ScriptCommands::Run {
+            args,
+            traffic_id: _,
+            input_file: _,
+            json,
+        } => {
             let selection = parse_lookup_args(&args, "run")?;
             let (script_type, name) = match selection.script_type {
                 Some(script_type) => (script_type, selection.name),
@@ -606,7 +723,11 @@ fn handle_script_command_with_runtime(
             };
             result.script_name = name;
 
-            print_run_result(&result)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            } else {
+                print_run_result(&result)?;
+            }
         }
         ScriptCommands::Rename {
             r#type,
@@ -723,7 +844,10 @@ mod tests {
     async fn online_script_command_rejects_read_only_routing() {
         let server = MockServer::start().await;
         let error = handle_online_script_command(
-            ScriptCommands::List { r#type: None },
+            ScriptCommands::List {
+                r#type: None,
+                json: false,
+            },
             &client_for(&server),
         )
         .unwrap_err();
@@ -734,7 +858,10 @@ mod tests {
     async fn script_routing_uses_api_only_for_mutations() {
         let server = MockServer::start().await;
         let client = client_for(&server);
-        let list = ScriptCommands::List { r#type: None };
+        let list = ScriptCommands::List {
+            r#type: None,
+            json: false,
+        };
         assert!(!routes_script_mutation_to_api(&list));
         assert!(route_online_script_command(list, Some(&client))
             .unwrap()

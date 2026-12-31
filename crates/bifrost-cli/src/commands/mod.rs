@@ -1,10 +1,12 @@
 mod account;
 mod admin;
 pub mod agent;
+pub mod agent_cli_http;
 mod agent_manager;
 pub(crate) mod agent_schedule;
 mod app;
 mod bifrost_file;
+pub mod breakpoint;
 mod ca;
 mod caller_stream_frame;
 mod capture;
@@ -19,6 +21,7 @@ mod im;
 mod install_skill;
 pub mod keepawake;
 mod metrics;
+pub mod ops;
 pub mod policy;
 pub(crate) mod port;
 pub mod remote;
@@ -27,6 +30,7 @@ mod remote_grant;
 pub mod remote_mcp;
 mod remote_shell;
 mod remote_ssh_key;
+pub mod replay;
 mod restart;
 mod rule;
 mod script;
@@ -39,6 +43,7 @@ mod streamed_output;
 mod sync_cmd;
 mod system_proxy;
 mod traffic;
+pub mod traffic_frames;
 pub mod tray;
 pub(crate) mod tray_launcher;
 mod update_check;
@@ -47,7 +52,17 @@ mod upgrade_background;
 mod value;
 mod whitelist;
 
+pub use breakpoint::handle_breakpoint_command;
 pub use devtools::handle_devtools_command;
+pub use ops::{
+    handle_agent_skills, handle_ca_mobile_devices, handle_ca_trust_probe,
+    handle_diagnostics_command, handle_notify_command, handle_workers_command,
+};
+pub use replay::handle_replay_command;
+pub use traffic_frames::{
+    handle_rule_share_env, handle_rule_test, handle_rule_validate, handle_script_test_via_api,
+    handle_traffic_frames, TrafficFramesOptions,
+};
 
 #[cfg(test)]
 pub(crate) static UPGRADE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

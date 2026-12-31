@@ -86,7 +86,7 @@ fn handle_online_value_command(
                 .map_err(bifrost_core::BifrostError::Config)?;
             println!("Imported {} value(s) from '{}'.", count, file.display());
         }
-        ValueCommands::List | ValueCommands::Show { .. } => {
+        ValueCommands::List { .. } | ValueCommands::Show { .. } => {
             return Err(bifrost_core::BifrostError::Config(
                 "internal error: read-only value command routed as an online mutation".to_string(),
             ));
@@ -130,7 +130,7 @@ fn handle_client_value_command(
     client: &ConfigApiClient,
 ) -> bifrost_core::Result<()> {
     match action {
-        ValueCommands::List => {
+        ValueCommands::List { json } => {
             let response: serde_json::Value = client
                 .get("/values")
                 .map_err(bifrost_core::BifrostError::Config)?;
@@ -139,6 +139,13 @@ fn handle_client_value_command(
                 .and_then(|value| value.as_array())
                 .cloned()
                 .unwrap_or_default();
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({ "values": entries, "total": entries.len() })
+                );
+                return Ok(());
+            }
             if entries.is_empty() {
                 println!("No values defined.");
             } else {
@@ -158,17 +165,21 @@ fn handle_client_value_command(
             }
             Ok(())
         }
-        ValueCommands::Show { name } => {
+        ValueCommands::Show { name, json } => {
             let response: serde_json::Value = client
                 .get(&format!("/values/{}", urlencoding::encode(&name)))
                 .map_err(bifrost_core::BifrostError::Config)?;
-            println!(
-                "{}",
-                response
-                    .get("value")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or("")
-            );
+            if json {
+                println!("{}", serde_json::to_string(&response).unwrap_or_default());
+            } else {
+                println!(
+                    "{}",
+                    response
+                        .get("value")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or("")
+                );
+            }
             Ok(())
         }
         other => handle_online_value_command(other, client),
@@ -191,8 +202,19 @@ fn handle_value_command_with_runtime(
     let mut storage = ValuesStorage::with_dir(values_dir.clone())?;
 
     match action {
-        ValueCommands::List => {
+        ValueCommands::List { json } => {
             let entries = storage.list_entries()?;
+            if json {
+                let items: Vec<serde_json::Value> = entries
+                    .iter()
+                    .map(|e| serde_json::json!({ "name": e.name, "value": e.value }))
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::json!({ "values": items, "total": items.len() })
+                );
+                return Ok(());
+            }
             if entries.is_empty() {
                 println!("No values defined.");
                 println!();
@@ -208,9 +230,13 @@ fn handle_value_command_with_runtime(
                 println!("Values directory: {}", values_dir.display());
             }
         }
-        ValueCommands::Show { name } => {
+        ValueCommands::Show { name, json } => {
             if let Some(value) = storage.get_value(&name) {
-                println!("{}", value);
+                if json {
+                    println!("{}", serde_json::json!({ "name": name, "value": value }));
+                } else {
+                    println!("{}", value);
+                }
             } else {
                 return Err(bifrost_core::BifrostError::NotFound(format!(
                     "Value '{}' not found",
@@ -340,7 +366,8 @@ mod tests {
                 .unwrap_err();
         assert!(missing_error.to_string().contains("File not found"));
 
-        let routing_error = handle_online_value_command(ValueCommands::List, &client).unwrap_err();
+        let routing_error =
+            handle_online_value_command(ValueCommands::List { json: false }, &client).unwrap_err();
         assert!(routing_error
             .to_string()
             .contains("read-only value command"));
@@ -350,9 +377,11 @@ mod tests {
     async fn value_routing_uses_api_only_for_mutations() {
         let server = MockServer::start().await;
         let client = client_for(&server);
-        assert!(!routes_value_mutation_to_api(&ValueCommands::List));
+        assert!(!routes_value_mutation_to_api(&ValueCommands::List {
+            json: false
+        }));
         assert!(
-            route_online_value_command(ValueCommands::List, Some(&client))
+            route_online_value_command(ValueCommands::List { json: false }, Some(&client))
                 .unwrap()
                 .is_some()
         );

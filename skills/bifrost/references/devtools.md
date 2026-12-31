@@ -14,7 +14,7 @@
 - 无需手工管理 `session_id`。仅 1 个在线页面时自动选中；多页时传入 `--page <id或前缀>`、`--tab <tab_id>`、`--url <子串>`、`--origin <host>`，或设置环境变量 `BIFROST_DEVTOOLS_PAGE` / `BIFROST_DEVTOOLS_TAB`。
 - 页面刷新后可用 `--tab <tab_id>` 或旧 `--page`（服务端短期迁移表自动解析到新实例）。
 - 所有命令支持 `--format text|json|json-pretty|ndjson`、`--fresh`（同步等待页面回传最新快照）与 `--timeout <时长>`（超时退出码 `124`）。
-- 远端直连：`bifrost client devtools ...` 支持所有子命令。
+- 统一设备与远端直连：支持 `--device <设备或Client目标>`（本机默认或 `--device local`）以及 `bifrost client devtools ...`。
 
 ## 常用命令
 
@@ -38,9 +38,9 @@
   - `bifrost devtools network get <client_req_id|序号> --with-traffic --include-req-body --include-res-body --format json`
   - `bifrost devtools network tail [--status 5xx] [--with-traffic]`
   - `bifrost devtools network replay <client_req_id|序号> [--header Name:Value]`
-- **Storage**（Cookie 与命中敏感词的键默认掩码，传 `--show-values` 查看明文）：
-  - `bifrost devtools storage list [--area all|cookies|local|session] [--show-values]`
-  - `bifrost devtools storage get --area local <key> [--show-values]`
+- **Storage**（默认直接输出明文以方便 Agent 排障，需要脱敏时传 `--redact`，`--show-values` 保持兼容）：
+  - `bifrost devtools storage list [--area all|cookies|local|session] [--redact]`
+  - `bifrost devtools storage get --area local <key> [--redact]`
   - `bifrost devtools storage set --area local <key> <value>` / `storage delete --area local <key>`
 - **等待、监听与 CDP**：
   - `bifrost devtools wait page|console|network|dom ... --timeout 30s --format json`（超时返回 `124`）

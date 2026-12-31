@@ -322,3 +322,122 @@ fn devtools_help_exposes_agent_subcommands_and_global_flags() {
     let alias_help = run_help(&["dt"]);
     assert!(alias_help.contains("diagnose"));
 }
+
+#[test]
+fn full_cli_suite_exposes_agent_oriented_subcommands_and_device_flag() {
+    let root = run_help(&[]);
+    assert!(
+        root.contains("--device"),
+        "root --help should expose --device"
+    );
+
+    let bp = run_help(&["breakpoint"]);
+    for expected in [
+        "status", "enable", "disable", "config", "pending", "wait", "resume", "--device", "--json",
+    ] {
+        assert!(
+            bp.contains(expected),
+            "breakpoint --help should contain {expected}"
+        );
+    }
+    assert!(run_help(&["bp"]).contains("pending"));
+
+    let rp = run_help(&["replay"]);
+    for expected in [
+        "exec",
+        "import-curl",
+        "group",
+        "request",
+        "history",
+        "stats",
+        "--device",
+        "--json",
+    ] {
+        assert!(
+            rp.contains(expected),
+            "replay --help should contain {expected}"
+        );
+    }
+    assert!(run_help(&["rp"]).contains("import-curl"));
+
+    let workers = run_help(&["workers"]);
+    for expected in [
+        "list", "modes", "status", "start", "stop", "restart", "jobs", "--device", "--json",
+    ] {
+        assert!(
+            workers.contains(expected),
+            "workers --help should contain {expected}"
+        );
+    }
+
+    let notify = run_help(&["notify"]);
+    for expected in [
+        "list",
+        "unread",
+        "client-trust",
+        "read",
+        "read-all",
+        "--device",
+        "--json",
+    ] {
+        assert!(
+            notify.contains(expected),
+            "notify --help should contain {expected}"
+        );
+    }
+    assert!(run_help(&["notifications"]).contains("client-trust"));
+
+    let diag = run_help(&["diagnostics"]);
+    for expected in ["all", "process-resolver", "workers", "--device", "--json"] {
+        assert!(
+            diag.contains(expected),
+            "diagnostics --help should contain {expected}"
+        );
+    }
+    assert!(run_help(&["diag"]).contains("process-resolver"));
+
+    assert!(run_help(&["traffic"]).contains("frames"));
+    let frames = run_help(&["traffic", "frames"]);
+    for expected in [
+        "--frame-id",
+        "--after",
+        "--limit",
+        "--direction",
+        "--opcode",
+        "--json",
+    ] {
+        assert!(
+            frames.contains(expected),
+            "traffic frames --help should contain {expected}"
+        );
+    }
+
+    let rule_help = run_help(&["rule"]);
+    for expected in ["validate", "test", "share-env"] {
+        assert!(
+            rule_help.contains(expected),
+            "rule --help should contain {expected}"
+        );
+    }
+    assert!(run_help(&["rule", "list"]).contains("--json"));
+    assert!(run_help(&["rule", "active"]).contains("--json"));
+    assert!(run_help(&["rule", "show"]).contains("--json"));
+
+    assert!(run_help(&["value", "list"]).contains("--json"));
+    assert!(run_help(&["value", "show"]).contains("--json"));
+
+    assert!(run_help(&["script", "list"]).contains("--json"));
+    assert!(run_help(&["script", "show"]).contains("--json"));
+    let script_run = run_help(&["script", "run"]);
+    for expected in ["--traffic-id", "--input-file", "--json"] {
+        assert!(
+            script_run.contains(expected),
+            "script run --help should contain {expected}"
+        );
+    }
+
+    assert!(run_help(&["ca"]).contains("trust-probe"));
+    assert!(run_help(&["ca"]).contains("mobile-devices"));
+    assert!(run_help(&["agent"]).contains("skills"));
+    assert!(run_help(&["devtools", "storage", "list"]).contains("--redact"));
+}

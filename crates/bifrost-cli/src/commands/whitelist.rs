@@ -16,7 +16,14 @@ pub fn handle_whitelist_command(action: WhitelistCommands) -> bifrost_core::Resu
     let config = futures::executor::block_on(config_manager.config());
 
     match action {
-        WhitelistCommands::List => {
+        WhitelistCommands::List { json } => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({ "whitelist": config.access.whitelist, "allow_lan": config.access.allow_lan })
+                );
+                return Ok(());
+            }
             println!("Client IP Whitelist");
             println!("===================");
             if config.access.whitelist.is_empty() {
@@ -114,7 +121,14 @@ pub fn handle_whitelist_command(action: WhitelistCommands) -> bifrost_core::Resu
             }
             println!("Note: Restart the proxy server for changes to take effect.");
         }
-        WhitelistCommands::Status => {
+        WhitelistCommands::Status { json } => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({ "mode": config.access.mode.to_string(), "allow_lan": config.access.allow_lan, "whitelist": config.access.whitelist })
+                );
+                return Ok(());
+            }
             println!("Access Control Settings");
             println!("=======================");
             println!("Mode: {}", config.access.mode);
@@ -181,7 +195,7 @@ pub fn handle_whitelist_command(action: WhitelistCommands) -> bifrost_core::Resu
                 }
             }
         }
-        WhitelistCommands::Pending => {
+        WhitelistCommands::Pending { json } => {
             let port = crate::process::read_runtime_port().unwrap_or(9900);
             let client = ConfigApiClient::new("127.0.0.1", port);
 
@@ -189,6 +203,13 @@ pub fn handle_whitelist_command(action: WhitelistCommands) -> bifrost_core::Resu
                 .get_pending()
                 .map_err(bifrost_core::BifrostError::Config)?;
 
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({ "pending": pending, "total": pending.len() })
+                );
+                return Ok(());
+            }
             if pending.is_empty() {
                 println!("No pending access requests.");
             } else {
@@ -260,7 +281,7 @@ fn handle_client_whitelist_command(
     client: &ConfigApiClient,
 ) -> bifrost_core::Result<()> {
     match action {
-        WhitelistCommands::List | WhitelistCommands::Status => {
+        WhitelistCommands::List { .. } | WhitelistCommands::Status { .. } => {
             let value = client
                 .get_whitelist()
                 .map_err(bifrost_core::BifrostError::Config)?;
@@ -315,14 +336,24 @@ fn handle_client_whitelist_command(
                 );
             }
         },
-        WhitelistCommands::Pending => {
+        WhitelistCommands::Pending { json } => {
             let pending = client
                 .get_pending()
                 .map_err(bifrost_core::BifrostError::Config)?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&pending).unwrap_or_default()
-            );
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(
+                        &serde_json::json!({ "pending": pending, "total": pending.len() })
+                    )
+                    .unwrap_or_default()
+                );
+            } else {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&pending).unwrap_or_default()
+                );
+            }
         }
         WhitelistCommands::Approve { ip } => {
             client

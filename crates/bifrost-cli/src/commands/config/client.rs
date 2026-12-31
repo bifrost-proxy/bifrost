@@ -38,13 +38,13 @@ fn build_admin_api_blocking_client_builder(url: &str) -> reqwest::blocking::Clie
 
 impl ConfigApiClient {
     pub fn new(host: &str, port: u16) -> Self {
-        if let Ok(base_url) = std::env::var("BIFROST_INTERNAL_CLIENT_BASE_URL") {
-            // This value is emitted only by the validated Client envelope. If
-            // it is malformed, preserve it so the request fails closed; never
+        if let Some(base_url) = crate::commands::client::active_base_url() {
+            // This value is emitted by the validated Client envelope or `--device` target.
+            // If it is malformed, preserve it so the request fails closed; never
             // fall back to this machine's loopback Admin API.
             return Self {
                 base_url: format!("{}/_bifrost/api", base_url.trim_end_matches('/')),
-                bearer_token: std::env::var("BIFROST_INTERNAL_CLIENT_TOKEN").ok(),
+                bearer_token: crate::commands::client::active_token(),
             };
         }
         Self {

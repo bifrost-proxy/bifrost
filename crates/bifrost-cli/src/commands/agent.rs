@@ -295,6 +295,13 @@ pub fn handle_agent_command(
         AgentCommands::Followups { action } => {
             super::agent_manager::handle_agent_followups(host, port, action)
         }
+        AgentCommands::Skills { action } => {
+            let code = super::ops::handle_agent_skills(port, action);
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
         AgentCommands::ExternalRunnerWorker => {
             bifrost_admin::im_gateway::external_cli::run_worker_stdio()
                 .map_err(bifrost_core::BifrostError::Config)
