@@ -74,7 +74,15 @@ impl LossBrake {
         } else if self.lost >= 8 * 1200 && self.lost.saturating_mul(4) >= total {
             if let Some(previous) = self.severe_flight.replace(flight) {
                 let target = previous.max(flight).saturating_mul(2).max(128 * 1024);
-                self.cap = Some(self.cap.unwrap_or(target).min(target));
+                let cap = self.cap.unwrap_or(target);
+                // With sustained loss and no queue, allow a small probe only
+                // if both recent delivery samples support the current bound.
+                let next = if !queued && previous.min(flight) >= cap / 2 {
+                    cap.saturating_add(cap / 8)
+                } else {
+                    cap
+                };
+                self.cap = Some(next.min(target));
             }
         } else {
             self.severe_flight = None;
@@ -259,6 +267,36 @@ mod tests {
             bulk.ack(t + rtt * i, 1_000_000, rtt, base, 600_000);
         }
         assert_eq!(bulk.cap, Some(1_250_000));
+    }
+
+    #[test]
+    fn severe_loss_probes_only_when_delivery_recovers_without_a_queue() {
+        let t = Instant::now();
+        let rtt = Duration::from_millis(50);
+        let mut b = LossBrake::default();
+        b.ack(t, 0, rtt, rtt, 2_000_000);
+        for (i, (delivered, min_ms, expected)) in [
+            (30_000, 50, None),
+            (30_000, 50, Some(131_072)),
+            (90_000, 50, Some(131_072)),
+            (90_000, 35, Some(131_072)),
+            (90_000, 50, Some(147_456)),
+            (90_000, 50, Some(165_888)),
+            (90_000, 50, Some(180_000)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            b.lost = 50_000;
+            b.ack(
+                t + rtt * (i as u32 + 1),
+                delivered,
+                rtt,
+                Duration::from_millis(min_ms),
+                2_000_000,
+            );
+            assert_eq!(b.cap, expected);
+        }
     }
 
     #[test]
