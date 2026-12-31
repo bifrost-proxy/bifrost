@@ -123,4 +123,4 @@ bifrost browser emulate --reset [--tab-id <id>]
 ```
 
 - 在 `automation_repl` 中对应 `browser.diagnose()`、`browser.network(opts)`、`browser.networkDetail(requestId, opts)`、`browser.inspectStyle(opts)`、`browser.perf(opts)`、`browser.emulate(opts)`，以及代理开启时可用的 `devtools.*` 与 `traffic.*`。
-- 排查 iOS Safari、Android WebView 或无法挂 CDP 的远程 App 页面时，切换到 `bifrost devtools`（详见 `bifrost` 技能的 `references/devtools.md`）。
+- 面对不方便挂原生 CDP 或扩展的浏览器、桌面内嵌 WebView/Electron、远端测试机或移动端页面（如 Safari、Firefox、iOS/Android WebView）时，切换到代理全控 `bifrost devtools`（详见 `bifrost` 技能的 `references/devtools.md`）。

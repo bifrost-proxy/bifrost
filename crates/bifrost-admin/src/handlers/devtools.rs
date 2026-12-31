@@ -13,7 +13,7 @@ use crate::devtools::{
     bridge_command_queue_capacity, session_live_queue_capacity, BridgeClosePayload,
     BridgeConsolePayload, BridgeEvalPollPayload, BridgeEvalResultPayload, BridgeHelloPayload,
     BridgeNetworkPayload, BridgeNodeSelectedPayload, BridgeOverlayCommand, BridgeServerMessage,
-    DebugAdapterKind, DebugPage, DevtoolsGlobalEvent, DevtoolsMode, SharedBrowserDebugBroker,
+    DebugAdapterKind, DebugPage, DevtoolsGlobalEvent, SharedBrowserDebugBroker,
 };
 use crate::state::SharedAdminState;
 use crate::{is_remote_access_enabled, validate_admin_jwt};
@@ -1686,15 +1686,6 @@ async fn runtime_evaluate_response(
     page: &DebugPage,
     caller_client_id: Option<&str>,
 ) -> serde_json::Value {
-    if page.mode != DevtoolsMode::Control {
-        return serde_json::json!({
-            "id": id,
-            "error": {
-                "code": -32000,
-                "message": "requires_control"
-            }
-        });
-    }
     let expression = request
         .get("params")
         .and_then(|params| params.get("expression"))
@@ -3361,7 +3352,7 @@ mod coverage_boost {
     }
 
     #[tokio::test]
-    async fn runtime_evaluate_response_requires_control_mode() {
+    async fn runtime_evaluate_response_allows_full_control_without_read_only_lockout() {
         let page = base_page();
         let broker = Arc::new(BrowserDebugBroker::new());
         let req = json!({
@@ -3370,7 +3361,7 @@ mod coverage_boost {
             "params": { "expression": "1+1" }
         });
         let resp = runtime_evaluate_response(json!(1), &req, &broker, &page, None).await;
-        assert_eq!(resp["error"]["message"], json!("requires_control"));
+        assert_ne!(resp["error"]["message"], json!("requires_control"));
     }
 
     #[tokio::test]

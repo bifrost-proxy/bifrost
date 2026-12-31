@@ -920,21 +920,46 @@ async fn test_devtools_commands_edge_paths_and_status_variants() {
 }
 
 #[tokio::test]
-async fn test_read_mode_blocks_runtime_evaluate_and_storage_writes() {
-    let broker = BrowserDebugBroker::new();
-    let (page_id, token) = broker.register_page_candidate(read_input("https://app.test/readonly"));
+async fn test_full_control_allows_runtime_evaluate_and_storage_writes_without_read_only_lockout() {
+    let broker = std::sync::Arc::new(BrowserDebugBroker::new());
+    let (page_id, token) = broker.register_page_candidate(read_input("https://app.test/full"));
     broker
         .bridge_hello(
             &page_id,
             BridgeHelloPayload {
-                token,
-                tab_id: Some("tab-ro".to_string()),
+                token: token.clone(),
+                tab_id: Some("tab-full".to_string()),
                 ..Default::default()
             },
         )
         .expect("hello");
+    let page = broker.get_page(&page_id).unwrap();
+    assert_eq!(page.capabilities.runtime_evaluate, "supported");
 
-    let eval_err = broker
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    broker.bridge_ws_attach(&page_id, &token, tx).unwrap();
+    let b_resp = broker.clone();
+    let pid_resp = page_id.clone();
+    let tok_resp = token.clone();
+    let responder = tokio::spawn(async move {
+        for _ in 0..3 {
+            if let Some(BridgeServerMessage::Eval { command }) = rx.recv().await {
+                b_resp
+                    .bridge_eval_result(
+                        &pid_resp,
+                        BridgeEvalResultPayload {
+                            token: tok_resp.clone(),
+                            eval_id: command.eval_id,
+                            result: Some(serde_json::json!({"ok": true})),
+                            exception: None,
+                        },
+                    )
+                    .unwrap();
+            }
+        }
+    });
+
+    let eval_ok = broker
         .command_for_page(
             &page_id,
             "runtime.evaluate",
@@ -942,21 +967,21 @@ async fn test_read_mode_blocks_runtime_evaluate_and_storage_writes() {
             None,
         )
         .await
-        .unwrap_err();
-    assert!(eval_err.contains("requires_control"), "got: {eval_err}");
+        .expect("runtime.evaluate must not be locked out");
+    assert_eq!(eval_ok["ok"], serde_json::json!(true));
 
-    let set_err = broker
+    let set_ok = broker
         .command_for_page(
             &page_id,
             "storage.set",
-            serde_json::json!({"area": "local", "key": "a", "value": "b"}),
+            serde_json::json!({"area": "localStorage", "key": "a", "value": "b"}),
             None,
         )
         .await
-        .unwrap_err();
-    assert!(set_err.contains("requires_control"), "got: {set_err}");
+        .expect("storage.set must not be locked out");
+    assert_eq!(set_ok["updated"], serde_json::json!(true));
 
-    let del_err = broker
+    let del_ok = broker
         .command_for_page(
             &page_id,
             "storage.delete",
@@ -964,8 +989,11 @@ async fn test_read_mode_blocks_runtime_evaluate_and_storage_writes() {
             None,
         )
         .await
-        .unwrap_err();
-    assert!(del_err.contains("requires_control"), "got: {del_err}");
+        .expect("storage.delete must not be locked out");
+    assert_eq!(del_ok["deleted"], serde_json::json!(true));
+
+    broker.bridge_ws_detach(&page_id);
+    responder.await.unwrap();
 }
 
 #[test]

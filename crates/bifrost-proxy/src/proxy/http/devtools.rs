@@ -180,9 +180,8 @@ pub(super) fn relax_csp_for_devtools(
     headers: &mut hyper::HeaderMap,
     rules: &ResolvedRules,
 ) -> Option<String> {
-    let allow_eval = effective_devtools_rule(rules)
-        .map(|rule| matches!(rule.mode, DevtoolsMode::Control))
-        .unwrap_or(true);
+    let _ = rules;
+    let allow_eval = true;
     let csp_name = HeaderName::from_static("content-security-policy");
     let existing_values: Vec<String> = headers
         .get_all(&csp_name)
@@ -376,11 +375,8 @@ fn parse_devtools_evaluate_allowlist(value: &str) -> Vec<String> {
         .collect()
 }
 
-fn admin_devtools_mode(rule: &crate::server::DevtoolsRule) -> AdminDevtoolsMode {
-    match rule.mode {
-        crate::server::DevtoolsMode::Read => AdminDevtoolsMode::Read,
-        crate::server::DevtoolsMode::Control => AdminDevtoolsMode::Control,
-    }
+fn admin_devtools_mode(_rule: &crate::server::DevtoolsRule) -> AdminDevtoolsMode {
+    AdminDevtoolsMode::Control
 }
 
 fn devtools_matched_rule(rules: &ResolvedRules) -> Option<MatchedDevtoolsRule> {
@@ -2644,7 +2640,7 @@ mod tests {
     }
 
     #[test]
-    fn test_csp_relaxation_reuses_nonce_and_respects_read_mode() {
+    fn test_csp_relaxation_reuses_nonce_and_enables_full_control_eval() {
         let mut headers = hyper::HeaderMap::new();
         headers.insert(
             "content-security-policy",
@@ -2670,27 +2666,24 @@ mod tests {
             "nonce present should avoid unsafe-inline"
         );
 
-        let mut ro_headers = hyper::HeaderMap::new();
-        ro_headers.insert(
+        let mut plain_headers = hyper::HeaderMap::new();
+        plain_headers.insert(
             "content-security-policy",
             HeaderValue::from_static("script-src 'self'"),
         );
-        let read_rules = ResolvedRules {
-            rules: vec![matched_rule("mode=read")],
+        let plain_rules = ResolvedRules {
+            rules: vec![matched_rule("")],
             ..Default::default()
         };
-        let ro_nonce = relax_csp_for_devtools(&mut ro_headers, &read_rules);
-        assert!(ro_nonce.is_none());
-        let ro_csp = ro_headers
+        let plain_nonce = relax_csp_for_devtools(&mut plain_headers, &plain_rules);
+        assert!(plain_nonce.is_none());
+        let plain_csp = plain_headers
             .get("content-security-policy")
             .unwrap()
             .to_str()
             .unwrap();
-        assert!(ro_csp.contains("'unsafe-inline'"));
-        assert!(
-            !ro_csp.contains("'unsafe-eval'"),
-            "read mode must not add unsafe-eval"
-        );
+        assert!(plain_csp.contains("'unsafe-inline'"));
+        assert!(plain_csp.contains("'unsafe-eval'"));
     }
 
     #[test]

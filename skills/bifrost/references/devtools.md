@@ -48,10 +48,10 @@
   - `bifrost devtools cdp list` / `cdp call <Method> --params '<json>'`
 
 
-## 移动端（iOS / Android / App WebView）与防幻觉契约
+## 适用场景（非 CDP 浏览器 / WebView / 远端环境）与防幻觉契约
 
-- **同源桥接与降级**：`page_bridge` 默认连接页面同源 `location.host` 下的 `/_bifrost/api/devtools/bridge/<page_id>/ws`（避开 iOS/macOS `*.local` 默认跳过代理与 App WebView 域名白名单）；若 WebSocket 不可用，自动降级为同源 HTTP POST `/poll` 与上报，并支持 `pageshow` BFCache 恢复和触屏拾取。
+- **定位与全控模型**：`devtools://` 仿照 CDP 协议实现全量控制（DOM、样式、Console、Network、Storage、JS 求值与刷新），不局限于移动端——只要目标环境不方便挂原生 CDP 或浏览器扩展（如桌面 Safari/Firefox、内嵌 WebView/Electron、远端测试机/虚拟机、iOS Safari/WKWebView、Android WebView），均可直接通过代理开启。不设只读锁死边界，保证页面加载后随时可控可刷新。
+- **桥接通道与降级**：HTTPS 页面通过同源 `wss://<location.host>/_bifrost/api/devtools/bridge/<page_id>/ws` 通信，HTTP 页面依次尝试 `ws://bifrost.local` 与同源 `ws://<location.host>`；若 WebSocket 被环境阻断，自动降级为同源 HTTP POST `/poll` 与上报，并支持 `pageshow` BFCache 恢复和鼠标/触屏元素拾取。
 - **采集窗口（`capture_window`）**：`diagnose` 与 `snapshot` 均返回 `recording_since_ms`、`dom_version`、`console_evicted_count`、`network_evicted_count` 与 `bridge_transport`，先核对采集窗口再判断是否存在报错。
-- **跨域 Traffic 关联置信度**：同源带 `client_req_id` 的请求返回 `match_confidence: "exact"`；跨域请求无法注入自定义头时，`network get --with-traffic` 会查询 `/_bifrost/api/devtools/network/traffic-candidates` 并返回 `match_confidence: "candidate"` 与 `traffic_candidates` 候选列表，需人工或二次核对后再下结论。
+- **跨域 Traffic 关联置信度**：同源带 `client_req_id` 的请求返回 `match_confidence: "exact"`；跨域请求无法注入自定义头时，`network get --with-traffic` 会查询 `/_bifrost/api/devtools/network/traffic-candidates` 并返回 `match_confidence: "candidate"` 与 `traffic_candidates` 候选列表，需二次核对后再下结论。
 - **与 `automation_repl` 联动**：在 MCP `automation_repl` 中也可直接调用 `devtools.pages()`、`devtools.diagnose(pageId)`、`devtools.console(pageId)`、`devtools.network(pageId)`、`devtools.inspectStyle(pageId, { selector })` 及 `traffic.list()` / `traffic.get(id)` / `traffic.matchCandidates({ url, method })`（未启动代理时返回 `PROXY_NOT_RUNNING`）。
-- **只读模式边界**：`devtools://mode=read` 仅允许只读 DOM/样式/日志/网络查询，REST 与 CDP 侧均拦截 `runtime.evaluate` 与 `storage.set`/`storage.delete` 并返回 `requires_control`。

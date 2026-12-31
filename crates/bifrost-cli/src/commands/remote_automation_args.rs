@@ -1216,13 +1216,25 @@ pub struct BrowserStorageArgs {
 }
 
 #[derive(Subcommand, Clone, Debug)]
-pub enum RemoteBrowserAction {
-    /// Check Browser Use CDP connectivity, installed browsers, and tab count
-    Status {
-        /// Include verbose diagnostics (installed browsers, store URLs, local agents)
-        #[arg(long)]
-        verbose: bool,
-    },
+pub enum BrowserDevtoolsAction {
+    /// Read captured browser console and page error messages
+    Console(Box<BrowserConsoleArgs>),
+    /// List captured CDP network requests with capture_window metadata
+    Network(Box<BrowserNetworkArgs>),
+    /// Inspect headers and response/request body for a captured network request_id
+    NetworkDetail(Box<BrowserNetworkDetailArgs>),
+    /// Inspect real computed styles, box model, overflow, and center occlusion for an element
+    InspectStyle(Box<BrowserInspectStyleArgs>),
+    /// Capture a factual one-shot page health snapshot (errors, failed requests, nav timing)
+    Diagnose(Box<BrowserDiagnoseArgs>),
+    /// Read browser-native Navigation Timing, observed Web Vitals, resource sizes, and heap
+    Perf(Box<BrowserPerfArgs>),
+    /// Configure deterministic network, CPU, media, or UA emulation (echoes active_emulation)
+    Emulate(Box<BrowserEmulateArgs>),
+}
+
+#[derive(Subcommand, Clone, Debug)]
+pub enum BrowserNavigationAction {
     /// Attach to the user's already-open browser or launch using the user's default profile (pass --isolated-profile for a clean isolated profile)
     Launch {
         #[arg(long)]
@@ -1237,18 +1249,8 @@ pub enum RemoteBrowserAction {
         #[arg(long)]
         profile_directory: Option<String>,
     },
-    /// List open browser page tabs
-    Tabs {
-        /// Only list tabs claimed by the current automation session
-        #[arg(long)]
-        claimed_only: bool,
-    },
     /// Discover local Chromium browser profiles
     Profiles,
-    /// Claim ownership of a browser tab for the current automation session
-    ClaimTab { tab_id: String },
-    /// Release a previously claimed browser tab
-    ReleaseTab { tab_id: String },
     /// Close temporary tabs and release claimed user tabs without closing them
     FinalizeTabs,
     /// Open a new browser tab
@@ -1256,8 +1258,6 @@ pub enum RemoteBrowserAction {
         #[arg(default_value = "about:blank")]
         url: String,
     },
-    /// Close a browser tab by ID
-    CloseTab { tab_id: String },
     /// Bring a browser tab to the foreground by ID
     ActivateTab { tab_id: String },
     /// Navigate a tab to a URL
@@ -1278,34 +1278,24 @@ pub enum RemoteBrowserAction {
     Reload(Box<BrowserReloadArgs>),
     /// Configure viewport dimensions, DPR, mobile emulation, or color scheme
     SetViewport(Box<BrowserSetViewportArgs>),
-    /// Print the active or specified browser tab to PDF (base64 or --output file)
-    PrintPdf(Box<BrowserPrintPdfArgs>),
+}
+
+#[derive(Subcommand, Clone, Debug)]
+pub enum BrowserInteractionAction {
     /// Capture Accessibility tree (with diff) and optional screenshot for a tab
     State(Box<BrowserStateArgs>),
-    /// Extract readable Markdown page content from a tab
-    ExtractContent(Box<BrowserExtractContentArgs>),
     /// Configure browser-level download behavior and list/wait for downloads (prefer `bifrost repl` for multi-step download + completion monitoring)
     Downloads(Box<BrowserDownloadsArgs>),
     /// Inspect, set, or clear browser cookies
     Cookies(Box<BrowserCookiesArgs>),
-    /// Inspect, set, remove, or clear localStorage/sessionStorage entries
-    Storage(Box<BrowserStorageArgs>),
-    /// Capture tab screenshot as base64 PNG
-    Screenshot(Box<BrowserScreenshotArgs>),
     /// Click an AX element index, CSS selector, or viewport coordinate
     Click(Box<BrowserClickArgs>),
     /// Insert text into focused element, element index, or CSS selector
     TypeText(Box<BrowserTypeTextArgs>),
-    /// Replace the value of an editable element by AX index or CSS selector
-    SetValue(Box<BrowserSetValueArgs>),
-    /// Select an unambiguous text match or place the caret beside it in an editable field
-    SelectText(Box<BrowserSelectTextArgs>),
     /// Move the pointer over an element index, CSS selector, or coordinate
     Hover(Box<BrowserHoverArgs>),
     /// Drag from a source element/selector/coordinate to a destination
     Drag(Box<BrowserDragArgs>),
-    /// Select an option in a <select> element by value, label, or index
-    SelectOption(Box<BrowserSelectOptionArgs>),
     /// Attach local files to an <input type='file'> element
     UploadFile(Box<BrowserUploadFileArgs>),
     /// Accept or dismiss an active JavaScript dialog (alert/confirm/prompt)
@@ -1314,20 +1304,6 @@ pub enum RemoteBrowserAction {
     WaitFor(Box<BrowserWaitForArgs>),
     /// Wait for a matching network HTTP response (optionally with body)
     WaitForResponse(Box<BrowserWaitForResponseArgs>),
-    /// Read captured browser console and page error messages
-    Console(Box<BrowserConsoleArgs>),
-    /// List captured CDP network requests with capture_window metadata
-    Network(Box<BrowserNetworkArgs>),
-    /// Inspect headers and response/request body for a captured network request_id
-    NetworkDetail(Box<BrowserNetworkDetailArgs>),
-    /// Inspect real computed styles, box model, overflow, and center occlusion for an element
-    InspectStyle(Box<BrowserInspectStyleArgs>),
-    /// Capture a factual one-shot page health snapshot (errors, failed requests, nav timing)
-    Diagnose(Box<BrowserDiagnoseArgs>),
-    /// Read browser-native Navigation Timing, observed Web Vitals, resource sizes, and heap
-    Perf(Box<BrowserPerfArgs>),
-    /// Configure deterministic network, CPU, media, or UA emulation (echoes active_emulation)
-    Emulate(Box<BrowserEmulateArgs>),
     /// Dispatch a key chord (e.g. Return, Tab, Super+a)
     PressKey {
         key: String,
@@ -1346,10 +1322,55 @@ pub enum RemoteBrowserAction {
         #[arg(long)]
         tab_id: Option<String>,
     },
+}
+
+#[derive(Subcommand, Clone, Debug)]
+pub enum RemoteBrowserAction {
+    /// Check Browser Use CDP connectivity, installed browsers, and tab count
+    Status {
+        /// Include verbose diagnostics (installed browsers, store URLs, local agents)
+        #[arg(long)]
+        verbose: bool,
+    },
+    /// List open browser page tabs
+    Tabs {
+        /// Only list tabs claimed by the current automation session
+        #[arg(long)]
+        claimed_only: bool,
+    },
+    /// Claim ownership of a browser tab for the current automation session
+    ClaimTab { tab_id: String },
+    /// Release a previously claimed browser tab
+    ReleaseTab { tab_id: String },
+    /// Close a browser tab by ID
+    CloseTab { tab_id: String },
+    /// Print the active or specified browser tab to PDF (base64 or --output file)
+    PrintPdf(Box<BrowserPrintPdfArgs>),
+    /// Extract readable Markdown page content from a tab
+    ExtractContent(Box<BrowserExtractContentArgs>),
+    /// Inspect, set, remove, or clear localStorage/sessionStorage entries
+    Storage(Box<BrowserStorageArgs>),
+    /// Capture tab screenshot as base64 PNG
+    Screenshot(Box<BrowserScreenshotArgs>),
+    /// Replace the value of an editable element by AX index or CSS selector
+    SetValue(Box<BrowserSetValueArgs>),
+    /// Select an unambiguous text match or place the caret beside it in an editable field
+    SelectText(Box<BrowserSelectTextArgs>),
+    /// Select an option in a <select> element by value, label, or index
+    SelectOption(Box<BrowserSelectOptionArgs>),
     /// Execute multiple Browser Use steps sequentially in one request
     Batch(Box<AutomationBatchArgs>),
     /// Send a raw Chrome DevTools Protocol command to a tab
     Cdp(Box<BrowserCdpArgs>),
+    /// Tab launch, navigation, history, reload, and viewport subcommands
+    #[command(flatten)]
+    Navigation(BrowserNavigationAction),
+    /// DOM state, input, wait, cookies, downloads, and eval subcommands
+    #[command(flatten)]
+    Interaction(BrowserInteractionAction),
+    /// Web DevTools inspection, diagnostics, performance, and emulation subcommands
+    #[command(flatten)]
+    Devtools(BrowserDevtoolsAction),
 }
 
 #[cfg(test)]

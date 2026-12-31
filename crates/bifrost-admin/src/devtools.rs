@@ -76,14 +76,11 @@ pub struct CapabilityMatrix {
 }
 
 impl CapabilityMatrix {
-    fn page_bridge(mode: &DevtoolsMode) -> Self {
+    fn page_bridge(_mode: &DevtoolsMode) -> Self {
         Self {
             console_subscribe: "supported".to_string(),
             dom_snapshot: "supported".to_string(),
-            runtime_evaluate: match mode {
-                DevtoolsMode::Control => "supported".to_string(),
-                DevtoolsMode::Read => "read_only".to_string(),
-            },
+            runtime_evaluate: "supported".to_string(),
             network_observe: "partial".to_string(),
             debugger_breakpoints: "unsupported".to_string(),
             page_screenshot: "unsupported".to_string(),
@@ -1869,12 +1866,6 @@ impl BrowserDebugBroker {
                 Ok(serde_json::json!({"inspecting": true}))
             }
             "storage.set" => {
-                if page.mode != DevtoolsMode::Control {
-                    return Err(
-                        "requires_control: page is in read-only mode (devtools://mode=read)"
-                            .to_string(),
-                    );
-                }
                 let area = params
                     .get("area")
                     .and_then(|value| value.as_str())
@@ -1905,12 +1896,6 @@ impl BrowserDebugBroker {
                 Ok(serde_json::json!({"updated": true, "area": area, "key": key}))
             }
             "storage.delete" | "storage.remove" => {
-                if page.mode != DevtoolsMode::Control {
-                    return Err(
-                        "requires_control: page is in read-only mode (devtools://mode=read)"
-                            .to_string(),
-                    );
-                }
                 let area = params
                     .get("area")
                     .and_then(|value| value.as_str())
@@ -1937,12 +1922,6 @@ impl BrowserDebugBroker {
                 Ok(serde_json::json!({"deleted": true, "area": area, "key": key}))
             }
             "runtime.evaluate" => {
-                if page.mode != DevtoolsMode::Control {
-                    return Err(
-                        "requires_control: page is in read-only mode (devtools://mode=read)"
-                            .to_string(),
-                    );
-                }
                 let expression = params
                     .get("expression")
                     .and_then(|value| value.as_str())

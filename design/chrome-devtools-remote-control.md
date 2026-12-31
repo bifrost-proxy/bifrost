@@ -400,19 +400,20 @@ CDP WebSocket 仅允许 `localhost` / `127.0.0.1` 来源连接（或通过 `BIFR
 - Bridge token 只由代理注入脚本持有；页面伪造 postMessage 或猜 token 不应改变 Admin 侧页面状态。相关测试覆盖 `test_page_bridge_rejects_token_replay_or_mismatch`。
 
 
-## 2026-12 生产加固、移动端 WebView 通道与 AI 反幻觉升级
+## 2026-12 生产加固、非 CDP 浏览器/WebView 通道与 AI 反幻觉升级
 
-### 代理注入与移动端 WebView 加固
+### 代理注入与通用浏览器 / WebView 通道加固
 
-- **同源桥接与 HTTP POST 自动降级**：`page_bridge` 改为优先连接 `location.host` 同源 `/_bifrost/api/devtools/bridge/:page_id/ws`，避开 iOS/macOS `*.local` 默认代理绕过与 mDNS 劫持、App WebView 域名白名单和 `connect-src 'self'` CSP；WS 连续失败时自动降级到同源 HTTP POST `/poll`（单次拉取 `evals`、`dom_queries`、`overlays`、`snapshot_requests`）与上报。
-- **移动端生命周期与触控拾取**：补齐 `pageshow`（BFCache 恢复）与 `visibilitychange` 重连、`touchstart`/`touchmove`/`touchend` 触控元素拾取，以及 `device_metrics`（viewport、DPR、`visualViewport`、touch 与 standalone 状态）。
-- **零业务副作用与 CSP 适配**：`insert_devtools_bridge_script` 采用 ASCII 字节查找并插入 `<head ...>` 之后；`mark_devtools_static_resource_urls` 避开 HTML 注释、内联 `<script>`/`<style>`/`<textarea>`、`<script type="module">` 与非加载 `<link rel>`；`Element.prototype.setAttribute` 仅改写资源标签白名单；`XMLHttpRequest` 改为原型 Hook 保留 `DONE` 等静态常量与 `instanceof`；按 `Sec-Fetch-Dest` 跳过 `fetch()` HTML 局部片段；对命中 `devtools://` 的文档按需放宽 CSP（优先复用已有 `nonce`，仅 `mode=control` 放宽 `'unsafe-eval'`）。
+- **定位与全控 CDP 模型**：`devtools://` 仿照 CDP 协议实现全量控制能力，适用于任何不方便挂原生 CDP 或扩展的浏览器与 WebView 环境（桌面 Safari/Firefox、桌面内嵌 WebView/Electron、远端测试机/虚拟机，以及 iOS Safari/WKWebView、Android WebView 等）。所有挂载 `devtools://` 的页面默认全控，不设只读锁死边界，避免页面加载完成后无法刷新、无法求值或无法操作存储。
+- **桥接通道与 HTTP POST 自动降级**：`page_bridge` 在 HTTPS 页面下使用同源 `wss://<location.host>/_bifrost/api/devtools/bridge/:page_id/ws`，在 HTTP 页面下依次尝试 `ws://bifrost.local` 与同源 `ws://<location.host>`；当目标环境屏蔽 WebSocket 时自动降级到同源 HTTP POST `/poll`（单次拉取 `evals`、`dom_queries`、`overlays`、`snapshot_requests`）与事件上报。Admin 路由对内部 `/api/devtools/bridge/` 免除浏览器 CSRF 校验（由页面独立 `token` 鉴权），并保持 `bifrost.local:80` 明文转发不误触发 TLS 拦截。
+- **页面生命周期与触控拾取**：补齐 `pageshow`（BFCache 恢复）与 `visibilitychange` 重连、鼠标与触屏（`touchstart`/`touchmove`/`touchend`）元素拾取，以及 `device_metrics`（viewport、DPR、`visualViewport`、touch 与 standalone 状态）。
+- **零业务副作用与 CSP 适配**：`insert_devtools_bridge_script` 采用 ASCII 字节查找并插入 `<head ...>` 之后；`mark_devtools_static_resource_urls` 避开 HTML 注释、内联 `<script>`/`<style>`/`<textarea>`、`<script type="module">` 与非加载 `<link rel>`；`Element.prototype.setAttribute` 仅改写资源标签白名单；`XMLHttpRequest` 改为原型 Hook 保留 `DONE` 等静态常量与 `instanceof`；按 `Sec-Fetch-Dest` 跳过 `fetch()` HTML 局部片段；对命中 `devtools://` 的文档放宽 CSP（优先复用已有 `nonce`，始终允许全控 `eval` 与同源通信）。
 - **异常与失败网络完整采集**：补齐 `window.onerror`（含资源加载失败）、`unhandledrejection`、`Error` 不可枚举堆栈序列化、`fetch` rejection 失败记录、`local_req_id`（避免跨域多次请求被按 URL 覆盖）、SPA `history.pushState`/`replaceState` 路由同步与稳定 `WeakMap` `nodeId` + `dom_version`。
 
 ### Admin Broker、CDP 兼容层与防幻觉契约
 
-- `BrowserDebugBroker::command_for_page` 对 `runtime.evaluate`、`storage.set`、`storage.delete` 统一强制校验 `DevtoolsMode::Control` 并记录审计；移除 `try_write()` 静默丢事件；`bridge_hello` 按 `msg_id` 去重防止刷新重复累加；Cookie 写操作取消单边 `encodeURIComponent` 双重编码并校验 key 合法性。
+- `BrowserDebugBroker::command_for_page` 与 CDP `Runtime.evaluate` 统一按全控模式执行 `runtime.evaluate`、`storage.set`、`storage.delete` 并记录审计；移除 `try_write()` 静默丢事件；`bridge_hello` 按 `msg_id` 去重防止刷新重复累加；Cookie 写操作取消单边 `encodeURIComponent` 双重编码并校验 key 合法性。
 - 移除 `CSS.getComputedStyleForNode` 硬编码假样式 `default_computed_properties()`，改为实时调用目标页 `dom.styles`（含 `box_model` 与 `occluded_by` 中心点遮挡事实），离线时返回明确错误。
 - CDP 兼容层放行本机回环无 `Origin` 头的非浏览器客户端（Playwright/Puppeteer/CLI）并实现 `/_bifrost/api/devtools/cdp/browser` 浏览器级目标复用；`cdp_live_events` 改为按数量游标推进并填充真实请求/响应头。
 - 新增 `GET /_bifrost/api/devtools/network/traffic-candidates`，在跨域请求无 `client_req_id` 时返回 `match_confidence: "candidate"` 候选列表，精确匹配标记 `match_confidence: "exact"`。
-- 在 `bifrost-automation` 为可控 Chrome/Edge 补齐 `browser.network`、`browser.networkDetail`、`browser.console` 堆栈与过滤、`browser.inspectStyle`、`browser.diagnose`、`browser.perf`、`browser.emulate`（均附带 `capture_window` / `body_available` / `active_emulation` 防幻觉契约），并在 `automation_repl` 暴露 `devtools.*` 与 `traffic.*` 代理联查桥接。
+- 在 `bifrost-automation` 为本机及远端可控 Chrome/Edge 补齐 `browser.network`、`browser.networkDetail`、`browser.console` 堆栈与过滤、`browser.inspectStyle`、`browser.diagnose`、`browser.perf`、`browser.emulate`（均附带 `capture_window` / `body_available` / `active_emulation` 防幻觉契约），并在 `automation_repl` 暴露 `devtools.*` 与 `traffic.*` 代理联查桥接。
