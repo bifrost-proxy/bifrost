@@ -184,6 +184,7 @@ pub(super) fn mime_type_for_image_path(path: &Path) -> Option<&'static str> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum FollowUpContext {
+    ExplicitOnly,
     Help,
     Status,
     Welcome,

@@ -181,23 +181,29 @@ fn render_im_agent_outbound_context_with_manager_for_platform(
         request.filter(|r| managed_instructions::enabled(r)),
     ) {
         managed_instructions::mark_manager(request, capabilities.compact());
+        let caller = if event.source.user_id.is_none() {
+            "none"
+        } else {
+            crate::im_gateway::owner_auth::resolve_caller_role(
+                provider,
+                event.source.user_id.as_deref(),
+            )
+            .as_str()
+        };
         let mut facts = vec![
-            format!("[IM {provider_type}/{conversation_kind}] Provider: {} | bot={bot_identity} | proactive={readiness_label}", provider_id.expect("validated provider")),
+            format!(
+                "{provider_type}/{conversation_kind} provider={} caller={caller} proactive={readiness_label}",
+                provider_id.expect("validated provider")
+            ),
             block.to_owned(),
-            crate::im_gateway::owner_auth::render_trusted_caller_context(provider, event),
         ];
+        if crate::im_gateway::owner_auth::requires_owner_authorization_gate(provider, event) {
+            facts.push("Owner approval required for sensitive reads and writes.".to_owned());
+        }
         if let Some(doc) = event.message.as_ref().and_then(|m| m.doc_comment.as_ref()) {
             facts.push(format!(
-                "Document {} {} comment {}",
-                safe_inline_text(&doc.file_type),
-                safe_inline_text(&doc.file_token),
-                safe_inline_text(&doc.comment_id)
-            ));
-        }
-        if readiness == OutboundReadiness::Ready {
-            facts.push(format!(
-                "Schedule --idempotency-key 'im:{}'",
-                blake3::hash(event.event_id.as_bytes()).to_hex()
+                "Document {}",
+                serde_json::json!([doc.file_type, doc.file_token, doc.comment_id])
             ));
         }
         return facts.join("\n");
@@ -415,7 +421,7 @@ fn conversation_kind(event: &ImEvent) -> &'static str {
     }
 }
 
-fn safe_route_value(value: &str) -> Option<&str> {
+pub(super) fn safe_route_value(value: &str) -> Option<&str> {
     let value = value.trim();
     (!value.is_empty()
         && value.len() <= MAX_ROUTE_VALUE_BYTES
@@ -547,7 +553,7 @@ mod tests {
     }
 
     #[test]
-    fn managed_codex_messages_keep_caller_and_event_but_no_role_policy() {
+    fn managed_codex_messages_keep_current_caller_without_event_key_or_role_policy() {
         use crate::im_gateway::external_cli::{
             run_request_from_settings, ExternalCliAgentSettings,
         };
@@ -574,7 +580,8 @@ mod tests {
         };
         let (first, managed) = render(&event, Some("Current IM route"));
         assert!(managed && first.contains("Current IM route") && first.contains("Owner approval"));
-        assert!(first.contains("proactive=ready") && first.contains("--idempotency-key"));
+        assert!(first.contains("proactive=ready") && !first.contains("--idempotency-key"));
+        assert!(first.contains("caller=non_owner") && !first.contains("owner-open-id"));
         assert!(!first.contains("Browser") && !first.contains("im send --provider"));
         assert!(first.len() < 800);
         event.event_id = "other".into();

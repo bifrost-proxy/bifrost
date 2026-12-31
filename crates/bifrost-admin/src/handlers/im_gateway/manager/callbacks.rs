@@ -8,7 +8,7 @@ use tracing::{info, warn};
 use crate::im_gateway::delivery::WorkerUpdate;
 use crate::im_gateway::external_cli::ExternalCliRunStatus;
 use crate::im_gateway::manager_store::{ManagerTask, ManagerTaskStatus};
-use crate::im_gateway::manager_workspace::ensure_manager_workspace;
+use crate::im_gateway::manager_workspace::ensure_workspace_for_runner;
 use crate::im_gateway::types::{
     ImEvent, ImEventMessage, ImEventSource, ImProviderConfig, ImTarget,
 };
@@ -679,13 +679,12 @@ pub(super) async fn dispatch_manager_callback_turn(
                 &text,
                 false,
                 &updates,
+                false,
             )
             .await;
         }
         return CallbackTurnOutcome::Completed;
     }
-    let prompt = format_manager_callback_prompt(notices);
-
     let base_agent_config = service.agent_config_store.load();
     let provider_agent_config = effective_agent_config_for_provider(&base_agent_config, &provider);
     let external_config = service.external_cli_config_store.load();
@@ -719,8 +718,31 @@ pub(super) async fn dispatch_manager_callback_turn(
         return CallbackTurnOutcome::Completed;
     }
 
+    let codex = managed_instructions::enabled_for_settings(&effective.settings);
+    let prompt = if codex {
+        notices
+            .iter()
+            .map(|notice| {
+                let mut update = serde_json::json!({
+                    "worker": notice.task_id,
+                    "name": notice.name,
+                    "status": notice.status.as_str(),
+                    "question": notice.pending_question,
+                    "summary": notice.summary.as_deref().map(|s| truncate_chars(s,600)),
+                    "error": notice.error.as_deref().map(|s| truncate_chars(s,400)),
+                });
+                if let Some(fields) = update.as_object_mut() {
+                    fields.retain(|_, v| !v.is_null());
+                }
+                update.to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        format_manager_callback_prompt(notices)
+    };
     let work_dir = if provider.is_manager_mode() {
-        ensure_manager_workspace(&service.data_dir, &provider)
+        ensure_workspace_for_runner(&service.data_dir, &provider, codex)
             .unwrap_or_else(|_| provider_agent_config.resolve_work_dir())
     } else {
         provider_agent_config.resolve_work_dir()
@@ -799,6 +821,25 @@ pub(super) async fn dispatch_manager_callback_turn(
         }
         request.allow_work_dirs = allowed;
 
+        let mut synthetic_event = build_synthetic_callback_event(
+            &provider,
+            &current_route,
+            &key.parent_session_key,
+            &current_prompt,
+        );
+        if codex {
+            synthetic_event.source.user_id = None;
+        }
+        let client = service.provider_client(&provider);
+        if let Some(state) = persisted_state.as_ref() {
+            crate::im_gateway::external_cli::apply_external_cli_session_overrides_to_run_request(
+                &mut request,
+                Some(state),
+            );
+            let metadata = crate::im_gateway::session_state::metadata_from_state(state);
+            apply_external_cli_resume_metadata(&mut request, &metadata);
+        }
+
         let mgr_ctx = if provider.is_manager_mode() {
             let priority_worker = current_priority_worker_id
                 .as_deref()
@@ -848,27 +889,11 @@ pub(super) async fn dispatch_manager_callback_turn(
                 default_target.as_deref(),
                 priority_worker.as_ref(),
                 callback_is_group,
-                managed_instructions::enabled(&request),
+                managed_instructions::mode(&request),
             )
         } else {
             None
         };
-        let synthetic_event = build_synthetic_callback_event(
-            &provider,
-            &current_route,
-            &key.parent_session_key,
-            &current_prompt,
-        );
-        let client = service.provider_client(&provider);
-        if let Some(state) = persisted_state.as_ref() {
-            crate::im_gateway::external_cli::apply_external_cli_session_overrides_to_run_request(
-                &mut request,
-                Some(state),
-            );
-            let metadata = crate::im_gateway::session_state::metadata_from_state(state);
-            apply_external_cli_resume_metadata(&mut request, &metadata);
-        }
-
         let outbound_context = build_im_agent_outbound_context_for_request(
             &client,
             &provider,
@@ -876,8 +901,14 @@ pub(super) async fn dispatch_manager_callback_turn(
             mgr_ctx.as_deref(),
             Some(&mut request),
         );
-        request.instructions = if managed_instructions::resuming(&request) {
-            Some(outbound_context)
+        request.instructions = if managed_instructions::manager(&request) {
+            Some(managed_instructions::compose_manager(
+                &mut request,
+                &provider_agent_config,
+                effective.settings.instructions.as_deref(),
+                outbound_context,
+                managed_instructions::Source::WorkerCallback,
+            ))
         } else {
             crate::im_gateway::external_cli::
             compose_external_cli_message_instructions_with_channel_context(
@@ -906,10 +937,15 @@ pub(super) async fn dispatch_manager_callback_turn(
         } else {
             None
         };
+        let enforcement =
+            super::codex_turn::enforce(service, &provider, &synthetic_event, &mut request);
+        let handler = enforcement
+            .as_ref()
+            .and_then(|guard| guard.app_server_approval_handler.clone());
         let result = if is_callback_turn {
             match tokio::time::timeout(
                 callback_timeout_duration(),
-                runtime.run_with_progress(request, None),
+                runtime.run_with_progress_and_approval(request, None, handler),
             )
             .await
             {
@@ -920,9 +956,12 @@ pub(super) async fn dispatch_manager_callback_turn(
                 )),
             }
         } else {
-            runtime.run_with_progress(request, None).await
+            runtime
+                .run_with_progress_and_approval(request, None, handler)
+                .await
         };
 
+        drop(enforcement);
         if let Ok(ref run_result) = result {
             if is_callback_turn && matches!(run_result.status, ExternalCliRunStatus::Stopped) {
                 if turn_baseline.as_ref().is_some_and(|baseline| {
@@ -1037,7 +1076,7 @@ pub(super) async fn dispatch_manager_callback_turn(
         };
 
         if !reply_text.trim().is_empty() {
-            deliver_manager_callback_to_im(
+            deliver_callback_parts(
                 service,
                 &provider,
                 &current_route,
@@ -1045,10 +1084,24 @@ pub(super) async fn dispatch_manager_callback_turn(
                 if is_callback_turn { notices } else { &[] },
                 &reply_text,
                 true,
+                &[],
+                codex,
             )
             .await;
         }
 
+        if codex {
+            super::codex_turn::drain_queued(
+                service,
+                &provider.id,
+                &key.parent_session_key,
+                &effective.runner_id,
+                &effective.settings,
+                &mut session,
+            )
+            .await;
+            break;
+        }
         // Drain any inbound user messages queued while this Manager callback turn held the
         // session active so no inbound user message is ever orphaned in `queue_manager`.
         match service
@@ -1346,6 +1399,7 @@ pub(in crate::handlers::im_gateway) async fn deliver_manager_callback_to_im(
         text,
         consume_pending,
         &[],
+        false,
     )
     .await;
 }
@@ -1360,6 +1414,7 @@ async fn deliver_callback_parts(
     text: &str,
     consume_pending: bool,
     updates: &[WorkerUpdate],
+    explicit_only: bool,
 ) {
     let Some(receive_id) = route
         .im_receive_id
@@ -1564,7 +1619,11 @@ async fn deliver_callback_parts(
                 &provider.id,
                 Some(parent_session_key),
                 notices,
-                FollowUpContext::NormalReply,
+                if explicit_only {
+                    FollowUpContext::ExplicitOnly
+                } else {
+                    FollowUpContext::NormalReply
+                },
                 consume_pending,
             );
             if !suggestions.is_empty() {
