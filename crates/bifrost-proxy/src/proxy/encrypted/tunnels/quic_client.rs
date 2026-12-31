@@ -186,6 +186,7 @@ type H3ClientKeepalive = (
 );
 
 struct PooledConnection {
+    _adaptive: tokio::task::JoinSet<()>,
     _endpoint: Endpoint,
     connection: Connection,
     _h3: Option<H3ClientKeepalive>,
@@ -445,6 +446,12 @@ async fn dial_fresh(spec: &QuicUpstreamSpec) -> Result<Arc<PooledConnection>> {
     };
 
     Ok(Arc::new(PooledConnection {
+        _adaptive: super::quic::adaptive::monitor(
+            &connection,
+            spec.tuning,
+            ("upstream", spec.pool_key()),
+            None,
+        ),
         _endpoint: endpoint,
         connection,
         _h3: h3,

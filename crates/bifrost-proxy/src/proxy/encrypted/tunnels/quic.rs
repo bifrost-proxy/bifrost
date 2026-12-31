@@ -1,4 +1,5 @@
 //! Hysteria 2 HTTP/3 authentication and TUIC v5 TLS-exporter authentication.
+pub(super) mod adaptive;
 mod congestion;
 mod probe;
 pub(crate) use probe::Loopback;
@@ -307,7 +308,7 @@ pub(crate) async fn serve(
                 } else {
                     bifrost_storage::TunnelTuning::default()
                 };
-                let hysteria_cc_rx_bps = applied.hysteria_cc_rx_bps;
+                let tuning = applied;
                 let config = server_config.clone();
                 let accounts = auth.clone();
                 let site = site.clone();
@@ -370,7 +371,7 @@ pub(crate) async fn serve(
                         site.as_deref(),
                         &probe,
                         handle.clone(),
-                        hysteria_cc_rx_bps,
+                        tuning,
                         tunnel_tuning,
                     )
                     .await;
@@ -399,7 +400,7 @@ async fn session(
     site: Option<&Site>,
     probe: &Loopback,
     metrics: Option<QuicConnectionHandle>,
-    hysteria_cc_rx_bps: u64,
+    tuning: bifrost_storage::QuicTuning,
     tunnel_tuning: bifrost_storage::TunnelTuning,
 ) -> io::Result<()> {
     // Dropping the HTTP/3 connection also closes its underlying QUIC connection.
@@ -407,8 +408,11 @@ async fn session(
     let auth_start = Instant::now();
     let (user, _http) = match auth {
         Auth::Hysteria(_) => {
-            let (user, http) =
-                timeout(HANDSHAKE, hysteria(&c, &accounts, site, hysteria_cc_rx_bps)).await??;
+            let (user, http) = timeout(
+                HANDSHAKE,
+                hysteria(&c, &accounts, site, tuning.hysteria_cc_rx_bps),
+            )
+            .await??;
             let Some(user) = user else {
                 drop(accounts);
                 return web::serve(site.ok_or_else(denied)?, http).await;
@@ -445,6 +449,12 @@ async fn session(
         .private_identity(auth.protocol(), &account)
         .map(|identity| (routes.policies.clone(), identity));
     probe.authenticated(&user, &mut ctx);
+    let _adaptive = adaptive::monitor(
+        &c,
+        tuning,
+        ("inbound", auth.protocol(), &user, c.local_ip()),
+        metrics.clone(),
+    );
     let meter = account.connect(c.remote_address());
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(SAMPLE_INTERVAL_SECS));
     let mut prev = (0, 0);
@@ -866,6 +876,33 @@ mod transport_tuning_tests {
             server.accept().await.unwrap().await.unwrap()
         });
         let sender = sender.unwrap();
+        if limit == 1024 {
+            use bifrost_admin::vpn::quic_metrics::QuicMetricsRegistry;
+            let h = QuicMetricsRegistry::new().register(QuicConnectionMeta {
+                role: QuicHopRole::Inbound,
+                protocol: QuicProtocol::Tuic,
+                node: "listener".into(),
+                config_version: 1,
+                congestion_control: "auto".into(),
+            });
+            let fixed = bifrost_storage::QuicTuning {
+                congestion_control: bifrost_storage::CongestionControl::Cubic,
+                ..Default::default()
+            };
+            assert!(adaptive::monitor(&sender, fixed, 1, None).is_empty());
+            let _tasks = adaptive::monitor(&sender, Default::default(), 1, Some(h.clone()));
+            timeout(Duration::from_secs(3), async {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    if let Some(decision) = h.record_sample(snapshot_connection(&sender)).adaptive {
+                        assert_eq!(decision.reason, "baseline");
+                        break;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        }
         // Don't accept or release any streams: test the actual peer-visible credit.
         let mut held = Vec::new();
         timeout(Duration::from_secs(3), async {

@@ -168,9 +168,23 @@ pub struct DirectionMetrics {
     pub local_tx_tunnel_bps: Option<u64>,
 }
 
+/// Last local Auto backpressure decision. Rates are UDP transmit bytes/s,
+/// not application goodput. No path or account identifiers are exposed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct AdaptiveWindow {
+    pub reason: &'static str,
+    pub previous_bytes: u64,
+    pub window_bytes: u64,
+    pub before_bytes_sec: u64,
+    pub after_bytes_sec: Option<u64>,
+    pub rollbacks: u32,
+}
+
 /// One point-in-time sample for a QUIC connection time series.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct QuicMetricSample {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adaptive: Option<AdaptiveWindow>,
     /// Unix epoch milliseconds when the sample was recorded.
     pub ts_ms: u64,
     /// Monotonic milliseconds elapsed since connection establishment.
@@ -300,6 +314,7 @@ struct RateBaseline {
 }
 
 struct SamplingBuffer {
+    adaptive: Option<AdaptiveWindow>,
     lease_until: Option<Instant>,
     baseline: RateBaseline,
     latest: Option<QuicMetricSample>,
@@ -310,6 +325,7 @@ struct SamplingBuffer {
 impl SamplingBuffer {
     fn new() -> Self {
         Self {
+            adaptive: None,
             lease_until: None,
             baseline: RateBaseline::default(),
             latest: None,
@@ -528,6 +544,7 @@ impl ConnectionRecord {
         };
 
         let sample = QuicMetricSample {
+            adaptive: buf.adaptive,
             ts_ms: unix_ms(),
             elapsed_ms: now
                 .saturating_duration_since(self.established_instant)
@@ -679,6 +696,10 @@ pub struct QuicConnectionHandle {
 }
 
 impl QuicConnectionHandle {
+    pub fn set_adaptive_window(&self, decision: AdaptiveWindow) {
+        self.record.sampling.lock().adaptive = Some(decision);
+    }
+
     pub fn id(&self) -> &str {
         &self.record.id
     }

@@ -17,13 +17,56 @@ pub(super) struct Auto {
 impl ControllerFactory for Auto {
     fn build(self: Arc<Self>, now: Instant, mtu: u16) -> Box<dyn Controller> {
         Box::new(Startup {
+            brake: LossBrake::default(),
             pending: Some((self.max_rtt, mtu)),
             inner: self.bbr.clone().build(now, mtu),
         })
     }
 }
 
+// Quinn uses window() for both admission and pacing. A BBR estimate
+// learned during a short burst may outlive a sudden link capacity drop.
+// Bound it by recent ACK delivery only after substantial measured loss.
+#[derive(Clone, Copy, Default)]
+struct LossBrake {
+    start: Option<Instant>,
+    acked: u64,
+    lost: u64,
+    cap: Option<u64>,
+}
+
+impl LossBrake {
+    fn ack(&mut self, now: Instant, bytes: u64, rtt: Duration, native: u64) {
+        let elapsed = now.saturating_duration_since(*self.start.get_or_insert(now));
+        let period = rtt.clamp(Duration::from_millis(40), Duration::from_secs(1));
+        if elapsed > period * 5 {
+            *self = Self {
+                start: Some(now),
+                ..Default::default()
+            };
+        }
+        self.acked = self.acked.saturating_add(bytes);
+        if elapsed < period || elapsed > period * 5 {
+            return;
+        }
+        let total = self.acked.saturating_add(self.lost);
+        if self.lost >= 8 * 1200 && self.lost.saturating_mul(10) >= total {
+            // Allow 1.5 flights and a minimum burst. Never enlarge native CWND.
+            let flight = (self.acked as f64 * rtt.as_secs_f64() / elapsed.as_secs_f64()) as u64;
+            let target = flight.saturating_add(flight / 2).max(64 * 1024);
+            self.cap = Some(self.cap.unwrap_or(native).min(native).min(target));
+        } else if let Some(cap) = self.cap {
+            let probe = cap.saturating_add((cap / 8).max(1200));
+            self.cap = (probe < native).then_some(probe);
+        }
+        self.acked = 0;
+        self.lost = 0;
+        self.start = Some(now);
+    }
+}
+
 struct Startup {
+    brake: LossBrake,
     pending: Option<(Duration, u16)>,
     inner: Box<dyn Controller>,
 }
@@ -58,6 +101,7 @@ impl Controller for Startup {
     ) {
         self.select(now, sent);
         self.inner.on_ack(now, sent, bytes, limited, rtt);
+        self.brake.ack(now, bytes, rtt.get(), self.inner.window());
     }
 
     fn on_end_acks(&mut self, now: Instant, flight: u64, limited: bool, largest: Option<u64>) {
@@ -67,6 +111,7 @@ impl Controller for Startup {
     fn on_congestion_event(&mut self, now: Instant, sent: Instant, persistent: bool, lost: u64) {
         // Never reset a controller in recovery, even if the first ACK is fast.
         self.pending = None;
+        self.brake.lost = self.brake.lost.saturating_add(lost);
         self.inner.on_congestion_event(now, sent, persistent, lost);
     }
 
@@ -78,16 +123,19 @@ impl Controller for Startup {
     }
 
     fn window(&self) -> u64 {
-        self.inner.window()
+        self.inner.window().min(self.brake.cap.unwrap_or(u64::MAX))
     }
     fn initial_window(&self) -> u64 {
         self.inner.initial_window()
     }
     fn metrics(&self) -> ControllerMetrics {
-        self.inner.metrics()
+        let mut metrics = self.inner.metrics();
+        metrics.congestion_window = self.window();
+        metrics
     }
     fn clone_box(&self) -> Box<dyn Controller> {
         Box::new(Self {
+            brake: self.brake,
             pending: self.pending,
             inner: self.inner.clone_box(),
         })
@@ -114,6 +162,30 @@ mod tests {
             .into_any()
             .downcast::<Startup>()
             .unwrap()
+    }
+
+    #[test]
+    fn loss_brake_tracks_delivery_without_increasing_native_window() {
+        let t = Instant::now();
+        let period = Duration::from_millis(50);
+        let mut a = fresh(t);
+        let b = fresh(t);
+        a.brake.ack(t, 40_000, period, 300_000);
+        a.on_congestion_event(t, t, false, 20_000);
+        a.brake.ack(t + period, 40_000, period, 300_000);
+        assert_eq!(a.brake.cap, Some(120_000));
+        assert!(a.window() <= a.inner.window());
+        assert_eq!(a.metrics().congestion_window, a.window());
+        assert_eq!(b.brake.cap, None);
+        a.brake.ack(t + period * 2, 80_000, period, 300_000);
+        assert_eq!(a.brake.cap, Some(135_000));
+        a.brake.ack(t + period * 3, 80_000, period, 145_000);
+        assert_eq!(a.brake.cap, None);
+        a.brake.lost = 10_000;
+        a.brake.ack(t + period * 4, 1200, period, 300_000);
+        assert_eq!(a.brake.cap, Some(65_536));
+        a.brake.ack(t + period * 10, 1200, period, 300_000);
+        assert_eq!(a.brake.cap, None);
     }
 
     #[test]

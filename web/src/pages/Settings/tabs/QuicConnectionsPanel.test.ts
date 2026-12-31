@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildSanitizedExport } from "./QuicConnectionsPanel";
+import { adaptiveReason, buildSanitizedExport } from "./QuicConnectionsPanel";
 import type { QuicConnectionDetail } from "../../../api/listeners";
 
 describe("QuicConnectionsPanel sanitized export", () => {
@@ -73,6 +73,12 @@ describe("QuicConnectionsPanel sanitized export", () => {
     markers: [],
     samples: [],
   };
+
+  it("localizes decisions and handles newer server reasons", () => {
+    expect(adaptiveReason("rollback", (_, zh) => zh)).toContain("回退");
+    expect(adaptiveReason("pressure", (en) => en)).toContain("loss");
+    expect(adaptiveReason("new", (en) => en)).toBe("Unknown");
+  });
 
   it("produces sanitized export payload preserving null unavailable fields", () => {
     const exported = buildSanitizedExport(sampleDetail, null);
