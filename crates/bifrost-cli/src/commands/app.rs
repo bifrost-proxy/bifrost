@@ -455,7 +455,12 @@ fn install_or_upgrade_app(request: AppInstallRequest) -> Result<(), BifrostError
         &install_path,
         desktop_was_shut_down,
         install_result,
-        restart_desktop_app,
+        |path| {
+            if !super::upgrade::desktop_app_is_running(path) {
+                restart_desktop_app(path)?;
+            }
+            super::upgrade::verify_previous_runtime_recovery(previous_runtime.as_ref())
+        },
     )?;
     println!("{}", "✓ Desktop app installed successfully.".bright_green());
 

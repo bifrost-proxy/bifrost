@@ -888,6 +888,7 @@ pub(super) fn update_desktop_app_with_runtime_and_package(
     };
     let effective_package =
         prepared_package.or_else(|| downloaded_package.as_ref().map(|p| p.path()));
+    let parent_lock_data_dir = get_bifrost_dir()?;
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     let previous_runtime = runtime_snapshot.or_else(capture_desktop_runtime_for_recovery);
@@ -908,20 +909,17 @@ pub(super) fn update_desktop_app_with_runtime_and_package(
     }
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     if let Some(snapshot) = &relaunch_snapshot {
-        let marker_result = get_bifrost_dir().and_then(|data_dir| {
-            fs::write(
-                data_dir.join("desktop-upgrade-relaunch.json"),
-                snapshot.to_string(),
-            )
-            .map_err(BifrostError::Io)
-        });
+        let marker_result = fs::write(
+            parent_lock_data_dir.join("desktop-upgrade-relaunch.json"),
+            snapshot.to_string(),
+        )
+        .map_err(BifrostError::Io);
         marker_result.map_err(|error| {
-            restore_desktop_after_failed_companion(
-                &app_path,
-                desktop_was_shut_down,
-                error,
-                crate::commands::app::restart_desktop_app,
-            )
+            if desktop_was_shut_down {
+                recover_desktop_after_failed_shutdown(&app_path, error, previous_runtime.as_ref())
+            } else {
+                error
+            }
         })?;
     }
     let args = post_upgrade_desktop_app_args_with_package(
@@ -931,14 +929,6 @@ pub(super) fn update_desktop_app_with_runtime_and_package(
         effective_package,
     );
     let environment = desktop_companion_environment(mode);
-    let parent_lock_data_dir = get_bifrost_dir().map_err(|error| {
-        restore_desktop_after_failed_companion(
-            &app_path,
-            desktop_was_shut_down,
-            error,
-            crate::commands::app::restart_desktop_app,
-        )
-    })?;
     let progress_watch = (mode == DesktopCompanionMode::DesktopHandoff).then(|| {
         ChildProgressWatch::new(
             &parent_lock_data_dir,
@@ -985,12 +975,17 @@ pub(super) fn update_desktop_app_with_runtime_and_package(
                 let _ = fs::remove_file(path);
             }
         }
-        restore_desktop_after_failed_companion(
-            &app_path,
-            desktop_was_shut_down,
-            error,
-            crate::commands::app::restart_desktop_app,
-        )
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        if desktop_was_shut_down {
+            return recover_desktop_after_failed_shutdown(
+                &app_path,
+                error,
+                previous_runtime.as_ref(),
+            );
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let _ = desktop_was_shut_down;
+        error
     })
 }
 
@@ -1230,38 +1225,52 @@ pub(crate) fn recover_desktop_after_failed_shutdown(
             error,
             installed_desktop_app_is_running,
             crate::commands::app::restart_desktop_app,
-            || {
-                let Some(expected) = previous_runtime else {
-                    return Err(BifrostError::Config(
-                        "no previously verified runtime snapshot".into(),
-                    ));
-                };
-                let deadline = Instant::now() + DESKTOP_UPGRADE_SHUTDOWN_TIMEOUT;
-                loop {
-                    if let (Some(observed), Some(recorded)) = (
-                        crate::process::discover_bifrost_runtime(expected.port),
-                        read_runtime_info(),
-                    ) {
-                        if recovery_runtime_matches(expected, &observed, &recorded) {
-                            eprintln!("{}", "✓ Previous Bifrost service is responding at its original port and ownership.".bright_green());
-                            return Ok(());
-                        }
-                    }
-                    if Instant::now() >= deadline {
-                        return Err(BifrostError::Config(format!(
-                            "no matching responsive Bifrost runtime at original port {} (expected {:?} ownership)",
-                            expected.port, expected.start_mode
-                        )));
-                    }
-                    thread::sleep(Duration::from_millis(200));
-                }
-            },
+            || verify_previous_runtime_recovery(previous_runtime),
         )
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = (app_path, previous_runtime);
         error
+    }
+}
+
+/// Verify actual Admin health for the original profile; a launch receipt
+/// alone cannot prove that the old service and system proxy intent are back.
+pub(crate) fn verify_previous_runtime_recovery(
+    previous_runtime: Option<&RuntimeInfo>,
+) -> Result<(), BifrostError> {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        let Some(expected) = previous_runtime else {
+            return Err(BifrostError::Config(
+                "no previously verified runtime snapshot".into(),
+            ));
+        };
+        let deadline = Instant::now() + DESKTOP_UPGRADE_SHUTDOWN_TIMEOUT;
+        loop {
+            if let (Some(observed), Some(recorded)) = (
+                crate::process::discover_bifrost_runtime(expected.port),
+                read_runtime_info(),
+            ) {
+                if recovery_runtime_matches(expected, &observed, &recorded) {
+                    eprintln!("{}", "✓ Previous Bifrost service is responding at its original port and ownership.".bright_green());
+                    return Ok(());
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(BifrostError::Config(format!(
+                    "no matching responsive Bifrost runtime at original port {} (expected {:?} ownership)",
+                    expected.port, expected.start_mode
+                )));
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = previous_runtime;
+        Ok(())
     }
 }
 
