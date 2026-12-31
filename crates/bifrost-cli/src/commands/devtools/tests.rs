@@ -1857,7 +1857,10 @@ fn dispatch_watch_tails_cdp_call_and_remaining_cli_branches() {
                 "pg_demo",
                 "eval",
                 "--file",
-                "/tmp/does-not-exist-bifrost-devtools.js"
+                tmp.path()
+                    .join("does-not-exist-bifrost-devtools.js")
+                    .to_str()
+                    .unwrap()
             ]),
             2_000
         ),
