@@ -29,6 +29,14 @@ pub struct ImAgentSessionState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_override: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_override_source: Option<String>,
@@ -507,6 +515,10 @@ fn normalize_state(state: &mut ImAgentSessionState) -> Result<(), String> {
     state.external_thread_id = normalize_optional(state.external_thread_id.take());
     state.history_path = normalize_optional(state.history_path.take());
     state.work_dir = normalize_optional(state.work_dir.take());
+    state.provider_id = normalize_optional(state.provider_id.take());
+    state.provider_type = normalize_optional(state.provider_type.take());
+    state.conversation_scope = normalize_optional(state.conversation_scope.take());
+    state.trust_level = normalize_optional(state.trust_level.take());
     state.model_override = normalize_optional(state.model_override.take());
     state.model_override_source = normalize_optional(state.model_override_source.take());
     state.reasoning_effort_override = normalize_optional(state.reasoning_effort_override.take());

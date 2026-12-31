@@ -30,7 +30,7 @@ pub(crate) struct SpawnCommandArgs {
     pub raw_json: bool,
 }
 
-fn manager_url(host: &str, port: u16, path: &str) -> String {
+pub(crate) fn manager_url(host: &str, port: u16, path: &str) -> String {
     format!("http://{host}:{port}{MANAGER_API_PREFIX}{path}")
 }
 
@@ -61,7 +61,7 @@ fn parse_ureq_response(
     }
 }
 
-fn http_get_json(url: &str, context: &str) -> Result<Value> {
+pub(crate) fn http_get_json(url: &str, context: &str) -> Result<Value> {
     let res = bifrost_core::direct_ureq_agent().get(url).call();
     parse_ureq_response(res, context)
 }
@@ -78,7 +78,7 @@ fn http_delete_json(url: &str, body: &Value, context: &str) -> Result<Value> {
     parse_ureq_response(res, context)
 }
 
-fn print_json(value: &Value) {
+pub(crate) fn print_json(value: &Value) {
     println!(
         "{}",
         serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_string())
@@ -1884,7 +1884,12 @@ mod tests {
                 json: true,
             },
             AgentCommands::Sessions {
+                action: None,
                 adapter: None,
+                workspace: None,
+                provider: None,
+                requester_session: None,
+                exclude: None,
                 limit: 10,
                 json: true,
             },

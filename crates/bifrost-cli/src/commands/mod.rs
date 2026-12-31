@@ -2,6 +2,7 @@ mod account;
 mod admin;
 pub mod agent;
 mod agent_manager;
+mod agent_peer_sessions;
 pub(crate) mod agent_schedule;
 mod app;
 mod bifrost_file;

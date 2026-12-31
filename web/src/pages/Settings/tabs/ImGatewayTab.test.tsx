@@ -488,4 +488,65 @@ describe("ImGatewayTab group_reply_in_thread switch", () => {
       }),
     );
   });
+
+  it("renders manager_session_scope select in provider edit modal and preserves per_conversation on save", async () => {
+    vi.mocked(imGatewayApi.listProviders).mockResolvedValue([
+      {
+        id: "feishu-scope-ui",
+        provider_type: "feishu",
+        display_name: "Feishu Scope UI",
+        enabled: true,
+        app_id: "cli_scope_ui",
+        event_connection_enabled: true,
+        event_types: ["message.receive"],
+        agent_config: {
+          mode: "manager",
+          manager_session_scope: "per_conversation",
+        },
+        created_at: 1,
+        updated_at: 1,
+      },
+    ]);
+
+    await act(async () => {
+      root.render(
+        <MemoryRouter>
+          <ConfigProvider>
+            <ImGatewayTab visibleSections={["connections"]} />
+          </ConfigProvider>
+        </MemoryRouter>,
+      );
+    });
+    await flush();
+
+    const editButtons = Array.from(container.querySelectorAll<HTMLButtonElement>("button")).filter(
+      (btn) => btn.querySelector(".anticon-edit") !== null,
+    );
+    await act(async () => {
+      editButtons[0].click();
+    });
+    await flush();
+
+    const scopeSelect = document.body.querySelector(
+      '[data-testid="settings-im-provider-manager-session-scope-select"]',
+    );
+    expect(scopeSelect).not.toBeNull();
+
+    const okButton = document.body.querySelector<HTMLButtonElement>(
+      ".ant-modal-footer .ant-btn-primary",
+    );
+    await act(async () => {
+      okButton?.click();
+    });
+    await flush();
+
+    expect(imGatewayApi.updateProvider).toHaveBeenCalledWith(
+      "feishu-scope-ui",
+      expect.objectContaining({
+        agent_config: expect.objectContaining({
+          manager_session_scope: "per_conversation",
+        }),
+      }),
+    );
+  });
 });

@@ -614,21 +614,33 @@ fn build_synthetic_callback_event(
                 .filter(|v| !v.is_empty())
         })
         .map(ToString::to_string);
-    let is_group = parent_session_key.contains(":group:")
-        || route.im_reply_in_thread
-        || route
-            .im_thread_id
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|v| !v.is_empty());
+    let is_p2p_thread = parent_session_key.contains(":p2p:");
+    let is_group = !is_p2p_thread
+        && (parent_session_key.contains(":group:")
+            || route.im_reply_in_thread
+            || route
+                .im_thread_id
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|v| !v.is_empty()));
     let chat_type = if is_group { "group" } else { "p2p" }.to_string();
-    let user_id = provider.owner_open_id.clone().or_else(|| {
-        if route.im_receive_id_type.as_deref() == Some("open_id") {
-            receive_id.clone()
-        } else {
-            None
-        }
-    });
+    let user_id = if matches!(
+        provider.provider_type,
+        crate::im_gateway::types::ImProviderType::Weixin
+            | crate::im_gateway::types::ImProviderType::WeChat
+    ) && !is_group
+        && receive_id.is_some()
+    {
+        receive_id.clone()
+    } else {
+        provider.owner_open_id.clone().or_else(|| {
+            if route.im_receive_id_type.as_deref() == Some("open_id") {
+                receive_id.clone()
+            } else {
+                None
+            }
+        })
+    };
     let thread_id = route
         .im_thread_id
         .as_deref()
@@ -933,28 +945,29 @@ pub(super) async fn dispatch_manager_callback_turn(
                     .map(str::trim)
                     .filter(|v| !v.is_empty())
             });
-            let callback_is_group = key.parent_session_key.contains(":group:")
-                || current_route.im_reply_in_thread
-                || thread_id.is_some()
-                || (current_route.im_receive_id_type.as_deref() == Some("chat_id")
-                    && current_route
-                        .im_receive_id
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|v| !v.is_empty())
-                        .is_some_and(|cid| {
-                            service
-                                .group_context_store
-                                .binding_by_session(
-                                    &crate::im_gateway::group_context::build_group_session_key(
-                                        &provider.id,
-                                        cid,
-                                    ),
-                                )
-                                .ok()
-                                .flatten()
-                                .is_some()
-                        }));
+            let callback_is_group = !key.parent_session_key.contains(":p2p:")
+                && (key.parent_session_key.contains(":group:")
+                    || current_route.im_reply_in_thread
+                    || thread_id.is_some()
+                    || (current_route.im_receive_id_type.as_deref() == Some("chat_id")
+                        && current_route
+                            .im_receive_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|v| !v.is_empty())
+                            .is_some_and(|cid| {
+                                service
+                                    .group_context_store
+                                    .binding_by_session(
+                                        &crate::im_gateway::group_context::build_group_session_key(
+                                            &provider.id,
+                                            cid,
+                                        ),
+                                    )
+                                    .ok()
+                                    .flatten()
+                                    .is_some()
+                            })));
             super::render_manager_runtime_context_for_source(
                 &service.data_dir,
                 service.proxy_port,
@@ -2788,5 +2801,60 @@ mod tests {
             "im:feishu-dedup:group:oc_group_alpha_001",
             &baseline,
         ));
+    }
+
+    #[test]
+    fn synthetic_callback_event_preserves_p2p_thread_and_weixin_dm_recipient() {
+        let feishu = ImProviderConfig {
+            id: "feishu-cb".into(),
+            provider_type: crate::im_gateway::types::ImProviderType::Feishu,
+            display_name: "Feishu".into(),
+            enabled: true,
+            base_url: None,
+            app_id: None,
+            secret_ref: None,
+            owner_open_id: Some("ou_owner".into()),
+            owner_auth_enabled: true,
+            non_owner_dm_policy: Default::default(),
+            event_connection_enabled: true,
+            event_types: Vec::new(),
+            agent_config: None,
+            group_thread_auto_follow: None,
+            created_at: 0,
+            updated_at: 0,
+        };
+        let p2p_route = CallbackRoute {
+            im_receive_id_type: Some("chat_id".into()),
+            im_receive_id: Some("oc_p2p".into()),
+            im_reply_to_message_id: Some("om_root".into()),
+            im_reply_in_thread: true,
+            im_thread_id: Some("omt_p2p_1".into()),
+        };
+        let ev = build_synthetic_callback_event(
+            &feishu,
+            &p2p_route,
+            "im:feishu-cb:p2p:oc_p2p:thread:omt_p2p_1",
+            "done",
+        );
+        assert_eq!(ev.source.chat_type.as_deref(), Some("p2p"));
+        assert_eq!(
+            ev.message.as_ref().and_then(|m| m.thread_id.as_deref()),
+            Some("omt_p2p_1")
+        );
+
+        let mut wx = feishu.clone();
+        wx.id = "wx-cb".into();
+        wx.provider_type = crate::im_gateway::types::ImProviderType::Weixin;
+        wx.owner_open_id = Some("wx_owner".into());
+        let wx_route = CallbackRoute {
+            im_receive_id_type: Some("user_id".into()),
+            im_receive_id: Some("wx_user_b".into()),
+            im_reply_to_message_id: None,
+            im_reply_in_thread: false,
+            im_thread_id: None,
+        };
+        let wx_ev = build_synthetic_callback_event(&wx, &wx_route, "wx-cb:wx_user_b", "done");
+        assert_eq!(wx_ev.source.chat_type.as_deref(), Some("p2p"));
+        assert_eq!(wx_ev.source.user_id.as_deref(), Some("wx_user_b"));
     }
 }

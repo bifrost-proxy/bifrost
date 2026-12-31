@@ -2264,6 +2264,8 @@ fn provider_add_and_update_parse_manager_mode_and_workspace_options() {
             "Codex".into(),
             "--mode".into(),
             "manager".into(),
+            "--manager-session-scope".into(),
+            "per_conversation".into(),
             "--manager-workspace".into(),
             "/tmp/custom-ws".into(),
             "--manager-max-concurrency".into(),
@@ -2279,6 +2281,10 @@ fn provider_add_and_update_parse_manager_mode_and_workspace_options() {
     .expect("parse add args")
     .into_create_body();
     assert_eq!(added["agent_config"]["mode"], "manager");
+    assert_eq!(
+        added["agent_config"]["manager_session_scope"],
+        "per_conversation"
+    );
     assert_eq!(added["agent_config"]["manager_workspace"], "/tmp/custom-ws");
     assert_eq!(added["agent_config"]["manager_max_concurrency"], 6);
     assert_eq!(added["agent_config"]["chat_max_concurrency"], 8);
@@ -2333,6 +2339,20 @@ fn provider_add_and_update_parse_manager_mode_and_workspace_options() {
 
     assert!(parse_provider_update_args(&["--mode".into(), "invalid".into()]).is_err());
     assert!(parse_provider_update_args(&["--manager-max-concurrency".into(), "x".into()]).is_err());
+    assert!(
+        parse_provider_add_args("bad", &["--manager-session-scope".into(), "invalid".into()])
+            .is_err()
+    );
+    assert!(
+        parse_provider_update_args(&["--manager-session-scope".into(), "invalid".into()]).is_err()
+    );
+    let scoped_upd =
+        parse_provider_update_args(&["--manager-session-scope".into(), "per-conversation".into()])
+            .unwrap();
+    assert_eq!(
+        scoped_upd["agent_config"]["manager_session_scope"],
+        "per_conversation"
+    );
     assert!(parse_provider_update_args(&["--chat-max-concurrency".into(), "x".into()]).is_err());
     assert!(
         parse_provider_update_args(&["--show-worker-progress-card".into(), "x".into()]).is_err()

@@ -4,6 +4,7 @@ import {
   effectiveGroupThreadAutoFollow,
   effectiveNonOwnerDmPolicy,
   effectiveOwnerAuthEnabled,
+  effectiveManagerSessionScope,
   effectiveProviderMode,
   selectableRunnerIds,
   type ExternalCliGatewayConfig,
@@ -101,5 +102,22 @@ describe("effectiveNonOwnerDmPolicy", () => {
     expect(effectiveNonOwnerDmPolicy({ non_owner_dm_policy: "create_group" })).toBe(
       "create_group",
     );
+  });
+});
+
+
+describe("effectiveManagerSessionScope", () => {
+  it("defaults to unified unless explicitly configured as per_conversation", () => {
+    expect(effectiveManagerSessionScope(undefined)).toBe("unified");
+    expect(effectiveManagerSessionScope({})).toBe("unified");
+    expect(effectiveManagerSessionScope({ agent_config: {} })).toBe("unified");
+    expect(
+      effectiveManagerSessionScope({ agent_config: { manager_session_scope: "unified" } }),
+    ).toBe("unified");
+    expect(
+      effectiveManagerSessionScope({
+        agent_config: { manager_session_scope: "per_conversation" },
+      }),
+    ).toBe("per_conversation");
   });
 });

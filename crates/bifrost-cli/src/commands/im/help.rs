@@ -38,6 +38,7 @@ fn im_option_takes_value(value: &str) -> bool {
                 | "--agent-runner"
                 | "--agent-runner-id"
                 | "--mode"
+                | "--manager-session-scope"
                 | "--manager-workspace"
                 | "--manager-max-concurrency"
                 | "--chat-max-concurrency"
@@ -123,10 +124,10 @@ pub(super) fn print_im_context_help(args: &[String]) {
 
     match (group, action) {
         ("provider", Some("add")) => println!(
-            "Usage: bifrost im provider add <ID> --type <feishu|weixin|wechat> [--app-id <ID>] [--secret <SECRET>] [--display-name <NAME>] [--enabled <BOOL>] [--owner-open-id <ID>] [--owner-auth-enabled <BOOL>] [--non-owner-dm-policy <deny|allow|create_group>] [--enable-long-connection <BOOL>] [--runner <RUNNER>] [--mode <manager|direct>] [--manager-workspace <PATH>] [--manager-max-concurrency <N>] [--chat-max-concurrency <N>] [--show-worker-progress-card <BOOL>] [--group-reply-in-thread <BOOL>] [--brand <BRAND>]"
+            "Usage: bifrost im provider add <ID> --type <feishu|weixin|wechat> [--app-id <ID>] [--secret <SECRET>] [--display-name <NAME>] [--enabled <BOOL>] [--owner-open-id <ID>] [--owner-auth-enabled <BOOL>] [--non-owner-dm-policy <deny|allow|create_group>] [--enable-long-connection <BOOL>] [--runner <RUNNER>] [--mode <manager|direct>] [--manager-session-scope <unified|per_conversation>] [--manager-workspace <PATH>] [--manager-max-concurrency <N>] [--chat-max-concurrency <N>] [--show-worker-progress-card <BOOL>] [--group-reply-in-thread <BOOL>] [--brand <BRAND>]"
         ),
         ("provider", Some("update")) => println!(
-            "Usage: bifrost im provider update <ID> [--display-name <NAME>] [--enabled <BOOL>] [--owner-open-id <ID>] [--owner-auth-enabled <BOOL>] [--non-owner-dm-policy <deny|allow|create_group>] [--enable-long-connection <BOOL>] [--mode <manager|direct>] [--manager-workspace <PATH>] [--manager-max-concurrency <N>] [--chat-max-concurrency <N>] [--show-worker-progress-card <BOOL>] [--group-reply-in-thread <BOOL>]"
+            "Usage: bifrost im provider update <ID> [--display-name <NAME>] [--enabled <BOOL>] [--owner-open-id <ID>] [--owner-auth-enabled <BOOL>] [--non-owner-dm-policy <deny|allow|create_group>] [--enable-long-connection <BOOL>] [--mode <manager|direct>] [--manager-session-scope <unified|per_conversation>] [--manager-workspace <PATH>] [--manager-max-concurrency <N>] [--chat-max-concurrency <N>] [--show-worker-progress-card <BOOL>] [--group-reply-in-thread <BOOL>]"
         ),
         ("owner-grants", Some("list")) => {
             println!("Usage: bifrost im owner-grants list --provider <ID> [--json]")

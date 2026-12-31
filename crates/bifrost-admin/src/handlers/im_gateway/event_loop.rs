@@ -295,6 +295,7 @@ pub(in crate::handlers::im_gateway) fn should_route_to_primary_manager_session(
     event: &ImEvent,
 ) -> bool {
     provider.is_manager_mode()
+        && !provider.is_per_conversation_manager_scope()
         && !crate::im_gateway::owner_auth::is_non_owner_group_event(provider, event)
         && !crate::im_gateway::owner_auth::is_confirmed_feishu_non_owner_event(provider, event)
 }
@@ -511,9 +512,17 @@ pub(super) fn group_dispatch_session_key_with_store(
         ));
     }
     let chat_id = event.source.chat_id.as_deref()?;
-    let base = if let Some((thread_id, _)) =
-        crate::im_gateway::group_context::feishu_thread_parts(event)
-    {
+    let thread_id_opt = crate::im_gateway::group_context::feishu_thread_parts(event)
+        .map(|(tid, _)| tid)
+        .or_else(|| {
+            event
+                .message
+                .as_ref()
+                .and_then(|msg| msg.thread_id.as_deref())
+                .map(str::trim)
+                .filter(|tid| !tid.is_empty())
+        });
+    let base = if let Some(thread_id) = thread_id_opt {
         if let Ok(Some(binding)) =
             store.feishu_thread_binding(&event.provider_id, chat_id, thread_id)
         {
@@ -604,6 +613,16 @@ pub(super) fn session_key_for_provider_event(
 ) -> String {
     if should_route_to_primary_manager_session(provider, event) {
         return manager_primary_session_key(provider, event.source.user_id.as_deref());
+    }
+    if provider.is_per_conversation_manager_scope() {
+        let auto_thread_root = is_feishu_group_auto_thread_event(provider, event)
+            .then_some(event.source.message_id.as_deref())
+            .flatten();
+        return crate::im_gateway::resolve_per_conversation_session_key(
+            provider,
+            event,
+            auto_thread_root,
+        );
     }
     let base = session_key_for_event(event);
     if provider.is_manager_mode() {
@@ -3851,7 +3870,9 @@ pub(super) async fn prepare_group_inbound_dispatch(
 }
 
 #[cfg(test)]
-pub(super) use external_runner::should_inject_manager_runtime_context;
+pub(super) use external_runner::{
+    resolve_external_cli_queue_priority, should_inject_manager_runtime_context,
+};
 mod external_runner;
 use external_runner::*;
 mod non_owner_dm;

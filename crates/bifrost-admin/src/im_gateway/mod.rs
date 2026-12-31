@@ -1,5 +1,6 @@
 pub mod agent;
 pub mod connection;
+pub mod conversation_scope;
 pub(crate) mod delivery;
 pub mod event_router;
 pub mod event_store;
@@ -14,6 +15,7 @@ pub mod markdown_converter;
 pub mod message_log_store;
 pub mod outbox_store;
 pub mod owner_auth;
+pub mod peer_registry;
 pub mod progress_card;
 pub mod provider;
 pub mod provider_store;
@@ -34,6 +36,7 @@ mod weixin_sync_store;
 
 pub use agent::{ImAgentConfig, ImAgentConfigStore, ImAgentSessionManager};
 pub use connection::ImConnectionManager;
+pub use conversation_scope::{resolve_per_conversation_session_key, ConversationScope};
 pub use event_store::ImEventStore;
 pub use feishu_group_permission::FeishuGroupPermissionStore;
 pub use group_context::ImGroupContextStore;
@@ -61,6 +64,12 @@ pub use manager_workspace::{
 pub use message_log_store::ImMessageLogStore;
 pub use outbox_store::{ImOutboxBegin, ImOutboxStore};
 pub use owner_auth::{ImOwnerGrantStore, OwnerApprovalCoordinator};
+pub use peer_registry::{
+    can_session_view_peers, evaluate_event_peer_trust, list_workspace_peers,
+    normalize_workspace_dir, read_peer_session_turns, record_peer_session_activity,
+    redact_peer_text, render_peer_sessions_summary_block, LiveSessionPeerHint,
+    PeerSessionReadResult, PeerSessionTurn, PeerTrustLevel, WorkspacePeerSession,
+};
 pub use progress_card::{ImAgentProgressRegistry, ImProgressCardCapability};
 pub use provider::ImProvider;
 pub use provider_store::ImProviderStore;
