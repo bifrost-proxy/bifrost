@@ -1164,6 +1164,7 @@ pub use app_server_approval::{
 mod command_spec;
 mod live_guide;
 mod live_model;
+pub(crate) mod managed_instructions;
 mod stream_json;
 use command_spec::build_command_spec;
 
@@ -3581,7 +3582,12 @@ async fn build_prompt(
             prompt.push_str("\n\n");
         }
     }
-    for skill_path in &request.skill_paths {
+    let skills = if managed_instructions::resuming(request) {
+        &[][..]
+    } else {
+        request.skill_paths.as_slice()
+    };
+    for skill_path in skills {
         let path = Path::new(skill_path);
         // Validate skill_path is within allowed directories to prevent path traversal
         if !is_skill_path_allowed(path, request.work_dir.as_deref(), &request.allow_work_dirs) {
@@ -6088,9 +6094,21 @@ fn external_cli_log_paths(stop_marker_path: &Path) -> (PathBuf, PathBuf) {
 }
 
 async fn tee_external_cli_output<R>(
+    reader: R,
+    path: PathBuf,
+    label: &'static str,
+) -> Result<(DuplexStream, ExternalCliTeeTask), String>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    tee_external_cli_output_with_prefix(reader, path, label, &[]).await
+}
+
+async fn tee_external_cli_output_with_prefix<R>(
     mut reader: R,
     path: PathBuf,
     label: &'static str,
+    prefix: &[u8],
 ) -> Result<(DuplexStream, ExternalCliTeeTask), String>
 where
     R: AsyncRead + Unpin + Send + 'static,
@@ -6102,11 +6120,18 @@ where
     }
     let std_file = open_private_file(&path, true, false)?;
     let mut file = tokio::fs::File::from_std(std_file);
+    let prefix = &prefix[..prefix
+        .len()
+        .min(EXTERNAL_CLI_COMMAND_LOG_MAX_BYTES as usize)];
+    file.write_all(prefix)
+        .await
+        .map_err(|error| format!("write {label} header: {error}"))?;
+    let persisted = prefix.len() as u64;
     let (mut forward, forwarded) = tokio::io::duplex(EXTERNAL_CLI_TEE_BUFFER_BYTES);
     let task = tokio::spawn(async move {
         let mut buffer = vec![0_u8; EXTERNAL_CLI_TEE_BUFFER_BYTES];
         let mut forwarding = true;
-        let mut persisted = 0_u64;
+        let mut persisted = persisted;
         let mut quota_warned = false;
         loop {
             let read = reader

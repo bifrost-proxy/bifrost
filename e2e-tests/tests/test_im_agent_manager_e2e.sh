@@ -376,6 +376,11 @@ for _ in range(80):
         break
     time.sleep(0.1)
 assert found, f"Priority Worker Context not observed for {task_id}"
+worker = next(item["prompt"] for item in lines if "[Bifrost Managed Worker Context]" in item["prompt"])
+policy, task = worker.split("Task ID:", 1)
+assert "agent spawn" in policy and "mcp__bifrost" in policy
+assert task.lstrip().startswith(task_id) and f"agent ask {task_id}" in task
+assert "[Bifrost IM Outbound Context" not in worker
 PY
 
 # 12. Phase 2: Ask + Feishu Choice Card + `/manager_choice` callback + Adopt + Archive worktree cleanup

@@ -1388,8 +1388,17 @@ fn build_worker_runtime_instructions(
     cli_prefix: &str,
     compact: bool,
 ) -> String {
+    // Keep task-specific values after the common worker policy, including on follow-ups.
     let mut lines = vec![
         "[Bifrost Managed Worker Context]".to_string(),
+        "Background Worker. Never recurse via bifrost agent spawn. Report outcome, artifacts, checks and risks concisely. No separate IM sends or private reasoning.".to_string(),
+        "Browser: use Bifrost Browser Use (mcp__bifrost automation_repl). Do NOT call desktop-only `cua_repl` or emit ::browser-complete.".to_string(),
+        if compact {
+            "Gateway tracks progress internally and delivers your final result. No acknowledgments or placeholders."
+        } else {
+            "Gateway shares progress and final results automatically."
+        }.to_string(),
+        format!("Browser CLI: {cli_prefix} browser --help"),
         format!("Task ID: {}", task.task_id),
         format!("Task Name: {}", task.name),
         format!("Role: {} (max_depth=1)", task.role.as_str()),
@@ -1399,25 +1408,40 @@ fn build_worker_runtime_instructions(
         lines.push(format!("Isolated Git Worktree Branch: {branch}"));
     }
     lines.extend([
-        "Rules:".to_string(),
-        "- You are an asynchronous background Worker dispatched by Bifrost Agent Manager.".to_string(),
-        "- Complete your assigned task thoroughly and return a concise structured summary (outcome, changed files/artifacts, verification results, and any remaining risks).".to_string(),
-        if compact {
-            "- Gateway tracks progress internally and delivers your final result automatically. Do not send separate IM updates, acknowledgments, placeholder messages or private reasoning."
-        } else {
-            "- Gateway shares progress and your final result automatically. Do not send separate IM updates or private reasoning."
-        }.to_string(),
-        "- Do NOT call `bifrost agent spawn` to create recursive sub-workers.".to_string(),
-        format!(
-            "- For browser tasks (reusing logged-in Chrome/Edge tabs, even when the screen is locked), use Bifrost Browser Use (`mcp__bifrost` `browser_status`/`automation_docs`/`automation_repl` or `{cli_prefix} browser ...`). Do NOT call desktop-only `cua_repl` (`mcp__cua_repl__js`) or emit `::browser-complete{{...}}` markers in headless worker turns."
-        ),
-        format!(
-            "- If you are genuinely blocked on a user decision, you may either call `AskUserQuestion` (delivery follows channel capabilities) or run: {cli_prefix} agent ask {} --question \"<question>\" --option \"<choice1>\" --option \"<choice2>\"",
-            task.task_id
-        ),
+        format!("Blocked on a decision? AskUserQuestion or {cli_prefix} agent ask {} --question \"<question>\" --option \"<A>\" --option \"<B>\"", task.task_id),
         "[End Bifrost Managed Worker Context]".to_string(),
     ]);
     lines.join("\n")
+}
+
+fn apply_worker_instructions(
+    request: &mut crate::im_gateway::external_cli::ExternalCliRunRequest,
+    task: &ManagerTask,
+    cli_prefix: &str,
+    compact: bool,
+) {
+    let worker_context = if managed_instructions::enabled(request) {
+        managed_instructions::mark_worker(request);
+        let mut facts = format!("[Worker {}] CLI: {cli_prefix}", task.task_id);
+        if managed_instructions::resuming(request) {
+            request.instructions = Some(facts);
+            return;
+        }
+        facts.push_str(&format!(
+            "\nTask: {}\nWorkDir: {}",
+            task.name, task.work_dir
+        ));
+        if let Some(branch) = task.worktree_branch.as_deref() {
+            facts.push_str(&format!("\nBranch: {branch}"));
+        }
+        facts
+    } else {
+        build_worker_runtime_instructions(task, cli_prefix, compact)
+    };
+    request.instructions = Some(match request.instructions.as_deref().map(str::trim) {
+        Some(existing) if !existing.is_empty() => format!("{existing}\n\n{worker_context}"),
+        _ => worker_context,
+    });
 }
 
 fn launch_worker_execution(
@@ -1503,14 +1527,6 @@ async fn execute_local_worker_task(
                 .channel_capabilities(cfg)
                 .compact()
         });
-        let worker_instructions = build_worker_runtime_instructions(&task, &cli_prefix, compact);
-        request.instructions = Some(match settings.instructions.as_deref() {
-            Some(existing) if !existing.trim().is_empty() => {
-                format!("{}\n\n{}", existing.trim(), worker_instructions)
-            }
-            _ => worker_instructions,
-        });
-
         if let Some(state) = crate::im_gateway::session_state::load_session_state(
             &task.worker_session_key,
             &settings.adapter,
@@ -1523,6 +1539,7 @@ async fn execute_local_worker_task(
             let metadata = crate::im_gateway::session_state::metadata_from_state(&state);
             apply_external_cli_resume_metadata(&mut request, &metadata);
         }
+        apply_worker_instructions(&mut request, &task, &cli_prefix, compact);
         // Task-explicit model and reasoning effort overrides always take precedence
         // across Codex, Claude Code, Traex, and custom adapters.
         if let Some(model) = task
@@ -3734,6 +3751,7 @@ pub(crate) fn format_manager_im_send_hints(
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_manager_runtime_context(
     service_data_dir: &Path,
@@ -3759,6 +3777,7 @@ pub(super) fn render_manager_runtime_context(
         default_target_work_dir,
         priority_worker_task,
         session_key.contains(":group:"),
+        false,
     )
 }
 
@@ -3775,6 +3794,7 @@ pub(super) fn render_manager_runtime_context_for_source(
     default_target_work_dir: Option<&Path>,
     priority_worker_task: Option<&ManagerTask>,
     is_group_route: bool,
+    threaded: bool,
 ) -> Option<String> {
     if !provider.is_manager_mode() {
         return None;
@@ -3796,84 +3816,6 @@ pub(super) fn render_manager_runtime_context_for_source(
         .map(|msg_id| format!(" --reply-to '{msg_id}' --reply-in-thread"))
         .unwrap_or_default();
     let route_flags = format!("{base_route_flags}{send_thread_flags}");
-    let workspace_path = ensure_manager_workspace(service_data_dir, provider)
-        .unwrap_or_else(|_| resolve_manager_workspace_path(service_data_dir, provider).0);
-    let mut lines = vec![
-        "Agent Manager Mode: enabled (provider-isolated workspace)".to_string(),
-        format!("Manager Workspace: {}", workspace_path.display()),
-        format!("Manager Session Key: {session_key}"),
-    ];
-    if let Some(target_dir) = default_target_work_dir {
-        lines.push(format!(
-            "Default Worker Target Directory: {}",
-            target_dir.display()
-        ));
-    }
-    lines.push(format!(
-        "Max Concurrent Workers: {} | Worker Progress Cards: {}",
-        provider.effective_manager_max_concurrency(),
-        provider.effective_show_worker_progress_card()
-    ));
-
-    // Active / recent workers summary for this provider.
-    if let Ok(tasks) = manager_store.list_tasks(&ManagerTaskFilter {
-        provider_id: Some(provider.id.clone()),
-        limit: Some(8),
-        ..Default::default()
-    }) {
-        if tasks.is_empty() {
-            lines.push("Managed Workers: none yet".to_string());
-        } else {
-            lines.push("Managed Workers (recent):".to_string());
-            for task in &tasks {
-                let mut extra = Vec::new();
-                if let Some(model) = task.model.as_deref() {
-                    extra.push(format!("model={model}"));
-                }
-                if let Some(effort) = task.reasoning_effort.as_deref() {
-                    extra.push(format!("effort={effort}"));
-                }
-                if let Some(branch) = task.worktree_branch.as_deref() {
-                    extra.push(format!("branch={branch}"));
-                }
-                if let Some(device) = task.device_name.as_deref() {
-                    extra.push(format!("device={device}"));
-                }
-                let extra_str = if extra.is_empty() {
-                    String::new()
-                } else {
-                    format!(" ({})", extra.join(", "))
-                };
-                lines.push(format!(
-                    "- {} [{}] \"{}\" runner={} cwd={}{}",
-                    task.task_id,
-                    task.status.as_str(),
-                    task.name,
-                    task.runner_id,
-                    task.work_dir,
-                    extra_str
-                ));
-            }
-        }
-    }
-
-    // Paired remote devices summary (sanitized).
-    let remote_devices: Vec<_> = devices::list_managed_devices(service_data_dir)
-        .into_iter()
-        .filter(|d| !d.is_local)
-        .collect();
-    if !remote_devices.is_empty() {
-        lines.push("Paired Remote Devices:".to_string());
-        for device in remote_devices.iter().take(6) {
-            let short_id = &device.id[..device.id.len().min(12)];
-            let state = if device.expired { "expired" } else { "ready" };
-            lines.push(format!(
-                "- {} (id={}, platform={}, status={})",
-                device.device_name, short_id, device.platform, state
-            ));
-        }
-    }
-
     let is_doc_comment_route = im_route
         .map(|(_, id)| crate::im_gateway::feishu::parse_feishu_doc_comment_target(id).is_some())
         .unwrap_or(false);
@@ -3917,74 +3859,81 @@ pub(super) fn render_manager_runtime_context_for_source(
             .map(str::trim)
             .filter(|v| !v.is_empty())
             .is_none();
+    if threaded {
+        let mut facts = vec![
+            format!("CLI: {cli_prefix}"),
+            format!("Session: {session_key} | followups={is_feishu_p2p} | doc_comment={is_doc_comment_route}"),
+            format!("IM route:{route_flags}"),
+        ];
+        if spawn_route_flags != route_flags {
+            facts.push(format!("Spawn route:{spawn_route_flags}"));
+        }
+        if let Some(dir) = default_target_work_dir {
+            facts.push(format!("Default Worker cwd: {}", dir.display()));
+        }
+        if let Some(task) = priority_worker_task {
+            facts.push(format!(
+                "Priority Worker {} [{}] {}",
+                task.task_id,
+                task.status.as_str(),
+                truncate_str(&task.name, 80)
+            ));
+        }
+        return Some(facts.join("\n"));
+    }
+    let workspace_path = ensure_manager_workspace(service_data_dir, provider)
+        .unwrap_or_else(|_| resolve_manager_workspace_path(service_data_dir, provider).0);
+    let mut lines = vec![
+        "Agent Manager Mode: enabled (provider-isolated workspace)".to_string(),
+        format!("Manager Workspace: {}", workspace_path.display()),
+        format!("Manager Session Key: {session_key}"),
+    ];
+    if let Some(target_dir) = default_target_work_dir {
+        lines.push(format!(
+            "Default Worker Target Directory: {}",
+            target_dir.display()
+        ));
+    }
+    lines.push(format!(
+        "Max Concurrent Workers: {} | Worker Progress Cards: {}",
+        provider.effective_manager_max_concurrency(),
+        provider.effective_show_worker_progress_card()
+    ));
+
     if is_doc_comment_route {
-        lines.push(
-            "Current Turn Trigger Source: Feishu Document Comment (running inside your unified Manager session with full memory/workspace/model/Worker control plane; your final reply is automatically posted strictly back to this exact document comment thread, NOT to P2P)."
-                .to_string(),
-        );
+        lines.push("Current Turn Trigger Source: Feishu Document Comment. Plain text in this comment only.".to_string());
     } else if is_group_route || session_key.contains(":group:") {
         lines.push(
-            "Current Turn Trigger Source: Feishu Group / Thread (running inside your unified Manager session with full memory/workspace/model/Worker control plane; your final reply is automatically posted strictly back to this exact group/thread, NOT to P2P)."
+            "Current Turn Trigger Source: Feishu Group / Thread. Reply here only, never P2P."
                 .to_string(),
         );
     }
-    if provider.provider_type != ImProviderType::Feishu {
-        lines.push(crate::im_gateway::delivery::COMPACT_INSTRUCTIONS.to_owned());
-    } else {
-        lines.extend([
-        "Manager Reply Style (Feishu/IM):".to_string(),
-        "- The concise task name is rendered at the top of the Worker's Feishu progress card.".to_string(),
-        if is_doc_comment_route {
-            "- You are replying inside a Feishu Cloud Document / Base comment thread. Keep replies concise, plain-text readable, and scannable (comments render plain text, not cards).".to_string()
-        } else {
-            "- Your own replies automatically render as native Feishu `post` rich-text Markdown bubbles (adaptive bubble width with bold, inline code, lists, and links). Keep them concise, human, and scannable.".to_string()
-        },
-        format!(
-            "- Immediate first-ack rule (avoid silent waiting): whenever a user request requires running commands, reading logs/files, inspecting tasks, or spawning background Workers (anything beyond an instant 1-second greeting/simple answer), understand the user's intent first and IMMEDIATELY send a brief 1-line acknowledgment via `{cli_prefix} im send --provider '{}'{} {first_ack_content_arg} --format json` BEFORE doing the heavy work, so the user immediately sees you are working on it instead of staring at an empty chat.{powershell_post_tip}",
+    if provider.provider_type == ImProviderType::Feishu {
+        if !is_doc_comment_route {
+            lines.push("Use concise native Feishu `post` rich-text Markdown bubbles. AskUserQuestion for decisions.".into());
+        }
+        lines.push(format!(
+            "Before commands, inspection or delegation, acknowledge immediately: {cli_prefix} im send --provider '{}'{} {first_ack_content_arg} --format json. For separate topics reuse with {topic_reply_content_arg}. Never repeat sent content.{powershell_post_tip}",
             provider.id, route_flags
-        ),
-        "- Only background Workers render interactive Feishu progress cards because Workers carry detailed execution telemetry; you can autonomously choose `--text`, `--post` (adaptive Markdown bubble), `--markdown`/`--card-json` (adaptive-width Feishu card), `--file`, or `--image` via `bifrost im send` whenever needed.".to_string(),
-        format!(
-            "- Multi-message & multi-topic reply rule: when the user sends multiple consecutive messages, asks 2+ distinct questions, or combines an action (like spawning a worker or sending a file) with other questions, do NOT wait to dump everything into one giant final wall of text. Reply to each distinct topic or completed milestone immediately as its own short bubble via `{cli_prefix} im send --provider '{}'{} {topic_reply_content_arg} --format json`, and use your final response only for the remaining point or a brief wrap-up without repeating what you already sent.",
-            provider.id, route_flags
-        ),
-        "- If you need a structured decision from the user, you may either ask in chat or use `AskUserQuestion` (Bifrost renders it as an interactive Feishu Choice Card and resumes your turn automatically once the user selects an option or replies).".to_string(),
-    ]);
+        ));
+        lines.push(
+            "The task name is rendered at the top of the Worker's Feishu progress card.".into(),
+        );
     }
     if is_feishu_p2p {
         lines.push(format!(
-            "- Smart follow-up bubbles (Feishu P2P): before finishing any substantive reply (especially after reporting progress, spawning/finishing Workers, or completing an investigation), proactively call `{cli_prefix} agent followups set --provider '{}' --session '{}' \"<Q1>\" \"<Q2>\" \"<Q3>\" --json` to attach 3 concise, natural-language next-step questions tightly tailored to this conversation and recent tasks (<= 24 chars each, directly actionable when clicked). Lightweight greetings or 1-second acks may skip this call — Bifrost will automatically generate 3 dynamic task-aware suggestions as fallback.",
+            "Smart follow-up bubbles (Feishu P2P): before substantive replies finish, set 3 relevant questions (≤24 chars each): {cli_prefix} agent followups set --provider '{}' --session '{}' \"<Q1>\" \"<Q2>\" \"<Q3>\" --json",
             provider.id, session_key
         ));
     }
-    lines.extend([
-        "Agent Manager Control Plane CLI (delegate heavy/parallel work asynchronously without blocking this IM turn):".to_string(),
-        format!(
-            "- Spawn worker (always pass a concise natural-language `--name`, for task identification): {cli_prefix} agent spawn \"<PROMPT>\" --name \"<CONCISE_NATURAL_TITLE>\" --provider '{}' --parent-session '{}'{} [--cwd \"<ABS_PATH>\"] [--runner <RUNNER>] [--model <MODEL>] [--effort <low|medium|high|xhigh>] [--worktree] [--branch <BRANCH>] [--device <REMOTE_DEVICE>] --json",
-            provider.id, session_key, spawn_route_flags
-        ),
-        format!(
-            "- List workers (compact summary by default without prompt/summary; use `--status active` or `--status-only` for quick checks, `--runner <ID>` / `--search <KW>` / `--limit <N> --offset <M>` to filter/page, or `--full` only when full prompt/summary is needed): {cli_prefix} agent list --provider '{}' [--status active|finished|<STATUS,...>] [--runner <RUNNER>] [--search <KEYWORD>] [--limit <N>] [--offset <M>] [--status-only | --full] --json",
-            provider.id
-        ),
-        format!("- Inspect worker: {cli_prefix} agent status <TASK_ID> --json | {cli_prefix} agent logs <TASK_ID> --json"),
-        format!("- Steer or follow up worker (default `--mode steer` when running; pass `--mode queue` to enqueue after current turn): {cli_prefix} agent send <TASK_ID> \"<MESSAGE>\" [--mode steer|queue] [--model <MODEL>] [--effort <LEVEL>] --json | {cli_prefix} agent guide \"<MESSAGE>\" --task <TASK_ID> --json"),
-        format!("- Lifecycle (stop / retry / archive / batch-archive / delete / wait): {cli_prefix} agent stop <TASK_ID> | {cli_prefix} agent retry <TASK_ID> [--prompt \"<MSG>\"] | {cli_prefix} agent archive <TASK_ID> [--cleanup-worktree] | {cli_prefix} agent archive --all-finished --provider '{}' | {cli_prefix} agent delete <TASK_ID> [--force] [--cleanup-worktree] | {cli_prefix} agent wait <TASK_ID>", provider.id),
-        format!("- Discover / adopt local CLI sessions: {cli_prefix} agent sessions --json | {cli_prefix} agent adopt <SESSION_ID> --adapter <codex|traex|claude-code>"),
-        format!("- Devices: {cli_prefix} agent devices --json | direct control via `{cli_prefix} remote --client-id <ID> ...`"),
-    ]);
-    if is_feishu_p2p {
-        lines.extend([
-            format!(
-                "- Set smart follow-up suggestions (Feishu P2P): {cli_prefix} agent followups set --provider '{}' --session '{}' \"<Q1>\" \"<Q2>\" \"<Q3>\" --json",
-                provider.id, session_key
-            ),
-            format!(
-                "- Inspect recent tasks & dynamic follow-up recommendations: {cli_prefix} agent followups recommend --provider '{}' --session '{}' --json",
-                provider.id, session_key
-            ),
-        ]);
-    }
+    lines.push(format!(
+        "Delegate long work asynchronously: {cli_prefix} agent spawn \"<PROMPT>\" --name \"<CONCISE_NATURAL_TITLE>\" --provider '{}' --parent-session '{}'{} [--cwd <PATH>] [--worktree] [--device <ID>] --json",
+        provider.id, session_key, spawn_route_flags
+    ));
+    lines.push(format!(
+        "Workers: {cli_prefix} agent list --provider '{}' --status active --json. Use agent status/logs/send/guide/stop, sessions/adopt, devices or <command> --help for details.",
+        provider.id
+    ));
 
     let schedule_store = crate::im_gateway::ImScheduleStore::new(service_data_dir);
     lines.extend(schedules::render_manager_schedules_context(
@@ -4007,10 +3956,6 @@ pub(super) fn render_manager_runtime_context_for_source(
         lines.push(format!(
             "Priority Worker Status: {}",
             worker.status.as_str()
-        ));
-        lines.push(format!(
-            "Priority Worker Session: {}",
-            worker.worker_session_key
         ));
         lines.push(format!("Priority Worker Runner: {}", worker.runner_id));
         lines.push(format!("Priority Worker WorkDir: {}", worker.work_dir));
@@ -4039,13 +3984,41 @@ pub(super) fn render_manager_runtime_context_for_source(
             }
         }
         lines.extend([
-            "Priority Routing Rule: The user is replying directly inside this Worker's Feishu progress card thread. Treat this Worker as the primary target of the user's message (steer with `bifrost agent guide`, continue with `bifrost agent send`, inspect with `status`/`logs`, or `stop`), unless the user explicitly asks to act on another task.".to_string(),
-            format!(
-                "Quick dispatch commands: {cli_prefix} agent guide \"<MSG>\" --task {} --json | {cli_prefix} agent send {} \"<MSG>\" --json",
-                worker.task_id, worker.task_id
-            ),
+            "Target this Worker unless explicitly told otherwise. Guide running tasks, send to continue idle ones.".into(),
             "[End Priority Worker Context]".to_string(),
         ]);
+    }
+
+    // Put volatile summaries behind the reusable policy and CLI examples.
+    if let Ok(tasks) = manager_store.list_tasks(&ManagerTaskFilter {
+        provider_id: Some(provider.id.clone()),
+        limit: Some(8),
+        ..Default::default()
+    }) {
+        for task in tasks {
+            if priority_worker_task.is_some_and(|worker| worker.task_id == task.task_id) {
+                continue;
+            }
+            lines.push(format!(
+                "Worker {} [{}] {}",
+                task.task_id,
+                task.status.as_str(),
+                truncate_str(&task.name, 48)
+            ));
+        }
+    }
+    for device in devices::list_managed_devices(service_data_dir)
+        .into_iter()
+        .filter(|d| !d.is_local)
+        .take(6)
+    {
+        lines.push(format!(
+            "Device {} ({}, {}, {})",
+            truncate_str(&device.device_name, 32),
+            device.id.chars().take(12).collect::<String>(),
+            device.platform,
+            if device.expired { "expired" } else { "ready" }
+        ));
     }
 
     Some(lines.join("\n"))
@@ -4179,6 +4152,31 @@ mod tests {
             .append_task_event("wt_prio1", "tool_started", None, "cargo test", 110)
             .unwrap();
 
+        let facts = render_manager_runtime_context_for_source(
+            temp.path(),
+            Some(19900),
+            &store,
+            &provider,
+            "feishu-mgr:ou_owner",
+            Some(("chat_id", "oc_chat")),
+            Some("om_thread_msg_1"),
+            Some("omt_thread_1"),
+            Some(temp.path()),
+            Some(&worker),
+            true,
+            true,
+        )
+        .expect("manager context");
+        assert!(
+            facts.contains("Priority Worker wt_prio1 [running]")
+                && facts.contains("Default Worker cwd:")
+        );
+        assert!(facts.contains("Spawn route:") && facts.contains("--thread-id 'omt_thread_1'"));
+        assert!(
+            facts.contains("followups=false")
+                && !facts.contains("cargo test")
+                && !facts.contains("agent spawn")
+        );
         let rendered = render_manager_runtime_context(
             temp.path(),
             Some(19900),
@@ -4238,10 +4236,17 @@ mod tests {
         assert!(p2p_rendered.contains(
             "agent followups set --provider 'feishu-mgr' --session 'feishu-mgr:ou_owner'"
         ));
-        assert!(p2p_rendered.contains(
-            "agent followups recommend --provider 'feishu-mgr' --session 'feishu-mgr:ou_owner'"
-        ));
+        assert!(!p2p_rendered.contains("agent followups recommend"));
         assert!(p2p_rendered.contains("Smart follow-up bubbles (Feishu P2P)"));
+        assert_eq!(p2p_rendered.matches("agent followups set").count(), 1);
+        assert!(
+            p2p_rendered.len() < 3000,
+            "manager block: {} bytes",
+            p2p_rendered.len()
+        );
+        assert!(p2p_rendered.contains("wt_prio1"));
+        assert!(!p2p_rendered.contains("Updated handler"));
+        assert_eq!(rendered.matches("wt_prio1").count(), 1);
 
         // Feishu group session MUST NOT inject smart follow-ups CLI templates
         let group_rendered = render_manager_runtime_context(
@@ -4276,7 +4281,8 @@ mod tests {
         )
         .expect("weixin manager context");
         assert!(!weixin_rendered.contains("agent followups set"));
-        assert!(weixin_rendered.contains("Compact delivery"));
+        // The outer capability renderer supplies compact delivery once.
+        assert!(!weixin_rendered.contains("Compact delivery"));
         assert!(!weixin_rendered.contains("Immediate first-ack"));
         assert!(!weixin_rendered.contains("multi-topic reply rule"));
 
@@ -4422,6 +4428,24 @@ mod tests {
             started_at: None,
             finished_at: None,
         };
+        let mut req = run_request_from_settings("hello", None, None, &Default::default());
+        req.instructions = Some("custom runner".into());
+        let mut initial = req.clone();
+        apply_worker_instructions(&mut initial, &task, "bifrost", false);
+        let first = initial.instructions.unwrap();
+        assert!(first.starts_with("custom runner") && first.contains(&task.name));
+        assert!(first.contains("WorkDir:") && !first.contains("Never recurse"));
+        req.params = serde_json::json!({"threadId":"existing"});
+        let mut resumed = req.clone();
+        apply_worker_instructions(&mut resumed, &task, "bifrost", false);
+        assert_eq!(
+            resumed.instructions.as_deref(),
+            Some("[Worker wt_bua123] CLI: bifrost")
+        );
+        req.adapter = "traex".into();
+        apply_worker_instructions(&mut req, &task, "bifrost", false);
+        let full = req.instructions.unwrap();
+        assert!(full.starts_with("custom runner") && full.contains("Never recurse"));
         let compact = build_worker_runtime_instructions(&task, "bifrost", true);
         assert!(compact.contains("tracks progress internally"));
         assert!(!compact.contains("shares progress"));
@@ -4432,6 +4456,16 @@ mod tests {
         assert!(instructions.contains("/usr/local/bin/bifrost browser"));
         assert!(instructions.contains("Do NOT call desktop-only `cua_repl`"));
         assert!(instructions.contains("::browser-complete"));
+        let mut other = task.clone();
+        other.task_id = "wt_another".into();
+        other.name = "Other".into();
+        other.work_dir = "other-dir".into();
+        let next = build_worker_runtime_instructions(&other, "/usr/local/bin/bifrost", false);
+        let prefix = instructions.split_once("Task ID:").unwrap().0;
+        assert!(prefix.contains("agent spawn") && prefix.contains("mcp__bifrost"));
+        assert!(next.starts_with(prefix));
+        assert!(next.contains("agent ask wt_another"));
+        assert!(instructions.len() < 900, "{} bytes", instructions.len());
     }
 
     #[test]

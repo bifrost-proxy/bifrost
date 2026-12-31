@@ -64,6 +64,7 @@ mod utils;
 #[cfg(test)]
 mod tests;
 
+use crate::im_gateway::external_cli::managed_instructions;
 #[allow(unused_imports)]
 use agent_api::*;
 use agent_chat::*;

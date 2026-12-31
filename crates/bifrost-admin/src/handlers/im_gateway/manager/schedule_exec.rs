@@ -419,7 +419,7 @@ pub(crate) async fn execute_manager_schedule_once(
     }
     request.allow_work_dirs = allow_dirs;
 
-    let mgr_ctx = super::render_manager_runtime_context(
+    let mgr_ctx = super::render_manager_runtime_context_for_source(
         &service.data_dir,
         service.proxy_port,
         &service.manager_store,
@@ -430,6 +430,8 @@ pub(crate) async fn execute_manager_schedule_once(
         None,
         default_target_dir.as_deref(),
         None,
+        canonical_manager_session.contains(":group:"),
+        managed_instructions::enabled(&request),
     );
     let synthetic_event = build_synthetic_schedule_event(
         &provider,
@@ -439,13 +441,6 @@ pub(crate) async fn execute_manager_schedule_once(
         &wakeup_prompt,
     );
     let client = service.provider_client(&provider);
-    let outbound_context = build_im_agent_outbound_context_with_manager(
-        &client,
-        &provider,
-        &synthetic_event,
-        mgr_ctx.as_deref(),
-    );
-
     let use_persisted_state = match manager_task.session_mode {
         ManagerScheduleSessionMode::ManagerSession => true,
         ManagerScheduleSessionMode::IsolatedManager => !manager_task.reset_session_each_run,
@@ -468,15 +463,6 @@ pub(crate) async fn execute_manager_schedule_once(
             manager_task.reset_session_each_run || persisted_state.is_none()
         }
     };
-    request.instructions = compose_external_cli_message_instructions_with_channel_context(
-        include_first_turn_instructions,
-        provider_agent_config.base_instructions.as_deref(),
-        provider_agent_config.developer_instructions.as_deref(),
-        provider_agent_config.user_instructions.as_deref(),
-        settings.instructions.as_deref(),
-        Some(&outbound_context),
-    );
-
     if let Some(state) = persisted_state.as_ref() {
         apply_external_cli_session_overrides_to_run_request(&mut request, Some(state));
         let metadata = crate::im_gateway::session_state::metadata_from_state(state);
@@ -505,6 +491,27 @@ pub(crate) async fn execute_manager_schedule_once(
             }
         }
     }
+    let outbound_context = build_im_agent_outbound_context_for_request(
+        &client,
+        &provider,
+        &synthetic_event,
+        mgr_ctx.as_deref(),
+        Some(&mut request),
+    );
+
+    request.instructions = if managed_instructions::resuming(&request) {
+        Some(outbound_context)
+    } else {
+        compose_external_cli_message_instructions_with_channel_context(
+            include_first_turn_instructions,
+            provider_agent_config.base_instructions.as_deref(),
+            provider_agent_config.developer_instructions.as_deref(),
+            provider_agent_config.user_instructions.as_deref(),
+            settings.instructions.as_deref(),
+            Some(&outbound_context),
+        )
+    };
+
     crate::im_gateway::external_cli::set_external_cli_queue_priority(
         &mut request,
         crate::im_gateway::external_cli::ExternalCliQueuePriority::Background,

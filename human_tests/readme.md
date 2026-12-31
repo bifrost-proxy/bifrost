@@ -25,6 +25,7 @@
 | [remove-chatgpt-web-runner.md](./remove-chatgpt-web-runner.md) | ChatGPT Web Runner 退役 | 3 | 旧配置与 API/CLI 拒绝、数据保留、显式迁移、UI 入口消失及其他 Runner 回归。 |
 | [im-gateway-external-cli-chat-gateway.md](./im-gateway-external-cli-chat-gateway.md) | Agent Custom Runner / Chat Gateway | 75 | 支持的 Runner、配置与会话回归；已移除退役浏览器 Runner 的场景。 |
 | [im-channel-delivery-policy.md](./im-channel-delivery-policy.md) | IM 分层投递 | 3 | CLI 格式与逐项回执、微信静默进度与发送预算、文字决策、结果恢复和飞书回归（隔离 mock） |
+| [codex-managed-prompts.md](./codex-managed-prompts.md) | Codex 管家与 Worker 分层 | 2 | 真实 app-server 线程指令、目录隔离、首轮及续接消息 |
 | [im-agent-manager.md](./im-agent-manager.md) | IM Gateway Agent Manager 模式 | 9 | Provider 级独立开关（默认 manager）、多 Provider 隔离工作区、异步 Worker 派发、飞书进度卡冻结与底部滚动（含双锚点与话题路由保留）、话题 Priority Worker Context、防递归与并发上限、Choice Card 决策转发、Git Worktree 隔离与回收、本机 CLI 会话接管、跨设备 Remote Invoke 调度及 WebUI 联调 |
 | [im-agent-manager-schedules.md](./im-agent-manager-schedules.md) | Agent Manager 定时唤醒任务 | 7 | Once/Cron/Interval 触发器、Preview/幂等创建、原生飞书 post 气泡交付、NO_ACTION 静默与一次性自动停用、后台 Worker 防越权、最小间隔与连续失败自动熔断/恢复、WebUI 亮暗双主题与 CLI 运维闭环 |
 | [ci-e2e-runner.md](./ci-e2e-runner.md) | CI E2E Runner 并发稳定性 | 1 | 支持的 Runner、配置与会话回归；已移除退役浏览器 Runner 的场景。 |

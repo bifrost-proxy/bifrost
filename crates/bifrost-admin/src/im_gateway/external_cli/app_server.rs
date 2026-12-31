@@ -292,12 +292,11 @@ pub(super) async fn run_command_with_approval(
         .stderr
         .take()
         .ok_or_else(|| "app-server stderr unavailable".to_string())?;
-    let (stdout, stdout_tee_task) =
-        tee_external_cli_output(stdout, stdout_path, "app-server stdout").await?;
     let (stderr, stderr_tee_task) =
         tee_external_cli_output(stderr, stderr_path, "app-server stderr").await?;
     let stderr_task = tokio::spawn(read_stderr_lines(stderr));
-    let mut lines = tokio::io::BufReader::new(stdout).lines();
+    let mut stdout = tokio::io::BufReader::new(stdout);
+    let mut lines = (&mut stdout).lines();
     let mut stdout_bytes = Vec::new();
     let mut events = Vec::new();
 
@@ -315,7 +314,7 @@ pub(super) async fn run_command_with_approval(
         }),
     )
     .await?;
-    read_handshake_response(
+    let initialized = read_handshake_response(
         &mut lines,
         1,
         None,
@@ -329,6 +328,47 @@ pub(super) async fn run_command_with_approval(
     let existing_thread_id = command_spec::codex_thread_id_from_params(request);
     let (mut thread_method, mut thread_params) =
         build_thread_request(request, existing_thread_id.as_deref());
+    if let Some(mut policy) = managed_instructions::policy(request) {
+        // Explicit developerInstructions replaces Codex's configured value. Read
+        // it privately, before starting the command log (config can contain secrets).
+        if initialized.get("userAgent").is_some() {
+            send_jsonrpc_request(
+                &mut stdin,
+                101,
+                "config/read",
+                serde_json::json!({
+                    "cwd": request.work_dir, "includeLayers": false
+                }),
+            )
+            .await?;
+            let config = read_handshake_response(
+                &mut lines,
+                101,
+                None,
+                &mut Vec::new(),
+                &mut Vec::new(),
+                None,
+            )
+            .await
+            .map_err(|_| "cannot read Codex developer instructions".to_owned())?;
+            if let Some(existing) = config
+                .pointer("/config/developer_instructions")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                policy = format!("{existing}\n\n{policy}");
+            }
+        }
+        thread_params["developerInstructions"] = serde_json::Value::String(policy);
+    }
+    let (stdout, stdout_tee_task) = tee_external_cli_output_with_prefix(
+        stdout,
+        stdout_path,
+        "app-server stdout",
+        &stdout_bytes,
+    )
+    .await?;
+    let mut lines = tokio::io::BufReader::new(stdout).lines();
     let mut next_handshake_id = 2u64;
     let mut writer_fork = false;
     // Only retry a rejected resume. Each transition either removes excludeTurns
@@ -1757,7 +1797,7 @@ fn thread_resume_fallback_params(
 }
 
 async fn read_until_response_outcome(
-    lines: &mut tokio::io::Lines<tokio::io::BufReader<DuplexStream>>,
+    lines: &mut tokio::io::Lines<impl tokio::io::AsyncBufRead + Unpin>,
     expected_id: u64,
     root_thread_id: Option<&str>,
     stdout_bytes: &mut Vec<u8>,
@@ -1801,7 +1841,7 @@ async fn read_until_response_outcome(
 }
 
 async fn read_handshake_response_outcome(
-    lines: &mut tokio::io::Lines<tokio::io::BufReader<DuplexStream>>,
+    lines: &mut tokio::io::Lines<impl tokio::io::AsyncBufRead + Unpin>,
     expected_id: u64,
     root_thread_id: Option<&str>,
     stdout_bytes: &mut Vec<u8>,
@@ -1826,7 +1866,7 @@ async fn read_handshake_response_outcome(
 }
 
 async fn read_handshake_response(
-    lines: &mut tokio::io::Lines<tokio::io::BufReader<DuplexStream>>,
+    lines: &mut tokio::io::Lines<impl tokio::io::AsyncBufRead + Unpin>,
     expected_id: u64,
     root_thread_id: Option<&str>,
     stdout_bytes: &mut Vec<u8>,
@@ -4334,6 +4374,64 @@ for line in sys.stdin:
             ),
         ] {
             assert!(!is_codex_writer_conflict(adapter, method, id, message));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_codex_instructions_are_thread_scoped_and_config_is_private() {
+        let temp = tempfile::tempdir().unwrap();
+        let executable = mock_app_server(
+            &temp,
+            "codex",
+            r#"#!/usr/bin/env python3
+import json, sys
+def send(**frame): print(json.dumps(frame), flush=True)
+for line in sys.stdin:
+    f = json.loads(line)
+    m, i, p = f["method"], f.get("id"), f.get("params")
+    if m == "initialize":
+        send(id=i,result={"userAgent":"codex-test"})
+    elif m == "config/read":
+        send(id=i,result={"config":{"developer_instructions":"local instructions","private":"CONFIG_MUST_STAY_PRIVATE"}})
+    elif m in ("thread/start","thread/resume","thread/fork"):
+        instructions = p["developerInstructions"]
+        assert instructions.startswith("local instructions\n\nYou are a background Bifrost Worker")
+        assert instructions.count("Never recurse") == 1
+        assert "baseInstructions" not in p and "dynamic" not in instructions
+        send(id=i,result={"thread":{"id":"child" if m=="thread/fork" else "parent"}})
+    elif m == "turn/start":
+        assert p["input"][0]["text"].strip()=="dynamic"
+        assert "developerInstructions" not in p
+        send(id=i,result={"turn":{"id":"t"}})
+        send(method="item/completed",params={"threadId":p["threadId"],"turnId":"t","item":{"type":"agentMessage","text":"ok"}})
+        send(method="turn/completed",params={"threadId":p["threadId"],"turn":{"id":"t","status":"completed"}})
+    elif m == "account/rateLimits/read":
+        send(id=i,error={"code":-32601,"message":"unsupported"})
+"#,
+        );
+        let runtime = ExternalCliRuntime::new(temp.path().join("runs"));
+        let mut req = request(DEFAULT_ADAPTER);
+        req.adapter_config.executable = Some(executable.display().to_string());
+        req.adapter_config.transport = Some(ExternalCliTransport::AppServer);
+        req.message = "dynamic".into();
+        managed_instructions::mark_worker(&mut req);
+        for mode in ["start", "resume", "fork"] {
+            if mode != "start" {
+                req.params["threadId"] = serde_json::json!("parent");
+            }
+            if mode == "fork" {
+                req.operation = "fork".into();
+            }
+            assert_eq!(managed_instructions::resuming(&req), mode == "resume");
+            let result = runtime
+                .run_in_current_process_with_progress(req.clone(), None)
+                .await
+                .unwrap();
+            assert_eq!(result.status, ExternalCliRunStatus::Succeeded);
+            let log = std::fs::read_to_string(&result.artifacts.stdout).unwrap();
+            assert!(log.contains("codex-test"));
+            assert!(!log.contains("CONFIG_MUST_STAY_PRIVATE"));
         }
     }
 

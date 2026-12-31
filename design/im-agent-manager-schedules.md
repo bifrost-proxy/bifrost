@@ -24,12 +24,12 @@ Bifrost 已落地三阶段 **Agent Manager（管家）模式**（Provider 隔离
 2. **管家原生唤醒语义（Codex Automations 范式）**
    - **双会话模式（`session_mode`）**：
      - `manager_session`（默认）：唤醒该 Provider + 会话路由对应的真实管家会话，复用与 `ManagerCallbackDispatcher` 一致的礼貌会话锁与队列排水机制，绝不中断正在进行的真人对话，也不丢失执行期间新到达的用户消息。
-     - `isolated_manager`：运行在隔离会话 `mgr-schedule:{provider_id}:{schedule_id}` 中，但**共享 Provider 隔离 Manager Workspace**（读取 `AGENTS.md`/`MEMORY.md`/`USER.md`）并注入完整 `[Agent Manager Mode]` 控制面，适合高频巡检以控制主会话上下文膨胀和 Token 成本（可选 `reset_session_each_run`，默认 `true`）。
+     - `isolated_manager`：运行在隔离会话 `mgr-schedule:{provider_id}:{schedule_id}` 中，但**共享 Provider 隔离 Manager Workspace**（读取 `AGENTS.md`/`MEMORY.md`/`USER.md`）并按管家对话的分层规则传入控制信息，适合高频巡检以控制主会话上下文膨胀和 Token 成本（可选 `reset_session_each_run`，默认 `true`）。
    - **三类交付策略（`delivery_mode`）**：
      - `auto`（默认）：支持静默哨兵协议（响应为空或仅包含 `NO_ACTION` / `[NO_ACTION]` 时静默跳过 IM 发送，仅落盘 Run 审计记录并标记 `delivery_status = "silent_no_action"`）；有实质内容时以**飞书原生 `post` 富文本 Markdown 气泡**（其他渠道 `send_text`）自然交付，不再包裹机械代码框模板。
      - `always`：始终以原生气泡交付结果。
      - `silent`：仅静默执行并记录历史（适合纯后台整理或由管家按需显式调用 `bifrost im send` / `bifrost agent spawn`）。
-   - 注入结构化 `[Bifrost Manager Scheduled Wakeup]` 上下文（包含 `schedule_id`、名称、计划时间 vs 实际触发时间、是否 misfire、运行计数/剩余次数、连续失败次数与静默协议说明）以及完整 `[Bifrost IM Outbound Context]` + `[Agent Manager Mode]`。
+   - 注入结构化 `[Bifrost Manager Scheduled Wakeup]` 上下文（包含 `schedule_id`、名称、计划时间 vs 实际触发时间、是否 misfire、运行计数/剩余次数、连续失败次数与静默协议说明）以及当轮路由和管家上下文。
 3. **安全性、稳定性、可靠性、性能与成本护栏**
    - **防 Worker 越权**：拒绝来自后台 Worker（`caller_session_key` 以 `mgr-worker:` 开头或位于活跃 Worker 表中）的创建/修改/删除/暂停/恢复/手动运行请求（HTTP 403）。
    - **工作区与路由锁定**：强制运行在 `ensure_manager_workspace` 隔离目录中；严格校验 `message_channel` 归属与目标有效性，绝不暴露任何 secret/token。
@@ -40,7 +40,7 @@ Bifrost 已落地三阶段 **Agent Manager（管家）模式**（Provider 隔离
 4. **控制面 API、CLI、提示词与 WebUI 闭环**
    - 控制面 API：`/api/im-gateway/manager/schedules*`（`GET/POST`、`POST /preview`、`GET/PATCH/DELETE /:id`、`POST /:id/{pause,resume,run}`），同时原有 `/api/im-gateway/schedules*` 无缝兼容 `manager` 与 `once`。
    - CLI：新增 `bifrost agent schedule <list|preview|add|get|update|pause|resume|run|logs|delete>`（支持 `--at` / `--in` / `--cron` / `--every`、全部策略参数与 `--json`），同步增强 `bifrost im schedule`。
-   - 管家上下文：`render_manager_runtime_context` 注入当前 Provider 活跃及熔断定时任务摘要与可直接执行的 `bifrost agent schedule` 命令；更新 `DEFAULT_AGENTS_MD`、`agent_outbound_context.rs` 与 `skills/bifrost/references/im-agent-voice.md`。
+   - Codex app-server 按需查询计划，其余管家通过 `render_manager_runtime_context_for_source` 注入当前 Provider 定时任务的 ID、状态、短名称和预检标记，并提供 `bifrost agent schedule` 路由参数。触发器等选项按需查阅 CLI 帮助。
    - WebUI：在 `AgentManagerPanel` 集成亮暗双主题 **Scheduled Tasks** 管理区（含 Preview 确认新建、编辑、一键触发、暂停/恢复、删除与运行历史抽屉），并确保 `ImGatewayTab` 兼容展示 `manager` 类型与 `once` 触发器。
 
 ### 必须不破坏
@@ -157,9 +157,9 @@ ImScheduler Loop (事件驱动 select: next_run_at / Notify)
 - `crates/bifrost-admin/src/handlers/im_gateway/manager/schedules.rs`（新模块）：
   - `/api/im-gateway/manager/schedules*` 全套 REST API 与防 Worker 越权校验；
   - `execute_manager_schedule_once`、`NO_ACTION` 静默哨兵解析、原生飞书 `post` 气泡交付与熔断告警发送；
-  - `render_manager_schedules_context` 供 `render_manager_runtime_context` 注入活跃/熔断定时任务摘要。
+  - `render_manager_schedules_context` 供自包含模式注入活跃/熔断定时任务摘要。
 - `crates/bifrost-admin/src/handlers/im_gateway/schedules.rs` & `service.rs` & `utils.rs`：接入 `ScheduleTaskType::Manager` 执行、Misfire/生命周期/自动熔断状态机与 `PATCH` 补丁字段。
-- `crates/bifrost-admin/src/handlers/im_gateway/manager/mod.rs` & `manager_workspace.rs` & `agent_outbound_context.rs`：挂载 `/manager/schedules*` 路由、注入管家定时任务上下文与 `DEFAULT_AGENTS_MD` 指南。
+- `crates/bifrost-admin/src/handlers/im_gateway/manager/mod.rs` & `manager_workspace.rs` & `agent_outbound_context.rs`：挂载 `/manager/schedules*` 路由、按轮注入管家定时任务上下文。
 - `crates/bifrost-admin/src/worker_runtime/im_gateway.rs`：配置签名忽略新增运行态字段。
 - `crates/bifrost-cli/src/cli.rs` & `crates/bifrost-cli/src/commands/agent/schedule.rs`（新模块）& `crates/bifrost-cli/src/commands/im/schedule.rs`：新增 `bifrost agent schedule` 子命令群并增强 `bifrost im schedule`。
 - `web/src/api/imGateway.ts`、`web/src/pages/Settings/tabs/imGateway/ManagerSchedulesSection.tsx`（新组件）、`AgentManagerPanel.tsx`、`ImGatewayTab.tsx`、`web/src/i18n/locales/{zh-CN,en}/imGateway.ts`：WebUI 定时任务总控与双主题支持。

@@ -829,63 +829,6 @@ pub(super) fn render_manager_schedules_context(
     im_route: Option<(&str, &str)>,
 ) -> Vec<String> {
     let mut lines = Vec::new();
-    let provider_schedules: Vec<ImSchedule> = schedule_store
-        .list()
-        .into_iter()
-        .filter(|schedule| {
-            schedule.task_type == ScheduleTaskType::Manager
-                && schedule
-                    .message_channel
-                    .as_ref()
-                    .is_some_and(|channel| channel.provider_id == provider.id)
-        })
-        .collect();
-
-    if provider_schedules.is_empty() {
-        lines.push("Managed Schedules: none yet".to_string());
-    } else {
-        let active_count = provider_schedules.iter().filter(|s| s.enabled).count();
-        lines.push(format!(
-            "Managed Schedules ({} active / {} total):",
-            active_count,
-            provider_schedules.len()
-        ));
-        for schedule in provider_schedules.iter().take(8) {
-            let trigger_desc = match &schedule.trigger {
-                ScheduleTrigger::Cron { expr, timezone } => format!("cron `{expr}` ({timezone})"),
-                ScheduleTrigger::Interval { every_ms } => format!("every {every_ms}ms"),
-                ScheduleTrigger::Once { run_at } => format!("once @{run_at}"),
-            };
-            let state = if schedule.enabled {
-                "enabled"
-            } else if schedule.auto_paused_reason.is_some() {
-                "auto_paused"
-            } else {
-                "paused"
-            };
-            let mode = schedule
-                .manager
-                .as_ref()
-                .map(|m| {
-                    let preflight_tag = if m.preflight.is_some() {
-                        ", preflight"
-                    } else {
-                        ""
-                    };
-                    format!(
-                        "{}/{}{preflight_tag}",
-                        m.session_mode.as_str(),
-                        m.delivery_mode.as_str()
-                    )
-                })
-                .unwrap_or_else(|| "manager_session/auto".to_string());
-            lines.push(format!(
-                "- {} [{}] \"{}\" ({}, {}, runs={})",
-                schedule.id, state, schedule.name, trigger_desc, mode, schedule.run_count
-            ));
-        }
-    }
-
     let route_args = match im_route {
         Some((kind, id)) if !kind.trim().is_empty() && !id.trim().is_empty() => {
             let target_mode = if kind.trim() == "open_id" {
@@ -898,17 +841,55 @@ pub(super) fn render_manager_schedules_context(
         _ => " --target 'owner' --target-mode 'owner'".to_string(),
     };
 
-    lines.extend([
-        "Agent Manager Scheduled Wakeup CLI (schedule future or recurring Manager wakeups — never use external OS cron):".to_string(),
-        format!(
-            "- Preview / Create schedule: {cli_prefix} agent schedule <preview|add> \"<NAME>\" --provider '{}'{} --parent-session '{}' (--cron \"<EXPR>\" --timezone \"<IANA_TZ>\" | --every <DURATION_OR_MS> | --at <RFC3339_OR_MS> | --in <DURATION>) --prompt \"<INSTRUCTIONS>\" [--check-cmd \"<CMD>\" | --check-script-file <PATH>] [--check-timeout-secs <N>] [--session-mode manager_session|isolated_manager] [--delivery auto|always|on_failure_only|silent] [--misfire skip|coalesce_one] [--runner <RUNNER>] [--model <MODEL>] [--effort <LEVEL>] [--max-runs <N>] [--max-failures <N>] [--idempotency-key \"<KEY>\"] --json",
-            provider.id, route_args, session_key
-        ),
-        format!(
-            "- Manage schedules: {cli_prefix} agent schedule list --provider '{}' --json | get <ID> --json | update <ID> ... --json | pause <ID> | resume <ID> | run <ID> | logs <ID> --json | delete <ID>",
-            provider.id
-        ),
-        "- Cost & noise hygiene: for polling/change-detection tasks, attach `--check-cmd \"<CMD>\"` (exit 0 with empty/`NO_ACTION` skips the LLM completely with 0 tokens; non-empty stdout is injected under `[Preflight Check Output]`). Otherwise prefer `--session-mode isolated_manager --delivery auto` with lightweight `--effort low` (reply `NO_ACTION` when healthy); use `--session-mode manager_session` for reminders or workflows that depend on the main conversation.".to_string(),
-    ]);
+    lines.push(format!(
+        "Manager wakeups: {cli_prefix} agent schedule <preview|add> \"<NAME>\" --provider '{}'{} --parent-session '{}' --prompt \"<TASK>\". Use --help for triggers. Preview before confirmation. For polling use --check-cmd (empty/NO_ACTION skips model) or isolated_manager with --delivery auto. Never use OS cron.",
+        provider.id, route_args, session_key
+    ));
+    let provider_schedules: Vec<ImSchedule> = schedule_store
+        .list()
+        .into_iter()
+        .filter(|schedule| {
+            schedule.task_type == ScheduleTaskType::Manager
+                && schedule
+                    .message_channel
+                    .as_ref()
+                    .is_some_and(|channel| channel.provider_id == provider.id)
+        })
+        .collect();
+
+    if !provider_schedules.is_empty() {
+        let active_count = provider_schedules.iter().filter(|s| s.enabled).count();
+        lines.push(format!(
+            "Managed Schedules ({} active / {} total):",
+            active_count,
+            provider_schedules.len()
+        ));
+        for schedule in provider_schedules.iter().take(8) {
+            let state = if schedule.enabled {
+                "enabled"
+            } else if schedule.auto_paused_reason.is_some() {
+                "auto_paused"
+            } else {
+                "paused"
+            };
+            let check = if schedule
+                .manager
+                .as_ref()
+                .is_some_and(|m| m.preflight.is_some())
+            {
+                ", preflight"
+            } else {
+                ""
+            };
+            lines.push(format!(
+                "- {} [{}] {}{}",
+                schedule.id,
+                state,
+                super::truncate_str(&schedule.name, 48),
+                check
+            ));
+        }
+    }
+
     lines
 }

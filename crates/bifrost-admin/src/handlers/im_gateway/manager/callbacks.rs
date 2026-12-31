@@ -848,6 +848,7 @@ pub(super) async fn dispatch_manager_callback_turn(
                 default_target.as_deref(),
                 priority_worker.as_ref(),
                 callback_is_group,
+                managed_instructions::enabled(&request),
             )
         } else {
             None
@@ -859,22 +860,6 @@ pub(super) async fn dispatch_manager_callback_turn(
             &current_prompt,
         );
         let client = service.provider_client(&provider);
-        let outbound_context = build_im_agent_outbound_context_with_manager(
-            &client,
-            &provider,
-            &synthetic_event,
-            mgr_ctx.as_deref(),
-        );
-        request.instructions = crate::im_gateway::external_cli::
-            compose_external_cli_message_instructions_with_channel_context(
-                session.user_turn_count() == 0,
-                provider_agent_config.base_instructions.as_deref(),
-                provider_agent_config.developer_instructions.as_deref(),
-                provider_agent_config.user_instructions.as_deref(),
-                effective.settings.instructions.as_deref(),
-                Some(&outbound_context),
-            );
-
         if let Some(state) = persisted_state.as_ref() {
             crate::im_gateway::external_cli::apply_external_cli_session_overrides_to_run_request(
                 &mut request,
@@ -883,6 +868,27 @@ pub(super) async fn dispatch_manager_callback_turn(
             let metadata = crate::im_gateway::session_state::metadata_from_state(state);
             apply_external_cli_resume_metadata(&mut request, &metadata);
         }
+
+        let outbound_context = build_im_agent_outbound_context_for_request(
+            &client,
+            &provider,
+            &synthetic_event,
+            mgr_ctx.as_deref(),
+            Some(&mut request),
+        );
+        request.instructions = if managed_instructions::resuming(&request) {
+            Some(outbound_context)
+        } else {
+            crate::im_gateway::external_cli::
+            compose_external_cli_message_instructions_with_channel_context(
+                session.user_turn_count() == 0,
+                provider_agent_config.base_instructions.as_deref(),
+                provider_agent_config.developer_instructions.as_deref(),
+                provider_agent_config.user_instructions.as_deref(),
+                effective.settings.instructions.as_deref(),
+                Some(&outbound_context),
+            )
+        };
 
         crate::im_gateway::external_cli::set_external_cli_queue_priority(
             &mut request,

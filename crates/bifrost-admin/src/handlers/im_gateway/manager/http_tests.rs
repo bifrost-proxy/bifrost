@@ -6102,6 +6102,7 @@ async fn manager_mode_routes_all_authorized_sources_through_manager_with_model_i
         None,
         None,
         false,
+        false,
     )
     .expect("doc manager context");
     assert!(doc_mgr_ctx.contains("Manager Session Key: feishu-unify:ou_owner"));
@@ -6120,6 +6121,7 @@ async fn manager_mode_routes_all_authorized_sources_through_manager_with_model_i
         None,
         None,
         true,
+        false,
     )
     .expect("group manager context");
     assert!(group_mgr_ctx.contains("Manager Session Key: feishu-unify:ou_owner"));

@@ -87,6 +87,15 @@ Bifrost 现有 IM Gateway 将每条 IM 会话 1:1 透传给单个 External Runne
 └── worktrees/       # Phase 2 自动创建的隔离 git worktree 目录
 ```
 
+#### 提示词与前缀复用
+
+- 新工作区的 `AGENTS.md` 只放角色、回复约定与记忆入口。已有文件保持原样，升级后仍使用原有工作区指令。
+- 管家对话、Worker 回调、定时唤醒及本地 Worker 在使用 Codex app-server 时，将 Bifrost 固定角色、派发限制、交付和确认规则放在 `thread/start`、`thread/resume` 或 `thread/fork` 的 `developerInstructions`。每次建立连接时保留 Codex 配置的开发者指令并追加角色规则。配置读取响应不进入运行日志，保留原生基础指令和按工作目录加载的项目规则。
+- `turn/start` 中保留当轮消息、附件、调用者身份、路由、发送状态、事件幂等键和命中的 Worker。工作目录、任务名、历史输出及用户内容不会提升到线程指令。先校验当轮目标，原有预览确认沿用预览返回的键。设备、任务、计划和日志详情通过 CLI 按需查询。
+- 新会话按原顺序附加适用的 Provider、Runner 配置及技能正文。已有 Codex 线程续接时省去这部分和 Worker 初始化信息。修改此类初始配置后需新开会话生效。历史和压缩由 Codex 管理，Bifrost 不监听压缩、不维护重放状态、不补发前缀。
+- 其他 Runner 和 Codex exec 保留每轮自包含的管家或 Worker 规则、命令及短摘要。Direct 模式与远端 `agent run` 保持原行为。
+- 比较同一会话的出站区块长度及首次差异位置。公共前缀长度只反映可复用范围，实际命中以模型返回的缓存输入量为准。
+
 ### 3. 管家自然语言回复 vs Worker 飞书进度卡与话题优先上下文
 
 1. **管家（Manager）走原生飞书 `post` 富文本 Markdown 气泡，卡片统一自适应默认宽度**：
@@ -103,7 +112,7 @@ Bifrost 现有 IM Gateway 将每条 IM 会话 1:1 透传给单个 External Runne
 3. 当用户在飞书里对这张卡片**回复或开启话题**（携带 `root_id` / `parent_id` / `reply_to.message_id`）：
    - 入站调度在普通群话题 fork **之前**优先查询 `im_manager_worker_anchors`。
    - 群聊仍执行显式 `@当前 Bot` 门禁，避免普通讨论误触发 Manager；私聊直接命中。
-   - 命中后消息仍路由到当前 Provider 的 **Manager Session**（不创建孤立的 fork 会话），并在 `[Bifrost IM Outbound Context]` 内追加 **`[Priority Worker Context]`** 区块，携带该 Worker 的 `task_id`、名称、状态、Runner、工作目录/分支/远端设备、最近输出摘要及可直接执行的 `bifrost agent guide/send/status/logs/stop` 命令。
+   - 命中后消息仍路由到当前 Provider 的 **Manager Session**（不创建孤立的 fork 会话），并附上优先任务信息。Codex app-server 只传任务 ID、名称和状态，其他 Runner 在出站上下文中追加 **`[Priority Worker Context]`** 区块，携带该 Worker 的 `task_id`、名称、状态、Runner、工作目录/分支/远端设备、最近输出摘要及近期事件。优先处理该任务，按需用 `bifrost agent guide/send/status/logs/stop` 查询或操作。
    - 若入站消息位于话题内，管家的自然语言回复自动通过 `reply_post_markdown(..., reply_in_thread = true)` 以飞书原生 `post` 富文本 Markdown 气泡保持在该话题中。
    - **管家思考态与交互精简**：飞书 OpenAPI 不提供独立于消息外的机器人“正在输入气泡”接口（编辑 `post` 会留下 `(已编辑)` 标记），因此管家处理期间仅给用户触发消息添加原生 `Typing` 表情回应并在回复后删除，不发中间占位消息、不创建重型进度卡，最终直接发送干净的原生 `post` 富文本 Markdown 气泡；并发连发消息在 Manager 模式下静默引导或排队，不发送“已发送到当前 Runner session / 消息已排队”等机械回执。
    - **Worker 卡片思考折叠与摘要**：Worker 进度卡的思考区块采用飞书 Card 2.0 `collapsible_panel`（`header.width: "auto_when_fold"`、旋转箭头、思考时自动展开、开始正文输出或终态后自动折叠），卡片 `config.summary.content` 按阶段动态展示 `[思考中...]` / `[执行工具]` / `[生成中]`。
@@ -148,7 +157,7 @@ Bifrost 现有 IM Gateway 将每条 IM 会话 1:1 透传给单个 External Runne
     - `GET /manager/local-sessions`、`POST /manager/tasks/adopt`
     - `GET /manager/devices`
   - 后台 Worker 执行器（本地 External CLI Runner + 远端 Remote Invoke 执行器）、Git Worktree 生命周期管理、飞书进度卡桥接与防抖回调唤醒器。
-- `crates/bifrost-admin/src/handlers/im_gateway/agent_outbound_context.rs`：扩展 Manager 模式运行上下文与 `[Priority Worker Context]` 渲染（置于 `[Bifrost IM Outbound Context]` 区块内，保持前缀与透传契约 100% 兼容）。
+- `crates/bifrost-admin/src/handlers/im_gateway/agent_outbound_context.rs`：扩展 Manager 模式运行上下文与 `[Priority Worker Context]` 渲染，按 Runner 区分线程指令与当轮信息。
 - `crates/bifrost-admin/src/handlers/im_gateway/event_loop.rs` & `external_runner.rs` & `agent_chat.rs`：
   - 按 Provider 模式解析 session key 与 Manager 隔离工作区；
   - 入站优先检查 `im_manager_worker_anchors`；

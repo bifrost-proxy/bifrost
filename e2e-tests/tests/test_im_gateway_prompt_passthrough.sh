@@ -299,6 +299,18 @@ assert prompts[2].startswith(
 ), prompts[2]
 assert not prompts[2].startswith("BASE_INSTRUCTION"), prompts[2]
 
+# Compare only the Gateway section: user-configured first-turn instructions differ.
+blocks = [
+    p[p.index("[Bifrost IM Outbound Context"):p.index("[End Bifrost IM Outbound Context]")]
+    for p in prompts[:3]
+]
+prefixes, keys = zip(*(b.split("--idempotency-key 'im:") for b in blocks))
+assert len(set(prefixes)) == 1 and len(set(keys)) == 3
+assert all(len(key.strip()) == 65 for key in keys)  # digest + closing quote
+assert "Caller Role:" in prefixes[0] and "agent spawn" in prefixes[0]
+assert prefixes[0].count("agent followups set") == 1
+assert max(len(b.encode()) for b in blocks) < 9000  # includes absolute CLI paths
+
 assert_context(
     prompts[3],
     "群聊分层消息",
