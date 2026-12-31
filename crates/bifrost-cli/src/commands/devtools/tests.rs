@@ -934,8 +934,37 @@ fn websocket_watch_and_cdp_call_work_against_local_ws_server() {
                     let head = String::from_utf8_lossy(&buf[..n]).to_string();
                     if head.starts_with("POST /_bifrost/api/devtools/sessions") {
                         let mut s = stream;
-                        let mut trash = [0u8; 2048];
-                        let _ = tokio::io::AsyncReadExt::read(&mut s, &mut trash).await;
+                        let mut req_buf = Vec::new();
+                        let mut chunk = [0u8; 1024];
+                        for _ in 0..8 {
+                            let Ok(Ok(n)) = tokio::time::timeout(
+                                Duration::from_millis(50),
+                                tokio::io::AsyncReadExt::read(&mut s, &mut chunk),
+                            )
+                            .await
+                            else {
+                                break;
+                            };
+                            if n == 0 {
+                                break;
+                            }
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let hdrs = String::from_utf8_lossy(&req_buf[..pos]);
+                                let cl = hdrs
+                                    .lines()
+                                    .find_map(|l| {
+                                        let (k, v) = l.split_once(':')?;
+                                        k.eq_ignore_ascii_case("content-length")
+                                            .then(|| v.trim().parse::<usize>().ok())
+                                            .flatten()
+                                    })
+                                    .unwrap_or(0);
+                                if req_buf.len() >= pos + 4 + cl {
+                                    break;
+                                }
+                            }
+                        }
                         let body = r#"{"session_id":"bdt_test_ws"}"#;
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -943,10 +972,40 @@ fn websocket_watch_and_cdp_call_work_against_local_ws_server() {
                             body
                         );
                         let _ = tokio::io::AsyncWriteExt::write_all(&mut s, resp.as_bytes()).await;
+                        let _ = tokio::io::AsyncWriteExt::shutdown(&mut s).await;
                     } else if head.starts_with("DELETE /_bifrost/api/devtools/sessions/") {
                         let mut s = stream;
-                        let mut trash = [0u8; 2048];
-                        let _ = tokio::io::AsyncReadExt::read(&mut s, &mut trash).await;
+                        let mut req_buf = Vec::new();
+                        let mut chunk = [0u8; 1024];
+                        for _ in 0..8 {
+                            let Ok(Ok(n)) = tokio::time::timeout(
+                                Duration::from_millis(50),
+                                tokio::io::AsyncReadExt::read(&mut s, &mut chunk),
+                            )
+                            .await
+                            else {
+                                break;
+                            };
+                            if n == 0 {
+                                break;
+                            }
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let hdrs = String::from_utf8_lossy(&req_buf[..pos]);
+                                let cl = hdrs
+                                    .lines()
+                                    .find_map(|l| {
+                                        let (k, v) = l.split_once(':')?;
+                                        k.eq_ignore_ascii_case("content-length")
+                                            .then(|| v.trim().parse::<usize>().ok())
+                                            .flatten()
+                                    })
+                                    .unwrap_or(0);
+                                if req_buf.len() >= pos + 4 + cl {
+                                    break;
+                                }
+                            }
+                        }
                         let body = r#"{"ok":true,"closed":true}"#;
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -954,6 +1013,7 @@ fn websocket_watch_and_cdp_call_work_against_local_ws_server() {
                             body
                         );
                         let _ = tokio::io::AsyncWriteExt::write_all(&mut s, resp.as_bytes()).await;
+                        let _ = tokio::io::AsyncWriteExt::shutdown(&mut s).await;
                     } else if head.contains("/ws") || head.contains("/cdp/") {
                         let is_cdp = head.contains("/cdp/");
                         if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
@@ -1510,25 +1570,115 @@ fn websocket_watch_text_and_cdp_error_paths() {
                     let head = String::from_utf8_lossy(&buf[..n]).to_string();
                     if head.starts_with("POST /_bifrost/api/devtools/sessions") {
                         let mut s = stream;
-                        let mut trash = [0u8; 2048];
-                        let _ = tokio::io::AsyncReadExt::read(&mut s, &mut trash).await;
+                        let mut req_buf = Vec::new();
+                        let mut chunk = [0u8; 1024];
+                        for _ in 0..8 {
+                            let Ok(Ok(n)) = tokio::time::timeout(
+                                Duration::from_millis(50),
+                                tokio::io::AsyncReadExt::read(&mut s, &mut chunk),
+                            )
+                            .await
+                            else {
+                                break;
+                            };
+                            if n == 0 {
+                                break;
+                            }
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let hdrs = String::from_utf8_lossy(&req_buf[..pos]);
+                                let cl = hdrs
+                                    .lines()
+                                    .find_map(|l| {
+                                        let (k, v) = l.split_once(':')?;
+                                        k.eq_ignore_ascii_case("content-length")
+                                            .then(|| v.trim().parse::<usize>().ok())
+                                            .flatten()
+                                    })
+                                    .unwrap_or(0);
+                                if req_buf.len() >= pos + 4 + cl {
+                                    break;
+                                }
+                            }
+                        }
                         let body = r#"{"session_id":"bdt_txt_ws"}"#;
                         let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
                         let _ = tokio::io::AsyncWriteExt::write_all(&mut s, resp.as_bytes()).await;
+                        let _ = tokio::io::AsyncWriteExt::shutdown(&mut s).await;
                     } else if head.starts_with("GET /_bifrost/api/devtools/network/traffic/") {
                         let mut s = stream;
-                        let mut trash = [0u8; 2048];
-                        let _ = tokio::io::AsyncReadExt::read(&mut s, &mut trash).await;
+                        let mut req_buf = Vec::new();
+                        let mut chunk = [0u8; 1024];
+                        for _ in 0..8 {
+                            let Ok(Ok(n)) = tokio::time::timeout(
+                                Duration::from_millis(50),
+                                tokio::io::AsyncReadExt::read(&mut s, &mut chunk),
+                            )
+                            .await
+                            else {
+                                break;
+                            };
+                            if n == 0 {
+                                break;
+                            }
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let hdrs = String::from_utf8_lossy(&req_buf[..pos]);
+                                let cl = hdrs
+                                    .lines()
+                                    .find_map(|l| {
+                                        let (k, v) = l.split_once(':')?;
+                                        k.eq_ignore_ascii_case("content-length")
+                                            .then(|| v.trim().parse::<usize>().ok())
+                                            .flatten()
+                                    })
+                                    .unwrap_or(0);
+                                if req_buf.len() >= pos + 4 + cl {
+                                    break;
+                                }
+                            }
+                        }
                         let body = r#"{"ok":true,"traffic_id":"tr-live-1"}"#;
                         let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
                         let _ = tokio::io::AsyncWriteExt::write_all(&mut s, resp.as_bytes()).await;
+                        let _ = tokio::io::AsyncWriteExt::shutdown(&mut s).await;
                     } else if head.starts_with("DELETE /_bifrost/api/devtools/sessions/") {
                         let mut s = stream;
-                        let mut trash = [0u8; 2048];
-                        let _ = tokio::io::AsyncReadExt::read(&mut s, &mut trash).await;
+                        let mut req_buf = Vec::new();
+                        let mut chunk = [0u8; 1024];
+                        for _ in 0..8 {
+                            let Ok(Ok(n)) = tokio::time::timeout(
+                                Duration::from_millis(50),
+                                tokio::io::AsyncReadExt::read(&mut s, &mut chunk),
+                            )
+                            .await
+                            else {
+                                break;
+                            };
+                            if n == 0 {
+                                break;
+                            }
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let hdrs = String::from_utf8_lossy(&req_buf[..pos]);
+                                let cl = hdrs
+                                    .lines()
+                                    .find_map(|l| {
+                                        let (k, v) = l.split_once(':')?;
+                                        k.eq_ignore_ascii_case("content-length")
+                                            .then(|| v.trim().parse::<usize>().ok())
+                                            .flatten()
+                                    })
+                                    .unwrap_or(0);
+                                if req_buf.len() >= pos + 4 + cl {
+                                    break;
+                                }
+                            }
+                        }
                         let body = r#"{"ok":true,"closed":true}"#;
                         let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
                         let _ = tokio::io::AsyncWriteExt::write_all(&mut s, resp.as_bytes()).await;
+                        let _ = tokio::io::AsyncWriteExt::shutdown(&mut s).await;
                     } else if head.contains("/ws") {
                         if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
                             for msg in [
@@ -1635,8 +1785,37 @@ fn dispatch_watch_tails_cdp_call_and_remaining_cli_branches() {
                         let _ = tokio::io::AsyncWriteExt::shutdown(&mut s).await;
                     } else if head.starts_with("DELETE /_bifrost/api/devtools/sessions/") {
                         let mut s = stream;
-                        let mut trash = [0u8; 2048];
-                        let _ = tokio::io::AsyncReadExt::read(&mut s, &mut trash).await;
+                        let mut req_buf = Vec::new();
+                        let mut chunk = [0u8; 1024];
+                        for _ in 0..8 {
+                            let Ok(Ok(n)) = tokio::time::timeout(
+                                Duration::from_millis(50),
+                                tokio::io::AsyncReadExt::read(&mut s, &mut chunk),
+                            )
+                            .await
+                            else {
+                                break;
+                            };
+                            if n == 0 {
+                                break;
+                            }
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let hdrs = String::from_utf8_lossy(&req_buf[..pos]);
+                                let cl = hdrs
+                                    .lines()
+                                    .find_map(|l| {
+                                        let (k, v) = l.split_once(':')?;
+                                        k.eq_ignore_ascii_case("content-length")
+                                            .then(|| v.trim().parse::<usize>().ok())
+                                            .flatten()
+                                    })
+                                    .unwrap_or(0);
+                                if req_buf.len() >= pos + 4 + cl {
+                                    break;
+                                }
+                            }
+                        }
                         let body = r#"{"ok":true,"closed":true}"#;
                         let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
                         let _ = tokio::io::AsyncWriteExt::write_all(&mut s, resp.as_bytes()).await;
@@ -1919,4 +2098,54 @@ fn dispatch_watch_tails_cdp_call_and_remaining_cli_branches() {
         ),
         EXIT_ERR
     );
+}
+
+#[test]
+fn network_get_with_traffic_falls_back_to_cross_origin_candidates() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let server = rt.block_on(async {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/_bifrost/api/devtools/pages/pg_xo/snapshot"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "page": {"page_id": "pg_xo", "url": "https://spa.test/", "state": "discoverable"},
+                "network": [{
+                    "url": "https://api.other.test/orders",
+                    "method": "POST",
+                    "status": 500,
+                    "resource_type": "Fetch",
+                    "at_ms": 20000,
+                    "local_req_id": "loc_xo_1"
+                }]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/_bifrost/api/devtools/network/traffic-candidates"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "ok": true,
+                "match_confidence": "candidate",
+                "candidate_count": 1,
+                "candidates": [{"traffic_id": "tr_xo_1", "status": 500}]
+            })))
+            .mount(&server)
+            .await;
+        server
+    });
+    let client = DevtoolsApiClient::with_base_url(server.uri(), Duration::from_secs(3));
+    let code = execute_devtools_command(
+        &client,
+        parse_dt(&[
+            "--page",
+            "pg_xo",
+            "network",
+            "get",
+            "loc_xo_1",
+            "--with-traffic",
+            "--format",
+            "json",
+        ]),
+        3_000,
+    );
+    assert_eq!(code, EXIT_OK);
 }

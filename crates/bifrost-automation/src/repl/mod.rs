@@ -1,4 +1,5 @@
 pub mod docs;
+mod proxy_bridge;
 mod rewrite;
 #[cfg(test)]
 mod tests;
@@ -1006,10 +1007,10 @@ fn install_host_bindings<'js>(
     // __bifrost_sleep_async(ms) -> Promise<Option<String>>
     {
         let st = eval_state.clone();
-        let handle = tokio_handle;
-        let intr = interrupt;
-        let in_flight = in_flight_async;
-        let idle = idle_notify;
+        let handle = tokio_handle.clone();
+        let intr = interrupt.clone();
+        let in_flight = in_flight_async.clone();
+        let idle = idle_notify.clone();
         let func = Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, ms: f64| -> rquickjs::Result<Promise<'js>> {
@@ -1111,6 +1112,176 @@ fn install_host_bindings<'js>(
         globals
             .set("__bifrost_emit_image", func)
             .map_err(|e| AutomationError::ComputerUse(format!("set __bifrost_emit_image: {e}")))?;
+    }
+
+    // __bifrost_proxy_api(surface, op, argsJson) - synchronous bridge to local Bifrost Admin API
+    {
+        let st = eval_state.clone();
+        let svc = services.clone();
+        let handle = tokio_handle.clone();
+        let intr = interrupt.clone();
+        let func = Function::new(
+            ctx.clone(),
+            move |surface: String, op: String, args_json: String| -> String {
+                if let Some(err_json) = check_interrupt_host_error(&intr) {
+                    return err_json;
+                }
+                let args: Value = match serde_json::from_str(&args_json) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return host_err_json(
+                            "invalid_argument",
+                            &format!("invalid {surface}.{op} args JSON: {e}"),
+                        );
+                    }
+                };
+                let (browser_scope, deadline_ms) = {
+                    let s = st.borrow();
+                    (s.browser_scope, s.deadline_epoch_ms)
+                };
+                if surface == "devtools" && op == "eval" && !browser_scope.allows_control() {
+                    return host_err_json(
+                        "policy_denied",
+                        "devtools.eval requires browser_use=control scope",
+                    );
+                }
+                if !browser_scope.allows_observe() {
+                    return host_err_json(
+                        "policy_denied",
+                        &format!("{surface}.{op} requires at least browser_use=observe scope"),
+                    );
+                }
+                let remaining = Duration::from_millis(deadline_ms.saturating_sub(now_epoch_ms()));
+                if remaining.is_zero() {
+                    intr.timed_out.store(true, Ordering::SeqCst);
+                    return host_err_json("timeout", "repl proxy API call timed out");
+                }
+                let data_dir = svc.data_dir.clone();
+                let surface_c = surface.clone();
+                let op_c = op.clone();
+                let (tx, rx) = std::sync::mpsc::channel();
+                handle.spawn(async move {
+                    let res = match tokio::time::timeout(
+                        remaining,
+                        proxy_bridge::execute_proxy_api(&surface_c, &op_c, &args, &data_dir),
+                    )
+                    .await
+                    {
+                        Ok(r) => r,
+                        Err(_) => Err(AutomationError::BrowserCdp(
+                            "repl proxy API call timed out".to_string(),
+                        )),
+                    };
+                    let _ = tx.send(res);
+                });
+                let res = rx.recv().unwrap_or_else(|_| {
+                    Err(AutomationError::BrowserCdp(
+                        "repl proxy worker channel closed".to_string(),
+                    ))
+                });
+                match res {
+                    Ok(val) => serde_json::to_string(&val).unwrap_or_else(|_| "null".to_string()),
+                    Err(err) => automation_err_to_host_json_for(&surface, &op, &err),
+                }
+            },
+        )
+        .map_err(|e| AutomationError::ComputerUse(format!("bind __bifrost_proxy_api: {e}")))?;
+        globals
+            .set("__bifrost_proxy_api", func)
+            .map_err(|e| AutomationError::ComputerUse(format!("set __bifrost_proxy_api: {e}")))?;
+    }
+
+    // __bifrost_proxy_api_async(surface, op, argsJson) -> Promise<Option<String>>
+    {
+        let st = eval_state.clone();
+        let svc = services.clone();
+        let handle = tokio_handle.clone();
+        let intr = interrupt.clone();
+        let in_flight = in_flight_async.clone();
+        let idle = idle_notify.clone();
+        let func = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>,
+                  surface: String,
+                  op: String,
+                  args_json: String|
+                  -> rquickjs::Result<Promise<'js>> {
+                if let Some(err_json) = check_interrupt_host_error(&intr) {
+                    return Promise::wrap_future(&ctx, async move { Some(err_json) });
+                }
+                let args: Value = match serde_json::from_str(&args_json) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let msg = host_err_json(
+                            "invalid_argument",
+                            &format!("invalid {surface}.{op} args JSON: {e}"),
+                        );
+                        return Promise::wrap_future(&ctx, async move { Some(msg) });
+                    }
+                };
+                let (browser_scope, deadline_ms) = {
+                    let s = st.borrow();
+                    (s.browser_scope, s.deadline_epoch_ms)
+                };
+                if surface == "devtools" && op == "eval" && !browser_scope.allows_control() {
+                    let msg = host_err_json(
+                        "policy_denied",
+                        "devtools.eval requires browser_use=control scope",
+                    );
+                    return Promise::wrap_future(&ctx, async move { Some(msg) });
+                }
+                if !browser_scope.allows_observe() {
+                    let msg = host_err_json(
+                        "policy_denied",
+                        &format!("{surface}.{op} requires at least browser_use=observe scope"),
+                    );
+                    return Promise::wrap_future(&ctx, async move { Some(msg) });
+                }
+                let remaining = Duration::from_millis(deadline_ms.saturating_sub(now_epoch_ms()));
+                if remaining.is_zero() {
+                    intr.timed_out.store(true, Ordering::SeqCst);
+                    let msg = host_err_json("timeout", "repl proxy API call timed out");
+                    return Promise::wrap_future(&ctx, async move { Some(msg) });
+                }
+                let data_dir = svc.data_dir.clone();
+                let in_flight_c = in_flight.clone();
+                let idle_c = idle.clone();
+                in_flight_c.fetch_add(1, Ordering::SeqCst);
+                let (tx, rx) = oneshot::channel();
+                handle.spawn(async move {
+                    let res = match tokio::time::timeout(
+                        remaining,
+                        proxy_bridge::execute_proxy_api(&surface, &op, &args, &data_dir),
+                    )
+                    .await
+                    {
+                        Ok(r) => r,
+                        Err(_) => Err(AutomationError::BrowserCdp(
+                            "repl proxy API call timed out".to_string(),
+                        )),
+                    };
+                    let out = match res {
+                        Ok(val) => {
+                            serde_json::to_string(&val).unwrap_or_else(|_| "null".to_string())
+                        }
+                        Err(err) => automation_err_to_host_json_for(&surface, &op, &err),
+                    };
+                    let _ = tx.send(out);
+                    if in_flight_c.fetch_sub(1, Ordering::SeqCst) == 1 {
+                        idle_c.notify_waiters();
+                    }
+                });
+                Promise::wrap_future(&ctx, async move { rx.await.ok() })
+            },
+        )
+        .map_err(|e| {
+            AutomationError::ComputerUse(format!("bind __bifrost_proxy_api_async: {e}"))
+        })?;
+        globals
+            .set("__bifrost_proxy_api_async", func)
+            .map_err(|e| {
+                AutomationError::ComputerUse(format!("set __bifrost_proxy_api_async: {e}"))
+            })?;
     }
 
     // __bifrost_help(topic)

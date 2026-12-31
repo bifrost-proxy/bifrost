@@ -209,8 +209,8 @@ impl BrowserService {
             | "extract_content" | "click" | "hover" | "drag" | "type_text" | "select_text"
             | "set_value" | "select_option" | "upload_file" | "press_key" | "scroll"
             | "handle_dialog" | "wait_for" | "wait_for_response" | "console" | "downloads"
-            | "cookies" | "storage" | "set_viewport" | "print_pdf" | "history" | "eval" | "cdp" => {
-            }
+            | "cookies" | "storage" | "set_viewport" | "print_pdf" | "history" | "eval" | "cdp"
+            | "network" | "network_detail" | "inspect_style" | "diagnose" | "perf" | "emulate" => {}
             other => {
                 return Err(AutomationError::InvalidArgument(format!(
                     "unknown browser_use command '{other}'"
@@ -385,7 +385,8 @@ impl BrowserService {
             | "extract_content" | "click" | "hover" | "drag" | "type_text" | "select_text"
             | "set_value" | "select_option" | "upload_file" | "press_key" | "scroll"
             | "handle_dialog" | "wait_for" | "wait_for_response" | "console" | "downloads"
-            | "cookies" | "storage" | "set_viewport" | "print_pdf" | "history" | "eval" | "cdp" => {
+            | "cookies" | "storage" | "set_viewport" | "print_pdf" | "history" | "eval" | "cdp"
+            | "network" | "network_detail" | "inspect_style" | "diagnose" | "perf" | "emulate" => {
                 if op == "navigate" {
                     let url = args.get("url").and_then(Value::as_str).ok_or_else(|| {
                         AutomationError::InvalidArgument("navigate requires 'url'".to_string())
@@ -488,7 +489,7 @@ impl BrowserService {
                         Box::pin(async move {
                             if session.pending_dialog().is_some() && !matches!(
                                 op_s.as_str(),
-                                "handle_dialog" | "cdp" | "console" | "activate_tab" | "downloads" | "wait_for_response"
+                                "handle_dialog" | "cdp" | "console" | "network" | "network_detail" | "diagnose" | "activate_tab" | "downloads" | "wait_for_response"
                             ) {
                                 // The user may have dismissed it from the browser UI.
                                 session.drain_events(Duration::from_millis(10)).await?;

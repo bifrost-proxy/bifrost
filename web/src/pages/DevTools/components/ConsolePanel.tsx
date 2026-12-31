@@ -1,8 +1,8 @@
 import type { CSSProperties, ReactNode } from "react";
 import { useState } from "react";
-import { ArrowsAltOutlined, CopyOutlined, PlayCircleOutlined, RightOutlined } from "@ant-design/icons";
+import { ArrowsAltOutlined, ClearOutlined, CopyOutlined, PlayCircleOutlined, RightOutlined } from "@ant-design/icons";
 import Editor from "@monaco-editor/react";
-import { Button, Empty, Input, message, Modal, Space, Tag, Tooltip } from "antd";
+import { Button, Empty, Input, message, Modal, Segmented, Space, Tag, Tooltip } from "antd";
 import type { DebugConsoleValue, DevtoolsSnapshot } from "../../../api/devtools";
 import { useThemeStore } from "../../../stores/useThemeStore";
 import { HighlightedText } from "./shared";
@@ -19,6 +19,7 @@ export function ConsoleView({
   running,
   onExpressionChange,
   onRun,
+  onClear,
 }: {
   messages: DevtoolsSnapshot["console"];
   entries: ConsoleUiEntry[];
@@ -27,17 +28,44 @@ export function ConsoleView({
   running: boolean;
   onExpressionChange: (value: string) => void;
   onRun: () => void;
+  onClear?: () => void;
 }) {
   const { t } = useI18n();
   const [editorOpen, setEditorOpen] = useState(false);
+  const [levelFilter, setLevelFilter] = useState<string>("all");
   const resolvedTheme = useThemeStore((state) => state.resolvedTheme);
-  const rows = filterBySearch([
+  const combined = [
     ...messages.map((entry) => ({ kind: "page" as const, ...entry })),
     ...entries,
-  ], searchQuery, (entry) => `${entry.kind} ${entry.level} ${entry.text} ${entry.raw ?? ""} ${entry.args?.map((arg) => arg.raw ?? arg.preview ?? "").join(" ") ?? ""} ${formatConsoleTime(entry.at_ms)}`).sort((left, right) => left.at_ms - right.at_ms);
+  ].filter((entry) => {
+    if (levelFilter === "all") return true;
+    const lv = (entry.level || "log").toLowerCase();
+    if (levelFilter === "warn") return lv === "warn" || lv === "warning";
+    return lv === levelFilter;
+  });
+  const rows = filterBySearch(combined, searchQuery, (entry) => `${entry.kind} ${entry.level} ${entry.text} ${entry.raw ?? ""} ${entry.args?.map((arg) => arg.raw ?? arg.preview ?? "").join(" ") ?? ""} ${formatConsoleTime(entry.at_ms)}`).sort((left, right) => left.at_ms - right.at_ms);
 
   return (
     <div style={consoleShellStyle}>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexShrink: 0 }}>
+        <Segmented
+          size="small"
+          value={levelFilter}
+          onChange={(val) => setLevelFilter(String(val))}
+          options={[
+            { label: t("devtools.console.filterAll"), value: "all" },
+            { label: "Error", value: "error" },
+            { label: "Warn", value: "warn" },
+            { label: "Info", value: "info" },
+            { label: "Log", value: "log" },
+          ]}
+        />
+        {onClear ? (
+          <Button size="small" icon={<ClearOutlined />} data-testid="devtools-console-clear" onClick={onClear}>
+            {t("devtools.console.clear")}
+          </Button>
+        ) : null}
+      </div>
       <div data-testid="devtools-console-log" style={consoleLogStyle}>
         {rows.length ? (
           rows.map((entry, index) => (

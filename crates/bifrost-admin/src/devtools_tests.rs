@@ -5,11 +5,26 @@ fn input(url: &str) -> RegisterPageInput {
         url: url.to_string(),
         origin: "http://example.test".to_string(),
         traffic_id: "101".to_string(),
+        mode: DevtoolsMode::Control,
+        matched_rule: Some(MatchedDevtoolsRule {
+            pattern: "example.test".to_string(),
+            raw: Some("example.test devtools://".to_string()),
+            line: Some(1),
+            evaluate_allowlist: Vec::new(),
+        }),
+    }
+}
+
+fn read_input(url: &str) -> RegisterPageInput {
+    RegisterPageInput {
+        url: url.to_string(),
+        origin: "http://example.test".to_string(),
+        traffic_id: "102".to_string(),
         mode: DevtoolsMode::Read,
         matched_rule: Some(MatchedDevtoolsRule {
             pattern: "example.test".to_string(),
             raw: Some("example.test devtools://mode=read".to_string()),
-            line: Some(1),
+            line: Some(2),
             evaluate_allowlist: Vec::new(),
         }),
     }
@@ -26,6 +41,7 @@ fn network_input(url: &str, client_req_id: Option<&str>, status: u16) -> Network
         request_headers: Vec::new(),
         response_headers: Vec::new(),
         from_cache: Some(false),
+        ..Default::default()
     }
 }
 
@@ -69,6 +85,7 @@ fn test_page_bridge_hello_marks_page_discoverable() {
                 storage: None,
                 console: Vec::new(),
                 network: Vec::new(),
+                ..Default::default()
             },
         )
         .expect("bridge hello");
@@ -100,6 +117,7 @@ fn test_page_bridge_close_hides_stale_page_from_debuggable_list() {
                 storage: None,
                 console: Vec::new(),
                 network: Vec::new(),
+                ..Default::default()
             },
         )
         .expect("bridge hello");
@@ -137,6 +155,7 @@ fn test_page_bridge_reload_migrates_open_session_to_new_page_id() {
                 storage: None,
                 console: Vec::new(),
                 network: Vec::new(),
+                ..Default::default()
             },
         )
         .expect("old bridge hello");
@@ -163,6 +182,7 @@ fn test_page_bridge_reload_migrates_open_session_to_new_page_id() {
                 storage: None,
                 console: Vec::new(),
                 network: Vec::new(),
+                ..Default::default()
             },
         )
         .expect("new bridge hello");
@@ -195,6 +215,7 @@ fn test_page_bridge_same_tab_id_keeps_concurrent_pages_separate() {
                 storage: None,
                 console: Vec::new(),
                 network: Vec::new(),
+                ..Default::default()
             },
         )
         .expect("first hello");
@@ -221,6 +242,7 @@ fn test_page_bridge_same_tab_id_keeps_concurrent_pages_separate() {
                 storage: None,
                 console: Vec::new(),
                 network: Vec::new(),
+                ..Default::default()
             },
         )
         .expect("second hello");
@@ -252,6 +274,7 @@ fn test_page_bridge_rejects_token_replay_or_mismatch() {
             storage: None,
             console: Vec::new(),
             network: Vec::new(),
+            ..Default::default()
         },
     );
 
@@ -309,6 +332,7 @@ fn test_page_bridge_network_cache_dedupes_snapshot_replay_by_client_req_id() {
                 storage: None,
                 console: Vec::new(),
                 network: vec![event],
+                ..Default::default()
             },
         )
         .expect("bridge hello");
@@ -392,6 +416,7 @@ async fn test_runtime_evaluate_allowed_for_default_session_scope() {
                 storage: None,
                 console: Vec::new(),
                 network: Vec::new(),
+                ..Default::default()
             },
         )
         .expect("bridge hello");
@@ -439,15 +464,13 @@ async fn test_resolve_page_supports_exact_prefix_tab_id_and_reload_migration() {
                         level: "error".to_string(),
                         text: "boom".to_string(),
                         at_ms: 1,
-                        args: Vec::new(),
-                        raw: None,
+                        ..Default::default()
                     },
                     ConsoleMessage {
                         level: "warn".to_string(),
                         text: "careful".to_string(),
                         at_ms: 2,
-                        args: Vec::new(),
-                        raw: None,
+                        ..Default::default()
                     },
                 ],
                 network: vec![NetworkEventInput {
@@ -456,11 +479,10 @@ async fn test_resolve_page_supports_exact_prefix_tab_id_and_reload_migration() {
                     status: Some(500),
                     resource_type: Some("fetch".to_string()),
                     client_req_id: Some("req-500".to_string()),
-                    query_params: Vec::new(),
-                    request_headers: Vec::new(),
-                    response_headers: Vec::new(),
                     from_cache: Some(false),
+                    ..Default::default()
                 }],
+                ..Default::default()
             },
         )
         .expect("old hello");
@@ -506,6 +528,7 @@ async fn test_resolve_page_supports_exact_prefix_tab_id_and_reload_migration() {
                 storage: None,
                 console: Vec::new(),
                 network: Vec::new(),
+                ..Default::default()
             },
         )
         .expect("new hello");
@@ -547,6 +570,7 @@ async fn test_refresh_page_snapshot_and_dom_query_and_session_close() {
                 storage: None,
                 console: Vec::new(),
                 network: Vec::new(),
+                ..Default::default()
             },
         )
         .expect("hello");
@@ -593,6 +617,7 @@ async fn test_refresh_page_snapshot_and_dom_query_and_session_close() {
                     storage: None,
                     console: Vec::new(),
                     network: Vec::new(),
+                    ..Default::default()
                 },
             );
         }
@@ -701,6 +726,7 @@ async fn test_devtools_commands_edge_paths_and_status_variants() {
                     storage: None,
                     console: Vec::new(),
                     network: Vec::new(),
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -891,4 +917,483 @@ async fn test_devtools_commands_edge_paths_and_status_variants() {
 
     broker.bridge_ws_detach(&p1);
     responder.await.unwrap();
+}
+
+#[tokio::test]
+async fn test_full_control_allows_runtime_evaluate_and_storage_writes_without_read_only_lockout() {
+    let broker = std::sync::Arc::new(BrowserDebugBroker::new());
+    let (page_id, token) = broker.register_page_candidate(read_input("https://app.test/full"));
+    broker
+        .bridge_hello(
+            &page_id,
+            BridgeHelloPayload {
+                token: token.clone(),
+                tab_id: Some("tab-full".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("hello");
+    let page = broker.get_page(&page_id).unwrap();
+    assert_eq!(page.capabilities.runtime_evaluate, "supported");
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    broker.bridge_ws_attach(&page_id, &token, tx).unwrap();
+    let b_resp = broker.clone();
+    let pid_resp = page_id.clone();
+    let tok_resp = token.clone();
+    let responder = tokio::spawn(async move {
+        for _ in 0..3 {
+            if let Some(BridgeServerMessage::Eval { command }) = rx.recv().await {
+                b_resp
+                    .bridge_eval_result(
+                        &pid_resp,
+                        BridgeEvalResultPayload {
+                            token: tok_resp.clone(),
+                            eval_id: command.eval_id,
+                            result: Some(serde_json::json!({"ok": true})),
+                            exception: None,
+                        },
+                    )
+                    .unwrap();
+            }
+        }
+    });
+
+    let eval_ok = broker
+        .command_for_page(
+            &page_id,
+            "runtime.evaluate",
+            serde_json::json!({"expression": "1+1"}),
+            None,
+        )
+        .await
+        .expect("runtime.evaluate must not be locked out");
+    assert_eq!(eval_ok["ok"], serde_json::json!(true));
+
+    let set_ok = broker
+        .command_for_page(
+            &page_id,
+            "storage.set",
+            serde_json::json!({"area": "localStorage", "key": "a", "value": "b"}),
+            None,
+        )
+        .await
+        .expect("storage.set must not be locked out");
+    assert_eq!(set_ok["updated"], serde_json::json!(true));
+
+    let del_ok = broker
+        .command_for_page(
+            &page_id,
+            "storage.delete",
+            serde_json::json!({"area": "cookies", "key": "sid"}),
+            None,
+        )
+        .await
+        .expect("storage.delete must not be locked out");
+    assert_eq!(del_ok["deleted"], serde_json::json!(true));
+
+    broker.bridge_ws_detach(&page_id);
+    responder.await.unwrap();
+}
+
+#[test]
+fn test_console_dedupes_replayed_hello_and_preserves_distinct_cross_origin_requests() {
+    let broker = BrowserDebugBroker::new();
+    let (page_id, token) = broker.register_page_candidate(input("https://spa.test/"));
+    let msg = ConsoleMessage {
+        level: "error".to_string(),
+        text: "TypeError: boom".to_string(),
+        at_ms: 1000,
+        msg_id: Some(1),
+        source: Some("exception".to_string()),
+        stack: Some("TypeError: boom\n    at main.js:12:4".to_string()),
+        ..Default::default()
+    };
+    broker
+        .bridge_hello(
+            &page_id,
+            BridgeHelloPayload {
+                token: token.clone(),
+                tab_id: Some("tab-dedup".to_string()),
+                console: vec![msg.clone()],
+                network: vec![
+                    NetworkEventInput {
+                        url: "https://api.other.test/items".to_string(),
+                        method: Some("POST".to_string()),
+                        status: Some(500),
+                        resource_type: Some("Fetch".to_string()),
+                        local_req_id: Some("local-1".to_string()),
+                        duration_ms: Some(42),
+                        ..Default::default()
+                    },
+                    NetworkEventInput {
+                        url: "https://api.other.test/items".to_string(),
+                        method: Some("POST".to_string()),
+                        status: Some(200),
+                        resource_type: Some("Fetch".to_string()),
+                        local_req_id: Some("local-2".to_string()),
+                        duration_ms: Some(18),
+                        ..Default::default()
+                    },
+                ],
+                dom_version: Some(3),
+                device_metrics: Some(serde_json::json!({"viewport_width": 390, "dpr": 3})),
+                transport: Some("http_poll".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("first hello");
+
+    // Replay same console message on second hello — must NOT duplicate
+    broker
+        .bridge_hello(
+            &page_id,
+            BridgeHelloPayload {
+                token: token.clone(),
+                tab_id: Some("tab-dedup".to_string()),
+                console: vec![msg],
+                ..Default::default()
+            },
+        )
+        .expect("second hello");
+
+    let page = broker.get_page(&page_id).expect("page");
+    assert_eq!(
+        page.console_messages.len(),
+        1,
+        "replayed console must not duplicate"
+    );
+    assert_eq!(
+        page.console_messages[0].source.as_deref(),
+        Some("exception")
+    );
+    assert_eq!(
+        page.network_events.len(),
+        2,
+        "distinct cross-origin calls must not overwrite each other"
+    );
+    assert_eq!(page.network_events[0].status, Some(500));
+    assert_eq!(page.network_events[1].status, Some(200));
+    assert_eq!(page.dom_version, 3);
+    assert_eq!(page.bridge_transport.as_deref(), Some("http_poll"));
+
+    let snap = broker
+        .page_snapshot(&page_id, Some("full"))
+        .expect("snapshot");
+    assert_eq!(snap["capture_window"]["dom_version"], serde_json::json!(3));
+    assert_eq!(
+        snap["capture_window"]["bridge_transport"],
+        serde_json::json!("http_poll")
+    );
+}
+
+#[tokio::test]
+async fn test_http_poll_fallback_handles_dom_query_eval_and_snapshot_refresh() {
+    let broker = Arc::new(BrowserDebugBroker::new());
+    let (page_id, token) = broker.register_page_candidate(input("https://webview.test/"));
+    broker
+        .bridge_hello(
+            &page_id,
+            BridgeHelloPayload {
+                token: token.clone(),
+                tab_id: Some("tab-webview".to_string()),
+                transport: Some("http_poll".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("hello");
+
+    let b = broker.clone();
+    let pid = page_id.clone();
+    let task = tokio::spawn(async move {
+        b.command_for_page(
+            &pid,
+            "dom.styles",
+            serde_json::json!({"selector": "#app", "timeout_ms": 2000}),
+            None,
+        )
+        .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let polled = broker
+        .bridge_poll_commands(
+            &page_id,
+            BridgeEvalPollPayload {
+                token: token.clone(),
+            },
+        )
+        .expect("poll");
+    let dom_queries = polled["dom_queries"].as_array().expect("dom_queries");
+    assert_eq!(dom_queries.len(), 1);
+    let eval_id = dom_queries[0]["eval_id"].as_u64().expect("eval_id");
+    broker
+        .bridge_eval_result(
+            &page_id,
+            BridgeEvalResultPayload {
+                token,
+                eval_id,
+                result: Some(serde_json::json!({"tag": "div", "styles": {"display": "flex"}})),
+                exception: None,
+            },
+        )
+        .expect("eval result");
+
+    let res = task.await.expect("join").expect("dom.styles result");
+    assert_eq!(res["styles"]["display"], serde_json::json!("flex"));
+
+    // Also test refresh_page_snapshot over http_poll + pending drain on WS upgrade
+    let b2 = broker.clone();
+    let pid2 = page_id.clone();
+    let refresh_task = tokio::spawn(async move {
+        b2.refresh_page_snapshot(&pid2, Some("elements".to_string()), Some(2000))
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let polled2 = broker
+        .bridge_poll_commands(
+            &page_id,
+            BridgeEvalPollPayload {
+                token: broker.get_page(&page_id).unwrap().bridge_token,
+            },
+        )
+        .expect("poll2");
+    let snap_reqs = polled2["snapshot_requests"]
+        .as_array()
+        .expect("snapshot_requests");
+    assert_eq!(snap_reqs.len(), 1);
+    let req_id = snap_reqs[0]["request_id"].as_str().unwrap().to_string();
+    let tok2 = broker.get_page(&page_id).unwrap().bridge_token;
+    broker
+        .bridge_hello(
+            &page_id,
+            BridgeHelloPayload {
+                token: tok2.clone(),
+                scope: Some("elements".to_string()),
+                request_id: Some(req_id),
+                dom_version: Some(5),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let refreshed = refresh_task.await.unwrap().unwrap();
+    assert_eq!(
+        refreshed["capture_window"]["dom_version"],
+        serde_json::json!(5)
+    );
+
+    // Session-level request_snapshot_refresh also works over http_poll fallback
+    let session = broker.open_session(&page_id).unwrap();
+    broker
+        .request_snapshot_refresh(&session.session_id, Some("network".to_string()))
+        .expect("http_poll session refresh should queue snapshot");
+    let polled3 = broker
+        .bridge_poll_commands(
+            &page_id,
+            BridgeEvalPollPayload {
+                token: tok2.clone(),
+            },
+        )
+        .expect("poll3");
+    assert_eq!(polled3["snapshot_requests"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        polled3["snapshot_requests"][0]["scope"],
+        serde_json::json!("network")
+    );
+
+    // Queue a dom_query & snapshot_request while in http_poll then attach WS to exercise drain helpers
+    let _ = broker
+        .bridge_poll_commands(
+            &page_id,
+            BridgeEvalPollPayload {
+                token: tok2.clone(),
+            },
+        )
+        .unwrap();
+    let (ws_tx, mut ws_rx) = mpsc::channel(16);
+    broker
+        .snapshot_pending
+        .write()
+        .entry(page_id.clone())
+        .or_default()
+        .push((Some("full".to_string()), None));
+    broker
+        .dom_query_pending
+        .write()
+        .entry(page_id.clone())
+        .or_default()
+        .push(BridgeDomQueryCommand {
+            eval_id: 99,
+            action: "query".to_string(),
+            selector: Some("div".to_string()),
+            node_id: None,
+            text: None,
+            limit: None,
+            include_rect: false,
+            include_attrs: true,
+            outer_html: false,
+            max_chars: None,
+            props: Vec::new(),
+            all_styles: false,
+        });
+    broker.bridge_ws_attach(&page_id, &tok2, ws_tx).unwrap();
+    let mut saw_dom = false;
+    let mut saw_snap = false;
+    while let Ok(msg) = ws_rx.try_recv() {
+        match msg {
+            BridgeServerMessage::DomQuery { .. } => saw_dom = true,
+            BridgeServerMessage::SnapshotRequest { .. } => saw_snap = true,
+            _ => {}
+        }
+    }
+    assert!(saw_dom && saw_snap);
+}
+
+#[test]
+fn test_cookie_expression_rejects_injection_and_preserves_raw_json_value() {
+    let expr = storage_set_expression(
+        "cookies",
+        "prefs",
+        r#"{"theme":"dark"}"#,
+        Some("/app"),
+        Some(".example.test"),
+    )
+    .expect("valid cookie");
+    assert!(
+        !expr.contains("encodeURIComponent"),
+        "should not double-encode cookie value"
+    );
+    assert!(expr.contains("path=/app; domain=.example.test"));
+    assert!(storage_set_expression("cookies", "bad;key", "1", None, None).is_err());
+    assert!(storage_set_expression("cookies", "ok", "bad;val", None, None).is_err());
+    let del = storage_delete_expression("cookies", "prefs", Some("/app"), Some(".example.test"))
+        .expect("valid delete");
+    assert!(del.contains("path=/app; expires=Thu, 01 Jan 1970 00:00:00 GMT; domain=.example.test"));
+}
+
+#[tokio::test]
+async fn test_queue_drain_requeue_snapshot_command_and_network_local_id_merge() {
+    let broker = Arc::new(BrowserDebugBroker::new());
+    let (page_id, token) = broker.register_page_candidate(input("https://drain.test/"));
+    broker
+        .bridge_hello(
+            &page_id,
+            BridgeHelloPayload {
+                token: token.clone(),
+                tab_id: Some("tab-drain".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Queue multiple evals & overlays before WS attach -> all drained on attach
+    let _ = broker.queue_eval(&page_id, "1".to_string()).unwrap();
+    let _ = broker.queue_eval(&page_id, "2".to_string()).unwrap();
+    broker
+        .queue_overlay(&page_id, BridgeOverlayCommand::HideHighlight)
+        .unwrap();
+
+    // Attach closed receiver -> triggers re-queue branch
+    let (closed_tx, closed_rx) = mpsc::channel(1);
+    drop(closed_rx);
+    broker
+        .bridge_ws_attach(&page_id, &token, closed_tx)
+        .unwrap();
+
+    // Now attach live receiver -> all queued commands arrive
+    let (live_tx, mut live_rx) = mpsc::channel(16);
+    broker.bridge_ws_attach(&page_id, &token, live_tx).unwrap();
+    let mut got_evals = 0;
+    let mut got_overlays = 0;
+    while let Ok(msg) = live_rx.try_recv() {
+        match msg {
+            BridgeServerMessage::Eval { .. } => got_evals += 1,
+            BridgeServerMessage::Overlay { .. } => got_overlays += 1,
+            _ => {}
+        }
+    }
+    assert_eq!(got_evals, 2);
+    assert_eq!(got_overlays, 1);
+
+    // dom.snapshot timeout falls back to cached snapshot with stale=true
+    let snap_stale = broker
+        .command_for_page(
+            &page_id,
+            "dom.snapshot",
+            serde_json::json!({"timeout_ms": 120}),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(snap_stale["stale"], serde_json::json!(true));
+
+    // Console message dedup without msg_id + local_req_id update merge
+    broker
+        .bridge_console(
+            &page_id,
+            BridgeConsolePayload {
+                token: token.clone(),
+                level: Some("warn".to_string()),
+                text: "dup".to_string(),
+                at_ms: Some(555),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    broker
+        .bridge_console(
+            &page_id,
+            BridgeConsolePayload {
+                token: token.clone(),
+                level: Some("warn".to_string()),
+                text: "dup".to_string(),
+                at_ms: Some(555),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(broker.get_page(&page_id).unwrap().console_messages.len(), 1);
+
+    // local_req_id update merges duration/size/error_text cleanly
+    broker
+        .bridge_network(
+            &page_id,
+            BridgeNetworkPayload {
+                token: token.clone(),
+                event: NetworkEventInput {
+                    url: "https://api.other.test/x".to_string(),
+                    method: Some("GET".to_string()),
+                    status: Some(0),
+                    local_req_id: Some("loc-u1".to_string()),
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap();
+    broker
+        .bridge_network(
+            &page_id,
+            BridgeNetworkPayload {
+                token,
+                event: NetworkEventInput {
+                    url: "https://api.other.test/x".to_string(),
+                    method: Some("GET".to_string()),
+                    status: Some(200),
+                    local_req_id: Some("loc-u1".to_string()),
+                    duration_ms: Some(33),
+                    size_bytes: Some(512),
+                    error_text: Some("recovered".to_string()),
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap();
+    let page = broker.get_page(&page_id).unwrap();
+    assert_eq!(page.network_events.len(), 1);
+    assert_eq!(page.network_events[0].duration_ms, Some(33));
+    assert_eq!(page.network_events[0].size_bytes, Some(512));
+    assert_eq!(
+        page.network_events[0].error_text.as_deref(),
+        Some("recovered")
+    );
 }

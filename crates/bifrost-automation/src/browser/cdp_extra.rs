@@ -88,6 +88,11 @@ pub(crate) async fn dispatch_extra_tab_command(
     args: &Value,
 ) -> Result<Value> {
     match op {
+        "network" => session.list_network_requests(tab_id, args).await,
+        "network_detail" => session.get_network_request_detail(tab_id, args).await,
+        "diagnose" => session.diagnose(tab_id, args).await,
+        "perf" => session.perf_metrics(tab_id, args).await,
+        "emulate" => session.emulate(tab_id, args).await,
         "set_viewport" => {
             let mut res = session.set_viewport(args).await?;
             res["tab_id"] = json!(tab_id);
