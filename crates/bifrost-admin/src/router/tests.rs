@@ -1212,3 +1212,36 @@ async fn private_network_policy_route_cas_and_local_cors() {
     assert!(unavailable.contains("\"effective\":false"));
     assert!(unavailable.contains("\"reserved\":true"));
 }
+
+#[test]
+fn devtools_bridge_post_bypasses_browser_write_guard_while_other_api_writes_remain_blocked() {
+    let state = std::sync::Arc::new(crate::state::AdminState::new(9900));
+    let bridge_req = Request::builder()
+        .method(Method::POST)
+        .uri("/_bifrost/api/devtools/bridge/pg_test/poll")
+        .header("host", "192.168.64.1:18081")
+        .header("origin", "http://192.168.64.1:18081")
+        .header("sec-fetch-site", "same-origin")
+        .body(())
+        .unwrap();
+    assert!(
+        AdminRouter::check_browser_write_guard(
+            &bridge_req,
+            &state,
+            "/api/devtools/bridge/pg_test/poll",
+        )
+        .is_none(),
+        "devtools bridge POST should bypass admin CSRF/Origin guard because it validates per-page token"
+    );
+
+    let other_req = Request::builder()
+        .method(Method::POST)
+        .uri("/_bifrost/api/rules")
+        .header("host", "192.168.64.1:18081")
+        .header("origin", "http://192.168.64.1:18081")
+        .header("sec-fetch-site", "same-origin")
+        .body(())
+        .unwrap();
+    let blocked = AdminRouter::check_browser_write_guard(&other_req, &state, "/api/rules");
+    assert_eq!(blocked.map(|r| r.status()), Some(StatusCode::FORBIDDEN));
+}

@@ -94,3 +94,33 @@ bifrost browser eval "document.title" --tab-id <tab_id>
 - **REPL 高阶用法**：`browser.waitForElement({ tab_id, query, timeout_ms: 3000 })`（及 `await browser.async.waitForElement(...)`）返回 `{ found, element, snapshot_id }`；`browser.click({ target: { element_index, snapshot_id } })` 与 `browser.drag({ from: { selector: '#a' }, to: { selector: '#b' } })` 支持结构化定位；`browser.selectOption({ selector: '#s', value: ['a', 'b'] })` 支持单值与数组多态；同 MCP 会话内还可用 `remote_file`（`read`/`write`/`list`/`scratch-dir`）、`remote_exec`（含 `detach: true`）与 `remote_job`（`list`/`status`/`logs`/`watch`）操作远端机器。
 - **CLI 切换远端**：顶层命令统一支持 `bifrost browser --device <设备名或前缀> tabs`（别名 `--target` / `--client-id`），兼容 `bifrost remote --device <前缀> browser tabs`。
 - **指定自定义 CDP 端点**：`bifrost browser --endpoint http://127.0.0.1:9222 tabs` 或在 MCP/REPL 参数中传 `endpoint`。
+
+
+## Web 开发反幻觉 DevTools 命令（本机 / 远端可控 Chrome & Edge）
+
+针对可控 Chromium 浏览器，以下只读诊断与环境模拟命令均携带显式 `capture_window` / `body_available` / `active_emulation` 元数据，避免把晚挂载空缓冲或浏览器回收响应体误判为空结果：
+
+```bash
+# 一键事实型页面体检（URL、文档状态、视口、Console 报错堆栈、失败请求、导航耗时、capture_window）
+bifrost browser diagnose [--tab-id <id>] [--limit 10]
+
+# 网络请求列表与详情（复用已开启的 Network 域，显式区分失败/缓存回收/真实空响应）
+bifrost browser network [--tab-id <id>] [--failed-only] [--status 4xx|5xx|error|500] [--url-pattern "/api/"] [--resource-type fetch] [--limit 50]
+bifrost browser network-detail <request_id> [--tab-id <id>] [--include-body true] [--max-bytes 32768]
+
+# Console 增强（含 stack_frames、source、关键词与游标分页、capture_window）
+bifrost browser console [--tab-id <id>] [--level error] [--query "TypeError"] [--limit 50] [--cursor 0]
+
+# 真实计算样式、盒模型、滚动溢出与中心点遮挡检测（穿透 Shadow DOM / iframe，支持 --snapshot-id 守卫）
+bifrost browser inspect-style --selector "#submit" [--properties display,color,z-index] [--tab-id <id>]
+
+# 浏览器原生性能指标（Navigation Timing、已观测 Web Vitals、最慢/最大资源 Top N、DOM 节点数与堆内存；未观测指标返回 null）
+bifrost browser perf [--tab-id <id>] [--top-n 10]
+
+# 可逆环境模拟（每次回显 active_emulation，结束传 --reset 恢复）
+bifrost browser emulate --network slow_3g --cpu-throttle 4 [--media print] [--reduced-motion reduce] [--tab-id <id>]
+bifrost browser emulate --reset [--tab-id <id>]
+```
+
+- 在 `automation_repl` 中对应 `browser.diagnose()`、`browser.network(opts)`、`browser.networkDetail(requestId, opts)`、`browser.inspectStyle(opts)`、`browser.perf(opts)`、`browser.emulate(opts)`，以及代理开启时可用的 `devtools.*` 与 `traffic.*`。
+- 面对不方便挂原生 CDP 或扩展的浏览器、桌面内嵌 WebView/Electron、远端测试机或移动端页面（如 Safari、Firefox、iOS/Android WebView）时，切换到代理全控 `bifrost devtools`（详见 `bifrost` 技能的 `references/devtools.md`）。

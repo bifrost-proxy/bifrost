@@ -323,7 +323,11 @@ fn run_dispatch(
                     "state": page["state"],
                     "mode": page["mode"],
                     "capabilities": page["capabilities"],
+                    "device_metrics": page["device_metrics"],
+                    "dom_version": page["dom_version"],
+                    "bridge_transport": page["bridge_transport"],
                 },
+                "capture_window": snap["capture_window"],
                 "since_ms": since_ms,
                 "totals": {
                     "console": console_all.len(),
@@ -1311,6 +1315,31 @@ fn handle_network(
                 }
             }
 
+            let mut match_confidence = if traffic_id.is_some() {
+                "exact"
+            } else {
+                "none"
+            };
+            let mut traffic_candidates = Value::Null;
+            if need_traffic && traffic_id.is_none() {
+                if let Some(url) = ev["url"].as_str().filter(|u| !u.trim().is_empty()) {
+                    let method_str = ev["method"].as_str().unwrap_or("GET");
+                    let at_ms = ev["at_ms"].as_u64().unwrap_or(0);
+                    let qs = format!(
+                        "/devtools/network/traffic-candidates?url={}&method={}&at_ms={}&limit=5",
+                        urlencoding::encode(url),
+                        urlencoding::encode(method_str),
+                        at_ms
+                    );
+                    if let Ok(resp) = client.try_get_json(&qs) {
+                        if resp["candidate_count"].as_u64().unwrap_or(0) > 0 {
+                            match_confidence = "candidate";
+                            traffic_candidates = resp["candidates"].clone();
+                        }
+                    }
+                }
+            }
+
             let mut traffic_detail = Value::Null;
             let mut request_body = Value::Null;
             let mut response_body = Value::Null;
@@ -1342,7 +1371,9 @@ fn handle_network(
                 "page_id": pid,
                 "event": ev,
                 "traffic_id": traffic_id,
+                "match_confidence": match_confidence,
                 "traffic": traffic_detail,
+                "traffic_candidates": traffic_candidates,
                 "request_body": request_body,
                 "response_body": response_body,
             });
@@ -2085,10 +2116,10 @@ fn resolve_node_id(
 
 fn find_network_event(events: &[Value], id: &str) -> DevtoolsResult<Value> {
     let trimmed = id.trim();
-    if let Some(found) = events
-        .iter()
-        .find(|ev| ev["client_req_id"].as_str() == Some(trimmed))
-    {
+    if let Some(found) = events.iter().find(|ev| {
+        ev["client_req_id"].as_str() == Some(trimmed)
+            || ev["local_req_id"].as_str() == Some(trimmed)
+    }) {
         return Ok(found.clone());
     }
     let idx_str = trimmed.strip_prefix('#').unwrap_or(trimmed);

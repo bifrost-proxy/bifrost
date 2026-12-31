@@ -577,7 +577,7 @@ impl AdminRouter {
             return None;
         }
 
-        if path == "/api/rules/share-env/exit" {
+        if path == "/api/rules/share-env/exit" || Self::is_internal_devtools_bridge_path(path) {
             return None;
         }
 

@@ -22,6 +22,10 @@ export interface DebugPage {
   } | null;
   traffic_ids?: string[];
   evaluate_allowlist?: string[];
+  tab_id?: string | null;
+  dom_version?: number;
+  bridge_transport?: string | null;
+  device_metrics?: Record<string, unknown> | null;
 }
 
 export interface DebugSession {
@@ -55,6 +59,9 @@ export interface DebugConsoleMessage {
   at_ms: number;
   args?: DebugConsoleValue[];
   raw?: string | null;
+  msg_id?: number | null;
+  source?: string | null;
+  stack?: string | null;
 }
 
 export interface DebugConsoleValue {
@@ -74,11 +81,35 @@ export interface DebugNetworkEvent {
   resource_type: string;
   at_ms: number;
   client_req_id?: string | null;
+  local_req_id?: string | null;
+  duration_ms?: number | null;
+  size_bytes?: number | null;
+  error_text?: string | null;
   traffic_id?: string | null;
   query_params?: Array<[string, string]>;
   request_headers?: Array<[string, string]>;
   response_headers?: Array<[string, string]>;
   from_cache?: boolean | null;
+}
+
+export interface DebugComputedStylesResult {
+  node_id?: number | null;
+  dom_version?: number;
+  tag?: string;
+  rect?: { x: number; y: number; width: number; height: number };
+  box_model?: {
+    margin?: string;
+    border?: string;
+    padding?: string;
+    client_width?: number;
+    client_height?: number;
+    scroll_width?: number;
+    scroll_height?: number;
+    overflow_x?: boolean;
+    overflow_y?: boolean;
+  };
+  occluded_by?: string | null;
+  styles?: Record<string, string>;
 }
 
 export interface DebugStorageSnapshot {

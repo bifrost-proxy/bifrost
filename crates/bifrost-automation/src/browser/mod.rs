@@ -3,6 +3,7 @@ pub mod cdp;
 pub mod cdp_actions;
 pub(crate) mod cdp_ax;
 pub mod cdp_content;
+pub mod cdp_devtools;
 pub(crate) mod cdp_dom;
 pub(crate) mod cdp_events;
 pub mod cdp_extra;

@@ -7,7 +7,6 @@ use parking_lot::RwLock;
 use ring::digest;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, oneshot};
-use tracing::debug;
 
 #[path = "devtools_network.rs"]
 mod devtools_network;
@@ -25,6 +24,7 @@ const DEFAULT_REFRESH_WAIT_MS: u64 = 3_000;
 const MAX_REFRESH_WAIT_MS: u64 = 30_000;
 const MIGRATED_PAGE_TTL_MS: u64 = 10 * 60 * 1_000;
 const IDLE_SESSION_TTL_MS: u64 = 30 * 60 * 1_000;
+const DISCONNECTED_PAGE_TTL_MS: u64 = 10 * 60 * 1_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -89,6 +89,17 @@ impl CapabilityMatrix {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DevtoolsCaptureWindow {
+    pub recording_since_ms: u64,
+    pub dom_version: u64,
+    pub console_buffer_capacity: usize,
+    pub console_evicted_count: u64,
+    pub network_buffer_capacity: usize,
+    pub network_evicted_count: u64,
+    pub bridge_transport: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DebugPage {
     pub page_id: String,
@@ -123,9 +134,21 @@ pub struct DebugPage {
     pub storage_snapshot: Option<StorageSnapshot>,
     #[serde(default)]
     pub evaluate_allowlist: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_metrics: Option<serde_json::Value>,
+    #[serde(default)]
+    pub dom_version: u64,
+    #[serde(default)]
+    pub recording_since_ms: u64,
+    #[serde(skip_serializing)]
+    pub console_evicted_count: u64,
+    #[serde(skip_serializing)]
+    pub network_evicted_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge_transport: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Default, Debug, Clone, Serialize, Deserialize)]
 pub struct ConsoleMessage {
     pub level: String,
     pub text: String,
@@ -134,9 +157,15 @@ pub struct ConsoleMessage {
     pub args: Vec<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msg_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Default, Debug, Clone, Serialize, Deserialize)]
 pub struct NetworkEvent {
     pub url: String,
     pub method: String,
@@ -153,6 +182,14 @@ pub struct NetworkEvent {
     pub from_cache: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_req_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_req_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub traffic_id: Option<String>,
 }
@@ -207,7 +244,7 @@ pub struct EvaluateAuditRecord {
     pub rejected_by_allowlist: bool,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Default, Debug, Deserialize)]
 pub struct BridgeHelloPayload {
     pub token: String,
     #[serde(default)]
@@ -229,9 +266,15 @@ pub struct BridgeHelloPayload {
     pub console: Vec<ConsoleMessage>,
     #[serde(default)]
     pub network: Vec<NetworkEventInput>,
+    #[serde(default)]
+    pub dom_version: Option<u64>,
+    #[serde(default)]
+    pub device_metrics: Option<serde_json::Value>,
+    #[serde(default)]
+    pub transport: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Default, Debug, Deserialize)]
 pub struct BridgeConsolePayload {
     pub token: String,
     pub level: Option<String>,
@@ -242,6 +285,12 @@ pub struct BridgeConsolePayload {
     pub args: Vec<serde_json::Value>,
     #[serde(default)]
     pub raw: Option<String>,
+    #[serde(default)]
+    pub msg_id: Option<u64>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub stack: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -249,7 +298,7 @@ pub struct BridgeClosePayload {
     pub token: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Default, Debug, Clone, Deserialize)]
 pub struct NetworkEventInput {
     pub url: String,
     pub method: Option<String>,
@@ -266,6 +315,16 @@ pub struct NetworkEventInput {
     pub response_headers: Vec<(String, String)>,
     #[serde(default)]
     pub from_cache: Option<bool>,
+    #[serde(default)]
+    pub local_req_id: Option<String>,
+    #[serde(default)]
+    pub at_ms: Option<u64>,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub size_bytes: Option<u64>,
+    #[serde(default)]
+    pub error_text: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -426,6 +485,8 @@ pub struct BridgeEvalResultPayload {
     pub exception: Option<String>,
 }
 
+type PendingSnapshotRequest = (Option<String>, Option<String>);
+
 pub struct BrowserDebugBroker {
     pages: RwLock<HashMap<String, DebugPage>>,
     sessions: RwLock<HashMap<String, DebugSession>>,
@@ -435,6 +496,8 @@ pub struct BrowserDebugBroker {
     eval_waiters: RwLock<HashMap<u64, oneshot::Sender<Result<serde_json::Value, String>>>>,
     snapshot_waiters: RwLock<HashMap<String, oneshot::Sender<serde_json::Value>>>,
     migrated_pages: RwLock<HashMap<String, (String, u64)>>,
+    dom_query_pending: RwLock<HashMap<String, Vec<BridgeDomQueryCommand>>>,
+    snapshot_pending: RwLock<HashMap<String, Vec<PendingSnapshotRequest>>>,
     overlay_pending: RwLock<HashMap<String, Vec<BridgeOverlayCommand>>>,
     bridge_senders: RwLock<HashMap<String, mpsc::Sender<BridgeServerMessage>>>,
     session_senders: RwLock<HashMap<String, mpsc::Sender<DevtoolsLiveMessage>>>,
@@ -458,6 +521,8 @@ impl BrowserDebugBroker {
             eval_waiters: RwLock::new(HashMap::new()),
             snapshot_waiters: RwLock::new(HashMap::new()),
             migrated_pages: RwLock::new(HashMap::new()),
+            dom_query_pending: RwLock::new(HashMap::new()),
+            snapshot_pending: RwLock::new(HashMap::new()),
             overlay_pending: RwLock::new(HashMap::new()),
             bridge_senders: RwLock::new(HashMap::new()),
             session_senders: RwLock::new(HashMap::new()),
@@ -513,6 +578,12 @@ impl BrowserDebugBroker {
             network_events: Vec::new(),
             storage_snapshot: None,
             evaluate_allowlist,
+            device_metrics: None,
+            dom_version: 0,
+            recording_since_ms: now_ms(),
+            console_evicted_count: 0,
+            network_evicted_count: 0,
+            bridge_transport: None,
         };
         self.pages.write().insert(page_id.clone(), page);
         (page_id, bridge_token)
@@ -593,17 +664,38 @@ impl BrowserDebugBroker {
         }
         page.state = DebugPageState::Discoverable;
         page.last_seen_at_ms = now_ms();
+        if let Some(device_metrics) = payload.device_metrics.clone() {
+            page.device_metrics = Some(device_metrics);
+        }
+        if let Some(transport) = payload.transport.clone() {
+            if !transport.trim().is_empty() {
+                page.bridge_transport = Some(transport);
+            }
+        }
+        if let Some(ver) = payload.dom_version {
+            if ver > page.dom_version {
+                page.dom_version = ver;
+            }
+        }
         if payload.dom_snapshot.is_some() || payload.dom_tree.is_some() {
-            page.dom_snapshot = payload.dom_snapshot.clone();
-            page.dom_tree = payload.dom_tree.clone();
+            if payload.dom_snapshot.is_some() {
+                page.dom_snapshot = payload.dom_snapshot.clone();
+            }
+            if payload.dom_tree.is_some() {
+                page.dom_tree = payload.dom_tree.clone();
+            }
             page.dom_updated_at_ms = now_ms();
+            if payload.dom_version.is_none() {
+                page.dom_version = page.dom_version.saturating_add(1);
+            }
         }
         if let Some(storage) = payload.storage.clone() {
             page.storage_snapshot = Some(storage);
         }
         if !payload.console.is_empty() {
-            page.console_messages.extend(payload.console.clone());
-            trim_vec_front(&mut page.console_messages, PAGE_CONSOLE_CACHE_CAPACITY);
+            for msg in &payload.console {
+                push_console_message_deduped(page, msg.clone());
+            }
         }
         if !payload.network.is_empty() {
             let events: Vec<NetworkEvent> = payload
@@ -613,7 +705,8 @@ impl BrowserDebugBroker {
                 .filter_map(network_event_from_input)
                 .collect();
             merge_network_events(&mut page.network_events, events);
-            trim_vec_front(&mut page.network_events, PAGE_NETWORK_CACHE_CAPACITY);
+            let evicted = trim_vec_front(&mut page.network_events, PAGE_NETWORK_CACHE_CAPACITY);
+            page.network_evicted_count = page.network_evicted_count.saturating_add(evicted as u64);
         }
         let request_id = payload.request_id.clone();
         let page_clone = page.clone();
@@ -637,13 +730,7 @@ impl BrowserDebugBroker {
         page_id: &str,
         payload: BridgeConsolePayload,
     ) -> Result<(), String> {
-        let Some(mut pages) = self.pages.try_write() else {
-            debug!(
-                page_id = %page_id,
-                "devtools broker busy; dropping console event to avoid blocking proxy runtime"
-            );
-            return Ok(());
-        };
+        let mut pages = self.pages.write();
         let page = pages
             .get_mut(page_id)
             .ok_or_else(|| "page not found".to_string())?;
@@ -656,10 +743,14 @@ impl BrowserDebugBroker {
             at_ms: payload.at_ms.unwrap_or_else(now_ms),
             args: payload.args,
             raw: payload.raw,
+            msg_id: payload.msg_id,
+            source: payload.source,
+            stack: payload.stack,
         };
         page.last_seen_at_ms = now_ms();
-        page.console_messages.push(message.clone());
-        trim_vec_front(&mut page.console_messages, PAGE_CONSOLE_CACHE_CAPACITY);
+        if !push_console_message_deduped(page, message.clone()) {
+            return Ok(());
+        }
         let tab_id = page.bridge_tab_id.clone();
         let url = page.url.clone();
         let origin = page.origin.clone();
@@ -763,25 +854,38 @@ impl BrowserDebugBroker {
         page_id: &str,
         mut command: BridgeDomQueryCommand,
     ) -> Result<(u64, oneshot::Receiver<Result<serde_json::Value, String>>), String> {
-        if !self.pages.read().contains_key(page_id) {
-            return Err("page not found".to_string());
-        }
-        let Some(sender) = self.bridge_senders.read().get(page_id).cloned() else {
-            return Err("page bridge websocket is not connected".to_string());
+        let is_http_poll = {
+            let pages = self.pages.read();
+            let Some(page) = pages.get(page_id) else {
+                return Err("page not found".to_string());
+            };
+            page.bridge_transport.as_deref() == Some("http_poll")
         };
         let eval_id = self.eval_next_id.fetch_add(1, Ordering::Relaxed) + 1;
         command.eval_id = eval_id;
         let (tx, rx) = oneshot::channel();
         self.eval_waiters.write().insert(eval_id, tx);
-        if sender
-            .try_send(BridgeServerMessage::DomQuery { command })
-            .is_err()
-        {
-            self.eval_waiters.write().remove(&eval_id);
+        if let Some(sender) = self.bridge_senders.read().get(page_id).cloned() {
+            if sender
+                .try_send(BridgeServerMessage::DomQuery {
+                    command: command.clone(),
+                })
+                .is_ok()
+            {
+                return Ok((eval_id, rx));
+            }
             self.bridge_senders.write().remove(page_id);
-            return Err("page bridge websocket is not connected".to_string());
         }
-        Ok((eval_id, rx))
+        if is_http_poll {
+            self.dom_query_pending
+                .write()
+                .entry(page_id.to_string())
+                .or_default()
+                .push(command);
+            return Ok((eval_id, rx));
+        }
+        self.eval_waiters.write().remove(&eval_id);
+        Err("page bridge websocket is not connected".to_string())
     }
 
     async fn await_eval_waiter(
@@ -863,25 +967,84 @@ impl BrowserDebugBroker {
         Ok(())
     }
 
+    pub fn bridge_poll_commands(
+        &self,
+        page_id: &str,
+        payload: BridgeEvalPollPayload,
+    ) -> Result<serde_json::Value, String> {
+        {
+            let mut pages = self.pages.write();
+            let page = pages
+                .get_mut(page_id)
+                .ok_or_else(|| "page not found".to_string())?;
+            if page.bridge_token != payload.token {
+                return Err("bridge token mismatch".to_string());
+            }
+            page.last_seen_at_ms = now_ms();
+            if page.state == DebugPageState::Candidate || page.state == DebugPageState::Stale {
+                page.state = DebugPageState::Discoverable;
+            }
+            if !self.bridge_senders.read().contains_key(page_id) {
+                page.bridge_transport = Some("http_poll".to_string());
+            }
+        }
+        let evals = self
+            .eval_pending
+            .write()
+            .remove(page_id)
+            .unwrap_or_default();
+        let dom_queries = self
+            .dom_query_pending
+            .write()
+            .remove(page_id)
+            .unwrap_or_default();
+        let overlays = self
+            .overlay_pending
+            .write()
+            .remove(page_id)
+            .unwrap_or_default();
+        let snapshot_requests: Vec<serde_json::Value> = self
+            .snapshot_pending
+            .write()
+            .remove(page_id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(scope, request_id)| {
+                serde_json::json!({ "scope": scope, "request_id": request_id })
+            })
+            .collect();
+        Ok(serde_json::json!({
+            "evals": evals,
+            "dom_queries": dom_queries,
+            "overlays": overlays,
+            "snapshot_requests": snapshot_requests,
+        }))
+    }
+
     pub fn bridge_ws_attach(
         &self,
         page_id: &str,
         token: &str,
         sender: mpsc::Sender<BridgeServerMessage>,
     ) -> Result<(), String> {
-        let pages = self.pages.read();
-        let page = pages
-            .get(page_id)
-            .ok_or_else(|| "page not found".to_string())?;
-        if page.bridge_token != token {
-            return Err("bridge token mismatch".to_string());
+        {
+            let mut pages = self.pages.write();
+            let page = pages
+                .get_mut(page_id)
+                .ok_or_else(|| "page not found".to_string())?;
+            if page.bridge_token != token {
+                return Err("bridge token mismatch".to_string());
+            }
+            page.bridge_transport = Some("websocket".to_string());
+            page.last_seen_at_ms = now_ms();
         }
-        drop(pages);
         self.bridge_senders
             .write()
             .insert(page_id.to_string(), sender);
         self.send_eval_if_connected(page_id);
+        self.send_dom_query_if_connected(page_id);
         self.send_overlay_if_connected(page_id);
+        self.send_snapshot_if_connected(page_id);
         Ok(())
     }
 
@@ -980,18 +1143,58 @@ impl BrowserDebugBroker {
         let Some(sender) = self.bridge_senders.read().get(page_id).cloned() else {
             return;
         };
-        let command = {
-            let mut pending = self.eval_pending.write();
-            pending
-                .get_mut(page_id)
-                .and_then(|commands| (!commands.is_empty()).then(|| commands.remove(0)))
-        };
-        if let Some(command) = command {
+        let commands = self
+            .eval_pending
+            .write()
+            .remove(page_id)
+            .unwrap_or_default();
+        let mut iter = commands.into_iter();
+        while let Some(command) = iter.next() {
             if sender
-                .try_send(BridgeServerMessage::Eval { command })
+                .try_send(BridgeServerMessage::Eval {
+                    command: command.clone(),
+                })
                 .is_err()
             {
                 self.bridge_senders.write().remove(page_id);
+                let mut rest = vec![command];
+                rest.extend(iter);
+                self.eval_pending
+                    .write()
+                    .entry(page_id.to_string())
+                    .or_default()
+                    .splice(0..0, rest);
+                break;
+            }
+        }
+    }
+
+    fn send_dom_query_if_connected(&self, page_id: &str) {
+        let Some(sender) = self.bridge_senders.read().get(page_id).cloned() else {
+            return;
+        };
+        let commands = self
+            .dom_query_pending
+            .write()
+            .remove(page_id)
+            .unwrap_or_default();
+        let mut iter = commands.into_iter();
+        while let Some(command) = iter.next() {
+            if sender
+                .try_send(BridgeServerMessage::DomQuery {
+                    command: command.clone(),
+                })
+                .is_err()
+            {
+                self.bridge_senders.write().remove(page_id);
+                let mut rest = vec![command];
+                rest.extend(iter);
+                self.dom_query_pending
+                    .write()
+                    .entry(page_id.to_string())
+                    .or_default()
+                    .splice(0..0, rest);
+                break;
             }
         }
     }
@@ -1000,18 +1203,48 @@ impl BrowserDebugBroker {
         let Some(sender) = self.bridge_senders.read().get(page_id).cloned() else {
             return;
         };
-        let command = {
-            let mut pending = self.overlay_pending.write();
-            pending
-                .get_mut(page_id)
-                .and_then(|commands| (!commands.is_empty()).then(|| commands.remove(0)))
-        };
-        if let Some(command) = command {
+        let commands = self
+            .overlay_pending
+            .write()
+            .remove(page_id)
+            .unwrap_or_default();
+        let mut iter = commands.into_iter();
+        while let Some(command) = iter.next() {
             if sender
-                .try_send(BridgeServerMessage::Overlay { command })
+                .try_send(BridgeServerMessage::Overlay {
+                    command: command.clone(),
+                })
                 .is_err()
             {
                 self.bridge_senders.write().remove(page_id);
+                let mut rest = vec![command];
+                rest.extend(iter);
+                self.overlay_pending
+                    .write()
+                    .entry(page_id.to_string())
+                    .or_default()
+                    .splice(0..0, rest);
+                break;
+            }
+        }
+    }
+
+    fn send_snapshot_if_connected(&self, page_id: &str) {
+        let Some(sender) = self.bridge_senders.read().get(page_id).cloned() else {
+            return;
+        };
+        let commands = self
+            .snapshot_pending
+            .write()
+            .remove(page_id)
+            .unwrap_or_default();
+        for (scope, request_id) in commands {
+            if sender
+                .try_send(BridgeServerMessage::SnapshotRequest { scope, request_id })
+                .is_err()
+            {
+                self.bridge_senders.write().remove(page_id);
+                break;
             }
         }
     }
@@ -1121,13 +1354,7 @@ impl BrowserDebugBroker {
         page_id: &str,
         payload: BridgeNetworkPayload,
     ) -> Result<(), String> {
-        let Some(mut pages) = self.pages.try_write() else {
-            debug!(
-                page_id = %page_id,
-                "devtools broker busy; dropping network event to avoid blocking proxy runtime"
-            );
-            return Ok(());
-        };
+        let mut pages = self.pages.write();
         let page = pages
             .get_mut(page_id)
             .ok_or_else(|| "page not found".to_string())?;
@@ -1138,7 +1365,8 @@ impl BrowserDebugBroker {
         page.last_seen_at_ms = now_ms();
         if let Some(event) = event.clone() {
             merge_network_event(&mut page.network_events, event);
-            trim_vec_front(&mut page.network_events, PAGE_NETWORK_CACHE_CAPACITY);
+            let evicted = trim_vec_front(&mut page.network_events, PAGE_NETWORK_CACHE_CAPACITY);
+            page.network_evicted_count = page.network_evicted_count.saturating_add(evicted as u64);
         }
         let tab_id = page.bridge_tab_id.clone();
         let url = page.url.clone();
@@ -1455,19 +1683,27 @@ impl BrowserDebugBroker {
     ) -> Result<serde_json::Value, String> {
         let (page, migrated_from) = self.resolve_page(page_selector)?;
         let page_id = page.page_id.clone();
-        let Some(sender) = self.bridge_senders.read().get(&page_id).cloned() else {
-            return Err("page bridge websocket is not connected".to_string());
-        };
         let request_id = format!("req_{}", uuid::Uuid::new_v4().simple());
         let (tx, rx) = oneshot::channel();
         self.snapshot_waiters.write().insert(request_id.clone(), tx);
-        if sender
-            .try_send(BridgeServerMessage::SnapshotRequest {
-                scope: scope.clone(),
-                request_id: Some(request_id.clone()),
-            })
-            .is_err()
-        {
+        if let Some(sender) = self.bridge_senders.read().get(&page_id).cloned() {
+            if sender
+                .try_send(BridgeServerMessage::SnapshotRequest {
+                    scope: scope.clone(),
+                    request_id: Some(request_id.clone()),
+                })
+                .is_err()
+            {
+                self.snapshot_waiters.write().remove(&request_id);
+                return Err("page bridge websocket is not connected".to_string());
+            }
+        } else if page.bridge_transport.as_deref() == Some("http_poll") {
+            self.snapshot_pending
+                .write()
+                .entry(page_id.clone())
+                .or_default()
+                .push((scope.clone(), Some(request_id.clone())));
+        } else {
             self.snapshot_waiters.write().remove(&request_id);
             return Err("page bridge websocket is not connected".to_string());
         }
@@ -1498,15 +1734,29 @@ impl BrowserDebugBroker {
         scope: Option<String>,
     ) -> Result<(), String> {
         let page_id = self.session_page_id(session_id)?;
-        let Some(sender) = self.bridge_senders.read().get(&page_id).cloned() else {
-            return Err("page bridge websocket is not connected".to_string());
-        };
-        sender
-            .try_send(BridgeServerMessage::SnapshotRequest {
-                scope,
-                request_id: None,
-            })
-            .map_err(|_| "page bridge websocket is not connected".to_string())
+        if let Some(sender) = self.bridge_senders.read().get(&page_id).cloned() {
+            return sender
+                .try_send(BridgeServerMessage::SnapshotRequest {
+                    scope,
+                    request_id: None,
+                })
+                .map_err(|_| "page bridge websocket is not connected".to_string());
+        }
+        let is_http_poll = self
+            .pages
+            .read()
+            .get(&page_id)
+            .and_then(|page| page.bridge_transport.as_deref())
+            == Some("http_poll");
+        if is_http_poll {
+            self.snapshot_pending
+                .write()
+                .entry(page_id)
+                .or_default()
+                .push((scope, None));
+            return Ok(());
+        }
+        Err("page bridge websocket is not connected".to_string())
     }
 
     pub async fn command(
@@ -1534,15 +1784,25 @@ impl BrowserDebugBroker {
             .unwrap_or(DEFAULT_EVAL_TIMEOUT_MS);
         match command {
             "dom.snapshot" | "console.messages" => {
-                if let Some(sender) = self.bridge_senders.read().get(&page_id).cloned() {
-                    let _ = sender.try_send(BridgeServerMessage::SnapshotRequest {
-                        scope: Some(command.to_string()),
-                        request_id: None,
-                    });
+                let scope = if command == "dom.snapshot" {
+                    Some("elements".to_string())
                 } else {
-                    return Err("page bridge websocket is not connected".to_string());
+                    Some("console".to_string())
+                };
+                match self
+                    .refresh_page_snapshot(&page_id, scope, Some(timeout_ms.min(3_000)))
+                    .await
+                {
+                    Ok(_) => self.page_snapshot(&page_id, None),
+                    Err(err) if err == "page bridge websocket is not connected" => Err(err),
+                    Err(_) => {
+                        let mut cached = self.page_snapshot(&page_id, None)?;
+                        if let Some(obj) = cached.as_object_mut() {
+                            obj.insert("stale".to_string(), serde_json::Value::Bool(true));
+                        }
+                        Ok(cached)
+                    }
                 }
-                self.page_snapshot(&page_id, None)
             }
             "dom.query" | "dom.get" | "dom.styles" => {
                 let action = command.strip_prefix("dom.").unwrap_or("query").to_string();
@@ -1632,7 +1892,16 @@ impl BrowserDebugBroker {
                     .get("value")
                     .and_then(|value| value.as_str())
                     .ok_or_else(|| "missing value".to_string())?;
-                let expression = storage_set_expression(area, key, value)?;
+                let path_opt = params.get("path").and_then(|v| v.as_str());
+                let domain_opt = params.get("domain").and_then(|v| v.as_str());
+                let expression = storage_set_expression(area, key, value, path_opt, domain_opt)?;
+                self.record_evaluate_audit(
+                    &page,
+                    &format!("storage.set({area}, {key})"),
+                    "storage",
+                    caller_client_id,
+                    false,
+                );
                 let (eval_id, rx) = self.queue_eval_with_waiter(&page_id, expression, None)?;
                 let result = self
                     .await_eval_waiter(eval_id, rx, timeout_ms, "storage update timed out")
@@ -1649,7 +1918,16 @@ impl BrowserDebugBroker {
                     .get("key")
                     .and_then(|value| value.as_str())
                     .ok_or_else(|| "missing key".to_string())?;
-                let expression = storage_delete_expression(area, key)?;
+                let path_opt = params.get("path").and_then(|v| v.as_str());
+                let domain_opt = params.get("domain").and_then(|v| v.as_str());
+                let expression = storage_delete_expression(area, key, path_opt, domain_opt)?;
+                self.record_evaluate_audit(
+                    &page,
+                    &format!("storage.delete({area}, {key})"),
+                    "storage",
+                    caller_client_id,
+                    false,
+                );
                 let (eval_id, rx) = self.queue_eval_with_waiter(&page_id, expression, None)?;
                 let result = self
                     .await_eval_waiter(eval_id, rx, timeout_ms, "storage delete timed out")
@@ -1728,7 +2006,13 @@ impl BrowserDebugBroker {
             }
         }
         move_pending_commands(&mut self.eval_pending.write(), old_page_id, new_page_id);
+        move_pending_commands(
+            &mut self.dom_query_pending.write(),
+            old_page_id,
+            new_page_id,
+        );
         move_pending_commands(&mut self.overlay_pending.write(), old_page_id, new_page_id);
+        move_pending_commands(&mut self.snapshot_pending.write(), old_page_id, new_page_id);
         let mut bridge_senders = self.bridge_senders.write();
         if let Some(sender) = bridge_senders.remove(old_page_id) {
             bridge_senders
@@ -1742,14 +2026,22 @@ impl BrowserDebugBroker {
     }
 
     fn prune_inactive_pages(&self) {
-        let cutoff = now_ms().saturating_sub(Duration::from_secs(60).as_millis() as u64);
+        let now = now_ms();
+        let cutoff = now.saturating_sub(Duration::from_secs(60).as_millis() as u64);
+        let disconnected_cutoff = now.saturating_sub(DISCONNECTED_PAGE_TTL_MS);
+        let connected: HashSet<String> = self.bridge_senders.read().keys().cloned().collect();
         let mut stale_page_ids = Vec::new();
         self.pages.write().retain(|page_id, page| {
-            let keep = page.last_seen_at_ms >= cutoff
-                || !matches!(
-                    page.state,
-                    DebugPageState::Candidate | DebugPageState::Stale
-                );
+            let keep = if connected.contains(page_id) {
+                true
+            } else if matches!(
+                page.state,
+                DebugPageState::Candidate | DebugPageState::Stale
+            ) {
+                page.last_seen_at_ms >= cutoff
+            } else {
+                page.last_seen_at_ms >= disconnected_cutoff
+            };
             if !keep {
                 stale_page_ids.push(page_id.clone());
             }
@@ -1757,6 +2049,18 @@ impl BrowserDebugBroker {
         });
         if !stale_page_ids.is_empty() {
             self.bridge_seen_seqs
+                .write()
+                .retain(|page_id, _| !stale_page_ids.contains(page_id));
+            self.eval_pending
+                .write()
+                .retain(|page_id, _| !stale_page_ids.contains(page_id));
+            self.dom_query_pending
+                .write()
+                .retain(|page_id, _| !stale_page_ids.contains(page_id));
+            self.overlay_pending
+                .write()
+                .retain(|page_id, _| !stale_page_ids.contains(page_id));
+            self.snapshot_pending
                 .write()
                 .retain(|page_id, _| !stale_page_ids.contains(page_id));
         }
@@ -1788,9 +2092,51 @@ impl Default for BrowserDebugBroker {
     }
 }
 
+fn capture_window_for_page(page: &DebugPage) -> DevtoolsCaptureWindow {
+    DevtoolsCaptureWindow {
+        recording_since_ms: page.recording_since_ms,
+        dom_version: page.dom_version,
+        console_buffer_capacity: PAGE_CONSOLE_CACHE_CAPACITY,
+        console_evicted_count: page.console_evicted_count,
+        network_buffer_capacity: PAGE_NETWORK_CACHE_CAPACITY,
+        network_evicted_count: page.network_evicted_count,
+        bridge_transport: page
+            .bridge_transport
+            .clone()
+            .unwrap_or_else(|| "disconnected".to_string()),
+    }
+}
+
+fn push_console_message_deduped(page: &mut DebugPage, message: ConsoleMessage) -> bool {
+    if let Some(msg_id) = message.msg_id {
+        if page
+            .console_messages
+            .iter()
+            .rev()
+            .take(PAGE_CONSOLE_CACHE_CAPACITY)
+            .any(|existing| existing.msg_id == Some(msg_id))
+        {
+            return false;
+        }
+    } else if page.console_messages.iter().rev().take(64).any(|existing| {
+        existing.msg_id.is_none()
+            && existing.at_ms == message.at_ms
+            && existing.level == message.level
+            && existing.text == message.text
+            && existing.raw == message.raw
+    }) {
+        return false;
+    }
+    page.console_messages.push(message);
+    let evicted = trim_vec_front(&mut page.console_messages, PAGE_CONSOLE_CACHE_CAPACITY);
+    page.console_evicted_count = page.console_evicted_count.saturating_add(evicted as u64);
+    true
+}
+
 fn snapshot_for_page(page: &DebugPage) -> serde_json::Value {
     serde_json::json!({
         "page": page,
+        "capture_window": capture_window_for_page(page),
         "console": &page.console_messages,
         "dom_snapshot": &page.dom_snapshot,
         "dom_tree": &page.dom_tree,
@@ -1819,6 +2165,10 @@ fn scoped_snapshot_for_page(page: &DebugPage, scope: Option<&str>) -> serde_json
     map.insert(
         "snapshot_at_ms".to_string(),
         serde_json::Value::from(now_ms()),
+    );
+    map.insert(
+        "capture_window".to_string(),
+        serde_json::to_value(capture_window_for_page(page)).unwrap_or(serde_json::Value::Null),
     );
     if normalized == "full" || normalized == "elements" {
         map.insert(
@@ -1855,15 +2205,18 @@ fn scoped_snapshot_for_page(page: &DebugPage, scope: Option<&str>) -> serde_json
     serde_json::Value::Object(map)
 }
 
-fn trim_vec_front<T>(items: &mut Vec<T>, capacity: usize) {
+fn trim_vec_front<T>(items: &mut Vec<T>, capacity: usize) -> usize {
     if capacity == 0 {
+        let count = items.len();
         items.clear();
-        return;
+        return count;
     }
     if items.len() > capacity {
         let remove_count = items.len() - capacity;
         items.drain(0..remove_count);
+        return remove_count;
     }
+    0
 }
 
 fn snapshot_from_bridge_payload(
@@ -1926,34 +2279,93 @@ fn move_pending_commands<T>(
         .append(&mut old_commands);
 }
 
-fn storage_set_expression(area: &str, key: &str, value: &str) -> Result<String, String> {
-    let key = serde_json::to_string(key).map_err(|err| err.to_string())?;
-    let value = serde_json::to_string(value).map_err(|err| err.to_string())?;
+fn validate_cookie_key(key: &str) -> Result<(), String> {
+    if key.trim().is_empty()
+        || key.contains(';')
+        || key.contains('=')
+        || key.contains('\n')
+        || key.contains('\n')
+    {
+        return Err("invalid cookie key".to_string());
+    }
+    Ok(())
+}
+
+fn sanitize_cookie_attr(
+    raw: Option<&str>,
+    fallback: Option<&str>,
+) -> Result<Option<String>, String> {
+    let Some(val) = raw.map(str::trim).filter(|v| !v.is_empty()).or(fallback) else {
+        return Ok(None);
+    };
+    if val.contains(';') || val.contains('\n') || val.contains('\n') {
+        return Err("invalid cookie attribute".to_string());
+    }
+    Ok(Some(val.to_string()))
+}
+
+fn storage_set_expression(
+    area: &str,
+    key: &str,
+    value: &str,
+    path: Option<&str>,
+    domain: Option<&str>,
+) -> Result<String, String> {
+    let key_json = serde_json::to_string(key).map_err(|err| err.to_string())?;
+    let value_json = serde_json::to_string(value).map_err(|err| err.to_string())?;
     match area {
-        "cookie" | "cookies" => Ok(format!(
-            "document.cookie = {key} + '=' + encodeURIComponent({value}) + '; path=/'; window.__BIFROST_DEVTOOLS_BRIDGE_SYNC_STORAGE__ && window.__BIFROST_DEVTOOLS_BRIDGE_SYNC_STORAGE__(); document.cookie"
-        )),
+        "cookie" | "cookies" => {
+            validate_cookie_key(key)?;
+            if value.contains(';') || value.contains('\n') || value.contains('\n') {
+                return Err("cookie value must not contain ';' or newlines".to_string());
+            }
+            let cookie_path =
+                sanitize_cookie_attr(path, Some("/"))?.unwrap_or_else(|| "/".to_string());
+            let mut attrs = format!("; path={cookie_path}");
+            if let Some(d) = sanitize_cookie_attr(domain, None)? {
+                attrs.push_str(&format!("; domain={d}"));
+            }
+            let attrs_json = serde_json::to_string(&attrs).map_err(|err| err.to_string())?;
+            Ok(format!(
+                "document.cookie = {key_json} + '=' + {value_json} + {attrs_json}; window.__BIFROST_DEVTOOLS_BRIDGE_SYNC_STORAGE__ && window.__BIFROST_DEVTOOLS_BRIDGE_SYNC_STORAGE__(); document.cookie"
+            ))
+        }
         "local_storage" | "localStorage" => Ok(format!(
-            "localStorage.setItem({key}, {value}); window.__BIFROST_DEVTOOLS_BRIDGE_SYNC_STORAGE__ && window.__BIFROST_DEVTOOLS_BRIDGE_SYNC_STORAGE__(); localStorage.getItem({key})"
+            "localStorage.setItem({key_json}, {value_json}); window.__BIFROST_DEVTOOLS_BRIDGE_SYNC_STORAGE__ && window.__BIFROST_DEVTOOLS_BRIDGE_SYNC_STORAGE__(); localStorage.getItem({key_json})"
         )),
         "session_storage" | "sessionStorage" => Ok(format!(
-            "sessionStorage.setItem({key}, {value}); window.__BIFROST_DEVTOOLS_BRIDGE_SYNC_STORAGE__ && window.__BIFROST_DEVTOOLS_BRIDGE_SYNC_STORAGE__(); sessionStorage.getItem({key})"
+            "sessionStorage.setItem({key_json}, {value_json}); window.__BIFROST_DEVTOOLS_BRIDGE_SYNC_STORAGE__ && window.__BIFROST_DEVTOOLS_BRIDGE_SYNC_STORAGE__(); sessionStorage.getItem({key_json})"
         )),
         other => Err(format!("unsupported storage area: {other}")),
     }
 }
 
-fn storage_delete_expression(area: &str, key: &str) -> Result<String, String> {
-    let key = serde_json::to_string(key).map_err(|err| err.to_string())?;
+fn storage_delete_expression(
+    area: &str,
+    key: &str,
+    path: Option<&str>,
+    domain: Option<&str>,
+) -> Result<String, String> {
+    let key_json = serde_json::to_string(key).map_err(|err| err.to_string())?;
     match area {
-        "cookie" | "cookies" => Ok(format!(
-            "document.cookie = {key} + '=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT'; window.__BIFROST_DEVTOOLS_BRIDGE_SYNC_STORAGE__ && window.__BIFROST_DEVTOOLS_BRIDGE_SYNC_STORAGE__(); document.cookie"
-        )),
+        "cookie" | "cookies" => {
+            validate_cookie_key(key)?;
+            let cookie_path =
+                sanitize_cookie_attr(path, Some("/"))?.unwrap_or_else(|| "/".to_string());
+            let mut attrs = format!("; path={cookie_path}; expires=Thu, 01 Jan 1970 00:00:00 GMT");
+            if let Some(d) = sanitize_cookie_attr(domain, None)? {
+                attrs.push_str(&format!("; domain={d}"));
+            }
+            let attrs_json = serde_json::to_string(&attrs).map_err(|err| err.to_string())?;
+            Ok(format!(
+                "document.cookie = {key_json} + '=' + {attrs_json}; window.__BIFROST_DEVTOOLS_BRIDGE_SYNC_STORAGE__ && window.__BIFROST_DEVTOOLS_BRIDGE_SYNC_STORAGE__(); document.cookie"
+            ))
+        }
         "local_storage" | "localStorage" => Ok(format!(
-            "localStorage.removeItem({key}); window.__BIFROST_DEVTOOLS_BRIDGE_SYNC_STORAGE__ && window.__BIFROST_DEVTOOLS_BRIDGE_SYNC_STORAGE__(); null"
+            "localStorage.removeItem({key_json}); window.__BIFROST_DEVTOOLS_BRIDGE_SYNC_STORAGE__ && window.__BIFROST_DEVTOOLS_BRIDGE_SYNC_STORAGE__(); null"
         )),
         "session_storage" | "sessionStorage" => Ok(format!(
-            "sessionStorage.removeItem({key}); window.__BIFROST_DEVTOOLS_BRIDGE_SYNC_STORAGE__ && window.__BIFROST_DEVTOOLS_BRIDGE_SYNC_STORAGE__(); null"
+            "sessionStorage.removeItem({key_json}); window.__BIFROST_DEVTOOLS_BRIDGE_SYNC_STORAGE__ && window.__BIFROST_DEVTOOLS_BRIDGE_SYNC_STORAGE__(); null"
         )),
         other => Err(format!("unsupported storage area: {other}")),
     }

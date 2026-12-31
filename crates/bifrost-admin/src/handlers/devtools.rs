@@ -13,7 +13,7 @@ use crate::devtools::{
     bridge_command_queue_capacity, session_live_queue_capacity, BridgeClosePayload,
     BridgeConsolePayload, BridgeEvalPollPayload, BridgeEvalResultPayload, BridgeHelloPayload,
     BridgeNetworkPayload, BridgeNodeSelectedPayload, BridgeOverlayCommand, BridgeServerMessage,
-    DebugAdapterKind, DebugPage, DevtoolsGlobalEvent, DevtoolsMode, SharedBrowserDebugBroker,
+    DebugAdapterKind, DebugPage, DevtoolsGlobalEvent, SharedBrowserDebugBroker,
 };
 use crate::state::SharedAdminState;
 use crate::{is_remote_access_enabled, validate_admin_jwt};
@@ -141,6 +141,59 @@ pub async fn handle_devtools(
         };
     }
 
+    if path == "/api/devtools/network/traffic-candidates" {
+        return match method {
+            Method::GET => {
+                let query = parse_query(req.uri().query().unwrap_or_default());
+                let url = query.get("url").cloned().unwrap_or_default();
+                let req_method = query
+                    .get("method")
+                    .cloned()
+                    .unwrap_or_else(|| "GET".to_string());
+                let at_ms = query
+                    .get("at_ms")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or_else(crate::devtools::now_ms);
+                let window_ms = query
+                    .get("window_ms")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(5_000);
+                let limit = query
+                    .get("limit")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(5);
+                if url.trim().is_empty() {
+                    return error_response(StatusCode::BAD_REQUEST, "missing url query parameter");
+                }
+                let Some(db_store) = state.traffic_db_store.clone() else {
+                    return error_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "traffic database is not available",
+                    );
+                };
+                let candidates = tokio::task::spawn_blocking(move || {
+                    db_store.find_devtools_traffic_candidates(
+                        &url,
+                        &req_method,
+                        at_ms,
+                        window_ms,
+                        limit,
+                    )
+                })
+                .await
+                .unwrap_or_default();
+                json_response(&serde_json::json!({
+                    "ok": true,
+                    "match_confidence": "candidate",
+                    "candidate_count": candidates.len(),
+                    "candidates": candidates,
+                    "note": "Cross-origin or untagged requests are matched by URL, method, and time window; verify before assuming an exact 1:1 link."
+                }))
+            }
+            _ => method_not_allowed(),
+        };
+    }
+
     if let Some(client_req_id) = path.strip_prefix("/api/devtools/network/traffic/") {
         return match method {
             Method::GET => {
@@ -162,7 +215,8 @@ pub async fn handle_devtools(
                 match traffic_id {
                     Some(traffic_id) => json_response(&serde_json::json!({
                         "ok": true,
-                        "traffic_id": traffic_id
+                        "traffic_id": traffic_id,
+                        "match_confidence": "exact"
                     })),
                     None => error_response(
                         StatusCode::NOT_FOUND,
@@ -438,7 +492,9 @@ pub async fn handle_devtools(
         };
         let action = parts.next().unwrap_or_default();
         return match (method, action) {
-            (Method::GET, "ws") => handle_bridge_websocket(req, state, page_id.to_string()).await,
+            (Method::GET | Method::CONNECT, "ws") => {
+                handle_bridge_websocket(req, state, page_id.to_string()).await
+            }
             (Method::POST, "hello") => {
                 let payload = match read_json::<BridgeHelloPayload>(req).await {
                     Ok(body) => body,
@@ -535,6 +591,18 @@ pub async fn handle_devtools(
                     Err(err) => error_response(StatusCode::FORBIDDEN, &err),
                 }
             }
+            (Method::POST, "poll") => {
+                let payload = match read_json::<BridgeEvalPollPayload>(req).await {
+                    Ok(body) => body,
+                    Err(resp) => return resp,
+                };
+                let broker = state.devtools_broker.clone();
+                let pid = page_id.to_string();
+                match blocking(move || broker.bridge_poll_commands(&pid, payload)).await {
+                    Ok(commands) => json_response(&commands),
+                    Err(err) => error_response(StatusCode::FORBIDDEN, &err),
+                }
+            }
             _ => method_not_allowed(),
         };
     }
@@ -547,14 +615,13 @@ async fn handle_bridge_websocket(
     state: SharedAdminState,
     page_id: String,
 ) -> Response<BoxBody> {
-    let upgrade_header = req
-        .headers()
-        .get("Upgrade")
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("");
-    if !upgrade_header.eq_ignore_ascii_case("websocket") {
-        return error_response(StatusCode::BAD_REQUEST, "Invalid upgrade header");
-    }
+    let is_h2_websocket_connect = req.version() == hyper::Version::HTTP_2
+        && req.method() == Method::CONNECT
+        && req
+            .extensions()
+            .get::<hyper::ext::Protocol>()
+            .is_some_and(|protocol| protocol.as_str().eq_ignore_ascii_case("websocket"));
+
     // NOTE: No CSWSH origin guard here. The DevTools page bridge is injected
     // into arbitrary proxied pages, so it is cross-origin *by design* and the
     // browser always sends a foreign Origin / Sec-Fetch-Site: cross-site. It is
@@ -562,11 +629,26 @@ async fn handle_bridge_websocket(
     // first WS frame (see bridge_ws_attach), which an attacker page cannot
     // forge, so it is not CSWSH-exploitable. Applying the origin guard here
     // would break legitimate injected bridge connections.
-    let ws_key = match req.headers().get("Sec-WebSocket-Key") {
-        Some(key) => key.to_str().unwrap_or("").to_string(),
-        None => return error_response(StatusCode::BAD_REQUEST, "Missing Sec-WebSocket-Key header"),
+    let accept_key = if is_h2_websocket_connect {
+        None
+    } else {
+        let upgrade_header = req
+            .headers()
+            .get("Upgrade")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("");
+        if !upgrade_header.eq_ignore_ascii_case("websocket") {
+            return error_response(StatusCode::BAD_REQUEST, "Invalid upgrade header");
+        }
+        let ws_key = match req.headers().get("Sec-WebSocket-Key") {
+            Some(key) => key.to_str().unwrap_or("").to_string(),
+            None => {
+                return error_response(StatusCode::BAD_REQUEST, "Missing Sec-WebSocket-Key header")
+            }
+        };
+        Some(generate_accept_key(&ws_key))
     };
-    let accept_key = generate_accept_key(&ws_key);
+
     tokio::spawn(async move {
         let upgraded = match hyper::upgrade::on(req).await {
             Ok(upgraded) => upgraded,
@@ -584,13 +666,20 @@ async fn handle_bridge_websocket(
         handle_bridge_connection(ws_stream, state.devtools_broker.clone(), page_id).await;
     });
 
-    Response::builder()
-        .status(StatusCode::SWITCHING_PROTOCOLS)
-        .header("Upgrade", "websocket")
-        .header("Connection", "Upgrade")
-        .header("Sec-WebSocket-Accept", accept_key)
-        .body(BoxBody::default())
-        .unwrap()
+    if let Some(accept_key) = accept_key {
+        Response::builder()
+            .status(StatusCode::SWITCHING_PROTOCOLS)
+            .header("Upgrade", "websocket")
+            .header("Connection", "Upgrade")
+            .header("Sec-WebSocket-Accept", accept_key)
+            .body(BoxBody::default())
+            .unwrap()
+    } else {
+        Response::builder()
+            .status(StatusCode::OK)
+            .body(BoxBody::default())
+            .unwrap()
+    }
 }
 
 async fn handle_session_websocket(
@@ -866,17 +955,22 @@ async fn handle_cdp_websocket(
         .get(header::ORIGIN)
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
+    let host_header = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
     let remote_addr = req
         .headers()
         .get("x-bifrost-peer-ip")
         .and_then(|value| value.to_str().ok())
         .unwrap_or("unknown")
         .to_string();
-    if !origin
-        .as_deref()
-        .map(is_allowed_cdp_origin)
-        .unwrap_or(false)
-    {
+    let origin_ok = match origin.as_deref() {
+        Some(origin_value) => is_allowed_cdp_origin(origin_value),
+        None => is_loopback_cdp_host(host_header) || is_remote_access_enabled(&state),
+    };
+    if !origin_ok {
         warn!(
             remote_addr = %remote_addr,
             origin = origin.as_deref().unwrap_or(""),
@@ -919,14 +1013,20 @@ async fn handle_cdp_websocket(
         None => return error_response(StatusCode::BAD_REQUEST, "Missing Sec-WebSocket-Key header"),
     };
 
-    let broker = state.devtools_broker.clone();
-    let pid = page_id.clone();
-    let Some(page) = blocking(move || broker.get_page(&pid)).await else {
-        return error_response(StatusCode::NOT_FOUND, "DevTools page not found");
+    let is_browser_endpoint = page_id == "browser";
+    let initial_page = if is_browser_endpoint {
+        None
+    } else {
+        let broker = state.devtools_broker.clone();
+        let pid = page_id.clone();
+        let Some(page) = blocking(move || broker.get_page(&pid)).await else {
+            return error_response(StatusCode::NOT_FOUND, "DevTools page not found");
+        };
+        if page.adapter != DebugAdapterKind::PageBridge {
+            return error_response(StatusCode::BAD_REQUEST, "unsupported DevTools adapter");
+        }
+        Some(page)
     };
-    if page.adapter != DebugAdapterKind::PageBridge {
-        return error_response(StatusCode::BAD_REQUEST, "unsupported DevTools adapter");
-    }
 
     let accept_key = generate_accept_key(&ws_key);
     tokio::spawn(async move {
@@ -943,13 +1043,22 @@ async fn handle_cdp_websocket(
             None,
         )
         .await;
-        handle_cdp_connection(
-            ws_stream,
-            state.devtools_broker.clone(),
-            page,
-            caller_client_id,
-        )
-        .await;
+        if let Some(page) = initial_page {
+            handle_cdp_connection(
+                ws_stream,
+                state.devtools_broker.clone(),
+                page,
+                caller_client_id,
+            )
+            .await;
+        } else {
+            handle_cdp_browser_connection(
+                ws_stream,
+                state.devtools_broker.clone(),
+                caller_client_id,
+            )
+            .await;
+        }
     });
 
     Response::builder()
@@ -961,6 +1070,162 @@ async fn handle_cdp_websocket(
         .unwrap()
 }
 
+async fn handle_cdp_browser_connection<S>(
+    mut ws_stream: WebSocketStream<S>,
+    broker: SharedBrowserDebugBroker,
+    caller_client_id: Option<String>,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let mut attached_sessions: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    while let Some(message) = ws_stream.next().await {
+        let message = match message {
+            Ok(message) => message,
+            Err(_) => break,
+        };
+        let Message::Text(text) = message else {
+            if message.is_close() {
+                break;
+            }
+            continue;
+        };
+        let Ok(request) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let Some(id) = request.get("id").cloned() else {
+            continue;
+        };
+        let method = request
+            .get("method")
+            .and_then(|value| value.as_str())
+            .unwrap_or_default();
+        let session_id = request.get("sessionId").and_then(|v| v.as_str());
+
+        if let Some(sid) = session_id {
+            let target_page_id = attached_sessions
+                .get(sid)
+                .cloned()
+                .or_else(|| sid.strip_prefix("bdt-cdp-").map(str::to_string));
+            let resolved_page = target_page_id
+                .as_deref()
+                .and_then(|pid| broker.resolve_page(pid).ok().map(|(p, _)| p));
+            let response = match resolved_page {
+                Some(page) => {
+                    let resp = cdp_response(
+                        id,
+                        method,
+                        &request,
+                        &broker,
+                        &page,
+                        caller_client_id.as_deref(),
+                    )
+                    .await;
+                    let wrapped = with_cdp_session_id(resp, Some(&serde_json::json!(sid)));
+                    if ws_stream
+                        .send(Message::Text(wrapped.to_string().into()))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    for event in cdp_events(method, &page) {
+                        let event = with_cdp_session_id(event, Some(&serde_json::json!(sid)));
+                        if ws_stream
+                            .send(Message::Text(event.to_string().into()))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    continue;
+                }
+                None => with_cdp_session_id(
+                    serde_json::json!({
+                        "id": id,
+                        "error": { "code": -32000, "message": "CDP target session not found" }
+                    }),
+                    Some(&serde_json::json!(sid)),
+                ),
+            };
+            if ws_stream
+                .send(Message::Text(response.to_string().into()))
+                .await
+                .is_err()
+            {
+                break;
+            }
+            continue;
+        }
+
+        let response = match method {
+            "Browser.getVersion" => serde_json::json!({
+                "id": id,
+                "result": {
+                    "protocolVersion": "1.3",
+                    "product": "Bifrost DevTools Bridge",
+                    "revision": "",
+                    "userAgent": "Bifrost",
+                    "jsVersion": ""
+                }
+            }),
+            "Target.getTargets" => {
+                let b = broker.clone();
+                let pages = blocking(move || b.list_debuggable_pages(true)).await;
+                let infos: Vec<serde_json::Value> = pages
+                    .into_iter()
+                    .map(|p| {
+                        serde_json::json!({
+                            "targetId": p.page_id,
+                            "type": "page",
+                            "title": p.title.unwrap_or_default(),
+                            "url": p.url,
+                            "attached": false,
+                            "canAccessOpener": false
+                        })
+                    })
+                    .collect();
+                serde_json::json!({ "id": id, "result": { "targetInfos": infos } })
+            }
+            "Target.attachToTarget" => {
+                let target_id = request
+                    .pointer("/params/targetId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let b = broker.clone();
+                let tid = target_id.clone();
+                match blocking(move || b.resolve_page(&tid)).await {
+                    Ok((page, _)) => {
+                        let sid = format!("bdt-cdp-{}", page.page_id);
+                        attached_sessions.insert(sid.clone(), page.page_id);
+                        serde_json::json!({ "id": id, "result": { "sessionId": sid } })
+                    }
+                    Err(err) => serde_json::json!({
+                        "id": id,
+                        "error": { "code": -32000, "message": err }
+                    }),
+                }
+            }
+            "Target.setDiscoverTargets" | "Target.setAutoAttach" => {
+                serde_json::json!({ "id": id, "result": {} })
+            }
+            other => serde_json::json!({
+                "id": id,
+                "error": { "code": -32601, "message": format!("unsupported browser CDP method: {other}") }
+            }),
+        };
+        if ws_stream
+            .send(Message::Text(response.to_string().into()))
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+}
+
 async fn handle_cdp_connection<S>(
     mut ws_stream: WebSocketStream<S>,
     broker: SharedBrowserDebugBroker,
@@ -969,11 +1234,11 @@ async fn handle_cdp_connection<S>(
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let page_id = page.page_id.clone();
+    let mut page_id = page.page_id.clone();
     let mut latest_page = page;
     let mut active_session_id: Option<serde_json::Value> = None;
-    let mut last_console_at = 0;
-    let mut last_network_at = 0;
+    let mut sent_console_count = latest_page.console_messages.len();
+    let mut sent_network_count = latest_page.network_events.len();
     let mut last_dom_at = latest_page.dom_updated_at_ms;
     let mut refresh_timer = tokio::time::interval(std::time::Duration::from_millis(500));
 
@@ -1010,6 +1275,10 @@ async fn handle_cdp_connection<S>(
         if session_id.is_some() {
             active_session_id = session_id.clone();
         }
+        if let Ok((refreshed, _)) = broker.resolve_page(&page_id) {
+            page_id = refreshed.page_id.clone();
+            latest_page = refreshed;
+        }
         let response = with_cdp_session_id(
             cdp_response(
                 id,
@@ -1029,7 +1298,13 @@ async fn handle_cdp_connection<S>(
         {
             break;
         }
-        for event in cdp_events(method, &latest_page) {
+        let emitted = cdp_events(method, &latest_page);
+        if method == "Runtime.enable" {
+            sent_console_count = latest_page.console_messages.len();
+        } else if method == "Network.enable" {
+            sent_network_count = latest_page.network_events.len();
+        }
+        for event in emitted {
             let event = with_cdp_session_id(event, session_id.as_ref());
             if ws_stream
                 .send(Message::Text(event.to_string().into()))
@@ -1041,13 +1316,20 @@ async fn handle_cdp_connection<S>(
         }
             }
             _ = refresh_timer.tick() => {
-                let Some(next_page) = broker.get_page(&page_id) else {
+                let b = broker.clone();
+                let pid = page_id.clone();
+                let Ok((next_page, _)) = blocking(move || b.resolve_page(&pid)).await else {
                     break;
                 };
+                if next_page.page_id != page_id {
+                    page_id = next_page.page_id.clone();
+                    sent_console_count = 0;
+                    sent_network_count = 0;
+                }
                 let live_events = cdp_live_events(
                     &next_page,
-                    &mut last_console_at,
-                    &mut last_network_at,
+                    &mut sent_console_count,
+                    &mut sent_network_count,
                     &mut last_dom_at,
                 );
                 latest_page = next_page;
@@ -1289,7 +1571,9 @@ async fn cdp_response(
             }
         }),
         "CSS.getMatchedStylesForNode" => css_matched_styles_response(id, request, page),
-        "CSS.getComputedStyleForNode" => css_computed_style_response(id, request, page),
+        "CSS.getComputedStyleForNode" => {
+            css_computed_style_response(id, request, broker, page).await
+        }
         "CSS.getInlineStylesForNode" => css_inline_styles_response(id, request, page),
         "CSS.getPlatformFontsForNode" => serde_json::json!({
             "id": id,
@@ -1371,6 +1655,26 @@ fn query_token(query: Option<&str>) -> Option<String> {
         .filter(|token| !token.trim().is_empty())
 }
 
+fn is_loopback_cdp_host(host_header: &str) -> bool {
+    let trimmed = host_header.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let host_only = if trimmed.starts_with('[') {
+        trimmed
+            .split(']')
+            .next()
+            .map(|h| h.trim_start_matches('['))
+            .unwrap_or("")
+    } else {
+        trimmed.split(':').next().unwrap_or("")
+    };
+    matches!(
+        host_only,
+        "127.0.0.1" | "localhost" | "::1" | "bifrost.local"
+    )
+}
+
 fn is_allowed_cdp_origin(origin: &str) -> bool {
     let Ok(parsed) = url::Url::parse(origin) else {
         return false;
@@ -1405,15 +1709,6 @@ async fn runtime_evaluate_response(
     page: &DebugPage,
     caller_client_id: Option<&str>,
 ) -> serde_json::Value {
-    if page.mode != DevtoolsMode::Control {
-        return serde_json::json!({
-            "id": id,
-            "error": {
-                "code": -32000,
-                "message": "requires_control"
-            }
-        });
-    }
     let expression = request
         .get("params")
         .and_then(|params| params.get("expression"))
@@ -1632,69 +1927,58 @@ fn css_matched_styles_response(
     })
 }
 
-fn css_computed_style_response(
+async fn css_computed_style_response(
     id: serde_json::Value,
     request: &serde_json::Value,
+    broker: &SharedBrowserDebugBroker,
     page: &DebugPage,
 ) -> serde_json::Value {
-    let style_text = requested_node_style(request, page).unwrap_or_default();
-    let mut properties = default_computed_properties();
-    for (name, value) in css_property_values(&style_text) {
-        if let Some((_, existing)) = properties
-            .iter_mut()
-            .find(|(existing_name, _)| existing_name == &name)
-        {
-            *existing = value;
-        } else {
-            properties.push((name, value));
+    let Some(node_id) = request
+        .pointer("/params/nodeId")
+        .and_then(|value| value.as_u64())
+    else {
+        return serde_json::json!({
+            "id": id,
+            "error": { "code": -32602, "message": "missing nodeId" }
+        });
+    };
+    match broker
+        .command_for_page(
+            &page.page_id,
+            "dom.styles",
+            serde_json::json!({ "node_id": node_id, "all_styles": false, "timeout_ms": 2000 }),
+            None,
+        )
+        .await
+    {
+        Ok(result) => {
+            let computed = result
+                .get("styles")
+                .and_then(|v| v.as_object())
+                .map(|map| {
+                    map.iter()
+                        .map(|(name, value)| {
+                            serde_json::json!({
+                                "name": name,
+                                "value": value.as_str().unwrap_or_default()
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            serde_json::json!({
+                "id": id,
+                "result": { "computedStyle": computed }
+            })
         }
+        Err(err) => serde_json::json!({
+            "id": id,
+            "error": {
+                "code": -32000,
+                "message": format!("computed style unavailable from live page: {err}")
+            }
+        }),
     }
-    let computed = properties
-        .into_iter()
-        .map(|(name, value)| serde_json::json!({ "name": name, "value": value }))
-        .collect::<Vec<_>>();
-    serde_json::json!({
-        "id": id,
-        "result": { "computedStyle": computed }
-    })
-}
-
-fn default_computed_properties() -> Vec<(String, String)> {
-    [
-        ("display", "block"),
-        ("visibility", "visible"),
-        ("position", "static"),
-        ("box-sizing", "content-box"),
-        ("width", "0px"),
-        ("height", "0px"),
-        ("min-width", "0px"),
-        ("min-height", "0px"),
-        ("max-width", "none"),
-        ("max-height", "none"),
-        ("margin-top", "0px"),
-        ("margin-right", "0px"),
-        ("margin-bottom", "0px"),
-        ("margin-left", "0px"),
-        ("padding-top", "0px"),
-        ("padding-right", "0px"),
-        ("padding-bottom", "0px"),
-        ("padding-left", "0px"),
-        ("border-top-width", "0px"),
-        ("border-right-width", "0px"),
-        ("border-bottom-width", "0px"),
-        ("border-left-width", "0px"),
-        ("border-top-style", "none"),
-        ("border-right-style", "none"),
-        ("border-bottom-style", "none"),
-        ("border-left-style", "none"),
-        ("color", "rgb(0, 0, 0)"),
-        ("background-color", "rgba(0, 0, 0, 0)"),
-        ("font-size", "16px"),
-        ("line-height", "normal"),
-    ]
-    .into_iter()
-    .map(|(name, value)| (name.to_string(), value.to_string()))
-    .collect()
 }
 
 fn requested_node_style(request: &serde_json::Value, page: &DebugPage) -> Option<String> {
@@ -1827,23 +2111,32 @@ fn cdp_events(method: &str, page: &DebugPage) -> Vec<serde_json::Value> {
 
 fn cdp_live_events(
     page: &DebugPage,
-    last_console_at: &mut u64,
-    last_network_at: &mut u64,
+    sent_console_count: &mut usize,
+    sent_network_count: &mut usize,
     last_dom_at: &mut u64,
 ) -> Vec<serde_json::Value> {
     let mut events = Vec::new();
-    for entry in &page.console_messages {
-        if entry.at_ms > *last_console_at {
-            events.push(console_event(entry));
-            *last_console_at = entry.at_ms;
-        }
+    if *sent_console_count > page.console_messages.len() {
+        *sent_console_count = 0;
     }
-    for (idx, entry) in page.network_events.iter().enumerate() {
-        if entry.at_ms > *last_network_at {
-            events.extend(network_event_triplet(page, idx, entry));
-            *last_network_at = entry.at_ms;
-        }
+    for entry in page.console_messages.iter().skip(*sent_console_count) {
+        events.push(console_event(entry));
     }
+    *sent_console_count = page.console_messages.len();
+
+    if *sent_network_count > page.network_events.len() {
+        *sent_network_count = 0;
+    }
+    for (idx, entry) in page
+        .network_events
+        .iter()
+        .enumerate()
+        .skip(*sent_network_count)
+    {
+        events.extend(network_event_triplet(page, idx, entry));
+    }
+    *sent_network_count = page.network_events.len();
+
     if page.dom_updated_at_ms > *last_dom_at {
         events.push(serde_json::json!({
             "method": "DOM.documentUpdated",
@@ -1878,12 +2171,26 @@ fn network_events(page: &DebugPage) -> Vec<serde_json::Value> {
     events
 }
 
+fn headers_pairs_to_json(pairs: &[(String, String)]) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    for (k, v) in pairs {
+        map.insert(k.clone(), serde_json::Value::String(v.clone()));
+    }
+    serde_json::Value::Object(map)
+}
+
 fn network_event_triplet(
     page: &DebugPage,
     idx: usize,
     entry: &crate::devtools::NetworkEvent,
 ) -> Vec<serde_json::Value> {
-    let request_id = format!("bifrost-network-{idx}");
+    let request_id = entry
+        .client_req_id
+        .clone()
+        .or_else(|| entry.local_req_id.clone())
+        .unwrap_or_else(|| format!("bifrost-network-{idx}"));
+    let req_headers = headers_pairs_to_json(&entry.request_headers);
+    let res_headers = headers_pairs_to_json(&entry.response_headers);
     let mut events = vec![serde_json::json!({
         "method": "Network.requestWillBeSent",
         "params": {
@@ -1893,7 +2200,7 @@ fn network_event_triplet(
             "request": {
                 "url": entry.url,
                 "method": entry.method,
-                "headers": {},
+                "headers": req_headers,
                 "initialPriority": "Medium",
                 "mixedContentType": "none"
             },
@@ -1903,6 +2210,18 @@ fn network_event_triplet(
             "type": entry.resource_type
         }
     })];
+    if let Some(error_text) = entry.error_text.as_deref() {
+        events.push(serde_json::json!({
+            "method": "Network.loadingFailed",
+            "params": {
+                "requestId": request_id,
+                "timestamp": entry.at_ms as f64 / 1000.0,
+                "type": entry.resource_type,
+                "errorText": error_text
+            }
+        }));
+        return events;
+    }
     if let Some(status) = entry.status {
         events.push(serde_json::json!({
             "method": "Network.responseReceived",
@@ -1915,11 +2234,11 @@ fn network_event_triplet(
                     "url": entry.url,
                     "status": status,
                     "statusText": "",
-                    "headers": {},
+                    "headers": res_headers,
                     "mimeType": "",
                     "connectionReused": false,
                     "connectionId": 0,
-                    "encodedDataLength": 0,
+                    "encodedDataLength": entry.size_bytes.unwrap_or(0),
                     "protocol": "page_bridge",
                     "securityState": "unknown"
                 }
@@ -1931,7 +2250,7 @@ fn network_event_triplet(
         "params": {
             "requestId": request_id,
             "timestamp": entry.at_ms as f64 / 1000.0,
-            "encodedDataLength": 0
+            "encodedDataLength": entry.size_bytes.unwrap_or(0)
         }
     }));
     events
@@ -2311,6 +2630,15 @@ mod tests {
     }
 
     #[test]
+    fn is_loopback_cdp_host_allows_local_non_browser_clients_only() {
+        assert!(is_loopback_cdp_host("127.0.0.1:9900"));
+        assert!(is_loopback_cdp_host("localhost:9900"));
+        assert!(is_loopback_cdp_host("[::1]:9900"));
+        assert!(is_loopback_cdp_host("bifrost.local"));
+        assert!(!is_loopback_cdp_host("evil.example.com:9900"));
+    }
+
+    #[test]
     fn is_allowed_cdp_origin_allows_localhost_and_127() {
         assert!(is_allowed_cdp_origin("http://127.0.0.1:9222"));
         assert!(is_allowed_cdp_origin("https://localhost"));
@@ -2384,6 +2712,12 @@ mod devtools_helper_tests {
             network_events: Vec::new(),
             storage_snapshot: None,
             evaluate_allowlist: Vec::new(),
+            device_metrics: None,
+            dom_version: 0,
+            recording_since_ms: 0,
+            console_evicted_count: 0,
+            network_evicted_count: 0,
+            bridge_transport: None,
         }
     }
 
@@ -2451,6 +2785,7 @@ mod devtools_helper_tests {
             at_ms: 123,
             args: Vec::new(),
             raw: None,
+            ..Default::default()
         };
         let event = console_event(&msg);
         assert_eq!(event["method"], "Runtime.consoleAPICalled");
@@ -2484,6 +2819,12 @@ mod devtools_helper_tests {
             network_events: Vec::new(),
             storage_snapshot: Some(StorageSnapshot::default()),
             evaluate_allowlist: Vec::new(),
+            device_metrics: None,
+            dom_version: 0,
+            recording_since_ms: 0,
+            console_evicted_count: 0,
+            network_evicted_count: 0,
+            bridge_transport: None,
         };
         let event = NetworkEvent {
             url: "http://example.test/1".to_string(),
@@ -2497,6 +2838,7 @@ mod devtools_helper_tests {
             from_cache: None,
             client_req_id: None,
             traffic_id: None,
+            ..Default::default()
         };
         let events = network_event_triplet(&page, 0, &event);
         // requestWillBeSent + responseReceived + loadingFinished
@@ -2557,6 +2899,12 @@ mod coverage_boost {
             network_events: Vec::new(),
             storage_snapshot: Some(StorageSnapshot::default()),
             evaluate_allowlist: Vec::new(),
+            device_metrics: None,
+            dom_version: 0,
+            recording_since_ms: 0,
+            console_evicted_count: 0,
+            network_evicted_count: 0,
+            bridge_transport: None,
         }
     }
 
@@ -2702,6 +3050,7 @@ mod coverage_boost {
             at_ms: 123,
             args: Vec::new(),
             raw: None,
+            ..Default::default()
         });
 
         let broker = Arc::new(BrowserDebugBroker::new());
@@ -2926,26 +3275,24 @@ mod coverage_boost {
     }
 
     #[tokio::test]
-    async fn css_computed_style_response_overrides_defaults() {
-        let mut page = base_page();
-        page.dom_tree = Some(json!({
-            "nodeId": 1,
-            "attributes": ["style", "color: red; line-height: 2;"]
-        }));
-        let resp =
-            css_computed_style_response(json!(1), &json!({ "params": { "nodeId": 1 } }), &page);
-        let props = resp["result"]["computedStyle"].as_array().unwrap();
-        let mut color = None;
-        let mut line_height = None;
-        for prop in props {
-            match prop["name"].as_str().unwrap() {
-                "color" => color = Some(prop["value"].as_str().unwrap().to_string()),
-                "line-height" => line_height = Some(prop["value"].as_str().unwrap().to_string()),
-                _ => {}
-            }
-        }
-        assert_eq!(color.as_deref(), Some("red"));
-        assert_eq!(line_height.as_deref(), Some("2"));
+    async fn css_computed_style_response_returns_honest_error_when_bridge_disconnected() {
+        let broker = Arc::new(BrowserDebugBroker::new());
+        let page = base_page();
+        let resp = css_computed_style_response(
+            json!(1),
+            &json!({ "params": { "nodeId": 1 } }),
+            &broker,
+            &page,
+        )
+        .await;
+        assert!(
+            resp.get("error").is_some(),
+            "must not fabricate hardcoded CSS defaults when bridge is offline: {resp}"
+        );
+        assert!(resp["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("computed style unavailable"));
     }
 
     #[tokio::test]
@@ -2963,6 +3310,7 @@ mod coverage_boost {
             from_cache: None,
             client_req_id: None,
             traffic_id: None,
+            ..Default::default()
         };
         let events = network_event_triplet(&page, 0, &event);
         assert_eq!(events.len(), 2);
@@ -2979,6 +3327,7 @@ mod coverage_boost {
             at_ms: 10,
             args: Vec::new(),
             raw: None,
+            ..Default::default()
         });
         page.network_events.push(NetworkEvent {
             url: "http://example.test/1".to_string(),
@@ -2992,6 +3341,7 @@ mod coverage_boost {
             from_cache: None,
             client_req_id: None,
             traffic_id: None,
+            ..Default::default()
         });
         page.dom_updated_at_ms = 30;
 
@@ -3025,7 +3375,7 @@ mod coverage_boost {
     }
 
     #[tokio::test]
-    async fn runtime_evaluate_response_requires_control_mode() {
+    async fn runtime_evaluate_response_allows_full_control_without_read_only_lockout() {
         let page = base_page();
         let broker = Arc::new(BrowserDebugBroker::new());
         let req = json!({
@@ -3034,7 +3384,7 @@ mod coverage_boost {
             "params": { "expression": "1+1" }
         });
         let resp = runtime_evaluate_response(json!(1), &req, &broker, &page, None).await;
-        assert_eq!(resp["error"]["message"], json!("requires_control"));
+        assert_ne!(resp["error"]["message"], json!("requires_control"));
     }
 
     #[tokio::test]
@@ -3215,6 +3565,7 @@ mod coverage_boost {
                     storage: None,
                     console: Vec::new(),
                     network: Vec::new(),
+                    ..Default::default()
                 },
             )
             .expect("bridge_hello");
@@ -3254,6 +3605,7 @@ mod coverage_boost {
                     at_ms: None,
                     args: Vec::new(),
                     raw: None,
+                    ..Default::default()
                 },
             )
             .expect("bridge_console");
@@ -3519,6 +3871,7 @@ mod coverage_boost {
                     storage: None,
                     console: Vec::new(),
                     network: Vec::new(),
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -3587,6 +3940,7 @@ mod coverage_boost {
                     at_ms: Some(1234),
                     args: Vec::new(),
                     raw: None,
+                    ..Default::default()
                 },
             );
         });
@@ -3626,6 +3980,7 @@ mod coverage_boost {
                         request_headers: Vec::new(),
                         response_headers: Vec::new(),
                         from_cache: Some(false),
+                        ..Default::default()
                     },
                 },
             );
@@ -3772,6 +4127,7 @@ mod coverage_boost {
                     storage: None,
                     console: Vec::new(),
                     network: Vec::new(),
+                    ..Default::default()
                 },
             );
         });
@@ -3834,6 +4190,7 @@ mod coverage_boost {
                         storage: None,
                         console: Vec::new(),
                         network: Vec::new(),
+                        ..Default::default()
                     },
                 );
             }
@@ -3855,6 +4212,7 @@ mod coverage_boost {
                         storage: None,
                         console: Vec::new(),
                         network: Vec::new(),
+                        ..Default::default()
                     },
                 );
             }
@@ -3958,5 +4316,602 @@ mod coverage_boost {
         let wn_json: serde_json::Value = serde_json::from_str(&wn_body).unwrap();
         assert_eq!(wn_json["matched"], true);
         assert_eq!(wn_json["event"]["node_id"], 42);
+    }
+
+    #[tokio::test]
+    async fn handle_devtools_traffic_candidates_and_bridge_poll_and_cdp_browser_mux() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_store = Arc::new(
+            crate::traffic_db::TrafficDbStore::new(dir.path().to_path_buf(), 100, 0, None).unwrap(),
+        );
+        let mut rec = crate::TrafficRecord::new(
+            "cand-h1".to_string(),
+            "POST".to_string(),
+            "https://api.cross.test/submit".to_string(),
+        );
+        rec.timestamp = 50_000;
+        rec.status = 502;
+        db_store.record(rec);
+
+        let mut admin_state = AdminState::new(9900);
+        admin_state.traffic_db_store = Some(db_store);
+        let state: SharedAdminState = Arc::new(admin_state);
+
+        // 1. traffic-candidates endpoint
+        let (status, body) = devtools_http_request(
+            state.clone(),
+            "GET",
+            "/api/devtools/network/traffic-candidates?url=https%3A%2F%2Fapi.cross.test%2Fsubmit&method=POST&at_ms=50050",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let val: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(val["match_confidence"], json!("candidate"));
+        assert_eq!(val["candidate_count"], json!(1));
+        assert_eq!(val["candidates"][0]["traffic_id"], json!("cand-h1"));
+
+        // 2. bridge /poll endpoint
+        let (page_id, token) =
+            state
+                .devtools_broker
+                .register_page_candidate(crate::devtools::RegisterPageInput {
+                    url: "https://ios.webview.test/".to_string(),
+                    origin: "https://ios.webview.test".to_string(),
+                    traffic_id: "t-ios".to_string(),
+                    mode: DevtoolsMode::Control,
+                    matched_rule: None,
+                });
+        state
+            .devtools_broker
+            .bridge_hello(
+                &page_id,
+                BridgeHelloPayload {
+                    token: token.clone(),
+                    tab_id: Some("tab-ios".to_string()),
+                    transport: Some("http_poll".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let _ = state
+            .devtools_broker
+            .queue_eval(&page_id, "1 + 2".to_string())
+            .unwrap();
+        let (poll_status, poll_body) = devtools_http_request(
+            state.clone(),
+            "POST",
+            &format!("/api/devtools/bridge/{page_id}/poll"),
+            Some(&format!(r#"{{"token":"{token}"}}"#)),
+        )
+        .await;
+        assert_eq!(poll_status, StatusCode::OK);
+        let poll_val: serde_json::Value = serde_json::from_str(&poll_body).unwrap();
+        assert_eq!(poll_val["evals"].as_array().unwrap().len(), 1);
+
+        // 3. handle_cdp_browser_connection multiplexing
+        let (server_io, client_io) = duplex(65536);
+        let broker_for_ws = state.devtools_broker.clone();
+        let server_task = tokio::spawn(async move {
+            let ws = WebSocketStream::from_raw_socket(
+                server_io,
+                tokio_tungstenite::tungstenite::protocol::Role::Server,
+                None,
+            )
+            .await;
+            handle_cdp_browser_connection(ws, broker_for_ws, None).await;
+        });
+        let mut client_ws = WebSocketStream::from_raw_socket(
+            client_io,
+            tokio_tungstenite::tungstenite::protocol::Role::Client,
+            None,
+        )
+        .await;
+        client_ws
+            .send(Message::Text(
+                json!({"id": 1, "method": "Browser.getVersion"})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let msg1 = client_ws.next().await.unwrap().unwrap();
+        let v1: serde_json::Value = serde_json::from_str(msg1.to_text().unwrap()).unwrap();
+        assert_eq!(v1["result"]["product"], json!("Bifrost DevTools Bridge"));
+
+        client_ws
+            .send(Message::Text(
+                json!({"id": 2, "method": "Target.getTargets"})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let msg2 = client_ws.next().await.unwrap().unwrap();
+        let v2: serde_json::Value = serde_json::from_str(msg2.to_text().unwrap()).unwrap();
+        assert_eq!(v2["result"]["targetInfos"][0]["targetId"], json!(page_id));
+
+        client_ws
+            .send(Message::Text(
+                json!({"id": 3, "method": "Target.attachToTarget", "params": {"targetId": page_id}})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let msg3 = client_ws.next().await.unwrap().unwrap();
+        let v3: serde_json::Value = serde_json::from_str(msg3.to_text().unwrap()).unwrap();
+        let sid = v3["result"]["sessionId"].as_str().unwrap().to_string();
+
+        client_ws
+            .send(Message::Text(
+                json!({"id": 4, "sessionId": sid, "method": "Page.getFrameTree"})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let msg4 = client_ws.next().await.unwrap().unwrap();
+        let v4: serde_json::Value = serde_json::from_str(msg4.to_text().unwrap()).unwrap();
+        assert_eq!(v4["sessionId"], json!(sid));
+        assert_eq!(
+            v4["result"]["frameTree"]["frame"]["url"],
+            json!("https://ios.webview.test/")
+        );
+
+        let _ = client_ws.close(None).await;
+        let _ = server_task.await;
+
+        // 4. network_event_triplet emits Network.loadingFailed when error_text is set
+        let page = base_page();
+        let failed_ev = NetworkEvent {
+            url: "https://api.cross.test/fail".to_string(),
+            method: "POST".to_string(),
+            status: Some(0),
+            resource_type: "Fetch".to_string(),
+            at_ms: 1000,
+            error_text: Some("TypeError: Failed to fetch".to_string()),
+            request_headers: vec![("X-App".to_string(), "1".to_string())],
+            local_req_id: Some("loc-1".to_string()),
+            ..Default::default()
+        };
+        let triplet = network_event_triplet(&page, 0, &failed_ev);
+        assert_eq!(triplet.len(), 2);
+        assert_eq!(
+            triplet[0]["params"]["request"]["headers"]["X-App"],
+            json!("1")
+        );
+        assert_eq!(triplet[1]["method"], json!("Network.loadingFailed"));
+        assert_eq!(
+            triplet[1]["params"]["errorText"],
+            json!("TypeError: Failed to fetch")
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_devtools_additional_cdp_and_error_branches() {
+        let admin_state = AdminState::new(9900);
+        let state: SharedAdminState = Arc::new(admin_state);
+
+        // traffic-candidates: missing url -> 400; missing db -> 503; POST -> 405
+        let (st1, _) = devtools_http_request(
+            state.clone(),
+            "GET",
+            "/api/devtools/network/traffic-candidates",
+            None,
+        )
+        .await;
+        assert_eq!(st1, StatusCode::BAD_REQUEST);
+        let (st2, _) = devtools_http_request(
+            state.clone(),
+            "GET",
+            "/api/devtools/network/traffic-candidates?url=https://a.test",
+            None,
+        )
+        .await;
+        assert_eq!(st2, StatusCode::SERVICE_UNAVAILABLE);
+        let (st3, _) = devtools_http_request(
+            state.clone(),
+            "POST",
+            "/api/devtools/network/traffic-candidates",
+            None,
+        )
+        .await;
+        assert_eq!(st3, StatusCode::METHOD_NOT_ALLOWED);
+
+        // bridge /poll with invalid token -> 403
+        let (st4, _) = devtools_http_request(
+            state.clone(),
+            "POST",
+            "/api/devtools/bridge/pg_missing/poll",
+            Some(r#"{"token":"bad"}"#),
+        )
+        .await;
+        assert_eq!(st4, StatusCode::FORBIDDEN);
+
+        // CSS.getComputedStyleForNode: missing nodeId -> -32602; live bridge success -> computedStyle array
+        let (page_id, token) =
+            state
+                .devtools_broker
+                .register_page_candidate(crate::devtools::RegisterPageInput {
+                    url: "https://live-css.test/".to_string(),
+                    origin: "https://live-css.test".to_string(),
+                    traffic_id: "t-css".to_string(),
+                    mode: DevtoolsMode::Control,
+                    matched_rule: None,
+                });
+        state
+            .devtools_broker
+            .bridge_hello(
+                &page_id,
+                BridgeHelloPayload {
+                    token: token.clone(),
+                    tab_id: Some("tab-css".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let (btx, mut brx) = tokio::sync::mpsc::channel(16);
+        state
+            .devtools_broker
+            .bridge_ws_attach(&page_id, &token, btx)
+            .unwrap();
+        let page = state.devtools_broker.get_page(&page_id).unwrap();
+
+        let missing_id = css_computed_style_response(
+            json!(1),
+            &json!({"params": {}}),
+            &state.devtools_broker,
+            &page,
+        )
+        .await;
+        assert_eq!(missing_id["error"]["code"], json!(-32602));
+
+        let b_clone = state.devtools_broker.clone();
+        let pid_clone = page_id.clone();
+        let tok_clone = token.clone();
+        let responder = tokio::spawn(async move {
+            if let Some(crate::devtools::BridgeServerMessage::DomQuery { command }) =
+                brx.recv().await
+            {
+                let _ = b_clone.bridge_eval_result(
+                    &pid_clone,
+                    BridgeEvalResultPayload {
+                        token: tok_clone,
+                        eval_id: command.eval_id,
+                        result: Some(
+                            json!({"styles": {"display": "grid", "color": "rgb(1, 2, 3)"}}),
+                        ),
+                        exception: None,
+                    },
+                );
+            }
+        });
+        let ok_css = css_computed_style_response(
+            json!(2),
+            &json!({"params": {"nodeId": 5}}),
+            &state.devtools_broker,
+            &page,
+        )
+        .await;
+        responder.await.unwrap();
+        let arr = ok_css["result"]["computedStyle"].as_array().unwrap();
+        assert!(arr
+            .iter()
+            .any(|p| p["name"] == "display" && p["value"] == "grid"));
+
+        // handle_cdp_browser_connection error branches: unknown session, missing target, discover, unsupported method
+        let (server_io, client_io) = duplex(65536);
+        let broker_ws = state.devtools_broker.clone();
+        let srv = tokio::spawn(async move {
+            let ws = WebSocketStream::from_raw_socket(
+                server_io,
+                tokio_tungstenite::tungstenite::protocol::Role::Server,
+                None,
+            )
+            .await;
+            handle_cdp_browser_connection(ws, broker_ws, None).await;
+        });
+        let mut cli = WebSocketStream::from_raw_socket(
+            client_io,
+            tokio_tungstenite::tungstenite::protocol::Role::Client,
+            None,
+        )
+        .await;
+        for req in [
+            json!({"id": 10, "method": "Target.setDiscoverTargets"}),
+            json!({"id": 11, "method": "Target.attachToTarget", "params": {"targetId": "nope"}}),
+            json!({"id": 12, "sessionId": "bdt-cdp-nope", "method": "Page.getFrameTree"}),
+            json!({"id": 13, "method": "Unknown.method"}),
+        ] {
+            cli.send(Message::Text(req.to_string().into()))
+                .await
+                .unwrap();
+            let reply = cli.next().await.unwrap().unwrap();
+            let v: serde_json::Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
+            assert_eq!(v["id"], req["id"]);
+        }
+        let _ = cli.close(None).await;
+        let _ = srv.await;
+
+        // cdp_live_events: handles count reset when buffer shrinks
+        let mut sc = 10usize;
+        let mut sn = 10usize;
+        let mut ld = 0u64;
+        let _ = cdp_live_events(&page, &mut sc, &mut sn, &mut ld);
+        assert_eq!(sc, 0);
+        assert_eq!(sn, 0);
+    }
+
+    #[tokio::test]
+    async fn handle_cdp_websocket_validates_origin_headers_page_lookup_and_browser_upgrade() {
+        use hyper::client::conn::http1 as client_http1;
+        use hyper::server::conn::http1 as server_http1;
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+
+        async fn send_cdp(
+            state: SharedAdminState,
+            path: &str,
+            headers: &[(&str, &str)],
+        ) -> StatusCode {
+            let (client_io, server_io) = duplex(16384);
+            let p_str = path.to_string();
+            let st = state.clone();
+            let srv = tokio::spawn(async move {
+                let svc = service_fn(move |req| {
+                    let st = st.clone();
+                    let p_str = p_str.clone();
+                    async move {
+                        Ok::<_, std::convert::Infallible>(handle_devtools(req, st, &p_str).await)
+                    }
+                });
+                let _ = server_http1::Builder::new()
+                    .serve_connection(TokioIo::new(server_io), svc)
+                    .with_upgrades()
+                    .await;
+            });
+            let (mut sender, conn) = client_http1::handshake(TokioIo::new(client_io))
+                .await
+                .unwrap();
+            tokio::spawn(async move {
+                let _ = conn.with_upgrades().await;
+            });
+            let mut builder = Request::builder().method(Method::GET).uri(path);
+            for (k, v) in headers {
+                builder = builder.header(*k, *v);
+            }
+            let req = builder
+                .body(http_body_util::Empty::<bytes::Bytes>::new())
+                .unwrap();
+            let resp = sender.send_request(req).await.unwrap();
+            let status = resp.status();
+            drop(resp);
+            drop(sender);
+            let _ = srv.await;
+            status
+        }
+
+        let state = Arc::new(AdminState::new(9900));
+        let (page_id, _token) =
+            state
+                .devtools_broker
+                .register_page_candidate(crate::devtools::RegisterPageInput {
+                    url: "https://cdp-ws.test/".to_string(),
+                    origin: "https://cdp-ws.test".to_string(),
+                    traffic_id: "t-cdp-ws".to_string(),
+                    mode: DevtoolsMode::Control,
+                    matched_rule: None,
+                });
+
+        // Disallowed Origin -> 401
+        assert_eq!(
+            send_cdp(
+                state.clone(),
+                "/api/devtools/cdp/browser",
+                &[
+                    ("host", "127.0.0.1:9900"),
+                    ("origin", "https://evil.example"),
+                    ("upgrade", "websocket"),
+                    ("connection", "Upgrade"),
+                    ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+                ],
+            )
+            .await,
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Missing Sec-WebSocket-Key -> 400
+        assert_eq!(
+            send_cdp(
+                state.clone(),
+                "/api/devtools/cdp/browser",
+                &[
+                    ("host", "127.0.0.1:9900"),
+                    ("upgrade", "websocket"),
+                    ("connection", "Upgrade"),
+                ],
+            )
+            .await,
+            StatusCode::BAD_REQUEST
+        );
+
+        // Unknown page_id -> 404
+        assert_eq!(
+            send_cdp(
+                state.clone(),
+                "/api/devtools/cdp/pg_unknown",
+                &[
+                    ("host", "127.0.0.1:9900"),
+                    ("upgrade", "websocket"),
+                    ("connection", "Upgrade"),
+                    ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+                ],
+            )
+            .await,
+            StatusCode::NOT_FOUND
+        );
+
+        // Valid loopback no-Origin /cdp/browser -> 101 Switching Protocols
+        assert_eq!(
+            send_cdp(
+                state.clone(),
+                "/api/devtools/cdp/browser",
+                &[
+                    ("host", "127.0.0.1:9900"),
+                    ("upgrade", "websocket"),
+                    ("connection", "Upgrade"),
+                    ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+                ],
+            )
+            .await,
+            StatusCode::SWITCHING_PROTOCOLS
+        );
+
+        // Valid loopback no-Origin /cdp/{page_id} -> 101 Switching Protocols
+        assert_eq!(
+            send_cdp(
+                state.clone(),
+                &format!("/api/devtools/cdp/{page_id}"),
+                &[
+                    ("host", "127.0.0.1:9900"),
+                    ("upgrade", "websocket"),
+                    ("connection", "Upgrade"),
+                    ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+                ],
+            )
+            .await,
+            StatusCode::SWITCHING_PROTOCOLS
+        );
+    }
+
+    #[tokio::test]
+    async fn bridge_ws_supports_http2_extended_connect_and_http1_upgrade() {
+        use hyper::client::conn::{http1 as client_http1, http2 as client_http2};
+        use hyper::server::conn::{http1 as server_http1, http2 as server_http2};
+        use hyper::service::service_fn;
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+
+        let state = Arc::new(AdminState::new(9900));
+        let (page_id, _token) =
+            state
+                .devtools_broker
+                .register_page_candidate(crate::devtools::RegisterPageInput {
+                    url: "https://h2-bridge.test/".to_string(),
+                    origin: "https://h2-bridge.test".to_string(),
+                    traffic_id: "t-h2-bridge".to_string(),
+                    mode: DevtoolsMode::Control,
+                    matched_rule: None,
+                });
+        let ws_path = format!("/api/devtools/bridge/{page_id}/ws");
+
+        // 1. RFC 8441 HTTP/2 Extended CONNECT (:protocol = websocket) -> 200 OK
+        {
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let srv_state = state.clone();
+            let srv_path = ws_path.clone();
+            let srv = tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let st = srv_state.clone();
+                    let p = srv_path.clone();
+                    async move { Ok::<_, hyper::Error>(handle_devtools(req, st, &p).await) }
+                });
+                let _ = server_http2::Builder::new(TokioExecutor::new())
+                    .enable_connect_protocol()
+                    .serve_connection(TokioIo::new(server_io), svc)
+                    .await;
+            });
+            let (mut sender, conn) = client_http2::Builder::new(TokioExecutor::new())
+                .handshake(TokioIo::new(client_io))
+                .await
+                .unwrap();
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let mut req = Request::builder()
+                .method(Method::CONNECT)
+                .uri(format!("https://h2-bridge.test{ws_path}"))
+                .body(http_body_util::Empty::<bytes::Bytes>::new())
+                .unwrap();
+            req.extensions_mut()
+                .insert(hyper::ext::Protocol::from_static("websocket"));
+            let resp = sender.send_request(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            drop(resp);
+            drop(sender);
+            let _ = srv.await;
+        }
+
+        // 2. HTTP/1.1 bridge WS validation + 101 Switching Protocols
+        async fn send_h1(
+            state: SharedAdminState,
+            path: &str,
+            headers: &[(&str, &str)],
+        ) -> StatusCode {
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let p_srv = path.to_string();
+            let srv = tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let st = state.clone();
+                    let p = p_srv.clone();
+                    async move { Ok::<_, hyper::Error>(handle_devtools(req, st, &p).await) }
+                });
+                let _ = server_http1::Builder::new()
+                    .serve_connection(TokioIo::new(server_io), svc)
+                    .with_upgrades()
+                    .await;
+            });
+            let (mut sender, conn) = client_http1::handshake(TokioIo::new(client_io))
+                .await
+                .unwrap();
+            tokio::spawn(async move {
+                let _ = conn.with_upgrades().await;
+            });
+            let mut builder = Request::builder().method(Method::GET).uri(path);
+            for (k, v) in headers {
+                builder = builder.header(*k, *v);
+            }
+            let req = builder
+                .body(http_body_util::Empty::<bytes::Bytes>::new())
+                .unwrap();
+            let resp = sender.send_request(req).await.unwrap();
+            let status = resp.status();
+            drop(resp);
+            drop(sender);
+            let _ = srv.await;
+            status
+        }
+
+        assert_eq!(
+            send_h1(state.clone(), &ws_path, &[("host", "127.0.0.1:9900")]).await,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            send_h1(
+                state.clone(),
+                &ws_path,
+                &[
+                    ("host", "127.0.0.1:9900"),
+                    ("upgrade", "websocket"),
+                    ("connection", "Upgrade"),
+                ],
+            )
+            .await,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            send_h1(
+                state.clone(),
+                &ws_path,
+                &[
+                    ("host", "127.0.0.1:9900"),
+                    ("upgrade", "websocket"),
+                    ("connection", "Upgrade"),
+                    ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+                ],
+            )
+            .await,
+            StatusCode::SWITCHING_PROTOCOLS
+        );
     }
 }
