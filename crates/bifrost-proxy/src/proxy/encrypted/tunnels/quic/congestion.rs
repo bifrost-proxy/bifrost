@@ -63,15 +63,18 @@ impl LossBrake {
         // delay increase, keep the original severe-loss guard and probing.
         let queued = rtt.saturating_sub(min_rtt) >= (min_rtt / 5).max(Duration::from_millis(8));
         let bulk = queued && flight >= 512 * 1024 && self.lost.saturating_mul(10) >= total;
+        // Store only our delivery bound. window() already applies the live
+        // controller window. Latching a temporary recovery dip here can
+        // keep a connection below even the severe-loss floor for many RTTs.
         if bulk && (self.bulk[0] != 0 || self.cap.is_some()) {
             let best = flight.max(self.bulk[0]).max(self.bulk[1]);
             let target = best.saturating_add(best / 4);
-            self.cap = Some(self.cap.unwrap_or(native).min(native).min(target));
+            self.cap = Some(self.cap.unwrap_or(target).min(target));
             self.severe_flight = None;
         } else if self.lost >= 8 * 1200 && self.lost.saturating_mul(4) >= total {
             if let Some(previous) = self.severe_flight.replace(flight) {
                 let target = previous.max(flight).saturating_mul(2).max(128 * 1024);
-                self.cap = Some(self.cap.unwrap_or(native).min(native).min(target));
+                self.cap = Some(self.cap.unwrap_or(target).min(target));
             }
         } else {
             self.severe_flight = None;
@@ -228,6 +231,34 @@ mod tests {
         a.brake.ack(t + period * 13, 1200, period, period, 300_000);
         assert_eq!(a.brake.cap, None);
         assert_eq!(a.brake.severe_flight, None);
+    }
+
+    #[test]
+    fn recovery_dip_does_not_latch_below_the_delivery_bound() {
+        let t = Instant::now();
+        let rtt = Duration::from_millis(50);
+        let mut a = fresh(t);
+        a.brake.ack(t, 0, rtt, rtt, 56_972);
+        for i in 1..=3 {
+            a.brake.lost = 40_000;
+            let native = if i < 3 { 56_972 } else { 512_000 };
+            a.brake.ack(t + rtt * i, 30_000, rtt, rtt, native);
+            if i >= 2 {
+                assert_eq!(a.brake.cap, Some(128 * 1024));
+                assert_eq!(a.window(), a.inner.window().min(128 * 1024));
+            }
+        }
+        a.brake.ack(t + rtt * 4, 80_000, rtt, rtt, 512_000);
+        assert_eq!(a.brake.cap, Some(160 * 1024));
+
+        let mut bulk = LossBrake::default();
+        let base = Duration::from_millis(35);
+        bulk.ack(t, 0, rtt, base, 8_000_000);
+        for i in 1..=3 {
+            bulk.lost = 200_000;
+            bulk.ack(t + rtt * i, 1_000_000, rtt, base, 600_000);
+        }
+        assert_eq!(bulk.cap, Some(1_250_000));
     }
 
     #[test]

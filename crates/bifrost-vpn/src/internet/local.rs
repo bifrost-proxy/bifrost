@@ -198,6 +198,13 @@ pub(super) fn route_protocol(exit: &Exit, route: &paths::Route) -> &'static str 
     }
 }
 
+fn download_buffer_size(protocol: &str) -> usize {
+    match protocol {
+        "hysteria2" | "tuic" => 64 * 1024,
+        _ => 8 * 1024,
+    }
+}
+
 impl Upstream {
     async fn forward(
         mut self,
@@ -205,7 +212,9 @@ impl Upstream {
     ) -> io::Result<()> {
         let mut stream = self.meter.stream(&mut self.stream);
         let result = tokio::select! {
-            r=tokio::io::copy_bidirectional(&mut local,&mut stream)=>r.map(drop),
+            r = tokio::io::copy_bidirectional_with_sizes(
+                &mut local, &mut stream, 8 * 1024, download_buffer_size(self.protocol),
+            ) => r.map(drop),
             _=self.route.interrupted()=>Err(io::ErrorKind::ConnectionAborted.into())
         };
         record_local_outcome(&self.exit, &self.route, self.protocol, result.is_ok());

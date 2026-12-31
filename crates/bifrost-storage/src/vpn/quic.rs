@@ -38,7 +38,7 @@ impl Default for QuicTuning {
         Self {
             congestion_control: CongestionControl::Auto,
             auto_cubic_max_rtt_ms: 5,
-            bbr_initial_window_bytes: 65_536,
+            bbr_initial_window_bytes: 131_072,
             send_window_bytes: 16_777_216,
             stream_receive_window_bytes: 4_194_304,
             receive_window_bytes: 16_777_216,
@@ -47,8 +47,8 @@ impl Default for QuicTuning {
             mtu_upper_bound: 1380,
             max_udp_payload_size: 1380,
             udp_socket_buffer_bytes: 4_194_304,
-            packet_threshold: 16,
-            time_threshold_permille: 1500,
+            packet_threshold: 8,
+            time_threshold_permille: 1250,
             persistent_congestion_threshold: 3,
             segmentation_offload: false,
             max_idle_timeout_secs: 90,
@@ -143,6 +143,26 @@ impl VpnQuic {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quic_tuning_startup_defaults_respect_persisted_overrides() {
+        let saved: VpnQuic = toml::from_str(
+            "[tuic]\nbbr_initial_window_bytes=65536\npacket_threshold=16\ntime_threshold_permille=1500",
+        ).unwrap();
+        saved.validate().unwrap();
+        for t in [
+            saved.hysteria2,
+            saved.upstream_tuic,
+            saved.upstream_hysteria2,
+        ] {
+            assert_eq!(t.bbr_initial_window_bytes, 131_072);
+            assert_eq!(t.packet_threshold, 8);
+            assert_eq!(t.time_threshold_permille, 1250);
+        }
+        assert_eq!(saved.tuic.bbr_initial_window_bytes, 65_536);
+        assert_eq!(saved.tuic.packet_threshold, 16);
+        assert_eq!(saved.tuic.time_threshold_permille, 1500);
+    }
 
     #[test]
     fn quic_tuning_validates_partial_toml_and_limits() {

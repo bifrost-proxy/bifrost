@@ -1,5 +1,15 @@
 use super::*;
 use serde_json::json;
+#[test]
+fn quic_download_buffer_is_scoped_to_local_quic_routes() {
+    for protocol in ["tuic", "hysteria2"] {
+        assert_eq!(download_buffer_size(protocol), 65_536);
+    }
+    for protocol in ["direct", "trojan", "ss", "wireguard"] {
+        assert_eq!(download_buffer_size(protocol), 8192);
+    }
+}
+
 const LOOP: &str = "127.0.0.1:0";
 async fn open(auth: bool) -> (SocketAddr, tokio::task::JoinHandle<io::Result<String>>) {
     let mut profile=profile::parse(br#"{"inbounds":[{"type":"mixed","tag":"test","listen":"127.0.0.1","listen_port":12345}],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"rules":[{"inbound":"test","port":1,"action":"reject"}]}}"#).unwrap();

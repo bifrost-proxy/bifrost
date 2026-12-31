@@ -249,6 +249,17 @@ fn transport_with_credit(
             (settings.keep_alive_interval_secs > 0)
                 .then(|| std::time::Duration::from_secs(settings.keep_alive_interval_secs.into())),
         );
+    if settings.congestion_control == CongestionControl::Auto {
+        // Quinn sends ACK_FREQUENCY only to peers advertising support.
+        // Keep frequent feedback for startup and shorten the wait for a
+        // partial flight without requesting an ACK on every packet.
+        let mut feedback = quinn::AckFrequencyConfig::default();
+        feedback
+            .ack_eliciting_threshold(1u32.into())
+            .max_ack_delay(Some(std::time::Duration::from_millis(5)))
+            .reordering_threshold(2u32.into());
+        config.ack_frequency_config(Some(feedback));
+    }
     Arc::new(config)
 }
 
@@ -872,10 +883,18 @@ mod transport_tuning_tests {
         let dial = client
             .connect(server.local_addr().unwrap(), "localhost")
             .unwrap();
-        let (sender, _receiver) = tokio::join!(dial, async {
+        let (sender, receiver) = tokio::join!(dial, async {
             server.accept().await.unwrap().await.unwrap()
         });
         let sender = sender.unwrap();
+        timeout(Duration::from_secs(3), async {
+            while sender.stats().frame_rx.ack_frequency == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("auto should negotiate ACK frequency with capable peers");
+        assert!(receiver.stats().frame_tx.ack_frequency > 0);
         if limit == 1024 {
             use bifrost_admin::vpn::quic_metrics::QuicMetricsRegistry;
             let h = QuicMetricsRegistry::new().register(QuicConnectionMeta {

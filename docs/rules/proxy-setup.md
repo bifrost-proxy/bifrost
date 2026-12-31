@@ -53,11 +53,13 @@ curl --http3-only --cacert hysteria2/ca.crt https://127.0.0.1:8445/
 
 两个入口监听（`hysteria2`、`tuic`）以及对应的上游客户端（`upstream_hysteria2`、`upstream_tuic`）均保存在数据目录的 `config.toml` 中，与既有 `[vpn]` 端口和绑定设置同处一个配置文件。缺省字段采用默认值。直接编辑 `config.toml` 后，运行中的实例会按 2 秒节流自动热重载并校验合法字段（非法或越界编辑会被忽略并保留当前运行值），仅保存配置不会打开监听端口。
 
+自动模式会向支持 ACK_FREQUENCY 的对端请求最多 5 ms 的确认延迟。对端不支持时沿用常规确认机制。已显式保存的窗口与丢包阈值保持原值。
+
 ```toml
 [vpn.quic.hysteria2]
 congestion_control = "auto"
 auto_cubic_max_rtt_ms = 5
-bbr_initial_window_bytes = 65536
+bbr_initial_window_bytes = 131072
 send_window_bytes = 16777216
 stream_receive_window_bytes = 4194304
 receive_window_bytes = 16777216
@@ -66,7 +68,7 @@ initial_mtu = 1350
 mtu_upper_bound = 1380
 max_udp_payload_size = 1380
 udp_socket_buffer_bytes = 4194304
-packet_threshold = 6
+packet_threshold = 8
 time_threshold_permille = 1250
 persistent_congestion_threshold = 3
 segmentation_offload = false
@@ -88,7 +90,7 @@ congestion_control = "auto"
 | --- | --- |
 | `congestion_control` | 发送侧拥塞控制算法，可选 `auto`、`bbr`、`cubic`、`newreno` |
 | `auto_cubic_max_rtt_ms` | 自动模式下首次确认的往返时延上限，1–5000 毫秒。未发生拥塞且时延不超过上限时选择 Cubic，其余情况保留 BBR。每条连接只选一次 |
-| `bbr_initial_window_bytes` | BBR 的初始拥塞窗口，12000–1048576 字节（默认 65536，约 64 KiB） |
+| `bbr_initial_window_bytes` | BBR 的初始拥塞窗口，12000–1048576 字节（默认 131072，128 KiB） |
 | `send_window_bytes` | 每条连接可缓存的未确认流数据上限，16384–67108864 字节（默认 16 MiB） |
 | `stream_receive_window_bytes` | 单条 QUIC 流的接收流控窗口，65536–33554432 字节（默认 4 MiB） |
 | `receive_window_bytes` | 连接级接收流控窗口，262144–134217728 字节且不小于 `stream_receive_window_bytes`（默认 16 MiB） |
@@ -97,7 +99,7 @@ congestion_control = "auto"
 | `mtu_upper_bound` | PLPMTUD 探测上限，1200–1452 字节且不小于 `initial_mtu`（默认 1380） |
 | `max_udp_payload_size` | 向对端宣告的 QUIC `max_udp_payload_size` 上限，1200–1472 字节（默认 1380，避免对端探测过大 UDP 包在公网 NAT/GRO 路径触发校验和丢包，入站监听器需重启或重绑端口生效，上游客户端新建连接即生效） |
 | `udp_socket_buffer_bytes` | UDP 套接字 `SO_RCVBUF` / `SO_SNDBUF` 申请大小，65536–67108864 字节（默认 4 MiB，受操作系统 sysctl 上限约束，入站监听器需重启或重绑端口生效，上游客户端新建连接即生效） |
-| `packet_threshold` | 判定丢包的乱序包数阈值，3–64（默认 6） |
+| `packet_threshold` | 判定丢包的乱序包数阈值，3–64（默认 8） |
 | `time_threshold_permille` | 判定丢包的时间阈值，1001–4000，单位为 RTT 的千分之一（默认 1250，即 1.25 倍 RTT） |
 | `persistent_congestion_threshold` | 持续拥塞阈值，1–16 个探测超时周期 |
 | `segmentation_offload` | 是否启用 UDP 分段卸载（GSO），可选 `true`、`false`。默认 `false` 以避免云主机 `virtio_net` 软件 GSO 突发丢包，物理机支持硬件 UDP GSO 时可手动开启 |
