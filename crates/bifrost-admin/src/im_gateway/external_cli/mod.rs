@@ -3331,6 +3331,7 @@ pub fn merge_run_request_with_settings(
     mut request: ExternalCliRunRequest,
     settings: &ExternalCliAgentSettings,
 ) -> ExternalCliRunRequest {
+    managed_instructions::clear_external_markers(&mut request);
     if request.adapter == DEFAULT_ADAPTER {
         request.adapter = settings.adapter.clone();
     }
@@ -3650,6 +3651,9 @@ async fn build_prompt(
             ));
         }
         prompt.push('\n');
+    }
+    if managed_instructions::manager(request) {
+        prompt.push_str("[Message]\n");
     }
     prompt.push_str(request.message.trim());
     prompt.push('\n');

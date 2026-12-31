@@ -89,10 +89,11 @@ Bifrost 现有 IM Gateway 将每条 IM 会话 1:1 透传给单个 External Runne
 
 #### 提示词与前缀复用
 
-- 新工作区的 `AGENTS.md` 只放角色、回复约定与记忆入口。已有文件保持原样，升级后仍使用原有工作区指令。
-- 管家对话、Worker 回调、定时唤醒及本地 Worker 在使用 Codex app-server 时，将 Bifrost 固定角色、派发限制、交付和确认规则放在 `thread/start`、`thread/resume` 或 `thread/fork` 的 `developerInstructions`。每次建立连接时保留 Codex 配置的开发者指令并追加角色规则。配置读取响应不进入运行日志，保留原生基础指令和按工作目录加载的项目规则。
-- `turn/start` 中保留当轮消息、附件、调用者身份、路由、发送状态、事件幂等键和命中的 Worker。工作目录、任务名、历史输出及用户内容不会提升到线程指令。先校验当轮目标，原有预览确认沿用预览返回的键。设备、任务、计划和日志详情通过 CLI 按需查询。
-- 新会话按原顺序附加适用的 Provider、Runner 配置及技能正文。已有 Codex 线程续接时省去这部分和 Worker 初始化信息。修改此类初始配置后需新开会话生效。历史和压缩由 Codex 管理，Bifrost 不监听压缩、不维护重放状态、不补发前缀。
+- Codex app-server 新建的管家工作区只在 `AGENTS.md` 中保留记忆和偏好文件入口。保留已有文件，由 Codex 按实际工作目录加载项目规则。
+- 管家对话、Worker 回调、定时唤醒及本地 Worker 在 `thread/start`、`thread/resume` 或 `thread/fork` 时保留 Codex 原生开发者指令。管家追加管理员配置的基础及开发者指令，然后追加固定角色与权限规则。Worker 只追加自己的固定规则。公开聊天请求不能通过参数设置内部角色和管理员指令。
+- 管家 `turn/start` 用 `[Context]` 标明来源、调用者、会话、校验后的路由、发送状态和命中的 Worker。`[Message]` 后是消息正文。来源为 `user`、`worker_callback`、`scheduler` 或 `passive_observation`。内部事件无调用者，投递给 Owner 不代表 Owner 发起。飞书启用 Owner 授权时，内部唤醒使用只读沙箱和独立的单轮审批范围，不继承会话授权，也不会因收件人随后发言而自动放行。回调用 JSON 传递状态和摘要，计划预检输出仅作为数据。
+- 回调和计划期间的排队消息逐条恢复原发送者、路由及附件，重新判断管家访问权和审批。无权访问管家会话时使用独立请求，不读写管家历史。缺少发送者或目的地的记录告警并跳过。
+- 用户偏好、Runner 说明、技能正文、CLI 路径及默认工作目录仅用于初始化。确认续接时管家只追加动态信息与消息，Worker 只追加新输入及附件。历史和压缩由 Codex 管理，Bifrost 不监听压缩、不维护重放状态、不补发前缀。
 - 其他 Runner 和 Codex exec 保留每轮自包含的管家或 Worker 规则、命令及短摘要。Direct 模式与远端 `agent run` 保持原行为。
 - 比较同一会话的出站区块长度及首次差异位置。公共前缀长度只反映可复用范围，实际命中以模型返回的缓存输入量为准。
 
@@ -133,7 +134,7 @@ Bifrost 现有 IM Gateway 将每条 IM 会话 1:1 透传给单个 External Runne
   - `bifrost im send ... --follow-up "<Q>"`：支持主动发送的独立飞书私聊气泡附带最多 3 条跟随问题（群聊/话题/非飞书安全忽略）。
 - **防串轮与动态兜底**：
   - 每次 Manager 普通对话轮次与 Worker 回调轮次开始前清空当前 `(provider_id, session_key)` 的残留待消费推荐，避免旧轮次串轮。
-  - 飞书私聊最终回复发出后优先原子消费 Manager 注册的推荐；未注册或已过期时，按 `needs_input` → `running` → `failed` → `completed` → 活跃定时任务 → 自然中文默认推荐的优先级动态合成 3 条简洁（≤ 28 字符）可点击后续问题，全面替代静态三句模板；群聊、话题回复与云文档评论不触发 `push_follow_up`。
+  - 飞书私聊最终回复发出后优先原子消费 Manager 注册的推荐。Codex app-server 管家可以按需确认进度，只发送显式注册的推荐。其他 Runner 未注册或已过期时，按 `needs_input` → `running` → `failed` → `completed` → 活跃定时任务 → 自然中文默认推荐的优先级动态合成 3 条简洁（≤ 28 字符）可点击后续问题，全面替代静态三句模板；群聊、话题回复与云文档评论不触发 `push_follow_up`。
 
 ---
 

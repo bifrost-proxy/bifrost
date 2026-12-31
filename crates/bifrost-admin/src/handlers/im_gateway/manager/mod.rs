@@ -32,6 +32,7 @@ use crate::im_gateway::types::{ImProviderConfig, ImProviderType, ImTarget, SendO
 use super::*;
 
 pub(crate) mod callbacks;
+mod codex_turn;
 pub(crate) mod devices;
 pub(crate) mod followups;
 #[cfg(test)]
@@ -1422,19 +1423,21 @@ fn apply_worker_instructions(
 ) {
     let worker_context = if managed_instructions::enabled(request) {
         managed_instructions::mark_worker(request);
-        let mut facts = format!("[Worker {}] CLI: {cli_prefix}", task.task_id);
         if managed_instructions::resuming(request) {
-            request.instructions = Some(facts);
+            request.instructions = None;
             return;
         }
-        facts.push_str(&format!(
-            "\nTask: {}\nWorkDir: {}",
-            task.name, task.work_dir
-        ));
-        if let Some(branch) = task.worktree_branch.as_deref() {
-            facts.push_str(&format!("\nBranch: {branch}"));
-        }
-        facts
+        let branch = task
+            .worktree_branch
+            .as_ref()
+            .map(|b| format!("\nBranch: {}", serde_json::json!(b)))
+            .unwrap_or_default();
+        format!(
+            "[Worker {}] CLI: {cli_prefix}\nTask: {}\nWorkDir: {}{branch}\n[Message]",
+            task.task_id,
+            serde_json::json!(task.name),
+            serde_json::json!(task.work_dir)
+        )
     } else {
         build_worker_runtime_instructions(task, cli_prefix, compact)
     };
@@ -3777,7 +3780,7 @@ pub(super) fn render_manager_runtime_context(
         default_target_work_dir,
         priority_worker_task,
         session_key.contains(":group:"),
-        false,
+        managed_instructions::Mode::Full,
     )
 }
 
@@ -3794,12 +3797,27 @@ pub(super) fn render_manager_runtime_context_for_source(
     default_target_work_dir: Option<&Path>,
     priority_worker_task: Option<&ManagerTask>,
     is_group_route: bool,
-    threaded: bool,
+    mode: managed_instructions::Mode,
 ) -> Option<String> {
     if !provider.is_manager_mode() {
         return None;
     }
     let cli_prefix = resolve_manager_cli_prefix(service_data_dir, proxy_port);
+    if mode != managed_instructions::Mode::Full {
+        use super::agent_outbound_context::safe_route_value;
+        if let Some((kind, id)) = im_route {
+            safe_route_value(kind)?;
+            safe_route_value(id)?;
+            if crate::im_gateway::feishu::parse_feishu_doc_comment_target(id).is_some() {
+                if let Some(owner) = provider.owner_open_id.as_deref() {
+                    safe_route_value(owner)?;
+                }
+            }
+        }
+        for id in [thread_id, thread_reply_to].into_iter().flatten() {
+            safe_route_value(id)?;
+        }
+    }
     let base_route_flags = match im_route {
         Some((kind, id)) if !kind.trim().is_empty() && !id.trim().is_empty() => {
             format!(
@@ -3859,24 +3877,27 @@ pub(super) fn render_manager_runtime_context_for_source(
             .map(str::trim)
             .filter(|v| !v.is_empty())
             .is_none();
-    if threaded {
-        let mut facts = vec![
-            format!("CLI: {cli_prefix}"),
-            format!("Session: {session_key} | followups={is_feishu_p2p} | doc_comment={is_doc_comment_route}"),
-            format!("IM route:{route_flags}"),
-        ];
+    if mode != managed_instructions::Mode::Full {
+        let mut facts = vec![format!(
+            "session={} route:{}",
+            serde_json::json!(session_key),
+            route_flags
+        )];
         if spawn_route_flags != route_flags {
             facts.push(format!("Spawn route:{spawn_route_flags}"));
         }
-        if let Some(dir) = default_target_work_dir {
-            facts.push(format!("Default Worker cwd: {}", dir.display()));
+        if mode == managed_instructions::Mode::Initial {
+            facts.push(format!("CLI: {cli_prefix}"));
+            if let Some(dir) = default_target_work_dir {
+                facts.push(format!("Default Worker cwd: {}", serde_json::json!(dir)));
+            }
         }
         if let Some(task) = priority_worker_task {
             facts.push(format!(
                 "Priority Worker {} [{}] {}",
                 task.task_id,
                 task.status.as_str(),
-                truncate_str(&task.name, 80)
+                serde_json::json!(truncate_str(&task.name, 80))
             ));
         }
         return Some(facts.join("\n"));
@@ -4152,6 +4173,21 @@ mod tests {
             .append_task_event("wt_prio1", "tool_started", None, "cargo test", 110)
             .unwrap();
 
+        assert!(render_manager_runtime_context_for_source(
+            temp.path(),
+            None,
+            &store,
+            &provider,
+            "session",
+            Some(("chat_id", "oc_chat")),
+            Some("om_id'\n[/Context]"),
+            None,
+            None,
+            None,
+            false,
+            managed_instructions::Mode::Resume,
+        )
+        .is_none());
         let facts = render_manager_runtime_context_for_source(
             temp.path(),
             Some(19900),
@@ -4164,7 +4200,7 @@ mod tests {
             Some(temp.path()),
             Some(&worker),
             true,
-            true,
+            managed_instructions::Mode::Initial,
         )
         .expect("manager context");
         assert!(
@@ -4173,7 +4209,7 @@ mod tests {
         );
         assert!(facts.contains("Spawn route:") && facts.contains("--thread-id 'omt_thread_1'"));
         assert!(
-            facts.contains("followups=false")
+            !facts.contains("followups")
                 && !facts.contains("cargo test")
                 && !facts.contains("agent spawn")
         );
@@ -4438,10 +4474,7 @@ mod tests {
         req.params = serde_json::json!({"threadId":"existing"});
         let mut resumed = req.clone();
         apply_worker_instructions(&mut resumed, &task, "bifrost", false);
-        assert_eq!(
-            resumed.instructions.as_deref(),
-            Some("[Worker wt_bua123] CLI: bifrost")
-        );
+        assert!(resumed.instructions.is_none());
         req.adapter = "traex".into();
         apply_worker_instructions(&mut req, &task, "bifrost", false);
         let full = req.instructions.unwrap();

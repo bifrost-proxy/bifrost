@@ -982,7 +982,19 @@ pub(super) fn prepare_non_owner_turn_enforcement(
         .filter(|v| !v.is_empty())
         .unwrap_or("unknown")
         .to_string();
-    let thread_scope_key = build_thread_scope_key(&provider.id, event, session_key);
+    // A delivery destination is not an approval scope. Never inherit conversation
+    // grants or an automatic takeover from an unrelated Owner message.
+    let (approval_session, thread_scope_key) = if event.source.user_id.is_none()
+        && provider.is_manager_mode()
+        && crate::im_gateway::external_cli::managed_instructions::enabled(request)
+    {
+        (turn_id.clone(), turn_id.clone())
+    } else {
+        (
+            session_key.to_owned(),
+            build_thread_scope_key(&provider.id, event, session_key),
+        )
+    };
 
     let deliverer = Arc::new(FeishuOwnerApprovalDeliverer::new(
         client.clone(),
@@ -1027,7 +1039,7 @@ pub(super) fn prepare_non_owner_turn_enforcement(
             .as_ref()
             .and_then(|m| m.thread_id.clone().or_else(|| m.root_id.clone())),
         source_message_id: event.source.message_id.clone(),
-        session_key: session_key.to_string(),
+        session_key: approval_session,
         thread_scope_key,
         workspace_roots: workspace_roots.clone(),
         deliverer,

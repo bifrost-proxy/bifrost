@@ -2372,3 +2372,310 @@ sys.stdout.buffer.write((json.dumps({"type": "assistant_final", "content": "All 
     server_task.abort();
     feishu_task.abort();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn managed_codex_internal_and_queued_turns_restore_identity_and_gate() {
+    use super::callbacks::{
+        dispatch_manager_callback_turn, CallbackBucketKey, CallbackRoute, WorkerCallbackNotice,
+    };
+    use std::os::unix::fs::PermissionsExt;
+    let _guard = env_lock().lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let _data = crate::test_env::BifrostDataDirGuard::set(temp.path());
+    let _inline = ScopedEnvVar::set("BIFROST_IM_GATEWAY_EXECUTION_MODE", "inline");
+    let _local = ScopedEnvVar::set("BIFROST_E2E_ALLOW_FEISHU_LOOPBACK_BASE_URL", "1");
+    let (url, calls, server) = spawn_fake_feishu().await;
+    let service = Arc::new(ImGatewayService::new(temp.path()));
+    let id = "codex-identity";
+    let key = "codex-identity:ou_owner_sched";
+    let mut provider = make_feishu_provider(id, &url, ImProviderAgentMode::Manager);
+    let config = provider.agent_config.as_mut().unwrap();
+    config.work_dir = Some(temp.path().display().to_string());
+    config.base_instructions = Some("BASE_CUSTOM".into());
+    config.developer_instructions = Some("DEVELOPER_CUSTOM".into());
+    config.user_instructions = Some("USER_CUSTOM".into());
+    service.provider_store.add(provider.clone()).unwrap();
+    let mut agent_cfg = service.agent_config_store.load();
+    agent_cfg.runner = Some(bifrost_agent::AgentRunnerMode::Custom(
+        "identity-test".into(),
+    ));
+    service.agent_config_store.save(&agent_cfg).unwrap();
+    let script = temp.path().join("codex");
+    std::fs::write(&script,r#"#!/usr/bin/env python3
+import sys, json, pathlib
+def send(**d):print(json.dumps(d),flush=True)
+for line in sys.stdin:
+    f=json.loads(line)
+    m,i,p=f['method'],f.get('id'),f.get('params')
+    if m=='initialize':send(id=i,result={'userAgent':'test'})
+    elif m=='config/read':send(id=i,result={'config':{'developer_instructions':'NATIVE'}})
+    elif m in ['thread/start','thread/resume']:
+        setup=p
+        send(id=i,result={'thread':{'id':'test-thread'}})
+    elif m=='turn/start':
+        with pathlib.Path(__file__).with_suffix('.jsonl').open('a') as out:
+            out.write(json.dumps([setup,p["input"][0]["text"]])+'\n')
+        send(id=i,result={'turn':{'id':'t'}})
+        send(method='item/completed',params={'threadId':'test-thread','turnId':'t','item':{'type':'agentMessage','text':'ok'}})
+        send(method='turn/completed',params={'threadId':'test-thread','turn':{'id':'t','status':'completed'}})
+    elif m=='account/rateLimits/read':send(id=i,error={'code':-32601,'message':'unsupported'})
+"#).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut cfg = service.external_cli_config_store.load();
+    cfg.default_runner_id = "identity-test".into();
+    cfg.runners.insert(
+        "identity-test".into(),
+        ExternalCliAgentSettings {
+            enabled: true,
+            adapter: "codex".into(),
+            adapter_config: ExternalCliAdapterConfig {
+                executable: Some(script.display().to_string()),
+                danger_full_access: Some(true),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    service.external_cli_config_store.save(cfg).unwrap();
+    let runner = configured_runner_id_for_im_session(
+        &service.group_context_store,
+        key,
+        &effective_agent_config_for_provider(&service.agent_config_store.load(), &provider),
+    );
+    let resolved = crate::im_gateway::external_cli::effective_config_for_provider_and_runner(
+        &service.external_cli_config_store.load(),
+        Some(id),
+        runner.as_deref(),
+    );
+    assert_eq!(
+        resolved.settings.adapter_config.executable.as_deref(),
+        script.to_str()
+    );
+    // A real Owner speaking in the destination must not implicitly approve a
+    // background task or grant it access to the Owner conversation's permissions.
+    let internal = ImEvent {
+        event_id: "internal".into(),
+        provider_id: id.into(),
+        provider_type: provider.provider_type,
+        event_type: "manager.callback".into(),
+        source: crate::im_gateway::ImEventSource {
+            chat_id: Some("oc_owner".into()),
+            ..Default::default()
+        },
+        message: None,
+        received_at: now_ms(),
+        raw_digest: None,
+    };
+    let mut request = crate::im_gateway::external_cli::run_request_from_settings(
+        "notice",
+        Some(id.into()),
+        Some(key.into()),
+        &resolved.settings,
+    );
+    let guard = super::codex_turn::enforce(&service, &provider, &internal, &mut request).unwrap();
+    assert!(guard.app_server_approval_handler.is_some());
+    let thread = crate::im_gateway::owner_auth::build_thread_scope_key(id, &internal, key);
+    let outcome = service
+        .owner_approval_coordinator
+        .promote_session_by_owner_message(id, key, &thread, "ou_owner_sched")
+        .await;
+    assert_eq!(outcome.promoted_turns, 0);
+    drop(guard);
+
+    let queue = |sender: &str, chat: &str| {
+        let group = chat == "oc_later";
+        let text = format!("question {chat}");
+        let mut event = internal.clone();
+        event.event_id = format!("event-{chat}");
+        event.event_type = "message.receive".into();
+        event.source.user_id = Some(sender.into());
+        event.source.message_id = Some(format!("om_{chat}"));
+        event.source.chat_id = Some(chat.into());
+        event.source.chat_type = Some(if group { "group" } else { "p2p" }.into());
+        event.message = Some(crate::im_gateway::types::ImEventMessage {
+            text: text.clone(),
+            ..Default::default()
+        });
+        let turn = group.then(|| {
+            let store = &service.group_context_store;
+            store.record_event(&event, "websocket").unwrap();
+            store
+                .prepare_turn(
+                    &event,
+                    crate::im_gateway::group_context::GroupTriggerKind::Queue,
+                    &text,
+                )
+                .unwrap()
+                .turn_id
+        });
+        let context = crate::im_gateway::queue_manager::QueueItemContext::from_event(&event, turn);
+        service
+            .queue_manager
+            .push_queue_with_images_and_context(key, text, vec![], Some(context))
+            .unwrap();
+    };
+    queue("ou_guest", "oc_guest");
+    queue("ou_owner_sched", "oc_owner");
+    service
+        .queue_manager
+        .push_queue(key, "unbound".into())
+        .unwrap();
+    let schedule = ImSchedule {
+        id: "patch-1".to_string(),
+        name: "Patch Test".to_string(),
+        enabled: true,
+        idempotency_key: None,
+        message_channel: Some(ImMessageChannelBinding {
+            provider_id: "codex-identity".to_string(),
+            target_id: "owner".to_string(),
+            target_mode: MessageTargetMode::Owner,
+        }),
+        trigger: ScheduleTrigger::Interval { every_ms: 120_000 },
+        task_type: ScheduleTaskType::Manager,
+        script: Default::default(),
+        agent: None,
+        manager: Some(ScheduleManagerTask {
+            prompt: "scheduled check".into(),
+            parent_session_key: Some(key.into()),
+            runner_id: Some("identity-test".into()),
+            session_mode: crate::im_gateway::ManagerScheduleSessionMode::ManagerSession,
+            ..Default::default()
+        }),
+        timeout_ms: 30_000,
+        max_output_bytes: 4096,
+        concurrency_policy: Default::default(),
+        misfire_policy: None,
+        misfire_grace_ms: None,
+        max_runs: None,
+        expires_at: None,
+        max_consecutive_failures: None,
+        retry: Default::default(),
+        next_run_at: None,
+        last_run_at: None,
+        last_run_id: None,
+        last_run_status: None,
+        run_count: 0,
+        consecutive_failures: 0,
+        auto_paused_reason: None,
+        created_at: 1,
+        updated_at: 1,
+    };
+
+    let run = super::schedule_exec::execute_manager_schedule_once(
+        &service,
+        &schedule,
+        "run".into(),
+        crate::im_gateway::types::TriggerSource::Schedule,
+        false,
+        None,
+    )
+    .await;
+    assert_eq!(
+        run.status,
+        crate::im_gateway::types::TaskRunStatus::Success,
+        "{:?}",
+        run.error
+    );
+    let route = CallbackRoute {
+        im_receive_id_type: Some("chat_id".into()),
+        im_receive_id: Some("oc_callback".into()),
+        ..Default::default()
+    };
+    let bucket = CallbackBucketKey {
+        provider_id: id.into(),
+        parent_session_key: key.into(),
+        route: route.clone(),
+    };
+    let notice = WorkerCallbackNotice {
+        task_id: "task".into(),
+        name: "worker".into(),
+        status: crate::im_gateway::manager_store::ManagerTaskStatus::Completed,
+        runner_id: "identity-test".into(),
+        work_dir: "workspace".into(),
+        worktree_branch: None,
+        device_name: None,
+        summary: Some("UNTRUSTED_SUMMARY".into()),
+        error: None,
+        pending_question: None,
+        progress_card_message_id: None,
+    };
+    queue("ou_guest", "oc_later");
+    dispatch_manager_callback_turn(&service, &bucket, &route, &[notice], Duration::from_secs(3))
+        .await;
+    assert_eq!(
+        service
+            .group_context_store
+            .existing_turn(id, "om_oc_later")
+            .unwrap()
+            .unwrap()
+            .status,
+        "completed"
+    );
+    let raw = std::fs::read_to_string(script.with_extension("jsonl")).unwrap();
+    let rows: Vec<(Value, String)> = raw
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 5, "{raw}");
+    for i in [0, 1, 3, 4] {
+        assert_eq!(rows[i].0["approvalPolicy"], "untrusted");
+        assert_eq!(rows[i].0["sandbox"], "read-only");
+    }
+    for (i, source) in [(0, "scheduler"), (3, "worker_callback")] {
+        let (setup, msg) = &rows[i];
+        let policy = setup["developerInstructions"].as_str().unwrap();
+        assert!(
+            policy.starts_with("NATIVE")
+                && policy.contains("BASE_CUSTOM")
+                && policy.contains("DEVELOPER_CUSTOM")
+                && !policy.contains("UNTRUSTED_SUMMARY")
+        );
+        assert!(
+            msg.contains(&format!("source={source}"))
+                && msg.contains("caller=none")
+                && msg.contains("[/Context]\n")
+        );
+        assert!(!msg.contains("DEVELOPER_CUSTOM") && !msg.contains("caller=owner"));
+    }
+    assert!(rows[0].1.contains("USER_CUSTOM") && !rows[3].1.contains("USER_CUSTOM"));
+    assert!(!rows[0].1.contains("Operating Guidelines") && rows[0].1.contains("scheduled check"));
+    let update: Value =
+        serde_json::from_str(rows[3].1.split_once("[Message]\n").unwrap().1).unwrap();
+    assert_eq!(update["summary"], "UNTRUSTED_SUMMARY");
+    assert!(update.get("work_dir").is_none());
+    for i in [1, 4] {
+        assert!(rows[i].0.get("threadId").is_none());
+        assert!(rows[i].1.contains("Caller Role: non_owner") && !rows[i].1.contains("oc_callback"));
+    }
+    assert_eq!(rows[2].0["sandbox"], "danger-full-access");
+    assert!(
+        rows[2].1.contains("caller=owner")
+            && rows[2].1.contains("oc_owner")
+            && !rows[2].1.contains("CLI:")
+    );
+    let calls = calls.lock();
+    // With message IDs, Feishu routes replies by the original message endpoint.
+    let replies = calls
+        .iter()
+        .filter_map(|(path, _)| path.strip_prefix("/open-apis/im/v1/messages/"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        replies,
+        [
+            "om_oc_guest/reply",
+            "om_oc_owner/reply",
+            "om_oc_later/reply"
+        ]
+    );
+    let sends = calls
+        .iter()
+        .filter(|(path, _)| path == "/open-apis/im/v1/messages")
+        .map(|(_, body)| &body["receive_id"])
+        .collect::<Vec<_>>();
+    assert_eq!(sends, [&json!("oc_callback")]);
+    assert!(!calls
+        .iter()
+        .any(|(path, _)| path.contains("push_follow_up")));
+    server.abort();
+}

@@ -40,7 +40,7 @@ Bifrost 已落地三阶段 **Agent Manager（管家）模式**（Provider 隔离
 4. **控制面 API、CLI、提示词与 WebUI 闭环**
    - 控制面 API：`/api/im-gateway/manager/schedules*`（`GET/POST`、`POST /preview`、`GET/PATCH/DELETE /:id`、`POST /:id/{pause,resume,run}`），同时原有 `/api/im-gateway/schedules*` 无缝兼容 `manager` 与 `once`。
    - CLI：新增 `bifrost agent schedule <list|preview|add|get|update|pause|resume|run|logs|delete>`（支持 `--at` / `--in` / `--cron` / `--every`、全部策略参数与 `--json`），同步增强 `bifrost im schedule`。
-   - Codex app-server 按需查询计划，其余管家通过 `render_manager_runtime_context_for_source` 注入当前 Provider 定时任务的 ID、状态、短名称和预检标记，并提供 `bifrost agent schedule` 路由参数。触发器等选项按需查阅 CLI 帮助。
+   - Codex app-server 按需查询计划。预览后须获得明确确认并复用预览参数与幂等键，未提供键时使用 JSON 预览返回的 `schedule.id`。唤醒事件标记为 `source=scheduler caller=none`，不继承收件人授权。执行期间收到的用户消息单独判权并回复原会话。其余管家通过 `render_manager_runtime_context_for_source` 注入当前 Provider 定时任务的 ID、状态、短名称和预检标记，并提供 `bifrost agent schedule` 路由参数。触发器等选项按需查阅 CLI 帮助。
    - WebUI：在 `AgentManagerPanel` 集成亮暗双主题 **Scheduled Tasks** 管理区（含 Preview 确认新建、编辑、一键触发、暂停/恢复、删除与运行历史抽屉），并确保 `ImGatewayTab` 兼容展示 `manager` 类型与 `once` 触发器。
 
 ### 必须不破坏

@@ -93,13 +93,16 @@ const en = {
   "agent.workDirHelp": "Default working directory passed to external runners",
   "agent.baseInstructions": "Base Instructions / System Prompt",
   "agent.baseInstructionsPlaceholder": "Optional instructions for external runners",
-  "agent.baseInstructionsHelp": "Sent only with the first message of a new external-runner session. When empty, Bifrost adds nothing.",
+  "agent.baseInstructionsHelp":
+    "Applied as thread instructions for the Codex app-server Manager. Other modes send these with the first message only.",
   "agent.developerInstructions": "Developer Instructions",
   "agent.developerInstructionsPlaceholder": "Optional developer-level instructions",
-  "agent.developerInstructionsHelp": "Sent with every external-runner message after the optional base instructions. Empty values add nothing.",
+  "agent.developerInstructionsHelp":
+    "Applied as thread instructions for the Codex app-server Manager. Other modes send these with every external runner message.",
   "agent.userInstructions": "User Instructions",
   "agent.userInstructionsPlaceholder": "Optional user-level instructions",
-  "agent.userInstructionsHelp": "Sent with every external-runner message after developer instructions. Empty values add nothing.",
+  "agent.userInstructionsHelp":
+    "Sent with the first message only for the Codex app-server Manager. Other modes send these with every external runner message.",
 
   // Long text modal field
   "longText.empty": "Empty",

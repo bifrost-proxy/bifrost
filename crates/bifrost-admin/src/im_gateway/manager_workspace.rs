@@ -125,6 +125,14 @@ pub fn ensure_manager_workspace(
     data_dir: &Path,
     provider: &ImProviderConfig,
 ) -> Result<PathBuf, String> {
+    ensure_workspace_for_runner(data_dir, provider, false)
+}
+
+pub(crate) fn ensure_workspace_for_runner(
+    data_dir: &Path,
+    provider: &ImProviderConfig,
+    codex: bool,
+) -> Result<PathBuf, String> {
     let (workspace_path, _) = resolve_manager_workspace_path(data_dir, provider);
     fs::create_dir_all(&workspace_path).map_err(|error| {
         format!(
@@ -145,7 +153,10 @@ pub fn ensure_manager_workspace(
         )
     })?;
 
-    let default_agents_md = if provider.provider_type == super::types::ImProviderType::Feishu {
+    let default_agents_md = if codex {
+        "# Manager Workspace\n\nKeep durable notes in MEMORY.md and user preferences in USER.md.\n"
+            .to_owned()
+    } else if provider.provider_type == super::types::ImProviderType::Feishu {
         render_default_agents_md(cfg!(windows))
     } else {
         "# Bifrost Agent Manager Workspace\n\nCompact delivery: one automatic final reply. Follow this turn’s authorization and routing rules. Delegate long tasks via bifrost agent spawn. Keep preferences in USER.md and durable notes in MEMORY.md.\n".to_string()

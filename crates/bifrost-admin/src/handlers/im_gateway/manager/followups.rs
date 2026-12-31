@@ -173,6 +173,7 @@ pub(in crate::handlers::im_gateway) fn generate_dynamic_follow_up_suggestions(
     ctx: FollowUpContext,
 ) -> Vec<String> {
     match ctx {
+        FollowUpContext::ExplicitOnly => return vec![],
         FollowUpContext::Help => {
             return vec![
                 "/status".to_string(),
@@ -409,6 +410,9 @@ pub(in crate::handlers::im_gateway) fn resolve_smart_follow_ups(
         }
     }
 
+    if ctx == FollowUpContext::ExplicitOnly {
+        return vec![];
+    }
     let tasks = manager_store
         .and_then(|store| {
             store

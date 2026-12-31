@@ -283,6 +283,7 @@ async fn exercise_external_runner_terminal_notification(
             manager_context: None,
         },
         ExternalRunnerProgressFinish {
+            explicit_followups: false,
             session_key: "terminal-notification-session",
             final_text,
             failed,
@@ -684,6 +685,7 @@ async fn progress_and_terminal_cards_are_both_persisted_as_derivation_anchors() 
             manager_context: None,
         },
         ExternalRunnerProgressFinish {
+            explicit_followups: false,
             session_key: "anchor-session",
             final_text: "done",
             failed: false,

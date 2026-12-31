@@ -13,7 +13,6 @@ use crate::im_gateway::manager_schedule_types::{
     is_no_action_response, ManagerScheduleDeliveryMode, ManagerScheduleSessionMode,
     ScheduleManagerTask, DELIVERY_STATUS_PREFLIGHT_NO_CHANGE, DELIVERY_STATUS_SILENT_ON_SUCCESS,
 };
-use crate::im_gateway::manager_workspace::ensure_manager_workspace;
 use crate::im_gateway::task_executor::{
     sha1_hex, truncate_preview, ImTaskExecutor, MatchContext, ScriptExecutionError,
 };
@@ -150,8 +149,41 @@ pub(crate) async fn execute_manager_schedule_once(
 
     let base_agent_config = service.agent_config_store.load();
     let provider_agent_config = effective_agent_config_for_provider(&base_agent_config, &provider);
-    let workspace_dir = ensure_manager_workspace(&service.data_dir, &provider)
-        .unwrap_or_else(|_| provider_agent_config.resolve_work_dir());
+    let canonical_manager_session =
+        resolve_canonical_manager_session_key(service, &provider, &target, manager_task);
+    let exec_session_key = match manager_task.session_mode {
+        ManagerScheduleSessionMode::ManagerSession => canonical_manager_session.clone(),
+        ManagerScheduleSessionMode::IsolatedManager => {
+            format!("mgr-schedule:{}:{}", provider.id, schedule.id)
+        }
+    };
+
+    let external_config = service.external_cli_config_store.load();
+    let configured_runner = manager_task
+        .runner_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            configured_runner_id_for_im_session(
+                &service.group_context_store,
+                &canonical_manager_session,
+                &provider_agent_config,
+            )
+        });
+    let effective = effective_config_for_provider_and_runner(
+        &external_config,
+        Some(&provider.id),
+        configured_runner.as_deref(),
+    );
+    let codex = managed_instructions::enabled_for_settings(&effective.settings);
+    let workspace_dir = crate::im_gateway::manager_workspace::ensure_workspace_for_runner(
+        &service.data_dir,
+        &provider,
+        codex,
+    )
+    .unwrap_or_else(|_| provider_agent_config.resolve_work_dir());
     let default_target_dir = manager_task
         .work_dir
         .as_deref()
@@ -289,16 +321,6 @@ pub(crate) async fn execute_manager_schedule_once(
         }
     }
 
-    let canonical_manager_session =
-        resolve_canonical_manager_session_key(service, &provider, &target, manager_task);
-    let exec_session_key = match manager_task.session_mode {
-        ManagerScheduleSessionMode::ManagerSession => canonical_manager_session.clone(),
-        ManagerScheduleSessionMode::IsolatedManager => {
-            format!("mgr-schedule:{}:{}", provider.id, schedule.id)
-        }
-    };
-
-    let external_config = service.external_cli_config_store.load();
     if let Some(explicit) = manager_task
         .runner_id
         .as_deref()
@@ -310,24 +332,6 @@ pub(crate) async fn execute_manager_schedule_once(
             return run;
         }
     }
-    let configured_runner = manager_task
-        .runner_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .map(ToString::to_string)
-        .or_else(|| {
-            configured_runner_id_for_im_session(
-                &service.group_context_store,
-                &canonical_manager_session,
-                &provider_agent_config,
-            )
-        });
-    let effective = effective_config_for_provider_and_runner(
-        &external_config,
-        Some(&provider.id),
-        configured_runner.as_deref(),
-    );
     if !effective.settings.enabled {
         finish_failed_run(
             &mut run,
@@ -345,6 +349,7 @@ pub(crate) async fn execute_manager_schedule_once(
         scheduled_for_at,
         now,
         preflight_output.as_deref(),
+        codex,
     );
     run.input_preview = Some(wakeup_prompt.clone());
 
@@ -419,27 +424,16 @@ pub(crate) async fn execute_manager_schedule_once(
     }
     request.allow_work_dirs = allow_dirs;
 
-    let mgr_ctx = super::render_manager_runtime_context_for_source(
-        &service.data_dir,
-        service.proxy_port,
-        &service.manager_store,
-        &provider,
-        &canonical_manager_session,
-        Some((target.receive_id_type.as_str(), target.receive_id.as_str())),
-        None,
-        None,
-        default_target_dir.as_deref(),
-        None,
-        canonical_manager_session.contains(":group:"),
-        managed_instructions::enabled(&request),
-    );
-    let synthetic_event = build_synthetic_schedule_event(
+    let mut synthetic_event = build_synthetic_schedule_event(
         &provider,
         &target,
         &canonical_manager_session,
         &schedule.id,
         &wakeup_prompt,
     );
+    if codex {
+        synthetic_event.source.user_id = None;
+    }
     let client = service.provider_client(&provider);
     let use_persisted_state = match manager_task.session_mode {
         ManagerScheduleSessionMode::ManagerSession => true,
@@ -491,6 +485,20 @@ pub(crate) async fn execute_manager_schedule_once(
             }
         }
     }
+    let mgr_ctx = super::render_manager_runtime_context_for_source(
+        &service.data_dir,
+        service.proxy_port,
+        &service.manager_store,
+        &provider,
+        &canonical_manager_session,
+        Some((target.receive_id_type.as_str(), target.receive_id.as_str())),
+        None,
+        None,
+        default_target_dir.as_deref(),
+        None,
+        canonical_manager_session.contains(":group:"),
+        managed_instructions::mode(&request),
+    );
     let outbound_context = build_im_agent_outbound_context_for_request(
         &client,
         &provider,
@@ -499,8 +507,14 @@ pub(crate) async fn execute_manager_schedule_once(
         Some(&mut request),
     );
 
-    request.instructions = if managed_instructions::resuming(&request) {
-        Some(outbound_context)
+    request.instructions = if managed_instructions::manager(&request) {
+        Some(managed_instructions::compose_manager(
+            &mut request,
+            &provider_agent_config,
+            settings.instructions.as_deref(),
+            outbound_context,
+            managed_instructions::Source::Scheduler,
+        ))
     } else {
         compose_external_cli_message_instructions_with_channel_context(
             include_first_turn_instructions,
@@ -523,7 +537,17 @@ pub(crate) async fn execute_manager_schedule_once(
 
     let runtime = ExternalCliRuntime::new(default_runs_root());
     let timeout = Duration::from_millis(schedule.timeout_ms.max(5_000));
-    let exec_result = tokio::time::timeout(timeout, runtime.run_with_progress(request, None)).await;
+    let enforcement =
+        super::codex_turn::enforce(service, &provider, &synthetic_event, &mut request);
+    let handler = enforcement
+        .as_ref()
+        .and_then(|guard| guard.app_server_approval_handler.clone());
+    let exec_result = tokio::time::timeout(
+        timeout,
+        runtime.run_with_progress_and_approval(request, None, handler),
+    )
+    .await;
+    drop(enforcement);
 
     let ended = now_ms();
     run.ended_at = Some(ended);
@@ -604,49 +628,64 @@ pub(crate) async fn execute_manager_schedule_once(
     if let Some(mut session) = held_session {
         // Drain any inbound user messages queued while this scheduled wakeup held the Manager
         // session so user messages are never orphaned in `queue_manager`.
-        while let Some(next_item) = service.queue_manager.pop_queue_item(&exec_session_key) {
-            let mut follow_req = run_request_from_settings(
-                next_item.message.clone(),
-                Some(provider.id.clone()),
-                Some(exec_session_key.clone()),
-                &settings,
-            );
-            follow_req.runner_id = Some(effective.runner_id.clone());
-            follow_req.work_dir = Some(workspace_dir.clone());
-            follow_req.allow_work_dirs = vec![workspace_dir.display().to_string()];
-            if let Some(state) = crate::im_gateway::session_state::load_session_state(
+        if codex {
+            super::codex_turn::drain_queued(
+                service,
+                &provider.id,
                 &exec_session_key,
-                &settings.adapter,
-                Some(&effective.runner_id),
-            ) {
-                apply_external_cli_session_overrides_to_run_request(&mut follow_req, Some(&state));
-                let metadata = crate::im_gateway::session_state::metadata_from_state(&state);
-                apply_external_cli_resume_metadata(&mut follow_req, &metadata);
-            }
-            crate::im_gateway::external_cli::set_external_cli_queue_priority(
-                &mut follow_req,
-                crate::im_gateway::external_cli::ExternalCliQueuePriority::OwnerP2p,
-            );
-            crate::im_gateway::external_cli::set_external_cli_chat_max_concurrency(
-                &mut follow_req,
-                provider.configured_chat_max_concurrency(),
-            );
-            if let Ok(follow_res) = runtime.run_with_progress(follow_req, None).await {
-                let text = follow_res.response.trim().to_string();
-                session
-                    .history
-                    .push(bifrost_agent::ChatMessage::user(&next_item.message));
-                if !text.is_empty() {
+                &effective.runner_id,
+                &effective.settings,
+                &mut session,
+            )
+            .await;
+        } else {
+            while let Some(next_item) = service.queue_manager.pop_queue_item(&exec_session_key) {
+                let mut follow_req = run_request_from_settings(
+                    next_item.message.clone(),
+                    Some(provider.id.clone()),
+                    Some(exec_session_key.clone()),
+                    &settings,
+                );
+                follow_req.runner_id = Some(effective.runner_id.clone());
+                follow_req.work_dir = Some(workspace_dir.clone());
+                follow_req.allow_work_dirs = vec![workspace_dir.display().to_string()];
+                if let Some(state) = crate::im_gateway::session_state::load_session_state(
+                    &exec_session_key,
+                    &settings.adapter,
+                    Some(&effective.runner_id),
+                ) {
+                    apply_external_cli_session_overrides_to_run_request(
+                        &mut follow_req,
+                        Some(&state),
+                    );
+                    let metadata = crate::im_gateway::session_state::metadata_from_state(&state);
+                    apply_external_cli_resume_metadata(&mut follow_req, &metadata);
+                }
+                crate::im_gateway::external_cli::set_external_cli_queue_priority(
+                    &mut follow_req,
+                    crate::im_gateway::external_cli::ExternalCliQueuePriority::OwnerP2p,
+                );
+                crate::im_gateway::external_cli::set_external_cli_chat_max_concurrency(
+                    &mut follow_req,
+                    provider.configured_chat_max_concurrency(),
+                );
+                if let Ok(follow_res) = runtime.run_with_progress(follow_req, None).await {
+                    let text = follow_res.response.trim().to_string();
                     session
                         .history
-                        .push(bifrost_agent::ChatMessage::assistant(&text));
-                    let _ = send_manager_schedule_bubble(
-                        service,
-                        schedule,
-                        &text,
-                        "manager_schedule_queued_followup",
-                    )
-                    .await;
+                        .push(bifrost_agent::ChatMessage::user(&next_item.message));
+                    if !text.is_empty() {
+                        session
+                            .history
+                            .push(bifrost_agent::ChatMessage::assistant(&text));
+                        let _ = send_manager_schedule_bubble(
+                            service,
+                            schedule,
+                            &text,
+                            "manager_schedule_queued_followup",
+                        )
+                        .await;
+                    }
                 }
             }
         }
@@ -914,7 +953,8 @@ fn build_synthetic_schedule_event(
     }
 }
 
-pub(crate) fn format_manager_schedule_wakeup_prompt(
+#[allow(clippy::too_many_arguments)]
+fn format_manager_schedule_wakeup_prompt(
     schedule: &ImSchedule,
     manager_task: &ScheduleManagerTask,
     trigger_source: TriggerSource,
@@ -922,6 +962,7 @@ pub(crate) fn format_manager_schedule_wakeup_prompt(
     scheduled_for_at: Option<u64>,
     fired_at: u64,
     preflight_output: Option<&str>,
+    codex: bool,
 ) -> String {
     let mut lines = vec![
         "[Bifrost Manager Scheduled Wakeup]".to_string(),
@@ -950,6 +991,26 @@ pub(crate) fn format_manager_schedule_wakeup_prompt(
             "Previous Consecutive Failures: {}",
             schedule.consecutive_failures
         ));
+    }
+    if codex {
+        lines.push(
+            match manager_task.delivery_mode {
+                ManagerScheduleDeliveryMode::Auto => {
+                    "Reply exactly NO_ACTION when no attention is needed."
+                }
+                ManagerScheduleDeliveryMode::Always => "Give a concise update.",
+                ManagerScheduleDeliveryMode::OnFailureOnly => {
+                    "History only. Gateway notifies on failure."
+                }
+                ManagerScheduleDeliveryMode::Silent => "History only. Do not post.",
+            }
+            .into(),
+        );
+        if let Some(output) = preflight_output {
+            lines.push(format!("Preflight data: {}", serde_json::json!(output)));
+        }
+        lines.push(format!("Task: {}", manager_task.prompt.trim()));
+        return lines.join("\n");
     }
     lines.extend([
         "Operating Guidelines for Scheduled Wakeup:".to_string(),
