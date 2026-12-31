@@ -368,6 +368,9 @@ fn install_or_upgrade_app(request: AppInstallRequest) -> Result<(), BifrostError
     };
 
     let desktop_running_before_install = super::upgrade::desktop_app_is_running(&install_path);
+    let previous_runtime = desktop_running_before_install
+        .then(super::upgrade::capture_desktop_runtime_for_recovery)
+        .flatten();
     let owned_relaunch_marker = if should_shutdown_running_desktop_before_install(
         operation,
         desktop_handoff_managed,
@@ -395,11 +398,10 @@ fn install_or_upgrade_app(request: AppInstallRequest) -> Result<(), BifrostError
         if let Some(payload) = owned_relaunch_marker.as_deref() {
             super::upgrade::cleanup_relaunch_marker_if_unchanged(&data_dir, payload);
         }
-        let error = super::upgrade::restore_desktop_after_shutdown_failure(
+        let error = super::upgrade::recover_desktop_after_failed_shutdown(
             &install_path,
             error,
-            super::upgrade::desktop_app_is_running,
-            restart_desktop_app,
+            previous_runtime.as_ref(),
         );
         write_app_failed_progress(&target_version, &progress_source, &error);
         error

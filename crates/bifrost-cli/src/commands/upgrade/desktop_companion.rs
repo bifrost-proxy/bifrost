@@ -890,30 +890,20 @@ pub(super) fn update_desktop_app_with_runtime_and_package(
         prepared_package.or_else(|| downloaded_package.as_ref().map(|p| p.path()));
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
+    let previous_runtime = runtime_snapshot.or_else(capture_desktop_runtime_for_recovery);
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     let relaunch_snapshot = if mode == DesktopCompanionMode::CallerManaged {
-        runtime_snapshot
-            .or_else(|| {
-                read_runtime_info().filter(|runtime| {
-                    crate::process::discover_bifrost_runtime(runtime.port)
-                        .is_some_and(|observed| observed.pid == runtime.pid)
-                })
-            })
-            .map(|runtime| {
-                let app_pid = running_desktop_shell_process(&app_path).map_or(0, |(pid, _)| pid);
-                caller_managed_relaunch_marker(&runtime, app_pid, &app_path, target_version)
-            })
+        previous_runtime.as_ref().map(|runtime| {
+            let app_pid = running_desktop_shell_process(&app_path).map_or(0, |(pid, _)| pid);
+            caller_managed_relaunch_marker(runtime, app_pid, &app_path, target_version)
+        })
     } else {
         None
     };
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     if desktop_was_shut_down {
         request_running_desktop_shutdown(&app_path).map_err(|error| {
-            restore_desktop_after_shutdown_failure(
-                &app_path,
-                error,
-                installed_desktop_app_is_running,
-                crate::commands::app::restart_desktop_app,
-            )
+            recover_desktop_after_failed_shutdown(&app_path, error, previous_runtime.as_ref())
         })?;
     }
     #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -1179,20 +1169,100 @@ fn finish_upgrade_steps(
     update_desktop()
 }
 
-/// A failed shutdown request may already have closed the shell. Recover the
-/// original installation rather than treating the timeout as a no-op.
-pub(crate) fn restore_desktop_after_shutdown_failure(
+/// Snapshot the actual running instance before initiating a shutdown. A stale
+/// runtime file is not evidence of a service that needs to be restarted.
+pub(crate) fn capture_desktop_runtime_for_recovery() -> Option<RuntimeInfo> {
+    read_runtime_info().filter(|runtime| {
+        crate::process::discover_bifrost_runtime(runtime.port)
+            .is_some_and(|observed| observed.pid == runtime.pid)
+    })
+}
+
+#[cfg(any(test, target_os = "macos", target_os = "windows"))]
+pub(super) fn recovery_runtime_matches(
+    expected: &RuntimeInfo,
+    observed: &RuntimeInfo,
+    recorded: &RuntimeInfo,
+) -> bool {
+    observed.pid == recorded.pid
+        && observed.port == expected.port
+        && recorded.port == expected.port
+        && recorded.start_mode == expected.start_mode
+        && expected
+            .system_proxy_enabled
+            .is_none_or(|enabled| recorded.system_proxy_enabled == Some(enabled))
+}
+
+/// A failed shutdown may already have closed the shell, or it may have
+/// stopped only its core. Never start a duplicate shell, but explicitly
+/// verify the original service after either outcome.
+#[cfg(any(test, target_os = "macos", target_os = "windows"))]
+pub(super) fn restore_desktop_after_shutdown_failure(
     app_path: &Path,
     original_error: BifrostError,
     is_running: impl FnOnce(&Path) -> bool,
     relaunch: impl FnOnce(&Path) -> Result<(), BifrostError>,
+    verify: impl FnOnce() -> Result<(), BifrostError>,
 ) -> BifrostError {
-    restore_desktop_after_failed_companion(
+    let error = restore_desktop_after_failed_companion(
         app_path,
         !is_running(app_path),
         original_error,
         relaunch,
-    )
+    );
+    match verify() {
+        Ok(()) => error,
+        Err(recovery_error) => BifrostError::Config(format!(
+            "{error}; prior desktop runtime recovery not verified: {recovery_error}"
+        )),
+    }
+}
+
+pub(crate) fn recover_desktop_after_failed_shutdown(
+    app_path: &Path,
+    error: BifrostError,
+    previous_runtime: Option<&RuntimeInfo>,
+) -> BifrostError {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        restore_desktop_after_shutdown_failure(
+            app_path,
+            error,
+            installed_desktop_app_is_running,
+            crate::commands::app::restart_desktop_app,
+            || {
+                let Some(expected) = previous_runtime else {
+                    return Err(BifrostError::Config(
+                        "no previously verified runtime snapshot".into(),
+                    ));
+                };
+                let deadline = Instant::now() + DESKTOP_UPGRADE_SHUTDOWN_TIMEOUT;
+                loop {
+                    if let (Some(observed), Some(recorded)) = (
+                        crate::process::discover_bifrost_runtime(expected.port),
+                        read_runtime_info(),
+                    ) {
+                        if recovery_runtime_matches(expected, &observed, &recorded) {
+                            eprintln!("{}", "✓ Previous Bifrost service is responding at its original port and ownership.".bright_green());
+                            return Ok(());
+                        }
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(BifrostError::Config(format!(
+                            "no matching responsive Bifrost runtime at original port {} (expected {:?} ownership)",
+                            expected.port, expected.start_mode
+                        )));
+                    }
+                    thread::sleep(Duration::from_millis(200));
+                }
+            },
+        )
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (app_path, previous_runtime);
+        error
+    }
 }
 
 pub(super) fn restore_desktop_after_failed_companion(
@@ -1213,7 +1283,7 @@ pub(super) fn restore_desktop_after_failed_companion(
         Ok(()) => {
             eprintln!(
                 "{}",
-                "✓ Previous Bifrost desktop shell relaunched.".bright_green()
+                "✓ Previous Bifrost desktop shell relaunch requested.".bright_green()
             );
             original_error
         }

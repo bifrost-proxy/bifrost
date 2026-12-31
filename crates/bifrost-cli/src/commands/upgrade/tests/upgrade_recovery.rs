@@ -992,6 +992,7 @@ fn partial_desktop_shutdown_failure_relaunches_only_missing_shell() {
             called.set(called.get() + 1);
             Ok(())
         },
+        || Ok(()),
     );
     assert_eq!(called.get(), 1);
     assert!(error.to_string().contains("external MCP still running"));
@@ -1000,14 +1001,40 @@ fn partial_desktop_shutdown_failure_relaunches_only_missing_shell() {
         BifrostError::Config("timeout".into()),
         |_| true,
         |_| panic!("must not duplicate a live shell"),
+        || Err(BifrostError::Config("core is gone".into())),
     );
     assert!(error.to_string().contains("timeout"));
+    assert!(error.to_string().contains("core is gone"));
+    assert!(error.to_string().contains("runtime recovery not verified"));
     let error = restore_desktop_after_shutdown_failure(
         &app,
         BifrostError::Config("timeout".into()),
         |_| false,
         |_| Err(BifrostError::Config("open failed".into())),
+        || Err(BifrostError::Config("core is gone".into())),
     );
     assert!(error.to_string().contains("timeout"));
     assert!(error.to_string().contains("open failed"));
+}
+
+#[test]
+fn runtime_recovery_requires_original_port_and_owner_not_just_shell_liveness() {
+    let expected = RuntimeInfo::new(100, 19876, None, None, RuntimeStartMode::Desktop)
+        .with_system_proxy(true, "");
+    let mut recorded = expected.clone();
+    recorded.pid = 101;
+    let mut observed = recorded.clone();
+    observed.start_mode = RuntimeStartMode::Unknown;
+    assert!(recovery_runtime_matches(&expected, &observed, &recorded));
+    recorded.port = 19877;
+    assert!(!recovery_runtime_matches(&expected, &observed, &recorded));
+    recorded.port = expected.port;
+    recorded.start_mode = RuntimeStartMode::Daemon;
+    assert!(!recovery_runtime_matches(&expected, &observed, &recorded));
+    recorded.start_mode = RuntimeStartMode::Desktop;
+    recorded.system_proxy_enabled = Some(false);
+    assert!(!recovery_runtime_matches(&expected, &observed, &recorded));
+    recorded.system_proxy_enabled = Some(true);
+    observed.pid = 102;
+    assert!(!recovery_runtime_matches(&expected, &observed, &recorded));
 }

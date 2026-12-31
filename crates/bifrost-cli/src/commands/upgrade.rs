@@ -16,10 +16,10 @@ mod tuning;
 pub(crate) use desktop_companion::DESKTOP_UPGRADE_SHUTDOWN_ARG;
 use desktop_companion::*;
 pub(crate) use desktop_companion::{
-    cleanup_relaunch_marker_if_unchanged, desktop_app_is_running,
-    ensure_desktop_bundle_replaceable, restore_desktop_after_failed_app_upgrade,
-    restore_desktop_after_shutdown_failure, shutdown_running_desktop_for_app_upgrade,
-    write_relaunch_marker_for_running_desktop,
+    capture_desktop_runtime_for_recovery, cleanup_relaunch_marker_if_unchanged,
+    desktop_app_is_running, ensure_desktop_bundle_replaceable,
+    recover_desktop_after_failed_shutdown, restore_desktop_after_failed_app_upgrade,
+    shutdown_running_desktop_for_app_upgrade, write_relaunch_marker_for_running_desktop,
 };
 use install_method::*;
 use integrity::{verify_release_archive_checksum, ReleaseChecksums};
