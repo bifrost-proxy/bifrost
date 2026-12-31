@@ -1101,3 +1101,90 @@ async fn strict_system_pump_reflects_only_the_selected_family() {
         r=timeout(Duration::from_secs(5),scenario)=>r.unwrap()
     }
 }
+
+#[tokio::test]
+async fn socks_fast_open_sends_one_metered_prefix_before_hysteria_confirmation() {
+    let (server, cert) = quic_dns::listener(Ipv4Addr::LOCALHOST.into(), true);
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = proxy.local_addr().unwrap();
+    let cfg = json!({
+        "inbounds":[{"type":"mixed","listen":"127.0.0.1","listen_port":addr.port(),
+                     "bifrost_hysteria2_fast_open":true}],
+        "outbounds":[{"type":"hysteria2","tag":"gw","server":"127.0.0.1",
+                      "server_port":server.local_addr().unwrap().port(),"password":"fixture",
+                      "tls":{"enabled":true,"server_name":"resolver.test","certificate":cert}}],
+        "route":{"final":"gw"}
+    });
+    let gateway = tokio::spawn(async move {
+        let conn = server.accept().await.unwrap().await.unwrap();
+        let mut driver = h3::server::Connection::<_, hyper::body::Bytes>::new(
+            h3_quinn::Connection::new(conn.clone()),
+        )
+        .await
+        .unwrap();
+        let (_, mut auth) = driver
+            .accept()
+            .await
+            .unwrap()
+            .unwrap()
+            .resolve_request()
+            .await
+            .unwrap();
+        auth.send_response(hyper::Response::builder().status(233).body(()).unwrap())
+            .await
+            .unwrap();
+        auth.finish().await.unwrap();
+        let (mut tx, mut rx) = conn.accept_bi().await.unwrap();
+        // Withhold TCPResponse until the first application bytes arrive.
+        let expected = b"\x44\x01\x0d127.0.0.1:443\0ping";
+        let mut buf = [0; 21];
+        rx.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, expected);
+        tx.write_all(b"\0\0\0pong").await.unwrap();
+        let mut next = [0; 4];
+        rx.read_exact(&mut next).await.unwrap();
+        assert_eq!(&next, b"next");
+        (server, conn, driver)
+    });
+    let mut p = profile::parse(cfg.to_string().as_bytes()).unwrap();
+    let exit = Arc::new(
+        Exit::open(
+            &mut p,
+            routes::Split::new(false, vec![]).unwrap(),
+            "profile",
+        )
+        .await
+        .unwrap(),
+    );
+    let task = tokio::spawn(local::run(
+        vec![(p.plan.listeners[0].clone(), proxy)],
+        exit.clone(),
+    ));
+    timeout(Duration::from_secs(5), async {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(&[5, 1, 0]).await.unwrap();
+        let mut greeting = [0; 2];
+        s.read_exact(&mut greeting).await.unwrap();
+        assert_eq!(greeting, [5, 0]);
+        s.write_all(b"\x05\x01\0\x01\x7f\0\0\x01\x01\xbbping")
+            .await
+            .unwrap();
+        let mut reply = [0; 14];
+        s.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply[..2], &[5, 0]);
+        assert_eq!(&reply[10..], b"pong");
+        s.write_all(b"next").await.unwrap();
+        let _peer = gateway.await.unwrap();
+        let counts = exit
+            .plane
+            .protocols
+            .snapshot()
+            .into_iter()
+            .find(|p| p.protocol == "hysteria2")
+            .unwrap();
+        assert_eq!((counts.tx_bytes, counts.rx_bytes), (8, 4));
+    })
+    .await
+    .unwrap();
+    task.abort();
+}

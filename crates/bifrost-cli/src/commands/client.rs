@@ -778,6 +778,7 @@ pub fn authenticated_request(agent: &ureq::Agent, method: &str, url: &str) -> ur
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::run_with_large_stack;
 
     fn target(name: &str, base_url: &str) -> ClientTarget {
         ClientTarget {
@@ -787,15 +788,6 @@ mod tests {
             username: default_admin_username(),
             allow_insecure_http: base_url.starts_with("http://"),
         }
-    }
-
-    fn run_with_large_stack(test: fn()) {
-        std::thread::Builder::new()
-            .stack_size(8 * 1024 * 1024)
-            .spawn(test)
-            .unwrap()
-            .join()
-            .unwrap();
     }
 
     #[test]

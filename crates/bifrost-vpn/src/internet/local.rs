@@ -29,6 +29,8 @@ pub(crate) struct Listener {
     pub(crate) tag: Option<String>,
     #[serde(default)]
     users: Vec<User>,
+    #[serde(default)]
+    bifrost_hysteria2_fast_open: bool,
 }
 #[derive(Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
@@ -83,6 +85,11 @@ pub(crate) fn parse(v: &Value) -> io::Result<(Vec<Listener>, Value)> {
             || l.tag.as_deref() == Some("")
         {
             return Err(invalid("Invalid proxy user or tag"));
+        }
+        if l.bifrost_hysteria2_fast_open && matches!(l.kind, Kind::Http) {
+            return Err(invalid(
+                "Hysteria2 fast open requires a SOCKS or mixed listener",
+            ));
         }
         if local.len() >= 16
             || !l.listen.is_loopback()
@@ -293,8 +300,9 @@ impl Destination {
         &self,
         ctx: &Inbound,
         src: SocketAddr,
-        protocol: &str,
+        socks: Option<&mut socks::Handshake<'_>>,
     ) -> io::Result<Upstream> {
+        let protocol = if socks.is_some() { "" } else { "http" };
         let (dst, route, meter) = self.route(ctx, src, "tcp", protocol).await?;
         ctx.exit.plane.tcp_admitted.fetch_add(1, Relaxed);
         let proto = route_protocol(&ctx.exit, &route);
@@ -322,8 +330,35 @@ impl Destination {
             } else {
                 dst.ip().to_string()
             };
-            match ctx.exit.open_tcp(&route, dst, &host).await {
-                Ok(stream) => stream,
+            let prefix = match socks {
+                Some(handshake)
+                    if ctx.listener.bifrost_hysteria2_fast_open
+                        && route.path.len() == 1
+                        && proto == "hysteria2" =>
+                {
+                    // Route selection and gateway authentication must precede local success.
+                    let paths = &ctx.exit.plan.paths;
+                    let ready = async { paths.client(&route).await?.ready().await };
+                    ready.await.inspect_err(|err| {
+                        paths.record_connect_failure(&route, err.kind() == io::ErrorKind::TimedOut);
+                        ctx.exit.plane.protocols.record_error(proto);
+                        ctx.exit.plane.relay_errors.fetch_add(1, Relaxed);
+                    })?;
+                    handshake.prefix().await?
+                }
+                _ => Vec::new(),
+            };
+            let mut pending = prefix.as_slice();
+            match ctx
+                .exit
+                .open_tcp_with_prefix(&route, dst, &host, &mut pending)
+                .await
+            {
+                Ok(mut stream) => {
+                    meter.count(prefix.len() - pending.len(), 0);
+                    meter.stream(&mut stream).write_all(pending).await?;
+                    stream
+                }
                 Err(err) => {
                     ctx.exit.plane.relay_errors.fetch_add(1, Relaxed);
                     return Err(err);

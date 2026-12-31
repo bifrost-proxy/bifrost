@@ -64,16 +64,56 @@ async fn greet(s: &mut TcpStream, listener: &Listener) -> io::Result<(u8, Destin
     }
     Ok((h[1], destination(s).await?))
 }
+pub(super) struct Handshake<'a> {
+    stream: &'a mut TcpStream,
+    replied: bool,
+}
+
+impl Handshake<'_> {
+    // A cancelled or partial reply is terminal too. Never put a second SOCKS
+    // response into what the application now considers its payload stream.
+    async fn respond(&mut self, code: u8) -> io::Result<()> {
+        if !self.replied {
+            self.replied = true;
+            let local = self.stream.local_addr()?;
+            reply(self.stream, code, local).await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn prefix(&mut self) -> io::Result<Vec<u8>> {
+        self.respond(0).await?;
+        read_prefix(self.stream).await
+    }
+}
+
+async fn read_prefix(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> io::Result<Vec<u8>> {
+    // Bound both speculative data and the wait for server-first protocols.
+    let mut data = Vec::with_capacity(16 * 1024);
+    if let Ok(result) = timeout(Duration::from_millis(2), stream.read_buf(&mut data)).await {
+        result?;
+    }
+    Ok(data)
+}
+
 pub(super) async fn serve(mut s: TcpStream, src: SocketAddr, ctx: Arc<Inbound>) -> io::Result<()> {
     let (cmd, d) = timeout(Duration::from_secs(10), greet(&mut s, &ctx.listener)).await??;
     let local = s.local_addr()?;
     match cmd {
         1 => {
-            let Ok(Ok(up)) = timeout(Duration::from_secs(15), d.connect(&ctx, src, "")).await
-            else {
-                return reply(&mut s, 4, local).await;
+            let mut handshake = Handshake {
+                stream: &mut s,
+                replied: false,
             };
-            reply(&mut s, 0, local).await?;
+            let Ok(Ok(up)) = timeout(
+                Duration::from_secs(15),
+                d.connect(&ctx, src, Some(&mut handshake)),
+            )
+            .await
+            else {
+                return handshake.respond(4).await;
+            };
+            handshake.respond(0).await?;
             up.forward(s).await
         }
         3 => {
@@ -192,5 +232,46 @@ pub(super) async fn relay(
             Some(b)=rx.recv()=>{meter.count(b.len(),0);let _=send.try_send(b);}
             Some(b)=replies.recv()=>{meter.count(0,b.len());let _=tx.try_send((head.clone(),b));}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn fast_open_bounds_prefix_and_leaves_remaining_bytes_in_order() {
+        let (mut src, mut dst) = tokio::io::duplex(32768);
+        let data: Vec<_> = (0..32768).map(|i| (i % 251) as u8).collect();
+        src.write_all(&data).await.unwrap();
+        drop(src);
+        let mut received = read_prefix(&mut dst).await.unwrap();
+        assert_eq!(received.len(), 16384);
+        dst.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received, data);
+    }
+
+    #[tokio::test]
+    async fn fast_open_allows_server_first_and_never_replies_twice() {
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(server.local_addr().unwrap())
+            .await
+            .unwrap();
+        let mut stream = server.accept().await.unwrap().0;
+        let mut handshake = Handshake {
+            stream: &mut stream,
+            replied: false,
+        };
+        assert!(timeout(Duration::from_secs(1), handshake.prefix())
+            .await
+            .unwrap()
+            .unwrap()
+            .is_empty());
+        handshake.respond(4).await.unwrap();
+        drop(stream);
+        let mut data = Vec::new();
+        client.read_to_end(&mut data).await.unwrap();
+        assert_eq!(data.len(), 10);
+        assert_eq!(&data[..4], &[5, 0, 0, 1]);
     }
 }
