@@ -127,6 +127,14 @@ pub struct TransportSnapshot {
     pub tx_data_blocked_frames: u64,
     /// Flow-control blocked frames received from peer (`DATA_BLOCKED` + `STREAM_DATA_BLOCKED`).
     pub rx_data_blocked_frames: u64,
+    /// Local DATA_BLOCKED frames, a subset of tx_data_blocked_frames.
+    pub tx_connection_data_blocked_frames: u64,
+    /// Peer DATA_BLOCKED frames, a subset of rx_data_blocked_frames.
+    pub rx_connection_data_blocked_frames: u64,
+    /// Local STREAM_DATA_BLOCKED frames, a subset of tx_data_blocked_frames.
+    pub tx_stream_data_blocked_frames: u64,
+    /// Peer STREAM_DATA_BLOCKED frames, a subset of rx_data_blocked_frames.
+    pub rx_stream_data_blocked_frames: u64,
     /// Bytes currently in flight (optional; Quinn 0.11 does not expose directly).
     pub bytes_in_flight: Option<u64>,
     /// Flow-control blocked time in milliseconds (optional; unavailable in Quinn 0.11).
@@ -227,6 +235,14 @@ pub struct QuicMetricSample {
     pub tx_data_blocked_frames: u64,
     /// Flow-control `DATA_BLOCKED` + `STREAM_DATA_BLOCKED` frames received from peer.
     pub rx_data_blocked_frames: u64,
+    /// Local DATA_BLOCKED frames, a subset of tx_data_blocked_frames.
+    pub tx_connection_data_blocked_frames: u64,
+    /// Peer DATA_BLOCKED frames, a subset of rx_data_blocked_frames.
+    pub rx_connection_data_blocked_frames: u64,
+    /// Local STREAM_DATA_BLOCKED frames, a subset of tx_data_blocked_frames.
+    pub tx_stream_data_blocked_frames: u64,
+    /// Peer STREAM_DATA_BLOCKED frames, a subset of rx_data_blocked_frames.
+    pub rx_stream_data_blocked_frames: u64,
     /// Direction-aware counters and windowed rates.
     pub direction: DirectionMetrics,
 }
@@ -568,6 +584,10 @@ impl ConnectionRecord {
             datagram_drops: self.datagram_drops.load(Ordering::Relaxed),
             tx_data_blocked_frames: snapshot.tx_data_blocked_frames,
             rx_data_blocked_frames: snapshot.rx_data_blocked_frames,
+            tx_connection_data_blocked_frames: snapshot.tx_connection_data_blocked_frames,
+            rx_connection_data_blocked_frames: snapshot.rx_connection_data_blocked_frames,
+            tx_stream_data_blocked_frames: snapshot.tx_stream_data_blocked_frames,
+            rx_stream_data_blocked_frames: snapshot.rx_stream_data_blocked_frames,
             direction: DirectionMetrics {
                 local_rx_payload_bytes: local_rx_payload,
                 local_tx_payload_bytes: local_tx_payload,

@@ -111,9 +111,19 @@ fn observe(old: ConnectionStats, now: ConnectionStats, elapsed: Duration) -> Opt
     let retained = if repair {
         // A retransmission also consumes a flight. Include that cost, but
         // never let wire rate alone inflate a small or stalled connection.
-        let useful = bdp.saturating_mul(6);
+        // A fresh STREAM_DATA_BLOCKED means the sender reached a peer
+        // stream limit. Leave extra room for repairs on busy paths only.
+        // Do not size a connection from cumulative counts or DATA_BLOCKED.
+        let flights = if bdp >= FLOOR / 2
+            && now.frame_tx.stream_data_blocked > old.frame_tx.stream_data_blocked
+        {
+            10
+        } else {
+            6
+        };
+        let useful = bdp.saturating_mul(flights);
         let wire = (rate as f64 * rtt.as_secs_f64()) as u64;
-        wire.saturating_mul(6)
+        wire.saturating_mul(flights)
             .min(useful.saturating_add(useful.saturating_sub(FLOOR)))
     } else {
         bdp.saturating_add(bdp / 4)
@@ -141,6 +151,7 @@ struct Policy {
     decision: AdaptiveWindow,
     bad: u8,
     good: u8,
+    probe_limit: u64,
     cooldown: u8,
     hint: Option<u64>,
     previous_loss_window: Option<u64>,
@@ -158,6 +169,7 @@ impl Policy {
             recent_repair: 0,
             bad: 0,
             good: 0,
+            probe_limit: 0,
             cooldown: 0,
             decision: AdaptiveWindow {
                 reason: "baseline",
@@ -236,10 +248,14 @@ impl Policy {
                 return Some(Some(current));
             }
         }
-        // After a loss burst the stream buffer can remain at its floor even
-        // as the path recovers. Moderate background loss still counts as
-        // pressure. Require room for the entire next step before probing.
-        let next = (current + current / 2).min(ceiling);
+        // A full 50% step can strand a stream just below its measured
+        // repair budget. Only stable loss samples can justify a partial
+        // step. Ignore marginal changes to avoid tracking sample noise.
+        let full = (current + current / 2).min(ceiling);
+        let next = match load.repair_window {
+            Some(_) if load.headroom >= current + current / 8 => full.min(load.headroom),
+            _ => full,
+        };
         let probe = load.can_probe && next > current && load.headroom >= next;
         if self.cooldown > 0 {
             self.cooldown -= 1;
@@ -267,9 +283,20 @@ impl Policy {
         } else {
             self.previous_loss_window = None;
             self.bad = 0;
+            if next == current {
+                self.good = 0;
+                return None;
+            }
+            // A single larger sample must not promote a partial probe
+            // into a full step, even when the active share also changes.
+            self.probe_limit = if self.good == 0 {
+                next
+            } else {
+                self.probe_limit.min(next)
+            };
             self.good = self.good.saturating_add(1);
             if self.good >= 3 {
-                self.change("recovery", next, load.rate);
+                self.change("recovery", self.probe_limit, load.rate);
             }
         }
         None
@@ -347,6 +374,65 @@ mod tests {
     }
 
     #[test]
+    fn stable_repair_can_reopen_a_partial_step_but_never_exceeds_measured_room() {
+        let mut p = Policy::new(MAX, None);
+        p.change("pressure", 2_800_000, 0);
+        let mut load = busy(12_000_000, true).unwrap();
+        load.loss_window = Some(3_600_000);
+        load.repair_window = Some(3_600_000);
+        load.headroom = 3_600_000;
+        load.can_probe = true;
+        p.step(Some(load), 1); // evaluate the prior cut
+        for _ in 0..2 {
+            p.step(Some(load), 1);
+            assert_eq!(p.decision.window_bytes, 2_800_000);
+        }
+        p.step(Some(load), 1);
+        assert_eq!(p.decision.reason, "recovery");
+        assert_eq!(p.decision.window_bytes, 3_600_000);
+        for _ in 0..5 {
+            p.step(Some(load), 1);
+        }
+        assert_eq!(p.decision.window_bytes, 3_600_000);
+    }
+
+    #[test]
+    fn repair_probe_requires_sustained_room_and_respects_concurrency() {
+        let mut p = Policy::new(MAX, None);
+        p.change("pressure", 4_000_000, 0);
+        let mut load = busy(12_000_000, true).unwrap();
+        load.can_probe = true;
+        load.headroom = 4_100_000;
+        load.repair_window = Some(load.headroom);
+        // Minor fluctuations do not grow a sender.
+        for _ in 0..4 {
+            p.step(Some(load), 1);
+        }
+        assert_eq!(p.decision.window_bytes, 4_000_000);
+        load.headroom = 5_000_000;
+        load.repair_window = Some(load.headroom);
+        p.step(Some(load), 1);
+        // One busy sample breaks the three-sample streak.
+        p.step(busy(12_000_000, true), 1);
+        p.step(Some(load), 1);
+        p.step(Some(load), 1);
+        assert_eq!(p.decision.window_bytes, 4_000_000);
+        load.headroom = 8_000_000;
+        load.repair_window = Some(load.headroom);
+        p.step(Some(load), 1);
+        assert_eq!(p.decision.window_bytes, 5_000_000);
+        p.step(Some(load), 64);
+        assert_eq!(p.decision.window_bytes, BUDGET / 64);
+        for _ in 0..4 {
+            p.step(busy(12_000_000, false), 64);
+        }
+        for _ in 0..3 {
+            p.step(Some(load), 1);
+        }
+        assert_eq!(p.decision.window_bytes, 3 * (BUDGET / 64) / 2);
+    }
+
+    #[test]
     fn load_rejects_idle_datagrams_and_uses_interval_loss_and_delay() {
         let mut old = ConnectionStats::default();
         old.path.lost_packets = 20;
@@ -403,6 +489,35 @@ mod tests {
             policy.step(Some(queued), 1);
         }
         assert_eq!(policy.decision.window_bytes, 1_200_000);
+    }
+
+    #[test]
+    fn extra_repair_requires_fresh_stream_pressure_and_useful_delivery() {
+        let mut old = ConnectionStats::default();
+        old.frame_tx.stream_data_blocked = 7;
+        let mut now = old;
+        now.frame_tx.data_blocked = 1;
+        now.frame_tx.stream = 8000;
+        now.path.sent_packets = 8000;
+        now.path.lost_packets = 2000;
+        now.udp_tx.bytes = 8_000_000;
+        now.path.lost_bytes = 2_000_000;
+        now.path.min_rtt = Duration::from_millis(50);
+        now.path.rtt = now.path.min_rtt;
+        let budget = |stats| observe(old, stats, SAMPLE).unwrap().repair_window;
+        assert_eq!(budget(now), Some(4_800_000));
+        now.frame_tx.stream_data_blocked += 1;
+        assert_eq!(budget(now), Some(8_000_000));
+        now.path.rtt = Duration::from_millis(80);
+        assert_eq!(budget(now), None);
+        assert_eq!(
+            observe(old, now, SAMPLE).unwrap().loss_window,
+            Some(1_200_000)
+        );
+        now.path.rtt = now.path.min_rtt;
+        now.udp_tx.bytes /= 4;
+        now.path.lost_bytes /= 4;
+        assert_eq!(budget(now), Some(1_200_000));
     }
 
     #[test]
