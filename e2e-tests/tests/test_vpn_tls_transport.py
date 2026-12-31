@@ -48,6 +48,27 @@ def round_trip(port):
             assert udp.recvfrom(1024) == (prefix + data, (HOST, relay))
 
 
+def fast_open(port):
+    # Read a greeting before writing anything. No application bytes
+    # may be required to make the proxy send CONNECT.
+    with socket.socket() as target, socket.create_connection((HOST, port), 10) as client:
+        target.bind((HOST, 0))
+        target.listen()
+        target.settimeout(5)
+        socks(client, 1, target.getsockname()[1])
+        with target.accept()[0] as peer:
+            peer.sendall(b"banner")
+            assert read(client, 6) == b"banner"
+    # A bound, non-listening socket reserves a refused destination.
+    with socket.socket() as closed, socket.create_connection((HOST, port), 10) as client:
+        closed.bind((HOST, 0))
+        socks(client, 1, closed.getsockname()[1])
+        try:
+            assert client.recv(10) == b"", "second SOCKS reply after early success"
+        except ConnectionResetError:
+            pass
+
+
 def test_transports():
     sing = str(Path(os.environ["SING_BOX_BIN"]).resolve())
     with tempfile.TemporaryDirectory() as temp:
@@ -81,6 +102,14 @@ def test_transports():
                 with session(directory, config):
                     round_trip(port)
                 print("PASS", name, "TCP, UDP, rotating pins", flush=True)
+                if name == "hysteria2":
+                    early = directory / "fast"
+                    early.mkdir()
+                    listener = dict(config["inbounds"][0], bifrost_hysteria2_fast_open=True)
+                    with session(early, dict(config, inbounds=[listener])):
+                        round_trip(port)
+                        fast_open(port)
+                    print("PASS", name, "fast open, banner, refused target", flush=True)
                 failures = [("wrong-key", dict(tls=dict(gateway["tls"], certificate_public_key_sha256=[invalid])))]
                 if name == "trojan-ws":
                     failures.append(("wrong-path", dict(transport=dict(type="ws", path="/wrong"))))

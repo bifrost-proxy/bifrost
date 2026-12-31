@@ -149,6 +149,11 @@ impl Client {
     }
     fn quic(&self) -> quic::QuicUpstreamSpec {
         let mut tuning = bifrost_storage::QuicTuning::default();
+        // Allow several flights while a gap at the front of a download
+        // is repaired. The connection-wide receive budget stays unchanged.
+        if matches!(self.transport, Transport::Hysteria2) && self.parent.is_none() {
+            tuning.stream_receive_window_bytes = 6 * 1024 * 1024;
+        }
         let (protocol, uuid, reliable) = match self.transport {
             Transport::Tuic {
                 uuid,
@@ -503,6 +508,15 @@ mod tests {
             ),
             false,
         );
+        let defaults = bifrost_storage::QuicTuning::default();
+        assert_eq!(
+            early.quic().tuning.stream_receive_window_bytes,
+            defaults.stream_receive_window_bytes
+        );
+        let tuning = hy.quic().tuning;
+        assert_eq!(tuning.stream_receive_window_bytes, 6 * 1024 * 1024);
+        assert_eq!(tuning.receive_window_bytes, defaults.receive_window_bytes);
+        tuning.validate().unwrap();
         let options = hy.quic().options;
         assert!(matches!(options, quic::Options::Hysteria(_)));
         let endpoint = crate::proxy::encrypted::tunnels::quic::socket::bind_upstream(

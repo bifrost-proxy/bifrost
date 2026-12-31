@@ -99,29 +99,33 @@ fn observe(old: ConnectionStats, now: ConnectionStats, elapsed: Duration) -> Opt
     let delay =
         !min.is_zero() && rtt.saturating_sub(min) > (min / 2).max(Duration::from_millis(20));
     let bdp = (net_rate as f64 * rtt.as_secs_f64()) as u64;
-    // Require at least four RTTs of data. Avoid trusting an inflated
-    // native cwnd while sustained loss indicates a saturated path.
-    // With stable delay, moderate random loss can otherwise lock the
-    // stream buffer at a low early sample even after cwnd has recovered.
-    // Bypass normal headroom only for queue growth or severe loss.
+    let measured = !rtt.is_zero() && rtt <= elapsed / 4 && net_rate > 0;
     let severe = lost.saturating_mul(4) >= packets && lost_bytes.saturating_mul(4) >= bytes;
-    let loss_window = ((delay || severe)
-        && !rtt.is_zero()
-        && rtt <= elapsed / 4
-        && lost.saturating_mul(10) >= packets
-        && lost_bytes.saturating_mul(10) >= bytes
-        && net_rate > 0)
-        .then(|| bdp.saturating_add(bdp / 4).max(FLOOR));
+    let high_loss = lost.saturating_mul(10) >= packets && lost_bytes.saturating_mul(10) >= bytes;
+    // Quinn retains selectively ACKed stream bytes behind a missing prefix.
+    // With stable RTT a retransmission can itself be lost several times.
+    // Budget for those flights without increasing Quinn's congestion window.
+    let stable = measured && !min.is_zero() && rtt.saturating_sub(min) <= min / 5;
+    let repair = stable && high_loss;
+    let retained = if repair {
+        bdp.saturating_mul(6)
+    } else {
+        bdp.saturating_add(bdp / 4)
+    };
+    let loss_window = (measured && high_loss && (delay || severe)).then_some(retained.max(FLOOR));
+    let headroom = if repair && severe {
+        // A stale, inflated cwnd alone must never allow a severe-loss probe.
+        retained
+    } else {
+        bdp.saturating_mul(3).max(now.path.cwnd.saturating_mul(2))
+    };
     Some(Load {
         rate,
         net_rate,
         loss_window,
-        can_probe: !delay && !severe && !min.is_zero() && rtt <= elapsed / 4 && net_rate > 0,
+        can_probe: measured && !min.is_zero() && !delay && (!severe || repair),
         pressured: delay || lost.saturating_mul(50) >= packets,
-        headroom: bdp
-            .saturating_mul(3)
-            .max(now.path.cwnd.saturating_mul(2))
-            .max(FLOOR),
+        headroom: headroom.max(FLOOR),
     })
 }
 
@@ -339,6 +343,38 @@ mod tests {
         now.path.rtt *= 2;
         assert!(observe(old, now, SAMPLE).unwrap().pressured);
         assert!(observe(old, now, SAMPLE * 5).is_none());
+    }
+
+    #[test]
+    fn stable_loss_budgets_for_repairs_but_still_backs_off_on_queue_growth() {
+        let old = ConnectionStats::default();
+        let mut now = old;
+        now.frame_tx.stream = 8000;
+        now.path.sent_packets = 8000;
+        now.path.lost_packets = 2000;
+        now.udp_tx.bytes = 8_000_000;
+        now.path.lost_bytes = 2_000_000;
+        now.path.min_rtt = Duration::from_millis(50);
+        now.path.rtt = now.path.min_rtt;
+        now.path.cwnd = MAX;
+        let load = observe(old, now, SAMPLE).unwrap();
+        assert_eq!(load.loss_window, Some(3_600_000));
+        assert_eq!(load.headroom, 3_600_000);
+        assert!(load.can_probe);
+        let mut policy = Policy::new(MAX, None);
+        policy.change("pressure", 2_000_000, 0);
+        for _ in 0..4 {
+            policy.step(Some(load), 1);
+        }
+        assert_eq!(policy.decision.window_bytes, 3_000_000);
+        now.path.rtt = Duration::from_millis(80);
+        let queued = observe(old, now, SAMPLE).unwrap();
+        assert!(!queued.can_probe);
+        assert_eq!(queued.loss_window, Some(1_200_000));
+        for _ in 0..2 {
+            policy.step(Some(queued), 1);
+        }
+        assert_eq!(policy.decision.window_bytes, 1_200_000);
     }
 
     #[test]

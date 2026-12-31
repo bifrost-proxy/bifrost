@@ -6,7 +6,7 @@ use hyper::{
 use quinn::{crypto::rustls::QuicServerConfig, Endpoint};
 use tokio_rustls::rustls;
 
-fn listener(ip: IpAddr, h3: bool) -> (Endpoint, String) {
+pub(super) fn listener(ip: IpAddr, h3: bool) -> (Endpoint, String) {
     let cert = rcgen::generate_simple_self_signed(vec!["resolver.test".into()]).unwrap();
     let pem = cert.cert.pem();
     let mut cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
