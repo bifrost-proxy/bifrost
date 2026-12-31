@@ -2,7 +2,7 @@
 
 use std::{process::Stdio, time::Duration};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::Command,
     time::timeout,
 };
@@ -107,18 +107,37 @@ async fn app_upgrade_refuses_live_nested_mcp_before_shutdown() {
     let ordinary_child = bundle.join("Contents/Resources/resources/bin/owned-fixture");
     std::fs::create_dir_all(shell_bin.parent().unwrap()).unwrap();
     std::fs::create_dir_all(bundled_cli.parent().unwrap()).unwrap();
-    // A native executable at the exact Desktop shell path forms a genuine
-    // parent process without opening any installed application. The explicit
-    // wait prevents the shell optimizing its final command into exec().
-    std::fs::copy("/bin/sh", &shell_bin).unwrap();
+    // Build our own native fixture at both executable paths. Copying Apple's
+    // signed /bin/sh or /bin/sleep into a renamed bundle is not portable under
+    // macOS executable trust policy.
+    let fixture_source = temp.path().join("fixture.rs");
+    std::fs::write(
+        &fixture_source,
+        include_str!("fixtures/macos_upgrade_bundle_fixture.rs"),
+    )
+    .unwrap();
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    for executable in [&shell_bin, &ordinary_child] {
+        let output = std::process::Command::new(&rustc)
+            .args(["--edition=2021", "-C", "debuginfo=0"])
+            .arg(&fixture_source)
+            .arg("-o")
+            .arg(executable)
+            .output()
+            .expect("compile isolated native fixture");
+        assert!(
+            output.status.success(),
+            "native fixture build failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
     std::fs::copy(env!("CARGO_BIN_EXE_bifrost"), &bundled_cli).unwrap();
-    std::fs::copy("/bin/sleep", &ordinary_child).unwrap();
     let data_dir = temp.path().join("data");
     let pid_file = temp.path().join("nested-mcp.pid");
     let old_memento = bundle.join("Contents/test-marker");
     std::fs::write(&old_memento, "old bundle").unwrap();
     let mut shell = Command::new(&shell_bin)
-        .args(["-c", r#"exec 3<&0; "$3" 120 & ordinary=$!; "$1" mcp --mode repl <&3 & child=$!; printf '%s %s\n' "$child" "$ordinary" > "$2"; wait "$child"; status=$?; kill "$ordinary" 2>/dev/null || :; wait "$ordinary" 2>/dev/null || :; exit "$status""#, "bifrost-fixture"])
+        .arg("parent")
         .arg(&bundled_cli)
         .arg(&pid_file)
         .arg(&ordinary_child)
@@ -127,14 +146,30 @@ async fn app_upgrade_refuses_live_nested_mcp_before_shutdown() {
         .env("BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
-        .spawn().unwrap();
+        .spawn()
+        .unwrap();
 
     let shell_pid = shell.id().unwrap();
     let mut writer = shell.stdin.take().unwrap();
     let mut reader = BufReader::new(shell.stdout.take().unwrap());
-    let (mcp_pid, ordinary_pid) = timeout(Duration::from_secs(20), async {
+    let mut stderr = shell.stderr.take().unwrap();
+    let mut diagnostics = tokio::spawn(async move {
+        let mut bytes = Vec::new();
+        let _ = stderr.read_to_end(&mut bytes).await;
+        String::from_utf8_lossy(&bytes).into_owned()
+    });
+    let pids = timeout(Duration::from_secs(20), async {
         loop {
+            if let Some(status) = shell.try_wait().unwrap() {
+                let detail = timeout(Duration::from_secs(2), &mut diagnostics)
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default();
+                panic!("nested fixture exited before PID publication: {status}; {detail}");
+            }
             if let Ok(pids) = std::fs::read_to_string(&pid_file) {
                 let pids: Vec<_> = pids
                     .split_whitespace()
@@ -147,8 +182,19 @@ async fn app_upgrade_refuses_live_nested_mcp_before_shutdown() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
-    .await
-    .unwrap();
+    .await;
+    let (mcp_pid, ordinary_pid) = match pids {
+        Ok(pids) => pids,
+        Err(_) => {
+            let _ = shell.kill().await;
+            let detail = timeout(Duration::from_secs(2), &mut diagnostics)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
+            panic!("nested fixture did not publish PIDs: {detail}");
+        }
+    };
 
     writer
         .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n")
@@ -198,7 +244,7 @@ async fn app_upgrade_refuses_live_nested_mcp_before_shutdown() {
         .cmd()
         .iter()
         .skip(1)
-        .any(|arg| arg == "120"));
+        .any(|arg| arg == "ordinary"));
 
     let output = timeout(
         Duration::from_secs(30),
@@ -254,9 +300,14 @@ async fn app_upgrade_refuses_live_nested_mcp_before_shutdown() {
     // Closing the fixture's pipe lets MCP exit normally; the shell then
     // reaps it. kill_on_drop is only a fallback for a failing test.
     drop(writer);
-    assert!(timeout(Duration::from_secs(20), shell.wait())
+    let status = timeout(Duration::from_secs(20), shell.wait())
         .await
         .unwrap()
-        .unwrap()
-        .success());
+        .unwrap();
+    let detail = timeout(Duration::from_secs(2), diagnostics)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+    assert!(status.success(), "nested fixture exit: {status}; {detail}");
 }
