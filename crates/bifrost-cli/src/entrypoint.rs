@@ -12,13 +12,14 @@ use std::path::Path;
 use crate::cli::{self, CaptureCommands, Cli, Commands, ImportArgs, SyncCommands, TrafficCommands};
 use crate::commands::{
     self, check_and_print_update_notice, handle_account_command, handle_admin_command,
-    handle_app_command, handle_ca_command, handle_cli_proxy_command, handle_config_command,
-    handle_export_command, handle_group_command, handle_import_command,
+    handle_app_command, handle_ca_command_with_port, handle_cli_proxy_command,
+    handle_config_command, handle_export_command, handle_group_command, handle_import_command,
     handle_install_skill_with_options, handle_metrics_command, handle_port_command,
-    handle_rule_command, handle_script_command, handle_sync_command, handle_system_proxy_command,
-    handle_upgrade, handle_value_command, handle_whitelist_command, remote, run_restart,
-    run_search, run_start, run_status, run_status_tui, run_stop_on_port, run_traffic_auth_status,
-    run_traffic_clear, run_traffic_export, run_traffic_get, run_traffic_list, run_traffic_replay,
+    handle_rule_command, handle_rule_command_with_port, handle_script_command_with_port,
+    handle_sync_command, handle_system_proxy_command, handle_upgrade, handle_value_command,
+    handle_whitelist_command, remote, run_restart, run_search, run_start, run_status,
+    run_status_tui, run_stop_on_port, run_traffic_auth_status, run_traffic_clear,
+    run_traffic_export, run_traffic_get, run_traffic_list, run_traffic_replay,
     spawn_update_check_notice, OutputFormat, RestartOptions, SearchOptions,
     TrafficAuthStatusOptions, TrafficExportOptions, TrafficGetOptions, TrafficListOptions,
     TrafficReplayOptions,
@@ -26,6 +27,13 @@ use crate::commands::{
 use crate::process::read_runtime_port;
 
 const DEFAULT_PORT: u16 = 9900;
+
+fn activate_cli_device_or_exit(dev: &str) {
+    if let Err(err) = commands::client::activate_device_target(dev) {
+        eprintln!("Error: {err}");
+        std::process::exit(1);
+    }
+}
 
 fn get_effective_port(cli_port: u16) -> u16 {
     // Client child commands address the selected remote origin through the
@@ -122,10 +130,14 @@ fn resolve_top_level_automation_relay_url(
 fn dispatch_top_level_automation_command(
     command: Commands,
     cli_port: u16,
+    cli_device: Option<String>,
 ) -> Result<(), BifrostError> {
     match command {
         Commands::InstallMcp(args) => commands::remote_automation::handle_install_mcp(&args),
-        Commands::Browser(args) => {
+        Commands::Browser(mut args) => {
+            if args.target.is_none() {
+                args.target = cli_device;
+            }
             let relay_url = resolve_top_level_automation_relay_url(
                 args.remote,
                 args.target.as_deref(),
@@ -133,7 +145,10 @@ fn dispatch_top_level_automation_command(
             );
             commands::remote_automation::handle_top_level_browser(*args, relay_url)
         }
-        Commands::Computer(args) => {
+        Commands::Computer(mut args) => {
+            if args.target.is_none() {
+                args.target = cli_device;
+            }
             let relay_url = resolve_top_level_automation_relay_url(
                 args.remote,
                 args.target.as_deref(),
@@ -141,7 +156,10 @@ fn dispatch_top_level_automation_command(
             );
             commands::remote_automation::handle_top_level_computer(*args, relay_url)
         }
-        Commands::Repl(args) => {
+        Commands::Repl(mut args) => {
+            if args.target.is_none() {
+                args.target = cli_device;
+            }
             let relay_url = resolve_top_level_automation_relay_url(
                 args.remote,
                 args.target.as_deref(),
@@ -149,7 +167,10 @@ fn dispatch_top_level_automation_command(
             );
             commands::remote_automation::handle_top_level_repl(*args, relay_url)
         }
-        Commands::Mcp(args) => {
+        Commands::Mcp(mut args) => {
+            if args.target.is_none() {
+                args.target = cli_device;
+            }
             let relay_url = resolve_top_level_automation_relay_url(
                 args.remote,
                 args.target.as_deref(),
@@ -177,6 +198,12 @@ fn should_run_update_notice(stdout_is_terminal: bool, command: Option<&Commands>
             | Some(Commands::App { .. })
             | Some(Commands::SelfUpdate { .. })
             | Some(Commands::WindowsUpgradeHandoff { .. })
+            | Some(Commands::Devtools(_))
+            | Some(Commands::Breakpoint(_))
+            | Some(Commands::Replay(_))
+            | Some(Commands::Workers(_))
+            | Some(Commands::Notify(_))
+            | Some(Commands::Diagnostics(_))
             | Some(Commands::Mcp(_))
             | Some(Commands::Browser(_))
             | Some(Commands::Computer(_))
@@ -393,6 +420,24 @@ pub(crate) fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
         }
     }
 
+    let cli_device = cli.device.clone();
+    if let Some(ref dev) = cli_device {
+        let is_own_device_transport = matches!(
+            cli.command,
+            Some(
+                Commands::Browser(_)
+                    | Commands::Computer(_)
+                    | Commands::Repl(_)
+                    | Commands::Mcp(_)
+                    | Commands::Remote { .. }
+                    | Commands::Client(_)
+            )
+        );
+        if !is_own_device_transport {
+            activate_cli_device_or_exit(dev);
+        }
+    }
+
     let result = match cli.command {
         Some(Commands::Client(invocation)) => commands::handle_client(invocation),
         Some(Commands::AuxiliaryWorker {
@@ -521,7 +566,9 @@ pub(crate) fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
                 run_status(format, cli.port)
             }
         }
-        Some(Commands::Rule { action }) => handle_rule_command(action),
+        Some(Commands::Rule { action }) => {
+            handle_rule_command_with_port(action, get_effective_port(cli.port))
+        }
         Some(Commands::Group { action }) => handle_group_command(action),
         Some(Commands::Port { action }) => handle_port_command(action),
         Some(Commands::Vpn { action, system }) => {
@@ -534,7 +581,9 @@ pub(crate) fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
         Some(Commands::Policy { action }) => {
             commands::policy::run(action, get_effective_port(cli.port))
         }
-        Some(Commands::Ca { action }) => handle_ca_command(action),
+        Some(Commands::Ca { action }) => {
+            handle_ca_command_with_port(action, get_effective_port(cli.port))
+        }
         Some(Commands::CliProxy { action }) => {
             handle_cli_proxy_command(action, get_effective_port(cli.port))
         }
@@ -556,7 +605,9 @@ pub(crate) fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
         Some(Commands::Agent { action }) => {
             commands::agent::handle_agent_command("127.0.0.1", get_effective_port(cli.port), action)
         }
-        Some(Commands::Script { action }) => handle_script_command(action),
+        Some(Commands::Script { action }) => {
+            handle_script_command_with_port(action, get_effective_port(cli.port))
+        }
         Some(Commands::Upgrade { yes, local_assets }) => handle_upgrade(yes, local_assets),
         Some(Commands::App { action }) => handle_app_command(action),
         Some(command @ Commands::SelfUpdate { .. }) => {
@@ -578,7 +629,7 @@ pub(crate) fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
             | Commands::Computer(_)
             | Commands::Repl(_)
             | Commands::Mcp(_)),
-        ) => dispatch_top_level_automation_command(command, cli.port),
+        ) => dispatch_top_level_automation_command(command, cli.port, cli_device),
         Some(Commands::Config { action }) => {
             handle_config_command(action, "127.0.0.1", get_effective_port(cli.port))
         }
@@ -708,7 +759,7 @@ pub(crate) fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
             allow_insecure_http,
         }) => {
             let relay_url = resolve_remote_relay_url(relay_url, cli.port);
-            let client_id = client_id.or_else(|| {
+            let client_id = client_id.or(cli_device).or_else(|| {
                 std::env::var("BIFROST_REMOTE_CLIENT_ID")
                     .ok()
                     .map(|value| value.trim().to_string())
@@ -758,8 +809,51 @@ pub(crate) fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
             }
         },
         Some(Commands::Devtools(invocation)) => {
+            if let Some(dev) = invocation.global.device.as_deref() {
+                activate_cli_device_or_exit(dev);
+            }
             let exit_code =
                 commands::handle_devtools_command(get_effective_port(cli.port), *invocation);
+            std::process::exit(exit_code);
+        }
+        Some(Commands::Breakpoint(invocation)) => {
+            if let Some(dev) = invocation.common.device.as_deref() {
+                activate_cli_device_or_exit(dev);
+            }
+            let exit_code =
+                commands::handle_breakpoint_command(get_effective_port(cli.port), *invocation);
+            std::process::exit(exit_code);
+        }
+        Some(Commands::Replay(invocation)) => {
+            if let Some(dev) = invocation.common.device.as_deref() {
+                activate_cli_device_or_exit(dev);
+            }
+            let exit_code =
+                commands::handle_replay_command(get_effective_port(cli.port), *invocation);
+            std::process::exit(exit_code);
+        }
+        Some(Commands::Workers(invocation)) => {
+            if let Some(dev) = invocation.common.device.as_deref() {
+                activate_cli_device_or_exit(dev);
+            }
+            let exit_code =
+                commands::handle_workers_command(get_effective_port(cli.port), *invocation);
+            std::process::exit(exit_code);
+        }
+        Some(Commands::Notify(invocation)) => {
+            if let Some(dev) = invocation.common.device.as_deref() {
+                activate_cli_device_or_exit(dev);
+            }
+            let exit_code =
+                commands::handle_notify_command(get_effective_port(cli.port), *invocation);
+            std::process::exit(exit_code);
+        }
+        Some(Commands::Diagnostics(invocation)) => {
+            if let Some(dev) = invocation.common.device.as_deref() {
+                activate_cli_device_or_exit(dev);
+            }
+            let exit_code =
+                commands::handle_diagnostics_command(get_effective_port(cli.port), *invocation);
             std::process::exit(exit_code);
         }
         Some(Commands::Traffic { action }) => match *action {
@@ -942,6 +1036,32 @@ pub(crate) fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
                     output,
                 };
                 run_traffic_export(options)
+            }
+            TrafficCommands::Frames {
+                port,
+                id,
+                frame_id,
+                after,
+                limit,
+                direction,
+                opcode,
+                max_bytes,
+                format,
+                json,
+            } => {
+                let eff_fmt = commands::agent_cli_http::effective_format(format, json);
+                let exit_code = commands::handle_traffic_frames(commands::TrafficFramesOptions {
+                    port: port.unwrap_or_else(|| get_effective_port(cli.port)),
+                    id,
+                    frame_id,
+                    after,
+                    limit,
+                    direction,
+                    opcode,
+                    max_bytes,
+                    format: eff_fmt,
+                });
+                std::process::exit(exit_code);
             }
             TrafficCommands::Replay {
                 port,
@@ -1380,10 +1500,12 @@ mod tests {
             vec!["bifrost", "repl", "--docs", "browser"],
         ] {
             let parsed = Cli::parse_from(argv);
-            dispatch_top_level_automation_command(parsed.command.unwrap(), 19999)
+            dispatch_top_level_automation_command(parsed.command.unwrap(), 19999, None)
                 .expect("top-level automation dispatch should succeed");
         }
-        assert!(dispatch_top_level_automation_command(Commands::VersionCheck, 19999).is_err());
+        assert!(
+            dispatch_top_level_automation_command(Commands::VersionCheck, 19999, None).is_err()
+        );
         match prev_home {
             Some(v) => unsafe {
                 std::env::set_var(bifrost_automation::agent_mcp::AGENT_HOME_DIR_ENV, v);

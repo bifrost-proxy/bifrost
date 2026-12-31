@@ -14,6 +14,13 @@ pub enum DevtoolsFormat {
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct DevtoolsGlobalArgs {
+    #[arg(
+        long = "device",
+        global = true,
+        value_name = "DEVICE",
+        help = "Target saved Client target name or http(s):// Admin URL (local by default)"
+    )]
+    pub device: Option<String>,
     #[arg(long, global = true, help = "Target page ID or unique prefix")]
     pub page: Option<String>,
     #[arg(
@@ -512,7 +519,7 @@ pub enum DevtoolsNetworkCommands {
 #[derive(Subcommand, Debug, Clone)]
 pub enum DevtoolsStorageCommands {
     #[command(
-        about = "List Cookies, LocalStorage, and SessionStorage entries (sensitive values masked by default)"
+        about = "List Cookies, LocalStorage, and SessionStorage entries (plaintext values by default)"
     )]
     List {
         #[arg(
@@ -527,13 +534,18 @@ pub enum DevtoolsStorageCommands {
         contains: Option<String>,
         #[arg(
             long,
-            help = "Output plaintext values instead of masking cookies and sensitive keys"
+            help = "Output plaintext values (enabled by default; retained for compatibility)"
         )]
         show_values: bool,
+        #[arg(
+            long,
+            help = "Mask cookies and sensitive key values instead of outputting plaintext"
+        )]
+        redact: bool,
         #[arg(long, default_value_t = 100, help = "Maximum entries per area")]
         limit: usize,
     },
-    #[command(about = "Read a single storage entry")]
+    #[command(about = "Read a single storage entry (plaintext value by default)")]
     Get {
         #[arg(long, help = "Storage area: cookies, local, or session")]
         area: String,
@@ -541,9 +553,14 @@ pub enum DevtoolsStorageCommands {
         key: String,
         #[arg(
             long,
-            help = "Output plaintext value instead of masking sensitive values"
+            help = "Output plaintext value (enabled by default; retained for compatibility)"
         )]
         show_values: bool,
+        #[arg(
+            long,
+            help = "Mask cookies and sensitive key values instead of outputting plaintext"
+        )]
+        redact: bool,
     },
     #[command(about = "Set a Cookie, LocalStorage, or SessionStorage entry in the target page")]
     Set {

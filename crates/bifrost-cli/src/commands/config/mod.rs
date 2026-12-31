@@ -48,11 +48,18 @@ pub fn handle_config_command(action: Option<ConfigCommands>, host: &str, port: u
             println!("Disconnected connections for app: {}", app);
             Ok(())
         }
-        Some(ConfigCommands::Performance) => {
+        Some(ConfigCommands::Performance { json }) => {
             let client = client::ConfigApiClient::new(host, port);
             let overview = client.get_system_overview().map_err(BifrostError::Config)?;
             let sandbox = client.get_sandbox_config().map_err(BifrostError::Config)?;
 
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({ "overview": overview, "sandbox": sandbox })
+                );
+                return Ok(());
+            }
             println!("Performance Overview");
             println!("====================");
             println!();
@@ -88,12 +95,19 @@ pub fn handle_config_command(action: Option<ConfigCommands>, host: &str, port: u
 
             Ok(())
         }
-        Some(ConfigCommands::Websocket) => {
+        Some(ConfigCommands::Websocket { json }) => {
             let client = client::ConfigApiClient::new(host, port);
             let connections = client
                 .get_websocket_connections()
                 .map_err(BifrostError::Config)?;
 
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&connections).unwrap_or_default()
+                );
+                return Ok(());
+            }
             if let Some(arr) = connections.as_array() {
                 if arr.is_empty() {
                     println!("No active WebSocket connections.");
@@ -124,9 +138,13 @@ pub fn handle_config_command(action: Option<ConfigCommands>, host: &str, port: u
             }
             Ok(())
         }
-        Some(ConfigCommands::Connections) => {
+        Some(ConfigCommands::Connections { json }) => {
             let client = client::ConfigApiClient::new(host, port);
             let result = client.list_connections().map_err(BifrostError::Config)?;
+            if json {
+                println!("{}", serde_json::to_string(&result).unwrap_or_default());
+                return Ok(());
+            }
 
             if let Some(obj) = result.as_object() {
                 let total = obj.get("total").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -174,11 +192,15 @@ pub fn handle_config_command(action: Option<ConfigCommands>, host: &str, port: u
             }
             Ok(())
         }
-        Some(ConfigCommands::Memory) => {
+        Some(ConfigCommands::Memory { json }) => {
             let client = client::ConfigApiClient::new(host, port);
             let result = client
                 .get_memory_diagnostics()
                 .map_err(BifrostError::Config)?;
+            if json {
+                println!("{}", serde_json::to_string(&result).unwrap_or_default());
+                return Ok(());
+            }
 
             if let Some(obj) = result.as_object() {
                 println!("Memory Diagnostics");
@@ -2328,10 +2350,35 @@ mod coverage_boost {
         )
         .unwrap();
 
-        handle_config_command(Some(ConfigCommands::Performance), &host, port).unwrap();
-        handle_config_command(Some(ConfigCommands::Websocket), &host, port).unwrap();
-        handle_config_command(Some(ConfigCommands::Connections), &host, port).unwrap();
-        handle_config_command(Some(ConfigCommands::Memory), &host, port).unwrap();
+        handle_config_command(
+            Some(ConfigCommands::Performance { json: false }),
+            &host,
+            port,
+        )
+        .unwrap();
+        handle_config_command(Some(ConfigCommands::Websocket { json: false }), &host, port)
+            .unwrap();
+        handle_config_command(
+            Some(ConfigCommands::Connections { json: false }),
+            &host,
+            port,
+        )
+        .unwrap();
+        handle_config_command(Some(ConfigCommands::Memory { json: false }), &host, port).unwrap();
+        handle_config_command(
+            Some(ConfigCommands::Performance { json: true }),
+            &host,
+            port,
+        )
+        .unwrap();
+        handle_config_command(Some(ConfigCommands::Websocket { json: true }), &host, port).unwrap();
+        handle_config_command(
+            Some(ConfigCommands::Connections { json: true }),
+            &host,
+            port,
+        )
+        .unwrap();
+        handle_config_command(Some(ConfigCommands::Memory { json: true }), &host, port).unwrap();
     }
 
     #[tokio::test]

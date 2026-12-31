@@ -1497,6 +1497,7 @@ fn handle_storage(
             key_prefix,
             contains,
             show_values,
+            redact,
             limit,
         } => {
             let norm_area = normalize_storage_area(&area)?;
@@ -1525,10 +1526,9 @@ fn handle_storage(
                         }
                     }
                     let sensitive = is_sensitive_storage_key(area_key, key);
-                    let redacted = sensitive && !show_values;
+                    let redacted = redact && !show_values && sensitive;
                     if let Some(sub) = &contains {
-                        let value_matches = !redacted && val.contains(sub.as_str());
-                        if !key.contains(sub.as_str()) && !value_matches {
+                        if !key.contains(sub.as_str()) && !val.contains(sub.as_str()) {
                             continue;
                         }
                     }
@@ -1566,12 +1566,13 @@ fn handle_storage(
                                 entry["value"].as_str().unwrap_or(""),
                             );
                         }
-                        if !show_values
-                            && out_entries
-                                .iter()
-                                .any(|e| e["redacted"].as_bool().unwrap_or(false))
+                        if out_entries
+                            .iter()
+                            .any(|e| e["redacted"].as_bool().unwrap_or(false))
                         {
-                            println!("hint: sensitive entries are masked by default; pass --show-values for plaintext");
+                            println!(
+                                "hint: pass without --redact (or with --show-values) for plaintext"
+                            );
                         }
                     }
                 }
@@ -1599,6 +1600,7 @@ fn handle_storage(
             area,
             key,
             show_values,
+            redact,
         } => {
             let norm_area = normalize_storage_area(&area)?;
             if norm_area == "all" {
@@ -1623,7 +1625,7 @@ fn handle_storage(
                     format!("key '{key}' not found in {norm_area}"),
                 ));
             };
-            let redacted = is_sensitive_storage_key(norm_area, &key) && !show_values;
+            let redacted = redact && !show_values && is_sensitive_storage_key(norm_area, &key);
             let value = if redacted {
                 mask_storage_value(&raw_val)
             } else {

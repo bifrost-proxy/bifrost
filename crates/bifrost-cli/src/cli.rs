@@ -171,6 +171,13 @@ pub struct Cli {
     #[arg(short, long, default_value = "9900", help = "HTTP proxy port")]
     pub port: u16,
 
+    #[arg(
+        long = "device",
+        value_name = "DEVICE",
+        help = "Target device (saved Client target name, http(s):// Admin URL, or paired remote device for automation; local by default)"
+    )]
+    pub device: Option<String>,
+
     #[arg(short = 'H', long, default_value = "0.0.0.0", value_hint = ValueHint::Hostname, help = "Listen address")]
     pub host: String,
 
@@ -782,6 +789,30 @@ previous runtime settings."
     )]
     Devtools(Box<DevtoolsInvocation>),
     #[command(
+        visible_alias = "bp",
+        about = "Manage live request/response breakpoints (status, enable, disable, pending, wait, resume)"
+    )]
+    Breakpoint(Box<BreakpointInvocation>),
+    #[command(
+        visible_alias = "rp",
+        about = "Execute standalone HTTP requests through Bifrost rules, import cURL, and manage Replay collections/history"
+    )]
+    Replay(Box<ReplayInvocation>),
+    #[command(
+        about = "Inspect and manage isolated worker processes, background jobs, and artifacts"
+    )]
+    Workers(Box<WorkersInvocation>),
+    #[command(
+        visible_alias = "notifications",
+        about = "Inspect and acknowledge Bifrost notifications and TLS client trust alerts"
+    )]
+    Notify(Box<NotifyInvocation>),
+    #[command(
+        visible_alias = "diag",
+        about = "Show process resolver and worker runtime diagnostics"
+    )]
+    Diagnostics(Box<DiagnosticsInvocation>),
+    #[command(
         about = "Install bifrost, bifrost-browser-use, and bifrost-computer-use skills to standard Agent Skills directories"
     )]
     InstallSkill {
@@ -1390,6 +1421,13 @@ pub enum AgentCommands {
     Followups {
         #[command(subcommand)]
         action: AgentFollowupsCommands,
+    },
+    #[command(
+        about = "Manage server-side Agent Skills (list, get, add, update, delete, validate, test)"
+    )]
+    Skills {
+        #[command(subcommand)]
+        action: AgentSkillsCommands,
     },
     #[command(hide = true, about = "Run isolated external runner worker over stdio")]
     ExternalRunnerWorker,
@@ -2025,6 +2063,39 @@ pub enum TrafficCommands {
         #[arg(short = 'o', long, value_hint = ValueHint::FilePath, help = "Write output to file")]
         output: Option<PathBuf>,
     },
+    #[command(about = "Inspect WebSocket frames and SSE events for a traffic record")]
+    Frames {
+        #[arg(long, help = "Admin API port (default: global -p or runtime port)")]
+        port: Option<u16>,
+        #[arg(help = "Traffic record ID")]
+        id: String,
+        #[arg(long, help = "Inspect one specific frame ID in full detail")]
+        frame_id: Option<u64>,
+        #[arg(
+            long,
+            help = "Only return frames with frame_id greater than this value"
+        )]
+        after: Option<u64>,
+        #[arg(long, default_value_t = 100, help = "Maximum frames returned")]
+        limit: usize,
+        #[arg(long, value_parser = ["send", "receive"], help = "Filter by frame direction: send or receive")]
+        direction: Option<String>,
+        #[arg(
+            long,
+            help = "Filter by frame type/opcode (e.g. text, binary, sse, ping, pong, close)"
+        )]
+        opcode: Option<String>,
+        #[arg(
+            long,
+            default_value_t = 16384,
+            help = "Maximum payload characters per frame"
+        )]
+        max_bytes: usize,
+        #[arg(short, long, value_enum, default_value_t = DevtoolsFormat::Text, help = "Output format: text, json, json-pretty, or ndjson")]
+        format: DevtoolsFormat,
+        #[arg(long, help = "Shorthand for --format json")]
+        json: bool,
+    },
     #[command(about = "Replay a captured request, optionally with JSON Patch tweaks")]
     Replay {
         #[arg(long, help = "Admin API port (default: global -p or runtime port)")]
@@ -2057,9 +2128,15 @@ pub enum TrafficCommands {
 #[derive(Subcommand, Clone)]
 pub enum RuleCommands {
     #[command(about = "List all rules")]
-    List,
+    List {
+        #[arg(long, help = "Output in JSON format")]
+        json: bool,
+    },
     #[command(about = "Show active (enabled) rules summary from running server")]
-    Active,
+    Active {
+        #[arg(long, help = "Output in JSON format")]
+        json: bool,
+    },
     #[command(about = "Add a new rule")]
     Add {
         #[arg(help = "Rule name")]
@@ -2111,6 +2188,8 @@ pub enum RuleCommands {
     Show {
         #[arg(help = "Rule name")]
         name: String,
+        #[arg(long, help = "Output in JSON format")]
+        json: bool,
     },
     #[command(about = "Create a share URL for a rule")]
     Share {
@@ -2152,6 +2231,31 @@ pub enum RuleCommands {
     Reorder {
         #[arg(num_args = 1.., help = "Rule names in desired order")]
         names: Vec<String>,
+    },
+    #[command(about = "Validate rule syntax and variable conflicts via Admin API")]
+    Validate {
+        #[arg(short, long, help = "Inline rule content to validate")]
+        content: Option<String>,
+        #[arg(short, long, value_hint = ValueHint::FilePath, help = "Rule file path to validate")]
+        file: Option<PathBuf>,
+        #[arg(long, help = "Existing rule name to load and validate")]
+        name: Option<String>,
+        #[arg(long, help = "Output in JSON format")]
+        json: bool,
+    },
+    #[command(about = "Test which enabled rules match a target URL and method")]
+    Test {
+        #[arg(help = "Target URL (e.g. https://api.example.com/v1/users)")]
+        target_url: String,
+        #[arg(long, default_value = "GET", help = "HTTP method")]
+        method: String,
+        #[arg(long, help = "Output in JSON format")]
+        json: bool,
+    },
+    #[command(about = "Inspect or exit active shared-rule preview environment")]
+    ShareEnv {
+        #[command(subcommand)]
+        action: RuleShareEnvCommands,
     },
 }
 
@@ -2414,12 +2518,25 @@ pub enum CaCommands {
     },
     #[command(about = "Show CA certificate info")]
     Info,
+    #[command(about = "Manage mobile/client TLS trust probe sessions")]
+    TrustProbe {
+        #[command(subcommand)]
+        action: CaTrustProbeCommands,
+    },
+    #[command(about = "Inspect local USB Android/iOS devices and mobile CA install sessions")]
+    MobileDevices {
+        #[command(subcommand)]
+        action: CaMobileDevicesCommands,
+    },
 }
 
 #[derive(Subcommand, Clone)]
 pub enum WhitelistCommands {
     #[command(about = "List current whitelist entries")]
-    List,
+    List {
+        #[arg(long, help = "Output in JSON format")]
+        json: bool,
+    },
     #[command(about = "Add IP or CIDR to whitelist")]
     Add {
         #[arg(help = "IP address or CIDR (e.g., 192.168.1.100 or 192.168.1.0/24)")]
@@ -2436,14 +2553,20 @@ pub enum WhitelistCommands {
         enable: String,
     },
     #[command(about = "Show current access control settings")]
-    Status,
+    Status {
+        #[arg(long, help = "Output in JSON format")]
+        json: bool,
+    },
     #[command(about = "Get or set access control mode")]
     Mode {
         #[arg(value_parser = ["local_only", "whitelist", "interactive", "allow_all"], help = "Set access mode (omit to show current)")]
         mode: Option<String>,
     },
     #[command(about = "List pending access requests")]
-    Pending,
+    Pending {
+        #[arg(long, help = "Output in JSON format")]
+        json: bool,
+    },
     #[command(about = "Approve a pending access request")]
     Approve {
         #[arg(help = "IP address to approve")]
@@ -2697,11 +2820,16 @@ pub enum SystemProxyLaunchdCommands {
 #[derive(Subcommand, Clone)]
 pub enum ValueCommands {
     #[command(about = "List all values")]
-    List,
+    List {
+        #[arg(long, help = "Output in JSON format")]
+        json: bool,
+    },
     #[command(alias = "get", about = "Show a value by name")]
     Show {
         #[arg(help = "Value name")]
         name: String,
+        #[arg(long, help = "Output in JSON format")]
+        json: bool,
     },
     #[command(alias = "set", about = "Add a value")]
     Add {
@@ -2735,6 +2863,8 @@ pub enum ScriptCommands {
     List {
         #[arg(short, long, value_parser = ["request", "response", "decode"], help = "Filter by type: request, response, decode")]
         r#type: Option<String>,
+        #[arg(long, help = "Output in JSON format")]
+        json: bool,
     },
     #[command(about = "Add or update a script")]
     Add {
@@ -2773,8 +2903,12 @@ pub enum ScriptCommands {
             help = "Script type + name, or just name for fuzzy match"
         )]
         args: Vec<String>,
+        #[arg(long, help = "Output in JSON format")]
+        json: bool,
     },
-    #[command(about = "Run a script test using built-in mock input")]
+    #[command(
+        about = "Run a script test using built-in mock input, a real --traffic-id, or --input-file"
+    )]
     Run {
         #[arg(
             value_name = "TYPE_OR_NAME",
@@ -2782,6 +2916,15 @@ pub enum ScriptCommands {
             help = "Script type + name, or just name for fuzzy match"
         )]
         args: Vec<String>,
+        #[arg(
+            long,
+            help = "Use a captured traffic record ID as mock request/response input"
+        )]
+        traffic_id: Option<String>,
+        #[arg(long, value_hint = ValueHint::FilePath, help = "Read custom mock_request/mock_response JSON from file")]
+        input_file: Option<PathBuf>,
+        #[arg(long, help = "Output in JSON format")]
+        json: bool,
     },
     #[command(about = "Rename a script")]
     Rename {
@@ -2861,34 +3004,60 @@ pub enum ConfigCommands {
         app: String,
     },
     #[command(about = "Show performance overview (body store, frame store, sandbox)")]
-    Performance,
+    Performance {
+        #[arg(long, help = "Output in JSON format")]
+        json: bool,
+    },
     #[command(about = "Show active WebSocket connections")]
-    Websocket,
+    Websocket {
+        #[arg(long, help = "Output in JSON format")]
+        json: bool,
+    },
     #[command(about = "List active proxy connections")]
-    Connections,
+    Connections {
+        #[arg(long, help = "Output in JSON format")]
+        json: bool,
+    },
     #[command(about = "Show memory diagnostics (process RSS, caches, connection stats)")]
-    Memory,
+    Memory {
+        #[arg(long, help = "Output in JSON format")]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Clone)]
 pub enum MetricsCommands {
     #[command(about = "Show metrics summary (default)")]
-    Summary,
+    Summary {
+        #[arg(long, help = "Output in JSON format")]
+        json: bool,
+    },
     #[command(about = "Show per-application traffic metrics")]
-    Apps,
+    Apps {
+        #[arg(long, help = "Output in JSON format")]
+        json: bool,
+    },
     #[command(about = "Show per-host traffic metrics")]
-    Hosts,
+    Hosts {
+        #[arg(long, help = "Output in JSON format")]
+        json: bool,
+    },
     #[command(about = "Show metrics history")]
     History {
         #[arg(short, long, help = "Maximum history entries to show")]
         limit: Option<usize>,
+        #[arg(long, help = "Output in JSON format")]
+        json: bool,
     },
 }
 
 #[derive(Subcommand, Clone)]
 pub enum SyncCommands {
     #[command(about = "Show sync status")]
-    Status,
+    Status {
+        #[arg(long, help = "Output in JSON format")]
+        json: bool,
+    },
     #[command(
         about = "Login to sync service",
         long_about = nested_sync_login_long_about()
@@ -3036,4 +3205,6 @@ pub enum PrivateNetworkCommands {
 
 pub mod devtools;
 pub use devtools::*;
+pub mod tools;
+pub use tools::*;
 pub mod listeners;

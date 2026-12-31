@@ -10,6 +10,7 @@ const EXPECTED_REFERENCE_FILES: &[&str] = &[
     "references/proxy-and-rules.md",
     "references/traffic-and-replay.md",
     "references/devtools.md",
+    "references/debugging-and-ops.md",
     "references/im-agent.md",
     "references/remote-invoke.md",
     "references/remote-automation.md",

@@ -52,6 +52,33 @@ fn certificate_resolution(
 }
 
 pub fn handle_ca_command(action: CaCommands) -> bifrost_core::Result<()> {
+    let port = if super::client::is_active() {
+        9900
+    } else {
+        crate::process::read_runtime_port().unwrap_or(9900)
+    };
+    handle_ca_command_with_port(action, port)
+}
+
+pub fn handle_ca_command_with_port(action: CaCommands, port: u16) -> bifrost_core::Result<()> {
+    match action {
+        CaCommands::TrustProbe { action } => {
+            let code = super::ops::handle_ca_trust_probe(port, action);
+            if code != 0 {
+                std::process::exit(code);
+            }
+            return Ok(());
+        }
+        CaCommands::MobileDevices { action } => {
+            let code = super::ops::handle_ca_mobile_devices(port, action);
+            if code != 0 {
+                std::process::exit(code);
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
+
     let cert_dir = get_bifrost_dir()?.join("certs");
     std::fs::create_dir_all(&cert_dir)?;
 
@@ -246,6 +273,7 @@ pub fn handle_ca_command(action: CaCommands) -> bifrost_core::Result<()> {
                 }
             }
         }
+        CaCommands::TrustProbe { .. } | CaCommands::MobileDevices { .. } => unreachable!(),
     }
 
     Ok(())

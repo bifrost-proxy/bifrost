@@ -775,6 +775,16 @@ fn wiremock_covers_full_devtools_cli_suite() {
         ],
         vec!["storage", "list"],
         vec!["storage", "list", "--show-values", "--format", "json"],
+        vec!["storage", "list", "--redact"],
+        vec!["storage", "list", "--contains", "nomatch-xyz"],
+        vec![
+            "storage",
+            "get",
+            "--area",
+            "local",
+            "auth_token",
+            "--redact",
+        ],
         vec!["storage", "list", "--format", "ndjson"],
         vec!["storage", "get", "--area", "local", "auth_token"],
         vec![
@@ -1584,11 +1594,41 @@ fn dispatch_watch_tails_cdp_call_and_remaining_cli_branches() {
                     let head = String::from_utf8_lossy(&buf[..n]).to_string();
                     if head.starts_with("POST /_bifrost/api/devtools/sessions") {
                         let mut s = stream;
-                        let mut trash = [0u8; 2048];
-                        let _ = tokio::io::AsyncReadExt::read(&mut s, &mut trash).await;
+                        let mut req_buf = Vec::new();
+                        let mut chunk = [0u8; 1024];
+                        for _ in 0..8 {
+                            let Ok(Ok(n)) = tokio::time::timeout(
+                                Duration::from_millis(50),
+                                tokio::io::AsyncReadExt::read(&mut s, &mut chunk),
+                            )
+                            .await
+                            else {
+                                break;
+                            };
+                            if n == 0 {
+                                break;
+                            }
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let hdrs = String::from_utf8_lossy(&req_buf[..pos]);
+                                let cl = hdrs
+                                    .lines()
+                                    .find_map(|l| {
+                                        let (k, v) = l.split_once(':')?;
+                                        k.eq_ignore_ascii_case("content-length")
+                                            .then(|| v.trim().parse::<usize>().ok())
+                                            .flatten()
+                                    })
+                                    .unwrap_or(0);
+                                if req_buf.len() >= pos + 4 + cl {
+                                    break;
+                                }
+                            }
+                        }
                         let body = r#"{"session_id":"bdt_disp_ws"}"#;
                         let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
                         let _ = tokio::io::AsyncWriteExt::write_all(&mut s, resp.as_bytes()).await;
+                        let _ = tokio::io::AsyncWriteExt::shutdown(&mut s).await;
                     } else if head.starts_with("DELETE /_bifrost/api/devtools/sessions/") {
                         let mut s = stream;
                         let mut trash = [0u8; 2048];
@@ -1596,6 +1636,7 @@ fn dispatch_watch_tails_cdp_call_and_remaining_cli_branches() {
                         let body = r#"{"ok":true,"closed":true}"#;
                         let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
                         let _ = tokio::io::AsyncWriteExt::write_all(&mut s, resp.as_bytes()).await;
+                        let _ = tokio::io::AsyncWriteExt::shutdown(&mut s).await;
                     } else if head.contains("/ws") {
                         if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
                             let _ = ws

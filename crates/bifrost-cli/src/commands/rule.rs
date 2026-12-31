@@ -18,22 +18,74 @@ use bifrost_sync::{SyncAction, SyncManager};
 use crate::cli::RuleCommands;
 
 pub fn handle_rule_command(action: RuleCommands) -> bifrost_core::Result<()> {
+    let port = if super::client::is_active() {
+        9900
+    } else {
+        crate::process::read_runtime_port().unwrap_or(9900)
+    };
+    handle_rule_command_with_port(action, port)
+}
+
+pub fn handle_rule_command_with_port(action: RuleCommands, port: u16) -> bifrost_core::Result<()> {
     // Verify must be read-only, including in Client mode: do not initialize storage.
     if let RuleCommands::Verify { share_url, json } = &action {
         return handle_rule_share_verify(share_url, *json);
     }
-    if super::client::is_active() {
-        return handle_client_rule_command(
-            action,
-            &super::config::client::ConfigApiClient::new("127.0.0.1", 9900),
-        );
-    }
     match action {
-        RuleCommands::Sync => handle_rule_sync(),
-        RuleCommands::Rename { name, new_name } => handle_rule_rename(&name, &new_name),
-        RuleCommands::Reorder { names } => handle_rule_reorder(&names),
-        RuleCommands::Active => handle_rule_active(),
-        other => handle_rule_local(other),
+        RuleCommands::Validate {
+            content,
+            file,
+            name,
+            json,
+        } => {
+            let code = super::traffic_frames::handle_rule_validate(
+                port,
+                content,
+                file.as_deref(),
+                name,
+                json,
+            );
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
+        RuleCommands::Test {
+            target_url,
+            method,
+            json,
+        } => {
+            let code = super::traffic_frames::handle_rule_test(port, &target_url, &method, json);
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
+        RuleCommands::ShareEnv { action } => {
+            let code = super::traffic_frames::handle_rule_share_env(port, action);
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
+        other => {
+            if super::client::is_active() {
+                return handle_client_rule_command(
+                    other,
+                    &super::config::client::ConfigApiClient::new("127.0.0.1", port),
+                    port,
+                );
+            }
+            match other {
+                RuleCommands::Sync => handle_rule_sync(),
+                RuleCommands::Rename { name, new_name } => {
+                    handle_rule_rename(&name, &new_name, port)
+                }
+                RuleCommands::Reorder { names } => handle_rule_reorder(&names, port),
+                RuleCommands::Active { json } => handle_rule_active(port, json),
+                rest => handle_rule_local(rest),
+            }
+        }
     }
 }
 
@@ -72,12 +124,17 @@ fn handle_rule_share_verify(share_url: &str, json: bool) -> bifrost_core::Result
 fn handle_client_rule_command(
     action: RuleCommands,
     client: &super::config::client::ConfigApiClient,
+    port: u16,
 ) -> bifrost_core::Result<()> {
     match action {
-        RuleCommands::List => {
+        RuleCommands::List { json } => {
             let rules: Vec<serde_json::Value> = client
                 .get("/rules")
                 .map_err(bifrost_core::BifrostError::Config)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rules)?);
+                return Ok(());
+            }
             if rules.is_empty() {
                 println!("No rules found.");
             } else {
@@ -112,7 +169,7 @@ fn handle_client_rule_command(
             }
             Ok(())
         }
-        RuleCommands::Active => handle_rule_active(),
+        RuleCommands::Active { json } => handle_rule_active(port, json),
         RuleCommands::Add {
             name,
             content,
@@ -181,10 +238,14 @@ fn handle_client_rule_command(
             println!("Rule '{}' disabled.", name);
             Ok(())
         }
-        RuleCommands::Show { name } => {
+        RuleCommands::Show { name, json } => {
             let rule: serde_json::Value = client
                 .get(&format!("/rules/{}", urlencoding::encode(&name)))
                 .map_err(bifrost_core::BifrostError::Config)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rule)?);
+                return Ok(());
+            }
             println!(
                 "Rule: {}",
                 rule.get("name")
@@ -212,8 +273,8 @@ fn handle_client_rule_command(
             );
             Ok(())
         }
-        RuleCommands::Rename { name, new_name } => handle_rule_rename(&name, &new_name),
-        RuleCommands::Reorder { names } => handle_rule_reorder(&names),
+        RuleCommands::Rename { name, new_name } => handle_rule_rename(&name, &new_name, port),
+        RuleCommands::Reorder { names } => handle_rule_reorder(&names, port),
         RuleCommands::Share {
             name,
             target_url,
@@ -244,6 +305,9 @@ fn handle_client_rule_command(
             "rule sync is not supported in Client mode; the command was not executed locally"
                 .to_string(),
         )),
+        RuleCommands::Validate { .. }
+        | RuleCommands::Test { .. }
+        | RuleCommands::ShareEnv { .. } => unreachable!(),
     }
 }
 
@@ -252,8 +316,23 @@ fn handle_rule_local(action: RuleCommands) -> bifrost_core::Result<()> {
     storage.ensure_default_rule()?;
 
     match action {
-        RuleCommands::List => {
+        RuleCommands::List { json } => {
             let rules = storage.list_summaries()?;
+            if json {
+                let items: Vec<serde_json::Value> = rules
+                    .iter()
+                    .map(|rule| {
+                        serde_json::json!({
+                            "name": rule.name,
+                            "enabled": rule.enabled,
+                            "is_global_default": RulesStorage::is_default_rule_name(&rule.name),
+                            "rule_count": rule.rule_count,
+                        })
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&items)?);
+                return Ok(());
+            }
             if rules.is_empty() {
                 println!("No rules found.");
             } else {
@@ -319,8 +398,20 @@ fn handle_rule_local(action: RuleCommands) -> bifrost_core::Result<()> {
             storage.set_enabled(&name, false)?;
             println!("Rule '{}' disabled.", name);
         }
-        RuleCommands::Show { name } => {
+        RuleCommands::Show { name, json } => {
             let rule = storage.load(&name)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "name": rule.name,
+                        "enabled": rule.enabled,
+                        "is_global_default": RulesStorage::is_default_rule_name(&rule.name),
+                        "content": rule.content,
+                    }))?
+                );
+                return Ok(());
+            }
             println!("Rule: {}", rule.name);
             println!(
                 "Status: {}",
@@ -357,7 +448,10 @@ fn handle_rule_local(action: RuleCommands) -> bifrost_core::Result<()> {
         | RuleCommands::Sync
         | RuleCommands::Rename { .. }
         | RuleCommands::Reorder { .. }
-        | RuleCommands::Active => {
+        | RuleCommands::Active { .. }
+        | RuleCommands::Validate { .. }
+        | RuleCommands::Test { .. }
+        | RuleCommands::ShareEnv { .. } => {
             unreachable!()
         }
     }
@@ -793,12 +887,7 @@ fn handle_rule_sync() -> bifrost_core::Result<()> {
     Ok(())
 }
 
-fn handle_rule_rename(name: &str, new_name: &str) -> bifrost_core::Result<()> {
-    let port = if super::client::is_active() {
-        9900
-    } else {
-        crate::process::read_runtime_port().unwrap_or(9900)
-    };
+fn handle_rule_rename(name: &str, new_name: &str, port: u16) -> bifrost_core::Result<()> {
     let client = super::config::client::ConfigApiClient::new("127.0.0.1", port);
 
     client
@@ -809,12 +898,7 @@ fn handle_rule_rename(name: &str, new_name: &str) -> bifrost_core::Result<()> {
     Ok(())
 }
 
-fn handle_rule_reorder(names: &[String]) -> bifrost_core::Result<()> {
-    let port = if super::client::is_active() {
-        9900
-    } else {
-        crate::process::read_runtime_port().unwrap_or(9900)
-    };
+fn handle_rule_reorder(names: &[String], port: u16) -> bifrost_core::Result<()> {
     let client = super::config::client::ConfigApiClient::new("127.0.0.1", port);
 
     client
@@ -828,7 +912,7 @@ fn handle_rule_reorder(names: &[String]) -> bifrost_core::Result<()> {
     Ok(())
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct ActiveRuleItem {
     pub(crate) name: String,
     pub(crate) rule_count: usize,
@@ -836,19 +920,19 @@ pub(crate) struct ActiveRuleItem {
     pub(crate) group_name: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct VariableDefinition {
     pub(crate) rule_name: String,
     pub(crate) value_preview: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct VariableConflict {
     pub(crate) variable_name: String,
     pub(crate) definitions: Vec<VariableDefinition>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct ActiveSummaryResponse {
     pub(crate) total: usize,
     pub(crate) rules: Vec<ActiveRuleItem>,
@@ -957,13 +1041,13 @@ pub(crate) fn format_active_summary_lines(resp: &ActiveSummaryResponse) -> Vec<S
     lines
 }
 
-fn handle_rule_active() -> bifrost_core::Result<()> {
-    let port = if super::client::is_active() {
-        9900
-    } else {
-        crate::process::read_runtime_port().unwrap_or(9900)
-    };
+fn handle_rule_active(port: u16, json: bool) -> bifrost_core::Result<()> {
     let resp = fetch_active_summary_from_api(port)?;
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+        return Ok(());
+    }
 
     for line in format_active_summary_lines(&resp) {
         println!("{}", line);
