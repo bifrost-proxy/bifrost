@@ -174,7 +174,7 @@ pub struct Cli {
     #[arg(
         long = "device",
         value_name = "DEVICE",
-        help = "Target device (saved Client target name, http(s):// Admin URL, or paired remote device for automation; local by default)"
+        help = "Target device (saved Client target name, paired Remote Invoke device, or http(s):// Admin URL; local by default)"
     )]
     pub device: Option<String>,
 
@@ -2326,11 +2326,15 @@ pub enum GroupCommands {
         limit: usize,
         #[arg(short, long, default_value = "0", help = "Offset for pagination")]
         offset: usize,
+        #[arg(long, help = "Output in JSON format")]
+        json: bool,
     },
     #[command(about = "Show group details")]
     Show {
         #[arg(allow_hyphen_values = true, help = "Group ID")]
         group_id: String,
+        #[arg(long, help = "Output in JSON format")]
+        json: bool,
     },
     #[command(about = "Manage group rules")]
     Rule {
@@ -2345,6 +2349,8 @@ pub enum GroupRuleCommands {
     List {
         #[arg(allow_hyphen_values = true, help = "Group ID")]
         group_id: String,
+        #[arg(long, help = "Output in JSON format")]
+        json: bool,
     },
     #[command(alias = "get", about = "Show a group rule")]
     Show {
@@ -2352,6 +2358,8 @@ pub enum GroupRuleCommands {
         group_id: String,
         #[arg(help = "Rule name")]
         name: String,
+        #[arg(long, help = "Output in JSON format")]
+        json: bool,
     },
     #[command(about = "Add a rule to a group")]
     Add {
@@ -2467,7 +2475,10 @@ pub enum PortCommands {
         about = "List temporary proxy port bindings",
         long_about = "List all currently active temporary proxy port bindings created inside the running Bifrost process. Use this to see which extra listeners exist and which ports are already occupied by temporary bindings."
     )]
-    List,
+    List {
+        #[arg(long, help = "Output in JSON format")]
+        json: bool,
+    },
     #[command(
         about = "Show a temporary proxy port binding",
         long_about = "Show the persisted binding metadata for one temporary proxy port, including host, optional display name, status, and the explicit rule refs currently attached to that listener."
@@ -2475,6 +2486,8 @@ pub enum PortCommands {
     Show {
         #[arg(help = "Temporary proxy port")]
         port: u16,
+        #[arg(long, help = "Output in JSON format")]
+        json: bool,
     },
     #[command(
         about = "Show active rules for a temporary proxy port",
@@ -2483,6 +2496,8 @@ pub enum PortCommands {
     Active {
         #[arg(help = "Temporary proxy port")]
         port: u16,
+        #[arg(long, help = "Output in JSON format")]
+        json: bool,
     },
     #[command(
         about = "Replace the rule bindings for a temporary proxy port",
@@ -2574,7 +2589,10 @@ pub enum CaCommands {
         output: Option<PathBuf>,
     },
     #[command(about = "Show CA certificate info")]
-    Info,
+    Info {
+        #[arg(long, help = "Output in JSON format")]
+        json: bool,
+    },
     #[command(about = "Manage mobile/client TLS trust probe sessions")]
     TrustProbe {
         #[command(subcommand)]

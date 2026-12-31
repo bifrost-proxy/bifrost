@@ -3688,102 +3688,104 @@ impl RemoteInvokeWorker {
             // PR #4c-2: register a session in the global ring so tee/resume can work.
             let _session_registered = session_ring::register_session_str(&cid);
 
-            let exec_result =
-                Box::pin(
-                    executor.execute_with_stdout_sink(&command, stdin_rx, |chunk| {
-                        let relay_client = Arc::clone(&relay_client);
-                        let cid = cid.clone();
-                        let call_nonce = call_nonce_for_task.clone();
-                        let instance_id = instance_id.clone();
-                        let grant_crypto = grant_crypto.clone();
-                        let upload_semaphore = Arc::clone(&upload_semaphore);
-                        let upload_tasks = Arc::clone(&upload_tasks);
-                        let seq = next_seq;
-                        next_seq += 1;
-                        let offset_for_stream = next_stdout_offset;
-                        next_stdout_offset = next_stdout_offset.saturating_add(chunk.len() as u64);
-                        // PR #4c-2: mirror stdout bytes into the session ring in arrival order.
-                        session_ring::tee_stdout_str(&cid, &chunk);
-                        let chunk_utf8 = if emit_legacy_frame {
-                            let utf8 = String::from_utf8_lossy(&chunk).into_owned();
-                            emitted_stdout_hasher.update(utf8.as_bytes());
-                            Some(utf8)
-                        } else {
-                            None
-                        };
-                        if emit_stream_frame {
-                            emitted_stream_hasher.update(&chunk);
-                        }
+            let exec_result = Box::pin(executor.execute_with_stdout_sink(
+                &command,
+                stdin_rx,
+                |chunk| {
+                    let relay_client = Arc::clone(&relay_client);
+                    let cid = cid.clone();
+                    let call_nonce = call_nonce_for_task.clone();
+                    let instance_id = instance_id.clone();
+                    let grant_crypto = grant_crypto.clone();
+                    let upload_semaphore = Arc::clone(&upload_semaphore);
+                    let upload_tasks = Arc::clone(&upload_tasks);
+                    let seq = next_seq;
+                    next_seq += 1;
+                    let offset_for_stream = next_stdout_offset;
+                    next_stdout_offset = next_stdout_offset.saturating_add(chunk.len() as u64);
+                    // PR #4c-2: mirror stdout bytes into the session ring in arrival order.
+                    session_ring::tee_stdout_str(&cid, &chunk);
+                    let chunk_utf8 = if emit_legacy_frame {
+                        let utf8 = String::from_utf8_lossy(&chunk).into_owned();
+                        emitted_stdout_hasher.update(utf8.as_bytes());
+                        Some(utf8)
+                    } else {
+                        None
+                    };
+                    if emit_stream_frame {
+                        emitted_stream_hasher.update(&chunk);
+                    }
 
-                        async move {
-                            let upload_fut = async move {
-                                let emit_ctx = FrameEmitContext {
-                                    relay_client: &relay_client,
-                                    grant_crypto: &grant_crypto,
-                                    call_id: &cid,
-                                    call_nonce: &call_nonce,
-                                    instance_id: &instance_id,
-                                };
-                                match delivery_mode {
-                                    FrameDeliveryMode::FrameOnly => {
-                                        Self::post_encrypted_legacy_frame(
-                                            &emit_ctx,
-                                            seq,
-                                            chunk_utf8.unwrap_or_default(),
-                                        )
-                                        .await
-                                    }
-                                    FrameDeliveryMode::StreamOnly => {
-                                        Self::post_encrypted_stream_frame(
-                                            &emit_ctx,
-                                            seq,
-                                            offset_for_stream,
-                                            &chunk,
-                                        )
-                                        .await
-                                    }
-                                    FrameDeliveryMode::Dual => {
-                                        let legacy_fut = Self::post_encrypted_legacy_frame(
-                                            &emit_ctx,
-                                            seq,
-                                            chunk_utf8.unwrap_or_default(),
-                                        );
-                                        let stream_fut = Self::post_encrypted_stream_frame(
-                                            &emit_ctx,
-                                            seq,
-                                            offset_for_stream,
-                                            &chunk,
-                                        );
-                                        let (legacy_result, stream_result) =
-                                            tokio::join!(legacy_fut, stream_fut);
-                                        if let Err(err) = stream_result {
-                                            tracing::debug!(
-                                                call_id = %cid,
-                                                ?err,
-                                                "parallel encrypted stream_frame emit failed"
-                                            );
-                                        }
-                                        legacy_result
-                                    }
-                                }
+                    Box::pin(async move {
+                        let upload_fut = async move {
+                            let emit_ctx = FrameEmitContext {
+                                relay_client: &relay_client,
+                                grant_crypto: &grant_crypto,
+                                call_id: &cid,
+                                call_nonce: &call_nonce,
+                                instance_id: &instance_id,
                             };
-
-                            if upload_concurrency <= 1 {
-                                return upload_fut.await;
+                            match delivery_mode {
+                                FrameDeliveryMode::FrameOnly => {
+                                    Self::post_encrypted_legacy_frame(
+                                        &emit_ctx,
+                                        seq,
+                                        chunk_utf8.unwrap_or_default(),
+                                    )
+                                    .await
+                                }
+                                FrameDeliveryMode::StreamOnly => {
+                                    Self::post_encrypted_stream_frame(
+                                        &emit_ctx,
+                                        seq,
+                                        offset_for_stream,
+                                        &chunk,
+                                    )
+                                    .await
+                                }
+                                FrameDeliveryMode::Dual => {
+                                    let legacy_fut = Self::post_encrypted_legacy_frame(
+                                        &emit_ctx,
+                                        seq,
+                                        chunk_utf8.unwrap_or_default(),
+                                    );
+                                    let stream_fut = Self::post_encrypted_stream_frame(
+                                        &emit_ctx,
+                                        seq,
+                                        offset_for_stream,
+                                        &chunk,
+                                    );
+                                    let (legacy_result, stream_result) =
+                                        tokio::join!(legacy_fut, stream_fut);
+                                    if let Err(err) = stream_result {
+                                        tracing::debug!(
+                                            call_id = %cid,
+                                            ?err,
+                                            "parallel encrypted stream_frame emit failed"
+                                        );
+                                    }
+                                    legacy_result
+                                }
                             }
-                            drain_completed_frame_uploads(&upload_tasks).await?;
-                            let permit = upload_semaphore.acquire_owned().await.map_err(|_| {
-                                BifrostError::Network("frame upload semaphore closed".to_string())
-                            })?;
-                            upload_tasks.lock().await.spawn(async move {
-                                let _permit = permit;
-                                upload_fut.await
-                            });
-                            Ok(())
+                        };
+
+                        if upload_concurrency <= 1 {
+                            return upload_fut.await;
                         }
-                    }),
-                )
-                .await;
+                        drain_completed_frame_uploads(&upload_tasks).await?;
+                        let permit = upload_semaphore.acquire_owned().await.map_err(|_| {
+                            BifrostError::Network("frame upload semaphore closed".to_string())
+                        })?;
+                        upload_tasks.lock().await.spawn(async move {
+                            let _permit = permit;
+                            upload_fut.await
+                        });
+                        Ok(())
+                    })
+                        as std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>
+                },
+            ))
+            .await;
 
             let result = match exec_result {
                 Ok(response) => match finish_frame_uploads(&upload_tasks).await {

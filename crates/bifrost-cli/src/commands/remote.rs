@@ -3951,6 +3951,127 @@ pub(crate) fn lookup_saved_connection_relay_url(selector: Option<&str>) -> Optio
     lookup_saved_connection_relay_url_in(&connections, selector)
 }
 
+pub(crate) fn has_paired_connection(selector: &str) -> bool {
+    let trimmed = selector.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(connections) = load_connections() else {
+        return false;
+    };
+    resolve_local_connection_with_terminal(&connections, Some(trimmed), false).is_ok()
+}
+
+pub(crate) struct RelayAdminSession {
+    caller: CallerRelayClient,
+    caller_identity: CallerPopIdentity,
+    conn: LocalConnection,
+    grant: GrantInfo,
+    transport: OpenCallTransportContext,
+}
+
+impl RelayAdminSession {
+    pub(crate) async fn connect(
+        relay_url: &str,
+        client_id: &str,
+        allow_insecure_http: bool,
+    ) -> bifrost_core::Result<Self> {
+        let opts = RemoteOptions {
+            relay_url: relay_url.to_string(),
+            client_id: Some(client_id.to_string()),
+            allow_insecure_http,
+            action: crate::cli::RemoteCommands::Conn {
+                action: crate::cli::RemoteConnCommands::Status,
+            },
+        };
+        let (caller, caller_identity, conn, grant, transport) =
+            resolve_remote_call_context(&opts).await?;
+        Ok(Self {
+            caller,
+            caller_identity,
+            conn,
+            grant,
+            transport,
+        })
+    }
+
+    pub(crate) async fn execute_admin_http(
+        &self,
+        req: &bifrost_admin::remote_invoke::admin_http_proxy::AdminHttpProxyRequest,
+    ) -> bifrost_core::Result<bifrost_admin::remote_invoke::admin_http_proxy::AdminHttpProxyResponse>
+    {
+        let (command, timeout_secs) = build_admin_http_remote_command(req)?;
+        let result = open_and_wait_remote_command(
+            &self.caller,
+            &self.conn,
+            &self.grant,
+            &self.caller_identity,
+            &self.transport,
+            &command,
+            timeout_secs,
+        )
+        .await?;
+        parse_admin_http_remote_result(result)
+    }
+}
+
+fn build_admin_http_remote_command(
+    req: &bifrost_admin::remote_invoke::admin_http_proxy::AdminHttpProxyRequest,
+) -> bifrost_core::Result<(BuiltRemoteCommand, u64)> {
+    let args_json = serde_json::to_string(req)
+        .map_err(|e| BifrostError::Config(format!("failed serializing admin.http request: {e}")))?;
+    let command = BuiltRemoteCommand {
+        kind: CommandKind::QueryReadonly,
+        label: "admin.http".to_string(),
+        command: Some("admin.http".to_string()),
+        args_json: Some(args_json),
+        query: None,
+        shell_exec: None,
+        render: RemoteRenderMode::Capture,
+        streaming_prefs: None,
+    };
+    let timeout_secs = req
+        .timeout_ms
+        .map(|ms| (ms / 1000).clamp(5, 120))
+        .unwrap_or(CALL_EVENT_TIMEOUT_SECS);
+    Ok((command, timeout_secs))
+}
+
+fn parse_admin_http_remote_result(
+    result: CallResult,
+) -> bifrost_core::Result<bifrost_admin::remote_invoke::admin_http_proxy::AdminHttpProxyResponse> {
+    if result.cancelled {
+        return Err(BifrostError::Config(
+            "remote admin.http call was cancelled".to_string(),
+        ));
+    }
+    if result.exit_code != 0 {
+        let detail = result
+            .stderr
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                result
+                    .stdout
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or("remote admin.http failed");
+        return Err(BifrostError::Config(format!(
+            "remote admin.http failed (exit {}): {detail}",
+            result.exit_code
+        )));
+    }
+    let stdout = result.stdout.unwrap_or_default();
+    serde_json::from_str(stdout.trim()).map_err(|e| {
+        BifrostError::Config(format!(
+            "remote admin.http returned invalid response JSON: {e}"
+        ))
+    })
+}
+
 fn lookup_saved_connection_relay_url_in(
     connections: &[LocalConnection],
     selector: Option<&str>,
@@ -16398,5 +16519,105 @@ mod coverage_boost_v3 {
                 .to_string(),
         );
         assert!(is_grant_session_token_invalid_error(&relay_401));
+    }
+
+    #[test]
+    fn relay_admin_session_helpers_cover_command_build_and_result_parsing() {
+        assert!(!has_paired_connection(""));
+        assert!(!has_paired_connection("   "));
+        assert!(!has_paired_connection("nonexistent-device-xyz-999"));
+
+        let req = bifrost_admin::remote_invoke::admin_http_proxy::AdminHttpProxyRequest {
+            method: "GET".to_string(),
+            path: "/_bifrost/api/status".to_string(),
+            headers: vec![("X-A".to_string(), "1".to_string())],
+            body_base64: None,
+            timeout_ms: Some(2_000),
+        };
+        let (cmd, timeout_secs) = build_admin_http_remote_command(&req).unwrap();
+        assert_eq!(cmd.label, "admin.http");
+        assert_eq!(cmd.command.as_deref(), Some("admin.http"));
+        assert_eq!(timeout_secs, 5);
+
+        let default_req = bifrost_admin::remote_invoke::admin_http_proxy::AdminHttpProxyRequest {
+            method: "GET".to_string(),
+            path: "/_bifrost/api/status".to_string(),
+            headers: vec![],
+            body_base64: None,
+            timeout_ms: None,
+        };
+        let (_cmd2, default_timeout) = build_admin_http_remote_command(&default_req).unwrap();
+        assert_eq!(default_timeout, CALL_EVENT_TIMEOUT_SECS);
+
+        let ok_resp = bifrost_admin::remote_invoke::admin_http_proxy::AdminHttpProxyResponse {
+            status: 200,
+            headers: vec![("Content-Type".to_string(), "application/json".to_string())],
+            body_base64: "e30=".to_string(),
+            truncated: false,
+        };
+        let parsed = parse_admin_http_remote_result(CallResult {
+            exit_code: 0,
+            stdout: Some(serde_json::to_string(&ok_resp).unwrap()),
+            stderr: None,
+            duration_ms: Some(10),
+            cancelled: false,
+        })
+        .unwrap();
+        assert_eq!(parsed.status, 200);
+
+        assert!(parse_admin_http_remote_result(CallResult {
+            exit_code: 0,
+            stdout: None,
+            stderr: None,
+            duration_ms: None,
+            cancelled: true,
+        })
+        .unwrap_err()
+        .to_string()
+        .contains("cancelled"));
+
+        assert!(parse_admin_http_remote_result(CallResult {
+            exit_code: 2,
+            stdout: None,
+            stderr: Some("boom stderr".to_string()),
+            duration_ms: None,
+            cancelled: false,
+        })
+        .unwrap_err()
+        .to_string()
+        .contains("boom stderr"));
+
+        assert!(parse_admin_http_remote_result(CallResult {
+            exit_code: 3,
+            stdout: Some("boom stdout".to_string()),
+            stderr: Some("  ".to_string()),
+            duration_ms: None,
+            cancelled: false,
+        })
+        .unwrap_err()
+        .to_string()
+        .contains("boom stdout"));
+
+        assert!(parse_admin_http_remote_result(CallResult {
+            exit_code: 4,
+            stdout: None,
+            stderr: None,
+            duration_ms: None,
+            cancelled: false,
+        })
+        .unwrap_err()
+        .to_string()
+        .contains("remote admin.http failed"));
+
+        assert!(parse_admin_http_remote_result(CallResult {
+            exit_code: 0,
+            stdout: Some("not-json".to_string()),
+            stderr: None,
+            duration_ms: None,
+            cancelled: false,
+        })
+        .unwrap_err()
+        .to_string()
+        .contains("invalid response JSON"));
     }
 }

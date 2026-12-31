@@ -524,7 +524,7 @@ fn target_command(args: Vec<OsString>) -> Result<()> {
     Ok(())
 }
 
-fn validate_client_command(command: &Commands) -> Result<()> {
+pub(crate) fn validate_client_command(command: &Commands) -> Result<()> {
     let unsupported = match command {
         Commands::Device { action: super::device::DeviceCommand::Bonjour { .. } } => Some("Run device bonjour locally on the connected Mac"),
         Commands::Status { tui: false, .. }
@@ -547,8 +547,31 @@ fn validate_client_command(command: &Commands) -> Result<()> {
         | Commands::Workers(_)
         | Commands::Notify(_)
         | Commands::Diagnostics(_)
+        | Commands::Im { .. }
         | Commands::Agent {
-            action: crate::cli::AgentCommands::Skills { .. },
+            action:
+                crate::cli::AgentCommands::Run { .. }
+                | crate::cli::AgentCommands::Guide { .. }
+                | crate::cli::AgentCommands::Spawn { .. }
+                | crate::cli::AgentCommands::List { .. }
+                | crate::cli::AgentCommands::Status { .. }
+                | crate::cli::AgentCommands::Result { .. }
+                | crate::cli::AgentCommands::Logs { .. }
+                | crate::cli::AgentCommands::Send { .. }
+                | crate::cli::AgentCommands::Stop { .. }
+                | crate::cli::AgentCommands::Retry { .. }
+                | crate::cli::AgentCommands::Archive { .. }
+                | crate::cli::AgentCommands::Delete { .. }
+                | crate::cli::AgentCommands::Wait { .. }
+                | crate::cli::AgentCommands::Ask { .. }
+                | crate::cli::AgentCommands::Answer { .. }
+                | crate::cli::AgentCommands::Sessions { .. }
+                | crate::cli::AgentCommands::Adopt { .. }
+                | crate::cli::AgentCommands::Devices { .. }
+                | crate::cli::AgentCommands::Workspaces { .. }
+                | crate::cli::AgentCommands::Schedule { .. }
+                | crate::cli::AgentCommands::Followups { .. }
+                | crate::cli::AgentCommands::Skills { .. },
         }
         | Commands::Ca {
             action:
@@ -590,9 +613,9 @@ fn validate_client_command(command: &Commands) -> Result<()> {
         | Commands::AppIconWorker { .. }
         | Commands::AuxiliaryWorker { .. } => Some("internal worker commands are local-only"),
         Commands::Setting { .. } => Some("Remote Invoke settings are not part of Client mode"),
-        Commands::Im { .. } | Commands::Agent { .. } => {
-            Some("this gateway command does not route over Client transport yet")
-        }
+        Commands::Agent {
+            action: crate::cli::AgentCommands::ExternalRunnerWorker,
+        } => Some("internal worker commands are local-only"),
     };
     if let Some(reason) = unsupported {
         return Err(BifrostError::Config(format!(
@@ -706,31 +729,53 @@ fn get_runtime_device_target() -> Option<RuntimeDeviceTarget> {
 }
 
 pub fn activate_device_target(device: &str) -> Result<()> {
+    activate_device_target_with_relay_resolver(device, || None)
+}
+
+pub fn activate_device_target_with_relay_resolver(
+    device: &str,
+    resolve_relay_url: impl FnOnce() -> Option<String>,
+) -> Result<()> {
     let trimmed = device.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("local") {
         set_runtime_device_target(None);
         return Ok(());
     }
     let targets: TargetStore = read_toml(&targets_path()).unwrap_or_default();
-    if let Ok(target) = select_target(&targets, Some(trimmed)) {
-        let token = credential_for(&target, true).ok();
+    if let Ok(target) = find_target(&targets, trimmed) {
+        let token = credential_for(target, true).ok();
+        set_runtime_device_target(Some(RuntimeDeviceTarget {
+            base_url: target.base_url.clone(),
+            token,
+        }));
+        return Ok(());
+    }
+    if super::remote::has_paired_connection(trimmed) {
+        let effective_relay = super::remote::lookup_saved_connection_relay_url(Some(trimmed))
+            .or_else(resolve_relay_url)
+            .unwrap_or_else(|| "https://relay.bifrost.local".to_string());
+        let bridge_url =
+            super::relay_admin_bridge::start_relay_admin_bridge(&effective_relay, trimmed, false)?;
+        set_runtime_device_target(Some(RuntimeDeviceTarget {
+            base_url: bridge_url,
+            token: None,
+        }));
+        return Ok(());
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") || trimmed.contains(':') {
+        let target = select_target(&targets, Some(trimmed))?;
+        let token = std::env::var("BIFROST_ADMIN_TOKEN")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
         set_runtime_device_target(Some(RuntimeDeviceTarget {
             base_url: target.base_url,
             token,
         }));
         return Ok(());
     }
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") || trimmed.contains(':') {
-        let base_url = normalize_base_url(trimmed)?;
-        let token = std::env::var("BIFROST_ADMIN_TOKEN")
-            .ok()
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty());
-        set_runtime_device_target(Some(RuntimeDeviceTarget { base_url, token }));
-        return Ok(());
-    }
     Err(BifrostError::Config(format!(
-        "device target '{trimmed}' not found in saved Client targets. Add it with `bifrost client target add {trimmed} --url http://<host>:<port>` or pass an http(s):// URL directly."
+        "device target '{trimmed}' not found in saved Client targets or paired Remote Invoke devices. Pair via `bifrost remote conn up <pair-code>`, add a Client target via `bifrost client target add {trimmed} --url http://<host>:<port>`, or pass an https:// or loopback http:// URL directly."
     )))
 }
 
@@ -760,10 +805,14 @@ pub fn is_active() -> bool {
 }
 
 pub fn api_url(local_port: u16, path: &str) -> String {
+    api_url_with_host("127.0.0.1", local_port, path)
+}
+
+pub fn api_url_with_host(local_host: &str, local_port: u16, path: &str) -> String {
     if let Some(base_url) = active_base_url() {
         format!("{}/_bifrost/api{}", base_url.trim_end_matches('/'), path)
     } else {
-        format!("http://127.0.0.1:{local_port}/_bifrost/api{path}")
+        format!("http://{local_host}:{local_port}/_bifrost/api{path}")
     }
 }
 
@@ -899,6 +948,10 @@ mod tests {
 
     #[test]
     fn rejects_automation_and_install_mcp_commands_in_client_mode() {
+        run_with_large_stack(rejects_automation_and_install_mcp_commands_in_client_mode_inner);
+    }
+
+    fn rejects_automation_and_install_mcp_commands_in_client_mode_inner() {
         for argv in [
             vec!["bifrost", "browser", "status"],
             vec!["bifrost", "computer", "status"],
@@ -924,6 +977,14 @@ mod tests {
         clear_runtime_device_target();
         assert!(active_base_url().is_none());
         assert!(activate_device_target("definitely-nonexistent-device-target-xyz").is_err());
+        let plain_err = activate_device_target("http://198.51.100.10:9900").unwrap_err();
+        assert!(plain_err
+            .to_string()
+            .contains("refusing plain HTTP temporary target"));
+        assert_eq!(
+            api_url_with_host("127.0.0.1", 8899, "/im-gateway/providers"),
+            "http://127.0.0.1:8899/_bifrost/api/im-gateway/providers"
+        );
     }
 
     #[test]
@@ -987,6 +1048,9 @@ mod tests {
             vec!["bifrost", "whitelist", "status"],
             vec!["bifrost", "account", "list"],
             vec!["bifrost", "metrics", "summary"],
+            vec!["bifrost", "im", "provider", "list"],
+            vec!["bifrost", "agent", "list", "--json"],
+            vec!["bifrost", "agent", "skills", "list", "--json"],
         ];
         for argv in supported {
             let parsed = Cli::try_parse_from(argv.clone()).unwrap();
@@ -1005,6 +1069,7 @@ mod tests {
             vec!["bifrost", "system-proxy", "status"],
             vec!["bifrost", "remote", "conn", "status"],
             vec!["bifrost", "setting", "grant", "list"],
+            vec!["bifrost", "agent", "external-runner-worker"],
         ];
         for argv in unsupported {
             let parsed = Cli::try_parse_from(argv.clone()).unwrap();
@@ -1028,8 +1093,7 @@ mod tests {
 
         for argv in [
             vec!["bifrost", "status", "--tui"],
-            vec!["bifrost", "im", "--help"],
-            vec!["bifrost", "agent", "--help"],
+            vec!["bifrost", "agent", "external-runner-worker"],
         ] {
             match Cli::try_parse_from(argv.clone()) {
                 Ok(parsed) => assert!(
@@ -1040,5 +1104,39 @@ mod tests {
                 Err(error) => panic!("unexpected parse error for {argv:?}: {error}"),
             }
         }
+    }
+
+    #[test]
+    fn activate_device_target_rejects_plain_http_non_loopback_and_is_lazy_on_relay_lookup() {
+        let mut resolver_calls = 0usize;
+        assert!(activate_device_target_with_relay_resolver("local", || {
+            resolver_calls += 1;
+            Some("https://relay.example".to_string())
+        })
+        .is_ok());
+        assert!(activate_device_target_with_relay_resolver("", || {
+            resolver_calls += 1;
+            Some("https://relay.example".to_string())
+        })
+        .is_ok());
+        assert!(
+            activate_device_target_with_relay_resolver("http://127.0.0.1:19900", || {
+                resolver_calls += 1;
+                Some("https://relay.example".to_string())
+            })
+            .is_ok()
+        );
+        clear_runtime_device_target();
+        assert_eq!(resolver_calls, 0);
+        assert_eq!(
+            api_url_with_host("127.0.0.1", 9900, "/im-gateway/providers"),
+            "http://127.0.0.1:9900/_bifrost/api/im-gateway/providers"
+        );
+        let err = activate_device_target_with_relay_resolver("http://198.51.100.10:9900", || None)
+            .expect_err("non-loopback plain HTTP must fail closed");
+        assert!(
+            err.to_string().contains("plain HTTP") || err.to_string().contains("HTTPS"),
+            "unexpected error: {err}"
+        );
     }
 }

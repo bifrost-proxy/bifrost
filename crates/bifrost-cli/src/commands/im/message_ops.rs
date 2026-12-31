@@ -77,9 +77,10 @@ pub(super) fn http_request_json_with_status(
     body: Option<&Value>,
 ) -> Result<(u16, Value)> {
     let agent = bifrost_core::direct_ureq_agent();
+    let req = crate::commands::client::authenticated_request(&agent, method, url);
     let result = match body {
-        Some(payload) => agent.request(method, url).send_json(payload),
-        None => agent.request(method, url).call(),
+        Some(payload) => req.send_json(payload),
+        None => req.call(),
     };
     let (status, response) = match result {
         Ok(resp) => (resp.status(), resp),
@@ -797,7 +798,8 @@ fn handle_im_media_download(host: &str, port: u16, args: &[String]) -> Result<()
             urlencoding::encode(&resource_type)
         ),
     );
-    let result = bifrost_core::direct_ureq_agent().get(&url).call();
+    let agent = bifrost_core::direct_ureq_agent();
+    let result = crate::commands::client::authenticated_request(&agent, "GET", &url).call();
     let response = match result {
         Ok(resp) => resp,
         Err(ureq::Error::Status(status, resp)) => {

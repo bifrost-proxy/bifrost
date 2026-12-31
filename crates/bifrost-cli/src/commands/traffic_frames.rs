@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
 
-use bifrost_core::{parse_rules_tolerant, RequestContext, RulesResolver};
+use bifrost_core::{expand_rule_references, RequestContext, RuleParser, RulesResolver};
 use serde_json::{json, Value};
 
 use crate::cli::{DevtoolsFormat, RuleShareEnvCommands};
@@ -142,19 +142,46 @@ fn run_traffic_frames(
     Ok(EXIT_OK)
 }
 
-fn truncate_frame_payload(frame: &mut Value, max_bytes: usize) {
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> Option<String> {
+    if s.len() <= max_bytes {
+        return None;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut sliced = s[..end].to_string();
+    sliced.push_str("...");
+    Some(sliced)
+}
+
+fn truncate_frame_payload(frame: &mut Value, max_bytes: usize) -> bool {
+    let mut did_truncate = false;
     if let Some(obj) = frame.as_object_mut() {
-        for field in ["payload_preview", "full_payload", "payload"] {
+        for field in [
+            "payload_preview",
+            "raw_payload_preview",
+            "full_payload",
+            "raw_full_payload",
+            "payload",
+        ] {
             if let Some(s) = obj.get(field).and_then(Value::as_str) {
-                if s.chars().count() > max_bytes {
-                    let mut sliced: String = s.chars().take(max_bytes).collect();
-                    sliced.push_str("...");
+                if let Some(sliced) = truncate_utf8_bytes(s, max_bytes) {
                     obj.insert(field.to_string(), json!(sliced));
-                    obj.insert("truncated".to_string(), json!(true));
+                    did_truncate = true;
                 }
             }
         }
+        if let Some(nested) = obj.get_mut("frame") {
+            if truncate_frame_payload(nested, max_bytes) {
+                did_truncate = true;
+            }
+        }
+        if did_truncate {
+            obj.insert("truncated".to_string(), json!(true));
+        }
     }
+    did_truncate
 }
 
 pub fn handle_rule_validate(
@@ -237,58 +264,7 @@ pub fn execute_rule_test(
     json_flag: bool,
 ) -> i32 {
     let format = effective_format(DevtoolsFormat::Text, json_flag);
-    let res: AgentCliResult<Value> = (|| {
-        let list_val = client.get_json("/rules")?;
-        let items = list_val
-            .as_array()
-            .or_else(|| list_val.get("rules").and_then(Value::as_array))
-            .cloned()
-            .unwrap_or_default();
-
-        let mut all_rules = Vec::new();
-        let mut enabled_files = Vec::new();
-        for item in items {
-            let enabled = item["enabled"].as_bool().unwrap_or(false);
-            if !enabled {
-                continue;
-            }
-            let Some(name) = item["name"].as_str() else {
-                continue;
-            };
-            enabled_files.push(name.to_string());
-            if let Ok(detail) = client.get_json(&format!("/rules/{}", urlencoding::encode(name))) {
-                let content = detail["content"].as_str().unwrap_or_default();
-                let parsed = parse_rules_tolerant(content);
-                all_rules.extend(parsed.rules);
-            }
-        }
-        let resolver = RulesResolver::new(all_rules);
-        let mut ctx = RequestContext::from_url(target_url);
-        ctx.method = method_str.to_ascii_uppercase();
-        let resolved = resolver.resolve(&ctx);
-        let matched: Vec<Value> = resolved
-            .rules
-            .iter()
-            .map(|r| {
-                json!({
-                    "pattern": r.rule.pattern,
-                    "protocol": format!("{:?}", r.rule.protocol),
-                    "value": r.rule.value,
-                    "raw": r.rule.raw,
-                    "line": r.rule.line,
-                })
-            })
-            .collect();
-        Ok(json!({
-            "ok": true,
-            "url": target_url,
-            "method": ctx.method,
-            "enabled_rule_files": enabled_files,
-            "matched_count": matched.len(),
-            "matched_rules": matched,
-        }))
-    })();
-
+    let res = compute_rule_test_result(client, target_url, method_str);
     match res {
         Ok(val) => {
             match format {
@@ -317,6 +293,82 @@ pub fn execute_rule_test(
             err.exit_code
         }
     }
+}
+
+fn compute_rule_test_result(
+    client: &AdminJsonClient,
+    target_url: &str,
+    method_str: &str,
+) -> AgentCliResult<Value> {
+    let list_val = client.get_json("/rules")?;
+    let items = list_val
+        .as_array()
+        .or_else(|| list_val.get("rules").and_then(Value::as_array))
+        .cloned()
+        .unwrap_or_default();
+
+    let mut reference_catalog: HashMap<String, String> = HashMap::new();
+    let mut enabled_entries: Vec<(String, String)> = Vec::new();
+    let mut enabled_files = Vec::new();
+    for item in items {
+        let Some(name) = item["name"].as_str() else {
+            continue;
+        };
+        let enabled = item["enabled"].as_bool().unwrap_or(false);
+        if let Ok(detail) = client.get_json(&format!("/rules/{}", urlencoding::encode(name))) {
+            let content = detail["content"].as_str().unwrap_or_default().to_string();
+            reference_catalog.insert(name.to_string(), content.clone());
+            if enabled {
+                enabled_files.push(name.to_string());
+                enabled_entries.push((name.to_string(), content));
+            }
+        } else if enabled {
+            enabled_files.push(name.to_string());
+        }
+    }
+    let mut all_rules = Vec::new();
+    let mut reference_warnings = Vec::new();
+    let parser = RuleParser::new();
+    for (name, content) in enabled_entries {
+        let expanded = match expand_rule_references(&name, &content, &reference_catalog) {
+            Ok(text) => text,
+            Err(err) => {
+                reference_warnings.push(format!("{name}: {err}"));
+                content
+            }
+        };
+        let parsed = parser.parse_rules_tolerant(&expanded);
+        all_rules.extend(parsed.rules);
+    }
+    let resolver = RulesResolver::new(all_rules);
+    let mut ctx = RequestContext::from_url(target_url);
+    ctx.method = method_str.to_ascii_uppercase();
+    let resolved = resolver.resolve(&ctx);
+    let matched: Vec<Value> = resolved
+        .rules
+        .iter()
+        .map(|r| {
+            json!({
+                "pattern": r.rule.pattern,
+                "protocol": format!("{:?}", r.rule.protocol),
+                "value": r.rule.value,
+                "raw": r.rule.raw,
+                "line": r.rule.line,
+            })
+        })
+        .collect();
+    let mut result = json!({
+        "ok": true,
+        "url": target_url,
+        "method": ctx.method,
+        "enabled_rule_files": enabled_files,
+        "matched_count": matched.len(),
+        "matched_rules": matched,
+    });
+    if !reference_warnings.is_empty() {
+        result["warnings"] = json!(reference_warnings);
+    }
+    Ok(result)
 }
 
 pub fn handle_rule_share_env(port: u16, action: RuleShareEnvCommands) -> i32 {
@@ -671,5 +723,121 @@ mod tests {
             execute_script_test_via_api(&client, "request", "auth", None, Some(&inp), false),
             EXIT_OK
         );
+    }
+
+    #[test]
+    fn truncate_frame_payload_handles_raw_full_and_nested_frame_fields() {
+        let mut detail = json!({
+            "frame": {
+                "frame_id": 2,
+                "payload_preview": "abcdefghijkl",
+                "raw_payload_preview": "你好世界测试数据"
+            },
+            "full_payload": "0123456789abcdef",
+            "raw_full_payload": "raw-0123456789abcdef"
+        });
+        assert!(truncate_frame_payload(&mut detail, 8));
+        assert_eq!(detail["truncated"], json!(true));
+        assert_eq!(detail["full_payload"], json!("01234567..."));
+        assert_eq!(detail["raw_full_payload"], json!("raw-0123..."));
+        assert_eq!(detail["frame"]["truncated"], json!(true));
+        assert_eq!(detail["frame"]["payload_preview"], json!("abcdefgh..."));
+        assert_eq!(detail["frame"]["raw_payload_preview"], json!("你好..."));
+
+        let mut short = json!({"full_payload": "ok", "frame": {"payload_preview": "ok"}});
+        assert!(!truncate_frame_payload(&mut short, 8));
+        assert!(short.get("truncated").is_none());
+    }
+
+    #[test]
+    fn rule_test_expands_at_ref_to_disabled_rule_file() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let server = rt.block_on(async {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/_bifrost/api/rules"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                    {"name": "entry", "enabled": true},
+                    {"name": "shared", "enabled": false}
+                ])))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/_bifrost/api/rules/entry"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "name": "entry",
+                    "enabled": true,
+                    "content": "@shared\n"
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/_bifrost/api/rules/shared"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "name": "shared",
+                    "enabled": false,
+                    "content": "*.shared.test http://127.0.0.1:9001\n"
+                })))
+                .mount(&server)
+                .await;
+            server
+        });
+        let client = AdminJsonClient::with_base_url(server.uri(), Duration::from_secs(2));
+        let result =
+            compute_rule_test_result(&client, "https://api.shared.test/v1", "GET").unwrap();
+        assert_eq!(result["matched_count"], json!(1));
+        assert_eq!(
+            result["matched_rules"][0]["pattern"],
+            json!("*.shared.test")
+        );
+        assert_eq!(result["enabled_rule_files"], json!(["entry"]));
+        assert_eq!(
+            execute_rule_test(&client, "https://api.shared.test/v1", "GET", true),
+            EXIT_OK
+        );
+    }
+
+    #[test]
+    fn rule_test_records_warning_on_cyclic_at_reference() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let server = rt.block_on(async {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/_bifrost/api/rules"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                    {"name": "cycle_a", "enabled": true},
+                    {"name": "cycle_b", "enabled": false},
+                    {"name": "missing_detail", "enabled": true}
+                ])))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/_bifrost/api/rules/cycle_a"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "name": "cycle_a",
+                    "enabled": true,
+                    "content": "@cycle_b\n"
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/_bifrost/api/rules/cycle_b"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "name": "cycle_b",
+                    "enabled": false,
+                    "content": "@cycle_a\n"
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/_bifrost/api/rules/missing_detail"))
+                .respond_with(ResponseTemplate::new(404))
+                .mount(&server)
+                .await;
+            server
+        });
+        let client = AdminJsonClient::with_base_url(server.uri(), Duration::from_secs(2));
+        let res = compute_rule_test_result(&client, "https://example.test/x", "GET").unwrap();
+        assert!(res["warnings"].as_array().is_some_and(|w| !w.is_empty()));
     }
 }

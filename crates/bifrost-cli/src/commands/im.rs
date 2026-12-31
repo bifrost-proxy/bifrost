@@ -29,6 +29,7 @@ use schedule::handle_im_schedule;
 
 use bifrost_core::{text::truncate_chars_with_suffix, Result};
 
+#[cfg(test)]
 const IM_GATEWAY_API_PREFIX: &str = "/_bifrost/api/im-gateway";
 const DEFAULT_IM_PROVIDER_ID: &str = "feishu-main";
 const DEFAULT_BUILTIN_RUNNERS_HINT: &str = "codex, traex, Claude Code";
@@ -2595,13 +2596,13 @@ fn provider_url(host: &str, port: u16, id: &str, suffix: &str) -> String {
 }
 
 fn api_url(host: &str, port: u16, path: &str) -> String {
-    format!("http://{}:{}{}{}", host, port, IM_GATEWAY_API_PREFIX, path)
+    super::client::api_url_with_host(host, port, &format!("/im-gateway{path}"))
 }
 
 fn http_get(url: &str) -> Result<Value> {
     debug!(url = %url, "im: GET");
-    let resp = bifrost_core::direct_ureq_agent()
-        .get(url)
+    let agent = bifrost_core::direct_ureq_agent();
+    let resp = super::client::authenticated_request(&agent, "GET", url)
         .call()
         .map_err(|e| bifrost_core::BifrostError::Network(format!("HTTP GET failed: {}", e)))?;
     let body_str = resp.into_string().map_err(|e| {
@@ -2615,8 +2616,8 @@ fn http_get(url: &str) -> Result<Value> {
 
 fn http_post(url: &str, body: &Value) -> Result<Value> {
     debug!(url = %url, "im: POST");
-    let resp = bifrost_core::direct_ureq_agent()
-        .post(url)
+    let agent = bifrost_core::direct_ureq_agent();
+    let resp = super::client::authenticated_request(&agent, "POST", url)
         .send_json(body)
         .map_err(|e| bifrost_core::BifrostError::Network(format!("HTTP POST failed: {}", e)))?;
     let body_str = resp.into_string().map_err(|e| {
@@ -2630,7 +2631,8 @@ fn http_post(url: &str, body: &Value) -> Result<Value> {
 
 fn http_post_with_status(url: &str, body: &Value) -> Result<(u16, Value)> {
     debug!(url = %url, "im: POST");
-    let result = bifrost_core::direct_ureq_agent().post(url).send_json(body);
+    let agent = bifrost_core::direct_ureq_agent();
+    let result = super::client::authenticated_request(&agent, "POST", url).send_json(body);
     let (status, response) = match result {
         Ok(response) => (response.status(), response),
         Err(ureq::Error::Status(status, response)) => (status, response),
@@ -2641,9 +2643,9 @@ fn http_post_with_status(url: &str, body: &Value) -> Result<(u16, Value)> {
 
 fn http_post_bytes(url: &str, bytes: &[u8], content_type: &str) -> Result<Value> {
     debug!(url = %url, bytes = bytes.len(), "im: POST binary upload");
-    let request = bifrost_core::direct_ureq_agent()
-        .post(url)
-        .set("Content-Type", content_type);
+    let agent = bifrost_core::direct_ureq_agent();
+    let request =
+        super::client::authenticated_request(&agent, "POST", url).set("Content-Type", content_type);
     let result = request.send_bytes(bytes);
     match result {
         Ok(response) => read_im_json_response(response),
@@ -2656,8 +2658,8 @@ fn http_post_bytes(url: &str, bytes: &[u8], content_type: &str) -> Result<Value>
 #[rustfmt::skip] fn read_im_json_response(response: ureq::Response) -> Result<Value> { let body = response.into_string().map_err(|error| bifrost_core::BifrostError::Parse(format!("failed to read response: {error}")))?; serde_json::from_str(&body).map_err(|error| bifrost_core::BifrostError::Parse(format!("failed to parse response: {error}"))) }
 fn http_patch(url: &str, body: &Value) -> Result<Value> {
     debug!(url = %url, "im: PATCH");
-    let resp = bifrost_core::direct_ureq_agent()
-        .request("PATCH", url)
+    let agent = bifrost_core::direct_ureq_agent();
+    let resp = super::client::authenticated_request(&agent, "PATCH", url)
         .send_json(body)
         .map_err(|e| bifrost_core::BifrostError::Network(format!("HTTP PATCH failed: {}", e)))?;
     let body_str = resp.into_string().map_err(|e| {
@@ -2671,8 +2673,8 @@ fn http_patch(url: &str, body: &Value) -> Result<Value> {
 
 fn http_delete(url: &str) -> Result<Value> {
     debug!(url = %url, "im: DELETE");
-    let resp = bifrost_core::direct_ureq_agent()
-        .delete(url)
+    let agent = bifrost_core::direct_ureq_agent();
+    let resp = super::client::authenticated_request(&agent, "DELETE", url)
         .call()
         .map_err(|e| bifrost_core::BifrostError::Network(format!("HTTP DELETE failed: {}", e)))?;
     let text = resp.into_string().unwrap_or_default();

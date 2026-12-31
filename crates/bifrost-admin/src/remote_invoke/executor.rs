@@ -322,6 +322,14 @@ enum SearchServiceEvent {
     Progress(crate::search::SearchProgress),
 }
 
+#[inline(never)]
+fn box_async<F, Fut>(build: F) -> std::pin::Pin<Box<Fut>>
+where
+    F: FnOnce() -> Fut,
+{
+    Box::pin(build())
+}
+
 impl RemoteInvokeExecutor {
     pub fn new(admin_host: &str, admin_port: u16) -> Self {
         // This executor only constructs plain HTTP Admin URLs.
@@ -400,12 +408,10 @@ impl RemoteInvokeExecutor {
                         Err(BifrostError::Config(stderr))
                     } else if let Some(query) = &command.query {
                         self.validate_query(query)?;
-                        self.dispatch_query_with_stdout_sink(query, &mut on_stdout)
+                        box_async(|| self.dispatch_query_with_stdout_sink(query, &mut on_stdout))
                             .await
-                    } else if command.command == "status" {
-                        let args = self.parse_and_validate_args(command)?;
-                        self.dispatch_with_stdout_sink(&command.command, &args, &mut on_stdout)
-                            .await
+                    } else if command.command == "status" || command.command == "admin.http" {
+                        box_async(|| self.dispatch_with_stdout_sink(command, &mut on_stdout)).await
                     } else {
                         Err(BifrostError::Config(
                             "legacy remote query commands are not supported".to_string(),
@@ -413,29 +419,30 @@ impl RemoteInvokeExecutor {
                     }
                 }
                 super::types::CommandKind::ShellExec => {
-                    return self
-                        .execute_shell_exec(command, stdin_rx, &mut on_stdout)
-                        .await;
+                    return box_async(|| {
+                        self.execute_shell_exec(command, stdin_rx, &mut on_stdout)
+                    })
+                    .await;
                 }
                 super::types::CommandKind::File => {
-                    let body = self.execute_file_op(command).await?;
+                    let body = box_async(|| self.execute_file_op(command)).await?;
                     self.emit_stdout(&mut on_stdout, body).await
                 }
                 super::types::CommandKind::PowerMgmt => {
-                    let body = self.execute_power_op(command).await?;
+                    let body = box_async(|| self.execute_power_op(command)).await?;
                     self.emit_stdout(&mut on_stdout, body).await
                 }
                 super::types::CommandKind::ImGateway => {
-                    return self.execute_im_gateway_op(command).await;
+                    return box_async(|| self.execute_im_gateway_op(command)).await;
                 }
                 super::types::CommandKind::ComputerUse => {
-                    match Box::pin(self.execute_computer_op(command)).await {
+                    match box_async(|| self.execute_computer_op(command)).await {
                         Ok(body) => self.emit_stdout(&mut on_stdout, body).await,
                         Err(e) => Err(e),
                     }
                 }
                 super::types::CommandKind::BrowserUse => {
-                    match Box::pin(self.execute_browser_op(command)).await {
+                    match box_async(|| self.execute_browser_op(command)).await {
                         Ok(body) => self.emit_stdout(&mut on_stdout, body).await,
                         Err(e) => Err(e),
                     }
@@ -3197,24 +3204,35 @@ impl RemoteInvokeExecutor {
 
     async fn dispatch_with_stdout_sink<F, Fut>(
         &self,
-        command: &str,
-        _args: &CommandArgs,
+        command: &RemoteCommand,
         on_stdout: &mut F,
     ) -> Result<String>
     where
         F: FnMut(Vec<u8>) -> Fut,
         Fut: Future<Output = Result<()>>,
     {
-        match command {
+        let body = match command.command.as_str() {
             "status" => {
-                let body = self.get_status().await?;
-                self.emit_stdout(on_stdout, body).await
+                let _args = self.parse_and_validate_args(command)?;
+                self.get_status().await?
             }
-            _ => Err(BifrostError::Config(format!(
-                "unhandled command: {}",
-                command
-            ))),
-        }
+            "admin.http" => {
+                super::admin_http_proxy::execute_admin_http_proxy_boxed(
+                    &self.http,
+                    &self.admin_host,
+                    self.admin_port,
+                    command.args_json.as_deref().unwrap_or("{}"),
+                )
+                .await?
+            }
+            _ => {
+                return Err(BifrostError::Config(format!(
+                    "unhandled command: {}",
+                    command.command
+                )));
+            }
+        };
+        self.emit_stdout(on_stdout, body).await
     }
 
     fn base_url(&self) -> String {

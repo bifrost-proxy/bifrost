@@ -28,8 +28,15 @@ use crate::process::read_runtime_port;
 
 const DEFAULT_PORT: u16 = 9900;
 
-fn activate_cli_device_or_exit(dev: &str) {
-    if let Err(err) = commands::client::activate_device_target(dev) {
+fn is_non_local_device(dev: &str) -> bool {
+    let trimmed = dev.trim();
+    !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("local")
+}
+
+fn activate_cli_device_or_exit(dev: &str, cli_port: u16) {
+    if let Err(err) = commands::client::activate_device_target_with_relay_resolver(dev, || {
+        Some(resolve_remote_relay_url(None, cli_port))
+    }) {
         eprintln!("Error: {err}");
         std::process::exit(1);
     }
@@ -434,7 +441,21 @@ pub(crate) fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
             )
         );
         if !is_own_device_transport {
-            activate_cli_device_or_exit(dev);
+            if is_non_local_device(dev) {
+                match cli.command.as_ref() {
+                    Some(cmd) => {
+                        if let Err(err) = commands::client::validate_client_command(cmd) {
+                            eprintln!("Error: {err}");
+                            std::process::exit(1);
+                        }
+                    }
+                    None => {
+                        eprintln!("Error: command is not supported with remote --device: service lifecycle commands require local access");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            activate_cli_device_or_exit(dev, cli.port);
         }
     }
 
@@ -810,7 +831,7 @@ pub(crate) fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
         },
         Some(Commands::Devtools(invocation)) => {
             if let Some(dev) = invocation.global.device.as_deref() {
-                activate_cli_device_or_exit(dev);
+                activate_cli_device_or_exit(dev, cli.port);
             }
             let exit_code =
                 commands::handle_devtools_command(get_effective_port(cli.port), *invocation);
@@ -818,7 +839,7 @@ pub(crate) fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
         }
         Some(Commands::Breakpoint(invocation)) => {
             if let Some(dev) = invocation.common.device.as_deref() {
-                activate_cli_device_or_exit(dev);
+                activate_cli_device_or_exit(dev, cli.port);
             }
             let exit_code =
                 commands::handle_breakpoint_command(get_effective_port(cli.port), *invocation);
@@ -826,7 +847,7 @@ pub(crate) fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
         }
         Some(Commands::Replay(invocation)) => {
             if let Some(dev) = invocation.common.device.as_deref() {
-                activate_cli_device_or_exit(dev);
+                activate_cli_device_or_exit(dev, cli.port);
             }
             let exit_code =
                 commands::handle_replay_command(get_effective_port(cli.port), *invocation);
@@ -834,7 +855,7 @@ pub(crate) fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
         }
         Some(Commands::Workers(invocation)) => {
             if let Some(dev) = invocation.common.device.as_deref() {
-                activate_cli_device_or_exit(dev);
+                activate_cli_device_or_exit(dev, cli.port);
             }
             let exit_code =
                 commands::handle_workers_command(get_effective_port(cli.port), *invocation);
@@ -842,7 +863,7 @@ pub(crate) fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
         }
         Some(Commands::Notify(invocation)) => {
             if let Some(dev) = invocation.common.device.as_deref() {
-                activate_cli_device_or_exit(dev);
+                activate_cli_device_or_exit(dev, cli.port);
             }
             let exit_code =
                 commands::handle_notify_command(get_effective_port(cli.port), *invocation);
@@ -850,7 +871,7 @@ pub(crate) fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
         }
         Some(Commands::Diagnostics(invocation)) => {
             if let Some(dev) = invocation.common.device.as_deref() {
-                activate_cli_device_or_exit(dev);
+                activate_cli_device_or_exit(dev, cli.port);
             }
             let exit_code =
                 commands::handle_diagnostics_command(get_effective_port(cli.port), *invocation);

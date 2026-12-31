@@ -433,6 +433,10 @@ mod tests {
 
     #[test]
     fn breakpoint_cli_end_to_end_wiremock() {
+        crate::run_with_large_stack(breakpoint_cli_end_to_end_wiremock_inner);
+    }
+
+    fn breakpoint_cli_end_to_end_wiremock_inner() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let server = rt.block_on(async {
             let server = MockServer::start().await;

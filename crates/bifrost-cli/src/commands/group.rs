@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::cli::{GroupCommands, GroupRuleCommands};
 
@@ -103,7 +103,7 @@ struct RemoteListPayload<T> {
     total: Option<u64>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 struct RemoteGroup {
     #[serde(default, deserialize_with = "nullable_string")]
     id: String,
@@ -116,7 +116,7 @@ struct RemoteGroup {
     create_time: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 struct GroupRulesResponse {
     group_id: String,
     group_name: String,
@@ -124,7 +124,7 @@ struct GroupRulesResponse {
     rules: Vec<GroupRuleInfo>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 struct GroupRuleInfo {
     name: String,
     enabled: bool,
@@ -136,7 +136,7 @@ struct GroupRuleInfo {
     updated_at: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 struct GroupRuleDetail {
     name: String,
     content: String,
@@ -148,7 +148,7 @@ struct GroupRuleDetail {
     sync: GroupRuleSyncInfo,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 struct GroupRuleSyncInfo {
     status: String,
     remote_id: Option<String>,
@@ -174,8 +174,9 @@ fn handle_group_command_with_port(action: GroupCommands, port: u16) -> bifrost_c
             keyword,
             limit,
             offset,
-        } => handle_group_list(port, keyword, limit, offset),
-        GroupCommands::Show { group_id } => handle_group_show(port, &group_id),
+            json,
+        } => handle_group_list(port, keyword, limit, offset, json),
+        GroupCommands::Show { group_id, json } => handle_group_show(port, &group_id, json),
         GroupCommands::Rule { action } => handle_group_rule_command_with_port(action, port),
     }
 }
@@ -185,6 +186,7 @@ fn handle_group_list(
     keyword: Option<String>,
     limit: usize,
     offset: usize,
+    json_output: bool,
 ) -> bifrost_core::Result<()> {
     let mut url = format!(
         "{}/group?offset={}&limit={}",
@@ -206,6 +208,20 @@ fn handle_group_list(
 
     let groups = body.data.list.unwrap_or_default();
     let total = body.data.total.unwrap_or(0);
+
+    if json_output {
+        let payload = serde_json::json!({
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "groups": groups,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string())
+        );
+        return Ok(());
+    }
 
     if groups.is_empty() {
         println!("No groups found.");
@@ -253,7 +269,7 @@ fn handle_group_list(
     Ok(())
 }
 
-fn handle_group_show(port: u16, group_id: &str) -> bifrost_core::Result<()> {
+fn handle_group_show(port: u16, group_id: &str, json_output: bool) -> bifrost_core::Result<()> {
     let url = format!(
         "{}/group/{}",
         base_url_for_port(port),
@@ -268,6 +284,13 @@ fn handle_group_show(port: u16, group_id: &str) -> bifrost_core::Result<()> {
     })?;
 
     let g = body.data;
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&g).unwrap_or_else(|_| "{}".to_string())
+        );
+        return Ok(());
+    }
     let vis = match &g.visibility {
         Some(serde_json::Value::Number(n)) if n.as_i64() == Some(1) => "public",
         Some(serde_json::Value::String(s)) if s == "public" => "public",
@@ -289,10 +312,12 @@ fn handle_group_rule_command_with_port(
     port: u16,
 ) -> bifrost_core::Result<()> {
     match action {
-        GroupRuleCommands::List { group_id } => handle_group_rule_list(port, &group_id),
-        GroupRuleCommands::Show { group_id, name } => {
-            handle_group_rule_show(port, &group_id, &name)
-        }
+        GroupRuleCommands::List { group_id, json } => handle_group_rule_list(port, &group_id, json),
+        GroupRuleCommands::Show {
+            group_id,
+            name,
+            json,
+        } => handle_group_rule_show(port, &group_id, &name, json),
         GroupRuleCommands::Add {
             group_id,
             name,
@@ -319,7 +344,11 @@ fn handle_group_rule_command_with_port(
     }
 }
 
-fn handle_group_rule_list(port: u16, group_id: &str) -> bifrost_core::Result<()> {
+fn handle_group_rule_list(
+    port: u16,
+    group_id: &str,
+    json_output: bool,
+) -> bifrost_core::Result<()> {
     let url = format!(
         "{}/group-rules/{}",
         base_url_for_port(port),
@@ -332,6 +361,14 @@ fn handle_group_rule_list(port: u16, group_id: &str) -> bifrost_core::Result<()>
     let body: GroupRulesResponse = resp.into_json().map_err(|e| {
         bifrost_core::BifrostError::Config(format!("Failed to parse response: {e}"))
     })?;
+
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&body).unwrap_or_else(|_| "{}".to_string())
+        );
+        return Ok(());
+    }
 
     println!("Group: {} ({})", body.group_name, body.group_id);
     println!("Writable: {}", if body.writable { "yes" } else { "no" });
@@ -354,7 +391,12 @@ fn handle_group_rule_list(port: u16, group_id: &str) -> bifrost_core::Result<()>
     Ok(())
 }
 
-fn handle_group_rule_show(port: u16, group_id: &str, rule_name: &str) -> bifrost_core::Result<()> {
+fn handle_group_rule_show(
+    port: u16,
+    group_id: &str,
+    rule_name: &str,
+    json_output: bool,
+) -> bifrost_core::Result<()> {
     let url = format!(
         "{}/group-rules/{}/{}",
         base_url_for_port(port),
@@ -368,6 +410,14 @@ fn handle_group_rule_show(port: u16, group_id: &str, rule_name: &str) -> bifrost
     let detail: GroupRuleDetail = resp.into_json().map_err(|e| {
         bifrost_core::BifrostError::Config(format!("Failed to parse response: {e}"))
     })?;
+
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&detail).unwrap_or_else(|_| "{}".to_string())
+        );
+        return Ok(());
+    }
 
     println!("Rule: {}", detail.name);
     println!(
@@ -733,6 +783,7 @@ mod tests {
                 keyword: None,
                 limit: 50,
                 offset: 0,
+                json: false,
             },
             port,
         );
@@ -762,6 +813,7 @@ mod tests {
                 keyword: Some("Alpha".to_string()),
                 limit: 10,
                 offset: 0,
+                json: false,
             },
             port,
         );
@@ -784,6 +836,7 @@ mod tests {
                 keyword: None,
                 limit: 50,
                 offset: 0,
+                json: false,
             },
             port,
         );
@@ -813,6 +866,7 @@ mod tests {
                 keyword: None,
                 limit: 2,
                 offset: 0,
+                json: false,
             },
             port,
         );
@@ -845,6 +899,7 @@ mod tests {
                 keyword: None,
                 limit: 2,
                 offset: 2,
+                json: false,
             },
             port,
         );
@@ -876,6 +931,7 @@ mod tests {
                 keyword: None,
                 limit: 2,
                 offset: 4,
+                json: false,
             },
             port,
         );
@@ -907,6 +963,7 @@ mod tests {
                 keyword: Some("Alpha".to_string()),
                 limit: 1,
                 offset: 2,
+                json: false,
             },
             port,
         );
@@ -937,6 +994,7 @@ mod tests {
                 keyword: None,
                 limit: 2,
                 offset: 10,
+                json: false,
             },
             port,
         );
@@ -958,6 +1016,7 @@ mod tests {
         let result = handle_group_command_with_port(
             GroupCommands::Show {
                 group_id: "g1".to_string(),
+                json: false,
             },
             port,
         );
@@ -987,6 +1046,7 @@ mod tests {
             GroupCommands::Rule {
                 action: GroupRuleCommands::List {
                     group_id: "g1".to_string(),
+                    json: false,
                 },
             },
             port,
@@ -1014,6 +1074,7 @@ mod tests {
             GroupCommands::Rule {
                 action: GroupRuleCommands::List {
                     group_id: "g1".to_string(),
+                    json: false,
                 },
             },
             port,
@@ -1046,6 +1107,7 @@ mod tests {
                 action: GroupRuleCommands::Show {
                     group_id: "g1".to_string(),
                     name: "my-rule".to_string(),
+                    json: false,
                 },
             },
             port,
@@ -1081,6 +1143,7 @@ mod tests {
                 action: GroupRuleCommands::Show {
                     group_id: "g1".to_string(),
                     name: "disabled-rule".to_string(),
+                    json: false,
                 },
             },
             port,
@@ -1388,6 +1451,7 @@ mod tests {
                 keyword: None,
                 limit: 50,
                 offset: 0,
+                json: false,
             },
             19999,
         );
@@ -1410,6 +1474,7 @@ mod tests {
         let result = handle_group_command_with_port(
             GroupCommands::Show {
                 group_id: "g3".to_string(),
+                json: false,
             },
             port,
         );
@@ -1469,6 +1534,7 @@ mod tests {
                 keyword: None,
                 limit: 50,
                 offset: 0,
+                json: false,
             },
             port,
         );
@@ -1498,6 +1564,7 @@ mod tests {
                 keyword: None,
                 limit: 50,
                 offset: 0,
+                json: false,
             },
             port,
         );
@@ -1558,6 +1625,7 @@ mod tests {
                 action: GroupRuleCommands::Show {
                     group_id: "group/with/slash".to_string(),
                     name: "rule with spaces".to_string(),
+                    json: false,
                 },
             },
             port,
@@ -1567,5 +1635,63 @@ mod tests {
         let logs = server.stop();
         assert!(logs[0].contains("group%2Fwith%2Fslash"));
         assert!(logs[0].contains("rule%20with%20spaces"));
+    }
+
+    #[test]
+    fn test_group_and_group_rule_json_outputs() {
+        let list_json = r#"{"code":0,"message":"ok","data":{"list":[{"id":"g1","name":"Core","what":"desc","visibility":1,"create_time":"2026-01-01"}],"total":1}}"#;
+        let show_json = r#"{"code":0,"message":"ok","data":{"id":"g1","name":"Core","what":"desc","visibility":"public","create_time":"2026-01-01"}}"#;
+        let rules_json = r#"{"group_id":"g1","group_name":"Core","writable":true,"rules":[{"name":"dev","enabled":true,"sort_order":0,"rule_count":1,"created_at":"2026-01-01","updated_at":"2026-01-02"}]}"#;
+        let rule_show_json = r#"{"name":"dev","content":"a.test http://127.0.0.1","enabled":true,"sort_order":0,"created_at":"2026-01-01","updated_at":"2026-01-02","sync":{"status":"synced","remote_id":"r1","remote_updated_at":null}}"#;
+
+        let server = MockServer::start(vec![
+            (200, list_json),
+            (200, show_json),
+            (200, rules_json),
+            (200, rule_show_json),
+        ]);
+        let port = mock_port_for_admin(server.port);
+
+        assert!(handle_group_command_with_port(
+            GroupCommands::List {
+                keyword: None,
+                limit: 20,
+                offset: 0,
+                json: true,
+            },
+            port
+        )
+        .is_ok());
+        assert!(handle_group_command_with_port(
+            GroupCommands::Show {
+                group_id: "g1".to_string(),
+                json: true,
+            },
+            port
+        )
+        .is_ok());
+        assert!(handle_group_command_with_port(
+            GroupCommands::Rule {
+                action: GroupRuleCommands::List {
+                    group_id: "g1".to_string(),
+                    json: true,
+                },
+            },
+            port
+        )
+        .is_ok());
+        assert!(handle_group_command_with_port(
+            GroupCommands::Rule {
+                action: GroupRuleCommands::Show {
+                    group_id: "g1".to_string(),
+                    name: "dev".to_string(),
+                    json: true,
+                },
+            },
+            port
+        )
+        .is_ok());
+        let logs = server.stop();
+        assert_eq!(logs.len(), 4);
     }
 }

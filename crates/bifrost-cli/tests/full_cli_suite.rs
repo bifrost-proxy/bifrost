@@ -111,10 +111,32 @@ async fn full_cli_suite_binary_dispatches_all_agent_commands_and_device_routing(
         .mount(&server)
         .await;
 
-    // Agent skills
+    // Agent skills, IM providers, Agent manager, Group, Port
     Mock::given(method("GET"))
         .and(path("/_bifrost/api/im-gateway/agent/skills"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"skills": []})))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/_bifrost/api/im-gateway/providers"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"providers": []})))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/_bifrost/api/im-gateway/manager/tasks"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"agents": []})))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/_bifrost/api/group"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "code": 0, "message": "ok", "data": {"list": [{"id": "g1", "name": "Core", "what": "desc", "visibility": 1, "create_time": "2026-01-01"}], "total": 1}
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/_bifrost/api/ports"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
         .mount(&server)
         .await;
 
@@ -677,4 +699,77 @@ async fn full_cli_suite_binary_dispatches_all_agent_commands_and_device_routing(
         &["--device", &device_url, "script", "run", "s1", "--json"],
     );
     assert!(!missing_type.status.success());
+
+    // 7. Phase 2: im & agent remote routing via --device, long-tail --json, and fail-closed guards
+    let im_out = run_bifrost(
+        data_dir,
+        &["--device", &device_url, "im", "provider", "list", "--json"],
+    );
+    assert!(
+        im_out.status.success(),
+        "im provider list --device failed: {}",
+        String::from_utf8_lossy(&im_out.stderr)
+    );
+    assert_ok_json(
+        &run_bifrost(
+            data_dir,
+            &["--device", &device_url, "agent", "list", "--json"],
+        ),
+        "remote agent list --json",
+    );
+    assert_ok_json(
+        &run_bifrost(
+            data_dir,
+            &["--device", &device_url, "group", "list", "--json"],
+        ),
+        "remote group list --json",
+    );
+    assert_ok_json(
+        &run_bifrost(
+            data_dir,
+            &["--device", &device_url, "port", "list", "--json"],
+        ),
+        "remote port list --json",
+    );
+    let gen_ca = run_bifrost(data_dir, &["ca", "generate"]);
+    assert!(gen_ca.status.success(), "ca generate failed");
+    let ca_info = assert_ok_json(
+        &run_bifrost(data_dir, &["ca", "info", "--json"]),
+        "local ca info --json",
+    );
+    assert_eq!(ca_info["ok"], true);
+    assert_eq!(ca_info["certificate"]["is_ca"], true);
+
+    // Local-only lifecycle commands with non-local --device must fail closed before dispatch
+    let bad_stop = run_bifrost(data_dir, &["--device", &device_url, "stop"]);
+    assert!(!bad_stop.status.success());
+    let bad_stop_err = String::from_utf8_lossy(&bad_stop.stderr);
+    assert!(
+        bad_stop_err.contains("not supported in Client mode"),
+        "expected fail-closed client rejection, got: {bad_stop_err}"
+    );
+
+    // Internal worker under agent must remain local-only
+    let bad_worker = run_bifrost(
+        data_dir,
+        &["--device", &device_url, "agent", "external-runner-worker"],
+    );
+    assert!(!bad_worker.status.success());
+
+    // Unsaved non-loopback plain HTTP --device URL must fail closed
+    let bad_http = run_bifrost(
+        data_dir,
+        &[
+            "--device",
+            "http://198.51.100.10:9900",
+            "breakpoint",
+            "status",
+        ],
+    );
+    assert!(!bad_http.status.success());
+    let bad_http_err = String::from_utf8_lossy(&bad_http.stderr);
+    assert!(
+        bad_http_err.contains("plain HTTP") || bad_http_err.contains("HTTPS"),
+        "expected plain-HTTP rejection, got: {bad_http_err}"
+    );
 }
