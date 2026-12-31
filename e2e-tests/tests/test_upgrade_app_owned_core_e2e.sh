@@ -156,10 +156,14 @@ path.write_text(json.dumps({
 }))
 PY
 
+    # The upgrade POST bypasses the version cache. Keep its fresh lookup on the
+    # same fixture version as the desktop package, including in CI release builds.
     PORT="$(allocate_free_port)"
     BIFROST_DATA_DIR="$data_dir" \
     BIFROST_DESKTOP_CORE=1 \
     BIFROST_APP_INSTALL_DIR="$app_dir" \
+    BIFROST_UPGRADE_TEST_ALLOW_RELEASE_OVERRIDES=1 \
+    BIFROST_UPGRADE_TEST_LATEST_VERSION="$target_version" \
     BIFROST_APP_UPGRADE_TEST_PACKAGE="$package" \
     BIFROST_TEST_CLI_LOG="$cli_log" \
     BIFROST_TEST_CLI_VERSION_FILE="$ROOT/cli-version" \
