@@ -757,6 +757,11 @@ pub(crate) fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
                 std::process::exit(exit_code);
             }
         },
+        Some(Commands::Devtools(invocation)) => {
+            let exit_code =
+                commands::handle_devtools_command(get_effective_port(cli.port), *invocation);
+            std::process::exit(exit_code);
+        }
         Some(Commands::Traffic { action }) => match *action {
             TrafficCommands::List {
                 port,

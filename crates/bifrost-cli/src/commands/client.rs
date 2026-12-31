@@ -541,6 +541,7 @@ fn validate_client_command(command: &Commands) -> Result<()> {
         | Commands::Admin { .. }
         | Commands::Traffic { .. }
         | Commands::Capture { .. }
+        | Commands::Devtools(_)
         | Commands::Search(_)
         | Commands::Metrics { .. }
         | Commands::Login { .. }

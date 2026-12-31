@@ -13,6 +13,7 @@ pub mod client;
 mod completions;
 pub(crate) mod config;
 pub mod device;
+pub mod devtools;
 mod group;
 mod im;
 mod install_skill;
@@ -45,6 +46,8 @@ mod upgrade;
 mod upgrade_background;
 mod value;
 mod whitelist;
+
+pub use devtools::handle_devtools_command;
 
 #[cfg(test)]
 pub(crate) static UPGRADE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

@@ -287,3 +287,38 @@ fn im_help_lists_feishu_p0_p1_subcommands() {
         "im help should distinguish local messages log from remote history"
     );
 }
+
+#[test]
+fn devtools_help_exposes_agent_subcommands_and_global_flags() {
+    let help = run_help(&["devtools"]);
+    for expected in [
+        "status",
+        "doctor",
+        "pages",
+        "page",
+        "rules",
+        "diagnose",
+        "snapshot",
+        "dom",
+        "console",
+        "network",
+        "storage",
+        "eval",
+        "audit",
+        "wait",
+        "watch",
+        "cdp",
+        "--page",
+        "--tab",
+        "--format",
+        "--fresh",
+        "--timeout",
+    ] {
+        assert!(
+            help.contains(expected),
+            "devtools --help should contain {expected}"
+        );
+    }
+    let alias_help = run_help(&["dt"]);
+    assert!(alias_help.contains("diagnose"));
+}

@@ -20,6 +20,7 @@ description: "用 Bifrost CLI 管理本机代理、TLS、规则脚本、VPN 监�
 | --- | --- |
 | [skills/bifrost/references/proxy-and-rules.md](skills/bifrost/references/proxy-and-rules.md) | 本机代理启动、Client 直连 Admin API、TLS/CA/VPN、规则/组规则/变量/脚本、`port bind`、`policy` 路由策略、白名单、同步与升级 |
 | [skills/bifrost/references/traffic-and-replay.md](skills/bifrost/references/traffic-and-replay.md) | `traffic list/get/export/replay/auth-status`、`search`、`capture wait`、超高性能模式与脱敏 |
+| [skills/bifrost/references/devtools.md](skills/bifrost/references/devtools.md) | 代理页面调试 `bifrost devtools`（`dt`）：`pages`/`doctor`/`diagnose`/`rules`、`dom tree/query/styles/inspect`、`console`/`eval`/`audit`、`network --with-traffic`/`replay`、`storage`（默认脱敏）、`wait`/`watch`/`cdp` |
 | [skills/bifrost/references/im-agent.md](skills/bifrost/references/im-agent.md) | 飞书/微信 IM Gateway（`im provider/target/route/send/schedule`）、`agent run/guide` |
 | [skills/bifrost/references/remote-invoke.md](skills/bifrost/references/remote-invoke.md) | 经 Relay 远端配对连接（`remote conn`）、`remote exec`/`run`/`job`、`remote file`（读写/编辑/补丁/上传下载）、`remote traffic`/`search`、`remote keep-awake` |
 | [skills/bifrost/references/remote-automation.md](skills/bifrost/references/remote-automation.md) | 远端/本机桌面与浏览器自动化：`remote doctor`/`setup`（独立签名 `Bifrost Computer Use.app` 载体与扩展桥接）、`remote repl`（持久化 QuickJS REPL，多步首选）、`remote mcp --mode repl\|full --target`、`remote computer`（CUA）与 `remote browser`（BUA） |
