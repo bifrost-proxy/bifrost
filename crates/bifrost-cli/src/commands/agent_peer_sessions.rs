@@ -155,7 +155,6 @@ pub(crate) fn handle_agent_peer_session_read(
 mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
-    use std::path::PathBuf;
     use std::thread;
 
     use clap::Parser;
@@ -166,12 +165,15 @@ mod tests {
 
     #[test]
     fn peer_sessions_cli_parses_list_and_read_subcommands() {
+        let mgr_ws = std::env::temp_dir().join("bifrost-mgr-ws");
+        let mgr_ws_str = mgr_ws.to_string_lossy().to_string();
+
         let list_cli = Cli::try_parse_from([
             "bifrost",
             "agent",
             "sessions",
             "--workspace",
-            "/tmp/mgr-ws",
+            &mgr_ws_str,
             "--requester-session",
             "feishu-main:ou_owner",
             "--limit",
@@ -191,7 +193,7 @@ mod tests {
                         ..
                     },
             }) => {
-                assert_eq!(workspace.unwrap().to_string_lossy(), "/tmp/mgr-ws");
+                assert_eq!(workspace.unwrap(), mgr_ws);
                 assert_eq!(requester_session.as_deref(), Some("feishu-main:ou_owner"));
                 assert_eq!(limit, 5);
                 assert!(json);
@@ -208,7 +210,7 @@ mod tests {
             "--tail",
             "8",
             "--workspace",
-            "/tmp/mgr-ws",
+            &mgr_ws_str,
             "--requester-session",
             "feishu-main:ou_owner",
             "--json",
@@ -232,7 +234,7 @@ mod tests {
             }) => {
                 assert_eq!(session_key, "im:feishu-main:group:oc_1:thread:omt_1");
                 assert_eq!(tail, 8);
-                assert_eq!(workspace.unwrap().to_string_lossy(), "/tmp/mgr-ws");
+                assert_eq!(workspace.unwrap(), mgr_ws);
                 assert_eq!(requester_session.as_deref(), Some("feishu-main:ou_owner"));
                 assert!(json);
             }
@@ -242,6 +244,12 @@ mod tests {
 
     #[test]
     fn peer_sessions_cli_http_round_trips() {
+        let ws_path = std::env::temp_dir().join("bifrost-peer-ws");
+        let ws_str = ws_path.display().to_string();
+        let ws_encoded = urlencoding::encode(&ws_str).into_owned();
+        let ws_str_srv = ws_str.clone();
+        let ws_encoded_srv = ws_encoded.clone();
+
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let handle = thread::spawn(move || {
@@ -256,16 +264,16 @@ mod tests {
                         first_line.contains("/_bifrost/api/im-gateway/manager/peer-sessions?"),
                         "unexpected request line: {first_line}"
                     );
-                    assert!(first_line.contains("workspace=%2Ftmp%2Fws"));
+                    assert!(first_line.contains(&format!("workspace={ws_encoded_srv}")));
                     json!({
-                        "workspaceDir": "/tmp/ws",
+                        "workspaceDir": ws_str_srv,
                         "sessions": [{
                             "sessionKey": "wx-main:wx_owner",
                             "providerId": "wx-main",
                             "providerType": "weixin",
                             "scope": "direct:wx_owner",
                             "scopeKind": "direct",
-                            "workspaceDir": "/tmp/ws",
+                            "workspaceDir": ws_str_srv,
                             "status": "idle",
                             "trustLevel": "owner",
                             "lastActivity": "Hello",
@@ -287,7 +295,7 @@ mod tests {
                             "providerType": "weixin",
                             "scope": "direct:wx_owner",
                             "scopeKind": "direct",
-                            "workspaceDir": "/tmp/ws",
+                            "workspaceDir": ws_str_srv,
                             "status": "idle",
                             "trustLevel": "owner",
                             "updatedAt": 123
@@ -303,7 +311,7 @@ mod tests {
                     assert!(first_line.contains("provider=feishu-main"));
                     assert!(first_line.contains("requester_session=feishu-main%3Aou_1"));
                     assert!(first_line.contains("exclude=feishu-main%3Aou_1"));
-                    json!({ "workspaceDir": "/tmp/ws", "sessions": [] })
+                    json!({ "workspaceDir": ws_str_srv, "sessions": [] })
                 } else {
                     assert!(first_line.contains("max_chars=200"));
                     assert!(first_line.contains("provider=feishu-main"));
@@ -331,7 +339,7 @@ mod tests {
             AgentCommands::Sessions {
                 action: None,
                 adapter: None,
-                workspace: Some(PathBuf::from("/tmp/ws")),
+                workspace: Some(ws_path.clone()),
                 provider: None,
                 requester_session: None,
                 exclude: None,
@@ -349,7 +357,7 @@ mod tests {
                     session_key: "wx-main:wx_owner".into(),
                     tail: 6,
                     max_chars: None,
-                    workspace: Some(PathBuf::from("/tmp/ws")),
+                    workspace: Some(ws_path),
                     provider: None,
                     requester_session: None,
                     json: false,
