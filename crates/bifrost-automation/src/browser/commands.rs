@@ -58,6 +58,8 @@ impl BrowserService {
         enforce_scope(scope, tier, "browser_use", op)?;
 
         if op == "status" {
+            self.invalidate_endpoint_cache();
+            self.invalidate_tab_targets_cache(None);
             let override_ep = args.get("endpoint").and_then(Value::as_str);
             let verbose = args
                 .get("verbose")
@@ -194,6 +196,8 @@ impl BrowserService {
                 }));
             }
             "launch" => {
+                self.invalidate_endpoint_cache();
+                self.invalidate_tab_targets_cache(None);
                 let options = crate::browser::proxy_trust::parse_launch_options(args, proxy_port)?;
                 return Box::pin(self.launch_browser(config, data_dir, options)).await;
             }
@@ -338,6 +342,7 @@ impl BrowserService {
                         claim,
                     )
                     .await?;
+                self.invalidate_tab_targets_cache(Some(&endpoint));
                 if claim && !tab.id.is_empty() {
                     self.claimed_tabs.write().insert(
                         (endpoint, tab.id.clone()),
@@ -360,6 +365,7 @@ impl BrowserService {
                     AutomationError::InvalidArgument("close_tab requires 'tab_id'".to_string())
                 })?;
                 let closed = self.close_tab_any(&endpoint, data_dir, tab_id).await?;
+                self.invalidate_tab_targets_cache(Some(&endpoint));
                 self.claimed_tabs
                     .write()
                     .remove(&(endpoint.clone(), tab_id.into()));
@@ -371,6 +377,7 @@ impl BrowserService {
                 Ok(closed)
             }
             "finalize_tabs" => {
+                self.invalidate_tab_targets_cache(Some(&endpoint));
                 Box::pin(self.exec_finalize_tabs(&endpoint, data_dir, &caller_sid)).await
             }
             "state" => Box::pin(self.exec_state(&endpoint, data_dir, args, config)).await,
@@ -386,7 +393,11 @@ impl BrowserService {
                     enforce_origin_policy(&config.browser_use, url)?;
                     enforce_origin_capability(&config.browser_use, url, op)?;
                 }
-                let target = self.select_tab(&endpoint, data_dir, args).await?;
+                let has_origin_restrictions = !config.browser_use.allowed_origins.is_empty()
+                    || !config.browser_use.origin_policies.is_empty();
+                let target = self
+                    .select_tab_with_cache(&endpoint, data_dir, args, !has_origin_restrictions)
+                    .await?;
                 if op != "navigate" {
                     enforce_browser_operation_origin_policy(
                         &config.browser_use,
@@ -533,6 +544,12 @@ impl BrowserService {
                 ))
                 .await;
                 let mut res = res;
+                if res.is_err() {
+                    self.invalidate_endpoint_cache();
+                    self.invalidate_tab_targets_cache(Some(&endpoint));
+                } else if matches!(op, "navigate" | "back" | "forward" | "reload") {
+                    self.invalidate_tab_targets_cache(Some(&endpoint));
+                }
                 if op == "screenshot" {
                     if let Ok(ref mut val) = res {
                         self.record_tab_screenshot(&target.id, val);
@@ -574,7 +591,11 @@ impl BrowserService {
         args: &Value,
         config: &AutomationConfig,
     ) -> Result<Value> {
-        let target = self.select_tab(endpoint, data_dir, args).await?;
+        let has_origin_restrictions = !config.browser_use.allowed_origins.is_empty()
+            || !config.browser_use.origin_policies.is_empty();
+        let target = self
+            .select_tab_with_cache(endpoint, data_dir, args, !has_origin_restrictions)
+            .await?;
         enforce_origin_policy(&config.browser_use, &target.url)?;
         enforce_origin_capability(&config.browser_use, &target.url, "state")?;
         let disable_diff = args
@@ -610,6 +631,7 @@ impl BrowserService {
                 .get("include_bounds")
                 .and_then(Value::as_bool)
                 .unwrap_or(true),
+            interactive_only,
         };
         let title = target.title.clone();
         let url = target.url.clone();

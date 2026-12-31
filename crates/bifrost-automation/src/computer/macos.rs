@@ -1101,6 +1101,15 @@ impl ComputerBackend for MacOsComputerBackend {
         Ok(windows)
     }
 
+    fn list_on_screen_windows(&self) -> Result<Vec<WindowSummary>> {
+        if let Some(cached) = super::window_target::cached_request_windows() {
+            return Ok(cached);
+        }
+        let mut windows = macos_capture::list_on_screen_windows_checked()?;
+        windows.retain(|w| w.pid != std::process::id());
+        Ok(windows)
+    }
+
     fn frontmost_app(&self) -> Result<Option<AppSummary>> {
         Ok(macos_objc::frontmost_application().map(|info| {
             let name = info

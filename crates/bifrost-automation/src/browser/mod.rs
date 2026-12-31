@@ -267,6 +267,8 @@ pub struct BrowserService {
     #[cfg(test)]
     pub(crate) active_ports_override: Mutex<Option<Vec<DevToolsActivePortInfo>>>,
     auto_recovery_lock: tokio::sync::Mutex<()>,
+    resolved_endpoint_cache: RwLock<Option<(String, std::time::Instant)>>,
+    pub(crate) tab_targets_cache: RwLock<HashMap<String, (Vec<CdpTargetInfo>, std::time::Instant)>>,
 }
 
 pub(crate) struct ProbedBrowserTarget {
@@ -297,6 +299,8 @@ impl BrowserService {
             #[cfg(test)]
             active_ports_override: Mutex::new(None),
             auto_recovery_lock: tokio::sync::Mutex::new(()),
+            resolved_endpoint_cache: RwLock::new(None),
+            tab_targets_cache: RwLock::new(HashMap::new()),
         }
     }
 
@@ -839,12 +843,26 @@ impl BrowserService {
         }
     }
 
+    pub(crate) fn invalidate_endpoint_cache(&self) {
+        *self.resolved_endpoint_cache.write() = None;
+    }
+
+    pub(crate) fn invalidate_tab_targets_cache(&self, endpoint: Option<&str>) {
+        let mut cache = self.tab_targets_cache.write();
+        if let Some(ep) = endpoint {
+            cache.remove(ep);
+        } else {
+            cache.clear();
+        }
+    }
+
     async fn resolve_endpoint(
         &self,
         args: &Value,
         config: &AutomationConfig,
         data_dir: &Path,
     ) -> Result<String> {
+        const ENDPOINT_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
         if let Some(ep) = args
             .get("endpoint")
             .and_then(Value::as_str)
@@ -866,20 +884,32 @@ impl BrowserService {
         {
             return Ok(default_ep);
         }
+        if let Some((cached_ep, at)) = self.resolved_endpoint_cache.read().clone() {
+            if at.elapsed() < ENDPOINT_CACHE_TTL {
+                return Ok(cached_ep);
+            }
+        }
         if let Some(client) = ExtensionBridgeClient::load_from(data_dir) {
             if client.ping().await {
                 let label = match client.mode {
                     BridgeProtocolMode::Bifrost => "bifrost_extension",
                     BridgeProtocolMode::CodexCompat => "codex_extension",
                 };
-                return Ok(format!("{EXTENSION_ENDPOINT_PREFIX}{label}"));
+                let ep = format!("{EXTENSION_ENDPOINT_PREFIX}{label}");
+                *self.resolved_endpoint_cache.write() =
+                    Some((ep.clone(), std::time::Instant::now()));
+                return Ok(ep);
             }
         }
         let active_ports = self.discover_active_ports();
         if let Some(target) = self.probe_devtools_active_ports(&active_ports, false).await {
+            *self.resolved_endpoint_cache.write() =
+                Some((target.endpoint.clone(), std::time::Instant::now()));
             return Ok(target.endpoint);
         }
         if self.http.probe_version(&default_ep).await.is_ok() {
+            *self.resolved_endpoint_cache.write() =
+                Some((default_ep.clone(), std::time::Instant::now()));
             return Ok(default_ep);
         }
         let report = self

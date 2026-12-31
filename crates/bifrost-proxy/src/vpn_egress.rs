@@ -503,6 +503,16 @@ mod tests {
             ),
             false,
         );
+        let defaults = bifrost_storage::QuicTuning::default();
+        assert_eq!(
+            early.quic().tuning.stream_receive_window_bytes,
+            defaults.stream_receive_window_bytes
+        );
+        let tuning = hy.quic().tuning;
+        // A larger stream window can exceed Quinn's gap limit under burst loss.
+        assert_eq!(tuning.stream_receive_window_bytes, 4 * 1024 * 1024);
+        assert_eq!(tuning.receive_window_bytes, defaults.receive_window_bytes);
+        tuning.validate().unwrap();
         let options = hy.quic().options;
         assert!(matches!(options, quic::Options::Hysteria(_)));
         let endpoint = crate::proxy::encrypted::tunnels::quic::socket::bind_upstream(

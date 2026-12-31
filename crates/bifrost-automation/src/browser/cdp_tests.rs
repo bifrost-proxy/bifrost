@@ -934,7 +934,7 @@ async fn oopif_collect_ax_elements_uses_dom_snapshot_o1_bounds_with_iframe_offse
         .unwrap();
     let known = HashSet::new();
     let els = session
-        .collect_oopif_ax_elements(&known, 8, 50, 1, true)
+        .collect_oopif_ax_elements(&known, 8, 50, 1, true, false)
         .await
         .unwrap();
     assert_eq!(els.len(), 2);

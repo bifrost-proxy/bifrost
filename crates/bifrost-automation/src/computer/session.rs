@@ -6,6 +6,14 @@ use crate::policy::AbortStatus;
 #[cfg(any(target_os = "macos", test))]
 pub(super) type BackgroundCursors = std::collections::HashMap<(i32, u64), (f64, f64)>;
 
+#[cfg(any(target_os = "macos", test))]
+const BROWSER_ABORT_POLL_TTL: std::time::Duration = std::time::Duration::from_millis(200);
+
+#[cfg(any(target_os = "macos", test))]
+static BROWSER_ABORT_POLL_CACHE: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashMap<std::path::PathBuf, std::time::Instant>>,
+> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
+
 impl ComputerService {
     #[cfg(any(target_os = "macos", test))]
     pub(super) fn for_request(&self, decisions: crate::policy::AppApprovalsSnapshot) -> Self {
@@ -55,18 +63,36 @@ impl ComputerService {
     }
 
     #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn clear_browser_abort_poll_cache() {
+        BROWSER_ABORT_POLL_CACHE.lock().clear();
+    }
+
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) async fn check_browser_abort(
         switch: &AbortSwitch,
         dir: &std::path::Path,
     ) -> Result<()> {
         switch.check()?;
+        let cache_key = dir.to_path_buf();
+        if let Some(last_ok) = BROWSER_ABORT_POLL_CACHE.lock().get(&cache_key).copied() {
+            if last_ok.elapsed() < BROWSER_ABORT_POLL_TTL {
+                return Ok(());
+            }
+        }
         let shared = switch.clone();
-        let dir = dir.to_owned();
-        tokio::task::spawn_blocking(move || {
-            Self::poll_abort(&shared, CuaHelperClient::connect(&dir));
+        let dir_owned = cache_key.clone();
+        let status = tokio::task::spawn_blocking(move || {
+            Self::poll_abort(&shared, CuaHelperClient::connect(&dir_owned))
         })
         .await
         .map_err(|e| AutomationError::ComputerUse(e.to_string()))?;
+        if status.aborted {
+            BROWSER_ABORT_POLL_CACHE.lock().remove(&cache_key);
+        } else {
+            BROWSER_ABORT_POLL_CACHE
+                .lock()
+                .insert(cache_key, std::time::Instant::now());
+        }
         switch.check()
     }
 
@@ -100,6 +126,8 @@ impl ComputerService {
     }
 
     pub(crate) fn trigger_abort(&self, reason: &str) {
+        #[cfg(any(target_os = "macos", test))]
+        Self::clear_browser_abort_poll_cache();
         self.abort_switch.trigger(reason);
         self.on_abort();
         if let Some(client) = self.input_owner() {
@@ -114,6 +142,8 @@ impl ComputerService {
     }
 
     pub(crate) fn reset_abort(&self) {
+        #[cfg(any(target_os = "macos", test))]
+        Self::clear_browser_abort_poll_cache();
         if let Some(client) = self.input_owner() {
             if !matches!(client.reset_abort(),Ok(reply) if reply["aborted"]==false) {
                 self.abort_switch

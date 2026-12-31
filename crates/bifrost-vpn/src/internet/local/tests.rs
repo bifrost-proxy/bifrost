@@ -28,6 +28,7 @@ async fn open(auth: bool) -> (SocketAddr, tokio::task::JoinHandle<io::Result<Str
             vec![(
                 Listener {
                     kind: Kind::Mixed,
+                    bifrost_hysteria2_fast_open: false,
                     listen: addr.ip(),
                     listen_port: addr.port(),
                     tag: Some("test".into()),
@@ -359,12 +360,12 @@ async fn local_domain_routing_preserves_the_proxy_destination_and_rejects_self_l
         host: "127.0.0.1".into(),
         port: 12345,
     };
-    assert!(own.connect(&ctx, src, "http").await.is_err());
+    assert!(own.connect(&ctx, src, None).await.is_err());
     let proxied = Destination {
         host: "proxy.test".into(),
         port: 443,
     };
-    let upstream = proxied.connect(&ctx, src, "http").await.unwrap();
+    let upstream = proxied.connect(&ctx, src, None).await.unwrap();
     assert_eq!(upstream.route.path, [0]);
     let _preflight = proxy.accept().await.unwrap();
     let _flow = timeout(Duration::from_secs(2), proxy.accept())
@@ -395,6 +396,7 @@ async fn local_inbounds_record_plane_connections_bytes_and_active_guards() {
         vec![(
             Listener {
                 kind: Kind::Mixed,
+                bifrost_hysteria2_fast_open: false,
                 listen: proxy_addr.ip(),
                 listen_port: proxy_addr.port(),
                 tag: Some("test".into()),
@@ -582,7 +584,7 @@ async fn local_inbounds_record_gateway_connect_and_forward_errors() {
         host: "fail.test".into(),
         port: 443,
     };
-    assert!(dest.connect(&ctx, gw_addr, "http").await.is_err());
+    assert!(dest.connect(&ctx, gw_addr, None).await.is_err());
     assert!(exit.plane.relay_errors.load(Relaxed) >= 1);
 
     let route = exit.plan.paths.route(0).unwrap();
@@ -649,4 +651,17 @@ async fn local_inbounds_record_gateway_connect_and_forward_errors() {
     tokio::time::sleep(Duration::from_millis(40)).await;
     exit.plan.paths.enable(0, false).unwrap();
     let _ = timeout(Duration::from_secs(2), relay_task).await;
+}
+
+#[test]
+fn fast_open_is_opt_in_and_requires_socks_support() {
+    let mut inbound = json!({"type":"socks","listen":"127.0.0.1","listen_port":12345});
+    assert!(!parse(&inbound).unwrap().0[0].bifrost_hysteria2_fast_open);
+    inbound["bifrost_hysteria2_fast_open"] = json!(true);
+    for kind in ["socks", "mixed"] {
+        inbound["type"] = json!(kind);
+        assert!(parse(&inbound).unwrap().0[0].bifrost_hysteria2_fast_open);
+    }
+    inbound["type"] = json!("http");
+    assert!(parse(&inbound).is_err());
 }

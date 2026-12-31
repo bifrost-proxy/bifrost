@@ -744,11 +744,24 @@ impl BrowserService {
         proxy_port: Option<u16>,
     ) -> Result<Value> {
         let (steps, stop_on_error) = parse_batch_steps(args)?;
-        let inherited_endpoint = args
+        let explicit_endpoint = args
             .get("endpoint")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let resolved_batch_endpoint = if explicit_endpoint.is_some() {
+            explicit_endpoint
+        } else if !steps.is_empty()
+            && !steps
+                .iter()
+                .any(|(cmd, _)| matches!(cmd.as_str(), "launch" | "status" | "profiles"))
+        {
+            self.resolve_endpoint(args, config, data_dir).await.ok()
+        } else {
+            None
+        };
+        let inherited_endpoint = resolved_batch_endpoint.as_deref();
         let inherited_tab_id = args
             .get("tab_id")
             .and_then(Value::as_str)
