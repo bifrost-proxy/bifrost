@@ -70,6 +70,8 @@ impl Drop for Active {
 #[derive(Clone, Copy)]
 struct Load {
     rate: u64,
+    net_rate: u64,
+    loss_window: Option<u64>,
     pressured: bool,
     headroom: u64,
 }
@@ -87,13 +89,27 @@ fn observe(old: ConnectionStats, now: ConnectionStats, elapsed: Duration) -> Opt
     }
     let rate = (bytes as f64 / elapsed.as_secs_f64()) as u64;
     let lost = now.path.lost_packets.saturating_sub(old.path.lost_packets);
+    // A gross TX sample includes retransmissions. Loss declarations can
+    // straddle intervals, so never use one sample as a delivery estimate.
+    let lost_bytes = now.path.lost_bytes.saturating_sub(old.path.lost_bytes);
+    let net_rate = (bytes.saturating_sub(lost_bytes) as f64 / elapsed.as_secs_f64()) as u64;
     let min = now.path.min_rtt;
     let rtt = now.path.rtt;
     let delay =
         !min.is_zero() && rtt.saturating_sub(min) > (min / 2).max(Duration::from_millis(20));
-    let bdp = (rate as f64 * rtt.as_secs_f64()) as u64;
+    let bdp = (net_rate as f64 * rtt.as_secs_f64()) as u64;
+    // Require at least four RTTs of data. Avoid trusting an inflated
+    // native cwnd while sustained loss indicates a saturated path.
+    let loss_window = (!rtt.is_zero()
+        && rtt <= elapsed / 4
+        && lost.saturating_mul(10) >= packets
+        && lost_bytes.saturating_mul(10) >= bytes
+        && net_rate > 0)
+        .then(|| bdp.saturating_add(bdp / 4).max(FLOOR));
     Some(Load {
         rate,
+        net_rate,
+        loss_window,
         pressured: delay || lost.saturating_mul(50) >= packets,
         headroom: bdp
             .saturating_mul(3)
@@ -109,6 +125,8 @@ struct Policy {
     good: u8,
     cooldown: u8,
     hint: Option<u64>,
+    previous_loss_window: Option<u64>,
+    probe_rate: u64,
 }
 
 impl Policy {
@@ -116,6 +134,8 @@ impl Policy {
         Self {
             max,
             hint,
+            previous_loss_window: None,
+            probe_rate: 0,
             bad: 0,
             good: 0,
             cooldown: 0,
@@ -142,6 +162,7 @@ impl Policy {
             after_bytes_sec: None,
             rollbacks: self.decision.rollbacks,
         };
+        self.previous_loss_window = None;
         self.bad = 0;
         self.good = 0;
     }
@@ -149,6 +170,7 @@ impl Policy {
     // Return a history mutation only once a probe has been evaluated.
     fn step(&mut self, load: Option<Load>, active: usize) -> Option<Option<u64>> {
         let Some(load) = load else {
+            self.previous_loss_window = None;
             self.bad = 0;
             self.good = 0;
             self.cooldown = 0;
@@ -164,7 +186,7 @@ impl Policy {
         if self.decision.after_bytes_sec.is_none() {
             self.decision.after_bytes_sec = Some(load.rate);
             if self.decision.reason == "pressure" {
-                if load.rate < self.decision.before_bytes_sec.saturating_mul(3) / 4 {
+                if load.net_rate < self.probe_rate.saturating_mul(3) / 4 {
                     self.decision.rollbacks = self.decision.rollbacks.saturating_add(1);
                     self.change(
                         "rollback",
@@ -182,19 +204,26 @@ impl Policy {
         } else if load.pressured {
             self.good = 0;
             self.bad = self.bad.saturating_add(1);
+            let sustained = self.previous_loss_window.zip(load.loss_window);
+            self.previous_loss_window = load.loss_window;
             if self.bad >= 2 {
-                let target = self
-                    .hint
-                    .take()
-                    .unwrap_or(current / 2)
-                    .clamp(current / 2, current);
-                self.change(
-                    "pressure",
-                    target.max(load.headroom).min(current),
-                    load.rate,
-                );
+                let target = if let Some((first, second)) = sustained {
+                    // Keep the better sample and bound the first reduction.
+                    first.max(second).max(current / 8)
+                } else {
+                    self.hint
+                        .take()
+                        .unwrap_or(current / 2)
+                        .clamp(current / 2, current)
+                        .max(load.headroom)
+                };
+                if target < current {
+                    self.probe_rate = load.net_rate;
+                    self.change("pressure", target, load.rate);
+                }
             }
         } else {
+            self.previous_loss_window = None;
             self.bad = 0;
             self.good = self.good.saturating_add(1);
             if self.good >= 3 {
@@ -266,6 +295,8 @@ mod tests {
     fn busy(rate: u64, pressured: bool) -> Option<Load> {
         Some(Load {
             rate,
+            net_rate: rate,
+            loss_window: None,
             pressured,
             headroom: FLOOR,
         })
@@ -295,6 +326,38 @@ mod tests {
         now.path.rtt *= 2;
         assert!(observe(old, now, SAMPLE).unwrap().pressured);
         assert!(observe(old, now, SAMPLE * 5).is_none());
+    }
+
+    #[test]
+    fn sustained_loss_limits_overshoot_without_rolling_back_retransmission_savings() {
+        let old = ConnectionStats::default();
+        let mut now = old;
+        now.frame_tx.stream = 10_000;
+        now.path.sent_packets = 10_000;
+        now.path.lost_packets = 4_000;
+        now.path.cwnd = 40_000_000;
+        now.path.rtt = Duration::from_millis(50);
+        now.udp_tx.bytes = 15_000_000;
+        now.path.lost_bytes = 6_000_000;
+        let load = observe(old, now, SAMPLE);
+        let mut a = Policy::new(MAX, None);
+        a.step(load, 1);
+        assert_eq!(a.decision.window_bytes, MAX);
+        a.step(load, 1);
+        assert_eq!(a.decision.window_bytes, MAX / 8);
+        // Gross rate fell 40%, estimated useful throughput held steady.
+        assert_eq!(a.step(busy(18_000_000, false), 1), Some(Some(MAX / 8)));
+        a.step(load, 1);
+        now.path.lost_bytes = 7_000_000;
+        a.step(observe(old, now, SAMPLE), 1);
+        assert_eq!(a.decision.window_bytes, 1_125_000);
+        assert_eq!(a.step(busy(10_000_000, false), 1), Some(None));
+        assert_eq!(a.decision.window_bytes, MAX / 8);
+        now.path.lost_bytes = 16_000_000;
+        assert_eq!(observe(old, now, SAMPLE).unwrap().loss_window, None);
+        now.path.lost_bytes = 7_000_000;
+        now.path.rtt = Duration::from_millis(150);
+        assert_eq!(observe(old, now, SAMPLE).unwrap().loss_window, None);
     }
 
     #[test]
