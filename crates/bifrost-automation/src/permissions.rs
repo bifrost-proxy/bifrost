@@ -352,7 +352,7 @@ const AUTOMATION_CACHE_DENIED: u8 = 2;
 static LAST_AUTOMATION_PERMISSION: std::sync::atomic::AtomicU8 =
     std::sync::atomic::AtomicU8::new(AUTOMATION_CACHE_NONE);
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 const AUTOMATION_PROBE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[cfg(target_os = "macos")]
