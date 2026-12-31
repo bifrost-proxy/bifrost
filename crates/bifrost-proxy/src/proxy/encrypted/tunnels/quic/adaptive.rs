@@ -72,6 +72,7 @@ struct Load {
     rate: u64,
     net_rate: u64,
     loss_window: Option<u64>,
+    repair_window: Option<u64>,
     pressured: bool,
     can_probe: bool,
     headroom: u64,
@@ -123,6 +124,7 @@ fn observe(old: ConnectionStats, now: ConnectionStats, elapsed: Duration) -> Opt
         rate,
         net_rate,
         loss_window,
+        repair_window: repair.then_some(retained),
         can_probe: measured && !min.is_zero() && !delay && (!severe || repair),
         pressured: delay || lost.saturating_mul(50) >= packets,
         headroom: headroom.max(FLOOR),
@@ -138,6 +140,7 @@ struct Policy {
     hint: Option<u64>,
     previous_loss_window: Option<u64>,
     probe_rate: u64,
+    recent_repair: u64,
 }
 
 impl Policy {
@@ -147,6 +150,7 @@ impl Policy {
             hint,
             previous_loss_window: None,
             probe_rate: 0,
+            recent_repair: 0,
             bad: 0,
             good: 0,
             cooldown: 0,
@@ -180,7 +184,8 @@ impl Policy {
 
     // Return a history mutation only once a probe has been evaluated.
     fn step(&mut self, load: Option<Load>, active: usize) -> Option<Option<u64>> {
-        let Some(load) = load else {
+        let Some(mut load) = load else {
+            self.recent_repair = 0;
             self.previous_loss_window = None;
             self.bad = 0;
             self.good = 0;
@@ -189,6 +194,22 @@ impl Policy {
             return None;
         };
         let ceiling = self.max.min((BUDGET / active as u64).max(FLOOR));
+        // A blocked stream delivers less and would otherwise shrink its own
+        // retention budget again. Age the high-water mark by 1/32 per sample
+        // (about 11 s half-life). Never use it to override a queue signal.
+        self.recent_repair -= self.recent_repair.div_ceil(32);
+        if let Some(repair) = load.repair_window {
+            self.recent_repair = self.recent_repair.max(repair).min(ceiling);
+            load.headroom = load.headroom.max(self.recent_repair);
+            if let Some(limit) = &mut load.loss_window {
+                *limit = (*limit).max(self.recent_repair);
+            }
+        } else if self.recent_repair != 0 && load.loss_window.is_some() {
+            // Do not mix a repair sample with a new congestion event.
+            self.recent_repair = 0;
+            self.previous_loss_window = None;
+            self.bad = 0;
+        }
         let current = self.decision.window_bytes;
         if current > ceiling {
             self.change("fair_share", ceiling, load.rate);
@@ -313,6 +334,7 @@ mod tests {
             rate,
             net_rate: rate,
             loss_window: None,
+            repair_window: None,
             pressured,
             can_probe: false,
             headroom: FLOOR,
@@ -375,6 +397,43 @@ mod tests {
             policy.step(Some(queued), 1);
         }
         assert_eq!(policy.decision.window_bytes, 1_200_000);
+    }
+
+    #[test]
+    fn repair_window_does_not_follow_a_delivery_stall_down_to_the_floor() {
+        let old = ConnectionStats::default();
+        let mut now = old;
+        now.frame_tx.stream = 8000;
+        now.path.sent_packets = 8000;
+        now.path.lost_packets = 2000;
+        now.udp_tx.bytes = 8_000_000;
+        now.path.lost_bytes = 2_000_000;
+        now.path.min_rtt = Duration::from_millis(50);
+        now.path.rtt = now.path.min_rtt;
+        let mut a = Policy::new(MAX, None);
+        for _ in 0..4 {
+            a.step(observe(old, now, SAMPLE), 1);
+        }
+        let initial = a.decision.window_bytes;
+        now.udp_tx.bytes /= 8;
+        now.path.lost_bytes /= 8;
+        for _ in 0..10 {
+            a.step(observe(old, now, SAMPLE), 1);
+        }
+        // Five seconds of gap repair should not erase the previous capacity.
+        assert!((initial * 7 / 10..initial).contains(&a.decision.window_bytes));
+        // A growing queue must still be acted on immediately.
+        now.path.rtt = Duration::from_millis(90);
+        for _ in 0..2 {
+            a.step(observe(old, now, SAMPLE), 1);
+        }
+        assert_eq!(a.decision.window_bytes, FLOOR);
+        a.step(None, 1);
+        now.path.rtt = now.path.min_rtt;
+        for _ in 0..10 {
+            a.step(observe(old, now, SAMPLE), 1);
+        }
+        assert_eq!(a.decision.window_bytes, FLOOR);
     }
 
     #[test]
