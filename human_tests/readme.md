@@ -222,7 +222,7 @@
 | [vpn-macos-strict.md](./vpn-macos-strict.md) | macOS 严格路由 | 1 | 单栈 TUN 的 IPv6 保护、IPv4 收发与退出恢复 |
 | [vpn-system-ech.md](./vpn-system-ech.md) | 原生 VPN 路由与 ECH | 5 | 系统 TCP、严格路由、WireGuard 多对端和全局路由、ECH 握手及错误配置 |
 | [vpn-multipath.md](./vpn-multipath.md) | 多节点与规则刷新 | 23 | 前台会话联动、网关分发、多跳回滚、真实订阅刷新、工具箱、UDP 改写与撤权、HY2 容量与 TUN 路由、匹配与 DNS、本机代理、自定义 SRS、公钥固定、WebSocket、进程分流、本机 Clash 控制、HY2 跳端口、TUIC 会话恢复、H2Mux、SS HTTP 封装与 WireGuard 跨网段回程 |
-| [vpn-sg-startup.md](./vpn-sg-startup.md) | QUIC 单流启动 | 6 | Hysteria2 快速首包、SG 公网原生与 sing-box 交错对照、UTM 受控丢包恢复、四流长测、队列突发断流回归、流控计数与重传缓冲 |
+| [vpn-sg-startup.md](./vpn-sg-startup.md) | QUIC 单流启动 | 7 | Hysteria2 快速首包、SG 公网原生与 sing-box 交错对照、UTM 受控丢包恢复、四流长测、队列突发断流回归、流控计数与重传缓冲、有界乱序接收 |
 | [vpn-load.md](./vpn-load.md) | 原生 VPN 压测 | 3 | 四种网关协议的吞吐与双端计数、WireGuard 私网短连接、UDP 配额与单连接长尾回归 |
 | [native-private-vpn.md](./native-private-vpn.md) | 三平台原生私网客户端 | 5 | 直连握手、私网 DNS、管理端互通、热撤权、网卡收发、Ping 和释放 |
 | [private-dns-retry.md](./private-dns-retry.md) | 私网 DNS 丢包恢复 | 2 | 首包丢失、重试上限、实时撤权 |

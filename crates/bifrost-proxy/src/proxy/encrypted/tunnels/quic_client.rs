@@ -6,6 +6,7 @@
 //! TLS roots, or transport config immediately stops reusing old connections.
 
 mod early;
+mod reorder;
 mod udp;
 use crate::vpn_egress::HysteriaOptions;
 
@@ -142,11 +143,16 @@ impl QuicUpstreamSpec {
 pub(crate) struct QuicClientStream {
     recv: RecvStream,
     send: SendStream,
+    reader: reorder::Reader,
 }
 
 impl QuicClientStream {
-    fn new(send: SendStream, recv: RecvStream) -> Self {
-        Self { recv, send }
+    fn new(send: SendStream, recv: RecvStream, eligible: bool) -> Self {
+        Self {
+            recv,
+            send,
+            reader: reorder::Reader::new(eligible),
+        }
     }
 }
 
@@ -156,7 +162,8 @@ impl AsyncRead for QuicClientStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.recv).poll_read(cx, buf)
+        let this = &mut *self;
+        this.reader.poll_read(&mut this.recv, cx, buf)
     }
 }
 
@@ -558,11 +565,11 @@ async fn invalidate_connection(spec: &QuicUpstreamSpec, failed: &Arc<PooledConne
 async fn open_tcp_on_conn(
     conn: &Connection,
     prefix: &[u8],
-    protocol: QuicUpstreamProtocol,
+    spec: &QuicUpstreamSpec,
     target_addr: &Address,
 ) -> Result<QuicClientStream> {
-    let hy = matches!(protocol, QuicUpstreamProtocol::Hysteria2);
-    let (mut send, mut recv) = timeout(CONNECT_TIMEOUT, conn.open_bi())
+    let hy = matches!(spec.protocol, QuicUpstreamProtocol::Hysteria2);
+    let (mut send, recv) = timeout(CONNECT_TIMEOUT, conn.open_bi())
         .await
         .map_err(|_| BifrostError::Network("Timed out opening QUIC bidi stream".into()))?
         .map_err(|e| BifrostError::Network(format!("Failed to open QUIC bidi stream: {e}")))?;
@@ -581,14 +588,19 @@ async fn open_tcp_on_conn(
         .map_err(|_| BifrostError::Network("Timed out writing QUIC TCP connect header".into()))?
         .map_err(|e| BifrostError::Network(format!("Failed writing QUIC TCP header: {e}")))?;
 
+    let eligible = spec.tuning.congestion_control == bifrost_storage::CongestionControl::Auto
+        && spec.tuning.stream_receive_window_bytes == 4 * 1024 * 1024
+        && conn.rtt() >= Duration::from_millis(15);
+    // Include the response header in the stream offset before handing it to TCP.
+    let mut stream = QuicClientStream::new(send, recv, eligible);
     if hy {
-        timeout(CONNECT_TIMEOUT, packet::tcp_response(&mut recv))
+        timeout(CONNECT_TIMEOUT, packet::tcp_response(&mut stream))
             .await
             .map_err(|_| BifrostError::Network("Hysteria 2 TCPResponse timed out".into()))?
             .map_err(|e| BifrostError::Network(format!("Hysteria 2 TCPResponse failed: {e}")))?;
     }
 
-    Ok(QuicClientStream::new(send, recv))
+    Ok(stream)
 }
 
 /// Open a TCP stream through an upstream Hysteria 2 or TUIC v5 server.
@@ -612,7 +624,7 @@ pub(crate) async fn open_tcp_with_prefix(
     let target_addr = parse_target(host, port)
         .map_err(|e| BifrostError::Parse(format!("Invalid target {host}:{port}: {e}")))?;
     let pooled = acquire_connection(spec, feedback).await?;
-    match open_tcp_on_conn(&pooled.connection, prefix, spec.protocol, &target_addr).await {
+    match open_tcp_on_conn(&pooled.connection, prefix, spec, &target_addr).await {
         Ok(stream) => {
             pooled.touch().await;
             Ok(stream)
