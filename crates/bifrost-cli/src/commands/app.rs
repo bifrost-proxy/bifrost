@@ -206,6 +206,28 @@ impl AppInstallRecovery<'_> {
         })
     }
 
+    fn finish_install(
+        &self,
+        desktop_was_shut_down: bool,
+        install_result: Result<(), BifrostError>,
+        relaunch: impl FnOnce(&Path) -> Result<(), BifrostError>,
+    ) -> Result<(), BifrostError> {
+        let install_result = install_result.inspect_err(|_| {
+            if let Some(payload) = self.owned_marker {
+                super::upgrade::cleanup_relaunch_marker_if_unchanged(self.data_dir, payload);
+            }
+        });
+        restore_desktop_on_install_failure(
+            self.install_path,
+            desktop_was_shut_down,
+            install_result,
+            relaunch,
+        )
+        .inspect_err(|error| {
+            write_app_failed_progress(self.target_version, self.progress_source, error);
+        })
+    }
+
     fn relaunch_and_verify(&self, path: &Path) -> Result<(), BifrostError> {
         relaunch_and_verify_desktop(
             path,
@@ -227,7 +249,11 @@ fn relaunch_and_verify_desktop(
     if !is_running(path) {
         relaunch(path)?;
     }
-    verify(previous_runtime)
+    verify(previous_runtime).map_err(|error| {
+        BifrostError::Config(format!(
+            "prior desktop runtime recovery not verified: {error}"
+        ))
+    })
 }
 
 fn reject_staged_bundle_if_occupied(
@@ -514,19 +540,10 @@ fn install_or_upgrade_app(request: AppInstallRequest) -> Result<(), BifrostError
         &install_path,
         &target_version,
         &progress_source,
-    )
-    .inspect_err(|error| {
-        if let Some(payload) = owned_relaunch_marker.as_deref() {
-            super::upgrade::cleanup_relaunch_marker_if_unchanged(&data_dir, payload);
-        }
-        write_app_failed_progress(&target_version, &progress_source, error);
-    });
-    restore_desktop_on_install_failure(
-        &install_path,
-        desktop_was_shut_down,
-        install_result,
-        |path| recovery.relaunch_and_verify(path),
-    )?;
+    );
+    recovery.finish_install(desktop_was_shut_down, install_result, |path| {
+        recovery.relaunch_and_verify(path)
+    })?;
     println!("{}", "✓ Desktop app installed successfully.".bright_green());
 
     let deferred = deferred_cli_guard.take();

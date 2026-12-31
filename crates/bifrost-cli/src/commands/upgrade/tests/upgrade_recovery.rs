@@ -1181,3 +1181,120 @@ fn independent_bundle_role_uses_argv_and_fails_closed_when_unavailable() {
     ));
     assert!(!macos_independent_bundle_user(&app, None, name, &[]));
 }
+
+#[test]
+fn macos_bundle_blockers_exempts_waiting_parent_cli_without_weakening_shell_or_mcp_guards() {
+    let app = PathBuf::from("/Applications/Bifrost.app");
+    let shell = app.join("Contents/MacOS/bifrost-desktop");
+    let cli = app.join("Contents/Resources/resources/bin/bifrost");
+    let entry = |pid, parent, start_time, independent_mcp, executable| BundleProcess {
+        pid,
+        parent,
+        start_time,
+        independent_mcp,
+        executable,
+    };
+
+    // 1. Bundled `bifrost upgrade` (PID 100) waiting on child `bifrost app upgrade` (PID 200),
+    // including across a non-bundle wrapper process (PID 150), must not self-block.
+    let direct_parent = [
+        entry(100, None, 10, false, Some(cli.clone())),
+        entry(200, Some(100), 11, false, Some(cli.clone())),
+    ];
+    assert_eq!(
+        macos_bundle_blockers(&app, 200, &direct_parent, true),
+        Vec::<u32>::new()
+    );
+    assert_eq!(
+        macos_bundle_blockers(&app, 200, &direct_parent, false),
+        Vec::<u32>::new()
+    );
+
+    let wrapped_parent = [
+        entry(100, None, 10, false, Some(cli.clone())),
+        entry(150, Some(100), 11, false, Some(PathBuf::from("/bin/sh"))),
+        entry(200, Some(150), 12, false, Some(cli.clone())),
+    ];
+    assert_eq!(
+        macos_bundle_blockers(&app, 200, &wrapped_parent, true),
+        Vec::<u32>::new()
+    );
+    assert_eq!(
+        macos_bundle_blockers(&app, 200, &wrapped_parent, false),
+        Vec::<u32>::new()
+    );
+
+    // 2. When `allow_shell_descendants == false`, `bifrost-desktop` in the ancestor chain
+    // is still intercepted even though the intermediate bundled CLI parent is exempt.
+    let shell_ancestor = [
+        entry(10, None, 5, false, Some(shell)),
+        entry(100, Some(10), 10, false, Some(cli.clone())),
+        entry(200, Some(100), 11, false, Some(cli.clone())),
+    ];
+    assert_eq!(
+        macos_bundle_blockers(&app, 200, &shell_ancestor, true),
+        Vec::<u32>::new()
+    );
+    assert_eq!(
+        macos_bundle_blockers(&app, 200, &shell_ancestor, false),
+        vec![10]
+    );
+
+    // 3. Independent MCP processes (even in the ancestor chain) and non-ancestor bundled CLI
+    // processes remain blockers.
+    let mixed = [
+        entry(90, None, 8, true, Some(cli.clone())), // independent MCP ancestor
+        entry(100, Some(90), 10, false, Some(cli.clone())), // waiting parent CLI
+        entry(200, Some(100), 11, false, Some(cli.clone())), // self
+        entry(300, Some(999), 12, true, Some(cli.clone())), // unrelated external MCP
+        entry(400, Some(100), 12, false, Some(cli.clone())), // sibling bundled CLI
+        entry(401, None, 12, false, Some(cli.clone())), // unrelated bundled CLI
+    ];
+    assert_eq!(
+        macos_bundle_blockers(&app, 200, &mixed, true),
+        vec![90, 300, 400, 401]
+    );
+    assert_eq!(
+        macos_bundle_blockers(&app, 200, &mixed, false),
+        vec![90, 300, 400, 401]
+    );
+
+    // 4. Reused parent PID (`parent.start_time > current.start_time`) fails closed.
+    let reused_parent = [
+        entry(100, None, 99, false, Some(cli.clone())),
+        entry(200, Some(100), 11, false, Some(cli.clone())),
+    ];
+    assert_eq!(
+        macos_bundle_blockers(&app, 200, &reused_parent, false),
+        vec![100]
+    );
+
+    // 5. Root self-parent (e.g. macOS kernel_task pid 0 -> ppid 0) and cycles terminate safely.
+    let root_and_cyclic = [
+        entry(0, Some(0), 0, false, None),
+        entry(1, Some(0), 1, false, Some(PathBuf::from("/sbin/launchd"))),
+        entry(100, Some(1), 10, false, Some(cli.clone())),
+        entry(200, Some(100), 11, false, Some(cli.clone())),
+    ];
+    assert_eq!(
+        macos_bundle_blockers(&app, 200, &root_and_cyclic, false),
+        Vec::<u32>::new()
+    );
+    let cyclic = [
+        entry(100, Some(200), 10, false, Some(cli.clone())),
+        entry(200, Some(100), 10, false, Some(cli.clone())),
+    ];
+    assert_eq!(
+        macos_bundle_blockers(&app, 200, &cyclic, false),
+        Vec::<u32>::new()
+    );
+    let ancestor_cycle = [
+        entry(100, Some(101), 10, false, Some(cli.clone())),
+        entry(101, Some(100), 10, false, Some(PathBuf::from("/bin/sh"))),
+        entry(200, Some(100), 11, false, Some(cli)),
+    ];
+    assert_eq!(
+        macos_bundle_blockers(&app, 200, &ancestor_cycle, false),
+        Vec::<u32>::new()
+    );
+}

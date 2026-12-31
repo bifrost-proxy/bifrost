@@ -181,14 +181,32 @@ pub(super) fn macos_bundle_blockers(
         .iter()
         .map(|process| (process.pid, process))
         .collect();
+    let is_shell = |process: &BundleProcess| {
+        process
+            .executable
+            .as_ref()
+            .is_some_and(|exe| paths_match_after_canonicalization(exe, &shell))
+    };
+    let mut self_ancestors = std::collections::HashSet::new();
+    if let Some(mut current) = by_pid.get(&self_pid).copied() {
+        for _ in 0..processes.len() {
+            let Some(parent) = current.parent.and_then(|pid| by_pid.get(&pid).copied()) else {
+                break;
+            };
+            if parent.pid == current.pid
+                || parent.pid == self_pid
+                || parent.start_time > current.start_time
+                || !self_ancestors.insert(parent.pid)
+            {
+                break;
+            }
+            current = parent;
+        }
+    }
     let shell_owned = |process: &BundleProcess| {
         let mut current = process;
         for _ in 0..processes.len() {
-            if current
-                .executable
-                .as_ref()
-                .is_some_and(|exe| paths_match_after_canonicalization(exe, &shell))
-            {
+            if is_shell(current) {
                 return true;
             }
             let Some(parent) = current.parent.and_then(|pid| by_pid.get(&pid).copied()) else {
@@ -210,6 +228,9 @@ pub(super) fn macos_bundle_blockers(
                     .as_ref()
                     .is_some_and(|exe| path_is_within(exe, app_path))
                 && !(allow_shell_descendants && !process.independent_mcp && shell_owned(process))
+                && !(self_ancestors.contains(&process.pid)
+                    && !is_shell(process)
+                    && !process.independent_mcp)
         })
         .map(|process| process.pid)
         .collect();
