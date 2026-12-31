@@ -38,6 +38,25 @@ function formatBytes(bytes: number | null | undefined, unavailable: string) {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
 }
 
+export function adaptiveReason(reason: string, l: (en: string, zh: string) => string) {
+  switch (reason) {
+    case "baseline":
+      return l("Configured limit", "配置上限");
+    case "pressure":
+      return l("Persistent delay or loss", "持续延迟或丢包");
+    case "recovery":
+      return l("Recovery", "链路恢复");
+    case "fair_share":
+      return l("Shared buffer budget", "共享缓冲预算");
+    case "rollback":
+      return l("Rate regression", "速率下降，已回退");
+    case "idle":
+      return l("Low traffic", "低流量");
+    default:
+      return l("Unknown", "未知");
+  }
+}
+
 function formatRate(bps: number | null | undefined, unavailable: string) {
   if (bps === null || bps === undefined) return unavailable;
   return `${formatBytes(bps, unavailable)}/s`;
@@ -289,6 +308,7 @@ export default function QuicConnectionsPanel() {
   const renderSeriesBlock = (title: string, target: QuicConnectionDetail) => {
     const samples: QuicMetricSample[] = target.samples;
     const latest = target.summary.latest;
+    const adaptive = latest?.adaptive;
     return (
       <Flex vertical gap={12} style={{ flex: "1 1 360px", minWidth: 0 }}>
         <Flex justify="space-between" align="center" wrap gap={8}>
@@ -317,6 +337,24 @@ export default function QuicConnectionsPanel() {
               {l("Local hop only", "仅本机单跳")}
             </Typography.Text>
           </Descriptions.Item>
+          {adaptive && (
+            <Descriptions.Item span={2} label={l("Auto · send buffer", "自动调节 · 发送缓冲")}>
+              <Space wrap>
+                <Tag>{adaptiveReason(adaptive.reason, l)}</Tag>
+                {formatBytes(adaptive.previous_bytes, unavailable)} →{" "}
+                {formatBytes(adaptive.window_bytes, unavailable)}
+                <Typography.Text type="secondary">
+                  {l("Rollbacks", "回退次数")} {adaptive.rollbacks}
+                </Typography.Text>
+              </Space>
+            </Descriptions.Item>
+          )}
+          {adaptive && adaptive.before_bytes_sec > 0 && (
+            <Descriptions.Item span={2} label={l("UDP TX before / after", "调整前后 UDP 发送速率")}>
+              {formatRate(adaptive.before_bytes_sec, unavailable)} →{" "}
+              {formatRate(adaptive.after_bytes_sec, unavailable)}
+            </Descriptions.Item>
+          )}
           <Descriptions.Item label={l("Stages", "阶段状态")}>
             {renderStages(target.summary)}
           </Descriptions.Item>

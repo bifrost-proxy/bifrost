@@ -116,6 +116,14 @@ export interface QuicDirectionMetrics {
 }
 
 export interface QuicMetricSample {
+  adaptive?: {
+    reason: string;
+    previous_bytes: number;
+    window_bytes: number;
+    before_bytes_sec: number;
+    after_bytes_sec: number | null;
+    rollbacks: number;
+  };
   ts_ms: number;
   elapsed_ms: number;
   rtt_ms: number | null;

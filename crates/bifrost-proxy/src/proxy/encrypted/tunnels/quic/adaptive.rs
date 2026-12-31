@@ -1,0 +1,363 @@
+//! Per authenticated QUIC connection, above Quinn's native pacing and loss
+//! recovery. Only limit outstanding stream bytes, never revoke MAX_DATA credit.
+use bifrost_admin::vpn::quic_metrics::{AdaptiveWindow, QuicConnectionHandle};
+use bifrost_storage::{CongestionControl, QuicTuning};
+use parking_lot::Mutex;
+use quinn::{Connection, ConnectionStats};
+use std::{
+    collections::VecDeque,
+    hash::{BuildHasher, Hash, RandomState},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        LazyLock,
+    },
+    time::{Duration, Instant},
+};
+use tokio::task::JoinSet;
+
+const SAMPLE: Duration = Duration::from_millis(500);
+const FLOOR: u64 = 512 * 1024;
+const BUDGET: u64 = 128 * 1024 * 1024;
+const TTL: Duration = Duration::from_secs(300);
+const CAPACITY: usize = 256;
+static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+static HISTORY: Mutex<History> = Mutex::new(History(VecDeque::new()));
+static HASH: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+
+// Store only confirmed limits under opaque, process-local identifiers.
+struct History(VecDeque<(u64, Instant, u64)>);
+
+impl History {
+    fn lookup(&self, key: u64, now: Instant) -> Option<u64> {
+        self.0
+            .iter()
+            .find(|(k, at, _)| *k == key && now.saturating_duration_since(*at) < TTL)
+            .map(|entry| entry.2)
+    }
+
+    fn update(&mut self, key: u64, now: Instant, value: Option<u64>) {
+        self.0.retain(|(k, _, _)| *k != key);
+        if let Some(limit) = value {
+            if self.0.len() == CAPACITY {
+                self.0.pop_front();
+            }
+            self.0.push_back((key, now, limit));
+        }
+    }
+}
+
+#[derive(Default)]
+struct Active(bool);
+impl Active {
+    fn set(&mut self, sending: bool) -> usize {
+        if self.0 != sending {
+            self.0 = sending;
+            if sending {
+                ACTIVE.fetch_add(1, Ordering::Relaxed);
+            } else {
+                ACTIVE.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        ACTIVE.load(Ordering::Relaxed).max(1)
+    }
+}
+impl Drop for Active {
+    fn drop(&mut self) {
+        self.set(false);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Load {
+    rate: u64,
+    pressured: bool,
+    headroom: u64,
+}
+
+fn observe(old: ConnectionStats, now: ConnectionStats, elapsed: Duration) -> Option<Load> {
+    let packets = now.path.sent_packets.saturating_sub(old.path.sent_packets);
+    let bytes = now.udp_tx.bytes.saturating_sub(old.udp_tx.bytes);
+    if elapsed.is_zero()
+        || elapsed > SAMPLE * 4
+        || packets < 32
+        || bytes < 32768
+        || now.frame_tx.stream.saturating_sub(old.frame_tx.stream) < 16
+    {
+        return None;
+    }
+    let rate = (bytes as f64 / elapsed.as_secs_f64()) as u64;
+    let lost = now.path.lost_packets.saturating_sub(old.path.lost_packets);
+    let min = now.path.min_rtt;
+    let rtt = now.path.rtt;
+    let delay =
+        !min.is_zero() && rtt.saturating_sub(min) > (min / 2).max(Duration::from_millis(20));
+    let bdp = (rate as f64 * rtt.as_secs_f64()) as u64;
+    Some(Load {
+        rate,
+        pressured: delay || lost.saturating_mul(50) >= packets,
+        headroom: bdp
+            .saturating_mul(3)
+            .max(now.path.cwnd.saturating_mul(2))
+            .max(FLOOR),
+    })
+}
+
+struct Policy {
+    max: u64,
+    decision: AdaptiveWindow,
+    bad: u8,
+    good: u8,
+    cooldown: u8,
+    hint: Option<u64>,
+}
+
+impl Policy {
+    fn new(max: u64, hint: Option<u64>) -> Self {
+        Self {
+            max,
+            hint,
+            bad: 0,
+            good: 0,
+            cooldown: 0,
+            decision: AdaptiveWindow {
+                reason: "baseline",
+                previous_bytes: max,
+                window_bytes: max,
+                before_bytes_sec: 0,
+                after_bytes_sec: None,
+                rollbacks: 0,
+            },
+        }
+    }
+
+    fn change(&mut self, reason: &'static str, limit: u64, rate: u64) {
+        if limit == self.decision.window_bytes {
+            return;
+        }
+        self.decision = AdaptiveWindow {
+            reason,
+            previous_bytes: self.decision.window_bytes,
+            window_bytes: limit,
+            before_bytes_sec: rate,
+            after_bytes_sec: None,
+            rollbacks: self.decision.rollbacks,
+        };
+        self.bad = 0;
+        self.good = 0;
+    }
+
+    // Return a history mutation only once a probe has been evaluated.
+    fn step(&mut self, load: Option<Load>, active: usize) -> Option<Option<u64>> {
+        let Some(load) = load else {
+            self.bad = 0;
+            self.good = 0;
+            self.cooldown = 0;
+            self.change("idle", self.max, 0);
+            return None;
+        };
+        let ceiling = self.max.min((BUDGET / active as u64).max(FLOOR));
+        let current = self.decision.window_bytes;
+        if current > ceiling {
+            self.change("fair_share", ceiling, load.rate);
+            return None;
+        }
+        if self.decision.after_bytes_sec.is_none() {
+            self.decision.after_bytes_sec = Some(load.rate);
+            if self.decision.reason == "pressure" {
+                if load.rate < self.decision.before_bytes_sec.saturating_mul(3) / 4 {
+                    self.decision.rollbacks = self.decision.rollbacks.saturating_add(1);
+                    self.change(
+                        "rollback",
+                        self.decision.previous_bytes.min(ceiling),
+                        load.rate,
+                    );
+                    self.cooldown = 8;
+                    return Some(None);
+                }
+                return Some(Some(current));
+            }
+        }
+        if self.cooldown > 0 {
+            self.cooldown -= 1;
+        } else if load.pressured {
+            self.good = 0;
+            self.bad = self.bad.saturating_add(1);
+            if self.bad >= 2 {
+                let target = self
+                    .hint
+                    .take()
+                    .unwrap_or(current / 2)
+                    .clamp(current / 2, current);
+                self.change(
+                    "pressure",
+                    target.max(load.headroom).min(current),
+                    load.rate,
+                );
+            }
+        } else {
+            self.bad = 0;
+            self.good = self.good.saturating_add(1);
+            if self.good >= 3 {
+                self.change("recovery", (current + current / 2).min(ceiling), load.rate);
+            }
+        }
+        None
+    }
+}
+
+pub(in crate::proxy::encrypted::tunnels) fn monitor(
+    c: &Connection,
+    tuning: QuicTuning,
+    identity: impl Hash,
+    metrics: Option<QuicConnectionHandle>,
+) -> JoinSet<()> {
+    let mut tasks = JoinSet::new();
+    if tuning.congestion_control != CongestionControl::Auto {
+        return tasks;
+    }
+    let id = HASH.hash_one(identity);
+    let c = c.clone();
+    tasks.spawn(async move {
+        let max = u64::from(tuning.send_window_bytes);
+        let mut peer = c.remote_address();
+        let key = HASH.hash_one((id, peer.ip()));
+        let mut policy = Policy::new(max, HISTORY.lock().lookup(key, Instant::now()));
+        let mut active = Active::default();
+        let mut old = c.stats();
+        let mut at = Instant::now();
+        loop {
+            tokio::select! {
+                _ = c.closed() => break,
+                _ = tokio::time::sleep(SAMPLE) => {}
+            }
+            let now = Instant::now();
+            let stats = c.stats();
+            let previous = policy.decision.window_bytes;
+            if peer != c.remote_address() {
+                peer = c.remote_address();
+                policy = Policy::new(max, None);
+                active.set(false);
+            } else {
+                let load = observe(old, stats, now.duration_since(at));
+                if let Some(update) = policy.step(load, active.set(load.is_some())) {
+                    HISTORY
+                        .lock()
+                        .update(HASH.hash_one((id, peer.ip())), now, update);
+                }
+            }
+            if previous != policy.decision.window_bytes {
+                c.set_send_window(policy.decision.window_bytes);
+            }
+            if let Some(h) = &metrics {
+                h.set_adaptive_window(policy.decision);
+            }
+            old = stats;
+            at = now;
+        }
+    });
+    tasks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MAX: u64 = 16 * 1024 * 1024;
+    fn busy(rate: u64, pressured: bool) -> Option<Load> {
+        Some(Load {
+            rate,
+            pressured,
+            headroom: FLOOR,
+        })
+    }
+
+    #[test]
+    fn load_rejects_idle_datagrams_and_uses_interval_loss_and_delay() {
+        let mut old = ConnectionStats::default();
+        old.path.lost_packets = 20;
+        old.path.sent_packets = 100;
+        let mut now = old;
+        assert!(observe(old, now, SAMPLE).is_none());
+        now.udp_tx.bytes = 1_000_000;
+        now.path.sent_packets += 100;
+        assert!(observe(old, now, SAMPLE).is_none());
+        now.frame_tx.stream = 64;
+        now.path.rtt = Duration::from_millis(100);
+        now.path.min_rtt = now.path.rtt;
+        let load = observe(old, now, SAMPLE).unwrap();
+        assert_eq!(
+            (load.rate, load.headroom, load.pressured),
+            (2_000_000, 600_000, false)
+        );
+        now.path.lost_packets += 2;
+        assert!(observe(old, now, SAMPLE).unwrap().pressured);
+        now.path.lost_packets = 0;
+        now.path.rtt *= 2;
+        assert!(observe(old, now, SAMPLE).unwrap().pressured);
+        assert!(observe(old, now, SAMPLE * 5).is_none());
+    }
+
+    #[test]
+    fn independent_sessions_probe_rollback_and_recover() {
+        let mut a = Policy::new(MAX, None);
+        let mut b = Policy::new(MAX, Some(MAX / 2));
+        let bad = busy(100, true);
+        for _ in 0..2 {
+            a.step(bad, 2);
+            b.step(busy(100, false), 2);
+        }
+        assert_eq!(b.decision.window_bytes, MAX);
+        assert_eq!(a.decision.window_bytes, MAX / 2);
+        assert_eq!(a.step(busy(74, true), 2), Some(None));
+        assert_eq!((a.decision.window_bytes, a.decision.rollbacks), (MAX, 1));
+        for _ in 0..9 {
+            a.step(bad, 2);
+        }
+        assert_eq!(a.decision.window_bytes, MAX);
+        a.step(bad, 2);
+        assert_eq!(a.step(bad, 2), Some(Some(MAX / 2)));
+        assert_eq!(a.decision.after_bytes_sec, Some(100));
+        for _ in 0..3 {
+            a.step(busy(120, false), 2);
+        }
+        assert_eq!(a.decision.window_bytes, 3 * MAX / 4);
+        a.step(None, 1);
+        assert_eq!(a.decision.window_bytes, MAX);
+    }
+
+    #[test]
+    fn active_budget_floor_and_small_manual_ceiling() {
+        let mut active = Active::default();
+        assert!(active.set(true) >= 1);
+        assert!(active.set(true) >= 1);
+        let mut a = Policy::new(MAX, None);
+        a.step(busy(100, false), 16);
+        assert_eq!(a.decision.reason, "fair_share");
+        assert_eq!(a.decision.window_bytes, BUDGET / 16);
+        a.step(busy(100, true), 4096);
+        assert_eq!(a.decision.window_bytes, FLOOR);
+        let mut b = Policy::new(16384, Some(MAX));
+        for _ in 0..20 {
+            b.step(busy(100, true), 4096);
+        }
+        assert_eq!(b.decision.window_bytes, 16384);
+    }
+
+    #[test]
+    fn hints_are_scoped_bounded_expire_and_never_skip_pressure_checks() {
+        let mut h = History(VecDeque::new());
+        let at = Instant::now();
+        for i in 0..=CAPACITY {
+            h.update(i as u64, at, Some(MAX * 3 / 4));
+        }
+        assert_eq!(h.lookup(0, at), None);
+        assert_eq!(h.lookup(1, at + TTL), None);
+        let mut a = Policy::new(MAX, h.lookup(1, at));
+        a.step(busy(100, true), 1);
+        assert_eq!(a.decision.window_bytes, MAX);
+        a.step(busy(100, true), 1);
+        assert_eq!(a.decision.window_bytes, MAX * 3 / 4);
+        h.update(1, at, None);
+        assert_eq!(h.lookup(1, at), None);
+    }
+}
