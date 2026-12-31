@@ -570,6 +570,10 @@ pub(crate) const READ_SCROLL_POS_AT_POINT_JS: &str = r#"function(px, py) {
     max_scroll_y: maxY,
     at_top: el.scrollTop <= 1,
     at_bottom: el.scrollTop >= maxY - 1,
+    can_scroll_up: chain.some(c => c.el.scrollTop > 1),
+    can_scroll_down: chain.some(c => c.el.scrollTop < Math.max(0, c.el.scrollHeight - c.el.clientHeight) - 1),
+    can_scroll_left: chain.some(c => c.el.scrollLeft > 1),
+    can_scroll_right: chain.some(c => c.el.scrollLeft < Math.max(0, c.el.scrollWidth - c.el.clientWidth) - 1),
   };
 }"#;
 

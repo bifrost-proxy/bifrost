@@ -9,8 +9,8 @@ use crate::browser::cdp::{
 };
 pub use crate::browser::cdp_ax::{
     ax_nodes_contain_iframe, collect_child_frame_ids, is_interactive_ax_role, parse_cdp_ax_nodes,
-    parse_cdp_ax_nodes_with_password_ids, parse_cdp_ax_nodes_with_stats, parse_cdp_ax_tree,
-    parse_dom_snapshot_bounds, DomSnapshotBounds,
+    parse_cdp_ax_nodes_with_options, parse_cdp_ax_nodes_with_password_ids,
+    parse_cdp_ax_nodes_with_stats, parse_cdp_ax_tree, parse_dom_snapshot_bounds, DomSnapshotBounds,
 };
 use crate::browser::cdp_content::{
     query_selector_deep_expr, DEEP_QUERY_SELECTOR_JS, DEFAULT_ACTION_TIMEOUT_MS,
@@ -35,6 +35,7 @@ pub struct AxCaptureOptions {
     pub max_depth: usize,
     pub max_nodes: usize,
     pub include_bounds: bool,
+    pub interactive_only: bool,
 }
 
 impl Default for AxCaptureOptions {
@@ -43,6 +44,7 @@ impl Default for AxCaptureOptions {
             max_depth: DEFAULT_AX_MAX_DEPTH,
             max_nodes: DEFAULT_AX_MAX_NODES,
             include_bounds: true,
+            interactive_only: false,
         }
     }
 }
@@ -854,12 +856,13 @@ impl CdpSession {
             .map(|snap| &snap.password_backend_ids)
             .unwrap_or(&empty_password_ids);
 
-        let (mut elements, mut omitted_nodes) = parse_cdp_ax_nodes_with_password_ids(
+        let (mut elements, mut omitted_nodes) = parse_cdp_ax_nodes_with_options(
             main_nodes,
             None,
             max_nodes,
             1,
             password_backend_ids,
+            opts.interactive_only,
         );
         let mut skipped_frames: Vec<String> = Vec::new();
 
@@ -918,12 +921,13 @@ impl CdpSession {
                             .and_then(Value::as_array)
                             .map(Vec::as_slice)
                             .unwrap_or(&[]);
-                        let (parsed, om) = parse_cdp_ax_nodes_with_password_ids(
+                        let (parsed, om) = parse_cdp_ax_nodes_with_options(
                             nodes,
                             Some(&fid),
                             remaining,
                             next_idx,
                             password_backend_ids,
+                            opts.interactive_only,
                         );
                         omitted_nodes = omitted_nodes.saturating_add(om);
                         elements.extend(parsed);
@@ -947,6 +951,7 @@ impl CdpSession {
                         remaining,
                         next_idx,
                         opts.include_bounds,
+                        opts.interactive_only,
                     )
                     .await?;
                 elements.extend(oopif_nodes);

@@ -37,12 +37,26 @@ impl BrowserService {
             for t in &mut tabs {
                 t.ws_debugger_url = Some(endpoint.to_string());
             }
+            self.tab_targets_cache.write().insert(
+                endpoint.to_string(),
+                (tabs.clone(), std::time::Instant::now()),
+            );
             Ok(tabs)
         } else if endpoint.starts_with("ws://") || endpoint.starts_with("wss://") {
             let mut session = CdpSession::connect(endpoint).await?;
-            session.list_page_targets(endpoint).await
+            let tabs = session.list_page_targets(endpoint).await?;
+            self.tab_targets_cache.write().insert(
+                endpoint.to_string(),
+                (tabs.clone(), std::time::Instant::now()),
+            );
+            Ok(tabs)
         } else {
-            self.http.list_tabs(endpoint).await
+            let tabs = self.http.list_tabs(endpoint).await?;
+            self.tab_targets_cache.write().insert(
+                endpoint.to_string(),
+                (tabs.clone(), std::time::Instant::now()),
+            );
+            Ok(tabs)
         }
     }
 
@@ -288,12 +302,27 @@ impl BrowserService {
         Err(annotate_codex_dialog_error("close_tab", second_err))
     }
 
-    pub(super) async fn select_tab(
+    pub(super) async fn select_tab_with_cache(
         &self,
         endpoint: &str,
         data_dir: &Path,
         args: &Value,
+        allow_cache: bool,
     ) -> Result<CdpTargetInfo> {
+        const TAB_TARGETS_CACHE_TTL: std::time::Duration = std::time::Duration::from_millis(500);
+        if allow_cache {
+            if let Some(tab_id) = args.get("tab_id").and_then(Value::as_str) {
+                if let Some((cached_tabs, at)) =
+                    self.tab_targets_cache.read().get(endpoint).cloned()
+                {
+                    if at.elapsed() < TAB_TARGETS_CACHE_TTL {
+                        if let Some(found) = cached_tabs.into_iter().find(|t| t.id == tab_id) {
+                            return Ok(found);
+                        }
+                    }
+                }
+            }
+        }
         let tabs = self.list_tabs_any(endpoint, data_dir).await?;
         if tabs.is_empty() {
             return Err(AutomationError::NotFound(format!(

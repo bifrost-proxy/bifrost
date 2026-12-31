@@ -585,7 +585,7 @@ async fn extension_bridge_supports_oopif_session_id_dynamic_timeout_dialog_early
 
     // 2. Extension-mode OOPIF attaches and routes sessionId through executeCdp.
     let oopif_els = sess
-        .collect_oopif_ax_elements(&std::collections::HashSet::new(), 8, 50, 1, true)
+        .collect_oopif_ax_elements(&std::collections::HashSet::new(), 8, 50, 1, true, false)
         .await
         .unwrap();
     assert_eq!(oopif_els.len(), 1);

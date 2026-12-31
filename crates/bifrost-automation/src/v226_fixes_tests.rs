@@ -748,6 +748,7 @@ async fn d4_cdp_websocket_receives_frame_larger_than_16_mib_and_falls_back_on_ov
                 max_depth: 3,
                 max_nodes: 80,
                 include_bounds: false,
+                interactive_only: false,
             },
         )
         .await
@@ -2433,7 +2434,7 @@ async fn d1_d4_d5_remaining_cdp_oopif_and_extension_crash_paths() {
 
     // collect_oopif_ax_elements exercises DOMSnapshot error -> DOM.getBoxModel fallback, missing backend_id, box error, attach error, missing sid
     let stitched = sess
-        .collect_oopif_ax_elements(&Default::default(), 4, 20, 1, true)
+        .collect_oopif_ax_elements(&Default::default(), 4, 20, 1, true, false)
         .await
         .unwrap();
     let go = stitched

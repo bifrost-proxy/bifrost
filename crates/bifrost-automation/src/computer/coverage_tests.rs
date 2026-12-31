@@ -1560,3 +1560,140 @@ fn macos_live_region_preserves_native_sampling() {
         overview["width"], overview["scale_x"], crop["width"], crop["scale_x"]
     );
 }
+
+#[test]
+fn mouse_move_skips_default_settle_and_honors_explicit_settle_and_request_window_scope() {
+    let mock = Arc::new(CovMockBackend::new());
+    let svc = ComputerService::new(mock.clone(), AbortSwitch::new());
+    let mut cfg = AutomationConfig::default();
+    cfg.computer_use.enabled = true;
+    cfg.computer_use.settle_ms = 200;
+
+    // Default mouse_move skips 200ms settle.
+    let t0 = std::time::Instant::now();
+    let mv = svc
+        .execute_command(
+            "mouse_move",
+            &json!({ "x": 100, "y": 100, "coordinate_space": "logical" }),
+            AutomationScope::Control,
+            &cfg,
+        )
+        .expect("default mouse_move");
+    assert_eq!(mv["moved"]["x"], 100.0);
+    assert!(
+        t0.elapsed() < std::time::Duration::from_millis(120),
+        "default mouse_move should not sleep settle_ms=200, took {:?}",
+        t0.elapsed()
+    );
+
+    // Explicit settle_ms is still honored on mouse_move.
+    let t1 = std::time::Instant::now();
+    let _ = svc
+        .execute_command(
+            "mouse_move",
+            &json!({ "x": 110, "y": 100, "coordinate_space": "logical", "settle_ms": 60 }),
+            AutomationScope::Control,
+            &cfg,
+        )
+        .expect("explicit settle mouse_move");
+    assert!(t1.elapsed() >= std::time::Duration::from_millis(50));
+
+    // Per-request window scope memoizes within a single scope and refreshes across scopes.
+    let count_inside = crate::computer::with_request_on_screen_windows_scope(|| {
+        let w1 = svc.request_on_screen_windows().unwrap();
+        let w2 = svc.request_on_screen_windows().unwrap();
+        assert_eq!(w1.len(), w2.len());
+        w1.len()
+    });
+    assert!(count_inside >= 1);
+}
+
+#[tokio::test]
+async fn check_browser_abort_uses_short_ttl_cache_and_clears_on_trigger_abort() {
+    let dir = tempfile::tempdir().unwrap();
+    let abort = AbortSwitch::new();
+    ComputerService::clear_browser_abort_poll_cache();
+
+    // First call populates TTL cache (no running helper => non-aborted).
+    ComputerService::check_browser_abort(&abort, dir.path())
+        .await
+        .expect("first non-aborted check");
+    // Second call hits 200ms TTL cache immediately.
+    ComputerService::check_browser_abort(&abort, dir.path())
+        .await
+        .expect("cached non-aborted check");
+
+    // Triggering abort clears cache and fails immediately.
+    let svc = ComputerService::new(Arc::new(CovMockBackend::new()), abort.clone());
+    svc.trigger_abort("test esc");
+    assert!(ComputerService::check_browser_abort(&abort, dir.path())
+        .await
+        .is_err());
+
+    svc.reset_abort();
+    ComputerService::check_browser_abort(&abort, dir.path())
+        .await
+        .expect("check succeeds after reset");
+}
+
+#[test]
+fn window_manage_accepts_focus_unminimize_restore_move_resize_action_aliases() {
+    let mock = Arc::new(CovMockBackend::new());
+    let svc = ComputerService::new(mock, AbortSwitch::new());
+    let mut cfg = AutomationConfig::default();
+    cfg.computer_use.enabled = true;
+    cfg.computer_use.settle_ms = 0;
+
+    for alias in ["focus", "unminimize", "restore"] {
+        let res = svc
+            .execute_command(
+                "window_manage",
+                &json!({ "window_id": 101, "action": alias }),
+                AutomationScope::Control,
+                &cfg,
+            )
+            .unwrap_or_else(|e| panic!("alias {alias} should succeed: {e}"));
+        assert_eq!(res["window"]["focused"], true);
+    }
+
+    let mv = svc
+        .execute_command(
+            "window_manage",
+            &json!({ "window_id": 101, "action": "move", "x": 120, "y": 140 }),
+            AutomationScope::Control,
+            &cfg,
+        )
+        .expect("move alias");
+    assert_eq!(mv["window"]["bounds"]["x"], 120.0);
+    assert_eq!(mv["window"]["bounds"]["y"], 140.0);
+
+    let rs = svc
+        .execute_command(
+            "window_manage",
+            &json!({ "window_id": 101, "action": "resize", "width": 640, "height": 420 }),
+            AutomationScope::Control,
+            &cfg,
+        )
+        .expect("resize alias");
+    assert_eq!(rs["window"]["bounds"]["width"], 640.0);
+    assert_eq!(rs["window"]["bounds"]["height"], 420.0);
+
+    assert!(matches!(
+        svc.execute_command(
+            "window_manage",
+            &json!({ "window_id": 101, "action": "move" }),
+            AutomationScope::Control,
+            &cfg,
+        ),
+        Err(AutomationError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        svc.execute_command(
+            "window_manage",
+            &json!({ "window_id": 101, "action": "resize" }),
+            AutomationScope::Control,
+            &cfg,
+        ),
+        Err(AutomationError::InvalidArgument(_))
+    ));
+}
