@@ -260,6 +260,13 @@ pub fn can_session_view_peers(
                 .map(str::trim)
                 .filter(|v| !v.is_empty())
             {
+                if provider.owner_auth_enabled
+                    && (is_group_route || session_key.contains(":group:"))
+                    && session_key != format!("{}:{owner}", provider.id)
+                    && !session_key.contains(":owner:group:")
+                {
+                    return false;
+                }
                 if !session_key.contains(":group:")
                     && !session_key.contains(":doc:")
                     && !session_key.contains(":p2p:")
@@ -327,7 +334,8 @@ pub fn is_session_trusted_owner_for_peer_access(
                         return true;
                     }
                     if provider.owner_auth_enabled
-                        && (trimmed.contains(":group:") || trimmed.contains(":doc:"))
+                        && ((trimmed.contains(":group:") && !trimmed.contains(":owner:group:"))
+                            || trimmed.contains(":doc:"))
                     {
                         return false;
                     }

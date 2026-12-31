@@ -1572,17 +1572,32 @@ fn multi_provider_manager_sessions_and_reply_route_isolation_keys_stay_strictly_
     let mut doc_b = doc_a.clone();
     doc_b.provider_id = "feishu-b".to_string();
 
+    // Default manager_session_scope is per_conversation: each doc comment gets its own isolated key.
     assert_eq!(
         session_key_for_provider_event(&provider_a, &doc_a),
-        "feishu-a:ou_owner"
+        "im:feishu-a:doc:tok1:cmt1"
     );
     assert_eq!(
         session_key_for_provider_event(&provider_b, &doc_b),
-        "feishu-b:ou_owner"
+        "im:feishu-b:doc:tok1:cmt1"
     );
     assert_ne!(
         session_key_for_provider_event(&provider_a, &doc_a),
         session_key_for_provider_event(&provider_b, &doc_b)
+    );
+
+    // Explicit unified fallback still collapses Owner doc comments onto `{provider_id}:{owner_open_id}`.
+    let mut unified_a = provider_a.clone();
+    unified_a.agent_config = Some(crate::im_gateway::types::ImProviderAgentConfig {
+        mode: Some(crate::im_gateway::types::ImProviderAgentMode::Manager),
+        manager_session_scope: Some(
+            crate::im_gateway::types::ImProviderManagerSessionScope::Unified,
+        ),
+        ..Default::default()
+    });
+    assert_eq!(
+        session_key_for_provider_event(&unified_a, &doc_a),
+        "feishu-a:ou_owner"
     );
 
     let p2p_a = ImEvent {

@@ -756,9 +756,9 @@ export function effectiveProviderMode(
 export function effectiveManagerSessionScope(
   provider: Pick<ImProviderConfig, "agent_config"> | null | undefined,
 ): ImProviderManagerSessionScope {
-  return provider?.agent_config?.manager_session_scope === "per_conversation"
-    ? "per_conversation"
-    : "unified";
+  return provider?.agent_config?.manager_session_scope === "unified"
+    ? "unified"
+    : "per_conversation";
 }
 
 export function effectiveGroupReplyInThread(

@@ -252,7 +252,10 @@ impl ConversationScope {
         let trimmed = session_key.trim();
         if let Some(rest) = trimmed.strip_prefix("im:") {
             if let Some((_, after_pid)) = rest.split_once(':') {
-                let tail = after_pid.strip_prefix("direct:").unwrap_or(after_pid);
+                let tail = after_pid
+                    .strip_prefix("direct:")
+                    .or_else(|| after_pid.strip_prefix("owner:"))
+                    .unwrap_or(after_pid);
                 if let Some(group_tail) = tail.strip_prefix("group:") {
                     if let Some((chat_id, thread_id)) = group_tail.split_once(":thread:") {
                         return Self::Thread {

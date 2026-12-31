@@ -489,7 +489,7 @@ describe("ImGatewayTab group_reply_in_thread switch", () => {
     );
   });
 
-  it("renders manager_session_scope select in provider edit modal and preserves per_conversation on save", async () => {
+  it("defaults legacy provider without manager_session_scope to per_conversation in edit modal and saves it", async () => {
     vi.mocked(imGatewayApi.listProviders).mockResolvedValue([
       {
         id: "feishu-scope-ui",
@@ -501,7 +501,6 @@ describe("ImGatewayTab group_reply_in_thread switch", () => {
         event_types: ["message.receive"],
         agent_config: {
           mode: "manager",
-          manager_session_scope: "per_conversation",
         },
         created_at: 1,
         updated_at: 1,

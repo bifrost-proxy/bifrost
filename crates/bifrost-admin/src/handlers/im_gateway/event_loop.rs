@@ -544,7 +544,66 @@ pub(super) fn group_dispatch_session_key_with_store(
     } else {
         crate::im_gateway::group_context::build_group_session_key(&event.provider_id, chat_id)
     };
-    Some(apply_provider_mode_session_key_prefix(provider, base))
+    Some(apply_group_session_key_scope_prefix_with_store(
+        provider,
+        event,
+        Some(store),
+        base,
+    ))
+}
+
+fn should_use_owner_group_session_namespace(
+    provider: &ImProviderConfig,
+    event: &ImEvent,
+    store: Option<&ImGroupContextStore>,
+) -> bool {
+    if provider.provider_type != ImProviderType::Feishu
+        || !provider.is_per_conversation_manager_scope()
+        || !provider.owner_auth_enabled
+    {
+        return false;
+    }
+    let has_owner = provider
+        .owner_open_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|v| !v.is_empty());
+    if !has_owner {
+        return false;
+    }
+    if crate::im_gateway::owner_auth::is_non_owner_group_event(provider, event)
+        || crate::im_gateway::owner_auth::is_confirmed_feishu_non_owner_event(provider, event)
+    {
+        return false;
+    }
+    if let (Some(group_store), Some(chat_id)) = (store, event.source.chat_id.as_deref()) {
+        if group_store.is_non_owner_dm_group(&provider.id, chat_id) {
+            return false;
+        }
+    }
+    true
+}
+
+fn apply_group_session_key_scope_prefix_with_store(
+    provider: &ImProviderConfig,
+    event: &ImEvent,
+    store: Option<&ImGroupContextStore>,
+    base_key: String,
+) -> String {
+    let canonical = crate::im_gateway::group_context::canonical_group_session_key(&base_key);
+    if !provider.is_manager_mode() {
+        return apply_provider_mode_session_key_prefix(provider, canonical);
+    }
+    if should_use_owner_group_session_namespace(provider, event, store) {
+        if let Some(rest) = canonical.strip_prefix("im:") {
+            if let Some((pid, suffix)) = rest.split_once(':') {
+                if suffix.starts_with("group:") {
+                    return format!("im:{pid}:owner:{suffix}");
+                }
+            }
+        }
+    }
+    canonical
 }
 
 #[cfg(test)]
@@ -577,7 +636,9 @@ pub(super) fn group_dispatch_session_key(
     } else {
         crate::im_gateway::group_context::build_group_session_key(&event.provider_id, chat_id)
     };
-    Some(apply_provider_mode_session_key_prefix(provider, base))
+    Some(apply_group_session_key_scope_prefix_with_store(
+        provider, event, None, base,
+    ))
 }
 
 pub(super) fn resolve_route_agent_message_text(
@@ -614,15 +675,18 @@ pub(super) fn session_key_for_provider_event(
     if should_route_to_primary_manager_session(provider, event) {
         return manager_primary_session_key(provider, event.source.user_id.as_deref());
     }
-    if provider.is_per_conversation_manager_scope() {
+    let is_non_owner = crate::im_gateway::owner_auth::is_non_owner_group_event(provider, event)
+        || crate::im_gateway::owner_auth::is_confirmed_feishu_non_owner_event(provider, event);
+    if provider.is_per_conversation_manager_scope() && !is_non_owner {
         let auto_thread_root = is_feishu_group_auto_thread_event(provider, event)
             .then_some(event.source.message_id.as_deref())
             .flatten();
-        return crate::im_gateway::resolve_per_conversation_session_key(
+        let resolved = crate::im_gateway::resolve_per_conversation_session_key(
             provider,
             event,
             auto_thread_root,
         );
+        return apply_group_session_key_scope_prefix_with_store(provider, event, None, resolved);
     }
     let base = session_key_for_event(event);
     if provider.is_manager_mode() {
@@ -2301,14 +2365,19 @@ pub(super) async fn run_event_loop_with_options(
                 }
             }
         }
-        if !provider.is_manager_mode() && is_group_event {
-            if let Some(rest) = inbound_dispatch.session_key.strip_prefix("im:") {
-                if let Some((pid, suffix)) = rest.split_once(':') {
-                    if !suffix.starts_with("direct:") {
-                        inbound_dispatch.session_key = format!("im:{pid}:direct:{suffix}");
-                    }
-                }
-            }
+        if is_group_event
+            && !should_route_to_primary_manager_session_with_store(
+                &provider,
+                &event,
+                &group_context_store,
+            )
+        {
+            inbound_dispatch.session_key = apply_group_session_key_scope_prefix_with_store(
+                &provider,
+                &event,
+                Some(&group_context_store),
+                inbound_dispatch.session_key,
+            );
         }
 
         if is_group_event {

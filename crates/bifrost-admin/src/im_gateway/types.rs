@@ -161,12 +161,12 @@ impl ImProviderAgentMode {
 #[serde(rename_all = "snake_case")]
 pub enum ImProviderManagerSessionScope {
     /// Converge all authorized Owner entry points onto the single primary Manager
-    /// session (`{provider_id}:{owner_open_id}`). Default for 100% backward compatibility.
-    #[default]
+    /// session (`{provider_id}:{owner_open_id}`). Optional fallback mode.
     Unified,
     /// Isolate each normalized `ConversationScope` (P2P main, P2P topic, group,
     /// group thread, doc comment, webhook event, web session) into its own concurrent
-    /// Manager session sharing the same Manager workspace directory.
+    /// Manager session sharing the same Manager workspace directory (default).
+    #[default]
     PerConversation,
 }
 
@@ -192,7 +192,7 @@ pub struct ImProviderAgentConfig {
     /// Working mode for this provider: `manager` (default) or `direct`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<ImProviderAgentMode>,
-    /// Manager session scoping policy: `unified` (default) or `per_conversation`.
+    /// Manager session scoping policy: `per_conversation` (default) or `unified`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manager_session_scope: Option<ImProviderManagerSessionScope>,
     /// Optional custom isolated workspace directory for Agent Manager mode.
@@ -454,7 +454,7 @@ impl ImProviderConfig {
         self.effective_agent_mode() == ImProviderAgentMode::Manager
     }
 
-    /// Effective Manager session scoping policy; defaults to `unified`.
+    /// Effective Manager session scoping policy; defaults to `per_conversation`.
     pub fn effective_manager_session_scope(&self) -> ImProviderManagerSessionScope {
         self.agent_config
             .as_ref()

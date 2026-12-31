@@ -137,7 +137,7 @@ fn unified_vs_per_conversation_routing_across_feishu_weixin_and_webhook() {
     let dir = tempfile::tempdir().unwrap();
     let group_store = crate::im_gateway::ImGroupContextStore::new(dir.path());
 
-    // 1. Unified Feishu (default): all Owner entry points converge on primary session
+    // 1. Unified Feishu (explicit opt-in fallback): all Owner entry points converge on primary session
     let feishu_unified = provider_with_scope(
         "feishu-u",
         ImProviderType::Feishu,
@@ -246,11 +246,11 @@ fn unified_vs_per_conversation_routing_across_feishu_weixin_and_webhook() {
     );
     assert_eq!(
         group_dispatch_session_key_with_store(&feishu_pc, &grp_thread, &group_store).as_deref(),
-        Some("im:feishu-pc:group:oc_grp_1:thread:omt_grp_1")
+        Some("im:feishu-pc:owner:group:oc_grp_1:thread:omt_grp_1")
     );
     assert_eq!(
         group_dispatch_session_key_with_store(&feishu_pc, &grp_auto, &group_store).as_deref(),
-        Some("im:feishu-pc:group:oc_grp_1:thread:root:om_root_4")
+        Some("im:feishu-pc:owner:group:oc_grp_1:thread:root:om_root_4")
     );
     assert_eq!(
         session_key_for_provider_event(&feishu_pc, &doc_evt),
@@ -922,4 +922,168 @@ async fn peer_sessions_http_error_paths_provider_resolution_and_full_mode_contex
     assert_eq!(mismatch_read.status(), StatusCode::FORBIDDEN);
 
     server_task.abort();
+}
+
+#[test]
+fn legacy_provider_without_manager_session_scope_defaults_to_per_conversation_and_preserves_p2p_primary_key(
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let group_store = crate::im_gateway::ImGroupContextStore::new(dir.path());
+
+    // Legacy config with agent_config = None
+    let legacy_none = ImProviderConfig {
+        id: "feishu-legacy".to_string(),
+        provider_type: ImProviderType::Feishu,
+        display_name: "Legacy Feishu".to_string(),
+        enabled: true,
+        base_url: None,
+        app_id: Some("cli_legacy".to_string()),
+        secret_ref: None,
+        owner_open_id: Some("ou_owner".to_string()),
+        owner_auth_enabled: true,
+        non_owner_dm_policy: Default::default(),
+        event_connection_enabled: true,
+        event_types: Vec::new(),
+        agent_config: None,
+        group_thread_auto_follow: None,
+        created_at: 1,
+        updated_at: 1,
+    };
+    assert_eq!(
+        legacy_none.effective_manager_session_scope(),
+        ImProviderManagerSessionScope::PerConversation
+    );
+    assert!(legacy_none.is_per_conversation_manager_scope());
+
+    // Legacy config with agent_config present but manager_session_scope omitted
+    let mut legacy_omitted = legacy_none.clone();
+    legacy_omitted.agent_config = Some(ImProviderAgentConfig {
+        mode: Some(ImProviderAgentMode::Manager),
+        manager_session_scope: None,
+        ..Default::default()
+    });
+    assert_eq!(
+        legacy_omitted.effective_manager_session_scope(),
+        ImProviderManagerSessionScope::PerConversation
+    );
+
+    // Owner primary P2P direct chat keeps canonical `{provider_id}:{owner_open_id}` key so upgrade never loses history
+    let p2p_direct = make_event(&legacy_none, "p2p", "oc_p2p", "ou_owner", None, "om_p2p_1");
+    assert_eq!(
+        session_key_for_provider_event(&legacy_none, &p2p_direct),
+        "feishu-legacy:ou_owner"
+    );
+
+    // Other scopes automatically get independent concurrent Manager sessions
+    let p2p_topic = make_event(
+        &legacy_none,
+        "p2p",
+        "oc_p2p",
+        "ou_owner",
+        Some("omt_topic_legacy"),
+        "om_p2p_2",
+    );
+    let grp_thread = make_event(
+        &legacy_none,
+        "group",
+        "oc_grp_legacy",
+        "ou_owner",
+        Some("omt_grp_legacy"),
+        "om_grp_1",
+    );
+    assert_eq!(
+        session_key_for_provider_event(&legacy_none, &p2p_topic),
+        "im:feishu-legacy:p2p:oc_p2p:thread:omt_topic_legacy"
+    );
+    let owner_grp_key =
+        group_dispatch_session_key_with_store(&legacy_none, &grp_thread, &group_store)
+            .expect("owner group session key");
+    assert_eq!(
+        owner_grp_key,
+        "im:feishu-legacy:owner:group:oc_grp_legacy:thread:omt_grp_legacy"
+    );
+    assert_eq!(
+        crate::im_gateway::group_context::canonical_group_session_key(&owner_grp_key),
+        "im:feishu-legacy:group:oc_grp_legacy:thread:omt_grp_legacy"
+    );
+    assert!(crate::im_gateway::can_session_view_peers(
+        &legacy_none,
+        &owner_grp_key,
+        true
+    ));
+    assert_eq!(
+        crate::im_gateway::ConversationScope::infer_from_session_key(
+            &owner_grp_key,
+            Some(ImProviderType::Feishu)
+        )
+        .compact_label(),
+        "thread:omt_grp_legacy"
+    );
+    assert!(should_inject_manager_runtime_context_with_store(
+        &legacy_none,
+        &p2p_topic,
+        &group_store
+    ));
+
+    // Owner vs non-Owner isolation under default per_conversation with owner_auth_enabled = true:
+    // 1. Same Feishu group thread -> Owner (:owner:group:) and non-Owner (:group:) NEVER share a session key or Codex thread.
+    let guest_grp_thread = make_event(
+        &legacy_none,
+        "group",
+        "oc_grp_legacy",
+        "ou_guest",
+        Some("omt_grp_legacy"),
+        "om_grp_2",
+    );
+    let guest_grp_key =
+        group_dispatch_session_key_with_store(&legacy_none, &guest_grp_thread, &group_store)
+            .expect("guest group session key");
+    assert_eq!(
+        guest_grp_key,
+        "im:feishu-legacy:group:oc_grp_legacy:thread:omt_grp_legacy"
+    );
+    assert_ne!(owner_grp_key, guest_grp_key);
+    assert!(!crate::im_gateway::can_session_view_peers(
+        &legacy_none,
+        &guest_grp_key,
+        true
+    ));
+    assert!(!should_inject_manager_runtime_context_with_store(
+        &legacy_none,
+        &guest_grp_thread,
+        &group_store
+    ));
+
+    // 2. Same Feishu doc comment -> Owner and non-Owner get strictly distinct session keys.
+    let owner_doc = ImEvent {
+        event_id: "ev_doc_owner".to_string(),
+        provider_id: legacy_none.id.clone(),
+        provider_type: ImProviderType::Feishu,
+        event_type: crate::im_gateway::feishu::DOC_COMMENT_NOTICE_EVENT_TYPE.to_string(),
+        source: ImEventSource {
+            chat_id: Some("doc:docx:tok_iso:cmt_iso".to_string()),
+            chat_type: Some("doc_comment".to_string()),
+            user_id: Some("ou_owner".to_string()),
+            ..Default::default()
+        },
+        message: Some(ImEventMessage {
+            doc_comment: Some(ImDocCommentContext {
+                file_token: "tok_iso".to_string(),
+                file_type: "docx".to_string(),
+                comment_id: "cmt_iso".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        received_at: 2,
+        raw_digest: None,
+    };
+    let mut guest_doc = owner_doc.clone();
+    guest_doc.event_id = "ev_doc_guest".to_string();
+    guest_doc.source.user_id = Some("ou_guest".to_string());
+    let owner_doc_key = session_key_for_provider_event(&legacy_none, &owner_doc);
+    let guest_doc_key = session_key_for_provider_event(&legacy_none, &guest_doc);
+    assert_eq!(owner_doc_key, "im:feishu-legacy:doc:tok_iso:cmt_iso");
+    assert_eq!(guest_doc_key, "im:feishu-legacy:doc:docx:tok_iso:cmt_iso");
+    assert_ne!(owner_doc_key, guest_doc_key);
 }

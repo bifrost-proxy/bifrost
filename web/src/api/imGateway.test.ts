@@ -107,17 +107,17 @@ describe("effectiveNonOwnerDmPolicy", () => {
 
 
 describe("effectiveManagerSessionScope", () => {
-  it("defaults to unified unless explicitly configured as per_conversation", () => {
-    expect(effectiveManagerSessionScope(undefined)).toBe("unified");
-    expect(effectiveManagerSessionScope({})).toBe("unified");
-    expect(effectiveManagerSessionScope({ agent_config: {} })).toBe("unified");
-    expect(
-      effectiveManagerSessionScope({ agent_config: { manager_session_scope: "unified" } }),
-    ).toBe("unified");
+  it("defaults to per_conversation unless explicitly configured as unified", () => {
+    expect(effectiveManagerSessionScope(undefined)).toBe("per_conversation");
+    expect(effectiveManagerSessionScope({})).toBe("per_conversation");
+    expect(effectiveManagerSessionScope({ agent_config: {} })).toBe("per_conversation");
     expect(
       effectiveManagerSessionScope({
         agent_config: { manager_session_scope: "per_conversation" },
       }),
     ).toBe("per_conversation");
+    expect(
+      effectiveManagerSessionScope({ agent_config: { manager_session_scope: "unified" } }),
+    ).toBe("unified");
   });
 });

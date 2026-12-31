@@ -614,7 +614,7 @@ function ConnectionsPanel({
       if (hasAnyAgentConfig) {
         payload.agent_config = {
           mode: mode || "manager",
-          manager_session_scope: managerSessionScope || "unified",
+          manager_session_scope: managerSessionScope || "per_conversation",
           manager_workspace: managerWorkspace || null,
           manager_max_concurrency: managerMaxConcurrency ?? null,
           chat_max_concurrency: chatMaxConcurrency ?? null,
@@ -706,7 +706,7 @@ function ConnectionsPanel({
       event_connection_enabled: true,
       agent_config: {
         mode: "manager",
-        manager_session_scope: "unified",
+        manager_session_scope: "per_conversation",
         manager_max_concurrency: 4,
         chat_max_concurrency: 4,
         manager_show_worker_progress_card: true,
@@ -2405,12 +2405,12 @@ function ConnectionsPanel({
               data-testid="settings-im-provider-manager-session-scope-select"
               options={[
                 {
-                  label: t("imGateway.manager.sessionScopeUnified"),
-                  value: "unified",
-                },
-                {
                   label: t("imGateway.manager.sessionScopePerConversation"),
                   value: "per_conversation",
+                },
+                {
+                  label: t("imGateway.manager.sessionScopeUnified"),
+                  value: "unified",
                 },
               ]}
             />

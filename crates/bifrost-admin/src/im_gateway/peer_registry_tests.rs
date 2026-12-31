@@ -201,6 +201,11 @@ fn enforces_strict_owner_peer_visibility_boundaries() {
     ));
     assert!(can_session_view_peers(
         &feishu,
+        "im:feishu-main:owner:group:oc_1:thread:omt_1",
+        true
+    ));
+    assert!(!can_session_view_peers(
+        &feishu,
         "im:feishu-main:group:oc_1:thread:omt_1",
         true
     ));
