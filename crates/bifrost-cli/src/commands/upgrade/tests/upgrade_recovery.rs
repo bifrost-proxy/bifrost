@@ -953,28 +953,33 @@ fn external_mcp_is_not_desktop_shell_but_blocks_macos_bundle_replacement() {
         Some((10, shell.clone()))
     );
 
-    let process = |pid, parent, start_time, executable| BundleProcess {
+    let process = |pid, parent, start_time, independent_mcp, executable| BundleProcess {
         pid,
         parent,
         start_time,
+        independent_mcp,
         executable,
     };
     let mut processes = vec![
-        process(10, None, 1, Some(shell)),
-        process(11, Some(10), 2, Some(cli.clone())),
-        process(20, Some(30), 3, Some(cli.clone())),
-        process(30, None, 1, Some(PathBuf::from("/opt/codex"))),
-        process(999, None, 4, Some(cli)),
+        process(10, None, 1, false, Some(shell)),
+        process(11, Some(10), 2, false, Some(cli.clone())),
+        process(20, Some(30), 3, true, Some(cli.clone())),
+        process(21, Some(11), 3, true, Some(cli.clone())),
+        process(30, None, 1, false, Some(PathBuf::from("/opt/codex"))),
+        process(999, None, 4, false, Some(cli)),
     ];
-    assert_eq!(macos_bundle_blockers(&app, 999, &processes, true), vec![20]);
+    assert_eq!(
+        macos_bundle_blockers(&app, 999, &processes, true),
+        vec![20, 21]
+    );
     assert_eq!(
         macos_bundle_blockers(&app, 999, &processes, false),
-        vec![10, 11, 20]
+        vec![10, 11, 20, 21]
     );
     processes.retain(|p| p.pid != 10 && p.pid != 11);
     assert_eq!(
         macos_bundle_blockers(&app, 999, &processes, false),
-        vec![20]
+        vec![20, 21]
     );
 }
 

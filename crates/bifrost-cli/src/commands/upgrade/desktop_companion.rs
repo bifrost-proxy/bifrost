@@ -165,6 +165,7 @@ pub(super) struct BundleProcess {
     pub pid: u32,
     pub parent: Option<u32>,
     pub start_time: u64,
+    pub independent_mcp: bool,
     pub executable: Option<PathBuf>,
 }
 
@@ -208,7 +209,7 @@ pub(super) fn macos_bundle_blockers(
                     .executable
                     .as_ref()
                     .is_some_and(|exe| path_is_within(exe, app_path))
-                && !(allow_shell_descendants && shell_owned(process))
+                && !(allow_shell_descendants && !process.independent_mcp && shell_owned(process))
         })
         .map(|process| process.pid)
         .collect();
@@ -228,6 +229,11 @@ fn current_macos_bundle_blockers(app_path: &Path, allow_shell_descendants: bool)
             pid: process.pid().as_u32(),
             parent: process.parent().map(|pid| pid.as_u32()),
             start_time: process.start_time(),
+            // A stdio MCP session lives at the request of its agent host,
+            // even when that host happens to be a descendant of Desktop.
+            // Inspect only the role; never disclose command-line arguments.
+            independent_mcp: process.name() == "Bifrost MCP"
+                || process.cmd().iter().skip(1).any(|arg| arg == "mcp"),
             executable: process.exe().map(Path::to_path_buf),
         })
         .collect();
