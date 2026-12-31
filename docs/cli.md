@@ -1131,6 +1131,8 @@ bifrost agent list --provider feishu-main --runner codex --search feat --limit 1
 bifrost agent list --provider feishu-main --full --json                    # 需要完整 prompt/summary 时显式指定
 bifrost agent status <task_id> --json
 bifrost agent logs <task_id> --json
+# 按 Codex 管家回调中的 worker 和 resultId 读取该轮原文
+bifrost agent result <worker> --run <resultId>
 bifrost agent guide "先补充复现单测" --task <task_id> --json
 bifrost agent send <task_id> "顺便检查 Windows 路径兼容" --json
 bifrost agent stop <task_id>

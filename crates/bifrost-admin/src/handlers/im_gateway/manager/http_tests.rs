@@ -223,7 +223,7 @@ fn configure_mock_runner(service: &ImGatewayService, script: &str) {
         .expect("enable agent config");
 }
 
-fn add_feishu_provider(
+pub(super) fn add_feishu_provider(
     service: &ImGatewayService,
     id: &str,
     feishu_base_url: &str,
@@ -5382,6 +5382,7 @@ async fn manager_callback_deduplicates_fallback_after_proactive_im_send_across_o
         route: route.clone(),
     };
     let make_notice = |task_id: &str, summary: &str| WorkerCallbackNotice {
+        result_id: None,
         task_id: task_id.to_string(),
         name: format!("Worker {task_id}"),
         status: ManagerTaskStatus::Completed,
@@ -6290,6 +6291,72 @@ async fn manager_mode_routes_all_authorized_sources_through_manager_with_model_i
         .agent_session_manager
         .get_session_detail("im:feishu-unify:group:oc_group_rd")
         .is_none());
+}
+
+#[tokio::test]
+async fn worker_result_http_reads_exact_turn_and_unicode_pages() {
+    use crate::im_gateway::manager_store::sample_task;
+    let temp = tempfile::tempdir().unwrap();
+    let service = Arc::new(ImGatewayService::new(temp.path()));
+    let store = &service.manager_store;
+    let task = sample_task("wt_result", "feishu-test", ManagerTaskStatus::Completed);
+    store.create_task(&task).unwrap();
+    store
+        .save_worker_result(&task, "first", "甲🌱乙\n尾")
+        .unwrap();
+    store
+        .save_worker_result(&task, "second", "second response")
+        .unwrap();
+    assert!(store
+        .save_worker_result(&task, "first", "overwrite")
+        .is_err());
+    let mut other = task.clone();
+    other.parent_session_key = "wrong-session".into();
+    assert!(store.save_worker_result(&other, "wrong", "ignore").is_err());
+    let (addr, srv) = spawn_im_gateway_server(Arc::clone(&service)).await;
+    let path = "/api/im-gateway/manager/tasks/wt_result/result";
+    let fetch = |q: &str| {
+        let url = format!("{path}?{q}");
+        async move { http_json(addr, "GET", &url, None).await }
+    };
+    let (code, page) = fetch("run=first&offset=1&limit=2").await;
+    assert_eq!(code, 200);
+    assert_eq!(
+        page,
+        json!({"taskId":"wt_result","resultId":"first","content":"🌱乙","totalChars":5,"offset":1,"nextOffset":3})
+    );
+    let (_, tail) = fetch("run=first&offset=3").await;
+    assert_eq!(tail["content"], "\n尾");
+    assert!(tail["nextOffset"].is_null());
+    assert_eq!(fetch("run=first").await.1["content"], "甲🌱乙\n尾");
+    assert_eq!(fetch("run=second").await.1["content"], "second response");
+    assert_eq!(fetch("run=first&offset=5").await.1["content"], "");
+    for q in [
+        "",
+        "run=",
+        "run=first&limit=0",
+        "run=first&offset=-1",
+        "run=first&offset=6",
+        "run=first&limit=x",
+    ] {
+        assert_eq!(fetch(q).await.0, 400, "{q}");
+    }
+    assert_eq!(fetch("run=unknown").await.0, 404);
+    assert_eq!(
+        http_json(
+            addr,
+            "GET",
+            "/api/im-gateway/manager/tasks/other/result?run=first",
+            None
+        )
+        .await
+        .0,
+        404
+    );
+    assert_eq!(http_json(addr, "POST", path, None).await.0, 405);
+    store.delete_task("wt_result").unwrap();
+    assert_eq!(fetch("run=first").await.0, 404);
+    srv.abort();
 }
 
 #[tokio::test]

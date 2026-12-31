@@ -137,6 +137,15 @@ pub fn handle_agent_command(
         AgentCommands::Status { task_id, json } => {
             super::agent_manager::handle_agent_status(host, port, &task_id, json)
         }
+        AgentCommands::Result {
+            task_id,
+            run,
+            offset,
+            limit,
+            json,
+        } => super::agent_manager::handle_agent_result(
+            host, port, &task_id, &run, offset, limit, json,
+        ),
         AgentCommands::Logs {
             task_id,
             limit,

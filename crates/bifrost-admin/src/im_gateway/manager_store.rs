@@ -747,12 +747,58 @@ impl ImManagerStore {
         Ok(tasks)
     }
 
+    // Unlike the rolling event log and mutable task summary, a result reference
+    // stays bound to one callback until the task is deleted.
+    pub(crate) fn save_worker_result(
+        &self,
+        task: &ManagerTask,
+        result_id: &str,
+        content: &str,
+    ) -> Result<(), String> {
+        let saved = self
+            .connection
+            .lock()
+            .execute(
+                "INSERT INTO im_manager_worker_results (task_id, result_id, content)
+             SELECT task_id, ?4, ?5 FROM im_manager_tasks
+             WHERE task_id = ?1 AND provider_id = ?2 AND parent_session_key = ?3",
+                params![
+                    task.task_id,
+                    task.provider_id,
+                    task.parent_session_key,
+                    result_id,
+                    content
+                ],
+            )
+            .map_err(|e| format!("save worker result: {e}"))?;
+        if saved == 0 {
+            return Err("worker task no longer bound to this session".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn worker_result(
+        &self,
+        task_id: &str,
+        result_id: &str,
+    ) -> Result<Option<String>, String> {
+        self.connection.lock().query_row(
+            "SELECT content FROM im_manager_worker_results WHERE task_id = ?1 AND result_id = ?2",
+            params![task_id, result_id], |row| row.get(0)
+        ).optional().map_err(|e| format!("read worker result: {e}"))
+    }
+
     pub fn delete_task(&self, task_id: &str) -> Result<bool, String> {
         let task_id = task_id.trim();
         let mut connection = self.connection.lock();
         let tx = connection
             .transaction()
             .map_err(|error| format!("begin delete manager task tx '{task_id}': {error}"))?;
+        tx.execute(
+            "DELETE FROM im_manager_worker_results WHERE task_id = ?1",
+            [task_id],
+        )
+        .map_err(|error| format!("delete worker results: {error}"))?;
         tx.execute(
             "DELETE FROM im_manager_task_events WHERE task_id = ?1",
             params![task_id],
@@ -1292,6 +1338,12 @@ fn init_schema(connection: &Connection) -> Result<(), String> {
             );
             CREATE INDEX IF NOT EXISTS idx_im_manager_events_task
                 ON im_manager_task_events(task_id, id DESC);
+            CREATE TABLE IF NOT EXISTS im_manager_worker_results (
+                task_id TEXT NOT NULL,
+                result_id TEXT NOT NULL,
+                content TEXT NOT NULL,
+                PRIMARY KEY(task_id, result_id)
+            ) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS im_manager_pending_followups (
                 provider_id TEXT NOT NULL,
                 session_key TEXT NOT NULL,
@@ -1327,10 +1379,17 @@ fn truncate_single_line(text: &str, max_chars: usize) -> String {
 }
 
 #[cfg(test)]
+pub(crate) use tests::sample_task;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sample_task(task_id: &str, provider_id: &str, status: ManagerTaskStatus) -> ManagerTask {
+    pub(crate) fn sample_task(
+        task_id: &str,
+        provider_id: &str,
+        status: ManagerTaskStatus,
+    ) -> ManagerTask {
         ManagerTask {
             task_id: task_id.to_string(),
             provider_id: provider_id.to_string(),

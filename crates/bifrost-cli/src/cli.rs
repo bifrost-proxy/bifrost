@@ -1178,6 +1178,26 @@ pub enum AgentCommands {
         #[arg(long, help = "Output raw JSON")]
         json: bool,
     },
+    #[command(about = "Read the exact Worker output referenced by a Codex Manager callback")]
+    Result {
+        #[arg(help = "Managed worker task ID")]
+        task_id: String,
+        #[arg(
+            long,
+            help = "Callback resultId (required, never defaults to the latest run)"
+        )]
+        run: String,
+        #[arg(
+            long,
+            default_value_t = 0,
+            help = "Zero-based Unicode character offset"
+        )]
+        offset: usize,
+        #[arg(long, help = "Maximum characters to return (default: all remaining)")]
+        limit: Option<usize>,
+        #[arg(long, help = "Include resultId, totalChars and nextOffset")]
+        json: bool,
+    },
     #[command(about = "View recent timeline events and logs for a managed worker task")]
     Logs {
         #[arg(help = "Managed worker task ID")]

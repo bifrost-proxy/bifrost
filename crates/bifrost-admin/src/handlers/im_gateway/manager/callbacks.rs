@@ -33,6 +33,7 @@ pub(crate) struct WorkerCallbackNotice {
     pub work_dir: String,
     pub worktree_branch: Option<String>,
     pub device_name: Option<String>,
+    pub result_id: Option<String>,
     pub summary: Option<String>,
     pub error: Option<String>,
     pub pending_question: Option<String>,
@@ -49,6 +50,7 @@ impl WorkerCallbackNotice {
             work_dir: task.work_dir.clone(),
             worktree_branch: task.worktree_branch.clone(),
             device_name: task.device_name.clone(),
+            result_id: None,
             summary: task.summary.clone(),
             error: task.error.clone(),
             pending_question: task
@@ -150,6 +152,73 @@ struct PendingCallbackBucket {
     first_dispatch_baseline: Option<OutboundTurnBaseline>,
 }
 
+pub(super) struct FinishedWorkerTurn {
+    pub status: ManagerTaskStatus,
+    pub run_id: Option<String>,
+    pub output: String,
+}
+
+fn callback_runner(
+    service: &ImGatewayService,
+    provider: &ImProviderConfig,
+    session_key: &str,
+    agent: &crate::im_gateway::agent::ImAgentConfig,
+) -> crate::im_gateway::external_cli::ExternalCliEffectiveConfig {
+    let runner =
+        configured_runner_id_for_im_session(&service.group_context_store, session_key, agent);
+    crate::im_gateway::external_cli::effective_config_for_provider_and_runner(
+        &service.external_cli_config_store.load(),
+        Some(&provider.id),
+        runner.as_deref(),
+    )
+}
+
+fn uses_codex_manager(service: &ImGatewayService, task: &ManagerTask) -> bool {
+    let Some(provider) = service.provider_store.get(&task.provider_id) else {
+        return false;
+    };
+    if !provider.is_manager_mode()
+        || service
+            .provider_client(&provider)
+            .channel_capabilities(&provider)
+            .compact()
+    {
+        return false;
+    }
+    let agent = effective_agent_config_for_provider(&service.agent_config_store.load(), &provider);
+    let runner = callback_runner(service, &provider, &task.parent_session_key, &agent);
+    runner.settings.enabled && managed_instructions::enabled_for_settings(&runner.settings)
+}
+
+fn turn_notice(
+    service: &ImGatewayService,
+    task: &ManagerTask,
+    finished: Option<FinishedWorkerTurn>,
+) -> WorkerCallbackNotice {
+    let mut notice = WorkerCallbackNotice::from_task(task);
+    if let Some(turn) = finished.filter(|_| uses_codex_manager(service, task)) {
+        // The task row may already describe another turn. Only the producing
+        // invocation can supply this result, including an empty response.
+        let id = turn
+            .run_id
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        notice.status = turn.status;
+        notice.pending_question = None;
+        match service
+            .manager_store
+            .save_worker_result(task, &id, &turn.output)
+        {
+            Ok(()) => notice.result_id = Some(id),
+            Err(error) => {
+                warn!(task_id=%task.task_id,%error,"worker result unavailable for callback")
+            }
+        }
+        notice.summary = Some(turn.output);
+        notice.error = None;
+    }
+    notice
+}
+
 #[derive(Default)]
 pub struct ManagerCallbackDispatcher {
     buckets: AsyncMutex<HashMap<CallbackBucketKey, PendingCallbackBucket>>,
@@ -165,6 +234,15 @@ impl ManagerCallbackDispatcher {
         service: SharedImGatewayService,
         task: &ManagerTask,
     ) {
+        self.enqueue_turn(service, task, None).await;
+    }
+
+    pub(super) async fn enqueue_turn(
+        self: &Arc<Self>,
+        service: SharedImGatewayService,
+        task: &ManagerTask,
+        finished: Option<FinishedWorkerTurn>,
+    ) {
         if !task.notify_parent {
             return;
         }
@@ -176,7 +254,7 @@ impl ManagerCallbackDispatcher {
             return;
         }
 
-        let notice = WorkerCallbackNotice::from_task(task);
+        let notice = turn_notice(&service, task, finished);
         let route = CallbackRoute {
             im_receive_id_type: task.im_receive_id_type.clone(),
             im_receive_id: task.im_receive_id.clone(),
@@ -401,10 +479,11 @@ impl ManagerCallbackDispatcher {
 }
 
 fn upsert_coalesced_notice(notices: &mut Vec<WorkerCallbackNotice>, notice: WorkerCallbackNotice) {
-    if let Some(existing) = notices
-        .iter_mut()
-        .find(|item| item.task_id == notice.task_id && item.status == notice.status)
-    {
+    if let Some(existing) = notices.iter_mut().find(|item| {
+        item.task_id == notice.task_id
+            && item.status == notice.status
+            && item.result_id == notice.result_id
+    }) {
         *existing = notice;
     } else {
         notices.push(notice);
@@ -447,6 +526,26 @@ pub(crate) fn callback_busy_wait_duration() -> Duration {
         .unwrap_or(DEFAULT_CALLBACK_BUSY_WAIT_SECS)
         .clamp(1, 600);
     Duration::from_secs(secs)
+}
+
+fn codex_callback_update(notice: &WorkerCallbackNotice) -> String {
+    let mut update = serde_json::json!({
+        "worker": notice.task_id,
+        "name": notice.name,
+        "status": notice.status.as_str(),
+    });
+    if let Some(question) = &notice.pending_question {
+        update["question"] = serde_json::json!(question);
+    } else if let Some(output) = notice.error.as_deref().or(notice.summary.as_deref()) {
+        let mut chars = output.chars();
+        let preview: String = chars.by_ref().take(600).collect();
+        update["truncated"] = serde_json::json!(chars.next().is_some());
+        update["preview"] = serde_json::json!(preview);
+        if let Some(id) = &notice.result_id {
+            update["resultId"] = serde_json::json!(id);
+        }
+    }
+    update.to_string()
 }
 
 pub(crate) fn format_manager_callback_prompt(notices: &[WorkerCallbackNotice]) -> String {
@@ -687,16 +786,11 @@ pub(super) async fn dispatch_manager_callback_turn(
     }
     let base_agent_config = service.agent_config_store.load();
     let provider_agent_config = effective_agent_config_for_provider(&base_agent_config, &provider);
-    let external_config = service.external_cli_config_store.load();
-    let configured_runner = configured_runner_id_for_im_session(
-        &service.group_context_store,
+    let effective = callback_runner(
+        service,
+        &provider,
         &key.parent_session_key,
         &provider_agent_config,
-    );
-    let effective = crate::im_gateway::external_cli::effective_config_for_provider_and_runner(
-        &external_config,
-        Some(&provider.id),
-        configured_runner.as_deref(),
     );
     if !effective.settings.enabled {
         warn!(
@@ -722,20 +816,7 @@ pub(super) async fn dispatch_manager_callback_turn(
     let prompt = if codex {
         notices
             .iter()
-            .map(|notice| {
-                let mut update = serde_json::json!({
-                    "worker": notice.task_id,
-                    "name": notice.name,
-                    "status": notice.status.as_str(),
-                    "question": notice.pending_question,
-                    "summary": notice.summary.as_deref().map(|s| truncate_chars(s,600)),
-                    "error": notice.error.as_deref().map(|s| truncate_chars(s,400)),
-                });
-                if let Some(fields) = update.as_object_mut() {
-                    fields.retain(|_, v| !v.is_null());
-                }
-                update.to_string()
-            })
+            .map(codex_callback_update)
             .collect::<Vec<_>>()
             .join("\n")
     } else {
@@ -1677,6 +1758,7 @@ mod tests {
     #[test]
     fn format_manager_callback_prompt_and_fallback_include_key_fields() {
         let notices = vec![WorkerCallbackNotice {
+            result_id: None,
             task_id: "wt_abc".to_string(),
             name: "Fix tests".to_string(),
             status: ManagerTaskStatus::Completed,
@@ -1704,9 +1786,116 @@ mod tests {
     }
 
     #[test]
+    fn codex_worker_results_preserve_turns_after_debounce_and_never_reuse_a_previous_summary() {
+        use crate::im_gateway::manager_store::sample_task;
+        let temp = tempfile::tempdir().unwrap();
+        let service = ImGatewayService::new(temp.path());
+        let mut task = sample_task("wt_turn", "feishu-test", ManagerTaskStatus::Completed);
+        task.summary = Some("stale".into());
+        service.manager_store.create_task(&task).unwrap();
+        let turn = |id: Option<&str>, text: &str| {
+            Some(FinishedWorkerTurn {
+                status: ManagerTaskStatus::Completed,
+                run_id: id.map(str::to_owned),
+                output: text.to_owned(),
+            })
+        };
+        let unbound = turn_notice(&service, &task, turn(Some("missing"), "unbound"));
+        assert!(unbound.result_id.is_none());
+
+        super::super::http_tests::add_feishu_provider(
+            &service,
+            &task.provider_id,
+            "http://127.0.0.1:9",
+            Some(crate::im_gateway::types::ImProviderAgentMode::Manager),
+            None,
+        );
+        let mut agent = service.agent_config_store.load();
+        agent.runner = Some(bifrost_agent::AgentRunnerMode::Custom(
+            "callback-test".into(),
+        ));
+        service.agent_config_store.save(&agent).unwrap();
+        let mut config = service.external_cli_config_store.load();
+        let mut settings = crate::im_gateway::external_cli::ExternalCliAgentSettings {
+            enabled: true,
+            adapter: "codex".into(),
+            ..Default::default()
+        };
+        config
+            .runners
+            .insert("callback-test".into(), settings.clone());
+        service
+            .external_cli_config_store
+            .save(config.clone())
+            .unwrap();
+
+        let first = "🚀".repeat(600);
+        let second = format!("{first}地址在结尾");
+        let mut notices = vec![];
+        let a = turn_notice(&service, &task, turn(Some("one"), &first));
+        let b = turn_notice(&service, &task, turn(Some("two"), &second));
+        for notice in [a, b.clone(), b] {
+            upsert_coalesced_notice(&mut notices, notice);
+        }
+        assert_eq!(notices.len(), 2);
+        let render = |n: &WorkerCallbackNotice| {
+            serde_json::from_str::<serde_json::Value>(&codex_callback_update(n)).unwrap()
+        };
+        assert_eq!(render(&notices[0])["truncated"], false);
+        let update = render(&notices[1]);
+        assert_eq!(update["truncated"], true);
+        assert_eq!(update["preview"], first);
+        assert_eq!(update["resultId"], "two");
+        assert!(!update.to_string().contains("地址"));
+        assert_eq!(
+            service
+                .manager_store
+                .worker_result("wt_turn", "two")
+                .unwrap(),
+            Some(second)
+        );
+        let blank = turn_notice(&service, &task, turn(Some("blank"), ""));
+        assert_eq!(render(&blank)["preview"], "");
+        let failed = turn_notice(
+            &service,
+            &task,
+            Some(FinishedWorkerTurn {
+                status: ManagerTaskStatus::Failed,
+                run_id: None,
+                output: "failed to launch".into(),
+            }),
+        );
+        assert_eq!(render(&failed)["status"], "failed");
+        assert_eq!(
+            service
+                .manager_store
+                .worker_result("wt_turn", failed.result_id.as_deref().unwrap())
+                .unwrap()
+                .as_deref(),
+            Some("failed to launch")
+        );
+
+        settings.adapter_config.transport =
+            Some(crate::im_gateway::external_cli::ExternalCliTransport::Exec);
+        config.runners.insert("callback-test".into(), settings);
+        service.external_cli_config_store.save(config).unwrap();
+        let legacy = turn_notice(&service, &task, turn(Some("exec"), "ignored"));
+        assert_eq!(legacy.summary, task.summary);
+        assert!(
+            legacy.result_id.is_none()
+                && service
+                    .manager_store
+                    .worker_result("wt_turn", "exec")
+                    .unwrap()
+                    .is_none()
+        );
+    }
+
+    #[test]
     fn upsert_coalesced_notice_deduplicates_same_task_and_status() {
         let mut notices = Vec::new();
         let make = |task_id: &str, status: ManagerTaskStatus, summary: &str| WorkerCallbackNotice {
+            result_id: None,
             task_id: task_id.to_string(),
             name: "Task".to_string(),
             status,
@@ -1795,6 +1984,7 @@ mod tests {
         assert!(table.chars().count() > 600);
 
         let notices = vec![WorkerCallbackNotice {
+            result_id: None,
             task_id: "wt_table_1".to_string(),
             name: "表格汇报".to_string(),
             status: ManagerTaskStatus::Completed,
@@ -1967,6 +2157,7 @@ mod tests {
             im_thread_id: None,
         };
         let notice = |id: &str, summary: String| WorkerCallbackNotice {
+            result_id: None,
             task_id: id.to_string(),
             name: format!("Task {id}"),
             status: ManagerTaskStatus::Completed,
@@ -2480,6 +2671,7 @@ mod tests {
         }
 
         let sample_notices = vec![WorkerCallbackNotice {
+            result_id: None,
             task_id: "wt_dedup_1".to_string(),
             name: "Dedup".to_string(),
             status: ManagerTaskStatus::Completed,

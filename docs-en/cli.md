@@ -476,6 +476,8 @@ bifrost agent list --provider feishu-main --runner codex --search feat --limit 1
 bifrost agent list --provider feishu-main --full --json                    # Include full prompt/summary on demand
 bifrost agent status <task_id> --json
 bifrost agent logs <task_id> --json
+# Read one turn using worker and resultId from a Codex Manager callback
+bifrost agent result <worker> --run <resultId>
 bifrost agent guide "Add a repro unit test first" --task <task_id> --json
 bifrost agent send <task_id> "Check Windows path portability too" --json
 bifrost agent stop <task_id>

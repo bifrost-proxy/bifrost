@@ -372,6 +372,12 @@ pub(super) async fn handle_manager(
     }
 
     if let Some(task_rest) = rest.strip_prefix("/tasks/") {
+        if let Some(task_id) = task_rest.strip_suffix("/result") {
+            return match *req.method() {
+                Method::GET => handle_task_result(&req, service, task_id),
+                _ => method_not_allowed(),
+            };
+        }
         if let Some(task_id) = task_rest.strip_suffix("/logs") {
             return match *req.method() {
                 Method::GET => handle_task_logs(&req, service, task_id),
@@ -887,6 +893,51 @@ fn handle_get_task(service: &ImGatewayService, task_id: &str) -> Response<BoxBod
         Ok(None) => error_response(StatusCode::NOT_FOUND, "Manager task not found"),
         Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &error),
     }
+}
+
+fn handle_task_result(
+    req: &Request<Incoming>,
+    service: &ImGatewayService,
+    task_id: &str,
+) -> Response<BoxBody> {
+    let params = parse_query_params(req.uri().query().unwrap_or(""));
+    let Some(run) = params.get("run").filter(|id| !id.trim().is_empty()) else {
+        return error_response(StatusCode::BAD_REQUEST, "run is required");
+    };
+    let parse = |key: &str| params.get(key).map(|v| v.parse::<usize>()).transpose();
+    let (Ok(offset), Ok(limit)) = (parse("offset"), parse("limit")) else {
+        return error_response(StatusCode::BAD_REQUEST, "Invalid offset or limit");
+    };
+    if limit == Some(0) {
+        return error_response(StatusCode::BAD_REQUEST, "limit must be positive");
+    }
+    let mut content = match service.manager_store.worker_result(task_id, run) {
+        Ok(Some(text)) => text,
+        Ok(None) => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "Worker result not found for this task and run",
+            )
+        }
+        Err(error) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error),
+    };
+    let total = content.chars().count();
+    let offset = offset.unwrap_or(0);
+    if offset > total {
+        return error_response(StatusCode::BAD_REQUEST, "offset exceeds result length");
+    }
+    let end = offset.saturating_add(limit.unwrap_or(total)).min(total);
+    if offset > 0 || end < total {
+        content = content.chars().skip(offset).take(end - offset).collect();
+    }
+    json_response(&serde_json::json!({
+        "taskId": task_id,
+        "resultId": run,
+        "content": content,
+        "totalChars": total,
+        "offset": offset,
+        "nextOffset": (end < total).then_some(end),
+    }))
 }
 
 fn handle_task_logs(
@@ -1804,7 +1855,7 @@ async fn execute_local_worker_task(
         let finished_at = now_ms();
         let mut already_notified_needs_input = false;
         let mut can_drain_follow_up = false;
-        match run_outcome {
+        let finished = match run_outcome {
             Ok(result) => {
                 let response_text = result.response.trim().to_string();
                 let failed = matches!(
@@ -1938,6 +1989,11 @@ async fn execute_local_worker_task(
                     failed,
                 )
                 .await;
+                callbacks::FinishedWorkerTurn {
+                    status: next_status,
+                    run_id: Some(result.run_id),
+                    output: error_msg.unwrap_or(response_text),
+                }
             }
             Err(error) => {
                 let _ = service.manager_store.update_task_state(
@@ -1966,14 +2022,19 @@ async fn execute_local_worker_task(
                     true,
                 )
                 .await;
+                callbacks::FinishedWorkerTurn {
+                    status: ManagerTaskStatus::Failed,
+                    run_id: None,
+                    output: error,
+                }
             }
-        }
+        };
 
         if !already_notified_needs_input {
             if let Ok(Some(updated_task)) = service.manager_store.get_task(&task.task_id) {
                 service
                     .manager_callbacks
-                    .enqueue_task_event(Arc::clone(&service), &updated_task)
+                    .enqueue_turn(Arc::clone(&service), &updated_task, Some(finished))
                     .await;
             }
         }
@@ -2196,7 +2257,15 @@ async fn execute_remote_worker_task(
                 if let Ok(Some(updated)) = service.manager_store.get_task(&task.task_id) {
                     service
                         .manager_callbacks
-                        .enqueue_task_event(Arc::clone(&service), &updated)
+                        .enqueue_turn(
+                            Arc::clone(&service),
+                            &updated,
+                            Some(callbacks::FinishedWorkerTurn {
+                                status,
+                                run_id: None,
+                                output: error_msg.unwrap_or(combined),
+                            }),
+                        )
                         .await;
                 }
             }
@@ -2257,7 +2326,15 @@ async fn finish_remote_worker_error(
     if let Ok(Some(updated)) = service.manager_store.get_task(&task.task_id) {
         service
             .manager_callbacks
-            .enqueue_task_event(Arc::clone(service), &updated)
+            .enqueue_turn(
+                Arc::clone(service),
+                &updated,
+                Some(callbacks::FinishedWorkerTurn {
+                    status: ManagerTaskStatus::Failed,
+                    run_id: None,
+                    output: error_message.into(),
+                }),
+            )
             .await;
     }
 }

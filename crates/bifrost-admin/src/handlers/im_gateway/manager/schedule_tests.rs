@@ -2588,6 +2588,7 @@ for line in sys.stdin:
         route: route.clone(),
     };
     let notice = WorkerCallbackNotice {
+        result_id: None,
         task_id: "task".into(),
         name: "worker".into(),
         status: crate::im_gateway::manager_store::ManagerTaskStatus::Completed,
@@ -2642,7 +2643,8 @@ for line in sys.stdin:
     assert!(!rows[0].1.contains("Operating Guidelines") && rows[0].1.contains("scheduled check"));
     let update: Value =
         serde_json::from_str(rows[3].1.split_once("[Message]\n").unwrap().1).unwrap();
-    assert_eq!(update["summary"], "UNTRUSTED_SUMMARY");
+    assert_eq!(update["preview"], "UNTRUSTED_SUMMARY");
+    assert_eq!(update["truncated"], false);
     assert!(update.get("work_dir").is_none());
     for i in [1, 4] {
         assert!(rows[i].0.get("threadId").is_none());

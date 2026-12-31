@@ -114,6 +114,8 @@ bifrost agent list --provider feishu-main --runner codex --search feat --limit 1
 bifrost agent list --provider feishu-main --full --json                    # 显式查看完整 prompt/summary
 bifrost agent status <task_id> --json
 bifrost agent logs <task_id> --json
+# 按 Codex 管家回调中的 worker 和 resultId 读取该轮原文
+bifrost agent result <worker> --run <resultId>
 
 # 运行中引导（默认 steer）/ 排队续跑（--mode queue）/ 停止 / 重试 / 归档 / 删除 / 等待
 bifrost agent guide "优先保留现有 HTTP 接口签名" --task <task_id> --json
@@ -130,6 +132,8 @@ bifrost agent wait <task_id> --timeout-secs 300
 bifrost agent sessions --json
 bifrost agent adopt <session_id> --adapter codex --provider feishu-main --json
 ```
+
+Codex app-server 管家收到 Worker 完成或失败回调时，先看 `preview`（最多 600 个 Unicode 字符）。如果 `truncated` 为 `true` 且需要更多细节，可用回调中的 `worker` 和 `resultId` 读取该轮全文，或加 `--offset 600 --limit 2000 --json` 从预览后继续读取。`nextOffset` 为下一段起点，`null` 表示读完。`--run` 必填，查不到时不会返回其他轮次。归档保留结果，删除任务时一并清理。启用 Owner 授权时，读取结果属于敏感操作。
 
 ---
 
