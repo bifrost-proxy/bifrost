@@ -100,7 +100,12 @@ fn observe(old: ConnectionStats, now: ConnectionStats, elapsed: Duration) -> Opt
     let bdp = (net_rate as f64 * rtt.as_secs_f64()) as u64;
     // Require at least four RTTs of data. Avoid trusting an inflated
     // native cwnd while sustained loss indicates a saturated path.
-    let loss_window = (!rtt.is_zero()
+    // With stable delay, moderate random loss can otherwise lock the
+    // stream buffer at a low early sample even after cwnd has recovered.
+    // Bypass normal headroom only for queue growth or severe loss.
+    let severe = lost.saturating_mul(4) >= packets && lost_bytes.saturating_mul(4) >= bytes;
+    let loss_window = ((delay || severe)
+        && !rtt.is_zero()
         && rtt <= elapsed / 4
         && lost.saturating_mul(10) >= packets
         && lost_bytes.saturating_mul(10) >= bytes
@@ -326,6 +331,30 @@ mod tests {
         now.path.rtt *= 2;
         assert!(observe(old, now, SAMPLE).unwrap().pressured);
         assert!(observe(old, now, SAMPLE * 5).is_none());
+    }
+
+    #[test]
+    fn moderate_random_loss_keeps_stream_headroom_until_delay_rises() {
+        let old = ConnectionStats::default();
+        let mut now = old;
+        now.frame_tx.stream = 10_000;
+        now.path.sent_packets = 10_000;
+        now.path.lost_packets = 1_500;
+        now.path.cwnd = MAX;
+        now.path.min_rtt = Duration::from_millis(50);
+        now.path.rtt = now.path.min_rtt;
+        now.udp_tx.bytes = 10_000_000;
+        now.path.lost_bytes = 1_500_000;
+        let mut policy = Policy::new(MAX, None);
+        for _ in 0..4 {
+            policy.step(observe(old, now, SAMPLE), 1);
+        }
+        assert_eq!(policy.decision.window_bytes, MAX);
+        now.path.rtt = Duration::from_millis(85);
+        for _ in 0..2 {
+            policy.step(observe(old, now, SAMPLE), 1);
+        }
+        assert!(policy.decision.window_bytes < MAX);
     }
 
     #[test]
