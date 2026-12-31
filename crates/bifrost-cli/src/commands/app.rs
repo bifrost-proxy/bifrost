@@ -168,6 +168,103 @@ fn restore_desktop_on_install_failure(
     })
 }
 
+/// Report preflight failure before download or mutation, even when the
+/// platform-specific occupancy check is implemented elsewhere.
+fn record_failed_app_progress<T>(
+    result: Result<T, BifrostError>,
+    target_version: &str,
+    progress_source: &str,
+) -> Result<T, BifrostError> {
+    result.inspect_err(|error| write_app_failed_progress(target_version, progress_source, error))
+}
+
+/// Keep failure handling independent of the native installer so a partially
+/// stopped shell and a late bundle occupant can be exercised with isolated
+/// fixtures rather than stopping the user's actual desktop.
+struct AppInstallRecovery<'a> {
+    data_dir: &'a Path,
+    install_path: &'a Path,
+    target_version: &'a str,
+    progress_source: &'a str,
+    previous_runtime: Option<&'a crate::process::RuntimeInfo>,
+    owned_marker: Option<&'a str>,
+}
+
+impl AppInstallRecovery<'_> {
+    fn finish_shutdown(
+        &self,
+        result: Result<bool, BifrostError>,
+        recover: impl FnOnce(&Path, BifrostError, Option<&crate::process::RuntimeInfo>) -> BifrostError,
+    ) -> Result<bool, BifrostError> {
+        result.map_err(|error| {
+            if let Some(payload) = self.owned_marker {
+                super::upgrade::cleanup_relaunch_marker_if_unchanged(self.data_dir, payload);
+            }
+            let error = recover(self.install_path, error, self.previous_runtime);
+            write_app_failed_progress(self.target_version, self.progress_source, &error);
+            error
+        })
+    }
+
+    fn finish_install(
+        &self,
+        desktop_was_shut_down: bool,
+        install_result: Result<(), BifrostError>,
+        relaunch: impl FnOnce(&Path) -> Result<(), BifrostError>,
+    ) -> Result<(), BifrostError> {
+        let install_result = install_result.inspect_err(|_| {
+            if let Some(payload) = self.owned_marker {
+                super::upgrade::cleanup_relaunch_marker_if_unchanged(self.data_dir, payload);
+            }
+        });
+        restore_desktop_on_install_failure(
+            self.install_path,
+            desktop_was_shut_down,
+            install_result,
+            relaunch,
+        )
+        .inspect_err(|error| {
+            write_app_failed_progress(self.target_version, self.progress_source, error);
+        })
+    }
+
+    fn relaunch_and_verify(&self, path: &Path) -> Result<(), BifrostError> {
+        relaunch_and_verify_desktop(
+            path,
+            self.previous_runtime,
+            super::upgrade::desktop_app_is_running,
+            restart_desktop_app,
+            super::upgrade::verify_previous_runtime_recovery,
+        )
+    }
+}
+
+fn relaunch_and_verify_desktop(
+    path: &Path,
+    previous_runtime: Option<&crate::process::RuntimeInfo>,
+    is_running: impl FnOnce(&Path) -> bool,
+    relaunch: impl FnOnce(&Path) -> Result<(), BifrostError>,
+    verify: impl FnOnce(Option<&crate::process::RuntimeInfo>) -> Result<(), BifrostError>,
+) -> Result<(), BifrostError> {
+    if !is_running(path) {
+        relaunch(path)?;
+    }
+    verify(previous_runtime).map_err(|error| {
+        BifrostError::Config(format!(
+            "prior desktop runtime recovery not verified: {error}"
+        ))
+    })
+}
+
+fn reject_staged_bundle_if_occupied(
+    staging: &Path,
+    check: Result<(), BifrostError>,
+) -> Result<(), BifrostError> {
+    check.inspect_err(|_| {
+        let _ = fs::remove_dir_all(staging);
+    })
+}
+
 struct AppInstallRequest {
     operation: AppOperation,
     package: Option<PathBuf>,
@@ -333,6 +430,12 @@ fn install_or_upgrade_app(request: AppInstallRequest) -> Result<(), BifrostError
         return Ok(());
     }
 
+    record_failed_app_progress(
+        super::upgrade::ensure_desktop_bundle_replaceable(&install_path, true),
+        &target_version,
+        &progress_source,
+    )?;
+
     // Download the desktop package BEFORE mutating the standalone CLI or
     // stopping the running Desktop app so network/release failures never leave
     // a partial "new CLI + old Desktop" split state.
@@ -362,6 +465,9 @@ fn install_or_upgrade_app(request: AppInstallRequest) -> Result<(), BifrostError
     };
 
     let desktop_running_before_install = super::upgrade::desktop_app_is_running(&install_path);
+    let previous_runtime = desktop_running_before_install
+        .then(super::upgrade::capture_desktop_runtime_for_recovery)
+        .flatten();
     let owned_relaunch_marker = if should_shutdown_running_desktop_before_install(
         operation,
         desktop_handoff_managed,
@@ -379,18 +485,23 @@ fn install_or_upgrade_app(request: AppInstallRequest) -> Result<(), BifrostError
         None
     };
 
-    let desktop_was_shut_down = shutdown_running_desktop_before_install(
-        operation,
-        desktop_handoff_managed,
-        desktop_running_before_install,
-        || super::upgrade::shutdown_running_desktop_for_app_upgrade(&install_path),
-    )
-    .inspect_err(|error| {
-        if let Some(payload) = owned_relaunch_marker.as_deref() {
-            super::upgrade::cleanup_relaunch_marker_if_unchanged(&data_dir, payload);
-        }
-        write_app_failed_progress(&target_version, &progress_source, error);
-    })?;
+    let recovery = AppInstallRecovery {
+        data_dir: &data_dir,
+        install_path: &install_path,
+        target_version: &target_version,
+        progress_source: &progress_source,
+        previous_runtime: previous_runtime.as_ref(),
+        owned_marker: owned_relaunch_marker.as_deref(),
+    };
+    let desktop_was_shut_down = recovery.finish_shutdown(
+        shutdown_running_desktop_before_install(
+            operation,
+            desktop_handoff_managed,
+            desktop_running_before_install,
+            || super::upgrade::shutdown_running_desktop_for_app_upgrade(&install_path),
+        ),
+        super::upgrade::recover_desktop_after_failed_shutdown,
+    )?;
 
     write_app_progress(
         UpgradePhase::Installing,
@@ -429,19 +540,10 @@ fn install_or_upgrade_app(request: AppInstallRequest) -> Result<(), BifrostError
         &install_path,
         &target_version,
         &progress_source,
-    )
-    .inspect_err(|error| {
-        if let Some(payload) = owned_relaunch_marker.as_deref() {
-            super::upgrade::cleanup_relaunch_marker_if_unchanged(&data_dir, payload);
-        }
-        write_app_failed_progress(&target_version, &progress_source, error);
-    });
-    restore_desktop_on_install_failure(
-        &install_path,
-        desktop_was_shut_down,
-        install_result,
-        restart_desktop_app,
-    )?;
+    );
+    recovery.finish_install(desktop_was_shut_down, install_result, |path| {
+        recovery.relaunch_and_verify(path)
+    })?;
     println!("{}", "✓ Desktop app installed successfully.".bright_green());
 
     let deferred = deferred_cli_guard.take();
@@ -1306,6 +1408,15 @@ fn copy_dir_replace(
         let _ = fs::remove_dir_all(&staging);
     })?;
 
+    // Recheck after staging: an external MCP client could have started
+    // since the initial preflight, even while the package was copying.
+    reject_staged_bundle_if_occupied(
+        &staging,
+        super::upgrade::ensure_desktop_bundle_replaceable(
+            target,
+            desktop_upgrade_handoff_managed(progress_source),
+        ),
+    )?;
     if target.exists() {
         fs::rename(target, &backup)?;
     }

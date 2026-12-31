@@ -831,6 +831,22 @@
 - ✅ PASS：`BIFROST_BIN="$PWD/target/debug/bifrost" bash e2e-tests/tests/test_desktop_app_update_cli.sh` 40/40 通过；使用隔离目录完成真实 POST → skill 文件落盘 → GET，刷新后的响应保持 `skills_installed=true`。
 - ✅ PASS：`pnpm --dir web run test:unit -- src/pages/Settings/tabs/ProxyTab.test.ts` 通过；`installed=true, skills_installed=true` 映射为 `Reinstall AI Skills`。
 
+### TC-DAU-20 独立 MCP 占用 Desktop bundle 与部分停机恢复
+
+操作步骤：
+
+1. 在独立 macOS 测试 VM / 隔离 GUI 会话运行 `cargo test -p bifrost-cli --test macos_upgrade_bundle_user -- --nocapture`。用例在临时 bundle 中启动真实 MCP，以另一 CLI 调用 `app upgrade --no-cli`，对同一 MCP 会话前后执行 ping。 同时覆盖 MCP 由临时 Desktop shell 派生的场景，验证真实父 PID、可执行路径和 argv；同一 shell 的普通子进程不在阻塞 PID 列表，且拒绝发生在停机请求前。
+2. 使用 TC-DAU-18 的临时 app fixture，启动旧壳和非默认端口、禁用系统代理的测试 Core。另从独立父进程启动 bundle 中的 MCP。分别尝试普通 CLI upgrade 和 app upgrade；记录旧 Core 端口、PID、owner、proxy intent 及 Admin 健康状态。
+3. 关闭测试 MCP 后重试；确认正常升级。另在 fixture 的 shutdown 请求处理中模拟 Core 已结束、shell 还在，以及 shell 已结束但有迟到的 bundle 使用者两种异常。
+4. 对照日志确认后者恢复请求指向旧 bundle；前者不启动第二个壳，未恢复的 Core 必须报告 recovery not verified。检查原 data-dir、端口、owner 及代理意图，不能只检查 `open` 返回码。
+
+预期结果：
+
+- 存活的外部 MCP 不是 Desktop shell，升级在关闭旧壳/替换过程中明确报告 bundle 占用 PID，不停止外部 MCP，不改变其注册配置或临时旧 bundle。
+- shell 已消失的部分失败尝试重新启动旧 Desktop；shell 未退出但 Core 不健康时不重复启动，通过原端口的实际 Admin 健康/归属确认是否恢复。若未恢复，命令仍失败并报告实际未验证的状态。
+- 仍引用旧 bundle 的外部会话须退出后重试升级；未来生成的 MCP 注册应迁移至经验证的稳定独立 CLI 或版本化 helper，避免活动会话反复阻止升级。不自动修改用户已有注册。
+- 本轮待独立 macOS 验证；不能对正式安装或生产服务执行此故障注入。
+
 ## 清理步骤
 
 ```bash

@@ -987,3 +987,320 @@ fn rollback_deferred_cli_restart_restores_cli_when_desktop_is_not_at_target() {
         assert!(!deferred.has_backup_for_test());
     }
 }
+
+#[test]
+fn bundle_preflight_and_failed_shutdown_preserve_progress_and_old_bundle() {
+    const CHILD_ENV: &str = "BIFROST_TEST_APP_PARTIAL_STOP_RECOVERY_CHILD";
+    const TEST_NAME: &str = "commands::app::tests::install_failures::bundle_preflight_and_failed_shutdown_preserve_progress_and_old_bundle";
+    if env::var(CHILD_ENV).ok().as_deref() != Some("1") {
+        let status = Command::new(env::current_exe().expect("test exe"))
+            .args(["--exact", TEST_NAME])
+            .env(CHILD_ENV, "1")
+            .status()
+            .expect("isolated recovery fixture");
+        assert!(status.success());
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("data");
+    env::set_var("BIFROST_DATA_DIR", &dir);
+    fs::create_dir_all(&dir).unwrap();
+    let bundle = temp.path().join(MACOS_APP_BUNDLE);
+    fs::create_dir(&bundle).unwrap();
+    fs::write(bundle.join("old"), "old app").unwrap();
+
+    let refused = record_failed_app_progress(
+        Err::<(), _>(BifrostError::Config("external MCP PID 12".into())),
+        "99.0.1",
+        "cli",
+    )
+    .unwrap_err();
+    assert!(refused.to_string().contains("PID 12"));
+    let progress = bifrost_core::upgrade_progress::read_progress(&dir);
+    assert_eq!(progress.phase, UpgradePhase::Failed);
+    assert!(progress.error.unwrap().contains("PID 12"));
+    record_failed_app_progress(Ok(()), "99.0.1", "cli").unwrap();
+
+    let marker = dir.join("desktop-upgrade-relaunch.json");
+    let payload = "{\"old\": true}";
+    fs::write(&marker, payload).unwrap();
+    let previous = crate::process::RuntimeInfo::new(
+        123,
+        19876,
+        None,
+        None,
+        crate::process::RuntimeStartMode::Desktop,
+    );
+    let recovery = AppInstallRecovery {
+        data_dir: &dir,
+        install_path: &bundle,
+        target_version: "99.0.1",
+        progress_source: "cli",
+        previous_runtime: Some(&previous),
+        owned_marker: Some(payload),
+    };
+    assert!(recovery
+        .finish_shutdown(Ok(true), |_, _, _| panic!("unexpected recovery"))
+        .unwrap());
+    let error = recovery
+        .finish_shutdown(
+            Err(BifrostError::Config("shutdown timeout".into())),
+            |path, error, snapshot| {
+                assert_eq!(path, bundle);
+                assert_eq!(snapshot.unwrap().port, 19876);
+                assert!(error.to_string().contains("shutdown timeout"));
+                BifrostError::Config(format!("{error}; prior runtime unavailable"))
+            },
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("prior runtime unavailable"));
+    assert!(
+        !marker.exists(),
+        "only this transaction's marker is removed"
+    );
+    let progress = bifrost_core::upgrade_progress::read_progress(&dir);
+    assert_eq!(progress.phase, UpgradePhase::Failed);
+    assert!(progress
+        .error
+        .unwrap()
+        .contains("prior runtime unavailable"));
+
+    // A newer marker must never be removed by an older recovery transaction.
+    fs::write(&marker, "new transaction").unwrap();
+    recovery
+        .finish_shutdown(
+            Err(BifrostError::Config("another failure".into())),
+            |_, error, _| error,
+        )
+        .unwrap_err();
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "new transaction");
+
+    let stage = temp.path().join("staging");
+    fs::create_dir(&stage).unwrap();
+    reject_staged_bundle_if_occupied(&stage, Ok(())).unwrap();
+    assert!(stage.exists());
+    let error = reject_staged_bundle_if_occupied(
+        &stage,
+        Err(BifrostError::Config("late external MCP PID 14".into())),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("PID 14"));
+    assert!(!stage.exists());
+    assert_eq!(fs::read_to_string(bundle.join("old")).unwrap(), "old app");
+
+    // The production adapter is a no-op on platforms with no desktop shell;
+    // use fakes below for desktop behavior so tests cannot relaunch a host app.
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        recovery.relaunch_and_verify(&bundle).unwrap();
+        let unsupported = crate::commands::upgrade::recover_desktop_after_failed_shutdown(
+            &bundle,
+            BifrostError::Config("platform has no desktop".into()),
+            Some(&previous),
+        );
+        assert!(unsupported.to_string().contains("platform has no desktop"));
+    }
+}
+
+#[test]
+fn relaunch_verifies_existing_or_restarted_core_without_duplicate_shell() {
+    let path = Path::new("isolated/Bifrost.app");
+    let previous = crate::process::RuntimeInfo::new(
+        123,
+        19876,
+        None,
+        None,
+        crate::process::RuntimeStartMode::Desktop,
+    );
+    let launches = std::cell::Cell::new(0);
+    let verified = std::cell::Cell::new(0);
+    let result = relaunch_and_verify_desktop(
+        path,
+        Some(&previous),
+        |_| true,
+        |_| panic!("existing shell must not restart"),
+        |snapshot| {
+            assert_eq!(snapshot.unwrap().port, 19876);
+            verified.set(verified.get() + 1);
+            Err(BifrostError::Config("core unavailable".into()))
+        },
+    );
+    assert!(result.unwrap_err().to_string().contains("core unavailable"));
+    relaunch_and_verify_desktop(
+        path,
+        Some(&previous),
+        |_| false,
+        |actual| {
+            assert_eq!(actual, path);
+            launches.set(launches.get() + 1);
+            Ok(())
+        },
+        |snapshot| {
+            assert_eq!(snapshot.unwrap().pid, 123);
+            verified.set(verified.get() + 1);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(launches.get(), 1);
+    assert_eq!(verified.get(), 2);
+    let result = relaunch_and_verify_desktop(
+        path,
+        Some(&previous),
+        |_| false,
+        |_| Err(BifrostError::Config("relaunch failed".into())),
+        |_| panic!("do not report recovery after failed launch"),
+    );
+    assert!(result.unwrap_err().to_string().contains("relaunch failed"));
+}
+
+#[test]
+fn install_failure_cleans_marker_then_recovers_before_writing_failed_progress() {
+    const CHILD_ENV: &str = "BIFROST_TEST_APP_INSTALL_FAILURE_PROGRESS_ORDER_CHILD";
+    const TEST_NAME: &str = "commands::app::tests::install_failures::install_failure_cleans_marker_then_recovers_before_writing_failed_progress";
+    if env::var(CHILD_ENV).ok().as_deref() != Some("1") {
+        let status = Command::new(env::current_exe().expect("test exe"))
+            .args(["--exact", TEST_NAME])
+            .env(CHILD_ENV, "1")
+            .status()
+            .expect("spawn isolated install failure progress ordering test");
+        assert!(status.success());
+        return;
+    }
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().join("data");
+    fs::create_dir_all(&dir).expect("create data dir");
+    env::set_var("BIFROST_DATA_DIR", &dir);
+    let bundle = temp.path().join(MACOS_APP_BUNDLE);
+    fs::create_dir(&bundle).expect("create bundle");
+
+    let marker = dir.join("desktop-upgrade-relaunch.json");
+    let payload = "{\"transaction\": 1}";
+    fs::write(&marker, payload).expect("write marker");
+    let previous = crate::process::RuntimeInfo::new(
+        123,
+        19876,
+        None,
+        None,
+        crate::process::RuntimeStartMode::Desktop,
+    );
+    let recovery = AppInstallRecovery {
+        data_dir: &dir,
+        install_path: &bundle,
+        target_version: "99.0.1",
+        progress_source: "cli",
+        previous_runtime: Some(&previous),
+        owned_marker: Some(payload),
+    };
+
+    write_app_progress(
+        UpgradePhase::Installing,
+        "Installing desktop app…",
+        Some("99.0.1".to_string()),
+        "cli",
+        None,
+        None,
+    );
+
+    // Successful install keeps the marker and does not write Failed progress.
+    recovery
+        .finish_install(true, Ok(()), |_| {
+            panic!("successful install must not invoke recovery")
+        })
+        .expect("successful install");
+    assert!(marker.exists());
+    assert_eq!(
+        bifrost_core::upgrade_progress::read_progress(&dir).phase,
+        UpgradePhase::Installing
+    );
+
+    // Failed install cleans our marker first, runs recovery while progress is
+    // still Installing, and persists the full error (including recovery failure
+    // details) only after recovery finishes.
+    let events = std::cell::RefCell::new(Vec::new());
+    let error = recovery
+        .finish_install(
+            true,
+            Err(BifrostError::Config("late bundle occupant PID 77".into())),
+            |path| {
+                assert_eq!(path, bundle);
+                assert!(
+                    !marker.exists(),
+                    "relaunch marker must be removed before relaunching the old shell"
+                );
+                assert_eq!(
+                    bifrost_core::upgrade_progress::read_progress(&dir).phase,
+                    UpgradePhase::Installing,
+                    "Failed progress must not be written before recovery finishes"
+                );
+                events.borrow_mut().push("recovery_ran");
+                relaunch_and_verify_desktop(
+                    path,
+                    Some(&previous),
+                    |_| false,
+                    |_| Ok(()),
+                    |_| {
+                        Err(BifrostError::Config(
+                            "original port 19876 unreachable".into(),
+                        ))
+                    },
+                )
+            },
+        )
+        .expect_err("install failure must propagate");
+    assert_eq!(*events.borrow(), ["recovery_ran"]);
+    let err_text = error.to_string();
+    assert!(
+        err_text.contains("late bundle occupant PID 77"),
+        "{err_text}"
+    );
+    assert!(
+        err_text.contains("prior desktop runtime recovery not verified"),
+        "{err_text}"
+    );
+    assert!(
+        err_text.contains("original port 19876 unreachable"),
+        "{err_text}"
+    );
+
+    let progress = bifrost_core::upgrade_progress::read_progress(&dir);
+    assert_eq!(progress.phase, UpgradePhase::Failed);
+    let progress_error = progress.error.expect("failed progress must carry error");
+    assert!(
+        progress_error.contains("late bundle occupant PID 77"),
+        "{progress_error}"
+    );
+    assert!(
+        progress_error.contains("prior desktop runtime recovery not verified"),
+        "{progress_error}"
+    );
+    assert!(
+        progress_error.contains("original port 19876 unreachable"),
+        "{progress_error}"
+    );
+
+    // When Desktop was not shut down, recovery is skipped, foreign markers are
+    // preserved, and Failed progress still records the install error.
+    fs::write(&marker, "{\"transaction\": 2}").expect("write newer marker");
+    write_app_progress(
+        UpgradePhase::Installing,
+        "Installing desktop app…",
+        Some("99.0.1".to_string()),
+        "cli",
+        None,
+        None,
+    );
+    let no_shutdown_err = recovery
+        .finish_install(
+            false,
+            Err(BifrostError::Config("corrupt dmg".into())),
+            |_| panic!("must not relaunch when desktop was not shut down"),
+        )
+        .expect_err("install failure without shutdown must propagate");
+    assert!(no_shutdown_err.to_string().contains("corrupt dmg"));
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "{\"transaction\": 2}");
+    let progress = bifrost_core::upgrade_progress::read_progress(&dir);
+    assert_eq!(progress.phase, UpgradePhase::Failed);
+    assert!(progress.error.unwrap().contains("corrupt dmg"));
+}

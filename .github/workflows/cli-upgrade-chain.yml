@@ -8,6 +8,9 @@ on:
       - 'scripts/ci/fixtures/github-checksum-connect.py'
       - 'crates/bifrost-cli/src/commands/upgrade.rs'
       - 'crates/bifrost-cli/src/commands/upgrade/**'
+      - 'crates/bifrost-cli/src/commands/app.rs'
+      - 'crates/bifrost-cli/src/commands/app/**'
+      - 'crates/bifrost-cli/tests/macos_upgrade_bundle_user.rs'
   workflow_dispatch:
 
 permissions:
@@ -91,3 +94,30 @@ jobs:
             bifrost-v0.0.203-x86_64-unknown-linux-gnu.tar.gz \
             target/debug/bifrost \
             bifrost-v0.0.205-x86_64-unknown-linux-gnu.tar.gz
+
+  macos-external-bundle-user:
+    name: macOS app upgrade with live external MCP
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      BIFROST_DISABLE_TRAY: '1'
+      BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+        working-directory: web
+      - name: Verify real app-upgrade preflight preserves the MCP session
+        run: cargo test --locked -p bifrost-cli --test macos_upgrade_bundle_user -- --nocapture

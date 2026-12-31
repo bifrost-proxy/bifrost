@@ -650,6 +650,17 @@ fn prepare_desktop_package_early_returns_are_cross_platform() {
     );
     let override_pkg = temp.path().join("override.pkg");
     env::set_var("BIFROST_APP_UPGRADE_TEST_PACKAGE", &override_pkg);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        fs::create_dir_all(resolve_desktop_app_path(temp.path())).unwrap();
+        // A detected app should also check bundle safety before the test
+        // package override early return, including on non-desktop hosts.
+        assert!(
+            prepare_desktop_package_before_cli_mutation("99.0.1", behavior, true)
+                .unwrap()
+                .is_none()
+        );
+    }
     let (resolved, owned) =
         crate::commands::app::download_desktop_package_for_companion("99.0.1", "cli-upgrade")
             .expect("override package resolves cross-platform");
@@ -932,4 +943,358 @@ fn deferred_app_managed_cli_restart_rolls_back_on_desktop_failure_and_commits_on
     if let Some(deferred) = already_latest {
         assert!(!deferred.has_backup);
     }
+}
+
+#[test]
+fn external_mcp_is_not_desktop_shell_but_blocks_macos_bundle_replacement() {
+    let app = PathBuf::from("/Applications/Bifrost.app");
+    let shell = app.join("Contents/MacOS/bifrost-desktop");
+    let cli = app.join("Contents/Resources/resources/bin/bifrost");
+    assert_eq!(
+        select_running_desktop_process(&app, 999, false, vec![(20, cli.clone())]),
+        None
+    );
+    assert_eq!(
+        select_running_desktop_process(
+            &app,
+            999,
+            false,
+            vec![(20, cli.clone()), (10, shell.clone())]
+        ),
+        Some((10, shell.clone()))
+    );
+
+    let process = |pid, parent, start_time, independent_mcp, executable| BundleProcess {
+        pid,
+        parent,
+        start_time,
+        independent_mcp,
+        executable,
+    };
+    let mut processes = vec![
+        process(10, None, 1, false, Some(shell)),
+        process(11, Some(10), 2, false, Some(cli.clone())),
+        process(20, Some(30), 3, true, Some(cli.clone())),
+        process(21, Some(11), 3, true, Some(cli.clone())),
+        process(30, None, 1, false, Some(PathBuf::from("/opt/codex"))),
+        process(999, None, 4, false, Some(cli)),
+    ];
+    assert_eq!(
+        macos_bundle_blockers(&app, 999, &processes, true),
+        vec![20, 21]
+    );
+    assert_eq!(
+        macos_bundle_blockers(&app, 999, &processes, false),
+        vec![10, 11, 20, 21]
+    );
+    processes.retain(|p| p.pid != 10 && p.pid != 11);
+    assert_eq!(
+        macos_bundle_blockers(&app, 999, &processes, false),
+        vec![20, 21]
+    );
+}
+
+#[test]
+fn partial_desktop_shutdown_failure_relaunches_only_missing_shell() {
+    use std::cell::Cell;
+    let app = PathBuf::from("/Applications/Bifrost.app");
+    let called = Cell::new(0);
+    let error = restore_desktop_after_shutdown_failure(
+        &app,
+        BifrostError::Config("external MCP still running".into()),
+        |_| false,
+        |path| {
+            assert_eq!(path, app);
+            called.set(called.get() + 1);
+            Ok(())
+        },
+        || Ok(()),
+    );
+    assert_eq!(called.get(), 1);
+    assert!(error.to_string().contains("external MCP still running"));
+    let error = restore_desktop_after_shutdown_failure(
+        &app,
+        BifrostError::Config("timeout".into()),
+        |_| true,
+        |_| panic!("must not duplicate a live shell"),
+        || Err(BifrostError::Config("core is gone".into())),
+    );
+    assert!(error.to_string().contains("timeout"));
+    assert!(error.to_string().contains("core is gone"));
+    assert!(error.to_string().contains("runtime recovery not verified"));
+    let error = restore_desktop_after_shutdown_failure(
+        &app,
+        BifrostError::Config("timeout".into()),
+        |_| false,
+        |_| Err(BifrostError::Config("open failed".into())),
+        || Err(BifrostError::Config("core is gone".into())),
+    );
+    assert!(error.to_string().contains("timeout"));
+    assert!(error.to_string().contains("open failed"));
+}
+
+#[test]
+fn runtime_recovery_requires_original_port_and_owner_not_just_shell_liveness() {
+    let expected = RuntimeInfo::new(100, 19876, None, None, RuntimeStartMode::Desktop)
+        .with_system_proxy(true, "");
+    let mut recorded = expected.clone();
+    recorded.pid = 101;
+    let mut observed = recorded.clone();
+    observed.start_mode = RuntimeStartMode::Unknown;
+    assert!(recovery_runtime_matches(&expected, &observed, &recorded));
+    recorded.port = 19877;
+    assert!(!recovery_runtime_matches(&expected, &observed, &recorded));
+    recorded.port = expected.port;
+    recorded.start_mode = RuntimeStartMode::Daemon;
+    assert!(!recovery_runtime_matches(&expected, &observed, &recorded));
+    recorded.start_mode = RuntimeStartMode::Desktop;
+    recorded.system_proxy_enabled = Some(false);
+    assert!(!recovery_runtime_matches(&expected, &observed, &recorded));
+    recorded.system_proxy_enabled = Some(true);
+    observed.pid = 102;
+    assert!(!recovery_runtime_matches(&expected, &observed, &recorded));
+}
+
+#[test]
+fn malformed_or_reused_bundle_parent_chains_fail_closed() {
+    let app = PathBuf::from("/Applications/Bifrost.app");
+    let shell = app.join("Contents/MacOS/bifrost-desktop");
+    let cli = app.join("Contents/Resources/resources/bin/bifrost");
+    let entry = |pid, parent, start_time, executable| BundleProcess {
+        pid,
+        parent,
+        start_time,
+        independent_mcp: false,
+        executable,
+    };
+    let processes = [
+        entry(10, None, 4, Some(shell)),
+        entry(11, Some(10), 2, Some(cli.clone())), // parent PID reused
+        entry(12, Some(12), 2, Some(cli.clone())), // self-loop
+        entry(13, Some(99), 2, Some(cli.clone())), // parent missing
+        entry(14, Some(15), 2, Some(cli.clone())), // cycle with equal timestamps
+        entry(15, Some(14), 2, None),
+        entry(16, None, 2, Some(cli)), // orphaned
+    ];
+    assert_eq!(
+        macos_bundle_blockers(&app, 999, &processes, true),
+        vec![11, 12, 13, 14, 16]
+    );
+}
+
+#[test]
+fn recovery_snapshot_requires_live_admin_identity_not_just_runtime_file() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    const CHILD: &str = "BIFROST_TEST_DESKTOP_RUNTIME_SNAPSHOT_CHILD";
+    const NAME: &str = "commands::upgrade::tests::upgrade_recovery::recovery_snapshot_requires_live_admin_identity_not_just_runtime_file";
+    if env::var(CHILD).ok().as_deref() != Some("1") {
+        let status = Command::new(env::current_exe().unwrap())
+            .args(["--exact", NAME])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    env::set_var("BIFROST_DATA_DIR", dir.path());
+    assert!(capture_desktop_runtime_for_recovery().is_none());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let pid = std::process::id();
+    let fingerprint = bifrost_storage::data_dir_fingerprint();
+    let server = thread::spawn(move || {
+        // Serve two real localhost admin probes with the same actual owner.
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut buf = [0_u8; 4096];
+            let _ = stream.read(&mut buf).unwrap();
+            let body = serde_json::json!({
+                "server": {"port": port},
+                "system": {"pid": pid, "uptime_secs": 1, "version": "0.0.1",
+                    "data_dir_fingerprint": fingerprint}
+            })
+            .to_string();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+    });
+    let mut recorded = RuntimeInfo::new(pid, port, None, None, RuntimeStartMode::Desktop);
+    write_runtime_info(&recorded).unwrap();
+    let actual = capture_desktop_runtime_for_recovery().expect("live verified runtime");
+    assert_eq!(actual.pid, pid);
+    assert_eq!(actual.port, port);
+    recorded.pid = pid.wrapping_add(1).max(1);
+    write_runtime_info(&recorded).unwrap();
+    assert!(
+        capture_desktop_runtime_for_recovery().is_none(),
+        "stale PID cannot be adopted"
+    );
+    server.join().unwrap();
+    assert!(
+        capture_desktop_runtime_for_recovery().is_none(),
+        "dead admin cannot be adopted"
+    );
+}
+
+#[test]
+fn independent_bundle_role_uses_argv_and_fails_closed_when_unavailable() {
+    use std::ffi::{OsStr, OsString};
+    let app = PathBuf::from("/Applications/Bifrost.app");
+    let shell = app.join("Contents/MacOS/bifrost-desktop");
+    let cli = app.join("Contents/Resources/resources/bin/bifrost");
+    let name = OsStr::new("bifrost");
+    let args = |words: &[&str]| words.iter().map(OsString::from).collect::<Vec<_>>();
+    assert!(macos_independent_bundle_user(
+        &app,
+        Some(&cli),
+        name,
+        &args(&["bifrost", "mcp", "--mode", "repl"]),
+    ));
+    assert!(macos_independent_bundle_user(
+        &app,
+        Some(&cli),
+        OsStr::new("Bifrost MCP"),
+        &args(&["bifrost"]),
+    ));
+    assert!(macos_independent_bundle_user(&app, Some(&cli), name, &[]));
+    assert!(!macos_independent_bundle_user(
+        &app,
+        Some(&cli),
+        name,
+        &args(&["bifrost", "start", "--port", "19876"]),
+    ));
+    assert!(!macos_independent_bundle_user(
+        &app,
+        Some(&shell),
+        name,
+        &[]
+    ));
+    assert!(!macos_independent_bundle_user(
+        &app,
+        Some(Path::new("/opt/codex")),
+        name,
+        &args(&["codex", "mcp"]),
+    ));
+    assert!(!macos_independent_bundle_user(&app, None, name, &[]));
+}
+
+#[test]
+fn macos_bundle_blockers_exempts_waiting_parent_cli_without_weakening_shell_or_mcp_guards() {
+    let app = PathBuf::from("/Applications/Bifrost.app");
+    let shell = app.join("Contents/MacOS/bifrost-desktop");
+    let cli = app.join("Contents/Resources/resources/bin/bifrost");
+    let entry = |pid, parent, start_time, independent_mcp, executable| BundleProcess {
+        pid,
+        parent,
+        start_time,
+        independent_mcp,
+        executable,
+    };
+
+    // 1. Bundled `bifrost upgrade` (PID 100) waiting on child `bifrost app upgrade` (PID 200),
+    // including across a non-bundle wrapper process (PID 150), must not self-block.
+    let direct_parent = [
+        entry(100, None, 10, false, Some(cli.clone())),
+        entry(200, Some(100), 11, false, Some(cli.clone())),
+    ];
+    assert_eq!(
+        macos_bundle_blockers(&app, 200, &direct_parent, true),
+        Vec::<u32>::new()
+    );
+    assert_eq!(
+        macos_bundle_blockers(&app, 200, &direct_parent, false),
+        Vec::<u32>::new()
+    );
+
+    let wrapped_parent = [
+        entry(100, None, 10, false, Some(cli.clone())),
+        entry(150, Some(100), 11, false, Some(PathBuf::from("/bin/sh"))),
+        entry(200, Some(150), 12, false, Some(cli.clone())),
+    ];
+    assert_eq!(
+        macos_bundle_blockers(&app, 200, &wrapped_parent, true),
+        Vec::<u32>::new()
+    );
+    assert_eq!(
+        macos_bundle_blockers(&app, 200, &wrapped_parent, false),
+        Vec::<u32>::new()
+    );
+
+    // 2. When `allow_shell_descendants == false`, `bifrost-desktop` in the ancestor chain
+    // is still intercepted even though the intermediate bundled CLI parent is exempt.
+    let shell_ancestor = [
+        entry(10, None, 5, false, Some(shell)),
+        entry(100, Some(10), 10, false, Some(cli.clone())),
+        entry(200, Some(100), 11, false, Some(cli.clone())),
+    ];
+    assert_eq!(
+        macos_bundle_blockers(&app, 200, &shell_ancestor, true),
+        Vec::<u32>::new()
+    );
+    assert_eq!(
+        macos_bundle_blockers(&app, 200, &shell_ancestor, false),
+        vec![10]
+    );
+
+    // 3. Independent MCP processes (even in the ancestor chain) and non-ancestor bundled CLI
+    // processes remain blockers.
+    let mixed = [
+        entry(90, None, 8, true, Some(cli.clone())), // independent MCP ancestor
+        entry(100, Some(90), 10, false, Some(cli.clone())), // waiting parent CLI
+        entry(200, Some(100), 11, false, Some(cli.clone())), // self
+        entry(300, Some(999), 12, true, Some(cli.clone())), // unrelated external MCP
+        entry(400, Some(100), 12, false, Some(cli.clone())), // sibling bundled CLI
+        entry(401, None, 12, false, Some(cli.clone())), // unrelated bundled CLI
+    ];
+    assert_eq!(
+        macos_bundle_blockers(&app, 200, &mixed, true),
+        vec![90, 300, 400, 401]
+    );
+    assert_eq!(
+        macos_bundle_blockers(&app, 200, &mixed, false),
+        vec![90, 300, 400, 401]
+    );
+
+    // 4. Reused parent PID (`parent.start_time > current.start_time`) fails closed.
+    let reused_parent = [
+        entry(100, None, 99, false, Some(cli.clone())),
+        entry(200, Some(100), 11, false, Some(cli.clone())),
+    ];
+    assert_eq!(
+        macos_bundle_blockers(&app, 200, &reused_parent, false),
+        vec![100]
+    );
+
+    // 5. Root self-parent (e.g. macOS kernel_task pid 0 -> ppid 0) and cycles terminate safely.
+    let root_and_cyclic = [
+        entry(0, Some(0), 0, false, None),
+        entry(1, Some(0), 1, false, Some(PathBuf::from("/sbin/launchd"))),
+        entry(100, Some(1), 10, false, Some(cli.clone())),
+        entry(200, Some(100), 11, false, Some(cli.clone())),
+    ];
+    assert_eq!(
+        macos_bundle_blockers(&app, 200, &root_and_cyclic, false),
+        Vec::<u32>::new()
+    );
+    let cyclic = [
+        entry(100, Some(200), 10, false, Some(cli.clone())),
+        entry(200, Some(100), 10, false, Some(cli.clone())),
+    ];
+    assert_eq!(
+        macos_bundle_blockers(&app, 200, &cyclic, false),
+        Vec::<u32>::new()
+    );
+    let ancestor_cycle = [
+        entry(100, Some(101), 10, false, Some(cli.clone())),
+        entry(101, Some(100), 10, false, Some(PathBuf::from("/bin/sh"))),
+        entry(200, Some(100), 11, false, Some(cli)),
+    ];
+    assert_eq!(
+        macos_bundle_blockers(&app, 200, &ancestor_cycle, false),
+        Vec::<u32>::new()
+    );
 }
