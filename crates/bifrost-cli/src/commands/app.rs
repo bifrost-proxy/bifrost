@@ -333,6 +333,12 @@ fn install_or_upgrade_app(request: AppInstallRequest) -> Result<(), BifrostError
         return Ok(());
     }
 
+    super::upgrade::ensure_desktop_bundle_replaceable(&install_path, true).inspect_err(
+        |error| {
+            write_app_failed_progress(&target_version, &progress_source, error);
+        },
+    )?;
+
     // Download the desktop package BEFORE mutating the standalone CLI or
     // stopping the running Desktop app so network/release failures never leave
     // a partial "new CLI + old Desktop" split state.
@@ -385,11 +391,18 @@ fn install_or_upgrade_app(request: AppInstallRequest) -> Result<(), BifrostError
         desktop_running_before_install,
         || super::upgrade::shutdown_running_desktop_for_app_upgrade(&install_path),
     )
-    .inspect_err(|error| {
+    .map_err(|error| {
         if let Some(payload) = owned_relaunch_marker.as_deref() {
             super::upgrade::cleanup_relaunch_marker_if_unchanged(&data_dir, payload);
         }
-        write_app_failed_progress(&target_version, &progress_source, error);
+        let error = super::upgrade::restore_desktop_after_shutdown_failure(
+            &install_path,
+            error,
+            super::upgrade::desktop_app_is_running,
+            restart_desktop_app,
+        );
+        write_app_failed_progress(&target_version, &progress_source, &error);
+        error
     })?;
 
     write_app_progress(
@@ -1306,6 +1319,15 @@ fn copy_dir_replace(
         let _ = fs::remove_dir_all(&staging);
     })?;
 
+    // Recheck after staging: an external MCP client could have started
+    // since the initial preflight, even while the package was copying.
+    super::upgrade::ensure_desktop_bundle_replaceable(
+        target,
+        desktop_upgrade_handoff_managed(progress_source),
+    )
+    .inspect_err(|_| {
+        let _ = fs::remove_dir_all(&staging);
+    })?;
     if target.exists() {
         fs::rename(target, &backup)?;
     }

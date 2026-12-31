@@ -933,3 +933,81 @@ fn deferred_app_managed_cli_restart_rolls_back_on_desktop_failure_and_commits_on
         assert!(!deferred.has_backup);
     }
 }
+
+#[test]
+fn external_mcp_is_not_desktop_shell_but_blocks_macos_bundle_replacement() {
+    let app = PathBuf::from("/Applications/Bifrost.app");
+    let shell = app.join("Contents/MacOS/bifrost-desktop");
+    let cli = app.join("Contents/Resources/resources/bin/bifrost");
+    assert_eq!(
+        select_running_desktop_process(&app, 999, false, vec![(20, cli.clone())]),
+        None
+    );
+    assert_eq!(
+        select_running_desktop_process(
+            &app,
+            999,
+            false,
+            vec![(20, cli.clone()), (10, shell.clone())]
+        ),
+        Some((10, shell.clone()))
+    );
+
+    let process = |pid, parent, start_time, executable| BundleProcess {
+        pid,
+        parent,
+        start_time,
+        executable,
+    };
+    let mut processes = vec![
+        process(10, None, 1, Some(shell)),
+        process(11, Some(10), 2, Some(cli.clone())),
+        process(20, Some(30), 3, Some(cli.clone())),
+        process(30, None, 1, Some(PathBuf::from("/opt/codex"))),
+        process(999, None, 4, Some(cli)),
+    ];
+    assert_eq!(macos_bundle_blockers(&app, 999, &processes, true), vec![20]);
+    assert_eq!(
+        macos_bundle_blockers(&app, 999, &processes, false),
+        vec![10, 11, 20]
+    );
+    processes.retain(|p| p.pid != 10 && p.pid != 11);
+    assert_eq!(
+        macos_bundle_blockers(&app, 999, &processes, false),
+        vec![20]
+    );
+}
+
+#[test]
+fn partial_desktop_shutdown_failure_relaunches_only_missing_shell() {
+    use std::cell::Cell;
+    let app = PathBuf::from("/Applications/Bifrost.app");
+    let called = Cell::new(0);
+    let error = restore_desktop_after_shutdown_failure(
+        &app,
+        BifrostError::Config("external MCP still running".into()),
+        |_| false,
+        |path| {
+            assert_eq!(path, app);
+            called.set(called.get() + 1);
+            Ok(())
+        },
+    );
+    assert_eq!(called.get(), 1);
+    assert!(error.to_string().contains("external MCP still running"));
+    let error = restore_desktop_after_shutdown_failure(
+        &app,
+        BifrostError::Config("timeout".into()),
+        |_| true,
+        |_| panic!("must not duplicate a live shell"),
+    );
+    assert!(error.to_string().contains("timeout"));
+    let error = restore_desktop_after_shutdown_failure(
+        &app,
+        BifrostError::Config("timeout".into()),
+        |_| false,
+        |_| Err(BifrostError::Config("open failed".into())),
+    );
+    assert!(error.to_string().contains("timeout"));
+    assert!(error.to_string().contains("open failed"));
+}

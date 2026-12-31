@@ -124,7 +124,10 @@ pub(super) fn select_running_desktop_process(
         } else {
             #[cfg(any(test, target_os = "macos"))]
             {
-                path_is_within(executable, app_path)
+                paths_match_after_canonicalization(
+                    executable,
+                    &app_path.join("Contents/MacOS/bifrost-desktop"),
+                )
             }
             #[cfg(not(any(test, target_os = "macos")))]
             {
@@ -152,6 +155,109 @@ pub(super) fn path_is_within(candidate: &Path, root: &Path) -> bool {
             .ok()
             .zip(root.canonicalize().ok())
             .is_some_and(|(candidate, root)| candidate.starts_with(root))
+}
+
+// An executable inside the app bundle is not necessarily owned by Desktop:
+// external MCP hosts can run the bundled CLI long after the shell exits.
+#[cfg(any(test, target_os = "macos"))]
+#[derive(Debug)]
+pub(super) struct BundleProcess {
+    pub pid: u32,
+    pub parent: Option<u32>,
+    pub start_time: u64,
+    pub executable: Option<PathBuf>,
+}
+
+#[cfg(any(test, target_os = "macos"))]
+pub(super) fn macos_bundle_blockers(
+    app_path: &Path,
+    self_pid: u32,
+    processes: &[BundleProcess],
+    allow_shell_descendants: bool,
+) -> Vec<u32> {
+    let shell = app_path.join("Contents/MacOS/bifrost-desktop");
+    let by_pid: std::collections::HashMap<_, _> = processes
+        .iter()
+        .map(|process| (process.pid, process))
+        .collect();
+    let shell_owned = |process: &BundleProcess| {
+        let mut current = process;
+        for _ in 0..processes.len() {
+            if current
+                .executable
+                .as_ref()
+                .is_some_and(|exe| paths_match_after_canonicalization(exe, &shell))
+            {
+                return true;
+            }
+            let Some(parent) = current.parent.and_then(|pid| by_pid.get(&pid).copied()) else {
+                return false;
+            };
+            if parent.pid == current.pid || parent.start_time > current.start_time {
+                return false;
+            }
+            current = parent;
+        }
+        false
+    };
+    let mut blockers: Vec<_> = processes
+        .iter()
+        .filter(|process| {
+            process.pid != self_pid
+                && process
+                    .executable
+                    .as_ref()
+                    .is_some_and(|exe| path_is_within(exe, app_path))
+                && !(allow_shell_descendants && shell_owned(process))
+        })
+        .map(|process| process.pid)
+        .collect();
+    blockers.sort_unstable();
+    blockers
+}
+
+#[cfg(target_os = "macos")]
+fn current_macos_bundle_blockers(app_path: &Path, allow_shell_descendants: bool) -> Vec<u32> {
+    use sysinfo::{ProcessesToUpdate, System};
+    let mut system = System::new();
+    system.refresh_processes(ProcessesToUpdate::All);
+    let processes: Vec<_> = system
+        .processes()
+        .values()
+        .map(|process| BundleProcess {
+            pid: process.pid().as_u32(),
+            parent: process.parent().map(|pid| pid.as_u32()),
+            start_time: process.start_time(),
+            executable: process.exe().map(Path::to_path_buf),
+        })
+        .collect();
+    macos_bundle_blockers(
+        app_path,
+        std::process::id(),
+        &processes,
+        allow_shell_descendants,
+    )
+}
+
+/// macOS bundle replacement removes files a running external client may still
+/// need. Do not shut down or kill those clients; report the actual blocker.
+pub(crate) fn ensure_desktop_bundle_replaceable(
+    app_path: &Path,
+    allow_shell_descendants: bool,
+) -> Result<(), BifrostError> {
+    #[cfg(target_os = "macos")]
+    {
+        let blockers = current_macos_bundle_blockers(app_path, allow_shell_descendants);
+        if !blockers.is_empty() {
+            return Err(BifrostError::Config(format!(
+                "Bifrost app bundle is still in use by process PID(s) {:?}; close the associated clients (including any MCP sessions) before retrying; no external processes were terminated",
+                blockers
+            )));
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (app_path, allow_shell_descendants);
+    Ok(())
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -240,6 +346,7 @@ pub(crate) fn restore_desktop_after_failed_app_upgrade(
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub(crate) fn request_running_desktop_shutdown(app_path: &Path) -> Result<(), BifrostError> {
+    ensure_desktop_bundle_replaceable(app_path, true)?;
     println!(
         "{}",
         "Requesting the running desktop shell to release its installed files...".bright_cyan()
@@ -247,7 +354,7 @@ pub(crate) fn request_running_desktop_shutdown(app_path: &Path) -> Result<(), Bi
     let Some((pid, _)) = running_desktop_process(app_path) else {
         // The shell exited between discovery and the shutdown request, which
         // already gives the installer the required released-file state.
-        return Ok(());
+        return wait_for_desktop_bundle_release(app_path);
     };
 
     if let Some((_, executable)) = running_desktop_shell_process(app_path) {
@@ -282,12 +389,12 @@ pub(crate) fn request_running_desktop_shutdown(app_path: &Path) -> Result<(), Bi
     }
 
     if wait_for_desktop_app_exit(app_path, DESKTOP_UPGRADE_INTERNAL_SHUTDOWN_TIMEOUT) {
-        return Ok(());
+        return wait_for_desktop_bundle_release(app_path);
     }
 
     let legacy_result = request_legacy_desktop_shutdown(pid, app_path);
     if wait_for_desktop_app_exit(app_path, DESKTOP_UPGRADE_SHUTDOWN_TIMEOUT) {
-        return Ok(());
+        return wait_for_desktop_bundle_release(app_path);
     }
     let fallback_detail = legacy_result
         .err()
@@ -303,6 +410,26 @@ pub(crate) fn request_running_desktop_shutdown(app_path: &Path) -> Result<(), Bi
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub(crate) fn request_running_desktop_shutdown(_app_path: &Path) -> Result<(), BifrostError> {
     Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn wait_for_desktop_bundle_release(app_path: &Path) -> Result<(), BifrostError> {
+    #[cfg(target_os = "macos")]
+    {
+        let deadline = Instant::now() + DESKTOP_UPGRADE_INTERNAL_SHUTDOWN_TIMEOUT;
+        loop {
+            match ensure_desktop_bundle_replaceable(app_path, false) {
+                Ok(()) => return Ok(()),
+                Err(error) if Instant::now() >= deadline => return Err(error),
+                Err(_) => thread::sleep(Duration::from_millis(150)),
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = app_path;
+        Ok(())
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -524,6 +651,7 @@ pub(super) fn prepare_desktop_package_before_cli_mutation(
     if crate::commands::app::installed_desktop_app_is_target_version(&app_path, target_version) {
         return Ok(None);
     }
+    ensure_desktop_bundle_replaceable(&app_path, true)?;
     if env::var_os("BIFROST_APP_UPGRADE_TEST_PACKAGE").is_some() {
         return Ok(None);
     }
@@ -724,6 +852,7 @@ pub(super) fn update_desktop_app_with_runtime_and_package(
         );
         return Ok(());
     }
+    ensure_desktop_bundle_replaceable(&app_path, true)?;
     println!("{}", "Updating Bifrost desktop app...".bright_cyan());
 
     let desktop_process_running = installed_desktop_app_is_running(&app_path);
@@ -778,7 +907,14 @@ pub(super) fn update_desktop_app_with_runtime_and_package(
     };
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     if desktop_was_shut_down {
-        request_running_desktop_shutdown(&app_path)?;
+        request_running_desktop_shutdown(&app_path).map_err(|error| {
+            restore_desktop_after_shutdown_failure(
+                &app_path,
+                error,
+                installed_desktop_app_is_running,
+                crate::commands::app::restart_desktop_app,
+            )
+        })?;
     }
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     if let Some(snapshot) = &relaunch_snapshot {
@@ -1041,6 +1177,22 @@ fn finish_upgrade_steps(
         restart_proxy()?;
     }
     update_desktop()
+}
+
+/// A failed shutdown request may already have closed the shell. Recover the
+/// original installation rather than treating the timeout as a no-op.
+pub(crate) fn restore_desktop_after_shutdown_failure(
+    app_path: &Path,
+    original_error: BifrostError,
+    is_running: impl FnOnce(&Path) -> bool,
+    relaunch: impl FnOnce(&Path) -> Result<(), BifrostError>,
+) -> BifrostError {
+    restore_desktop_after_failed_companion(
+        app_path,
+        !is_running(app_path),
+        original_error,
+        relaunch,
+    )
 }
 
 pub(super) fn restore_desktop_after_failed_companion(
