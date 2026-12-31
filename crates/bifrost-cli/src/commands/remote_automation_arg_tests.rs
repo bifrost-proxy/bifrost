@@ -611,6 +611,10 @@ fn build_browser_remote_args_forwards_dispatch_key_events_and_screenshot_region_
 #[test]
 fn cli_supports_device_alias_interactive_only_snapshot_id_browser_coordinate_space_and_positive_flags(
 ) {
+    crate::run_with_large_stack(check_device_alias_and_flags);
+}
+
+fn check_device_alias_and_flags() {
     use crate::cli::{Cli, Commands};
     use clap::Parser;
 

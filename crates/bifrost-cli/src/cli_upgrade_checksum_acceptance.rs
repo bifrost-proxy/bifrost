@@ -72,6 +72,10 @@ fn nonmatching_archive_is_rejected_without_replacing_cli() {
 #[test]
 #[ignore = "entry point for the isolated CLI upgrade fixture subprocess"]
 fn upgrade_fixture_child() {
+    crate::run_with_large_stack(run_upgrade_fixture);
+}
+
+fn run_upgrade_fixture() {
     let checksums = PathBuf::from(env::var_os("CLI_UPGRADE_FIXTURE_CHECKSUMS").unwrap());
     let mirror = env::var("CLI_UPGRADE_FIXTURE_MIRROR")
         .unwrap()
