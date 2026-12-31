@@ -109,7 +109,12 @@ fn observe(old: ConnectionStats, now: ConnectionStats, elapsed: Duration) -> Opt
     let stable = measured && !min.is_zero() && rtt.saturating_sub(min) <= min / 5;
     let repair = stable && high_loss;
     let retained = if repair {
-        bdp.saturating_mul(6)
+        // A retransmission also consumes a flight. Include that cost, but
+        // never let wire rate alone inflate a small or stalled connection.
+        let useful = bdp.saturating_mul(6);
+        let wire = (rate as f64 * rtt.as_secs_f64()) as u64;
+        wire.saturating_mul(6)
+            .min(useful.saturating_add(useful.saturating_sub(FLOOR)))
     } else {
         bdp.saturating_add(bdp / 4)
     };
@@ -380,8 +385,9 @@ mod tests {
         now.path.rtt = now.path.min_rtt;
         now.path.cwnd = MAX;
         let load = observe(old, now, SAMPLE).unwrap();
-        assert_eq!(load.loss_window, Some(3_600_000));
-        assert_eq!(load.headroom, 3_600_000);
+        // 800 kB per flight including the lost 200 kB.
+        assert_eq!(load.loss_window, Some(4_800_000));
+        assert_eq!(load.headroom, 4_800_000);
         assert!(load.can_probe);
         let mut policy = Policy::new(MAX, None);
         policy.change("pressure", 2_000_000, 0);
@@ -397,6 +403,25 @@ mod tests {
             policy.step(Some(queued), 1);
         }
         assert_eq!(policy.decision.window_bytes, 1_200_000);
+    }
+
+    #[test]
+    fn repair_budget_cannot_be_driven_by_retransmissions_alone() {
+        let old = ConnectionStats::default();
+        let mut now = old;
+        now.frame_tx.stream = 8000;
+        now.path.sent_packets = 8000;
+        now.path.lost_packets = 6000;
+        now.udp_tx.bytes = 8_000_000;
+        now.path.lost_bytes = 6_000_000;
+        now.path.min_rtt = Duration::from_millis(50);
+        now.path.rtt = now.path.min_rtt;
+        let load = observe(old, now, SAMPLE).unwrap();
+        assert_eq!(load.loss_window, Some(2 * 1_200_000 - FLOOR));
+        now.path.lost_bytes = 7_800_000;
+        let stalled = observe(old, now, SAMPLE).unwrap();
+        assert_eq!(stalled.loss_window, Some(FLOOR));
+        assert_eq!(stalled.headroom, FLOOR);
     }
 
     #[test]
