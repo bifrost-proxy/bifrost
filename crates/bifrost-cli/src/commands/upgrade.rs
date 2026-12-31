@@ -8,6 +8,8 @@ mod integrity;
 mod local_assets;
 mod manual;
 pub(crate) mod process_tree;
+#[cfg(unix)]
+mod systemd;
 mod target;
 mod tuning;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -1042,11 +1044,19 @@ pub(crate) fn handle_background_upgrade(
     restart_hint: Option<RunningProxyHint>,
     target_version: Option<String>,
 ) -> Result<(), BifrostError> {
+    #[cfg(unix)]
+    if systemd::managed(target_version.as_deref(), false)? {
+        return Ok(());
+    }
     prepare_running_proxy_marker(restart_hint)?;
     handle_upgrade_inner(UpgradeBehavior::background(), target_version).map(|_| ())
 }
 
 pub fn handle_upgrade(_yes: bool, local_assets: Option<PathBuf>) -> Result<(), BifrostError> {
+    #[cfg(unix)]
+    if systemd::managed(None, local_assets.is_some())? {
+        return Ok(());
+    }
     let local_assets = LocalUpgradeContext::prepare(local_assets)?;
     if local_assets.is_active() {
         ensure_local_assets_install_method_is_safe(&detect_install_method())?;
