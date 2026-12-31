@@ -108,6 +108,16 @@ const zhCN: Record<keyof typeof en, string> = {
   "elements.moreNodes": "……还有 {count} 个节点",
   "elements.textNode": "文本节点",
   "elements.view": "查看",
+  "elements.computedStyles": "计算样式",
+  "elements.boxModel": "盒模型",
+  "elements.occludedBy": "被 {selector} 遮挡",
+  "network.filterAll": "全部",
+  "network.filterFetch": "Fetch/XHR",
+  "network.filterErrors": "异常",
+  "network.clear": "清空",
+  "network.copyCurl": "复制 cURL",
+  "console.filterAll": "全部",
+  "console.clear": "清空",
 };
 
 export default zhCN;

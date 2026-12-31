@@ -82,26 +82,38 @@ fn take_devtools_client_req_id_from_path_query(uri: &mut Uri) -> Option<String> 
 fn strip_devtools_client_req_id_query(query: Option<&str>) -> Option<(String, Option<String>)> {
     let query = query?;
     let mut client_req_id: Option<String> = None;
-    let mut pairs: Vec<(String, String)> = Vec::new();
-    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
-        if key == DEVTOOLS_CLIENT_REQ_ID_QUERY {
-            let value = value.trim().to_string();
-            if !value.is_empty() && client_req_id.is_none() {
-                client_req_id = Some(value);
+    let mut kept_segments: Vec<&str> = Vec::new();
+    for segment in query.split('&') {
+        if segment.is_empty() {
+            continue;
+        }
+        let (raw_key, raw_val) = match segment.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (segment, None),
+        };
+        let decoded_key = url::form_urlencoded::parse(raw_key.as_bytes())
+            .next()
+            .map(|(k, _)| k.into_owned())
+            .unwrap_or_else(|| raw_key.to_string());
+        if decoded_key == DEVTOOLS_CLIENT_REQ_ID_QUERY {
+            if let Some(val) = raw_val {
+                let decoded_val = url::form_urlencoded::parse(format!("v={val}").as_bytes())
+                    .next()
+                    .map(|(_, v)| v.trim().to_string())
+                    .unwrap_or_else(|| val.trim().to_string());
+                if !decoded_val.is_empty() && client_req_id.is_none() {
+                    client_req_id = Some(decoded_val);
+                }
             }
             continue;
         }
-        pairs.push((key.into_owned(), value.into_owned()));
+        kept_segments.push(segment);
     }
     let client_req_id = client_req_id?;
-    let next_query = if pairs.is_empty() {
+    let next_query = if kept_segments.is_empty() {
         None
     } else {
-        let mut serializer = url::form_urlencoded::Serializer::new(String::new());
-        for (key, value) in pairs {
-            serializer.append_pair(&key, &value);
-        }
-        Some(serializer.finish())
+        Some(kept_segments.join("&"))
     };
     Some((client_req_id, next_query))
 }
@@ -135,6 +147,161 @@ pub(super) fn devtools_bridge_requested(rules: &ResolvedRules) -> bool {
                 )
         })
         .unwrap_or(false)
+}
+
+pub(super) fn devtools_bridge_applicable_for_request(
+    rules: &ResolvedRules,
+    req_headers: &[(String, String)],
+) -> bool {
+    if !devtools_bridge_requested(rules) {
+        return false;
+    }
+    for (name, value) in req_headers {
+        if name.eq_ignore_ascii_case("sec-fetch-dest") {
+            let dest = value.trim().to_ascii_lowercase();
+            if !dest.is_empty()
+                && !matches!(
+                    dest.as_str(),
+                    "document" | "iframe" | "frame" | "fencedframe" | "portal"
+                )
+            {
+                return false;
+            }
+        } else if name.eq_ignore_ascii_case("x-requested-with")
+            && value.trim().eq_ignore_ascii_case("xmlhttprequest")
+        {
+            return false;
+        }
+    }
+    true
+}
+
+pub(super) fn relax_csp_for_devtools(
+    headers: &mut hyper::HeaderMap,
+    rules: &ResolvedRules,
+) -> Option<String> {
+    let allow_eval = effective_devtools_rule(rules)
+        .map(|rule| matches!(rule.mode, DevtoolsMode::Control))
+        .unwrap_or(true);
+    let csp_name = HeaderName::from_static("content-security-policy");
+    let existing_values: Vec<String> = headers
+        .get_all(&csp_name)
+        .iter()
+        .filter_map(|v| v.to_str().ok().map(str::to_string))
+        .collect();
+    if existing_values.is_empty() {
+        return None;
+    }
+
+    let mut extracted_nonce: Option<String> = None;
+    let mut updated_values: Vec<hyper::header::HeaderValue> =
+        Vec::with_capacity(existing_values.len());
+    for raw_csp in existing_values {
+        let (rewritten, nonce) = rewrite_single_csp_for_devtools(&raw_csp, allow_eval);
+        if extracted_nonce.is_none() {
+            extracted_nonce = nonce;
+        }
+        if let Ok(val) = hyper::header::HeaderValue::from_str(&rewritten) {
+            updated_values.push(val);
+        }
+    }
+    if !updated_values.is_empty() {
+        headers.remove(&csp_name);
+        for val in updated_values {
+            headers.append(&csp_name, val);
+        }
+    }
+    extracted_nonce
+}
+
+fn rewrite_single_csp_for_devtools(csp: &str, allow_eval: bool) -> (String, Option<String>) {
+    let mut directives: Vec<(String, Vec<String>)> = Vec::new();
+    for segment in csp.split(';') {
+        let trimmed = segment.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut tokens = trimmed.split_whitespace();
+        let Some(name) = tokens.next() else {
+            continue;
+        };
+        let values: Vec<String> = tokens.map(str::to_string).collect();
+        directives.push((name.to_string(), values));
+    }
+
+    let find_idx = |directives: &[(String, Vec<String>)], target: &str| {
+        directives
+            .iter()
+            .position(|(name, _)| name.eq_ignore_ascii_case(target))
+    };
+
+    let mut extracted_nonce: Option<String> = None;
+    let script_target_idx = find_idx(&directives, "script-src-elem")
+        .or_else(|| find_idx(&directives, "script-src"))
+        .or_else(|| find_idx(&directives, "default-src"));
+
+    if let Some(idx) = script_target_idx {
+        let values = &mut directives[idx].1;
+        for token in values.iter() {
+            if let Some(inner) = token
+                .strip_prefix("'nonce-")
+                .and_then(|s| s.strip_suffix('\''))
+            {
+                if !inner.is_empty() {
+                    extracted_nonce = Some(inner.to_string());
+                    break;
+                }
+            }
+        }
+        if extracted_nonce.is_none()
+            && !values
+                .iter()
+                .any(|v| v.eq_ignore_ascii_case("'unsafe-inline'"))
+        {
+            values.retain(|v| !v.eq_ignore_ascii_case("'none'"));
+            values.push("'unsafe-inline'".to_string());
+        }
+    }
+
+    if allow_eval {
+        if let Some(idx) =
+            find_idx(&directives, "script-src").or_else(|| find_idx(&directives, "default-src"))
+        {
+            let values = &mut directives[idx].1;
+            if !values
+                .iter()
+                .any(|v| v.eq_ignore_ascii_case("'unsafe-eval'"))
+            {
+                values.retain(|v| !v.eq_ignore_ascii_case("'none'"));
+                values.push("'unsafe-eval'".to_string());
+            }
+        }
+    }
+
+    if let Some(idx) =
+        find_idx(&directives, "connect-src").or_else(|| find_idx(&directives, "default-src"))
+    {
+        let values = &mut directives[idx].1;
+        values.retain(|v| !v.eq_ignore_ascii_case("'none'"));
+        for required in ["'self'", "ws:", "wss:"] {
+            if !values.iter().any(|v| v.eq_ignore_ascii_case(required)) {
+                values.push(required.to_string());
+            }
+        }
+    }
+
+    let rebuilt = directives
+        .into_iter()
+        .map(|(name, values)| {
+            if values.is_empty() {
+                name
+            } else {
+                format!("{name} {}", values.join(" "))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    (rebuilt, extracted_nonce)
 }
 
 fn effective_devtools_rule(rules: &ResolvedRules) -> Option<DevtoolsRule> {
@@ -262,33 +429,94 @@ fn origin_from_url(url: &str) -> String {
         .unwrap_or_default()
 }
 
-fn insert_devtools_bridge_script(html: &str, script: &str) -> String {
-    let mut html = html.to_string();
-    let lower = html.to_lowercase();
-
-    if let Some(head_start) = lower.find("<head") {
-        html.insert_str(head_start, script);
-        return html;
+fn find_ascii_tag_open_end(html: &str, tag_name: &str) -> Option<usize> {
+    let bytes = html.as_bytes();
+    let needle = tag_name.as_bytes();
+    let mut i = 0usize;
+    while i + 1 + needle.len() <= bytes.len() {
+        if bytes[i] == b'<'
+            && bytes[i + 1..i + 1 + needle.len()].eq_ignore_ascii_case(needle)
+            && bytes
+                .get(i + 1 + needle.len())
+                .map(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
+                .unwrap_or(false)
+        {
+            if let Some(rel_end) = html[i..].find('>') {
+                return Some(i + rel_end + 1);
+            }
+        }
+        i += 1;
     }
+    None
+}
 
-    if let Some(html_start) = lower.find("<html") {
-        if let Some(html_end_offset) = lower[html_start..].find('>') {
-            let insert_at = html_start + html_end_offset + 1;
-            html.insert_str(insert_at, script);
-            return html;
+fn insert_devtools_bridge_script(html: &str, script: &str) -> String {
+    let mut out = html.to_string();
+    if let Some(insert_at) = find_ascii_tag_open_end(&out, "head") {
+        out.insert_str(insert_at, script);
+        return out;
+    }
+    if let Some(insert_at) = find_ascii_tag_open_end(&out, "html") {
+        out.insert_str(insert_at, script);
+        return out;
+    }
+    format!("{script}{out}")
+}
+
+fn tag_should_skip_static_marking(tag_name: &str, tag: &str) -> bool {
+    if tag_name.eq_ignore_ascii_case("script") {
+        static SCRIPT_TYPE_RE: OnceLock<Regex> = OnceLock::new();
+        let re = SCRIPT_TYPE_RE.get_or_init(|| {
+            Regex::new(r#"(?is)\btype\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#)
+                .expect("valid script type regex")
+        });
+        if let Some(caps) = re.captures(tag) {
+            let val = caps
+                .get(1)
+                .or_else(|| caps.get(2))
+                .or_else(|| caps.get(3))
+                .map(|m| m.as_str().trim())
+                .unwrap_or("");
+            if val.eq_ignore_ascii_case("module") || val.eq_ignore_ascii_case("importmap") {
+                return true;
+            }
+        }
+    } else if tag_name.eq_ignore_ascii_case("link") {
+        static LINK_REL_RE: OnceLock<Regex> = OnceLock::new();
+        let re = LINK_REL_RE.get_or_init(|| {
+            Regex::new(r#"(?is)\brel\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#)
+                .expect("valid link rel regex")
+        });
+        if let Some(caps) = re.captures(tag) {
+            let val = caps
+                .get(1)
+                .or_else(|| caps.get(2))
+                .or_else(|| caps.get(3))
+                .map(|m| m.as_str().to_ascii_lowercase())
+                .unwrap_or_default();
+            let tokens: Vec<&str> = val.split_whitespace().collect();
+            let is_loadable = tokens.iter().any(|t| {
+                matches!(
+                    *t,
+                    "stylesheet" | "preload" | "prefetch" | "modulepreload" | "icon" | "shortcut"
+                )
+            });
+            let is_module = tokens.contains(&"modulepreload");
+            if !is_loadable || is_module {
+                return true;
+            }
         }
     }
-
-    format!("{script}{html}")
+    false
 }
 
 fn mark_devtools_static_resource_urls(html: &str, page_id: &str, page_origin: &str) -> String {
-    static RESOURCE_TAG_RE: OnceLock<Regex> = OnceLock::new();
+    static SKIP_OR_RESOURCE_RE: OnceLock<Regex> = OnceLock::new();
     static RESOURCE_ATTR_RE: OnceLock<Regex> = OnceLock::new();
 
-    let tag_re = RESOURCE_TAG_RE.get_or_init(|| {
+    let re = SKIP_OR_RESOURCE_RE.get_or_init(|| {
         Regex::new(
-            r#"(?is)<\s*(script|img|link|iframe|source|video|audio|track|embed|object)\b[^>]*>"#,
+            r#"(?is)(<!--[\s\S]*?-->)|(<style\b[^>]*>[\s\S]*?</style>)|(<textarea\b[^>]*>[\s\S]*?</textarea>)|(<script\b[^>]*>)([\s\S]*?)(</script>)|<\s*(img|link|iframe|source|video|audio|track|embed|object)\b[^>]*>"#,
         )
         .expect("valid resource tag regex")
     });
@@ -298,37 +526,76 @@ fn mark_devtools_static_resource_urls(html: &str, page_id: &str, page_origin: &s
     });
 
     let mut counter = 0usize;
-    tag_re
-        .replace_all(html, |tag_caps: &Captures<'_>| {
-            let tag = tag_caps.get(0).map(|m| m.as_str()).unwrap_or_default();
-            attr_re
-                .replace_all(tag, |attr_caps: &Captures<'_>| {
-                    let name = attr_caps.get(1).map(|m| m.as_str()).unwrap_or("");
-                    let quoted = attr_caps.get(2).map(|m| m.as_str()).unwrap_or("\"\"");
-                    let quote = quoted
-                        .chars()
-                        .next()
-                        .map(|ch| ch.to_string())
-                        .unwrap_or_else(|| "\"".to_string());
-                    let value = quoted.get(1..quoted.len().saturating_sub(1)).unwrap_or("");
-                    counter = counter.saturating_add(1);
-                    let marked = if name.eq_ignore_ascii_case("srcset")
-                        || name.eq_ignore_ascii_case("imagesrcset")
-                    {
-                        mark_srcset_value(value, page_id, page_origin, counter)
-                    } else {
-                        mark_resource_url(value, page_id, page_origin, counter)
-                    };
-                    format!("{name}={quote}{marked}{quote}")
-                })
-                .into_owned()
-        })
-        .into_owned()
+    let rewrite_tag_attrs = |tag_name: &str, tag: &str, counter: &mut usize| -> String {
+        if tag_should_skip_static_marking(tag_name, tag) {
+            return tag.to_string();
+        }
+        attr_re
+            .replace_all(tag, |attr_caps: &Captures<'_>| {
+                let name = attr_caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                let quoted = attr_caps.get(2).map(|m| m.as_str()).unwrap_or("\"\"");
+                let quote = quoted
+                    .chars()
+                    .next()
+                    .map(|ch| ch.to_string())
+                    .unwrap_or_else(|| "\"".to_string());
+                let value = quoted.get(1..quoted.len().saturating_sub(1)).unwrap_or("");
+                *counter = counter.saturating_add(1);
+                let marked = if name.eq_ignore_ascii_case("srcset")
+                    || name.eq_ignore_ascii_case("imagesrcset")
+                {
+                    mark_srcset_value(value, page_id, page_origin, *counter)
+                } else {
+                    mark_resource_url(value, page_id, page_origin, *counter)
+                };
+                format!("{name}={quote}{marked}{quote}")
+            })
+            .into_owned()
+    };
+
+    re.replace_all(html, |caps: &Captures<'_>| {
+        if caps.get(1).is_some() || caps.get(2).is_some() || caps.get(3).is_some() {
+            return caps
+                .get(0)
+                .map(|m| m.as_str())
+                .unwrap_or_default()
+                .to_string();
+        }
+        if let Some(open_script) = caps.get(4) {
+            let body = caps.get(5).map(|m| m.as_str()).unwrap_or_default();
+            let close = caps.get(6).map(|m| m.as_str()).unwrap_or_default();
+            let rewritten_open = rewrite_tag_attrs("script", open_script.as_str(), &mut counter);
+            return format!("{rewritten_open}{body}{close}");
+        }
+        let tag_name = caps.get(7).map(|m| m.as_str()).unwrap_or("");
+        let full_tag = caps.get(0).map(|m| m.as_str()).unwrap_or_default();
+        rewrite_tag_attrs(tag_name, full_tag, &mut counter)
+    })
+    .into_owned()
 }
 
 fn mark_srcset_value(value: &str, page_id: &str, page_origin: &str, counter: usize) -> String {
-    value
-        .split(',')
+    let mut parts: Vec<&str> = Vec::new();
+    let bytes = value.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b',' {
+            let prev_is_ws = i > 0 && bytes[i - 1].is_ascii_whitespace();
+            let next_is_ws = i + 1 < bytes.len() && bytes[i + 1].is_ascii_whitespace();
+            let seg_has_ws = value[start..i].trim().contains(char::is_whitespace);
+            if prev_is_ws || next_is_ws || seg_has_ws {
+                parts.push(&value[start..i]);
+                start = i + 1;
+            }
+        }
+        i += 1;
+    }
+    if start <= value.len() {
+        parts.push(&value[start..]);
+    }
+    parts
+        .into_iter()
         .enumerate()
         .map(|(index, part)| {
             let trimmed = part.trim();
@@ -352,12 +619,17 @@ fn mark_srcset_value(value: &str, page_id: &str, page_origin: &str, counter: usi
 
 fn mark_resource_url(value: &str, page_id: &str, page_origin: &str, counter: usize) -> String {
     let trimmed = value.trim();
+    let lower = trimmed.to_ascii_lowercase();
     if trimmed.is_empty()
         || trimmed.starts_with('#')
-        || trimmed.starts_with("data:")
-        || trimmed.starts_with("blob:")
-        || trimmed.starts_with("javascript:")
-        || trimmed.starts_with("mailto:")
+        || lower.starts_with("data:")
+        || lower.starts_with("blob:")
+        || lower.starts_with("javascript:")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("about:")
+        || lower.starts_with("tel:")
+        || lower.starts_with("ws:")
+        || lower.starts_with("wss:")
         || trimmed.contains(DEVTOOLS_CLIENT_REQ_ID_QUERY)
     {
         return value.to_string();
@@ -392,49 +664,123 @@ fn resource_url_matches_page_origin(value: &str, page_origin: &str) -> bool {
         .unwrap_or(true)
 }
 
-fn devtools_bridge_script(page_id: &str, token: &str) -> String {
+fn devtools_bridge_script(page_id: &str, token: &str, csp_nonce: Option<&str>) -> String {
     let endpoint = format!("/_bifrost/api/devtools/bridge/{page_id}");
     let endpoint_json = serde_json::to_string(&endpoint).unwrap_or_else(|_| "\"\"".to_string());
     let page_id_json = serde_json::to_string(page_id).unwrap_or_else(|_| "\"\"".to_string());
     let token_json = serde_json::to_string(token).unwrap_or_else(|_| "\"\"".to_string());
+    let nonce_attr = csp_nonce
+        .map(|n| n.replace(['"', '\'', '>'], ""))
+        .filter(|n| !n.is_empty())
+        .map(|n| format!(" nonce=\"{n}\""))
+        .unwrap_or_default();
     format!(
-        r##"<script id="__bifrost_devtools_bridge__">
+        r##"<script id="__bifrost_devtools_bridge__"{nonce_attr}>
 (function() {{
   if (Object.prototype.hasOwnProperty.call(window, "__BIFROST_DEVTOOLS_BRIDGE__")) return;
   const endpoint = {endpoint_json};
   const token = {token_json};
   const pageId = {page_id_json};
-  const bridgeHost = "bifrost.local";
+  const bridgeWsUrls = (function() {{
+    const isHttps = !!(location && location.protocol === "https:");
+    const sameHost = (location && location.host) ? location.host : "";
+    if (isHttps) {{
+      return ["wss://" + (sameHost || "bifrost.local") + endpoint + "/ws"];
+    }}
+    const urls = ["ws://bifrost.local" + endpoint + "/ws"];
+    if (sameHost && sameHost !== "bifrost.local") {{
+      urls.push("ws://" + sameHost + endpoint + "/ws");
+    }}
+    return urls;
+  }})();
   const clientReqHeader = "x-bifrost-client-request-id";
   const clientReqQuery = "__bifrost_client_req_id";
+  const nativeFetch = window.fetch ? window.fetch.bind(window) : null;
   let bridgeSocket = null;
   let bridgeSocketReady = false;
   let bridgeSocketReconnectTimer = 0;
+  let bridgeWsFailCount = 0;
+  let bridgeTransport = "websocket";
+  let httpPollTimer = 0;
+  let httpPollBusy = false;
   let bridgeOutbox = [];
   let bridgeInflight = Object.create(null);
   let bridgeFlushTimer = 0;
   let bridgeSeq = 0;
+  let consoleMsgSeq = 0;
+  let domVersion = 0;
   let lastHelloArgs = null;
   let bridgeState = "connecting";
   const tabWindowNamePrefix = "__bifrost_devtools_tab_id__:";
   const tabStorageKey = "__bifrost_devtools_tab_id__";
   let tabId = "";
   try {{
-    if (window.name && window.name.indexOf(tabWindowNamePrefix) === 0) {{
+    tabId = window.sessionStorage.getItem(tabStorageKey) || "";
+    if (!tabId && window.name && window.name.indexOf(tabWindowNamePrefix) === 0) {{
       tabId = window.name.slice(tabWindowNamePrefix.length);
-    }}
-    if (!tabId) {{
-      tabId = window.sessionStorage.getItem(tabStorageKey) || "";
     }}
     if (!tabId) {{
       tabId = "tab_" + Math.random().toString(36).slice(2) + Date.now().toString(36);
       window.sessionStorage.setItem(tabStorageKey, tabId);
     }}
-    window.name = tabWindowNamePrefix + tabId;
+    if (!window.name || window.name.indexOf(tabWindowNamePrefix) === 0) {{
+      window.name = tabWindowNamePrefix + tabId;
+    }}
   }} catch (_) {{
     tabId = "tab_" + Math.random().toString(36).slice(2) + Date.now().toString(36);
-    try {{ window.name = tabWindowNamePrefix + tabId; }} catch (_) {{}}
+    try {{
+      if (!window.name || window.name.indexOf(tabWindowNamePrefix) === 0) {{
+        window.name = tabWindowNamePrefix + tabId;
+      }}
+    }} catch (_) {{}}
   }}
+  const httpPostPath = function(type) {{
+    return endpoint + "/" + String(type || "").replace(/_/g, "-");
+  }};
+  const sendViaHttpPost = function(message) {{
+    if (!nativeFetch) return;
+    try {{
+      nativeFetch(httpPostPath(message.type), {{
+        method: "POST",
+        headers: {{"content-type": "application/json"}},
+        body: JSON.stringify(message),
+        keepalive: message.type === "close"
+      }}).catch(function() {{}});
+    }} catch (_) {{}}
+  }};
+  const startHttpPollFallback = function() {{
+    if (bridgeTransport === "http_poll" && httpPollTimer) return;
+    bridgeTransport = "http_poll";
+    bridgeState = "connected";
+    if (lastHelloArgs) hello(lastHelloArgs.scope, lastHelloArgs.networkEvents);
+    scheduleBridgeFlush(10);
+    if (!httpPollTimer) {{
+      httpPollTimer = window.setInterval(function() {{
+        if (bridgeSocketReady || httpPollBusy || !nativeFetch) return;
+        httpPollBusy = true;
+        nativeFetch(endpoint + "/poll", {{
+          method: "POST",
+          headers: {{"content-type": "application/json"}},
+          body: JSON.stringify({{token: token}})
+        }}).then(function(res) {{ return res.ok ? res.json() : null; }}).then(function(data) {{
+          if (!data) return;
+          (data.evals || []).forEach(handleEvalCommand);
+          (data.dom_queries || []).forEach(handleDomQueryCommand);
+          (data.overlays || []).forEach(handleOverlayCommand);
+          (data.snapshot_requests || []).forEach(function(req) {{
+            const scope = (req && req.scope) || "full";
+            hello(scope, networkEventsForScope(scope), req && req.request_id || null);
+          }});
+        }}).catch(function() {{}}).finally(function() {{ httpPollBusy = false; }});
+      }}, 350);
+    }}
+  }};
+  const stopHttpPollFallback = function() {{
+    if (httpPollTimer) {{
+      window.clearInterval(httpPollTimer);
+      httpPollTimer = 0;
+    }}
+  }};
   const post = function(path, payload) {{
     try {{
       const messageType = path.replace(/^\//, "").replace(/-([a-z])/g, function(_, ch) {{ return "_" + ch; }});
@@ -448,33 +794,45 @@ fn devtools_bridge_script(page_id: &str, token: &str) -> String {
   const flushBridgeOutbox = function() {{
     bridgeFlushTimer = 0;
     try {{
-      if (!bridgeSocketReady || !bridgeSocket || bridgeSocket.readyState !== 1) {{
-        connectBridgeSocket();
+      if (bridgeSocketReady && bridgeSocket && bridgeSocket.readyState === 1) {{
+        const batch = bridgeOutbox.splice(0, 50);
+        batch.forEach(function(message) {{
+          try {{
+            bridgeInflight[message.seq] = message;
+            bridgeSocket.send(JSON.stringify(message));
+          }} catch (_) {{
+            delete bridgeInflight[message.seq];
+            bridgeOutbox.unshift(message);
+          }}
+        }});
+        if (bridgeOutbox.length) scheduleBridgeFlush(16);
         return;
       }}
-      const batch = bridgeOutbox.splice(0, 50);
-      batch.forEach(function(message) {{
-        try {{
-          bridgeInflight[message.seq] = message;
-          bridgeSocket.send(JSON.stringify(message));
-        }} catch (_) {{
-          delete bridgeInflight[message.seq];
-          bridgeOutbox.unshift(message);
-        }}
-      }});
-      if (bridgeOutbox.length) scheduleBridgeFlush(16);
+      if (bridgeTransport === "http_poll") {{
+        const batch = bridgeOutbox.splice(0, 20);
+        batch.forEach(sendViaHttpPost);
+        if (bridgeOutbox.length) scheduleBridgeFlush(50);
+        return;
+      }}
+      connectBridgeSocket();
     }} catch (_) {{}}
   }};
   const scheduleBridgeFlush = function(delay) {{
     if (bridgeFlushTimer) return;
     bridgeFlushTimer = window.setTimeout(flushBridgeOutbox, delay || 25);
   }};
-  const closeBridge = function() {{
+  const closeBridge = function(event) {{
     try {{
-      const message = JSON.stringify({{type: "close", token: token}});
+      if (event && event.persisted) return;
+      stopHttpPollFallback();
+      const message = {{type: "close", token: token}};
       if (bridgeSocket && bridgeSocket.readyState === 1) {{
-        bridgeSocket.send(message);
+        bridgeSocket.send(JSON.stringify(message));
         bridgeSocket.close();
+      }} else if (navigator.sendBeacon) {{
+        navigator.sendBeacon(endpoint + "/close", new Blob([JSON.stringify(message)], {{type: "application/json"}}));
+      }} else {{
+        sendViaHttpPost(message);
       }}
     }} catch (_) {{}}
   }};
@@ -506,6 +864,17 @@ fn devtools_bridge_script(page_id: &str, token: &str) -> String {
     console.warn("[Bifrost DevTools] dropped unsupported postMessage", data.type || "");
   }}, false);
   window.addEventListener("pagehide", closeBridge, false);
+  window.addEventListener("pageshow", function(event) {{
+    if (event && event.persisted) {{
+      connectBridgeSocket();
+      hello("full", networkEventsForScope("full"));
+    }}
+  }}, false);
+  document.addEventListener("visibilitychange", function() {{
+    if (document.visibilityState === "visible" && !bridgeSocketReady && bridgeTransport !== "http_poll") {{
+      connectBridgeSocket();
+    }}
+  }}, false);
   let nextNodeId = 1;
   let nodeMap = Object.create(null);
   let nodeIdMap = new WeakMap();
@@ -639,10 +1008,18 @@ fn devtools_bridge_script(page_id: &str, token: &str) -> String {
     }}
     return attrs;
   }};
-  const serializeNode = function(node) {{
-    const id = nextNodeId++;
+  const stableNodeId = function(node) {{
+    let id = null;
+    try {{ id = nodeIdMap.get(node); }} catch (_) {{}}
+    if (!id) {{
+      id = nextNodeId++;
+      try {{ nodeIdMap.set(node, id); }} catch (_) {{}}
+    }}
     nodeMap[id] = node;
-    try {{ nodeIdMap.set(node, id); }} catch (_) {{}}
+    return id;
+  }};
+  const serializeNode = function(node) {{
+    const id = stableNodeId(node);
     const children = externalChildNodes(node);
     if (node.nodeType === Node.DOCUMENT_NODE) {{
       return {{
@@ -697,6 +1074,7 @@ fn devtools_bridge_script(page_id: &str, token: &str) -> String {
       try {{
         for (let i = 0; i < storage.length; i++) {{
           const key = storage.key(i);
+          if (key === tabStorageKey) continue;
           entries.push([key, storage.getItem(key)]);
         }}
       }} catch (_) {{}}
@@ -731,43 +1109,53 @@ fn devtools_bridge_script(page_id: &str, token: &str) -> String {
     if (!event || !event.url || event.url.indexOf("/_bifrost/api/devtools/bridge/") !== -1) return null;
     const method = event.method || "GET";
     const clientReqId = event.client_req_id || null;
+    const localReqId = event.local_req_id || null;
+    const hasIdentity = !!(clientReqId || localReqId);
     const dedupeKey = networkDedupeKey(event.url);
-    if (!clientReqId) {{
+    if (!hasIdentity) {{
       for (let i = networkBuffer.length - 1; i >= Math.max(0, networkBuffer.length - 80); i--) {{
         const item = networkBuffer[i];
-        if (item && item.client_req_id && item.dedupe_key === dedupeKey) return null;
+        if (item && (item.client_req_id || item.local_req_id) && item.dedupe_key === dedupeKey) return null;
       }}
     }} else {{
       for (let i = networkBuffer.length - 1; i >= Math.max(0, networkBuffer.length - 80); i--) {{
         const item = networkBuffer[i];
-        if (item && item.client_req_id === clientReqId) {{
+        if (item && ((clientReqId && item.client_req_id === clientReqId) || (localReqId && item.local_req_id === localReqId))) {{
           networkBuffer[i] = Object.assign({{}}, item, {{
-            status: event.status || item.status,
+            status: typeof event.status === "number" ? event.status : item.status,
             type: event.type || item.type,
             query_params: event.query_params || item.query_params,
             request_headers: sanitizeHeaderPairs(event.request_headers || item.request_headers || []),
             response_headers: sanitizeHeaderPairs(event.response_headers || item.response_headers || []),
-            from_cache: typeof event.from_cache === "boolean" ? event.from_cache : item.from_cache
+            from_cache: typeof event.from_cache === "boolean" ? event.from_cache : item.from_cache,
+            duration_ms: typeof event.duration_ms === "number" ? event.duration_ms : item.duration_ms,
+            size_bytes: typeof event.size_bytes === "number" ? event.size_bytes : item.size_bytes,
+            error_text: event.error_text || item.error_text || null
           }});
           return networkBuffer[i];
         }}
-        if (item && !item.client_req_id && item.dedupe_key === dedupeKey) {{
+        if (item && !item.client_req_id && !item.local_req_id && item.dedupe_key === dedupeKey) {{
           networkBuffer.splice(i, 1);
         }}
       }}
     }}
-	    const normalized = {{
-	      url: event.url,
-	      method: method,
-	      status: event.status,
-	      type: event.type || "Other",
-	      query_params: event.query_params || queryPairs(event.url),
-	      request_headers: sanitizeHeaderPairs(event.request_headers || []),
-	      response_headers: sanitizeHeaderPairs(event.response_headers || []),
-	      from_cache: typeof event.from_cache === "boolean" ? event.from_cache : null,
-	      client_req_id: clientReqId,
-	      dedupe_key: dedupeKey
-	    }};
+    const normalized = {{
+      url: event.url,
+      method: method,
+      status: event.status,
+      type: event.type || "Other",
+      at_ms: typeof event.at_ms === "number" ? event.at_ms : Date.now(),
+      query_params: event.query_params || queryPairs(event.url),
+      request_headers: sanitizeHeaderPairs(event.request_headers || []),
+      response_headers: sanitizeHeaderPairs(event.response_headers || []),
+      from_cache: typeof event.from_cache === "boolean" ? event.from_cache : null,
+      client_req_id: clientReqId,
+      local_req_id: localReqId,
+      duration_ms: typeof event.duration_ms === "number" ? event.duration_ms : null,
+      size_bytes: typeof event.size_bytes === "number" ? event.size_bytes : null,
+      error_text: event.error_text || null,
+      dedupe_key: dedupeKey
+    }};
     networkBuffer.push(normalized);
     if (networkBuffer.length > 1000) networkBuffer = networkBuffer.slice(-1000);
     return normalized;
@@ -811,24 +1199,36 @@ fn devtools_bridge_script(page_id: &str, token: &str) -> String {
       return 0;
     }}
   }};
-  const hello = function(scope, networkEvents, requestId) {{
+  const collectDeviceMetrics = function() {{
+    try {{
+      const vv = window.visualViewport;
+      return {{
+        viewport_width: window.innerWidth || 0,
+        viewport_height: window.innerHeight || 0,
+        dpr: window.devicePixelRatio || 1,
+        max_touch_points: navigator.maxTouchPoints || 0,
+        standalone: !!(window.navigator && window.navigator.standalone) || !!(window.matchMedia && window.matchMedia("(display-mode: standalone)").matches),
+        visual_viewport: vv ? {{width: Math.round(vv.width), height: Math.round(vv.height), scale: vv.scale, offset_top: Math.round(vv.offsetTop || 0)}} : null
+      }};
+    }} catch (_) {{
+      return null;
+    }}
+  }};
+  const hello = function(scope, networkEvents, requestId, fromMutation) {{
     scope = normalizeSnapshotScope(scope);
     lastHelloArgs = {{scope: scope, networkEvents: networkEvents || []}};
     const includeDom = scope === "full" || scope === "elements";
     const includeStorage = scope === "full" || scope === "storage";
     const includeConsole = scope === "full" || scope === "console";
     const includeNetwork = scope === "full" || scope === "network";
-    if (includeDom) {{
-      nextNodeId = 1;
-      nodeMap = Object.create(null);
-      nodeIdMap = new WeakMap();
-    }}
     const payload = {{
       scope: scope,
       tab_id: tabId,
       title: document.title || null,
       url: location.href,
-      user_agent: navigator.userAgent
+      user_agent: navigator.userAgent,
+      transport: bridgeTransport,
+      device_metrics: collectDeviceMetrics()
     }};
     if (requestId) payload.request_id = String(requestId);
     if (includeNetwork) {{
@@ -836,11 +1236,13 @@ fn devtools_bridge_script(page_id: &str, token: &str) -> String {
       performanceNetwork();
     }}
     if (includeDom) {{
+      domVersion += 1;
+      payload.dom_version = domVersion;
       const domTree = serializeNode(document);
-      const domSignature = JSON.stringify(domTree);
-      lastDomSignature = domSignature;
-      payload.dom_snapshot = sanitizedOuterHTML();
       payload.dom_tree = domTree;
+      if (!fromMutation) {{
+        payload.dom_snapshot = sanitizedOuterHTML();
+      }}
     }}
     if (includeStorage) payload.storage = storageSnapshot();
     if (includeConsole) payload.console = consoleBuffer.slice(-500);
@@ -875,8 +1277,8 @@ fn devtools_bridge_script(page_id: &str, token: &str) -> String {
     if (domRefreshTimer) return;
     domRefreshTimer = window.setTimeout(function() {{
       domRefreshTimer = 0;
-      hello("elements", []);
-    }}, delay || 250);
+      hello("elements", [], null, true);
+    }}, delay || 350);
   }};
   const isExternalStructuralMutation = function(mutation) {{
     if (!mutation || mutation.type !== "childList") return false;
@@ -989,6 +1391,23 @@ fn devtools_bridge_script(page_id: &str, token: &str) -> String {
     highlightedNode = inspectNode;
     updateHighlightOverlay();
   }};
+  const inspectTouch = function(event) {{
+    if (!inspectMode) return;
+    const touch = (event.touches && event.touches[0]) || (event.changedTouches && event.changedTouches[0]);
+    const target = touch ? document.elementFromPoint(touch.clientX, touch.clientY) : event.target;
+    if (!target || isBridgeInternalNode(target)) return;
+    inspectNode = target.nodeType === Node.TEXT_NODE ? target.parentElement : target;
+    highlightedNode = inspectNode;
+    updateHighlightOverlay();
+    if (event.type === "touchend") {{
+      const nodeId = nodeIdForElement(inspectNode);
+      if (!nodeId) return;
+      event.preventDefault();
+      event.stopPropagation();
+      stopInspectMode();
+      post("/node-selected", {{node_id: nodeId}});
+    }}
+  }};
   const stopInspectMode = function() {{
     if (!inspectMode) return;
     inspectMode = false;
@@ -996,6 +1415,9 @@ fn devtools_bridge_script(page_id: &str, token: &str) -> String {
     document.removeEventListener("mouseover", inspectMouseMove, true);
     document.removeEventListener("click", inspectClick, true);
     document.removeEventListener("keydown", inspectKeyDown, true);
+    document.removeEventListener("touchstart", inspectTouch, true);
+    document.removeEventListener("touchmove", inspectTouch, true);
+    document.removeEventListener("touchend", inspectTouch, true);
     try {{ document.documentElement.removeAttribute("data-bifrost-devtools-inspecting"); }} catch (_) {{}}
   }};
   const inspectKeyDown = function(event) {{
@@ -1026,6 +1448,9 @@ fn devtools_bridge_script(page_id: &str, token: &str) -> String {
     document.addEventListener("mouseover", inspectMouseMove, true);
     document.addEventListener("click", inspectClick, true);
     document.addEventListener("keydown", inspectKeyDown, true);
+    document.addEventListener("touchstart", inspectTouch, {{capture: true, passive: false}});
+    document.addEventListener("touchmove", inspectTouch, {{capture: true, passive: false}});
+    document.addEventListener("touchend", inspectTouch, {{capture: true, passive: false}});
   }};
   const handleOverlayCommand = function(command) {{
     if (!command) return;
@@ -1043,8 +1468,14 @@ fn devtools_bridge_script(page_id: &str, token: &str) -> String {
       if (typeof value === "string") return value;
       if (value === undefined) return "undefined";
       if (typeof value === "function") return String(value);
+      if (value instanceof Error) {{
+        return value.stack || (value.name + ": " + value.message);
+      }}
       const seen = new WeakSet();
       return JSON.stringify(value, function(_, item) {{
+        if (item instanceof Error) {{
+          return {{name: item.name, message: item.message, stack: item.stack || null}};
+        }}
         if (typeof item === "bigint") return String(item) + "n";
         if (typeof item === "function") return String(item);
         if (typeof item === "object" && item !== null) {{
@@ -1114,7 +1545,9 @@ fn devtools_bridge_script(page_id: &str, token: &str) -> String {
     try {{
       const names = Array.isArray(value)
         ? value.map(function(_, index) {{ return String(index); }})
-        : Object.keys(value);
+        : (value instanceof Error
+            ? ["name", "message", "stack", "cause"].filter(function(k) {{ return value[k] !== undefined; }}).concat(Object.keys(value))
+            : Object.keys(value));
       result.properties = names.slice(0, 80).map(function(name) {{
         let child;
         try {{ child = value[name]; }} catch (error) {{ child = String(error); }}
@@ -1137,20 +1570,73 @@ fn devtools_bridge_script(page_id: &str, token: &str) -> String {
       return consolePreview(value);
     }}).join(" ");
   }};
+  const pushConsoleEntry = function(level, text, args, raw, source, stack) {{
+    try {{
+      const msgId = ++consoleMsgSeq;
+      const atMs = Date.now();
+      const message = {{
+        msg_id: msgId,
+        level: level,
+        text: text,
+        at_ms: atMs,
+        args: args || [],
+        raw: raw || text,
+        source: source || "console_api",
+        stack: stack || null
+      }};
+      consoleBuffer.push(message);
+      if (consoleBuffer.length > 500) consoleBuffer = consoleBuffer.slice(-500);
+      post("/console", message);
+    }} catch (_) {{}}
+  }};
   ["log", "info", "warn", "error", "debug"].forEach(function(level) {{
     const original = console[level];
+    if (typeof original !== "function") return;
     console[level] = function() {{
       try {{
         const serializedArgs = serializeConsoleArgs(arguments);
         const raw = serializedArgs.map(function(arg) {{ return arg.raw || arg.preview || ""; }}).join(" ");
-        const message = {{level: level, text: stringifyArgs(arguments), at_ms: Date.now(), args: serializedArgs, raw: raw}};
-        consoleBuffer.push(message);
-        if (consoleBuffer.length > 500) consoleBuffer = consoleBuffer.slice(-500);
-        post("/console", {{level: level, text: message.text, at_ms: message.at_ms, args: message.args, raw: message.raw}});
+        let errStack = null;
+        for (let i = 0; i < arguments.length; i++) {{
+          if (arguments[i] instanceof Error && arguments[i].stack) {{
+            errStack = String(arguments[i].stack);
+            break;
+          }}
+        }}
+        pushConsoleEntry(level, stringifyArgs(arguments), serializedArgs, raw, "console_api", errStack);
       }} catch (_) {{}}
       return original.apply(console, arguments);
     }};
   }});
+  window.addEventListener("error", function(event) {{
+    try {{
+      if (event && event.target && event.target !== window && event.target.nodeType === 1) {{
+        const el = event.target;
+        const srcUrl = el.src || el.href || "";
+        if (srcUrl && srcUrl.indexOf("/_bifrost/api/devtools/bridge/") === -1) {{
+          const tag = String(el.tagName || "element").toLowerCase();
+          pushConsoleEntry("error", "Failed to load <" + tag + "> resource: " + srcUrl, [], srcUrl, "resource_error", null);
+        }}
+        return;
+      }}
+      const err = event && event.error;
+      const msg = (err && (err.name + ": " + err.message)) || (event && event.message) || "Uncaught error";
+      const loc = event && event.filename ? (" (" + event.filename + ":" + (event.lineno || 0) + ":" + (event.colno || 0) + ")") : "";
+      const stack = (err && err.stack) ? String(err.stack) : (msg + loc);
+      const serialized = err ? [serializeConsoleArg(err, 0, new WeakSet())] : [];
+      pushConsoleEntry("error", msg + loc, serialized, stack, "exception", stack);
+    }} catch (_) {{}}
+  }}, true);
+  window.addEventListener("unhandledrejection", function(event) {{
+    try {{
+      const reason = event && event.reason;
+      const isErr = reason instanceof Error;
+      const msg = isErr ? (reason.name + ": " + reason.message) : ("Unhandled Promise rejection: " + consolePreview(reason));
+      const stack = isErr && reason.stack ? String(reason.stack) : msg;
+      const serialized = [serializeConsoleArg(reason, 0, new WeakSet())];
+      pushConsoleEntry("error", msg, serialized, stack, "unhandledrejection", stack);
+    }} catch (_) {{}}
+  }}, false);
   const recordNetwork = function(event) {{
     const normalized = rememberNetwork(event);
     if (!normalized) return;
@@ -1210,14 +1696,41 @@ fn devtools_bridge_script(page_id: &str, token: &str) -> String {
       return value;
     }}
   }};
+  const shouldMarkElementAttr = function(el, attrLower) {{
+    try {{
+      if (!el || !el.tagName) return false;
+      const tag = String(el.tagName).toUpperCase();
+      if (tag === "SCRIPT") {{
+        const t = String(el.type || (el.getAttribute && el.getAttribute("type")) || "").toLowerCase();
+        if (t === "module" || t === "importmap") return false;
+        return attrLower === "src";
+      }}
+      if (tag === "LINK") {{
+        const rel = String(el.rel || (el.getAttribute && el.getAttribute("rel")) || "").toLowerCase();
+        if (rel.indexOf("modulepreload") !== -1) return false;
+        if (rel && !/(stylesheet|preload|prefetch|icon|shortcut)/.test(rel)) return false;
+        return attrLower === "href" || attrLower === "imagesrcset";
+      }}
+      if (tag === "IMG") return attrLower === "src" || attrLower === "srcset";
+      if (tag === "SOURCE") return attrLower === "src" || attrLower === "srcset";
+      if (tag === "IFRAME" || tag === "AUDIO" || tag === "TRACK" || tag === "EMBED") return attrLower === "src";
+      if (tag === "VIDEO") return attrLower === "src" || attrLower === "poster";
+      if (tag === "OBJECT") return attrLower === "data";
+      return false;
+    }} catch (_) {{
+      return false;
+    }}
+  }};
   try {{
     const originalSetAttribute = Element.prototype.setAttribute;
     Element.prototype.setAttribute = function(name, value) {{
       const lower = String(name || "").toLowerCase();
-      if (lower === "src" || lower === "href" || lower === "poster" || lower === "data") {{
-        value = markResourceUrl(value);
-      }} else if (lower === "srcset" || lower === "imagesrcset") {{
-        value = markSrcsetValue(value);
+      if (shouldMarkElementAttr(this, lower)) {{
+        if (lower === "srcset" || lower === "imagesrcset") {{
+          value = markSrcsetValue(value);
+        }} else {{
+          value = markResourceUrl(value);
+        }}
       }}
       return originalSetAttribute.call(this, name, value);
     }};
@@ -1232,6 +1745,9 @@ fn devtools_bridge_script(page_id: &str, token: &str) -> String {
         enumerable: descriptor.enumerable,
         get: descriptor.get,
         set: function(value) {{
+          if (!shouldMarkElementAttr(this, prop)) {{
+            return descriptor.set.call(this, value);
+          }}
           return descriptor.set.call(this, multi ? markSrcsetValue(value) : markResourceUrl(value));
         }}
       }});
@@ -1465,8 +1981,20 @@ fn devtools_bridge_script(page_id: &str, token: &str) -> String {
           styles[prop] = computed.getPropertyValue(prop);
         }}
         const rect = target.getBoundingClientRect();
+        const cx = Math.round(rect.left + rect.width / 2);
+        const cy = Math.round(rect.top + rect.height / 2);
+        let occludedBy = null;
+        try {{
+          if (rect.width > 0 && rect.height > 0 && typeof document.elementsFromPoint === "function") {{
+            const stack = document.elementsFromPoint(cx, cy).filter(function(el) {{ return !isBridgeInternalNode(el); }});
+            if (stack.length > 0 && stack[0] !== target && !target.contains(stack[0])) {{
+              occludedBy = nodeSelectorLabel(stack[0]);
+            }}
+          }}
+        }} catch (_) {{}}
         post("/eval-result", {{eval_id: command.eval_id, result: {{
           node_id: nodeIdMap.get(target) || null,
+          dom_version: domVersion,
           tag: (target.localName || target.nodeName || "").toLowerCase(),
           rect: {{
             x: Math.round(rect.left),
@@ -1474,6 +2002,18 @@ fn devtools_bridge_script(page_id: &str, token: &str) -> String {
             width: Math.round(rect.width),
             height: Math.round(rect.height)
           }},
+          box_model: {{
+            margin: cssBoxValues(computed, "margin"),
+            border: (computed.borderTopWidth || "0px") + " " + (computed.borderRightWidth || "0px") + " " + (computed.borderBottomWidth || "0px") + " " + (computed.borderLeftWidth || "0px"),
+            padding: cssBoxValues(computed, "padding"),
+            client_width: target.clientWidth || 0,
+            client_height: target.clientHeight || 0,
+            scroll_width: target.scrollWidth || 0,
+            scroll_height: target.scrollHeight || 0,
+            overflow_x: (target.scrollWidth || 0) > (target.clientWidth || 0),
+            overflow_y: (target.scrollHeight || 0) > (target.clientHeight || 0)
+          }},
+          occluded_by: occludedBy,
           styles: styles
         }}}});
         return;
@@ -1489,12 +2029,19 @@ fn devtools_bridge_script(page_id: &str, token: &str) -> String {
   }};
   const connectBridgeSocket = function() {{
     try {{
-      if (!window.WebSocket || bridgeSocketReconnectTimer || bridgeSocketReady || (bridgeSocket && bridgeSocket.readyState === 0)) return;
-      const protocol = location.protocol === "https:" ? "wss:" : "ws:";
-      bridgeSocket = new WebSocket(protocol + "//" + bridgeHost + endpoint + "/ws");
+      if (!window.WebSocket) {{
+        startHttpPollFallback();
+        return;
+      }}
+      if (bridgeSocketReconnectTimer || bridgeSocketReady || (bridgeSocket && bridgeSocket.readyState === 0)) return;
+      const wsUrl = bridgeWsUrls[bridgeWsFailCount % bridgeWsUrls.length];
+      bridgeSocket = new WebSocket(wsUrl);
       bridgeSocket.onopen = function() {{
         bridgeSocketReady = true;
+        bridgeWsFailCount = 0;
+        bridgeTransport = "websocket";
         bridgeState = "connected";
+        stopHttpPollFallback();
         if (bridgeOutbox.length === 0 && lastHelloArgs) hello(lastHelloArgs.scope, lastHelloArgs.networkEvents);
         scheduleBridgeFlush(1);
       }};
@@ -1512,47 +2059,61 @@ fn devtools_bridge_script(page_id: &str, token: &str) -> String {
         }} catch (_) {{}}
       }};
       bridgeSocket.onclose = function() {{
+        const wasReady = bridgeSocketReady;
         bridgeSocketReady = false;
         bridgeSocket = null;
-        bridgeState = "connecting";
+        if (!wasReady) bridgeWsFailCount += 1;
         const retry = Object.keys(bridgeInflight).map(function(key) {{ return bridgeInflight[key]; }});
         bridgeInflight = Object.create(null);
         if (retry.length) bridgeOutbox = retry.concat(bridgeOutbox).slice(-1000);
+        if (bridgeWsFailCount >= Math.max(2, bridgeWsUrls.length)) {{
+          startHttpPollFallback();
+          return;
+        }}
+        bridgeState = "connecting";
+        const retryDelay = bridgeWsFailCount < bridgeWsUrls.length ? 150 : 1200;
         bridgeSocketReconnectTimer = window.setTimeout(function() {{
           bridgeSocketReconnectTimer = 0;
           connectBridgeSocket();
-        }}, 2000);
+        }}, retryDelay);
       }};
       bridgeSocket.onerror = function() {{
         try {{ bridgeSocket.close(); }} catch (_) {{}}
       }};
     }} catch (_) {{
+      bridgeWsFailCount += 1;
+      if (bridgeWsFailCount >= Math.max(2, bridgeWsUrls.length)) {{
+        startHttpPollFallback();
+        return;
+      }}
       bridgeSocketReconnectTimer = window.setTimeout(function() {{
         bridgeSocketReconnectTimer = 0;
         connectBridgeSocket();
-      }}, 2000);
+      }}, 150);
     }}
   }};
   const originalFetch = window.fetch;
   if (originalFetch) {{
-	    window.fetch = function(input, init) {{
-	      const url = typeof input === "string" ? input : (input && input.url) || "";
-	      const method = (init && init.method) || (input && input.method) || "GET";
-	      let clientReqId = null;
-	      let nextInput = input;
-	      let nextInit = init;
-	      let requestHeaders = [];
-	      try {{
-	        if (typeof Request !== "undefined" && input instanceof Request) {{
-	          requestHeaders = headerPairsFromHeaders(init && init.headers ? init.headers : input.headers);
-	        }} else {{
-	          requestHeaders = headerPairsFromHeaders(init && init.headers ? init.headers : undefined);
-	        }}
-	        if (canAttachClientReqHeader(url)) {{
-	          clientReqId = nextClientReqId();
-	          if (typeof Request !== "undefined" && input instanceof Request) {{
-	            const headers = new Headers(init && init.headers ? init.headers : input.headers);
-	            headers.set(clientReqHeader, clientReqId);
+    window.fetch = function(input, init) {{
+      const startedAt = Date.now();
+      const url = typeof input === "string" ? input : (input && input.url) || "";
+      const method = (init && init.method) || (input && input.method) || "GET";
+      const localReqId = nextClientReqId();
+      let clientReqId = null;
+      let nextInput = input;
+      let nextInit = init;
+      let requestHeaders = [];
+      try {{
+        if (typeof Request !== "undefined" && input instanceof Request) {{
+          requestHeaders = headerPairsFromHeaders(init && init.headers ? init.headers : input.headers);
+        }} else {{
+          requestHeaders = headerPairsFromHeaders(init && init.headers ? init.headers : undefined);
+        }}
+        if (canAttachClientReqHeader(url)) {{
+          clientReqId = localReqId;
+          if (typeof Request !== "undefined" && input instanceof Request) {{
+            const headers = new Headers(init && init.headers ? init.headers : input.headers);
+            headers.set(clientReqHeader, clientReqId);
             nextInput = new Request(input, Object.assign({{}}, init || {{}}, {{headers: headers}}));
             nextInit = undefined;
           }} else {{
@@ -1564,57 +2125,149 @@ fn devtools_bridge_script(page_id: &str, token: &str) -> String {
       }} catch (_) {{
         clientReqId = null;
         nextInput = input;
-	        nextInit = init;
-	      }}
-	      return originalFetch.call(this, nextInput, nextInit).then(function(response) {{
-	        try {{ recordNetwork({{url: response.url || url, method: method, status: response.status, type: "Fetch", client_req_id: clientReqId, query_params: queryPairs(response.url || url), request_headers: requestHeaders, response_headers: headerPairsFromHeaders(response.headers), from_cache: response.status === 304}}); }} catch (_) {{}}
-	        return response;
-	      }});
-	    }};
-	  }}
-  const OriginalXHR = window.XMLHttpRequest;
-  if (OriginalXHR) {{
-    window.XMLHttpRequest = function() {{
-      const xhr = new OriginalXHR();
-	      let url = "";
-	      let method = "GET";
-	      let clientReqId = null;
-	      const requestHeaders = [];
-	      const open = xhr.open;
-	      xhr.open = function(m, u) {{
-	        method = m || "GET";
-	        url = u || "";
-	        return open.apply(xhr, arguments);
-	      }};
-	      const setRequestHeader = xhr.setRequestHeader;
-	      xhr.setRequestHeader = function(name, value) {{
-	        try {{ requestHeaders.push([String(name), String(value)]); }} catch (_) {{}}
-	        return setRequestHeader.apply(xhr, arguments);
-	      }};
-	      const send = xhr.send;
-	      xhr.send = function() {{
-	        try {{
-	          if (canAttachClientReqHeader(url)) {{
-	            clientReqId = nextClientReqId();
-            xhr.setRequestHeader(clientReqHeader, clientReqId);
+        nextInit = init;
+      }}
+      return originalFetch.call(this, nextInput, nextInit).then(function(response) {{
+        try {{
+          const cl = response.headers && response.headers.get ? Number(response.headers.get("content-length")) : NaN;
+          recordNetwork({{
+            url: response.url || url,
+            method: method,
+            status: response.status,
+            type: "Fetch",
+            at_ms: startedAt,
+            duration_ms: Math.max(0, Date.now() - startedAt),
+            size_bytes: Number.isFinite(cl) && cl >= 0 ? cl : null,
+            client_req_id: clientReqId,
+            local_req_id: localReqId,
+            query_params: queryPairs(response.url || url),
+            request_headers: requestHeaders,
+            response_headers: headerPairsFromHeaders(response.headers),
+            from_cache: response.status === 304
+          }});
+        }} catch (_) {{}}
+        return response;
+      }}, function(err) {{
+        try {{
+          recordNetwork({{
+            url: url,
+            method: method,
+            status: 0,
+            type: "Fetch",
+            at_ms: startedAt,
+            duration_ms: Math.max(0, Date.now() - startedAt),
+            client_req_id: clientReqId,
+            local_req_id: localReqId,
+            query_params: queryPairs(url),
+            request_headers: requestHeaders,
+            response_headers: [],
+            error_text: String(err && err.message || err || "Network error")
+          }});
+        }} catch (_) {{}}
+        throw err;
+      }});
+    }};
+  }}
+  if (window.XMLHttpRequest && window.XMLHttpRequest.prototype) {{
+    const xhrProto = window.XMLHttpRequest.prototype;
+    const origOpen = xhrProto.open;
+    const origSetHeader = xhrProto.setRequestHeader;
+    const origSend = xhrProto.send;
+    const xhrStateMap = new WeakMap();
+    xhrProto.open = function(m, u) {{
+      xhrStateMap.set(this, {{
+        method: m || "GET",
+        url: u || "",
+        requestHeaders: [],
+        clientReqId: null,
+        localReqId: nextClientReqId(),
+        startedAt: Date.now()
+      }});
+      return origOpen.apply(this, arguments);
+    }};
+    xhrProto.setRequestHeader = function(name, value) {{
+      const st = xhrStateMap.get(this);
+      if (st) {{
+        try {{ st.requestHeaders.push([String(name), String(value)]); }} catch (_) {{}}
+      }}
+      return origSetHeader.apply(this, arguments);
+    }};
+    xhrProto.send = function() {{
+      const xhr = this;
+      const st = xhrStateMap.get(xhr);
+      if (st) {{
+        st.startedAt = Date.now();
+        try {{
+          if (canAttachClientReqHeader(st.url)) {{
+            st.clientReqId = st.localReqId;
+            origSetHeader.call(xhr, clientReqHeader, st.clientReqId);
           }}
         }} catch (_) {{
-          clientReqId = null;
+          st.clientReqId = null;
         }}
-	        return send.apply(xhr, arguments);
-	      }};
-	      xhr.addEventListener("loadend", function() {{
-	        try {{ recordNetwork({{url: xhr.responseURL || url, method: method, status: xhr.status, type: "XHR", client_req_id: clientReqId, query_params: queryPairs(xhr.responseURL || url), request_headers: requestHeaders, response_headers: xhrResponseHeaders(xhr), from_cache: xhr.status === 304}}); }} catch (_) {{}}
-	      }});
-      return xhr;
+        if (!xhr.__bifrost_devtools_hooked__) {{
+          xhr.__bifrost_devtools_hooked__ = true;
+          xhr.addEventListener("loadend", function() {{
+            const cur = xhrStateMap.get(xhr);
+            if (!cur) return;
+            try {{
+              const respUrl = xhr.responseURL || cur.url;
+              const respHeaders = xhrResponseHeaders(xhr);
+              const cl = Number(xhr.getResponseHeader && xhr.getResponseHeader("content-length"));
+              recordNetwork({{
+                url: respUrl,
+                method: cur.method,
+                status: xhr.status,
+                type: "XHR",
+                at_ms: cur.startedAt,
+                duration_ms: Math.max(0, Date.now() - cur.startedAt),
+                size_bytes: Number.isFinite(cl) && cl >= 0 ? cl : null,
+                client_req_id: cur.clientReqId,
+                local_req_id: cur.localReqId,
+                query_params: queryPairs(respUrl),
+                request_headers: cur.requestHeaders.slice(),
+                response_headers: respHeaders,
+                from_cache: xhr.status === 304,
+                error_text: xhr.status === 0 ? "XHR network/abort error" : null
+              }});
+            }} catch (_) {{}}
+          }});
+        }}
+      }}
+      return origSend.apply(this, arguments);
     }};
   }}
   try {{
+    const notifyRouteChange = function() {{
+      window.setTimeout(function() {{ hello("meta", []); }}, 50);
+    }};
+    if (window.history) {{
+      ["pushState", "replaceState"].forEach(function(fnName) {{
+        const orig = window.history[fnName];
+        if (typeof orig !== "function") return;
+        window.history[fnName] = function() {{
+          const res = orig.apply(this, arguments);
+          notifyRouteChange();
+          return res;
+        }};
+      }});
+    }}
+    window.addEventListener("popstate", notifyRouteChange, false);
+    window.addEventListener("hashchange", notifyRouteChange, false);
+  }} catch (_) {{}}
+  try {{
+    const isExternalMutation = function(mutation) {{
+      if (!mutation || isBridgeInternalNode(mutation.target)) return false;
+      if (mutation.type === "childList") return isExternalStructuralMutation(mutation);
+      return mutation.type === "attributes" || mutation.type === "characterData";
+    }};
     const observer = new MutationObserver(function(mutations) {{
-      if (mutations.some(isExternalStructuralMutation)) scheduleDomRefresh(250);
+      if (mutations.some(isExternalMutation)) scheduleDomRefresh(350);
     }});
     observer.observe(document.documentElement || document, {{
       childList: true,
+      attributes: true,
+      characterData: true,
       subtree: true
     }});
   }} catch (_) {{}}
@@ -1636,13 +2289,14 @@ fn devtools_bridge_script(page_id: &str, token: &str) -> String {
     )
 }
 
-pub(super) fn maybe_inject_devtools_bridge_html(
+pub(super) fn maybe_inject_devtools_bridge_html_with_nonce(
     body: Bytes,
     content_type: &str,
     rules: &ResolvedRules,
     state: Option<&AdminState>,
     record_url: &str,
     traffic_id: &str,
+    csp_nonce: Option<&str>,
 ) -> Bytes {
     if !content_type.to_ascii_lowercase().starts_with("text/html")
         || !devtools_bridge_requested(rules)
@@ -1664,10 +2318,30 @@ pub(super) fn maybe_inject_devtools_bridge_html(
         matched_rule: devtools_matched_rule(rules),
     };
     let (page_id, token) = state.devtools_broker.register_page_candidate(input);
-    let script = devtools_bridge_script(&page_id, &token);
+    let script = devtools_bridge_script(&page_id, &token, csp_nonce);
     let html = String::from_utf8_lossy(&body);
     let html = mark_devtools_static_resource_urls(&html, &page_id, &origin_from_url(record_url));
     Bytes::from(insert_devtools_bridge_script(&html, &script))
+}
+
+#[allow(dead_code)]
+pub(super) fn maybe_inject_devtools_bridge_html(
+    body: Bytes,
+    content_type: &str,
+    rules: &ResolvedRules,
+    state: Option<&AdminState>,
+    record_url: &str,
+    traffic_id: &str,
+) -> Bytes {
+    maybe_inject_devtools_bridge_html_with_nonce(
+        body,
+        content_type,
+        rules,
+        state,
+        record_url,
+        traffic_id,
+        None,
+    )
 }
 
 #[cfg(test)]
@@ -1833,10 +2507,13 @@ mod tests {
             "https://example.test:8443"
         );
         assert_eq!(origin_from_url("invalid"), "");
-        assert!(
-            insert_devtools_bridge_script("<head></head>", "<script>x</script>")
-                .starts_with("<script>")
+        assert_eq!(
+            insert_devtools_bridge_script("<head></head>", "<script>x</script>"),
+            "<head><script>x</script></head>"
         );
+        let turkish = "<!-- İİİ --><HEAD lang=\"tr\"></HEAD>";
+        let injected_tr = insert_devtools_bridge_script(turkish, "<script>x</script>");
+        assert!(injected_tr.contains("<HEAD lang=\"tr\"><script>x</script></HEAD>"));
         assert!(
             insert_devtools_bridge_script("<html><body>x</body></html>", "<script>x</script>")
                 .contains("<html><script>")
@@ -1911,5 +2588,122 @@ mod tests {
             "traffic-3",
         );
         assert_eq!(no_state, Bytes::from_static(b"<html></html>"));
+    }
+
+    #[test]
+    fn test_static_marking_skips_es_modules_canonical_links_comments_and_inline_scripts() {
+        let html = r#"<html><head>
+<!-- <img src="/comment.png"> -->
+<link rel="canonical" href="https://example.test/page">
+<link rel="stylesheet" href="/app.css">
+<script type="module" src="/entry.mjs"></script>
+<script>const s = '<img src="/inside-script.png">';</script>
+<img srcset="/cdn/w_400,f_auto/pic.png 1x, /cdn/w_800,f_auto/pic.png 2x">
+</head></html>"#;
+        let marked = mark_devtools_static_resource_urls(html, "pg_safe", "https://example.test");
+        assert!(marked.contains(r#"<!-- <img src="/comment.png"> -->"#));
+        assert!(marked.contains(r#"<link rel="canonical" href="https://example.test/page">"#));
+        assert!(marked.contains(r#"/app.css?__bifrost_client_req_id=pg_safe-tag-"#));
+        assert!(marked.contains(r#"<script type="module" src="/entry.mjs"></script>"#));
+        assert!(marked.contains(r#"const s = '<img src="/inside-script.png">';"#));
+        assert!(marked.contains("/cdn/w_400,f_auto/pic.png?__bifrost_client_req_id="));
+        assert!(marked.contains("/cdn/w_800,f_auto/pic.png?__bifrost_client_req_id="));
+    }
+
+    #[test]
+    fn test_strip_query_preserves_untouched_encoding_and_bare_flags() {
+        let mut uri: Uri = "/api/s3?flag&name=hello%20world&__bifrost_client_req_id=pg-1&sig=a%2Bb"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            take_devtools_client_req_id_from_uri(&mut uri),
+            Some("pg-1".to_string())
+        );
+        assert_eq!(uri.to_string(), "/api/s3?flag&name=hello%20world&sig=a%2Bb");
+    }
+
+    #[test]
+    fn test_sec_fetch_dest_guard_skips_fetch_html_fragments() {
+        let rules = ResolvedRules {
+            rules: vec![matched_rule("")],
+            ..Default::default()
+        };
+        assert!(devtools_bridge_applicable_for_request(
+            &rules,
+            &[("sec-fetch-dest".to_string(), "document".to_string())]
+        ));
+        assert!(devtools_bridge_applicable_for_request(&rules, &[]));
+        assert!(!devtools_bridge_applicable_for_request(
+            &rules,
+            &[("sec-fetch-dest".to_string(), "empty".to_string())]
+        ));
+        assert!(!devtools_bridge_applicable_for_request(
+            &rules,
+            &[("X-Requested-With".to_string(), "XMLHttpRequest".to_string())]
+        ));
+    }
+
+    #[test]
+    fn test_csp_relaxation_reuses_nonce_and_respects_read_mode() {
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert(
+            "content-security-policy",
+            HeaderValue::from_static(
+                "default-src 'self'; script-src 'nonce-abc123'; connect-src 'self'",
+            ),
+        );
+        let control_rules = ResolvedRules {
+            rules: vec![matched_rule("")],
+            ..Default::default()
+        };
+        let nonce = relax_csp_for_devtools(&mut headers, &control_rules);
+        assert_eq!(nonce.as_deref(), Some("abc123"));
+        let csp = headers
+            .get("content-security-policy")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(csp.contains("'unsafe-eval'"));
+        assert!(csp.contains("wss:"));
+        assert!(
+            !csp.contains("'unsafe-inline'"),
+            "nonce present should avoid unsafe-inline"
+        );
+
+        let mut ro_headers = hyper::HeaderMap::new();
+        ro_headers.insert(
+            "content-security-policy",
+            HeaderValue::from_static("script-src 'self'"),
+        );
+        let read_rules = ResolvedRules {
+            rules: vec![matched_rule("mode=read")],
+            ..Default::default()
+        };
+        let ro_nonce = relax_csp_for_devtools(&mut ro_headers, &read_rules);
+        assert!(ro_nonce.is_none());
+        let ro_csp = ro_headers
+            .get("content-security-policy")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(ro_csp.contains("'unsafe-inline'"));
+        assert!(
+            !ro_csp.contains("'unsafe-eval'"),
+            "read mode must not add unsafe-eval"
+        );
+    }
+
+    #[test]
+    fn test_bridge_script_contains_mobile_same_origin_http_fallback_and_safety_hooks() {
+        let script = devtools_bridge_script("pg_mob", "tok_mob", Some("n123"));
+        assert!(script.contains(r#"nonce="n123""#));
+        assert!(script.contains("location.host"));
+        assert!(script.contains("startHttpPollFallback"));
+        assert!(script.contains("pageshow"));
+        assert!(script.contains("touchstart"));
+        assert!(script.contains("unhandledrejection"));
+        assert!(script.contains("shouldMarkElementAttr"));
+        assert!(script.contains("XMLHttpRequest.prototype"));
+        assert!(script.contains("occluded_by"));
     }
 }

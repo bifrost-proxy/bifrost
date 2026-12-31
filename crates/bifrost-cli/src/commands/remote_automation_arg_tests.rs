@@ -897,3 +897,96 @@ fn browser_launch_cli_defaults_to_default_profile_and_supports_isolated_opt_in()
     assert_eq!(op_alias, "launch");
     assert_eq!(args_alias["isolated_profile"], true);
 }
+
+#[test]
+fn browser_devtools_subcommands_build_expected_payloads() {
+    let parse_argv = |argv: &[&str]| {
+        let mut full = vec!["browser"];
+        full.extend_from_slice(argv);
+        let parsed = TestBrowserCli::try_parse_from(full).expect("parse browser cli");
+        build_browser_remote_args(&parsed.args.action, parsed.args.endpoint.as_deref())
+            .expect("build browser args")
+    };
+
+    let (op, args) = parse_argv(&[
+        "network",
+        "--failed-only",
+        "--status",
+        "5xx",
+        "--url-pattern",
+        "/api/",
+        "--resource-type",
+        "fetch",
+        "--method",
+        "POST",
+        "--limit",
+        "20",
+        "--cursor",
+        "5",
+    ]);
+    assert_eq!(op, "network");
+    assert_eq!(args["failed_only"], true);
+    assert_eq!(args["status"], "5xx");
+    assert_eq!(args["url_pattern"], "/api/");
+    assert_eq!(args["limit"], 20);
+    assert_eq!(args["cursor"], 5);
+
+    let (op, args) = parse_argv(&["network-detail", "req-9", "--max-bytes", "4096"]);
+    assert_eq!(op, "network_detail");
+    assert_eq!(args["request_id"], "req-9");
+    assert_eq!(args["include_body"], true);
+    assert_eq!(args["max_bytes"], 4096);
+
+    let (op, args) = parse_argv(&[
+        "inspect-style",
+        "--selector",
+        "#hero",
+        "--properties",
+        "display,color",
+        "--snapshot-id",
+        "snap-1",
+    ]);
+    assert_eq!(op, "inspect_style");
+    assert_eq!(args["selector"], "#hero");
+    assert_eq!(args["snapshot_id"], "snap-1");
+    assert_eq!(args["properties"], serde_json::json!(["display", "color"]));
+
+    let (op, args) = parse_argv(&["diagnose", "--limit", "5"]);
+    assert_eq!(op, "diagnose");
+    assert_eq!(args["limit"], 5);
+
+    let (op, args) = parse_argv(&["perf", "--top-n", "8"]);
+    assert_eq!(op, "perf");
+    assert_eq!(args["top_n"], 8);
+
+    let (op, args) = parse_argv(&[
+        "emulate",
+        "--network",
+        "slow_3g",
+        "--cpu-throttle",
+        "4",
+        "--media",
+        "print",
+        "--reduced-motion",
+        "reduce",
+    ]);
+    assert_eq!(op, "emulate");
+    assert_eq!(args["network"], "slow_3g");
+    assert_eq!(args["cpu_throttle"], 4.0);
+    assert_eq!(args["media"], "print");
+    assert_eq!(args["reduced_motion"], "reduce");
+
+    let (op, args) = parse_argv(&[
+        "console",
+        "--level",
+        "error",
+        "--query",
+        "TypeError",
+        "--limit",
+        "10",
+    ]);
+    assert_eq!(op, "console");
+    assert_eq!(args["level"], "error");
+    assert_eq!(args["query"], "TypeError");
+    assert_eq!(args["limit"], 10);
+}

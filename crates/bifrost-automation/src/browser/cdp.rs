@@ -104,6 +104,7 @@ pub struct CdpSession {
     pub(crate) configured_download_dir: Option<String>,
     pub(crate) download_dir_applied: Option<bool>,
     pub(crate) download_dir_warning: Option<String>,
+    pub(crate) active_emulation: Value,
 }
 
 impl CdpSession {
@@ -131,6 +132,7 @@ impl CdpSession {
             configured_download_dir: None,
             download_dir_applied: None,
             download_dir_warning: None,
+            active_emulation: json!({}),
         })
     }
 
@@ -155,6 +157,7 @@ impl CdpSession {
             configured_download_dir: None,
             download_dir_applied: None,
             download_dir_warning: None,
+            active_emulation: json!({}),
         }
     }
 
@@ -220,6 +223,21 @@ impl CdpSession {
 
     pub fn network_responses(&self) -> &VecDeque<NetworkResponseEvent> {
         &self.events.network_responses
+    }
+
+    pub fn network_requests(&self) -> &VecDeque<crate::browser::cdp_events::NetworkRequestRecord> {
+        &self.events.network_requests
+    }
+
+    pub fn clear_network_requests(&mut self) {
+        self.events.network_requests.clear();
+        self.events.network_responses.clear();
+        self.events.network_failed.clear();
+        self.events.network_finished.clear();
+    }
+
+    pub fn capture_window_json(&self) -> Value {
+        self.events.capture_window_json(self.event_stream_supported)
     }
 
     pub fn in_flight_request_count(&self) -> usize {

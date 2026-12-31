@@ -697,7 +697,72 @@ pub fn build_browser_remote_args(
         ),
         B::Console(a) => (
             "console".into(),
-            json!({ "level": a.level, "clear": a.clear, "tab_id": a.tab_id }),
+            json!({
+                "level": a.level,
+                "query": a.query,
+                "since_ms": a.since_ms,
+                "limit": a.limit,
+                "cursor": a.cursor,
+                "clear": a.clear,
+                "tab_id": a.tab_id,
+            }),
+        ),
+        B::Network(a) => (
+            "network".into(),
+            json!({
+                "failed_only": a.failed_only,
+                "status": a.status,
+                "url_pattern": a.url_pattern,
+                "resource_type": a.resource_type,
+                "method": a.method,
+                "limit": a.limit,
+                "cursor": a.cursor,
+                "clear": a.clear,
+                "tab_id": a.tab_id,
+            }),
+        ),
+        B::NetworkDetail(a) => (
+            "network_detail".into(),
+            json!({
+                "request_id": a.request_id,
+                "include_body": a.include_body,
+                "max_bytes": a.max_bytes,
+                "tab_id": a.tab_id,
+            }),
+        ),
+        B::InspectStyle(a) => {
+            let mut payload = json!({
+                "selector": a.selector,
+                "element_index": a.element_index,
+                "tab_id": a.tab_id,
+            });
+            if let Some(sid) = a.snapshot_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                payload["snapshot_id"] = json!(sid);
+            }
+            if !a.properties.is_empty() {
+                payload["properties"] = json!(a.properties);
+            }
+            ("inspect_style".into(), payload)
+        }
+        B::Diagnose(a) => (
+            "diagnose".into(),
+            json!({ "limit": a.limit, "tab_id": a.tab_id }),
+        ),
+        B::Perf(a) => (
+            "perf".into(),
+            json!({ "top_n": a.top_n, "tab_id": a.tab_id }),
+        ),
+        B::Emulate(a) => (
+            "emulate".into(),
+            json!({
+                "network": a.network,
+                "cpu_throttle": a.cpu_throttle,
+                "user_agent": a.user_agent,
+                "media": a.media,
+                "reduced_motion": a.reduced_motion,
+                "reset": a.reset,
+                "tab_id": a.tab_id,
+            }),
         ),
         B::PressKey {
             key,

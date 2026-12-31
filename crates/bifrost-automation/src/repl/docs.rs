@@ -73,15 +73,16 @@ fn browser_section(scope: AutomationScope) -> String {
         return out;
     }
     out.push_str(
-        "Observe: `status(opts?)`, `tabs(opts?)` -> `{endpoint,tabs:[{id,tab_id,title,url,claimed}]}` (array is `.tabs`), `state({tab_id,query,interactive_only,disable_diff,include_snapshot,include_screenshot})` -> `{tab_id,snapshot_id,ax_text,element_count,total_element_count,snapshot?:{elements}}`, `waitForElement({tab_id?,query?,selector?,timeout_ms?,interactive_only?})`, `screenshot({tab_id,full_page,max_width,region})` (`screenshot_id`), `console(opts?)`, `extractContent(opts?)`, `profiles()`, `history(opts?)`, `printPdf(opts?)`, `waitForResponse(opts?)`.\n",
+        "Observe: `status()`, `tabs()` -> `{endpoint,tabs:[...]}` (array is `.tabs`), `state({tab_id,query,interactive_only,disable_diff,include_snapshot,include_screenshot})` -> `{snapshot_id,ax_text,element_count,snapshot?:{elements}}`, `waitForElement`, `screenshot`, `console/network/networkDetail/inspectStyle/diagnose/perf`, `extractContent()`, `profiles()`, `history()`, `printPdf()`, `waitForResponse()`.\n",
     );
     if scope.allows_control() {
         out.push_str(
-            "Control: `launch({url?,isolated_profile?,profile_dir?,profile_directory?,proxy_port?}?)` (reuses already-open browser / default profile unless `isolated_profile:true`), `openTab(url,opts?)` (alias `newTab`) -> `{tab_id,id,url,claimed}`, `closeTab/activateTab(tabId)`, `navigate(url,opts?)`, `back/forward/reload(opts?)`, `click({element_index,snapshot_id?}|{selector}|{x,y,coordinate_space?:'viewport'|'document'|'image',screenshot_id?}|{target})`, `hover(opts)`, `drag({from,to}|{from_selector,from_x,from_y,to_selector,to_x,to_y},coordinate_space?,steps?,duration_ms?)`, `typeText(text,{dispatch_key_events?})`, `setValue(opts)`, `selectText(opts)`, `selectOption({element_index|selector,value|label|index|values|labels|indices/*single or array*/,additive?})`, `uploadFile(opts)`, `pressKey(key,opts?)`, `scroll(opts)`, `handleDialog({accept?,prompt_text?,tab_id?})`, `waitFor(opts)`, `downloads(opts?)`, `cookies({action:\"get\"|\"set\"|\"clear\",url?,name?,value?,domain?,all?})`, `storage({storage_type|kind:\"local\"|\"session\",action,key?,value?})`, `setViewport(opts)`, `claimTab/releaseTab(tabId)`, `finalizeTabs()`, `eval(expr,opts?)`, `cdp(method,params?,opts?)`, `batch(steps,opts?)`, `call(op,args)`.\n",
+            "Control: `launch({url?,isolated_profile?,profile_dir?,profile_directory?,proxy_port?}?)` (reuses already-open browser / default profile unless `isolated_profile:true`), `openTab(url,opts?)` (alias `newTab`) -> `{tab_id,id,url,claimed}`, `closeTab/activateTab(tabId)`, `navigate(url,opts?)`, `back/forward/reload(opts?)`, `click({element_index,snapshot_id?}|{selector}|{x,y,coordinate_space?:'viewport'|'document'|'image',screenshot_id?}|{target})`, `hover(opts)`, `drag({from,to}|{from_selector,from_x,from_y,to_selector,to_x,to_y},coordinate_space?,steps?,duration_ms?)`, `typeText(text,{dispatch_key_events?})`, `setValue(opts)`, `selectText(opts)`, `selectOption({element_index|selector,value|label|index|values|labels|indices/*single or array*/,additive?})`, `uploadFile(opts)`, `pressKey(key,opts?)`, `scroll(opts)`, `handleDialog({accept?,prompt_text?,tab_id?})`, `waitFor(opts)`, `downloads(opts?)`, `cookies({action:\"get\"|\"set\"|\"clear\",url?,name?,value?,domain?,all?})`, `storage({storage_type|kind:\"local\"|\"session\",action,key?,value?})`, `setViewport(opts)`, `emulate(opts)`, `claimTab/releaseTab(tabId)`, `finalizeTabs()`, `eval(expr,opts?)`, `cdp(method,params?,opts?)`, `batch(steps,opts?)`, `call(op,args)`.\n",
         );
     } else {
         out.push_str("Control methods require `browser_use=control`.\n");
     }
+    out.push_str("Proxy: `devtools.*` (pages/diagnose/console/network/domQuery/inspectStyle/eval), `traffic.*` (list/get/matchCandidates).\n");
     out.push_str("Recovery: `status()` auto-enables `codex_compat` / returns `recommended_actions`. Codex ~10s per-CDP-command timeout; `browser.async.*` concurrent.\n");
     out
 }
@@ -451,6 +452,12 @@ pub(crate) const BOOTSTRAP_JS: &str = r#"
       waitFor: function (opts) { return invoke('wait_for', opts || {}); },
       waitForResponse: function (opts) { return invoke('wait_for_response', opts || {}); },
       console: function (opts) { return invoke('console', opts || {}); },
+      network: function (opts) { return invoke('network', opts || {}); },
+      networkDetail: function (requestId, opts) { return invoke('network_detail', strOrObj(requestId, 'request_id', opts)); },
+      inspectStyle: function (opts) { return invoke('inspect_style', strOrObj(opts, 'selector')); },
+      diagnose: function (opts) { return invoke('diagnose', opts || {}); },
+      perf: function (opts) { return invoke('perf', opts || {}); },
+      emulate: function (opts) { return invoke('emulate', opts || {}); },
       extractContent: function (opts) { return invoke('extract_content', opts || {}); },
       downloads: function (opts) { return invoke('downloads', opts || {}); },
       cookies: function (opts) { return invoke('cookies', opts || {}); },
@@ -484,5 +491,45 @@ pub(crate) const BOOTSTRAP_JS: &str = r#"
 
   globalThis.browser = buildBrowserApi(browserCall, false);
   globalThis.browser.async = buildBrowserApi(browserCallAsync, true);
+
+  function proxyCall(surface, op, args) {
+    return unwrapHost(__bifrost_proxy_api(String(surface), String(op), JSON.stringify(args || {})));
+  }
+
+  function proxyCallAsync(surface, op, args) {
+    return __bifrost_proxy_api_async(String(surface), String(op), JSON.stringify(args || {})).then(unwrapHostAsync);
+  }
+
+  function buildDevtoolsApi(invoke) {
+    return {
+      status: function (opts) { return invoke('devtools', 'status', opts || {}); },
+      pages: function (opts) { return invoke('devtools', 'pages', opts || {}); },
+      page: function (pageId, opts) { return invoke('devtools', 'page', strOrObj(pageId, 'page_id', opts)); },
+      snapshot: function (pageId, opts) { return invoke('devtools', 'snapshot', strOrObj(pageId, 'page_id', opts)); },
+      diagnose: function (pageId, opts) { return invoke('devtools', 'diagnose', strOrObj(pageId, 'page_id', opts)); },
+      console: function (pageId, opts) { return invoke('devtools', 'console', strOrObj(pageId, 'page_id', opts)); },
+      network: function (pageId, opts) { return invoke('devtools', 'network', strOrObj(pageId, 'page_id', opts)); },
+      domQuery: function (pageId, opts) { return invoke('devtools', 'dom_query', strOrObj(pageId, 'page_id', opts)); },
+      domGet: function (pageId, opts) { return invoke('devtools', 'dom_get', strOrObj(pageId, 'page_id', opts)); },
+      inspectStyle: function (pageId, opts) { return invoke('devtools', 'inspect_style', strOrObj(pageId, 'page_id', opts)); },
+      eval: function (pageId, expression, opts) {
+        return invoke('devtools', 'eval', mergeArgs({ page_id: pageId, expression: expression }, opts));
+      },
+    };
+  }
+
+  function buildTrafficApi(invoke) {
+    return {
+      list: function (opts) { return invoke('traffic', 'list', opts || {}); },
+      get: function (id, opts) { return invoke('traffic', 'get', strOrObj(id, 'id', opts)); },
+      byClientReqId: function (id, opts) { return invoke('traffic', 'by_client_req_id', strOrObj(id, 'client_req_id', opts)); },
+      matchCandidates: function (opts) { return invoke('traffic', 'match_candidates', strOrObj(opts, 'url')); },
+    };
+  }
+
+  globalThis.devtools = buildDevtoolsApi(proxyCall);
+  globalThis.devtools.async = buildDevtoolsApi(proxyCallAsync);
+  globalThis.traffic = buildTrafficApi(proxyCall);
+  globalThis.traffic.async = buildTrafficApi(proxyCallAsync);
 })();
 "#;

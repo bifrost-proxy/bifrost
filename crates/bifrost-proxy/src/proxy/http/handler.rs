@@ -92,9 +92,10 @@ use super::breakpoint::{
     response_breakpoint_can_buffer_body,
 };
 use super::devtools::{
-    attach_devtools_client_req_id, devtools_bridge_requested, is_devtools_client_req_id_header,
-    maybe_inject_devtools_bridge_html, strip_devtools_client_req_id_from_url,
-    take_devtools_client_req_id, take_devtools_client_req_id_from_uri,
+    attach_devtools_client_req_id, devtools_bridge_applicable_for_request,
+    is_devtools_client_req_id_header, maybe_inject_devtools_bridge_html_with_nonce,
+    relax_csp_for_devtools, strip_devtools_client_req_id_from_url, take_devtools_client_req_id,
+    take_devtools_client_req_id_from_uri,
 };
 use super::scripts::{
     apply_script_headers_to_header_map, body_to_script_string, create_response_stream_script_body,
@@ -3596,7 +3597,8 @@ pub async fn handle_http_request(
     let force_body_processing_for_badge =
         inject_bifrost_badge && res_content_type.starts_with("text/html");
     let force_body_processing_for_devtools =
-        devtools_bridge_requested(&resolved_rules) && res_content_type.starts_with("text/html");
+        devtools_bridge_applicable_for_request(&resolved_rules, &req_headers)
+            && res_content_type.starts_with("text/html");
     let base_needs_processing = needs_body_processing(&response_resolved)
         || force_body_processing_for_badge
         || force_body_processing_for_devtools;
@@ -4343,7 +4345,7 @@ pub async fn handle_http_request(
     };
 
     if content_type.to_ascii_lowercase().starts_with("text/html")
-        && devtools_bridge_requested(&resolved_rules)
+        && devtools_bridge_applicable_for_request(&resolved_rules, &req_headers)
     {
         res_parts.headers.insert(
             hyper::header::CACHE_CONTROL,
@@ -4352,6 +4354,7 @@ pub async fn handle_http_request(
         res_parts
             .headers
             .insert(hyper::header::PRAGMA, HeaderValue::from_static("no-cache"));
+        let csp_nonce = relax_csp_for_devtools(&mut res_parts.headers, &resolved_rules);
         let final_content_encoding = response_content_encoding(&res_parts);
         if let Some(content_encoding) = final_content_encoding.as_deref() {
             match try_decompress_body_with_limit(
@@ -4360,13 +4363,14 @@ pub async fn handle_http_request(
                 max_decompress_output_bytes,
             ) {
                 Ok(decompressed) => {
-                    let injected_body = maybe_inject_devtools_bridge_html(
+                    let injected_body = maybe_inject_devtools_bridge_html_with_nonce(
                         Bytes::from(decompressed),
                         &content_type,
                         &resolved_rules,
                         admin_state.as_deref(),
                         &record_url,
                         ctx.id_str(),
+                        csp_nonce.as_deref(),
                     );
                     match compress_body(injected_body.as_ref(), content_encoding) {
                         Ok(compressed) => {
@@ -4392,13 +4396,14 @@ pub async fn handle_http_request(
                 }
             }
         } else {
-            final_res_body = maybe_inject_devtools_bridge_html(
+            final_res_body = maybe_inject_devtools_bridge_html_with_nonce(
                 final_res_body,
                 &content_type,
                 &resolved_rules,
                 admin_state.as_deref(),
                 &record_url,
                 ctx.id_str(),
+                csp_nonce.as_deref(),
             );
         }
     }

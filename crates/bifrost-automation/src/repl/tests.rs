@@ -2351,3 +2351,138 @@ async fn repl_docs_and_error_hints_cover_tabs_state_shapes_new_tab_alias_and_top
     assert_eq!(alias_check["value"]["sync"], "function");
     assert_eq!(alias_check["value"]["async"], "function");
 }
+
+#[tokio::test]
+async fn repl_devtools_and_traffic_proxy_bridge_sync_async_and_scopes() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        for _ in 0..8 {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req_line = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                let body = if req_line.contains("/devtools/status") {
+                    r#"{"online_pages":2}"#
+                } else if req_line.contains("/commands") {
+                    r#"{"ok":true}"#
+                } else if req_line.contains("/devtools/pages") {
+                    r#"{"pages":[{"page_id":"pg_mob"}]}"#
+                } else if req_line.contains("/traffic?") {
+                    r#"{"records":[{"id":"tr_1"}]}"#
+                } else {
+                    r#"{"ok":true}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    let (_dir, mgr, _backend) = make_test_manager();
+    let base = format!("http://{addr}");
+
+    // Sync + async happy path under Control scope
+    let code = format!(
+        r#"
+        const st = devtools.status({{ admin_url: "{base}" }});
+        const [pages, tr] = await Promise.all([
+            devtools.async.pages({{ admin_url: "{base}" }}),
+            traffic.async.list({{ admin_url: "{base}", limit: 5 }}),
+        ]);
+        const ev = devtools.eval("pg_mob", "1+1", {{ admin_url: "{base}" }});
+        ({{ online: st.online_pages, page: pages.pages[0].page_id, tr: tr.records[0].id, evOk: ev.ok }});
+        "#
+    );
+    let res = mgr
+        .execute_repl(
+            &json!({ "session_id": "proxy-ok", "code": code }),
+            AutomationScope::Observe,
+            AutomationScope::Control,
+        )
+        .await
+        .expect("repl proxy bridge");
+    assert_eq!(res["value"]["online"], json!(2));
+    assert_eq!(res["value"]["page"], json!("pg_mob"));
+    assert_eq!(res["value"]["tr"], json!("tr_1"));
+    assert_eq!(res["value"]["evOk"], json!(true));
+
+    // Observe scope denies devtools.eval (sync & async)
+    let eval_denied = mgr
+        .execute_repl(
+            &json!({ "session_id": "proxy-obs", "code": format!(r#"devtools.eval("pg_mob", "1", {{ admin_url: "{base}" }})"#) }),
+            AutomationScope::None,
+            AutomationScope::Observe,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        eval_denied.to_string().contains("control") || eval_denied.to_string().contains("Policy")
+    );
+
+    let eval_denied_async = mgr
+        .execute_repl(
+            &json!({ "session_id": "proxy-obs-a", "code": format!(r#"await devtools.async.eval("pg_mob", "1", {{ admin_url: "{base}" }})"#) }),
+            AutomationScope::None,
+            AutomationScope::Observe,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        eval_denied_async.to_string().contains("control")
+            || eval_denied_async.to_string().contains("Policy")
+    );
+
+    // browser_scope=None denies devtools.status & traffic.list even when computer_scope=Observe
+    let none_sync = mgr
+        .execute_repl(
+            &json!({ "session_id": "proxy-none", "code": format!(r#"devtools.status({{ admin_url: "{base}" }})"#) }),
+            AutomationScope::Observe,
+            AutomationScope::None,
+        )
+        .await
+        .unwrap_err();
+    assert!(none_sync.to_string().contains("observe") || none_sync.to_string().contains("Policy"));
+
+    let none_async = mgr
+        .execute_repl(
+            &json!({ "session_id": "proxy-none-a", "code": format!(r#"await traffic.async.list({{ admin_url: "{base}" }})"#) }),
+            AutomationScope::Observe,
+            AutomationScope::None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        none_async.to_string().contains("observe") || none_async.to_string().contains("Policy")
+    );
+
+    // Proxy not running surfaces structured error
+    let down_err = mgr
+        .execute_repl(
+            &json!({ "session_id": "proxy-down", "code": r#"devtools.status({ admin_url: "http://127.0.0.1:1" })"# }),
+            AutomationScope::None,
+            AutomationScope::Observe,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        down_err.to_string().contains("not reachable")
+            || down_err.to_string().contains("PROXY_NOT_RUNNING")
+    );
+
+    server.abort();
+}

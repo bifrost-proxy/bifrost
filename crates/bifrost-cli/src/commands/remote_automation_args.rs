@@ -939,7 +939,100 @@ pub struct BrowserConsoleArgs {
     #[arg(long)]
     pub level: Option<String>,
     #[arg(long)]
+    pub query: Option<String>,
+    #[arg(long)]
+    pub since_ms: Option<u64>,
+    #[arg(long)]
+    pub limit: Option<usize>,
+    #[arg(long)]
+    pub cursor: Option<usize>,
+    #[arg(long)]
     pub clear: bool,
+    #[arg(long)]
+    pub tab_id: Option<String>,
+}
+
+#[derive(Args, Clone, Debug)]
+pub struct BrowserNetworkArgs {
+    #[arg(long)]
+    pub failed_only: bool,
+    #[arg(long)]
+    pub status: Option<String>,
+    #[arg(long)]
+    pub url_pattern: Option<String>,
+    #[arg(long)]
+    pub resource_type: Option<String>,
+    #[arg(long)]
+    pub method: Option<String>,
+    #[arg(long)]
+    pub limit: Option<usize>,
+    #[arg(long)]
+    pub cursor: Option<usize>,
+    #[arg(long)]
+    pub clear: bool,
+    #[arg(long)]
+    pub tab_id: Option<String>,
+}
+
+#[derive(Args, Clone, Debug)]
+pub struct BrowserNetworkDetailArgs {
+    pub request_id: String,
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    pub include_body: bool,
+    #[arg(long)]
+    pub max_bytes: Option<usize>,
+    #[arg(long)]
+    pub tab_id: Option<String>,
+}
+
+#[derive(Args, Clone, Debug)]
+pub struct BrowserInspectStyleArgs {
+    #[arg(long)]
+    pub selector: Option<String>,
+    #[arg(long)]
+    pub element_index: Option<usize>,
+    #[arg(long)]
+    pub snapshot_id: Option<String>,
+    #[arg(long, value_delimiter = ',')]
+    pub properties: Vec<String>,
+    #[arg(long)]
+    pub tab_id: Option<String>,
+}
+
+#[derive(Args, Clone, Debug)]
+pub struct BrowserDiagnoseArgs {
+    #[arg(long)]
+    pub limit: Option<usize>,
+    #[arg(long)]
+    pub tab_id: Option<String>,
+}
+
+#[derive(Args, Clone, Debug)]
+pub struct BrowserPerfArgs {
+    #[arg(long)]
+    pub top_n: Option<usize>,
+    #[arg(long)]
+    pub tab_id: Option<String>,
+}
+
+#[derive(Args, Clone, Debug)]
+pub struct BrowserEmulateArgs {
+    /// Network preset: online, offline, slow_3g, fast_3g, 4g
+    #[arg(long)]
+    pub network: Option<String>,
+    /// CPU throttling multiplier (1..=20)
+    #[arg(long)]
+    pub cpu_throttle: Option<f64>,
+    #[arg(long)]
+    pub user_agent: Option<String>,
+    /// Emulated CSS media: screen or print
+    #[arg(long)]
+    pub media: Option<String>,
+    /// prefers-reduced-motion: reduce or no-preference
+    #[arg(long)]
+    pub reduced_motion: Option<String>,
+    #[arg(long)]
+    pub reset: bool,
     #[arg(long)]
     pub tab_id: Option<String>,
 }
@@ -1223,6 +1316,18 @@ pub enum RemoteBrowserAction {
     WaitForResponse(Box<BrowserWaitForResponseArgs>),
     /// Read captured browser console and page error messages
     Console(Box<BrowserConsoleArgs>),
+    /// List captured CDP network requests with capture_window metadata
+    Network(Box<BrowserNetworkArgs>),
+    /// Inspect headers and response/request body for a captured network request_id
+    NetworkDetail(Box<BrowserNetworkDetailArgs>),
+    /// Inspect real computed styles, box model, overflow, and center occlusion for an element
+    InspectStyle(Box<BrowserInspectStyleArgs>),
+    /// Capture a factual one-shot page health snapshot (errors, failed requests, nav timing)
+    Diagnose(Box<BrowserDiagnoseArgs>),
+    /// Read browser-native Navigation Timing, observed Web Vitals, resource sizes, and heap
+    Perf(Box<BrowserPerfArgs>),
+    /// Configure deterministic network, CPU, media, or UA emulation (echoes active_emulation)
+    Emulate(Box<BrowserEmulateArgs>),
     /// Dispatch a key chord (e.g. Return, Tab, Super+a)
     PressKey {
         key: String,

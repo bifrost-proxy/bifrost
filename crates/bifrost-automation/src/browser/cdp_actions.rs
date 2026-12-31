@@ -623,14 +623,37 @@ pub(crate) async fn dispatch_tab_command(
                 "network_idle": res["network_idle"],
             }))
         }
+        "inspect_style" => {
+            session
+                .inspect_style(tab_id, args, indices.element.as_ref())
+                .await
+        }
         "console" => {
             let clear = opt_bool(args, "clear", false);
             let level_filter = args
                 .get("level")
                 .and_then(Value::as_str)
                 .map(normalize_console_level);
+            let query_filter = args
+                .get("query")
+                .or_else(|| args.get("contains"))
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            let since_ms = args.get("since_ms").and_then(Value::as_u64);
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|v| (v as usize).clamp(1, 500));
+            let cursor = args
+                .get("cursor")
+                .and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                })
+                .unwrap_or(0) as usize;
             let _ = session.drain_events(Duration::from_millis(30)).await;
-            let messages: Vec<_> = session
+            let matched: Vec<_> = session
                 .console_messages()
                 .iter()
                 .filter(|m| {
@@ -639,8 +662,29 @@ pub(crate) async fn dispatch_tab_command(
                         .map(|w| m.level == w)
                         .unwrap_or(true)
                 })
+                .filter(|m| since_ms.map(|s| m.timestamp_ms >= s).unwrap_or(true))
+                .filter(|m| {
+                    query_filter
+                        .as_deref()
+                        .map(|q| {
+                            m.text.to_ascii_lowercase().contains(q)
+                                || m.url
+                                    .as_deref()
+                                    .map(|u| u.to_ascii_lowercase().contains(q))
+                                    .unwrap_or(false)
+                        })
+                        .unwrap_or(true)
+                })
                 .cloned()
                 .collect();
+            let total_matched = matched.len();
+            let messages: Vec<_> = match limit {
+                Some(lim) => matched.into_iter().skip(cursor).take(lim).collect(),
+                None => matched.into_iter().skip(cursor).collect(),
+            };
+            let returned = messages.len();
+            let next_cursor = (cursor + returned < total_matched).then_some(cursor + returned);
+            let capture_window = session.capture_window_json();
             let pending_dialog = session.pending_dialog().cloned();
             let downloads: Vec<_> = session.downloads().iter().cloned().collect();
             if clear {
@@ -648,7 +692,12 @@ pub(crate) async fn dispatch_tab_command(
             }
             let mut out = json!({
                 "tab_id": tab_id,
+                "total_matched": total_matched,
+                "returned": returned,
+                "truncated": next_cursor.is_some(),
+                "next_cursor": next_cursor,
                 "messages": messages,
+                "capture_window": capture_window,
                 "pending_dialog": pending_dialog,
                 "downloads": downloads,
             });
@@ -698,7 +747,8 @@ pub(crate) async fn dispatch_tab_command(
             };
             Ok(json!({ "tab_id": tab_id, "method": method, "result": result }))
         }
-        "set_viewport" | "print_pdf" | "wait_for_response" | "history" => {
+        "set_viewport" | "print_pdf" | "wait_for_response" | "history" | "network"
+        | "network_detail" | "diagnose" | "perf" | "emulate" => {
             Box::pin(dispatch_extra_tab_command(session, op, tab_id, args)).await
         }
         other => Err(AutomationError::InvalidArgument(format!(
