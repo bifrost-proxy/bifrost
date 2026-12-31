@@ -650,6 +650,17 @@ fn prepare_desktop_package_early_returns_are_cross_platform() {
     );
     let override_pkg = temp.path().join("override.pkg");
     env::set_var("BIFROST_APP_UPGRADE_TEST_PACKAGE", &override_pkg);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        fs::create_dir_all(resolve_desktop_app_path(temp.path())).unwrap();
+        // A detected app should also check bundle safety before the test
+        // package override early return, including on non-desktop hosts.
+        assert!(
+            prepare_desktop_package_before_cli_mutation("99.0.1", behavior, true)
+                .unwrap()
+                .is_none()
+        );
+    }
     let (resolved, owned) =
         crate::commands::app::download_desktop_package_for_companion("99.0.1", "cli-upgrade")
             .expect("override package resolves cross-platform");
@@ -1042,4 +1053,89 @@ fn runtime_recovery_requires_original_port_and_owner_not_just_shell_liveness() {
     recorded.system_proxy_enabled = Some(true);
     observed.pid = 102;
     assert!(!recovery_runtime_matches(&expected, &observed, &recorded));
+}
+
+#[test]
+fn malformed_or_reused_bundle_parent_chains_fail_closed() {
+    let app = PathBuf::from("/Applications/Bifrost.app");
+    let shell = app.join("Contents/MacOS/bifrost-desktop");
+    let cli = app.join("Contents/Resources/resources/bin/bifrost");
+    let entry = |pid, parent, start_time, executable| BundleProcess {
+        pid,
+        parent,
+        start_time,
+        independent_mcp: false,
+        executable,
+    };
+    let processes = [
+        entry(10, None, 4, Some(shell)),
+        entry(11, Some(10), 2, Some(cli.clone())), // parent PID reused
+        entry(12, Some(12), 2, Some(cli.clone())), // self-loop
+        entry(13, Some(99), 2, Some(cli.clone())), // parent missing
+        entry(14, Some(15), 2, Some(cli.clone())), // cycle with equal timestamps
+        entry(15, Some(14), 2, None),
+        entry(16, None, 2, Some(cli)), // orphaned
+    ];
+    assert_eq!(
+        macos_bundle_blockers(&app, 999, &processes, true),
+        vec![11, 12, 13, 14, 16]
+    );
+}
+
+#[test]
+fn recovery_snapshot_requires_live_admin_identity_not_just_runtime_file() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    const CHILD: &str = "BIFROST_TEST_DESKTOP_RUNTIME_SNAPSHOT_CHILD";
+    const NAME: &str = "commands::upgrade::tests::upgrade_recovery::recovery_snapshot_requires_live_admin_identity_not_just_runtime_file";
+    if env::var(CHILD).ok().as_deref() != Some("1") {
+        let status = Command::new(env::current_exe().unwrap())
+            .args(["--exact", NAME])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    env::set_var("BIFROST_DATA_DIR", dir.path());
+    assert!(capture_desktop_runtime_for_recovery().is_none());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let pid = std::process::id();
+    let fingerprint = bifrost_storage::data_dir_fingerprint();
+    let server = thread::spawn(move || {
+        // Serve two real localhost admin probes with the same actual owner.
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut buf = [0_u8; 4096];
+            let _ = stream.read(&mut buf).unwrap();
+            let body = serde_json::json!({
+                "server": {"port": port},
+                "system": {"pid": pid, "uptime_secs": 1, "version": "0.0.1",
+                    "data_dir_fingerprint": fingerprint}
+            })
+            .to_string();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+    });
+    let mut recorded = RuntimeInfo::new(pid, port, None, None, RuntimeStartMode::Desktop);
+    write_runtime_info(&recorded).unwrap();
+    let actual = capture_desktop_runtime_for_recovery().expect("live verified runtime");
+    assert_eq!(actual.pid, pid);
+    assert_eq!(actual.port, port);
+    recorded.pid = pid.wrapping_add(1).max(1);
+    write_runtime_info(&recorded).unwrap();
+    assert!(
+        capture_desktop_runtime_for_recovery().is_none(),
+        "stale PID cannot be adopted"
+    );
+    server.join().unwrap();
+    assert!(
+        capture_desktop_runtime_for_recovery().is_none(),
+        "dead admin cannot be adopted"
+    );
 }
