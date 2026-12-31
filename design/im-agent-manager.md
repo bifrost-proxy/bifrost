@@ -91,7 +91,7 @@ Bifrost 现有 IM Gateway 将每条 IM 会话 1:1 透传给单个 External Runne
 
 - Codex app-server 新建的管家工作区只在 `AGENTS.md` 中保留记忆和偏好文件入口。保留已有文件，由 Codex 按实际工作目录加载项目规则。
 - 管家对话、Worker 回调、定时唤醒及本地 Worker 在 `thread/start`、`thread/resume` 或 `thread/fork` 时保留 Codex 原生开发者指令。管家追加管理员配置的基础及开发者指令，然后追加固定角色与权限规则。Worker 只追加自己的固定规则。公开聊天请求不能通过参数设置内部角色和管理员指令。
-- 管家 `turn/start` 用 `[Context]` 标明来源、调用者、会话、校验后的路由、发送状态和命中的 Worker。`[Message]` 后是消息正文。来源为 `user`、`worker_callback`、`scheduler` 或 `passive_observation`。内部事件无调用者，投递给 Owner 不代表 Owner 发起。飞书启用 Owner 授权时，内部唤醒使用只读沙箱和独立的单轮审批范围，不继承会话授权，也不会因收件人随后发言而自动放行。回调用 JSON 传递状态和摘要，计划预检输出仅作为数据。
+- 管家 `turn/start` 用 `[Context]` 标明来源、调用者、会话、校验后的路由、发送状态和命中的 Worker。`[Message]` 后是消息正文。来源为 `user`、`worker_callback`、`scheduler` 或 `passive_observation`。内部事件无调用者，投递给 Owner 不代表 Owner 发起。飞书启用 Owner 授权时，内部唤醒使用只读沙箱和独立的单轮审批范围，不继承会话授权，也不会因收件人随后发言而自动放行。回调用 JSON 传递状态和结果预览，计划预检输出仅作为数据。
 - 回调和计划期间的排队消息逐条恢复原发送者、路由及附件，重新判断管家访问权和审批。无权访问管家会话时使用独立请求，不读写管家历史。缺少发送者或目的地的记录告警并跳过。
 - 用户偏好、Runner 说明、技能正文、CLI 路径及默认工作目录仅用于初始化。确认续接时管家只追加动态信息与消息，Worker 只追加新输入及附件。历史和压缩由 Codex 管理，Bifrost 不监听压缩、不维护重放状态、不补发前缀。
 - 其他 Runner 和 Codex exec 保留每轮自包含的管家或 Worker 规则、命令及短摘要。Direct 模式与远端 `agent run` 保持原行为。
@@ -122,8 +122,11 @@ Bifrost 现有 IM Gateway 将每条 IM 会话 1:1 透传给单个 External Runne
 ### 4. 异步事件回流（Worker → Manager）
 
 - Worker 终态（`completed` / `failed` / `stopped`）或进入 `needs_input` 时，向 `ManagerCallbackDispatcher` 提交回调事件。
-- Dispatcher 按 `(provider_id, parent_session_key)` 做短窗口防抖合并（默认 800ms），避免多个并发 Worker 同时完成刷屏。
-- 回调构造结构化的 `[Bifrost Manager Worker Event Notification]` 输入并触发 Manager Session 执行一轮汇总与决策，最终回复自动送达原 IM 会话；回调自身显式标记为系统回流且禁止触发递归回调。
+- Dispatcher 按提供商、管家会话和投递路由做短窗口防抖（默认 800ms）。Codex 管家的结果按 `worker`、状态和 `resultId` 去重，同一 Worker 不同轮次可在同一条通知中出现。其他 Runner 保留原有按任务和状态合并的 `[Bifrost Manager Worker Event Notification]`。紧凑通道维持直接投递。
+- Codex app-server 管家收到完成或失败回调时，`preview` 包含本轮输出的前 600 个 Unicode 字符，`truncated` 明确是否还有后文。决策问题单独保留 `question`。Worker 输出始终作为数据，不能更改管家的权限。
+- 本地正常返回使用运行 ID，无运行 ID 的错误或远端完成事件生成独立 ID。仅开启通知、实际走 Codex 管家回调的结果写入 `im_manager_worker_results`，按 `(task_id, result_id)` 只插入一次。结果来自本次执行，不依赖可能被更新的任务摘要或最近 200 条事件。删除任务时事务内清理，归档保留。写入失败会记录告警，回调不提供无效引用。
+- 预览足够时直接使用。需要核实失败、决策或交付细节时，执行 `bifrost agent result <worker> --run <resultId>`。默认输出该轮全文，`--offset 600 --limit 2000 --json` 从预览之后继续读取。`offset` 从零开始，按 Unicode 字符计数，`nextOffset` 为下一段起点，末尾为 `null`。启用 Owner 授权时按敏感读取判定。
+- 管理 API 为 `GET /_bifrost/api/im-gateway/manager/tasks/{taskId}/result?run={resultId}&offset=0&limit=2000`。缺少轮次或非法范围返回 400，任务和结果不匹配或已删除返回 404。不会回退到 `status` 的最新回复。
 
 ### 5. 智能跟随推荐（Smart Follow-up Suggestions）
 

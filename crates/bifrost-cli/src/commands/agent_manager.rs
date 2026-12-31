@@ -486,6 +486,39 @@ pub(crate) fn handle_agent_status(
     Ok(())
 }
 
+pub(crate) fn handle_agent_result(
+    host: &str,
+    port: u16,
+    task_id: &str,
+    run: &str,
+    offset: usize,
+    limit: Option<usize>,
+    raw_json: bool,
+) -> Result<()> {
+    let mut url = manager_url(
+        host,
+        port,
+        &format!(
+            "/tasks/{}/result?run={}&offset={offset}",
+            urlencoding::encode(task_id),
+            urlencoding::encode(run)
+        ),
+    );
+    if let Some(limit) = limit {
+        url.push_str(&format!("&limit={limit}"));
+    }
+    let value = http_get_json(&url, "read worker result")?;
+    if raw_json {
+        print_json(&value);
+    } else {
+        let content = value["content"]
+            .as_str()
+            .ok_or_else(|| BifrostError::Parse("missing worker result content".into()))?;
+        print!("{content}");
+    }
+    Ok(())
+}
+
 pub(crate) fn handle_agent_logs(
     host: &str,
     port: u16,
@@ -1632,6 +1665,44 @@ mod tests {
         assert!(err.to_string().contains("404"));
 
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn worker_result_cli_requires_run_and_handles_pages_and_missing_results() {
+        use crate::cli::{AgentCommands, Cli};
+        use crate::commands::agent::handle_agent_command;
+        use clap::Parser;
+        assert!(Cli::try_parse_from(["bifrost", "agent", "result", "wt1"]).is_err());
+        assert!(Cli::try_parse_from([
+            "bifrost", "agent", "result", "wt1", "--run", "r1", "--offset", "1", "--limit", "2",
+            "--json"
+        ])
+        .is_ok());
+        let (port, server) = spawn_mock_manager_http_server(vec![
+            (200, json!({"content":"first"}).to_string()),
+            (200, json!({"content":"🌱乙","nextOffset":3}).to_string()),
+            (404, json!({"error":"unknown result"}).to_string()),
+        ]);
+        handle_agent_command(
+            "127.0.0.1",
+            port,
+            AgentCommands::Result {
+                task_id: "wt1".into(),
+                run: "r1".into(),
+                offset: 0,
+                limit: None,
+                json: false,
+            },
+        )
+        .unwrap();
+        handle_agent_result("127.0.0.1", port, "wt1", "r1", 1, Some(2), true).unwrap();
+        assert!(
+            handle_agent_result("127.0.0.1", port, "wt1", "missing", 0, None, false)
+                .unwrap_err()
+                .to_string()
+                .contains("404")
+        );
+        server.join().unwrap();
     }
 
     #[test]

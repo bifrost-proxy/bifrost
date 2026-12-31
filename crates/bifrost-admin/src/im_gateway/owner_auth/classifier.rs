@@ -518,10 +518,17 @@ fn sensitive_read_command_reason(cmd: &str) -> Option<String> {
                     if sub == "im" && program.get(2) == Some(&"messages") {
                         return Some("Reading private IM message logs".to_string());
                     }
+                    // The Manager's CLI prefix includes the local gateway address.
+                    if matches!(
+                        program.as_slice(),
+                        [_, "-h", _, "-p", _, "agent", "result", ..]
+                    ) {
+                        return Some("Reading Owner managed worker results".to_string());
+                    }
                     if sub == "agent"
                         && program
                             .get(2)
-                            .is_some_and(|a| matches!(*a, "list" | "status" | "logs"))
+                            .is_some_and(|a| matches!(*a, "list" | "status" | "logs" | "result"))
                     {
                         return Some("Reading Owner managed agent tasks or logs".to_string());
                     }

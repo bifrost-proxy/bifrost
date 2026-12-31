@@ -1423,6 +1423,8 @@ fn classifier_blocks_all_p0_bypasses_and_fixes_high_frequency_false_positives() 
         "bifrost agent list",
         "bifrost agent status wt_1234",
         "bifrost agent logs wt_1234",
+        "bifrost agent result wt_1234 --run r1",
+        "BIFROST_DATA_DIR=/tmp/test /usr/bin/bifrost -H 127.0.0.1 -p 12345 agent result wt_1234 --run r2",
     ] {
         assert_eq!(
             classify_action(&ActionClassificationInput {

@@ -16,3 +16,10 @@
 
 1. 在同一管家会话下再次创建本地 Worker，使用 `--silent` 并开启完成通知。等待 Worker 完成并触发管家回调。
 2. 检查回调模型输入。新增消息带有 `source=worker_callback` 和 `caller=none`，不把接收通知的 Owner 当作发起者。Worker 输出不进入开发者层。
+
+## TC-04 按轮次读取 Worker 结果
+
+1. 让 TC-03 的 Worker 首轮返回超过 600 个字符的中英文或 emoji 混合结果，在末尾放入独特的交付信息。收到回调后续接同一 Worker，返回短文本。
+2. 核对两次回调有不同的 resultId。首轮 preview 只有前 600 个字符且 truncated 为 true，第二轮包含完整短文本且 truncated 为 false。管家开发者指令中有按轮读取的规则。
+3. 第二次回调后，用 `bifrost agent result <worker> --run <resultId>` 分别读取两轮，逐字对照原文。首轮加 `--offset 600 --limit 5` 和 `--offset 605`，拼接预览及两段内容后应还原首轮结果。
+4. 换成其他 Worker 或不存在的轮次应返回 404，省略 --run 应被拒绝，均不能回退到最新结果。

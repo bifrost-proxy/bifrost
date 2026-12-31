@@ -114,6 +114,8 @@ bifrost agent list --provider feishu-main --runner codex --search feat --limit 1
 bifrost agent list --provider feishu-main --full --json                    # Explicit full view with prompt/summary
 bifrost agent status <task_id> --json
 bifrost agent logs <task_id> --json
+# Read one turn using worker and resultId from a Codex Manager callback
+bifrost agent result <worker> --run <resultId>
 
 # Steer (default when running), queue follow-ups (--mode queue), stop, retry, archive, delete, or wait
 bifrost agent guide "Preserve existing HTTP signatures" --task <task_id> --json
@@ -130,6 +132,8 @@ bifrost agent wait <task_id> --timeout-secs 300
 bifrost agent sessions --json
 bifrost agent adopt <session_id> --adapter codex --provider feishu-main --json
 ```
+
+For completed or failed Worker turns, the Codex app-server Manager receives a `preview` of up to 600 Unicode characters. When `truncated` is `true` and more detail is needed, use `worker` and `resultId` from the callback to read the whole turn. Add `--offset 600 --limit 2000 --json` to continue after the preview. Use `nextOffset` for the next page until it is `null`. The command requires `--run` and never falls back to another turn. Archiving keeps results. Deleting the task removes them. Owner authorization treats this command as a sensitive read.
 
 ---
 
