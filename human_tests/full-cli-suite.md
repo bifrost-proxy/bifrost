@@ -3,7 +3,7 @@
 ## 前置条件
 
 1. 已构建最新 `bifrost` 二进制（`./target/debug/bifrost`）
-2. 使用隔离临时数据目录（如 `BIFROST_DATA_DIR=/tmp/bifrost-full-cli-human-test`）与非默认端口（如 `18871`）启动后台代理服务，不干扰正式环境端口 `9900`
+2. 使用隔离临时数据目录（如 `BIFROST_DATA_DIR=<TMP_DIR>`）与非默认端口（如 `18871`）启动后台代理服务，不干扰正式环境端口 `9900`
 
 ## 测试用例
 

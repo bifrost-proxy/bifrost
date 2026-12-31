@@ -486,6 +486,13 @@ pub fn handle_port_command(action: PortCommands) -> bifrost_core::Result<()> {
         crate::process::read_runtime_port().unwrap_or(9900)
     };
     let client = PortApiClient::new(port);
+    handle_port_command_with_client(action, &client)
+}
+
+fn handle_port_command_with_client(
+    action: PortCommands,
+    client: &PortApiClient,
+) -> bifrost_core::Result<()> {
     match action {
         PortCommands::Bind {
             port,
@@ -504,9 +511,14 @@ pub fn handle_port_command(action: PortCommands) -> bifrost_core::Result<()> {
             };
             print_binding(&client.bind(&req)?);
         }
-        PortCommands::List => {
+        PortCommands::List { json } => {
             let bindings = client.list()?;
-            if bindings.is_empty() {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&bindings).unwrap_or_else(|_| "[]".to_string())
+                );
+            } else if bindings.is_empty() {
                 println!("No temporary ports.");
             } else {
                 for binding in bindings {
@@ -514,8 +526,28 @@ pub fn handle_port_command(action: PortCommands) -> bifrost_core::Result<()> {
                 }
             }
         }
-        PortCommands::Show { port } => print_binding(&client.show(port)?),
-        PortCommands::Active { port } => print_active_summary(&client.active(port)?),
+        PortCommands::Show { port, json } => {
+            let binding = client.show(port)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&binding).unwrap_or_else(|_| "{}".to_string())
+                );
+            } else {
+                print_binding(&binding);
+            }
+        }
+        PortCommands::Active { port, json } => {
+            let summary = client.active(port)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&summary).unwrap_or_else(|_| "{}".to_string())
+                );
+            } else {
+                print_active_summary(&summary);
+            }
+        }
         PortCommands::Update {
             port,
             name,
@@ -922,5 +954,78 @@ ignored
         )
         .unwrap_err();
         assert!(err.to_string().contains("expected <group_id>/<rule_name>"));
+    }
+
+    #[test]
+    fn handle_port_command_json_outputs_via_wiremock() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let server = rt.block_on(async {
+            let server = wiremock::MockServer::start().await;
+            let binding = TemporaryPortBinding {
+                port: 19901,
+                host: "127.0.0.1".to_string(),
+                name: Some("sandbox".to_string()),
+                status: TemporaryPortStatus::Running,
+                rule_refs: vec![RuleSetRef::LocalRule {
+                    name: "dev".to_string(),
+                }],
+                missing_refs: Vec::new(),
+                created_at: 1,
+                updated_at: 2,
+            };
+            let active = TemporaryPortActiveSummary {
+                port: 19901,
+                total: 1,
+                rules: vec![TemporaryPortRuleItem {
+                    name: "Default".to_string(),
+                    rule_count: 0,
+                    group_id: None,
+                    group_name: None,
+                    content: None,
+                }],
+                merged_content: String::new(),
+            };
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path("/_bifrost/api/ports"))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!([&binding])),
+                )
+                .mount(&server)
+                .await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path("/_bifrost/api/ports/19901"))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(binding))
+                .mount(&server)
+                .await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(
+                    "/_bifrost/api/ports/19901/active-summary",
+                ))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(active))
+                .mount(&server)
+                .await;
+            server
+        });
+        let client = PortApiClient::new(server.address().port());
+        assert!(
+            handle_port_command_with_client(PortCommands::List { json: true }, &client).is_ok()
+        );
+        assert!(handle_port_command_with_client(
+            PortCommands::Show {
+                port: 19901,
+                json: true
+            },
+            &client
+        )
+        .is_ok());
+        assert!(handle_port_command_with_client(
+            PortCommands::Active {
+                port: 19901,
+                json: true
+            },
+            &client
+        )
+        .is_ok());
     }
 }

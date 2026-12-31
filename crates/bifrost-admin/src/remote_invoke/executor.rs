@@ -406,6 +406,15 @@ impl RemoteInvokeExecutor {
                         let args = self.parse_and_validate_args(command)?;
                         self.dispatch_with_stdout_sink(&command.command, &args, &mut on_stdout)
                             .await
+                    } else if command.command == "admin.http" {
+                        let body = Box::pin(super::admin_http_proxy::execute_admin_http_proxy(
+                            &self.http,
+                            &self.admin_host,
+                            self.admin_port,
+                            command.args_json.as_deref().unwrap_or("{}"),
+                        ))
+                        .await?;
+                        self.emit_stdout(&mut on_stdout, body).await
                     } else {
                         Err(BifrostError::Config(
                             "legacy remote query commands are not supported".to_string(),

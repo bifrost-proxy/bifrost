@@ -134,7 +134,7 @@ pub fn handle_ca_command_with_port(action: CaCommands, port: u16) -> bifrost_cor
             std::fs::copy(&ca_cert_path, &output_path)?;
             println!("CA certificate exported to: {}", output_path.display());
         }
-        CaCommands::Info => {
+        CaCommands::Info { json } => {
             if !ca_cert_path.exists() {
                 return Err(bifrost_core::BifrostError::NotFound(
                     "CA certificate not found. Run 'bifrost ca generate' first.".to_string(),
@@ -142,6 +142,14 @@ pub fn handle_ca_command_with_port(action: CaCommands, port: u16) -> bifrost_cor
             }
 
             let _ca = load_root_ca(&ca_cert_path, &ca_key_path)?;
+            if json {
+                let payload = build_ca_info_json(&ca_cert_path, &ca_key_path);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string())
+                );
+                return Ok(());
+            }
 
             println!("CA Certificate Information");
             println!("==========================");
@@ -744,6 +752,52 @@ fn prompt_trust_certificate(installer: &CertInstaller) -> bifrost_core::Result<(
     }
 }
 
+fn build_ca_info_json(ca_cert_path: &Path, ca_key_path: &Path) -> serde_json::Value {
+    let cert_details = match parse_cert_info(ca_cert_path) {
+        Ok(cert_info) => serde_json::json!({
+            "subject": cert_info.subject,
+            "issuer": cert_info.issuer,
+            "serial_number": cert_info.serial_number,
+            "signature_algorithm": cert_info.signature_algorithm,
+            "is_ca": cert_info.is_ca,
+            "key_type": cert_info.key_type,
+            "key_size": cert_info.key_size,
+            "key_usages": cert_info.key_usages,
+            "extended_key_usages": cert_info.extended_key_usages,
+            "not_before": cert_info.not_before.to_rfc3339(),
+            "not_after": cert_info.not_after.to_rfc3339(),
+            "days_remaining": cert_info.days_remaining(),
+            "is_expired": cert_info.is_expired(),
+            "is_not_yet_valid": cert_info.is_not_yet_valid(),
+            "fingerprint_sha256": cert_info.fingerprint_sha256,
+        }),
+        Err(e) => serde_json::json!({ "parse_error": e.to_string() }),
+    };
+    let installer = CertInstaller::new(ca_cert_path);
+    let system_trust = match installer.get_detailed_status() {
+        Ok(info) => serde_json::json!({
+            "platform": get_platform_name(),
+            "status": format!("{}", info.status),
+            "trusted": info.status == CertStatus::InstalledAndTrusted,
+            "keychain_location": info.keychain_location,
+            "system_cert_path": info.system_cert_path.map(|p| p.display().to_string()),
+        }),
+        Err(e) => serde_json::json!({
+            "platform": get_platform_name(),
+            "error": e.to_string(),
+        }),
+    };
+    serde_json::json!({
+        "ok": true,
+        "certificate": cert_details,
+        "paths": {
+            "certificate": ca_cert_path.display().to_string(),
+            "private_key": ca_key_path.display().to_string(),
+        },
+        "system_trust": system_trust,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -936,5 +990,26 @@ mod tests {
 
         assert_eq!(device_display_name(&named), "My Phone (abc123)");
         assert_eq!(device_display_name(&unnamed), "xyz456");
+    }
+
+    #[test]
+    fn build_ca_info_json_includes_cert_details_and_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let cert_path = dir.path().join("ca.crt");
+        let key_path = dir.path().join("ca.key");
+        let ca = generate_root_ca().unwrap();
+        save_root_ca(&cert_path, &key_path, &ca).unwrap();
+
+        let payload = build_ca_info_json(&cert_path, &key_path);
+        assert_eq!(payload["ok"], serde_json::json!(true));
+        assert_eq!(payload["certificate"]["is_ca"], serde_json::json!(true));
+        assert!(payload["certificate"]["fingerprint_sha256"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()));
+        assert_eq!(
+            payload["paths"]["certificate"],
+            serde_json::json!(cert_path.display().to_string())
+        );
+        assert!(payload["system_trust"]["platform"].is_string());
     }
 }

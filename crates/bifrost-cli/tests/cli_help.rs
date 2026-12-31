@@ -438,6 +438,14 @@ fn full_cli_suite_exposes_agent_oriented_subcommands_and_device_flag() {
 
     assert!(run_help(&["ca"]).contains("trust-probe"));
     assert!(run_help(&["ca"]).contains("mobile-devices"));
+    assert!(run_help(&["ca", "info"]).contains("--json"));
+    assert!(run_help(&["group", "list"]).contains("--json"));
+    assert!(run_help(&["group", "show"]).contains("--json"));
+    assert!(run_help(&["group", "rule", "list"]).contains("--json"));
+    assert!(run_help(&["group", "rule", "show"]).contains("--json"));
+    assert!(run_help(&["port", "list"]).contains("--json"));
+    assert!(run_help(&["port", "show"]).contains("--json"));
+    assert!(run_help(&["port", "active"]).contains("--json"));
     assert!(run_help(&["agent"]).contains("skills"));
     assert!(run_help(&["devtools", "storage", "list"]).contains("--redact"));
 }

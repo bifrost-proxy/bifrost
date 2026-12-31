@@ -416,8 +416,11 @@ port_output="$(client port bind --port 0 --rule "$RULE_NAME")"
 TEMP_PORT="$(sed -n 's/^Temporary port: .*:\([0-9][0-9]*\)$/\1/p' <<<"$port_output" | head -1)"
 [[ "$TEMP_PORT" =~ ^[0-9]+$ ]] || fail "failed to parse temporary port: ${port_output}"
 assert_contains "$(client port active "$TEMP_PORT")" "$RULE_NAME" "remote temporary port active rules work"
+assert_json "$(client port active "$TEMP_PORT" --json)" '.port == '"$TEMP_PORT" "remote temporary port active --json works"
 assert_contains "$(client port list)" "$TEMP_PORT" "remote temporary port list works"
+assert_json "$(client port list --json)" 'length >= 1' "remote temporary port list --json works"
 assert_contains "$(client port show "$TEMP_PORT")" "$TEMP_PORT" "remote temporary port show works"
+assert_json "$(client port show "$TEMP_PORT" --json)" '.port == '"$TEMP_PORT" "remote temporary port show --json works"
 client port update "$TEMP_PORT" --rule "$RULE_NAME" --name client-e2e >/dev/null
 client port destroy "$TEMP_PORT" >/dev/null
 pass "remote temporary port lifecycle works"
@@ -464,8 +467,7 @@ for unsupported_args in \
     "ca info" \
     "system-proxy status" \
     "setting grant list" \
-    "im provider list" \
-    "agent run test"
+    "agent external-runner-worker"
 do
     set +e
     unsupported_output="$(client $unsupported_args 2>&1)"
@@ -474,6 +476,22 @@ do
     [[ "$unsupported_rc" -ne 0 ]] || fail "unsupported Client command unexpectedly succeeded: $unsupported_args"
 done
 pass "unsupported Client capability families fail closed"
+
+set +e
+device_stop_output="$(env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy BIFROST_DATA_DIR="$CALLER_DATA_DIR" "$BIFROST_BIN" --device lan stop 2>&1)"
+device_stop_rc=$?
+plain_http_device_output="$(env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy BIFROST_DATA_DIR="$EMPTY_CALLER_DATA_DIR" "$BIFROST_BIN" --device "$TARGET_URL" breakpoint status 2>&1)"
+plain_http_device_rc=$?
+set -e
+[[ "$device_stop_rc" -ne 0 ]] || fail "--device lan stop unexpectedly succeeded"
+assert_contains "$device_stop_output" "service lifecycle commands require local access" "--device rejects local-only lifecycle commands before dispatch"
+[[ "$plain_http_device_rc" -ne 0 ]] || fail "unsaved plain-HTTP --device unexpectedly succeeded"
+assert_contains "$plain_http_device_output" "plain HTTP" "unsaved non-loopback plain-HTTP --device fails closed"
+
+# Remote im and agent commands route through the authenticated Admin API
+assert_json "$(client agent list --json)" 'type == "object" or type == "array"' "remote agent list --json reaches target Admin API"
+client im provider list --json >/dev/null
+pass "remote im provider list --json reaches target Admin API"
 
 client script delete request "$SCRIPT_NAME" >/dev/null
 client value delete "$VALUE_NAME" >/dev/null

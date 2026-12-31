@@ -7,10 +7,8 @@ use bifrost_core::{BifrostError, Result};
 
 use crate::cli::{AgentScheduleCommands, AgentScheduleUpdateArgs, AgentScheduleUpsertArgs};
 
-const MANAGER_SCHEDULES_API: &str = "/_bifrost/api/im-gateway/manager/schedules";
-
 fn schedule_url(host: &str, port: u16, path: &str) -> String {
-    format!("http://{host}:{port}{MANAGER_SCHEDULES_API}{path}")
+    super::client::api_url_with_host(host, port, &format!("/im-gateway/manager/schedules{path}"))
 }
 
 fn parse_ureq_response(
@@ -59,7 +57,8 @@ fn with_caller_session(req: ureq::Request, caller_session: Option<&str>) -> ureq
 }
 
 fn http_get_json(url: &str, context: &str) -> Result<Value> {
-    let res = bifrost_core::direct_ureq_agent().get(url).call();
+    let agent = bifrost_core::direct_ureq_agent();
+    let res = super::client::authenticated_request(&agent, "GET", url).call();
     parse_ureq_response(res, context)
 }
 
@@ -69,7 +68,11 @@ fn http_post_json(
     caller_session: Option<&str>,
     context: &str,
 ) -> Result<Value> {
-    let req = with_caller_session(bifrost_core::direct_ureq_agent().post(url), caller_session);
+    let agent = bifrost_core::direct_ureq_agent();
+    let req = with_caller_session(
+        super::client::authenticated_request(&agent, "POST", url),
+        caller_session,
+    );
     parse_ureq_response(req.send_json(body), context)
 }
 
@@ -79,16 +82,18 @@ fn http_patch_json(
     caller_session: Option<&str>,
     context: &str,
 ) -> Result<Value> {
+    let agent = bifrost_core::direct_ureq_agent();
     let req = with_caller_session(
-        bifrost_core::direct_ureq_agent().request("PATCH", url),
+        super::client::authenticated_request(&agent, "PATCH", url),
         caller_session,
     );
     parse_ureq_response(req.send_json(body), context)
 }
 
 fn http_delete_json(url: &str, caller_session: Option<&str>, context: &str) -> Result<Value> {
+    let agent = bifrost_core::direct_ureq_agent();
     let req = with_caller_session(
-        bifrost_core::direct_ureq_agent().delete(url),
+        super::client::authenticated_request(&agent, "DELETE", url),
         caller_session,
     );
     parse_ureq_response(req.call(), context)

@@ -2545,7 +2545,13 @@ pub struct RemoteInvokeResponse {
 // Allowed commands
 // ---------------------------------------------------------------------------
 
-pub const ALLOWED_COMMANDS: &[&str] = &["status", "search.stream", "traffic.list", "traffic.get"];
+pub const ALLOWED_COMMANDS: &[&str] = &[
+    "status",
+    "search.stream",
+    "traffic.list",
+    "traffic.get",
+    "admin.http",
+];
 
 pub fn is_allowed_command(command: &str) -> bool {
     ALLOWED_COMMANDS.contains(&command)

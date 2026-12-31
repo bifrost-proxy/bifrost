@@ -25,6 +25,7 @@ mod metrics;
 pub mod ops;
 pub mod policy;
 pub(crate) mod port;
+pub(crate) mod relay_admin_bridge;
 pub mod remote;
 pub mod remote_automation;
 mod remote_grant;

@@ -18,7 +18,7 @@ pub struct DevtoolsGlobalArgs {
         long = "device",
         global = true,
         value_name = "DEVICE",
-        help = "Target saved Client target name or http(s):// Admin URL (local by default)"
+        help = "Target saved Client target name, paired Remote Invoke device, or http(s):// Admin URL (local by default)"
     )]
     pub device: Option<String>,
     #[arg(long, global = true, help = "Target page ID or unique prefix")]

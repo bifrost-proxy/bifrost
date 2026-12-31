@@ -1,6 +1,6 @@
-use std::io::Read;
+use std::io::{BufRead, BufReader, ErrorKind, Read};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bifrost_core::direct_ureq_agent_builder;
 use serde::Serialize;
@@ -159,6 +159,39 @@ impl AdminJsonClient {
         parse_json_response(resp, api_path)
     }
 
+    pub fn post_json_or_sse(
+        &self,
+        api_path: &str,
+        body: &Value,
+        max_sse_events: usize,
+        max_sse_bytes: usize,
+    ) -> AgentCliResult<Value> {
+        let agent = self.agent(self.timeout);
+        let resp = self
+            .req(&agent, "POST", api_path)
+            .set("Content-Type", "application/json")
+            .send_string(&body.to_string());
+        match resp {
+            Ok(ok) => {
+                let status = ok.status();
+                let content_type = ok.content_type().to_ascii_lowercase();
+                if content_type.contains("text/event-stream") {
+                    let deadline = Instant::now() + self.timeout;
+                    let reader = BufReader::new(ok.into_reader());
+                    return Ok(parse_sse_stream_reader(
+                        reader,
+                        status,
+                        deadline,
+                        max_sse_events,
+                        max_sse_bytes,
+                    ));
+                }
+                parse_json_response(Ok(ok), api_path)
+            }
+            Err(err) => Err(map_ureq_err(err, api_path)),
+        }
+    }
+
     pub fn post_empty(&self, api_path: &str) -> AgentCliResult<Value> {
         let agent = self.agent(self.timeout + Duration::from_secs(5));
         parse_json_response(self.req(&agent, "POST", api_path).call(), api_path)
@@ -239,6 +272,130 @@ fn parse_text_response(
             .map_err(|e| AgentCliError::new("IO_ERROR", format!("failed reading body: {e}"))),
         Err(err) => Err(map_ureq_err(err, api_path)),
     }
+}
+
+fn flush_sse_event(
+    event_name: &mut Option<String>,
+    event_id: &mut Option<String>,
+    data_lines: &mut Vec<String>,
+    events: &mut Vec<Value>,
+    traffic_id: &mut Option<String>,
+    applied_rules: &mut Option<Value>,
+) {
+    if data_lines.is_empty() && event_name.is_none() && event_id.is_none() {
+        return;
+    }
+    let raw_data = data_lines.join("\n");
+    data_lines.clear();
+    let parsed_data = serde_json::from_str::<Value>(&raw_data).unwrap_or_else(|_| json!(raw_data));
+    if traffic_id.is_none() {
+        if let Some(tid) = parsed_data.get("traffic_id").and_then(Value::as_str) {
+            if !tid.is_empty() {
+                *traffic_id = Some(tid.to_string());
+            }
+        }
+    }
+    if applied_rules.is_none() {
+        if let Some(rules) = parsed_data.get("applied_rules") {
+            *applied_rules = Some(rules.clone());
+        }
+    }
+    let mut entry = serde_json::Map::new();
+    if let Some(ev) = event_name.take() {
+        entry.insert("event".to_string(), json!(ev));
+    }
+    if let Some(id) = event_id.take() {
+        entry.insert("id".to_string(), json!(id));
+    }
+    entry.insert("data".to_string(), parsed_data);
+    events.push(Value::Object(entry));
+}
+
+pub(crate) fn parse_sse_stream_reader<R: BufRead>(
+    mut reader: R,
+    status: u16,
+    deadline: Instant,
+    max_events: usize,
+    max_bytes: usize,
+) -> Value {
+    let mut events = Vec::new();
+    let mut event_name: Option<String> = None;
+    let mut event_id: Option<String> = None;
+    let mut data_lines: Vec<String> = Vec::new();
+    let mut traffic_id: Option<String> = None;
+    let mut applied_rules: Option<Value> = None;
+    let mut total_bytes = 0usize;
+    let mut truncated = false;
+    let mut line = String::new();
+
+    loop {
+        if Instant::now() >= deadline {
+            truncated = true;
+            break;
+        }
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(n) => {
+                total_bytes = total_bytes.saturating_add(n);
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                if trimmed.is_empty() {
+                    flush_sse_event(
+                        &mut event_name,
+                        &mut event_id,
+                        &mut data_lines,
+                        &mut events,
+                        &mut traffic_id,
+                        &mut applied_rules,
+                    );
+                    if events.len() >= max_events {
+                        truncated = true;
+                        break;
+                    }
+                } else if trimmed.starts_with(':') {
+                    // SSE comment / keep-alive heartbeat
+                } else if let Some(rest) = trimmed.strip_prefix("data:") {
+                    data_lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
+                } else if let Some(rest) = trimmed.strip_prefix("event:") {
+                    event_name = Some(rest.strip_prefix(' ').unwrap_or(rest).to_string());
+                } else if let Some(rest) = trimmed.strip_prefix("id:") {
+                    event_id = Some(rest.strip_prefix(' ').unwrap_or(rest).to_string());
+                }
+                if total_bytes >= max_bytes {
+                    truncated = true;
+                    break;
+                }
+            }
+            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                truncated = true;
+                break;
+            }
+            Err(_) => {
+                truncated = true;
+                break;
+            }
+        }
+    }
+
+    flush_sse_event(
+        &mut event_name,
+        &mut event_id,
+        &mut data_lines,
+        &mut events,
+        &mut traffic_id,
+        &mut applied_rules,
+    );
+
+    json!({
+        "status": status,
+        "streaming": true,
+        "content_type": "text/event-stream",
+        "traffic_id": traffic_id.unwrap_or_default(),
+        "applied_rules": applied_rules.unwrap_or_else(|| json!([])),
+        "event_count": events.len(),
+        "truncated": truncated,
+        "events": events,
+    })
 }
 
 fn parse_json_response(
@@ -491,5 +648,100 @@ mod tests {
             unreachable.get_json("/x").unwrap_err().body.code,
             "PROXY_UNREACHABLE"
         );
+    }
+
+    #[test]
+    fn parse_sse_stream_reader_parses_events_skips_heartbeats_and_honors_caps() {
+        let raw = concat!(
+            ": ka\n\n",
+            "event: message\n",
+            "id: 1\n",
+            "data: {\"type_\":\"connection\",\"traffic_id\":\"tr-sse-1\",\"applied_rules\":[]}\n\n",
+            "event: message\n",
+            "data: {\"chunk\":\"hello\"}\n\n",
+            "data: plain-line\n\n"
+        );
+        let parsed = parse_sse_stream_reader(
+            std::io::Cursor::new(raw.as_bytes()),
+            200,
+            Instant::now() + Duration::from_secs(5),
+            10,
+            4096,
+        );
+        assert_eq!(parsed["streaming"], json!(true));
+        assert_eq!(parsed["traffic_id"], json!("tr-sse-1"));
+        assert_eq!(parsed["event_count"], json!(3));
+        assert_eq!(parsed["truncated"], json!(false));
+        assert_eq!(parsed["events"][0]["id"], json!("1"));
+        assert_eq!(parsed["events"][1]["data"]["chunk"], json!("hello"));
+        assert_eq!(parsed["events"][2]["data"], json!("plain-line"));
+
+        let capped = parse_sse_stream_reader(
+            std::io::Cursor::new(raw.as_bytes()),
+            200,
+            Instant::now() + Duration::from_secs(5),
+            1,
+            4096,
+        );
+        assert_eq!(capped["event_count"], json!(1));
+        assert_eq!(capped["truncated"], json!(true));
+    }
+
+    struct ErrReader(ErrorKind);
+    impl Read for ErrReader {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(self.0, "simulated io error"))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sse_reader_and_post_json_or_sse_cover_error_and_limit_paths() {
+        let expired = parse_sse_stream_reader(
+            std::io::Cursor::new(b"data: a\n\n".as_slice()),
+            200,
+            Instant::now(),
+            10,
+            4096,
+        );
+        assert_eq!(expired["truncated"], json!(true));
+
+        let byte_capped = parse_sse_stream_reader(
+            std::io::Cursor::new(b"data: 0123456789\n\n".as_slice()),
+            200,
+            Instant::now() + Duration::from_secs(5),
+            10,
+            4,
+        );
+        assert_eq!(byte_capped["truncated"], json!(true));
+
+        let timed_out = parse_sse_stream_reader(
+            BufReader::new(ErrReader(ErrorKind::TimedOut)),
+            200,
+            Instant::now() + Duration::from_secs(5),
+            10,
+            4096,
+        );
+        assert_eq!(timed_out["truncated"], json!(true));
+
+        let broken = parse_sse_stream_reader(
+            BufReader::new(ErrReader(ErrorKind::BrokenPipe)),
+            200,
+            Instant::now() + Duration::from_secs(5),
+            10,
+            4096,
+        );
+        assert_eq!(broken["truncated"], json!(true));
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/_bifrost/api/fail-sse"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+            .mount(&server)
+            .await;
+        let client = AdminJsonClient::with_base_url(server.uri(), Duration::from_secs(2));
+        let err = client
+            .post_json_or_sse("/fail-sse", &json!({}), 10, 4096)
+            .unwrap_err();
+        assert_eq!(err.body.code, "SERVER_ERROR");
     }
 }

@@ -1,3 +1,4 @@
+pub mod admin_http_proxy;
 mod audit_log;
 pub mod call_history_store;
 pub mod config;

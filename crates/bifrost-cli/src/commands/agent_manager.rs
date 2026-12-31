@@ -5,8 +5,6 @@ use serde_json::{json, Value};
 
 use bifrost_core::{BifrostError, Result};
 
-const MANAGER_API_PREFIX: &str = "/_bifrost/api/im-gateway/manager";
-
 pub(crate) struct SpawnCommandArgs {
     pub prompt: String,
     pub name: Option<String>,
@@ -31,7 +29,7 @@ pub(crate) struct SpawnCommandArgs {
 }
 
 pub(crate) fn manager_url(host: &str, port: u16, path: &str) -> String {
-    format!("http://{host}:{port}{MANAGER_API_PREFIX}{path}")
+    super::client::api_url_with_host(host, port, &format!("/im-gateway/manager{path}"))
 }
 
 fn parse_ureq_response(
@@ -62,19 +60,20 @@ fn parse_ureq_response(
 }
 
 pub(crate) fn http_get_json(url: &str, context: &str) -> Result<Value> {
-    let res = bifrost_core::direct_ureq_agent().get(url).call();
+    let agent = bifrost_core::direct_ureq_agent();
+    let res = super::client::authenticated_request(&agent, "GET", url).call();
     parse_ureq_response(res, context)
 }
 
 fn http_post_json(url: &str, body: &Value, context: &str) -> Result<Value> {
-    let res = bifrost_core::direct_ureq_agent().post(url).send_json(body);
+    let agent = bifrost_core::direct_ureq_agent();
+    let res = super::client::authenticated_request(&agent, "POST", url).send_json(body);
     parse_ureq_response(res, context)
 }
 
 fn http_delete_json(url: &str, body: &Value, context: &str) -> Result<Value> {
-    let res = bifrost_core::direct_ureq_agent()
-        .delete(url)
-        .send_json(body);
+    let agent = bifrost_core::direct_ureq_agent();
+    let res = super::client::authenticated_request(&agent, "DELETE", url).send_json(body);
     parse_ureq_response(res, context)
 }
 

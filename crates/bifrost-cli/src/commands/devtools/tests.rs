@@ -913,6 +913,45 @@ fn wiremock_covers_full_devtools_cli_suite() {
     );
 }
 
+async fn drain_http_and_reply(mut s: tokio::net::TcpStream, body: &str) {
+    let mut buf = Vec::with_capacity(2048);
+    let mut tmp = [0u8; 2048];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        match tokio::io::AsyncReadExt::read(&mut s, &mut tmp).await {
+            Ok(0) | Err(_) => break buf.len(),
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end]);
+    let content_len = head
+        .lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.trim()
+                .eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse::<usize>().ok())?
+        })
+        .unwrap_or(0);
+    let expected_total = header_end.saturating_add(4).saturating_add(content_len);
+    while buf.len() < expected_total {
+        match tokio::io::AsyncReadExt::read(&mut s, &mut tmp).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+        }
+    }
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let _ = tokio::io::AsyncWriteExt::write_all(&mut s, resp.as_bytes()).await;
+    let _ = tokio::io::AsyncWriteExt::flush(&mut s).await;
+    let _ = tokio::io::AsyncWriteExt::shutdown(&mut s).await;
+}
+
 #[test]
 fn websocket_watch_and_cdp_call_work_against_local_ws_server() {
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -929,27 +968,9 @@ fn websocket_watch_and_cdp_call_work_against_local_ws_server() {
                     let n = stream.peek(&mut buf).await.unwrap_or(0);
                     let head = String::from_utf8_lossy(&buf[..n]).to_string();
                     if head.starts_with("POST /_bifrost/api/devtools/sessions") {
-                        let mut s = stream;
-                        let mut trash = [0u8; 2048];
-                        let _ = tokio::io::AsyncReadExt::read(&mut s, &mut trash).await;
-                        let body = r#"{"session_id":"bdt_test_ws"}"#;
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            body.len(),
-                            body
-                        );
-                        let _ = tokio::io::AsyncWriteExt::write_all(&mut s, resp.as_bytes()).await;
+                        drain_http_and_reply(stream, r#"{"session_id":"bdt_test_ws"}"#).await;
                     } else if head.starts_with("DELETE /_bifrost/api/devtools/sessions/") {
-                        let mut s = stream;
-                        let mut trash = [0u8; 2048];
-                        let _ = tokio::io::AsyncReadExt::read(&mut s, &mut trash).await;
-                        let body = r#"{"ok":true,"closed":true}"#;
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            body.len(),
-                            body
-                        );
-                        let _ = tokio::io::AsyncWriteExt::write_all(&mut s, resp.as_bytes()).await;
+                        drain_http_and_reply(stream, r#"{"ok":true,"closed":true}"#).await;
                     } else if head.contains("/ws") || head.contains("/cdp/") {
                         let is_cdp = head.contains("/cdp/");
                         if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
@@ -1505,26 +1526,11 @@ fn websocket_watch_text_and_cdp_error_paths() {
                     let n = stream.peek(&mut buf).await.unwrap_or(0);
                     let head = String::from_utf8_lossy(&buf[..n]).to_string();
                     if head.starts_with("POST /_bifrost/api/devtools/sessions") {
-                        let mut s = stream;
-                        let mut trash = [0u8; 2048];
-                        let _ = tokio::io::AsyncReadExt::read(&mut s, &mut trash).await;
-                        let body = r#"{"session_id":"bdt_txt_ws"}"#;
-                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
-                        let _ = tokio::io::AsyncWriteExt::write_all(&mut s, resp.as_bytes()).await;
+                        drain_http_and_reply(stream, r#"{"session_id":"bdt_txt_ws"}"#).await;
                     } else if head.starts_with("GET /_bifrost/api/devtools/network/traffic/") {
-                        let mut s = stream;
-                        let mut trash = [0u8; 2048];
-                        let _ = tokio::io::AsyncReadExt::read(&mut s, &mut trash).await;
-                        let body = r#"{"ok":true,"traffic_id":"tr-live-1"}"#;
-                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
-                        let _ = tokio::io::AsyncWriteExt::write_all(&mut s, resp.as_bytes()).await;
+                        drain_http_and_reply(stream, r#"{"ok":true,"traffic_id":"tr-live-1"}"#).await;
                     } else if head.starts_with("DELETE /_bifrost/api/devtools/sessions/") {
-                        let mut s = stream;
-                        let mut trash = [0u8; 2048];
-                        let _ = tokio::io::AsyncReadExt::read(&mut s, &mut trash).await;
-                        let body = r#"{"ok":true,"closed":true}"#;
-                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
-                        let _ = tokio::io::AsyncWriteExt::write_all(&mut s, resp.as_bytes()).await;
+                        drain_http_and_reply(stream, r#"{"ok":true,"closed":true}"#).await;
                     } else if head.contains("/ws") {
                         if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
                             for msg in [

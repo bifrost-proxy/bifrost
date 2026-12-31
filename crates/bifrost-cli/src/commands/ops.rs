@@ -614,12 +614,13 @@ pub fn execute_agent_skills(client: &AdminJsonClient, action: AgentSkillsCommand
         AgentSkillsCommands::Test { name, input, .. } => serde_json::from_str::<Value>(&input)
             .map_err(|e| AgentCliError::usage(format!("invalid --input JSON: {e}")))
             .and_then(|v| {
+                let payload = build_agent_skill_test_payload(v);
                 client.post_json(
                     &format!(
                         "/im-gateway/agent/skills/{}/test",
                         urlencoding::encode(&name)
                     ),
-                    &v,
+                    &payload,
                 )
             }),
     };
@@ -641,6 +642,15 @@ pub fn execute_agent_skills(client: &AdminJsonClient, action: AgentSkillsCommand
     }
 }
 
+fn build_agent_skill_test_payload(input: Value) -> Value {
+    if let Some(obj) = input.as_object() {
+        if obj.contains_key("inputs") && obj.keys().all(|k| k == "inputs" || k == "timeout_ms") {
+            return input;
+        }
+    }
+    json!({ "inputs": input })
+}
+
 fn read_json_file(path: &std::path::Path) -> AgentCliResult<Value> {
     let text = std::fs::read_to_string(path).map_err(|e| {
         AgentCliError::new(
@@ -656,7 +666,7 @@ fn read_json_file(path: &std::path::Path) -> AgentCliResult<Value> {
 mod tests {
     use super::*;
     use crate::commands::agent_cli_http::EXIT_USAGE;
-    use wiremock::matchers::{method, path};
+    use wiremock::matchers::{body_json, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[test]
@@ -822,6 +832,7 @@ mod tests {
                 .await;
             Mock::given(method("POST"))
                 .and(path("/_bifrost/api/im-gateway/agent/skills/demo/test"))
+                .and(body_json(json!({"inputs": {"query": "hi"}})))
                 .respond_with(ResponseTemplate::new(200).set_body_json(json!({"output": "ok"})))
                 .mount(&server)
                 .await;
@@ -1157,6 +1168,28 @@ mod tests {
                 }
             ),
             EXIT_OK
+        );
+    }
+
+    #[test]
+    fn build_agent_skill_test_payload_wraps_raw_inputs_and_preserves_envelope() {
+        assert_eq!(
+            build_agent_skill_test_payload(json!({"city": "Beijing"})),
+            json!({"inputs": {"city": "Beijing"}})
+        );
+        assert_eq!(
+            build_agent_skill_test_payload(json!({})),
+            json!({"inputs": {}})
+        );
+        assert_eq!(
+            build_agent_skill_test_payload(
+                json!({"inputs": {"city": "Beijing"}, "timeout_ms": 5000})
+            ),
+            json!({"inputs": {"city": "Beijing"}, "timeout_ms": 5000})
+        );
+        assert_eq!(
+            build_agent_skill_test_payload(json!({"inputs": "raw", "other": 1})),
+            json!({"inputs": {"inputs": "raw", "other": 1}})
         );
     }
 }

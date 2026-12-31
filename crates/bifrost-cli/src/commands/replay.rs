@@ -217,7 +217,12 @@ fn execute_unified_request(
     }
     payload.insert("rule_config".to_string(), rule_config);
     payload.insert("timeout_ms".to_string(), json!(timeout_ms));
-    client.post_json("/replay/execute/unified", &Value::Object(payload))
+    client.post_json_or_sse(
+        "/replay/execute/unified",
+        &Value::Object(payload),
+        500,
+        1024 * 1024,
+    )
 }
 
 fn render_exec_result(resp: &Value, format: DevtoolsFormat) {
@@ -225,6 +230,27 @@ fn render_exec_result(resp: &Value, format: DevtoolsFormat) {
     let payload = json!({ "ok": true, "result": data });
     match format {
         DevtoolsFormat::Text => {
+            if data["streaming"].as_bool().unwrap_or(false) {
+                let count = data["event_count"].as_u64().unwrap_or(0);
+                let tid = data["traffic_id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("-");
+                println!(
+                    "HTTP {} (SSE stream, {} events) traffic_id={}",
+                    data["status"].as_u64().unwrap_or(200),
+                    count,
+                    tid,
+                );
+                for ev in data["events"].as_array().into_iter().flatten() {
+                    let kind = ev["event"].as_str().unwrap_or("message");
+                    println!("  [{kind}] {}", ev["data"]);
+                }
+                if data["truncated"].as_bool().unwrap_or(false) {
+                    println!("... stream truncated at CLI capture limit");
+                }
+                return;
+            }
             println!(
                 "HTTP {} ({}ms) traffic_id={}",
                 data["status"].as_u64().unwrap_or(0),
@@ -241,6 +267,69 @@ fn render_exec_result(resp: &Value, format: DevtoolsFormat) {
             }
         }
         _ => print_json_value(&payload, format),
+    }
+}
+
+fn serialize_saved_replay_body(body_val: Option<&Value>) -> AgentCliResult<Option<String>> {
+    let Some(body_obj) = body_val.and_then(Value::as_object) else {
+        return Ok(None);
+    };
+    let body_type = body_obj
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("none");
+    match body_type {
+        "none" => Ok(None),
+        "raw" => Ok(body_obj
+            .get("content")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)),
+        "x-www-form-urlencoded" => {
+            let mut ser = url::form_urlencoded::Serializer::new(String::new());
+            if let Some(items) = body_obj.get("form_data").and_then(Value::as_array) {
+                for item in items {
+                    if !item["enabled"].as_bool().unwrap_or(true) {
+                        continue;
+                    }
+                    let key = item["key"].as_str().unwrap_or("");
+                    if key.is_empty() {
+                        continue;
+                    }
+                    let value = item["value"].as_str().unwrap_or("");
+                    ser.append_pair(key, value);
+                }
+            }
+            let encoded = ser.finish();
+            Ok((!encoded.is_empty()).then_some(encoded))
+        }
+        "form-data" => {
+            let mut map = serde_json::Map::new();
+            if let Some(items) = body_obj.get("form_data").and_then(Value::as_array) {
+                for item in items {
+                    if !item["enabled"].as_bool().unwrap_or(true) {
+                        continue;
+                    }
+                    let key = item["key"].as_str().unwrap_or("");
+                    if key.is_empty() {
+                        continue;
+                    }
+                    let value = item["value"].as_str().unwrap_or("");
+                    map.insert(key.to_string(), json!(value));
+                }
+            }
+            if map.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(Value::Object(map).to_string()))
+            }
+        }
+        "binary" => Err(AgentCliError::usage(
+            "saved replay request with body type 'binary' is not supported by CLI replay yet",
+        )),
+        other => Err(AgentCliError::usage(format!(
+            "unsupported saved replay body type '{other}'"
+        ))),
     }
 }
 
@@ -425,10 +514,7 @@ fn handle_request(
                         .collect()
                 })
                 .unwrap_or_default();
-            let body = req_obj
-                .get("body")
-                .and_then(|b| b.get("content").and_then(Value::as_str))
-                .map(str::to_string);
+            let body = serialize_saved_replay_body(req_obj.get("body"))?;
             let resp = execute_unified_request(
                 client,
                 method,
@@ -879,5 +965,130 @@ mod tests {
 
         let alias = Cli::try_parse_from(["bifrost", "rp", "stats", "--json"]).unwrap();
         assert!(matches!(alias.command, Some(Commands::Replay(_))));
+    }
+
+    #[test]
+    fn replay_exec_handles_sse_and_saved_form_bodies() {
+        assert_eq!(
+            serialize_saved_replay_body(Some(&json!({
+                "type": "x-www-form-urlencoded",
+                "form_data": [
+                    {"key": "a", "value": "1 2", "enabled": true},
+                    {"key": "skip", "value": "x", "enabled": false},
+                    {"key": "", "value": "empty-key", "enabled": true},
+                    {"key": "b", "value": "x&y", "enabled": true}
+                ]
+            })))
+            .unwrap(),
+            Some("a=1+2&b=x%26y".to_string())
+        );
+        assert_eq!(
+            serialize_saved_replay_body(Some(&json!({
+                "type": "form-data",
+                "form_data": [
+                    {"key": "name", "value": "alice", "enabled": true},
+                    {"key": "disabled", "value": "no", "enabled": false}
+                ]
+            })))
+            .unwrap(),
+            Some(r#"{"name":"alice"}"#.to_string())
+        );
+        assert_eq!(
+            serialize_saved_replay_body(Some(&json!({"type": "none"}))).unwrap(),
+            None
+        );
+        assert!(serialize_saved_replay_body(Some(&json!({"type": "binary"}))).is_err());
+        assert!(serialize_saved_replay_body(Some(&json!({"type": "custom"}))).is_err());
+        assert_eq!(serialize_saved_replay_body(None).unwrap(), None);
+        assert_eq!(
+            serialize_saved_replay_body(Some(&json!({
+                "type": "form-data",
+                "form_data": [{"key": "", "value": "ignored", "enabled": true}]
+            })))
+            .unwrap(),
+            None
+        );
+        render_exec_result(
+            &json!({
+                "status": 200,
+                "streaming": true,
+                "event_count": 1,
+                "truncated": true,
+                "traffic_id": "",
+                "events": [{"event": "message", "data": "x"}]
+            }),
+            DevtoolsFormat::Text,
+        );
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let server = rt.block_on(async {
+            let server = MockServer::start().await;
+            let sse_body = concat!(
+                ": ka\n\n",
+                "event: message\n",
+                "data: {\"type_\":\"connection\",\"traffic_id\":\"tr-sse-9\",\"applied_rules\":[]}\n\n",
+                "event: message\n",
+                "data: {\"delta\":\"ok\"}\n\n"
+            );
+            Mock::given(method("POST"))
+                .and(path("/_bifrost/api/replay/execute/unified"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_raw(sse_body, "text/event-stream"),
+                )
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/_bifrost/api/replay/requests/form-req"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "data": {
+                        "id": "form-req",
+                        "method": "POST",
+                        "url": "https://api.test/form",
+                        "headers": [],
+                        "body": {
+                            "type": "x-www-form-urlencoded",
+                            "form_data": [{"key": "k", "value": "v", "enabled": true}]
+                        }
+                    }
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/_bifrost/api/replay/requests/bin-req"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "data": {
+                        "id": "bin-req",
+                        "method": "POST",
+                        "url": "https://api.test/bin",
+                        "headers": [],
+                        "body": {"type": "binary", "binary_file": "a.bin"}
+                    }
+                })))
+                .mount(&server)
+                .await;
+            server
+        });
+        let client = AdminJsonClient::with_base_url(server.uri(), Duration::from_secs(2));
+
+        let inv_text = parse_rp(&["exec", "GET", "https://api.test/events"]);
+        assert_eq!(
+            execute_replay_command(&client, inv_text.action, DevtoolsFormat::Text, 2_000),
+            EXIT_OK
+        );
+        let inv_json = parse_rp(&["exec", "GET", "https://api.test/events", "--json"]);
+        assert_eq!(
+            execute_replay_command(&client, inv_json.action, DevtoolsFormat::Json, 2_000),
+            EXIT_OK
+        );
+        let inv_form = parse_rp(&["request", "run", "form-req", "--json"]);
+        assert_eq!(
+            execute_replay_command(&client, inv_form.action, DevtoolsFormat::Json, 2_000),
+            EXIT_OK
+        );
+        let inv_bin = parse_rp(&["request", "run", "bin-req", "--json"]);
+        assert_eq!(
+            execute_replay_command(&client, inv_bin.action, DevtoolsFormat::Json, 2_000),
+            EXIT_USAGE
+        );
     }
 }

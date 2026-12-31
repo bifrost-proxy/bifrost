@@ -10,8 +10,6 @@ use bifrost_core::Result;
 
 use crate::cli::AgentCommands;
 
-const CHAT_GATEWAY_API: &str = "/_bifrost/api/im-gateway/chat";
-
 pub fn handle_agent_command(
     host: &str,
     port: u16,
@@ -370,15 +368,16 @@ fn handle_agent_guide(
             "guide message cannot be empty".to_string(),
         ));
     }
-    let url = format!(
-        "http://{}:{}{}/sessions/{}/guide",
+    let url = super::client::api_url_with_host(
         host,
         port,
-        CHAT_GATEWAY_API,
-        urlencoding::encode(session),
+        &format!(
+            "/im-gateway/chat/sessions/{}/guide",
+            urlencoding::encode(session)
+        ),
     );
-    let response = bifrost_core::direct_ureq_agent()
-        .post(&url)
+    let agent = bifrost_core::direct_ureq_agent();
+    let response = super::client::authenticated_request(&agent, "POST", &url)
         .send_json(json!({"message": message}))
         .map_err(|error| {
             bifrost_core::BifrostError::Network(format!(
@@ -520,7 +519,7 @@ fn handle_agent_run(host: &str, port: u16, options: AgentRunOptions<'_>) -> Resu
     }
 
     // Execute the run via streaming endpoint
-    let url = format!("http://{}:{}{}/stream", host, port, CHAT_GATEWAY_API);
+    let url = super::client::api_url_with_host(host, port, "/im-gateway/chat/stream");
     debug!(url = %url, runner_id = %runner_id, "agent run: POST stream");
 
     if !raw_json {
@@ -531,8 +530,8 @@ fn handle_agent_run(host: &str, port: u16, options: AgentRunOptions<'_>) -> Resu
         );
     }
 
-    let resp = bifrost_core::direct_ureq_agent()
-        .post(&url)
+    let agent = bifrost_core::direct_ureq_agent();
+    let resp = super::client::authenticated_request(&agent, "POST", &url)
         .send_json(&body)
         .map_err(|error| match error {
             ureq::Error::Status(status, response) => {
@@ -725,11 +724,11 @@ fn clear_status_line(raw_json: bool) {
 // ─── Runner selection ─────────────────────────────────────────────────────────
 
 fn select_runner_interactively(host: &str, port: u16) -> Result<String> {
-    let url = format!("http://{}:{}{}/config", host, port, CHAT_GATEWAY_API);
+    let url = super::client::api_url_with_host(host, port, "/im-gateway/chat/config");
     debug!(url = %url, "agent: fetching chat-gateway config");
 
-    let resp = bifrost_core::direct_ureq_agent()
-        .get(&url)
+    let agent = bifrost_core::direct_ureq_agent();
+    let resp = super::client::authenticated_request(&agent, "GET", &url)
         .call()
         .map_err(|e| {
             bifrost_core::BifrostError::Network(format!(
