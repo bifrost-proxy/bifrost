@@ -555,6 +555,7 @@ async fn invalidate_connection(spec: &QuicUpstreamSpec, failed: &Arc<PooledConne
 
 async fn open_tcp_on_conn(
     conn: &Connection,
+    prefix: &[u8],
     protocol: QuicUpstreamProtocol,
     target_addr: &Address,
 ) -> Result<QuicClientStream> {
@@ -567,7 +568,11 @@ async fn open_tcp_on_conn(
     let mut frame = if hy { vec![0x44, 0x01] } else { vec![5, 1] };
     frame.extend(packet::encode_addr(hy, target_addr));
     if hy {
-        frame.push(0); // zero padding length
+        // Zero padding length.
+        frame.push(0);
+        // The gateway may need the ClientHello to choose a route before
+        // replying. Keep the target unchanged and never retry this write.
+        frame.extend_from_slice(prefix);
     }
     timeout(CONNECT_TIMEOUT, send.write_all(&frame))
         .await
@@ -592,10 +597,20 @@ pub(crate) async fn open_tcp(
     port: u16,
     feedback: Option<&dyn UpstreamFeedback>,
 ) -> Result<QuicClientStream> {
+    open_tcp_with_prefix(spec, host, port, feedback, &[]).await
+}
+
+pub(crate) async fn open_tcp_with_prefix(
+    spec: &QuicUpstreamSpec,
+    host: &str,
+    port: u16,
+    feedback: Option<&dyn UpstreamFeedback>,
+    prefix: &[u8],
+) -> Result<QuicClientStream> {
     let target_addr = parse_target(host, port)
         .map_err(|e| BifrostError::Parse(format!("Invalid target {host}:{port}: {e}")))?;
     let pooled = acquire_connection(spec, feedback).await?;
-    match open_tcp_on_conn(&pooled.connection, spec.protocol, &target_addr).await {
+    match open_tcp_on_conn(&pooled.connection, prefix, spec.protocol, &target_addr).await {
         Ok(stream) => {
             pooled.touch().await;
             Ok(stream)

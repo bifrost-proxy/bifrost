@@ -202,6 +202,7 @@
 | [listener-routing.md](./listener-routing.md) | 监听端口与选择节点 | 6 | 环境配置、主机改写与选择组、HTTPS 流量归属、临时端口进程识别、发布后的首次请求 |
 | [https-upstream-proxy.md](./https-upstream-proxy.md) | HTTPS 上游和管理入口 | 7 | 上游认证、证书指纹、WebUI 根证书下载、CLI 导出及重启验证 |
 | [vpn-adaptive.md](./vpn-adaptive.md) | QUIC 按连接调节 | 2 | 双客户端弱网、对照与互通 |
+| [vpn-sg-reliability.md](./vpn-sg-reliability.md) | VPN 跨境链路 | 3 | 首包、QUIC 丢包与 WireGuard 回归 |
 | [quic-udp-dispatch.md](./quic-udp-dispatch.md) | Pooled QUIC UDP replies | 3 | Concurrent flows, TCP coexistence and link recovery |
 | [quic-tuning.md](./quic-tuning.md) | Hysteria 2 and TUIC transport settings | 3 | Live updates, conflicts, port changes and persistence |
 | [quic-health.md](./quic-health.md) | HTTP/3 页面和 QUIC 本机诊断 | 5 | 公开页面与鉴权边界、诊断分层、浏览器状态、真实 TCP/UDP、受控断线和重连 |

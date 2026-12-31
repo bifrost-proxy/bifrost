@@ -448,7 +448,13 @@ impl Exit {
             self.plan.paths.protocol(&path).unwrap_or(self.protocol)
         };
         let _proto_active = crate::metrics::ProtocolMetrics::enter_active(&self.plane, proto);
-        let up = match timeout(Duration::from_secs(30), self.open_tcp(&path, dst, &host)).await {
+        let mut pending = prefix.as_slice();
+        let up = match timeout(
+            Duration::from_secs(30),
+            self.open_tcp_with_prefix(&path, dst, &host, &mut pending),
+        )
+        .await
+        {
             Ok(res) => res?,
             Err(elapsed) => {
                 if !path.path.is_empty() {
@@ -458,11 +464,12 @@ impl Exit {
                 return Err(elapsed.into());
             }
         };
-        // Meter successful upstream writes and reads, including any replayed prefix.
+        // The confirmed CONNECT may already have carried the sniffed bytes.
+        meter.count(prefix.len() - pending.len(), 0);
         let mut up = meter.stream(up);
         tokio::select! {
             result=async{
-                up.write_all(&prefix).await?;
+                up.write_all(pending).await?;
                 tokio::io::copy_bidirectional_with_sizes(&mut stream, &mut up, 32768, 32768).await?;
                 Ok(())
             }=>{
@@ -488,6 +495,16 @@ impl Exit {
         path: &paths::Route,
         dst: SocketAddr,
         host: &str,
+    ) -> io::Result<bifrost_proxy::vpn_egress::Connection> {
+        self.open_tcp_with_prefix(path, dst, host, &mut &[][..])
+            .await
+    }
+    async fn open_tcp_with_prefix(
+        &self,
+        path: &paths::Route,
+        dst: SocketAddr,
+        host: &str,
+        prefix: &mut &[u8],
     ) -> io::Result<bifrost_proxy::vpn_egress::Connection> {
         let start = Instant::now();
         if path.path.is_empty() {
@@ -519,7 +536,7 @@ impl Exit {
                     return Err(err);
                 }
             };
-            match client.tcp(host, dst.port()).await {
+            match client.tcp_with_prefix(host, dst.port(), prefix).await {
                 Ok(conn) => {
                     let elapsed = start.elapsed();
                     self.plan

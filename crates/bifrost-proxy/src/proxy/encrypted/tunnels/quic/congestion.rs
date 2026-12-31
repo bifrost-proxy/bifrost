@@ -33,6 +33,7 @@ struct LossBrake {
     acked: u64,
     lost: u64,
     severe_flight: Option<u64>,
+    bulk: [u64; 2],
     cap: Option<u64>,
 }
 
@@ -54,8 +55,17 @@ impl LossBrake {
         // A single compressed ACK batch or random radio loss must not
         // collapse the window. Require two severe epochs and retain the
         // better delivery estimate of the pair.
-        if self.lost >= 8 * 1200 && self.lost.saturating_mul(4) >= total {
-            let flight = (self.acked as f64 * rtt.as_secs_f64() / elapsed.as_secs_f64()) as u64;
+        let flight = (self.acked as f64 * rtt.as_secs_f64() / elapsed.as_secs_f64()) as u64;
+        // A large delivery sample with persistent moderate loss can keep
+        // growing a stale BBR estimate even though goodput is flat. Only
+        // constrain bulk transfers after three consecutive full epochs.
+        let bulk = flight >= 512 * 1024 && self.lost.saturating_mul(10) >= total;
+        if bulk && (self.bulk[0] != 0 || self.cap.is_some()) {
+            let best = flight.max(self.bulk[0]).max(self.bulk[1]);
+            let target = best.saturating_add(best / 4);
+            self.cap = Some(self.cap.unwrap_or(native).min(native).min(target));
+            self.severe_flight = None;
+        } else if self.lost >= 8 * 1200 && self.lost.saturating_mul(4) >= total {
             if let Some(previous) = self.severe_flight.replace(flight) {
                 let target = previous.max(flight).saturating_mul(2).max(128 * 1024);
                 self.cap = Some(self.cap.unwrap_or(native).min(native).min(target));
@@ -63,10 +73,14 @@ impl LossBrake {
         } else {
             self.severe_flight = None;
             if let Some(cap) = self.cap {
-                let probe = cap.saturating_add((cap / 4).max(1200));
+                // Probe more slowly on high-BDP paths. A 25% increase every
+                // RTT can undo a bulk cap before another loss sample arrives.
+                let step = if cap >= 512 * 1024 { cap / 16 } else { cap / 4 };
+                let probe = cap.saturating_add(step.max(1200));
                 self.cap = (probe < native).then_some(probe);
             }
         }
+        self.bulk = if bulk { [self.bulk[1], flight] } else { [0; 2] };
         self.acked = 0;
         self.lost = 0;
         self.start = Some(now);
@@ -206,6 +220,33 @@ mod tests {
         a.brake.ack(t + period * 13, 1200, period, 300_000);
         assert_eq!(a.brake.cap, None);
         assert_eq!(a.brake.severe_flight, None);
+    }
+
+    #[test]
+    fn sustained_bulk_loss_reduces_overshoot_and_releases_on_recovery() {
+        let t = Instant::now();
+        let rtt = Duration::from_millis(60);
+        let mut brake = LossBrake::default();
+        brake.ack(t, 0, rtt, 8_000_000);
+        for i in 1..=3 {
+            brake.lost = 200_000;
+            brake.ack(t + rtt * i, 1_000_000, rtt, 8_000_000);
+            if i < 3 {
+                assert!(brake.cap.is_none());
+            }
+        }
+        assert_eq!(brake.cap, Some(1_250_000));
+        brake.lost = 300_000;
+        brake.ack(t + rtt * 4, 2_000_000, rtt, 8_000_000);
+        assert_eq!(brake.cap, Some(1_250_000));
+        brake.ack(t + rtt * 5, 1_000_000, rtt, 8_000_000);
+        assert_eq!(brake.cap, Some(1_328_125));
+        brake.lost = 200_000;
+        brake.ack(t + rtt * 6, 1_000_000, rtt, 8_000_000);
+        assert_eq!(brake.cap, Some(1_250_000));
+        brake.ack(t + rtt * 12, 1_000, rtt, 8_000_000);
+        assert!(brake.cap.is_none());
+        assert_eq!(brake.bulk, [0; 2]);
     }
 
     #[test]
