@@ -1,5 +1,6 @@
 [workspace]
 resolver = "2"
+exclude = ["vendor/glib"]
 members = [
   "crates/agent",
   "crates/bifrost-command",
@@ -116,4 +117,6 @@ ureq = { version = "2", default-features = false, features = [
 ] }
 
 [patch.crates-io]
+# GTK3 requires glib 0.18. See vendor/glib/BIFROST.md for the upstream fix.
+glib = { path = "vendor/glib" }
 sysproxy = { path = "vendor/sysproxy" }

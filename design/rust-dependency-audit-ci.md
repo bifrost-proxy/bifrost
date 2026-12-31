@@ -210,5 +210,5 @@ dependency-audit:
 - **不强制统一重复版本**：短期收益低、回归风险高；用 warn 维持可见度，等上游主要 crate 升级窗口再单独处置。
 - **不加 `cargo audit` 到 CI job**：advisory DB 需要联网、下游误报概率高，改由 Dependabot Security Alerts + 定期 human-review 覆盖。
 - **`cargo-udeps` 需要 nightly**：nightly 频繁变化，选择安装固定 `cargo-udeps 0.1.61` 而不是 `cargo install cargo-udeps --git`；上游发新版本时再统一升级。
-- **Tauri Linux stack 无法快速去 `glib 0.18`**：跨 gtk-rs major，短期只能等待上游；文档中显式列出并每期 Dependabot 复核时回顾。
+- **GTK3 与 glib 0.18**。根工作区和桌面工作区通过 [本地 glib 补丁](../vendor/glib/BIFROST.md) 回移上游对 RUSTSEC-2024-0429 的修复，保留 GTK3 的版本约束。每次依赖审计需人工复核本地副本的新增公告，并检查两个依赖树能否移除补丁。
 - **本地不跑 `make coverage`**：遵循 workspace no-local-coverage 规则，coverage 门禁交给远端 CI。
