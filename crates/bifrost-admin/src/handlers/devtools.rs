@@ -13,7 +13,7 @@ use crate::devtools::{
     bridge_command_queue_capacity, session_live_queue_capacity, BridgeClosePayload,
     BridgeConsolePayload, BridgeEvalPollPayload, BridgeEvalResultPayload, BridgeHelloPayload,
     BridgeNetworkPayload, BridgeNodeSelectedPayload, BridgeOverlayCommand, BridgeServerMessage,
-    DebugAdapterKind, DebugPage, DevtoolsMode, SharedBrowserDebugBroker,
+    DebugAdapterKind, DebugPage, DevtoolsGlobalEvent, DevtoolsMode, SharedBrowserDebugBroker,
 };
 use crate::state::SharedAdminState;
 use crate::{is_remote_access_enabled, validate_admin_jwt};
@@ -47,6 +47,41 @@ struct CommandRequest {
     command: String,
     #[serde(default)]
     params: serde_json::Value,
+    #[serde(default)]
+    caller_client_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RefreshRequest {
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    wait_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DevtoolsWaitRequest {
+    kind: String,
+    #[serde(default)]
+    page_id: Option<String>,
+    #[serde(default)]
+    tab_id: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    origin: Option<String>,
+    #[serde(default)]
+    level: Option<String>,
+    #[serde(default)]
+    contains: Option<String>,
+    #[serde(default)]
+    regex: Option<String>,
+    #[serde(default)]
+    method: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
 }
 
 pub async fn handle_devtools(
@@ -146,17 +181,171 @@ pub async fn handle_devtools(
         };
     }
 
+    if path == "/api/devtools/status" {
+        return match method {
+            Method::GET => {
+                let broker = state.devtools_broker.clone();
+                let summary = blocking(move || broker.status_summary()).await;
+                json_response(&summary)
+            }
+            _ => method_not_allowed(),
+        };
+    }
+
+    if path == "/api/devtools/wait" {
+        return match method {
+            Method::POST => handle_devtools_wait(req, state).await,
+            _ => method_not_allowed(),
+        };
+    }
+
     if path == "/api/devtools/pages" || path.starts_with("/api/devtools/pages?") {
         return match method {
             Method::GET => {
-                let online_only = req
-                    .uri()
-                    .query()
-                    .map(|q| q.contains("online=true"))
+                let query = parse_query(req.uri().query().unwrap_or_default());
+                let online_only = query.get("online").map(|v| v == "true").unwrap_or(false);
+                let include_all = query.get("all").map(|v| v == "true").unwrap_or(false);
+                let include_summary = query
+                    .get("include_summary")
+                    .map(|v| v == "true")
                     .unwrap_or(false);
                 let broker = state.devtools_broker.clone();
-                let pages = blocking(move || broker.list_debuggable_pages(online_only)).await;
-                json_response(&serde_json::json!({ "pages": pages }))
+                let payload = blocking(move || {
+                    let pages = if include_all {
+                        broker.list_pages(online_only)
+                    } else {
+                        broker.list_debuggable_pages(online_only)
+                    };
+                    if include_summary {
+                        let summaries: Vec<serde_json::Value> = pages
+                            .iter()
+                            .map(|page| {
+                                serde_json::json!({
+                                    "page_id": page.page_id,
+                                    "summary": broker.page_summary(page),
+                                })
+                            })
+                            .collect();
+                        serde_json::json!({ "pages": pages, "summaries": summaries })
+                    } else {
+                        serde_json::json!({ "pages": pages })
+                    }
+                })
+                .await;
+                json_response(&payload)
+            }
+            _ => method_not_allowed(),
+        };
+    }
+
+    if let Some(page_path) = path.strip_prefix("/api/devtools/pages/") {
+        let mut parts = page_path.split('/');
+        let Some(raw_page_id) = parts.next() else {
+            return error_response(StatusCode::BAD_REQUEST, "missing page id");
+        };
+        let page_id = urlencoding::decode(raw_page_id)
+            .map(|v| v.into_owned())
+            .unwrap_or_else(|_| raw_page_id.to_string());
+        let action = parts
+            .next()
+            .unwrap_or_default()
+            .split('?')
+            .next()
+            .unwrap_or_default();
+        let query = parse_query(req.uri().query().unwrap_or_default());
+        return match (method, action) {
+            (Method::GET, "") => {
+                let broker = state.devtools_broker.clone();
+                let pid = page_id.clone();
+                match blocking(move || {
+                    broker.resolve_page(&pid).map(|(page, migrated_from)| {
+                        let summary = broker.page_summary(&page);
+                        serde_json::json!({
+                            "page": page,
+                            "summary": summary,
+                            "migrated_from": migrated_from,
+                        })
+                    })
+                })
+                .await
+                {
+                    Ok(value) => json_response(&value),
+                    Err(err) => error_response(StatusCode::NOT_FOUND, &err),
+                }
+            }
+            (Method::GET, "snapshot") => {
+                let scope = query.get("scope").cloned();
+                let fresh = query.get("fresh").map(|v| v == "true").unwrap_or(false);
+                let timeout_ms = query.get("timeout_ms").and_then(|v| v.parse::<u64>().ok());
+                if fresh {
+                    match state
+                        .devtools_broker
+                        .refresh_page_snapshot(&page_id, scope, timeout_ms)
+                        .await
+                    {
+                        Ok(snapshot) => json_response(&snapshot),
+                        Err(err) if err.contains("timed out") => {
+                            error_response(StatusCode::GATEWAY_TIMEOUT, &err)
+                        }
+                        Err(err) if err.contains("not found") => {
+                            error_response(StatusCode::NOT_FOUND, &err)
+                        }
+                        Err(err) => error_response(StatusCode::BAD_REQUEST, &err),
+                    }
+                } else {
+                    let broker = state.devtools_broker.clone();
+                    let pid = page_id.clone();
+                    match blocking(move || broker.page_snapshot(&pid, scope.as_deref())).await {
+                        Ok(snapshot) => json_response(&snapshot),
+                        Err(err) => error_response(StatusCode::NOT_FOUND, &err),
+                    }
+                }
+            }
+            (Method::POST, "refresh") => {
+                let body = read_json::<RefreshRequest>(req)
+                    .await
+                    .unwrap_or(RefreshRequest {
+                        scope: None,
+                        wait_ms: None,
+                    });
+                match state
+                    .devtools_broker
+                    .refresh_page_snapshot(&page_id, body.scope, body.wait_ms)
+                    .await
+                {
+                    Ok(snapshot) => {
+                        json_response(&serde_json::json!({ "ok": true, "snapshot": snapshot }))
+                    }
+                    Err(err) if err.contains("timed out") => {
+                        error_response(StatusCode::GATEWAY_TIMEOUT, &err)
+                    }
+                    Err(err) if err.contains("not found") => {
+                        error_response(StatusCode::NOT_FOUND, &err)
+                    }
+                    Err(err) => error_response(StatusCode::BAD_REQUEST, &err),
+                }
+            }
+            (Method::POST, "commands") => {
+                let body = match read_json::<CommandRequest>(req).await {
+                    Ok(body) => body,
+                    Err(resp) => return resp,
+                };
+                match state
+                    .devtools_broker
+                    .command_for_page(&page_id, &body.command, body.params, body.caller_client_id)
+                    .await
+                {
+                    Ok(result) => {
+                        json_response(&serde_json::json!({ "ok": true, "result": result }))
+                    }
+                    Err(err) if err.contains("timed out") => {
+                        error_response(StatusCode::GATEWAY_TIMEOUT, &err)
+                    }
+                    Err(err) if err.contains("not found") => {
+                        error_response(StatusCode::NOT_FOUND, &err)
+                    }
+                    Err(err) => error_response(StatusCode::BAD_REQUEST, &err),
+                }
             }
             _ => method_not_allowed(),
         };
@@ -189,6 +378,12 @@ pub async fn handle_devtools(
         };
         let action = parts.next().unwrap_or_default();
         return match (method, action) {
+            (Method::DELETE, "") => {
+                let broker = state.devtools_broker.clone();
+                let sid = session_id.to_string();
+                let closed = blocking(move || broker.close_session(&sid)).await;
+                json_response(&serde_json::json!({ "ok": true, "closed": closed }))
+            }
             (Method::GET, "snapshot") => {
                 let broker = state.devtools_broker.clone();
                 let sid = session_id.to_string();
@@ -1767,6 +1962,302 @@ async fn read_json<T: for<'de> serde::Deserialize<'de>>(
         .map_err(|e| error_response(StatusCode::BAD_REQUEST, &format!("invalid json: {e}")))
 }
 
+fn status_matches_filter(status: Option<u16>, filter: &str) -> bool {
+    let trimmed = filter.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return true;
+    }
+    match trimmed.as_str() {
+        "failed" | "error" => status.map(|s| s == 0 || s >= 400).unwrap_or(true),
+        "2xx" => status.map(|s| (200..300).contains(&s)).unwrap_or(false),
+        "3xx" => status.map(|s| (300..400).contains(&s)).unwrap_or(false),
+        "4xx" => status.map(|s| (400..500).contains(&s)).unwrap_or(false),
+        "5xx" => status.map(|s| (500..600).contains(&s)).unwrap_or(false),
+        other => other
+            .parse::<u16>()
+            .map(|code| status == Some(code))
+            .unwrap_or(false),
+    }
+}
+
+fn page_matches_wait(
+    page: &DebugPage,
+    page_id: Option<&str>,
+    tab_id: Option<&str>,
+    url: Option<&str>,
+    origin: Option<&str>,
+) -> bool {
+    if let Some(pid) = page_id {
+        if page.page_id != pid && !page.page_id.starts_with(pid) {
+            return false;
+        }
+    }
+    if let Some(tid) = tab_id {
+        if page.bridge_tab_id.as_deref() != Some(tid) {
+            return false;
+        }
+    }
+    if let Some(u) = url {
+        if !page.url.contains(u) {
+            return false;
+        }
+    }
+    if let Some(o) = origin {
+        if !page.origin.contains(o) {
+            return false;
+        }
+    }
+    true
+}
+
+async fn handle_devtools_wait(
+    req: Request<Incoming>,
+    state: SharedAdminState,
+) -> Response<BoxBody> {
+    let body = match read_json::<DevtoolsWaitRequest>(req).await {
+        Ok(body) => body,
+        Err(resp) => return resp,
+    };
+    let kind = body.kind.trim().to_ascii_lowercase();
+    if !matches!(
+        kind.as_str(),
+        "page" | "console" | "network" | "node_selected"
+    ) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid wait kind; expected page|console|network|node_selected",
+        );
+    }
+    let compiled_regex = match body.regex.as_deref() {
+        Some(pattern) if !pattern.is_empty() => match regex::Regex::new(pattern) {
+            Ok(re) => Some(re),
+            Err(err) => {
+                return error_response(StatusCode::BAD_REQUEST, &format!("invalid regex: {err}"));
+            }
+        },
+        _ => None,
+    };
+    let timeout_ms = body.timeout_ms.unwrap_or(30_000).clamp(100, 300_000);
+    let started = std::time::Instant::now();
+    let mut rx = state.devtools_broker.subscribe_events();
+
+    if kind == "page" {
+        let broker = state.devtools_broker.clone();
+        let pid = body.page_id.clone();
+        let tid = body.tab_id.clone();
+        let url = body.url.clone();
+        let origin = body.origin.clone();
+        if let Some(page) = blocking(move || {
+            broker.list_debuggable_pages(true).into_iter().find(|p| {
+                page_matches_wait(
+                    p,
+                    pid.as_deref(),
+                    tid.as_deref(),
+                    url.as_deref(),
+                    origin.as_deref(),
+                )
+            })
+        })
+        .await
+        {
+            return json_response(&serde_json::json!({
+                "matched": true,
+                "kind": "page",
+                "waited_ms": started.elapsed().as_millis() as u64,
+                "event": page,
+            }));
+        }
+    }
+
+    let resolved_target_page = match body.page_id.as_deref() {
+        Some(sel) => state
+            .devtools_broker
+            .resolve_page(sel)
+            .map(|(p, _)| p.page_id)
+            .unwrap_or_else(|_| sel.to_string()),
+        None => String::new(),
+    };
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return json_response(&serde_json::json!({
+                "matched": false,
+                "kind": kind,
+                "waited_ms": started.elapsed().as_millis() as u64,
+            }));
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        match tokio::time::timeout(remaining, rx.recv()).await {
+            Ok(Ok(event)) => match (&kind[..], event) {
+                ("page", DevtoolsGlobalEvent::PageOnline { page })
+                    if page_matches_wait(
+                        &page,
+                        body.page_id.as_deref(),
+                        body.tab_id.as_deref(),
+                        body.url.as_deref(),
+                        body.origin.as_deref(),
+                    ) =>
+                {
+                    return json_response(&serde_json::json!({
+                        "matched": true,
+                        "kind": "page",
+                        "waited_ms": started.elapsed().as_millis() as u64,
+                        "event": page,
+                    }));
+                }
+                (
+                    "console",
+                    DevtoolsGlobalEvent::Console {
+                        page_id,
+                        tab_id,
+                        url,
+                        origin,
+                        message,
+                    },
+                ) => {
+                    if !resolved_target_page.is_empty() && page_id != resolved_target_page {
+                        continue;
+                    }
+                    if let Some(tid) = body.tab_id.as_deref() {
+                        if tab_id.as_deref() != Some(tid) {
+                            continue;
+                        }
+                    }
+                    if let Some(u) = body.url.as_deref() {
+                        if !url.contains(u) {
+                            continue;
+                        }
+                    }
+                    if let Some(o) = body.origin.as_deref() {
+                        if !origin.contains(o) {
+                            continue;
+                        }
+                    }
+                    if let Some(level) = body.level.as_deref() {
+                        let allowed: Vec<&str> = level
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        if !allowed.is_empty()
+                            && !allowed
+                                .iter()
+                                .any(|l| message.level.eq_ignore_ascii_case(l))
+                        {
+                            continue;
+                        }
+                    }
+                    if let Some(contains) = body.contains.as_deref() {
+                        if !message.text.contains(contains) {
+                            continue;
+                        }
+                    }
+                    if let Some(re) = &compiled_regex {
+                        if !re.is_match(&message.text) {
+                            continue;
+                        }
+                    }
+                    return json_response(&serde_json::json!({
+                        "matched": true,
+                        "kind": "console",
+                        "page_id": page_id,
+                        "waited_ms": started.elapsed().as_millis() as u64,
+                        "event": message,
+                    }));
+                }
+                (
+                    "network",
+                    DevtoolsGlobalEvent::Network {
+                        page_id,
+                        tab_id,
+                        url: _page_url,
+                        origin,
+                        event: net_event,
+                    },
+                ) => {
+                    if !resolved_target_page.is_empty() && page_id != resolved_target_page {
+                        continue;
+                    }
+                    if let Some(tid) = body.tab_id.as_deref() {
+                        if tab_id.as_deref() != Some(tid) {
+                            continue;
+                        }
+                    }
+                    if let Some(o) = body.origin.as_deref() {
+                        if !origin.contains(o) {
+                            continue;
+                        }
+                    }
+                    if let Some(u) = body.url.as_deref() {
+                        if !net_event.url.contains(u) {
+                            continue;
+                        }
+                    }
+                    if let Some(m) = body.method.as_deref() {
+                        if !net_event.method.eq_ignore_ascii_case(m) {
+                            continue;
+                        }
+                    }
+                    if let Some(st) = body.status.as_deref() {
+                        if !status_matches_filter(net_event.status, st) {
+                            continue;
+                        }
+                    }
+                    return json_response(&serde_json::json!({
+                        "matched": true,
+                        "kind": "network",
+                        "page_id": page_id,
+                        "waited_ms": started.elapsed().as_millis() as u64,
+                        "event": net_event,
+                    }));
+                }
+                (
+                    "node_selected",
+                    DevtoolsGlobalEvent::NodeSelected {
+                        page_id,
+                        tab_id,
+                        node_id,
+                    },
+                ) => {
+                    if !resolved_target_page.is_empty() && page_id != resolved_target_page {
+                        continue;
+                    }
+                    if let Some(tid) = body.tab_id.as_deref() {
+                        if tab_id.as_deref() != Some(tid) {
+                            continue;
+                        }
+                    }
+                    return json_response(&serde_json::json!({
+                        "matched": true,
+                        "kind": "node_selected",
+                        "page_id": page_id,
+                        "waited_ms": started.elapsed().as_millis() as u64,
+                        "event": { "node_id": node_id },
+                    }));
+                }
+                _ => {}
+            },
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                return json_response(&serde_json::json!({
+                    "matched": false,
+                    "kind": kind,
+                    "waited_ms": started.elapsed().as_millis() as u64,
+                }));
+            }
+            Err(_) => {
+                return json_response(&serde_json::json!({
+                    "matched": false,
+                    "kind": kind,
+                    "waited_ms": started.elapsed().as_millis() as u64,
+                }));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2714,6 +3205,7 @@ mod coverage_boost {
                 BridgeHelloPayload {
                     token: token.clone(),
                     scope: None,
+                    request_id: None,
                     tab_id: None,
                     title: None,
                     url: None,
@@ -2975,5 +3467,496 @@ mod coverage_boost {
         assert_eq!(status, StatusCode::BAD_REQUEST);
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert!(v["error"].as_str().unwrap().contains("invalid json"));
+    }
+
+    #[tokio::test]
+    async fn handle_devtools_direct_page_status_and_wait_endpoints() {
+        let harness = TestAdminState::builder().build();
+        let state = harness.state();
+        let (page_id, token) =
+            state
+                .devtools_broker
+                .register_page_candidate(crate::devtools::RegisterPageInput {
+                    url: "https://shop.test/cart".to_string(),
+                    origin: "https://shop.test".to_string(),
+                    traffic_id: "tr-1".to_string(),
+                    mode: DevtoolsMode::Control,
+                    matched_rule: None,
+                });
+
+        let (st_status, st_body) =
+            devtools_http_request(state.clone(), "GET", "/api/devtools/status", None).await;
+        assert_eq!(st_status, StatusCode::OK);
+        let st_json: serde_json::Value = serde_json::from_str(&st_body).unwrap();
+        assert_eq!(st_json["candidate_pages"], 1);
+
+        let (all_status, all_body) = devtools_http_request(
+            state.clone(),
+            "GET",
+            "/api/devtools/pages?all=true&include_summary=true",
+            None,
+        )
+        .await;
+        assert_eq!(all_status, StatusCode::OK);
+        let all_json: serde_json::Value = serde_json::from_str(&all_body).unwrap();
+        assert_eq!(all_json["pages"].as_array().unwrap().len(), 1);
+        assert_eq!(all_json["summaries"].as_array().unwrap().len(), 1);
+
+        state
+            .devtools_broker
+            .bridge_hello(
+                &page_id,
+                BridgeHelloPayload {
+                    token: token.clone(),
+                    scope: None,
+                    request_id: None,
+                    tab_id: Some("tab-shop".to_string()),
+                    title: Some("Cart".to_string()),
+                    url: None,
+                    user_agent: None,
+                    dom_snapshot: Some("<html><body>Cart</body></html>".to_string()),
+                    dom_tree: Some(json!({"nodeId": 1, "nodeName": "#document"})),
+                    storage: None,
+                    console: Vec::new(),
+                    network: Vec::new(),
+                },
+            )
+            .unwrap();
+
+        let (pg_status, pg_body) = devtools_http_request(
+            state.clone(),
+            "GET",
+            &format!("/api/devtools/pages/{page_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(pg_status, StatusCode::OK);
+        let pg_json: serde_json::Value = serde_json::from_str(&pg_body).unwrap();
+        assert_eq!(pg_json["page"]["tab_id"], "tab-shop");
+        assert_eq!(pg_json["summary"]["has_dom"], true);
+
+        let (snap_status, snap_body) = devtools_http_request(
+            state.clone(),
+            "GET",
+            &format!("/api/devtools/pages/{page_id}/snapshot?scope=elements"),
+            None,
+        )
+        .await;
+        assert_eq!(snap_status, StatusCode::OK);
+        let snap_json: serde_json::Value = serde_json::from_str(&snap_body).unwrap();
+        assert_eq!(snap_json["scope"], "elements");
+
+        let session = state.devtools_broker.open_session(&page_id).unwrap();
+        let (del_status, del_body) = devtools_http_request(
+            state.clone(),
+            "DELETE",
+            &format!("/api/devtools/sessions/{}", session.session_id),
+            None,
+        )
+        .await;
+        assert_eq!(del_status, StatusCode::OK);
+        let del_json: serde_json::Value = serde_json::from_str(&del_body).unwrap();
+        assert_eq!(del_json["closed"], true);
+
+        // wait for already online page returns immediately
+        let (wait_page_status, wait_page_body) = devtools_http_request(
+            state.clone(),
+            "POST",
+            "/api/devtools/wait",
+            Some(r#"{"kind":"page","url":"shop.test","timeout_ms":500}"#),
+        )
+        .await;
+        assert_eq!(wait_page_status, StatusCode::OK);
+        let wp_json: serde_json::Value = serde_json::from_str(&wait_page_body).unwrap();
+        assert_eq!(wp_json["matched"], true);
+
+        // wait for console event arriving asynchronously
+        let state_bg = state.clone();
+        let pid_bg = page_id.clone();
+        let tok_bg = token.clone();
+        tokio::spawn(async move {
+            while state_bg.devtools_broker.event_subscriber_count() == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            let _ = state_bg.devtools_broker.bridge_console(
+                &pid_bg,
+                BridgeConsolePayload {
+                    token: tok_bg,
+                    level: Some("error".to_string()),
+                    text: "checkout failed 500".to_string(),
+                    at_ms: Some(1234),
+                    args: Vec::new(),
+                    raw: None,
+                },
+            );
+        });
+        let (wait_con_status, wait_con_body) = devtools_http_request(
+            state.clone(),
+            "POST",
+            "/api/devtools/wait",
+            Some(&format!(
+                r#"{{"kind":"console","page_id":"{page_id}","level":"error","regex":"failed\\s+500","timeout_ms":1000}}"#
+            )),
+        )
+        .await;
+        assert_eq!(wait_con_status, StatusCode::OK);
+        let wc_json: serde_json::Value = serde_json::from_str(&wait_con_body).unwrap();
+        assert_eq!(wc_json["matched"], true);
+        assert_eq!(wc_json["event"]["text"], "checkout failed 500");
+
+        // wait for network event
+        let state_net = state.clone();
+        let pid_net = page_id.clone();
+        let tok_net = token.clone();
+        tokio::spawn(async move {
+            while state_net.devtools_broker.event_subscriber_count() == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            let _ = state_net.devtools_broker.bridge_network(
+                &pid_net,
+                BridgeNetworkPayload {
+                    token: tok_net,
+                    event: crate::devtools::NetworkEventInput {
+                        url: "https://shop.test/api/pay".to_string(),
+                        method: Some("POST".to_string()),
+                        status: Some(502),
+                        resource_type: Some("fetch".to_string()),
+                        client_req_id: Some("creq-pay".to_string()),
+                        query_params: Vec::new(),
+                        request_headers: Vec::new(),
+                        response_headers: Vec::new(),
+                        from_cache: Some(false),
+                    },
+                },
+            );
+        });
+        let (wait_net_status, wait_net_body) = devtools_http_request(
+            state.clone(),
+            "POST",
+            "/api/devtools/wait",
+            Some(r#"{"kind":"network","method":"POST","status":"5xx","url":"/api/pay","timeout_ms":1000}"#),
+        )
+        .await;
+        assert_eq!(wait_net_status, StatusCode::OK);
+        let wn_json: serde_json::Value = serde_json::from_str(&wait_net_body).unwrap();
+        assert_eq!(wn_json["matched"], true);
+        assert_eq!(wn_json["event"]["client_req_id"], "creq-pay");
+
+        // wait timeout & invalid kind & invalid regex
+        let (bad_kind_status, _) = devtools_http_request(
+            state.clone(),
+            "POST",
+            "/api/devtools/wait",
+            Some(r#"{"kind":"unknown"}"#),
+        )
+        .await;
+        assert_eq!(bad_kind_status, StatusCode::BAD_REQUEST);
+
+        let (bad_re_status, _) = devtools_http_request(
+            state.clone(),
+            "POST",
+            "/api/devtools/wait",
+            Some(r#"{"kind":"console","regex":"[unclosed"}"#),
+        )
+        .await;
+        assert_eq!(bad_re_status, StatusCode::BAD_REQUEST);
+
+        let (to_status, to_body) = devtools_http_request(
+            state.clone(),
+            "POST",
+            "/api/devtools/wait",
+            Some(r#"{"kind":"node_selected","timeout_ms":120}"#),
+        )
+        .await;
+        assert_eq!(to_status, StatusCode::OK);
+        let to_json: serde_json::Value = serde_json::from_str(&to_body).unwrap();
+        assert_eq!(to_json["matched"], false);
+
+        assert!(status_matches_filter(Some(204), "2xx"));
+        assert!(status_matches_filter(Some(302), "3xx"));
+        assert!(status_matches_filter(Some(404), "4xx"));
+        assert!(status_matches_filter(Some(503), "5xx"));
+        assert!(status_matches_filter(Some(0), "failed"));
+        assert!(status_matches_filter(Some(418), "418"));
+        assert!(!status_matches_filter(Some(200), "5xx"));
+    }
+
+    #[tokio::test]
+    async fn handle_devtools_page_refresh_commands_and_wait_edge_cases() {
+        let harness = TestAdminState::builder().build();
+        let state = harness.state();
+
+        // Method not allowed checks
+        let (st_mna, _) =
+            devtools_http_request(state.clone(), "POST", "/api/devtools/status", None).await;
+        assert_eq!(st_mna, StatusCode::METHOD_NOT_ALLOWED);
+        let (wt_mna, _) =
+            devtools_http_request(state.clone(), "GET", "/api/devtools/wait", None).await;
+        assert_eq!(wt_mna, StatusCode::METHOD_NOT_ALLOWED);
+
+        // Missing page 404 checks
+        let (p404, _) =
+            devtools_http_request(state.clone(), "GET", "/api/devtools/pages/pg_none", None).await;
+        assert_eq!(p404, StatusCode::NOT_FOUND);
+        let (s404, _) = devtools_http_request(
+            state.clone(),
+            "GET",
+            "/api/devtools/pages/pg_none/snapshot",
+            None,
+        )
+        .await;
+        assert_eq!(s404, StatusCode::NOT_FOUND);
+        let (sf404, _) = devtools_http_request(
+            state.clone(),
+            "GET",
+            "/api/devtools/pages/pg_none/snapshot?fresh=true",
+            None,
+        )
+        .await;
+        assert_eq!(sf404, StatusCode::NOT_FOUND);
+        let (r404, _) = devtools_http_request(
+            state.clone(),
+            "POST",
+            "/api/devtools/pages/pg_none/refresh",
+            Some("{}"),
+        )
+        .await;
+        assert_eq!(r404, StatusCode::NOT_FOUND);
+        let (c404, _) = devtools_http_request(
+            state.clone(),
+            "POST",
+            "/api/devtools/pages/pg_none/commands",
+            Some(r#"{"command":"dom.hide_highlight"}"#),
+        )
+        .await;
+        assert_eq!(c404, StatusCode::NOT_FOUND);
+        let (mna_pg, _) = devtools_http_request(
+            state.clone(),
+            "DELETE",
+            "/api/devtools/pages/pg_none/unknown",
+            None,
+        )
+        .await;
+        assert_eq!(mna_pg, StatusCode::METHOD_NOT_ALLOWED);
+
+        let (page_id, token) =
+            state
+                .devtools_broker
+                .register_page_candidate(crate::devtools::RegisterPageInput {
+                    url: "https://live.test/p".to_string(),
+                    origin: "https://live.test".to_string(),
+                    traffic_id: "tr-l1".to_string(),
+                    mode: DevtoolsMode::Control,
+                    matched_rule: None,
+                });
+        // Async page wait matching PageOnline
+        let state_p = state.clone();
+        let pid_p = page_id.clone();
+        let tok_p = token.clone();
+        tokio::spawn(async move {
+            while state_p.devtools_broker.event_subscriber_count() == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            let _ = state_p.devtools_broker.bridge_hello(
+                &pid_p,
+                BridgeHelloPayload {
+                    token: tok_p,
+                    scope: None,
+                    request_id: None,
+                    tab_id: Some("tab-live-h".to_string()),
+                    title: Some("Live H".to_string()),
+                    url: None,
+                    user_agent: None,
+                    dom_snapshot: None,
+                    dom_tree: None,
+                    storage: None,
+                    console: Vec::new(),
+                    network: Vec::new(),
+                },
+            );
+        });
+        let (wp_st, wp_body) = devtools_http_request(
+            state.clone(),
+            "POST",
+            "/api/devtools/wait",
+            Some(r#"{"kind":"page","tab_id":"tab-live-h","origin":"live.test","timeout_ms":1000}"#),
+        )
+        .await;
+        assert_eq!(wp_st, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&wp_body).unwrap()["matched"],
+            true
+        );
+
+        // Disconnected fresh/refresh -> 400
+        let (sf400, _) = devtools_http_request(
+            state.clone(),
+            "GET",
+            &format!("/api/devtools/pages/{page_id}/snapshot?fresh=true"),
+            None,
+        )
+        .await;
+        assert_eq!(sf400, StatusCode::BAD_REQUEST);
+        let (r400, _) = devtools_http_request(
+            state.clone(),
+            "POST",
+            &format!("/api/devtools/pages/{page_id}/refresh"),
+            Some("{}"),
+        )
+        .await;
+        assert_eq!(r400, StatusCode::BAD_REQUEST);
+
+        // Attach bridge WS channel and test fresh snapshot + refresh + command + timeout
+        let (tx, mut rx) = mpsc::channel(16);
+        state
+            .devtools_broker
+            .bridge_ws_attach(&page_id, &token, tx)
+            .unwrap();
+        let state_r = state.clone();
+        let pid_r = page_id.clone();
+        let tok_r = token.clone();
+        tokio::spawn(async move {
+            if let Some(BridgeServerMessage::SnapshotRequest { scope, request_id }) =
+                rx.recv().await
+            {
+                let _ = state_r.devtools_broker.bridge_hello(
+                    &pid_r,
+                    BridgeHelloPayload {
+                        token: tok_r.clone(),
+                        scope,
+                        request_id,
+                        tab_id: Some("tab-live-h".to_string()),
+                        title: Some("Refreshed".to_string()),
+                        url: None,
+                        user_agent: None,
+                        dom_snapshot: None,
+                        dom_tree: None,
+                        storage: None,
+                        console: Vec::new(),
+                        network: Vec::new(),
+                    },
+                );
+            }
+            if let Some(BridgeServerMessage::SnapshotRequest { scope, request_id }) =
+                rx.recv().await
+            {
+                let _ = state_r.devtools_broker.bridge_hello(
+                    &pid_r,
+                    BridgeHelloPayload {
+                        token: tok_r.clone(),
+                        scope,
+                        request_id,
+                        tab_id: Some("tab-live-h".to_string()),
+                        title: Some("Refreshed 2".to_string()),
+                        url: None,
+                        user_agent: None,
+                        dom_snapshot: None,
+                        dom_tree: None,
+                        storage: None,
+                        console: Vec::new(),
+                        network: Vec::new(),
+                    },
+                );
+            }
+            // Leave next refresh unanswered to trigger 504
+            let _ = rx.recv().await;
+            let _ = rx.recv().await;
+            let _ = rx.recv().await;
+        });
+
+        let (sf200, _) = devtools_http_request(
+            state.clone(),
+            "GET",
+            &format!(
+                "/api/devtools/pages/{page_id}/snapshot?fresh=true&scope=elements&timeout_ms=1000"
+            ),
+            None,
+        )
+        .await;
+        assert_eq!(sf200, StatusCode::OK);
+
+        let (r200, _) = devtools_http_request(
+            state.clone(),
+            "POST",
+            &format!("/api/devtools/pages/{page_id}/refresh"),
+            Some(r#"{"scope":"console","wait_ms":1000}"#),
+        )
+        .await;
+        assert_eq!(r200, StatusCode::OK);
+
+        let (sf504, _) = devtools_http_request(
+            state.clone(),
+            "GET",
+            &format!("/api/devtools/pages/{page_id}/snapshot?fresh=true&timeout_ms=120"),
+            None,
+        )
+        .await;
+        assert_eq!(sf504, StatusCode::GATEWAY_TIMEOUT);
+
+        let (r504, _) = devtools_http_request(
+            state.clone(),
+            "POST",
+            &format!("/api/devtools/pages/{page_id}/refresh"),
+            Some(r#"{"wait_ms":120}"#),
+        )
+        .await;
+        assert_eq!(r504, StatusCode::GATEWAY_TIMEOUT);
+
+        let (c200, _) = devtools_http_request(
+            state.clone(),
+            "POST",
+            &format!("/api/devtools/pages/{page_id}/commands"),
+            Some(r#"{"command":"dom.hide_highlight","caller_client_id":"cli:test"}"#),
+        )
+        .await;
+        assert_eq!(c200, StatusCode::OK);
+
+        let (c504, _) = devtools_http_request(
+            state.clone(),
+            "POST",
+            &format!("/api/devtools/pages/{page_id}/commands"),
+            Some(
+                r#"{"command":"runtime.evaluate","params":{"expression":"1+1","timeout_ms":120}}"#,
+            ),
+        )
+        .await;
+        assert_eq!(c504, StatusCode::GATEWAY_TIMEOUT);
+
+        let (c400, _) = devtools_http_request(
+            state.clone(),
+            "POST",
+            &format!("/api/devtools/pages/{page_id}/commands"),
+            Some(r#"{"command":"bad.cmd"}"#),
+        )
+        .await;
+        assert_eq!(c400, StatusCode::BAD_REQUEST);
+
+        // Async node_selected wait
+        let state_n = state.clone();
+        let pid_n = page_id.clone();
+        let tok_n = token.clone();
+        tokio::spawn(async move {
+            while state_n.devtools_broker.event_subscriber_count() == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            let _ = state_n.devtools_broker.bridge_node_selected(
+                &pid_n,
+                BridgeNodeSelectedPayload {
+                    token: tok_n,
+                    node_id: 42,
+                },
+            );
+        });
+        let (wn_st, wn_body) = devtools_http_request(
+            state.clone(),
+            "POST",
+            "/api/devtools/wait",
+            Some(&format!(r#"{{"kind":"node_selected","page_id":"{page_id}","tab_id":"tab-live-h","timeout_ms":1000}}"#)),
+        )
+        .await;
+        assert_eq!(wn_st, StatusCode::OK);
+        let wn_json: serde_json::Value = serde_json::from_str(&wn_body).unwrap();
+        assert_eq!(wn_json["matched"], true);
+        assert_eq!(wn_json["event"]["node_id"], 42);
     }
 }

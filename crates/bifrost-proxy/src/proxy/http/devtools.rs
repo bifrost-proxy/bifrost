@@ -811,7 +811,7 @@ fn devtools_bridge_script(page_id: &str, token: &str) -> String {
       return 0;
     }}
   }};
-  const hello = function(scope, networkEvents) {{
+  const hello = function(scope, networkEvents, requestId) {{
     scope = normalizeSnapshotScope(scope);
     lastHelloArgs = {{scope: scope, networkEvents: networkEvents || []}};
     const includeDom = scope === "full" || scope === "elements";
@@ -830,6 +830,7 @@ fn devtools_bridge_script(page_id: &str, token: &str) -> String {
       url: location.href,
       user_agent: navigator.userAgent
     }};
+    if (requestId) payload.request_id = String(requestId);
     if (includeNetwork) {{
       (networkEvents || []).forEach(rememberNetwork);
       performanceNetwork();
@@ -1328,34 +1329,158 @@ fn devtools_bridge_script(page_id: &str, token: &str) -> String {
     }}
   }} catch (_) {{}}
   window.addEventListener("storage", function() {{ scheduleStorageRefresh(50); }}, true);
-  const remoteObject = function(value) {{
+  const remoteObject = function(value, maxChars) {{
+    const limit = Math.max(64, Math.min(Number(maxChars) || 4096, 262144));
     if (value === undefined) return {{type: "undefined", description: "undefined"}};
     if (value === null) return {{type: "object", subtype: "null", value: null, description: "null"}};
     const valueType = typeof value;
-    if (valueType === "string" || valueType === "boolean" || valueType === "number") {{
+    if (valueType === "boolean" || valueType === "number") {{
       return {{type: valueType, value: value, description: String(value)}};
+    }}
+    if (valueType === "string") {{
+      const sliced = value.length > limit ? value.slice(0, limit) : value;
+      return {{type: "string", value: sliced, description: sliced, truncated: value.length > limit}};
     }}
     if (valueType === "bigint") {{
       return {{type: "bigint", unserializableValue: String(value) + "n", description: String(value) + "n"}};
     }}
     if (valueType === "function") {{
-      return {{type: "function", description: String(value).slice(0, 4096)}};
+      const raw = String(value);
+      return {{type: "function", description: raw.slice(0, limit), truncated: raw.length > limit}};
     }}
     let description = "";
     try {{ description = JSON.stringify(value); }} catch (_) {{ description = String(value); }}
-    return {{type: "object", description: (description || String(value)).slice(0, 4096)}};
+    const finalText = description || String(value);
+    return {{type: "object", description: finalText.slice(0, limit), truncated: finalText.length > limit}};
   }};
   const handleEvalCommand = function(command) {{
     if (!command) return;
     try {{
       const value = (0, eval)(command.expression);
+      const maxChars = command.max_result_chars || 4096;
       Promise.resolve(value).then(function(resolved) {{
-        post("/eval-result", {{eval_id: command.eval_id, result: remoteObject(resolved)}});
+        post("/eval-result", {{eval_id: command.eval_id, result: remoteObject(resolved, maxChars)}});
       }}, function(error) {{
         post("/eval-result", {{eval_id: command.eval_id, exception: String(error && error.stack || error)}});
       }});
     }} catch (error) {{
       post("/eval-result", {{eval_id: command.eval_id, exception: String(error && error.stack || error)}});
+    }}
+  }};
+  const resolveDomTarget = function(command) {{
+    if (command.node_id && nodeMap[command.node_id]) return nodeMap[command.node_id];
+    if (command.selector) return document.querySelector(command.selector);
+    return null;
+  }};
+  const elementSummary = function(el, includeRect, includeAttrs, maxChars) {{
+    const id = nodeIdMap.get(el) || null;
+    const tag = (el.localName || el.nodeName || "").toLowerCase();
+    const attrs = {{}};
+    if (includeAttrs && el.attributes) {{
+      for (let i = 0; i < el.attributes.length; i++) {{
+        attrs[el.attributes[i].name] = String(el.attributes[i].value || "").slice(0, 256);
+      }}
+    }}
+    const rawText = String(el.textContent || "").replace(/\s+/g, " ").trim();
+    const limit = Math.max(32, Math.min(Number(maxChars) || 240, 65536));
+    const item = {{
+      node_id: id,
+      tag: tag,
+      id: el.id || null,
+      class_name: typeof el.className === "string" ? el.className : null,
+      text: rawText.slice(0, limit),
+      text_truncated: rawText.length > limit,
+      child_count: el.children ? el.children.length : 0
+    }};
+    if (includeAttrs) item.attributes = attrs;
+    if (includeRect && typeof el.getBoundingClientRect === "function") {{
+      const rect = el.getBoundingClientRect();
+      item.rect = {{
+        x: Math.round(rect.left),
+        y: Math.round(rect.top),
+        width: Math.round(rect.width),
+        height: Math.round(rect.height)
+      }};
+      item.visible = rect.width > 0 && rect.height > 0;
+    }}
+    return item;
+  }};
+  const handleDomQueryCommand = function(command) {{
+    if (!command || !command.eval_id) return;
+    try {{
+      const action = command.action || "query";
+      if (action === "query") {{
+        const selector = command.selector || "*";
+        const limit = Math.max(1, Math.min(Number(command.limit) || 20, 200));
+        const textFilter = command.text ? String(command.text).toLowerCase() : null;
+        const nodes = Array.prototype.slice.call(document.querySelectorAll(selector));
+        const filtered = textFilter ? nodes.filter(function(el) {{
+          return String(el.textContent || "").toLowerCase().indexOf(textFilter) !== -1;
+        }}) : nodes;
+        const items = filtered.slice(0, limit).map(function(el) {{
+          return elementSummary(el, !!command.include_rect, command.include_attrs !== false, command.max_chars);
+        }});
+        post("/eval-result", {{eval_id: command.eval_id, result: {{
+          selector: selector,
+          total: filtered.length,
+          returned: items.length,
+          truncated: filtered.length > items.length,
+          nodes: items
+        }}}});
+        return;
+      }}
+      if (action === "get") {{
+        const target = resolveDomTarget(command);
+        if (!target) {{
+          post("/eval-result", {{eval_id: command.eval_id, exception: "DOM node not found"}});
+          return;
+        }}
+        const maxChars = Math.max(64, Math.min(Number(command.max_chars) || 4000, 131072));
+        const summary = elementSummary(target, true, true, maxChars);
+        if (command.outer_html && typeof target.outerHTML === "string") {{
+          const rawHtml = target.outerHTML;
+          summary.outer_html = rawHtml.slice(0, maxChars);
+          summary.outer_html_truncated = rawHtml.length > maxChars;
+        }}
+        post("/eval-result", {{eval_id: command.eval_id, result: summary}});
+        return;
+      }}
+      if (action === "styles") {{
+        const target = resolveDomTarget(command);
+        if (!target || target.nodeType !== Node.ELEMENT_NODE) {{
+          post("/eval-result", {{eval_id: command.eval_id, exception: "DOM element not found"}});
+          return;
+        }}
+        const computed = window.getComputedStyle(target);
+        const defaultProps = [
+          "display", "position", "visibility", "opacity", "z-index",
+          "width", "height", "margin", "padding", "border",
+          "color", "background-color", "font-family", "font-size", "font-weight",
+          "flex-direction", "justify-content", "align-items", "overflow"
+        ];
+        const props = (command.props && command.props.length > 0) ? command.props : (command.all_styles ? Array.prototype.slice.call(computed) : defaultProps);
+        const styles = {{}};
+        for (let i = 0; i < props.length; i++) {{
+          const prop = String(props[i]);
+          styles[prop] = computed.getPropertyValue(prop);
+        }}
+        const rect = target.getBoundingClientRect();
+        post("/eval-result", {{eval_id: command.eval_id, result: {{
+          node_id: nodeIdMap.get(target) || null,
+          tag: (target.localName || target.nodeName || "").toLowerCase(),
+          rect: {{
+            x: Math.round(rect.left),
+            y: Math.round(rect.top),
+            width: Math.round(rect.width),
+            height: Math.round(rect.height)
+          }},
+          styles: styles
+        }}}});
+        return;
+      }}
+      post("/eval-result", {{eval_id: command.eval_id, exception: "unsupported dom_query action: " + action}});
+    }} catch (error) {{
+      post("/eval-result", {{eval_id: command.eval_id, exception: String(error && error.message || error)}});
     }}
   }};
   const networkEventsForScope = function(scope) {{
@@ -1378,10 +1503,11 @@ fn devtools_bridge_script(page_id: &str, token: &str) -> String {
           const message = JSON.parse(event.data || "{{}}");
           if (message.type === "ack" && message.seq) delete bridgeInflight[message.seq];
           if (message.type === "eval") handleEvalCommand(message.command);
+          if (message.type === "dom_query") handleDomQueryCommand(message.command);
           if (message.type === "overlay") handleOverlayCommand(message.command);
           if (message.type === "snapshot_request") {{
             const scope = message.scope || "full";
-            hello(scope, networkEventsForScope(scope));
+            hello(scope, networkEventsForScope(scope), message.request_id || null);
           }}
         }} catch (_) {{}}
       }};
@@ -1762,6 +1888,9 @@ mod tests {
         let html = String::from_utf8(injected.to_vec()).unwrap();
         assert!(html.contains("__bifrost_devtools_bridge__"));
         assert!(html.contains("/_bifrost/api/devtools/bridge/"));
+        assert!(html.contains("handleDomQueryCommand"));
+        assert!(html.contains("payload.request_id"));
+        assert!(html.contains("max_result_chars"));
         assert!(html.contains("/app.js?__bifrost_client_req_id="));
 
         let unchanged = maybe_inject_devtools_bridge_html(

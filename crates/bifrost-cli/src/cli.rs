@@ -777,6 +777,11 @@ previous runtime settings."
         action: CaptureCommands,
     },
     #[command(
+        visible_alias = "dt",
+        about = "Inspect and debug proxied pages via Bifrost DevTools page_bridge (DOM, Console, Network, Storage, Eval, Wait, Watch)"
+    )]
+    Devtools(Box<DevtoolsInvocation>),
+    #[command(
         about = "Install bifrost, bifrost-browser-use, and bifrost-computer-use skills to standard Agent Skills directories"
     )]
     InstallSkill {
@@ -3029,4 +3034,6 @@ pub enum PrivateNetworkCommands {
     },
 }
 
+pub mod devtools;
+pub use devtools::*;
 pub mod listeners;

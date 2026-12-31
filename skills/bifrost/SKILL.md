@@ -18,6 +18,7 @@ description: "用 Bifrost CLI 管理本机代理、TLS、规则脚本、VPN 监�
 | --- | --- |
 | [references/proxy-and-rules.md](references/proxy-and-rules.md) | 本机代理启动、Client 直连 Admin API、TLS/CA/VPN、规则/组规则/变量/脚本、`port bind`、`policy` 路由策略、白名单、同步与升级 |
 | [references/traffic-and-replay.md](references/traffic-and-replay.md) | `traffic list/get/export/replay/auth-status`、`search`、`capture wait`、超高性能模式与脱敏 |
+| [references/devtools.md](references/devtools.md) | 代理页面调试 `bifrost devtools`（`dt`）：`pages`/`doctor`/`diagnose`/`rules`、`dom tree/query/styles/inspect`、`console`/`eval`/`audit`、`network --with-traffic`/`replay`、`storage`（默认脱敏）、`wait`/`watch`/`cdp` |
 | [references/im-agent.md](references/im-agent.md) | 飞书/微信 IM Gateway（`im provider/scopes/target/route/send/recall/edit/reaction/read/history/pin/chat/media/forward/schedule`）、`agent run/guide` |
 | [references/remote-invoke.md](references/remote-invoke.md) | 经 Relay 远端配对连接（`remote conn`）、`--device` 路由、`remote exec`/`run`/`job`、`remote file`（读写/编辑/补丁/暂存目录/上传下载）、MCP `remote_file`/`remote_exec`/`remote_job`、`remote traffic`/`search`、`remote keep-awake` |
 | [references/remote-automation.md](references/remote-automation.md) | 本机优先与远端桌面/浏览器自动化：顶层直连 `bifrost browser`/`computer`/`repl`/`mcp`/`install-mcp`（默认精简 8 工具 MCP、统一 `--device` 路由、零代理/零 Relay 依赖，另有专用技能 `bifrost-browser-use` / `bifrost-computer-use`），以及 `remote doctor`/`setup`、`remote repl`、`remote mcp`、`remote computer`（CUA）与 `remote browser`（BUA） |

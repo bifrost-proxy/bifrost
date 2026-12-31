@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use parking_lot::RwLock;
 use ring::digest;
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::debug;
 
 #[path = "devtools_network.rs"]
@@ -18,6 +18,13 @@ const SESSION_LIVE_QUEUE_CAPACITY: usize = 512;
 const BRIDGE_SEEN_SEQ_CAPACITY: usize = 2048;
 const PAGE_CONSOLE_CACHE_CAPACITY: usize = 500;
 const PAGE_NETWORK_CACHE_CAPACITY: usize = 500;
+const GLOBAL_EVENT_CHANNEL_CAPACITY: usize = 256;
+const DEFAULT_EVAL_TIMEOUT_MS: u64 = 5_000;
+const MAX_EVAL_TIMEOUT_MS: u64 = 60_000;
+const DEFAULT_REFRESH_WAIT_MS: u64 = 3_000;
+const MAX_REFRESH_WAIT_MS: u64 = 30_000;
+const MIGRATED_PAGE_TTL_MS: u64 = 10 * 60 * 1_000;
+const IDLE_SESSION_TTL_MS: u64 = 30 * 60 * 1_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -100,7 +107,7 @@ pub struct DebugPage {
     pub status_reason: Option<String>,
     #[serde(skip_serializing)]
     pub bridge_token: String,
-    #[serde(skip_serializing)]
+    #[serde(rename = "tab_id", default, skip_serializing_if = "Option::is_none")]
     pub bridge_tab_id: Option<String>,
     #[serde(skip_serializing)]
     pub dom_snapshot: Option<String>,
@@ -205,6 +212,8 @@ pub struct BridgeHelloPayload {
     pub token: String,
     #[serde(default)]
     pub scope: Option<String>,
+    #[serde(default)]
+    pub request_id: Option<String>,
     pub tab_id: Option<String>,
     pub title: Option<String>,
     pub url: Option<String>,
@@ -275,6 +284,38 @@ pub struct BridgeNodeSelectedPayload {
 pub struct BridgeEvalCommand {
     pub eval_id: u64,
     pub expression: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_result_chars: Option<usize>,
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BridgeDomQueryCommand {
+    pub eval_id: u64,
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub include_rect: bool,
+    #[serde(default = "default_true_bool")]
+    pub include_attrs: bool,
+    #[serde(default)]
+    pub outer_html: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_chars: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub props: Vec<String>,
+    #[serde(default)]
+    pub all_styles: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -288,9 +329,78 @@ pub enum BridgeOverlayCommand {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum BridgeServerMessage {
-    Eval { command: BridgeEvalCommand },
-    Overlay { command: BridgeOverlayCommand },
-    SnapshotRequest { scope: Option<String> },
+    Eval {
+        command: BridgeEvalCommand,
+    },
+    DomQuery {
+        command: BridgeDomQueryCommand,
+    },
+    Overlay {
+        command: BridgeOverlayCommand,
+    },
+    SnapshotRequest {
+        scope: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum DevtoolsGlobalEvent {
+    PageOnline {
+        page: Box<DebugPage>,
+    },
+    Console {
+        page_id: String,
+        tab_id: Option<String>,
+        url: String,
+        origin: String,
+        message: ConsoleMessage,
+    },
+    Network {
+        page_id: String,
+        tab_id: Option<String>,
+        url: String,
+        origin: String,
+        event: NetworkEvent,
+    },
+    NodeSelected {
+        page_id: String,
+        tab_id: Option<String>,
+        node_id: u64,
+    },
+    Disconnected {
+        page_id: String,
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PageSummaryCounts {
+    pub console_count: usize,
+    pub console_error_count: usize,
+    pub console_warn_count: usize,
+    pub network_count: usize,
+    pub network_error_count: usize,
+    pub has_dom: bool,
+    pub dom_updated_at_ms: u64,
+    pub cookies_count: usize,
+    pub local_storage_count: usize,
+    pub session_storage_count: usize,
+    pub bridge_connected: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DevtoolsStatusSummary {
+    pub online_pages: usize,
+    pub attached_pages: usize,
+    pub candidate_pages: usize,
+    pub stale_pages: usize,
+    pub denied_pages: usize,
+    pub connected_bridges: usize,
+    pub active_sessions: usize,
+    pub evaluate_audit_count: usize,
+    pub evaluate_audit_capacity: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -322,24 +432,32 @@ pub struct BrowserDebugBroker {
     eval_next_id: AtomicU64,
     eval_pending: RwLock<HashMap<String, Vec<BridgeEvalCommand>>>,
     eval_results: RwLock<HashMap<u64, Result<serde_json::Value, String>>>,
+    eval_waiters: RwLock<HashMap<u64, oneshot::Sender<Result<serde_json::Value, String>>>>,
+    snapshot_waiters: RwLock<HashMap<String, oneshot::Sender<serde_json::Value>>>,
+    migrated_pages: RwLock<HashMap<String, (String, u64)>>,
     overlay_pending: RwLock<HashMap<String, Vec<BridgeOverlayCommand>>>,
     bridge_senders: RwLock<HashMap<String, mpsc::Sender<BridgeServerMessage>>>,
     session_senders: RwLock<HashMap<String, mpsc::Sender<DevtoolsLiveMessage>>>,
     bridge_seen_seqs: RwLock<HashMap<String, VecDeque<u64>>>,
     evaluate_audit: RwLock<VecDeque<EvaluateAuditRecord>>,
     evaluate_audit_capacity: usize,
+    global_events: broadcast::Sender<DevtoolsGlobalEvent>,
 }
 
 pub type SharedBrowserDebugBroker = Arc<BrowserDebugBroker>;
 
 impl BrowserDebugBroker {
     pub fn new() -> Self {
+        let (global_events, _) = broadcast::channel(GLOBAL_EVENT_CHANNEL_CAPACITY);
         Self {
             pages: RwLock::new(HashMap::new()),
             sessions: RwLock::new(HashMap::new()),
             eval_next_id: AtomicU64::new(0),
             eval_pending: RwLock::new(HashMap::new()),
             eval_results: RwLock::new(HashMap::new()),
+            eval_waiters: RwLock::new(HashMap::new()),
+            snapshot_waiters: RwLock::new(HashMap::new()),
+            migrated_pages: RwLock::new(HashMap::new()),
             overlay_pending: RwLock::new(HashMap::new()),
             bridge_senders: RwLock::new(HashMap::new()),
             session_senders: RwLock::new(HashMap::new()),
@@ -350,7 +468,16 @@ impl BrowserDebugBroker {
                 .and_then(|value| value.parse::<usize>().ok())
                 .filter(|value| *value > 0)
                 .unwrap_or(1000),
+            global_events,
         }
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<DevtoolsGlobalEvent> {
+        self.global_events.subscribe()
+    }
+
+    pub fn event_subscriber_count(&self) -> usize {
+        self.global_events.receiver_count()
     }
 
     pub fn register_page_candidate(&self, input: RegisterPageInput) -> (String, String) {
@@ -488,8 +615,19 @@ impl BrowserDebugBroker {
             merge_network_events(&mut page.network_events, events);
             trim_vec_front(&mut page.network_events, PAGE_NETWORK_CACHE_CAPACITY);
         }
+        let request_id = payload.request_id.clone();
+        let page_clone = page.clone();
+        let full_scoped = scoped_snapshot_for_page(page, payload.scope.as_deref());
         let snapshot = snapshot_from_bridge_payload(page, payload);
         drop(pages);
+        if let Some(req_id) = request_id {
+            if let Some(waiter) = self.snapshot_waiters.write().remove(&req_id) {
+                let _ = waiter.send(full_scoped);
+            }
+        }
+        let _ = self.global_events.send(DevtoolsGlobalEvent::PageOnline {
+            page: Box::new(page_clone),
+        });
         self.push_live_to_page(page_id, DevtoolsLiveMessage::Snapshot { snapshot });
         Ok(())
     }
@@ -522,7 +660,17 @@ impl BrowserDebugBroker {
         page.last_seen_at_ms = now_ms();
         page.console_messages.push(message.clone());
         trim_vec_front(&mut page.console_messages, PAGE_CONSOLE_CACHE_CAPACITY);
+        let tab_id = page.bridge_tab_id.clone();
+        let url = page.url.clone();
+        let origin = page.origin.clone();
         drop(pages);
+        let _ = self.global_events.send(DevtoolsGlobalEvent::Console {
+            page_id: page_id.to_string(),
+            tab_id,
+            url,
+            origin,
+            message: message.clone(),
+        });
         self.push_live_to_page(page_id, DevtoolsLiveMessage::Console { message });
         Ok(())
     }
@@ -544,6 +692,10 @@ impl BrowserDebugBroker {
             .clone()
             .unwrap_or_else(|| "page bridge disconnected".to_string());
         drop(pages);
+        let _ = self.global_events.send(DevtoolsGlobalEvent::Disconnected {
+            page_id: page_id.to_string(),
+            reason: reason.clone(),
+        });
         self.push_live_to_page(
             page_id,
             DevtoolsLiveMessage::Disconnected {
@@ -555,6 +707,15 @@ impl BrowserDebugBroker {
     }
 
     pub fn queue_eval(&self, page_id: &str, expression: String) -> Result<u64, String> {
+        self.queue_eval_with_limit(page_id, expression, None)
+    }
+
+    pub fn queue_eval_with_limit(
+        &self,
+        page_id: &str,
+        expression: String,
+        max_result_chars: Option<usize>,
+    ) -> Result<u64, String> {
         if !self.pages.read().contains_key(page_id) {
             return Err("page not found".to_string());
         }
@@ -565,10 +726,90 @@ impl BrowserDebugBroker {
             .or_default()
             .push(BridgeEvalCommand {
                 eval_id,
-                expression: expression.clone(),
+                expression,
+                max_result_chars,
             });
         self.send_eval_if_connected(page_id);
         Ok(eval_id)
+    }
+
+    fn queue_eval_with_waiter(
+        &self,
+        page_id: &str,
+        expression: String,
+        max_result_chars: Option<usize>,
+    ) -> Result<(u64, oneshot::Receiver<Result<serde_json::Value, String>>), String> {
+        if !self.pages.read().contains_key(page_id) {
+            return Err("page not found".to_string());
+        }
+        let eval_id = self.eval_next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let (tx, rx) = oneshot::channel();
+        self.eval_waiters.write().insert(eval_id, tx);
+        self.eval_pending
+            .write()
+            .entry(page_id.to_string())
+            .or_default()
+            .push(BridgeEvalCommand {
+                eval_id,
+                expression,
+                max_result_chars,
+            });
+        self.send_eval_if_connected(page_id);
+        Ok((eval_id, rx))
+    }
+
+    fn send_dom_query_with_waiter(
+        &self,
+        page_id: &str,
+        mut command: BridgeDomQueryCommand,
+    ) -> Result<(u64, oneshot::Receiver<Result<serde_json::Value, String>>), String> {
+        if !self.pages.read().contains_key(page_id) {
+            return Err("page not found".to_string());
+        }
+        let Some(sender) = self.bridge_senders.read().get(page_id).cloned() else {
+            return Err("page bridge websocket is not connected".to_string());
+        };
+        let eval_id = self.eval_next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        command.eval_id = eval_id;
+        let (tx, rx) = oneshot::channel();
+        self.eval_waiters.write().insert(eval_id, tx);
+        if sender
+            .try_send(BridgeServerMessage::DomQuery { command })
+            .is_err()
+        {
+            self.eval_waiters.write().remove(&eval_id);
+            self.bridge_senders.write().remove(page_id);
+            return Err("page bridge websocket is not connected".to_string());
+        }
+        Ok((eval_id, rx))
+    }
+
+    async fn await_eval_waiter(
+        &self,
+        eval_id: u64,
+        rx: oneshot::Receiver<Result<serde_json::Value, String>>,
+        timeout_ms: u64,
+        timeout_error: &str,
+    ) -> Result<Result<serde_json::Value, String>, String> {
+        let timeout = Duration::from_millis(timeout_ms.clamp(100, MAX_EVAL_TIMEOUT_MS));
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(result)) => Ok(result),
+            Ok(Err(_)) => {
+                if let Some(result) = self.take_eval_result(eval_id) {
+                    Ok(result)
+                } else {
+                    Err(timeout_error.to_string())
+                }
+            }
+            Err(_) => {
+                self.eval_waiters.write().remove(&eval_id);
+                if let Some(result) = self.take_eval_result(eval_id) {
+                    Ok(result)
+                } else {
+                    Err(timeout_error.to_string())
+                }
+            }
+        }
     }
 
     pub fn bridge_eval_next(
@@ -614,7 +855,11 @@ impl BrowserDebugBroker {
                 || serde_json::json!({"type": "undefined", "description": "undefined"}),
             )),
         };
-        self.eval_results.write().insert(payload.eval_id, result);
+        if let Some(waiter) = self.eval_waiters.write().remove(&payload.eval_id) {
+            let _ = waiter.send(result);
+        } else {
+            self.eval_results.write().insert(payload.eval_id, result);
+        }
         Ok(())
     }
 
@@ -655,11 +900,16 @@ impl BrowserDebugBroker {
 
     pub fn bridge_ws_detach(&self, page_id: &str) {
         self.bridge_senders.write().remove(page_id);
+        let reason = "page bridge websocket disconnected".to_string();
+        let _ = self.global_events.send(DevtoolsGlobalEvent::Disconnected {
+            page_id: page_id.to_string(),
+            reason: reason.clone(),
+        });
         self.push_live_to_page(
             page_id,
             DevtoolsLiveMessage::Disconnected {
                 page_id: page_id.to_string(),
-                reason: "page bridge websocket disconnected".to_string(),
+                reason,
             },
         );
     }
@@ -890,8 +1140,18 @@ impl BrowserDebugBroker {
             merge_network_event(&mut page.network_events, event);
             trim_vec_front(&mut page.network_events, PAGE_NETWORK_CACHE_CAPACITY);
         }
+        let tab_id = page.bridge_tab_id.clone();
+        let url = page.url.clone();
+        let origin = page.origin.clone();
         drop(pages);
         if let Some(event) = event {
+            let _ = self.global_events.send(DevtoolsGlobalEvent::Network {
+                page_id: page_id.to_string(),
+                tab_id,
+                url,
+                origin,
+                event: event.clone(),
+            });
             self.push_live_to_page(page_id, DevtoolsLiveMessage::Network { event });
         }
         Ok(())
@@ -910,7 +1170,13 @@ impl BrowserDebugBroker {
             return Err("bridge token mismatch".to_string());
         }
         page.last_seen_at_ms = now_ms();
+        let tab_id = page.bridge_tab_id.clone();
         drop(pages);
+        let _ = self.global_events.send(DevtoolsGlobalEvent::NodeSelected {
+            page_id: page_id.to_string(),
+            tab_id,
+            node_id: payload.node_id,
+        });
         self.push_live_to_page(
             page_id,
             DevtoolsLiveMessage::NodeSelected {
@@ -1019,6 +1285,213 @@ impl BrowserDebugBroker {
         Ok(snapshot_for_page(page))
     }
 
+    pub fn close_session(&self, session_id: &str) -> bool {
+        self.session_senders.write().remove(session_id);
+        self.sessions.write().remove(session_id).is_some()
+    }
+
+    pub fn resolve_page(&self, selector: &str) -> Result<(DebugPage, Option<String>), String> {
+        self.prune_inactive_pages();
+        let trimmed = selector.trim();
+        if trimmed.is_empty() {
+            return Err("page selector is empty".to_string());
+        }
+        let pages = self.pages.read();
+        if let Some(page) = pages.get(trimmed) {
+            return Ok((page.clone(), None));
+        }
+        let migrated_target = {
+            let migrated = self.migrated_pages.read();
+            let mut cursor = trimmed.to_string();
+            let mut hops = 0;
+            while hops < 8 {
+                let Some((next, _)) = migrated.get(&cursor) else {
+                    break;
+                };
+                if next == &cursor {
+                    break;
+                }
+                cursor = next.clone();
+                hops += 1;
+            }
+            (cursor != trimmed).then_some(cursor)
+        };
+        if let Some(target_id) = migrated_target {
+            if let Some(page) = pages.get(&target_id) {
+                return Ok((page.clone(), Some(trimmed.to_string())));
+            }
+        }
+        let mut tab_matches: Vec<&DebugPage> = pages
+            .values()
+            .filter(|page| {
+                page.bridge_tab_id.as_deref() == Some(trimmed)
+                    && !matches!(
+                        page.state,
+                        DebugPageState::Candidate | DebugPageState::Stale | DebugPageState::Denied
+                    )
+            })
+            .collect();
+        if tab_matches.len() == 1 {
+            return Ok((tab_matches.remove(0).clone(), None));
+        }
+        let mut prefix_matches: Vec<&DebugPage> = pages
+            .values()
+            .filter(|page| {
+                page.page_id.starts_with(trimmed)
+                    && !matches!(
+                        page.state,
+                        DebugPageState::Candidate | DebugPageState::Stale | DebugPageState::Denied
+                    )
+            })
+            .collect();
+        if prefix_matches.len() == 1 {
+            return Ok((prefix_matches.remove(0).clone(), None));
+        }
+        if prefix_matches.len() > 1 {
+            return Err(format!("ambiguous page prefix: {trimmed}"));
+        }
+        Err("page not found".to_string())
+    }
+
+    pub fn page_summary(&self, page: &DebugPage) -> PageSummaryCounts {
+        let console_error_count = page
+            .console_messages
+            .iter()
+            .filter(|m| m.level.eq_ignore_ascii_case("error"))
+            .count();
+        let console_warn_count = page
+            .console_messages
+            .iter()
+            .filter(|m| {
+                m.level.eq_ignore_ascii_case("warn") || m.level.eq_ignore_ascii_case("warning")
+            })
+            .count();
+        let network_error_count = page
+            .network_events
+            .iter()
+            .filter(|e| e.status.map(|s| s == 0 || s >= 400).unwrap_or(false))
+            .count();
+        let (cookies_count, local_storage_count, session_storage_count) = page
+            .storage_snapshot
+            .as_ref()
+            .map(|s| {
+                (
+                    s.cookies.len(),
+                    s.local_storage.len(),
+                    s.session_storage.len(),
+                )
+            })
+            .unwrap_or((0, 0, 0));
+        let bridge_connected = self.bridge_senders.read().contains_key(&page.page_id);
+        PageSummaryCounts {
+            console_count: page.console_messages.len(),
+            console_error_count,
+            console_warn_count,
+            network_count: page.network_events.len(),
+            network_error_count,
+            has_dom: page.dom_tree.is_some() || page.dom_snapshot.is_some(),
+            dom_updated_at_ms: page.dom_updated_at_ms,
+            cookies_count,
+            local_storage_count,
+            session_storage_count,
+            bridge_connected,
+        }
+    }
+
+    pub fn status_summary(&self) -> DevtoolsStatusSummary {
+        self.prune_inactive_pages();
+        let pages = self.pages.read();
+        let mut online_pages = 0usize;
+        let mut attached_pages = 0usize;
+        let mut candidate_pages = 0usize;
+        let mut stale_pages = 0usize;
+        let mut denied_pages = 0usize;
+        for page in pages.values() {
+            match page.state {
+                DebugPageState::Discoverable => online_pages += 1,
+                DebugPageState::FallbackAttached => {
+                    online_pages += 1;
+                    attached_pages += 1;
+                }
+                DebugPageState::Candidate => candidate_pages += 1,
+                DebugPageState::Stale => stale_pages += 1,
+                DebugPageState::Denied => denied_pages += 1,
+            }
+        }
+        drop(pages);
+        DevtoolsStatusSummary {
+            online_pages,
+            attached_pages,
+            candidate_pages,
+            stale_pages,
+            denied_pages,
+            connected_bridges: self.bridge_senders.read().len(),
+            active_sessions: self.sessions.read().len(),
+            evaluate_audit_count: self.evaluate_audit.read().len(),
+            evaluate_audit_capacity: self.evaluate_audit_capacity,
+        }
+    }
+
+    pub fn page_snapshot(
+        &self,
+        page_selector: &str,
+        scope: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
+        let (page, migrated_from) = self.resolve_page(page_selector)?;
+        let mut value = scoped_snapshot_for_page(&page, scope);
+        if let Some(from) = migrated_from {
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("migrated_from".to_string(), serde_json::Value::String(from));
+            }
+        }
+        Ok(value)
+    }
+
+    pub async fn refresh_page_snapshot(
+        &self,
+        page_selector: &str,
+        scope: Option<String>,
+        wait_ms: Option<u64>,
+    ) -> Result<serde_json::Value, String> {
+        let (page, migrated_from) = self.resolve_page(page_selector)?;
+        let page_id = page.page_id.clone();
+        let Some(sender) = self.bridge_senders.read().get(&page_id).cloned() else {
+            return Err("page bridge websocket is not connected".to_string());
+        };
+        let request_id = format!("req_{}", uuid::Uuid::new_v4().simple());
+        let (tx, rx) = oneshot::channel();
+        self.snapshot_waiters.write().insert(request_id.clone(), tx);
+        if sender
+            .try_send(BridgeServerMessage::SnapshotRequest {
+                scope: scope.clone(),
+                request_id: Some(request_id.clone()),
+            })
+            .is_err()
+        {
+            self.snapshot_waiters.write().remove(&request_id);
+            return Err("page bridge websocket is not connected".to_string());
+        }
+        let wait = Duration::from_millis(
+            wait_ms
+                .unwrap_or(DEFAULT_REFRESH_WAIT_MS)
+                .clamp(100, MAX_REFRESH_WAIT_MS),
+        );
+        match tokio::time::timeout(wait, rx).await {
+            Ok(Ok(mut snapshot)) => {
+                if let Some(from) = migrated_from {
+                    if let Some(obj) = snapshot.as_object_mut() {
+                        obj.insert("migrated_from".to_string(), serde_json::Value::String(from));
+                    }
+                }
+                Ok(snapshot)
+            }
+            _ => {
+                self.snapshot_waiters.write().remove(&request_id);
+                Err("snapshot refresh timed out".to_string())
+            }
+        }
+    }
+
     pub fn request_snapshot_refresh(
         &self,
         session_id: &str,
@@ -1029,7 +1502,10 @@ impl BrowserDebugBroker {
             return Err("page bridge websocket is not connected".to_string());
         };
         sender
-            .try_send(BridgeServerMessage::SnapshotRequest { scope })
+            .try_send(BridgeServerMessage::SnapshotRequest {
+                scope,
+                request_id: None,
+            })
             .map_err(|_| "page bridge websocket is not connected".to_string())
     }
 
@@ -1039,13 +1515,94 @@ impl BrowserDebugBroker {
         command: &str,
         params: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
+        let page_id = self.session_page_id(session_id)?;
+        self.command_for_page(&page_id, command, params, None).await
+    }
+
+    pub async fn command_for_page(
+        &self,
+        page_selector: &str,
+        command: &str,
+        params: serde_json::Value,
+        caller_client_id: Option<String>,
+    ) -> Result<serde_json::Value, String> {
+        let (page, _migrated_from) = self.resolve_page(page_selector)?;
+        let page_id = page.page_id.clone();
+        let timeout_ms = params
+            .get("timeout_ms")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(DEFAULT_EVAL_TIMEOUT_MS);
         match command {
             "dom.snapshot" | "console.messages" => {
-                self.request_snapshot_refresh(session_id, Some(command.to_string()))?;
-                self.snapshot(session_id)
+                if let Some(sender) = self.bridge_senders.read().get(&page_id).cloned() {
+                    let _ = sender.try_send(BridgeServerMessage::SnapshotRequest {
+                        scope: Some(command.to_string()),
+                        request_id: None,
+                    });
+                } else {
+                    return Err("page bridge websocket is not connected".to_string());
+                }
+                self.page_snapshot(&page_id, None)
+            }
+            "dom.query" | "dom.get" | "dom.styles" => {
+                let action = command.strip_prefix("dom.").unwrap_or("query").to_string();
+                let props: Vec<String> = params
+                    .get("props")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let dom_cmd = BridgeDomQueryCommand {
+                    eval_id: 0,
+                    action,
+                    selector: params
+                        .get("selector")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    node_id: params
+                        .get("node_id")
+                        .or_else(|| params.get("nodeId"))
+                        .and_then(|v| v.as_u64()),
+                    text: params
+                        .get("text")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    limit: params
+                        .get("limit")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n as usize),
+                    include_rect: params
+                        .get("include_rect")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                    include_attrs: params
+                        .get("include_attrs")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true),
+                    outer_html: params
+                        .get("outer_html")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                    max_chars: params
+                        .get("max_chars")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n as usize),
+                    props,
+                    all_styles: params
+                        .get("all_styles")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                };
+                let (eval_id, rx) = self.send_dom_query_with_waiter(&page_id, dom_cmd)?;
+                let result = self
+                    .await_eval_waiter(eval_id, rx, timeout_ms, "dom query timed out")
+                    .await?;
+                result
             }
             "dom.highlight" => {
-                let page_id = self.session_page_id(session_id)?;
                 let node_id = params
                     .get("node_id")
                     .or_else(|| params.get("nodeId"))
@@ -1055,17 +1612,14 @@ impl BrowserDebugBroker {
                 Ok(serde_json::json!({"highlighted": true, "node_id": node_id}))
             }
             "dom.hide_highlight" => {
-                let page_id = self.session_page_id(session_id)?;
                 self.queue_overlay(&page_id, BridgeOverlayCommand::HideHighlight)?;
                 Ok(serde_json::json!({"hidden": true}))
             }
             "dom.inspect" => {
-                let page_id = self.session_page_id(session_id)?;
                 self.queue_overlay(&page_id, BridgeOverlayCommand::StartInspect)?;
                 Ok(serde_json::json!({"inspecting": true}))
             }
             "storage.set" => {
-                let page_id = self.session_page_id(session_id)?;
                 let area = params
                     .get("area")
                     .and_then(|value| value.as_str())
@@ -1079,18 +1633,14 @@ impl BrowserDebugBroker {
                     .and_then(|value| value.as_str())
                     .ok_or_else(|| "missing value".to_string())?;
                 let expression = storage_set_expression(area, key, value)?;
-                let eval_id = self.queue_eval(&page_id, expression)?;
-                for _ in 0..40 {
-                    if let Some(result) = self.take_eval_result(eval_id) {
-                        result?;
-                        return Ok(serde_json::json!({"updated": true, "area": area, "key": key}));
-                    }
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-                Err("storage update timed out".to_string())
+                let (eval_id, rx) = self.queue_eval_with_waiter(&page_id, expression, None)?;
+                let result = self
+                    .await_eval_waiter(eval_id, rx, timeout_ms, "storage update timed out")
+                    .await?;
+                result?;
+                Ok(serde_json::json!({"updated": true, "area": area, "key": key}))
             }
             "storage.delete" | "storage.remove" => {
-                let page_id = self.session_page_id(session_id)?;
                 let area = params
                     .get("area")
                     .and_then(|value| value.as_str())
@@ -1100,54 +1650,49 @@ impl BrowserDebugBroker {
                     .and_then(|value| value.as_str())
                     .ok_or_else(|| "missing key".to_string())?;
                 let expression = storage_delete_expression(area, key)?;
-                let eval_id = self.queue_eval(&page_id, expression)?;
-                for _ in 0..40 {
-                    if let Some(result) = self.take_eval_result(eval_id) {
-                        result?;
-                        return Ok(serde_json::json!({"deleted": true, "area": area, "key": key}));
-                    }
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-                Err("storage delete timed out".to_string())
+                let (eval_id, rx) = self.queue_eval_with_waiter(&page_id, expression, None)?;
+                let result = self
+                    .await_eval_waiter(eval_id, rx, timeout_ms, "storage delete timed out")
+                    .await?;
+                result?;
+                Ok(serde_json::json!({"deleted": true, "area": area, "key": key}))
             }
             "runtime.evaluate" => {
-                let page_id = self.session_page_id(session_id)?;
                 let expression = params
                     .get("expression")
                     .and_then(|value| value.as_str())
                     .unwrap_or_default()
                     .to_string();
-                let page = self
-                    .get_page(&page_id)
-                    .ok_or_else(|| "page not found".to_string())?;
+                let max_result_chars = params
+                    .get("max_result_chars")
+                    .and_then(|value| value.as_u64())
+                    .map(|n| (n as usize).clamp(64, 262_144));
                 if !Self::expression_allowed_by_page(&page, &expression) {
-                    self.record_evaluate_audit(&page, &expression, "main", None, true);
+                    self.record_evaluate_audit(&page, &expression, "main", caller_client_id, true);
                     return Err("evaluate not in allowlist".to_string());
                 }
-                self.record_evaluate_audit(&page, &expression, "main", None, false);
-                let eval_id = self.queue_eval(&page_id, expression)?;
-                for _ in 0..40 {
-                    if let Some(result) = self.take_eval_result(eval_id) {
-                        return Ok(match result {
-                            Ok(result) => result,
-                            Err(exception) => serde_json::json!({
-                                "type": "undefined",
-                                "description": "undefined",
-                                "exception": exception,
-                                "exceptionDetails": {
-                                    "text": exception,
-                                    "exception": {
-                                        "type": "string",
-                                        "value": exception,
-                                        "description": exception
-                                    }
-                                }
-                            }),
-                        });
-                    }
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-                Err("evaluation timed out".to_string())
+                self.record_evaluate_audit(&page, &expression, "main", caller_client_id, false);
+                let (eval_id, rx) =
+                    self.queue_eval_with_waiter(&page_id, expression, max_result_chars)?;
+                let result = self
+                    .await_eval_waiter(eval_id, rx, timeout_ms, "evaluation timed out")
+                    .await?;
+                Ok(match result {
+                    Ok(result) => result,
+                    Err(exception) => serde_json::json!({
+                        "type": "undefined",
+                        "description": "undefined",
+                        "exception": exception,
+                        "exceptionDetails": {
+                            "text": exception,
+                            "exception": {
+                                "type": "string",
+                                "value": exception,
+                                "description": exception
+                            }
+                        }
+                    }),
+                })
             }
             other => Err(format!("unsupported command: {other}")),
         }
@@ -1174,6 +1719,9 @@ impl BrowserDebugBroker {
         if old_page_id == new_page_id {
             return;
         }
+        self.migrated_pages
+            .write()
+            .insert(old_page_id.to_string(), (new_page_id.to_string(), now_ms()));
         for session in self.sessions.write().values_mut() {
             if session.page_id == old_page_id {
                 session.page_id = new_page_id.to_string();
@@ -1212,6 +1760,17 @@ impl BrowserDebugBroker {
                 .write()
                 .retain(|page_id, _| !stale_page_ids.contains(page_id));
         }
+        let migration_cutoff = now_ms().saturating_sub(MIGRATED_PAGE_TTL_MS);
+        self.migrated_pages
+            .write()
+            .retain(|_, (_, ts)| *ts >= migration_cutoff);
+        let session_cutoff = now_ms().saturating_sub(IDLE_SESSION_TTL_MS);
+        let live_pages: HashSet<String> = self.pages.read().keys().cloned().collect();
+        let active_ws: HashSet<String> = self.session_senders.read().keys().cloned().collect();
+        self.sessions.write().retain(|session_id, session| {
+            active_ws.contains(session_id)
+                || (live_pages.contains(&session.page_id) && session.opened_at_ms >= session_cutoff)
+        });
     }
 }
 
@@ -1238,6 +1797,62 @@ fn snapshot_for_page(page: &DebugPage) -> serde_json::Value {
         "network": &page.network_events,
         "storage": &page.storage_snapshot,
     })
+}
+
+fn scoped_snapshot_for_page(page: &DebugPage, scope: Option<&str>) -> serde_json::Value {
+    let normalized = match scope.unwrap_or("full") {
+        "dom" | "dom.snapshot" | "elements" => "elements",
+        "console" | "console.messages" => "console",
+        "network" => "network",
+        "storage" | "cookie" | "cookies" | "local_storage" | "session_storage" => "storage",
+        _ => "full",
+    };
+    let mut map = serde_json::Map::new();
+    map.insert(
+        "page".to_string(),
+        serde_json::to_value(page).unwrap_or(serde_json::Value::Null),
+    );
+    map.insert(
+        "scope".to_string(),
+        serde_json::Value::String(normalized.to_string()),
+    );
+    map.insert(
+        "snapshot_at_ms".to_string(),
+        serde_json::Value::from(now_ms()),
+    );
+    if normalized == "full" || normalized == "elements" {
+        map.insert(
+            "dom_snapshot".to_string(),
+            serde_json::to_value(&page.dom_snapshot).unwrap_or(serde_json::Value::Null),
+        );
+        map.insert(
+            "dom_tree".to_string(),
+            serde_json::to_value(&page.dom_tree).unwrap_or(serde_json::Value::Null),
+        );
+        map.insert(
+            "dom_updated_at_ms".to_string(),
+            serde_json::Value::from(page.dom_updated_at_ms),
+        );
+    }
+    if normalized == "full" || normalized == "console" {
+        map.insert(
+            "console".to_string(),
+            serde_json::to_value(&page.console_messages).unwrap_or_else(|_| serde_json::json!([])),
+        );
+    }
+    if normalized == "full" || normalized == "network" {
+        map.insert(
+            "network".to_string(),
+            serde_json::to_value(&page.network_events).unwrap_or_else(|_| serde_json::json!([])),
+        );
+    }
+    if normalized == "full" || normalized == "storage" {
+        map.insert(
+            "storage".to_string(),
+            serde_json::to_value(&page.storage_snapshot).unwrap_or(serde_json::Value::Null),
+        );
+    }
+    serde_json::Value::Object(map)
 }
 
 fn trim_vec_front<T>(items: &mut Vec<T>, capacity: usize) {
