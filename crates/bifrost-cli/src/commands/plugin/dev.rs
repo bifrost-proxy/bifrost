@@ -128,6 +128,46 @@ Bifrost.mount(Notes);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_commands_propagate_invalid_or_oversized_examples() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("daily");
+        Dev::Guide.run().unwrap();
+        Dev::New {
+            directory: directory.clone(),
+            id: "daily".into(),
+        }
+        .run()
+        .unwrap();
+        Dev::Check {
+            directory: directory.clone(),
+        }
+        .run()
+        .unwrap();
+        let test = || {
+            Dev::Test {
+                directory: directory.clone(),
+                mount: 0,
+            }
+            .run()
+        };
+        test().unwrap();
+        let path = directory.join("tests.json");
+        fs::write(
+            &path,
+            r#"[{"action":"list","input":{},"expect":{"rows":[1]}}]"#,
+        )
+        .unwrap();
+        assert!(
+            matches!(test(), Err(BifrostError::Config(message)) if message == "plugin example mismatch")
+        );
+        fs::write(path, vec![b' '; 65_537]).unwrap();
+        assert!(
+            matches!(test(), Err(BifrostError::Config(message)) if message == "invalid tests.json")
+        );
+    }
+
     #[test]
     fn scaffold_is_private_and_repeatable() {
         let root = tempfile::tempdir().unwrap();

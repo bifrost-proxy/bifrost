@@ -74,6 +74,10 @@ pub(crate) async fn table_mock(
                                         json!({"ret":1,"errmsg":"unsupported"})
                                     }
                                     "reject" if image => json!({"ret":1,"errmsg":"unsupported"}),
+                                    "unknown" if image => {
+                                        response = response.status(502);
+                                        json!({})
+                                    }
                                     "limit" if image => json!({"ret":429,"errmsg":"rate limited"}),
                                     _ => {
                                         json!({"ret":0,"message_id":format!("receipt-{}",capture.messages.len())})
@@ -392,6 +396,59 @@ pub(crate) fn last_reply_only(wx: &WeixinProvider, config: &ImProviderConfig) {
         Ok(())
     })
     .unwrap();
+}
+
+// Start at the delivery boundary so runners without CJK fonts still exercise
+// the real upload, rejection, final reserve and receipt paths.
+#[tokio::test]
+async fn plugin_reply_transport_retries_only_explicit_image_rejections() {
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbImage::new(4, 4)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let png = png.into_inner();
+    for mode in [
+        "ok", "reject", "oversize", "limit", "unknown", "budget", "upload",
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let (cfg, capture) = table_mock(mode).await;
+        let wx = ready(&temp, &cfg);
+        if mode == "budget" {
+            last_reply_only(&wx, &cfg);
+        }
+        let target = test_target();
+        let (kind, result) = wx
+            .send_plugin_view(&cfg, &target, "report", "Balance 14", Some(png.clone()))
+            .await;
+        let c = capture.lock();
+        if matches!(mode, "limit" | "unknown") {
+            assert_eq!(kind, "image");
+            assert!(result.is_err());
+            assert_eq!(kinds(&c), [2]);
+            continue;
+        }
+        let receipt = result.unwrap();
+        let retry = matches!(mode, "reject" | "oversize");
+        assert_eq!(
+            receipt.message_id.as_deref(),
+            Some(if retry { "receipt-2" } else { "receipt-1" })
+        );
+        if mode == "ok" {
+            assert_eq!(kind, "image");
+            assert_eq!(kinds(&c), [2]);
+            assert_eq!(decode_view(&c), png);
+        } else {
+            assert_eq!(kind, "text");
+            assert_eq!(kinds(&c), if retry { vec![2, 1] } else { vec![1] });
+            assert_eq!(c.uploads, usize::from(mode != "budget"));
+            let last = c.messages.last().unwrap();
+            assert_eq!(
+                last["client_id"],
+                if retry { "report-text" } else { "report" }
+            );
+            assert_eq!(last["item_list"][0]["text_item"]["text"], "Balance 14");
+        }
+    }
 }
 
 pub(crate) fn decode_view(c: &Capture) -> Vec<u8> {

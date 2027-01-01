@@ -56,8 +56,9 @@ pub(super) async fn send(
         || event.source.chat_type.as_deref() != Some("p2p")
         || is_feishu_doc_comment_event(event)
         || !matches!(
-            provider.provider_type,
-            ImProviderType::Feishu | ImProviderType::Weixin
+            (client, &provider.provider_type),
+            (ImProviderClient::Feishu(_), ImProviderType::Feishu)
+                | (ImProviderClient::Weixin(_), ImProviderType::Weixin)
         )
     {
         return AgentReplyReceipt::default();
@@ -67,7 +68,9 @@ pub(super) async fn send(
     else {
         return AgentReplyReceipt::default();
     };
-    if target.receive_id_type == "open_id" && target.receive_id != user {
+    if (target.receive_id_type == "open_id" && target.receive_id != user)
+        || crate::im_gateway::feishu::parse_feishu_doc_comment_target(&target.receive_id).is_some()
+    {
         return AgentReplyReceipt::default();
     }
     let provider_id = provider.id.clone();
@@ -94,39 +97,30 @@ pub(super) async fn send(
         png: None,
     });
     let id = uuid::Uuid::new_v4().to_string();
-    let (kind, result) = match rendered {
-        PluginView::Card(card) => (
-            "interactive",
-            client
-                .send_native_card(
-                    provider,
-                    &target,
-                    card,
-                    crate::im_gateway::types::SendOptions {
-                        uuid: Some(id),
-                        ..Default::default()
-                    },
-                )
-                .await,
-        ),
-        PluginView::Report { text, png } => {
-            if let Some(wx) = client.weixin() {
-                wx.send_plugin_view(provider, &target, &id, &text, png)
-                    .await
-            } else {
-                let body = if text.len() > 24 * 1024 {
-                    "报表超出消息长度，请在应用中查看。"
-                } else {
-                    &text
-                };
-                (
-                    "text",
-                    client
-                        .send_text_with_uuid(provider, &target, body, Some(&id))
-                        .await,
-                )
-            }
+    let (kind, result) = match (client, rendered) {
+        (ImProviderClient::Weixin(wx), PluginView::Report { text, png }) => {
+            wx.send_plugin_view(provider, &target, &id, &text, png)
+                .await
         }
+        (ImProviderClient::Feishu(_), view) => {
+            // The general send_text path wraps text in a Markdown card. Keep
+            // fallback values literal and log the actual wire message type.
+            let (kind, content) = match view {
+                PluginView::Card(card) => ("interactive", card),
+                PluginView::Report { text, .. } => ("text", literal_report(text)),
+            };
+            let opts = crate::im_gateway::types::SendOptions {
+                uuid: Some(id),
+                msg_type: kind.into(),
+            };
+            (
+                kind,
+                client
+                    .send_native_card(provider, &target, content, opts)
+                    .await,
+            )
+        }
+        _ => return AgentReplyReceipt::default(),
     };
     let (status, receipt, error) = match result {
         Ok(r) => (
@@ -162,4 +156,31 @@ pub(super) async fn send(
         reaction_added: None,
     });
     receipt
+}
+
+fn literal_report(text: String) -> serde_json::Value {
+    let content = serde_json::json!({"text":text});
+    if content.to_string().len() > 24 * 1024 {
+        serde_json::json!({"text":"报表超出消息长度，请在应用中查看。"})
+    } else {
+        content
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::literal_report;
+    #[test]
+    fn plugin_reply_literal_text_budget_includes_json_escaping() {
+        let note = "**Reading** [book](chapter)\nBalance: 14";
+        assert_eq!(
+            literal_report(note.into()),
+            serde_json::json!({"text":note})
+        );
+        let escaped = "\"".repeat(13 * 1024);
+        assert_eq!(
+            literal_report(escaped)["text"],
+            "报表超出消息长度，请在应用中查看。"
+        );
+    }
 }

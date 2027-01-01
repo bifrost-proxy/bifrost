@@ -1663,7 +1663,8 @@ async fn selected_report_reply(
     provider: &ImProviderConfig,
     client: &ImProviderClient,
     user: &str,
-    group: bool,
+    private_chat: Option<&str>,
+    session: &str,
     logs: &Arc<ImMessageLogStore>,
 ) -> AgentReplyReceipt {
     let (_dir, lease, mut marker) = crate::plugins::selected_report(&provider.id, user);
@@ -1676,18 +1677,44 @@ async fn selected_report_reply(
     let mut event = group_test_event(&provider.id, "trigger", "我的积分报表", false, 1);
     event.provider_type = provider.provider_type;
     event.source.user_id = Some(user.into());
-    if !group {
+    if let Some(chat) = private_chat {
         event.source.chat_type = Some("p2p".into());
-        event.source.chat_id = Some(
-            if provider.provider_type == ImProviderType::Feishu {
-                "oc_private"
-            } else {
-                user
-            }
-            .into(),
-        );
+        event.source.chat_id = Some(chat.into());
     }
-    plugin_reply::send(selected, client, provider, &event, "turn", logs).await
+    plugin_reply::send(selected, client, provider, &event, session, logs).await
+}
+
+#[tokio::test]
+async fn plugin_reply_feishu_stale_turn_returns_only_a_safe_receipt() {
+    let server = crate::im_gateway::progress_card::tests::spawn_mock_feishu_progress_server().await;
+    let temp = tempfile::tempdir().unwrap();
+    let logs = Arc::new(ImMessageLogStore::new(temp.path()));
+    let cfg = crate::im_gateway::progress_card::tests::mock_feishu_provider(&server.base_url);
+    let client =
+        ImProviderClient::Feishu(Arc::new(crate::im_gateway::feishu::FeishuProvider::new()));
+    let receipt = selected_report_reply(
+        &cfg,
+        &client,
+        "ou_sender",
+        Some("oc_private"),
+        "another-turn",
+        &logs,
+    )
+    .await;
+    let sent = server.message_payloads.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["msg_type"], "text");
+    assert_eq!(logs.list()[0].msg_type.as_deref(), Some("text"));
+    assert_eq!(sent[0]["receive_id"], "oc_private");
+    let payload: serde_json::Value =
+        serde_json::from_str(sent[0]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        payload,
+        serde_json::json!({"text":"报表已变化或访问权限已失效，请重新查询。"})
+    );
+    assert!(receipt.message_id.is_some());
+    assert_eq!(logs.list()[0].message_id, receipt.message_id);
+    assert!(logs.list()[0].content.is_none());
 }
 
 #[tokio::test]
@@ -1698,13 +1725,20 @@ async fn plugin_reply_feishu_sends_native_tree_only_to_bound_private_peer() {
     let cfg = crate::im_gateway::progress_card::tests::mock_feishu_provider(&server.base_url);
     let client =
         ImProviderClient::Feishu(Arc::new(crate::im_gateway::feishu::FeishuProvider::new()));
-    assert!(
-        selected_report_reply(&cfg, &client, "ou_sender", true, &logs)
-            .await
-            .message_id
-            .is_none()
-    );
-    let receipt = selected_report_reply(&cfg, &client, "ou_sender", false, &logs).await;
+    for chat in [None, Some("doc:docx:fixture:comment")] {
+        let blocked = selected_report_reply(&cfg, &client, "ou_sender", chat, "turn", &logs).await;
+        assert!(blocked.message_id.is_none());
+    }
+    assert!(logs.list().is_empty());
+    let receipt = selected_report_reply(
+        &cfg,
+        &client,
+        "ou_sender",
+        Some("oc_private"),
+        "turn",
+        &logs,
+    )
+    .await;
     let sent = server.message_payloads.lock().unwrap();
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0]["receive_id"], "oc_private");
@@ -1738,7 +1772,30 @@ async fn plugin_reply_weixin_uses_native_image_or_text_and_respects_budget() {
             last_reply_only(&wx, &cfg);
         }
         let client = ImProviderClient::Weixin(Arc::new(wx));
-        let receipt = selected_report_reply(&cfg, &client, "user@im.wechat", false, &logs).await;
+        let user = "user@im.wechat";
+        if mode == "ok" {
+            let blocked =
+                selected_report_reply(&cfg, &client, user, Some("other@im.wechat"), "turn", &logs)
+                    .await;
+            assert!(blocked.message_id.is_none());
+            assert!(logs.list().is_empty());
+        }
+        let receipt = selected_report_reply(&cfg, &client, user, Some(user), "turn", &logs).await;
+        let first = logs.list();
+        assert_eq!(first.len(), 1);
+        if mode == "budget" {
+            let blocked =
+                selected_report_reply(&cfg, &client, user, Some(user), "turn", &logs).await;
+            assert!(blocked.message_id.is_none());
+            let records = logs.list();
+            assert_eq!(records.len(), 2);
+            let failed = records
+                .iter()
+                .find(|r| r.status == MessageStatus::Failed)
+                .unwrap();
+            assert!(failed.content.is_none() && failed.message_id.is_none());
+            assert_eq!(failed.error.as_deref(), Some("插件报表未确认送达"));
+        }
         let c = capture.lock();
         let kinds = kinds(&c);
         let sample = std::env::var_os("BIFROST_TEST_PLUGIN_PNG");
@@ -1751,7 +1808,7 @@ async fn plugin_reply_weixin_uses_native_image_or_text_and_respects_budget() {
             }
         } else if mode == "limit" && kinds == [2] {
             assert!(receipt.message_id.is_none());
-            assert_eq!(logs.list()[0].status, MessageStatus::Failed);
+            assert_eq!(first[0].status, MessageStatus::Failed);
             continue;
         } else {
             assert!(kinds == [1] || (mode == "reject" && kinds == [2, 1]));
@@ -1764,7 +1821,7 @@ async fn plugin_reply_weixin_uses_native_image_or_text_and_respects_budget() {
             );
         }
         assert!(receipt.message_id.is_some());
-        assert_eq!(logs.list()[0].message_id, receipt.message_id);
+        assert_eq!(first[0].message_id, receipt.message_id);
         assert!(c
             .messages
             .iter()

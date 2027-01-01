@@ -6,19 +6,40 @@ fn lease_token(lease: &access::Lease) -> String {
     env.remove("BIFROST_PLUGIN_AGENT_TOKEN").unwrap()
 }
 
-fn family() -> Lab {
-    let dir = tempfile::tempdir().unwrap();
-    let key = initialize(dir.path()).unwrap();
-    let lab = Lab { dir, key };
+fn family_package() -> Value {
     let manifest: Value = serde_json::from_str(include_str!(
         "../../../../../examples/plugins/family/manifest.json"
     ))
     .unwrap();
-    lab.ok(json!({"op":"install","package":{
+    json!({
         "manifest":manifest,
         "script":include_str!("../../../../../examples/plugins/family/main.js"),
         "react":include_str!("../../../../../examples/plugins/family/view.js")
-    }}));
+    })
+}
+
+#[test]
+fn offline_family_verification_checks_tree_even_if_examples_only_query_summary() {
+    let mut package = family_package();
+    let cases = json!([{"action":"summary","input":{},
+        "expect":{"balance":0,"mine":0,"total":0,"rows":[],"reminders":0}}]);
+    let check = |pkg| verify_package(pkg, Some(cases.clone()), 0);
+    let result = check(package.clone()).unwrap();
+    assert_eq!(result["passed"], 1);
+    assert_eq!(result["isolated"], true);
+    // A valid script can still produce an invalid report at query time.
+    let original = package["script"].as_str().unwrap();
+    let invalid = "report() { return {tree: {title:'bad',children:[{type:'Script'}]}}; }";
+    package["script"] = json!(format!("({{ ...({original}), {invalid} }})"));
+    verify_package(package.clone(), None, 0).unwrap();
+    assert!(check(package).is_err());
+}
+
+fn family() -> Lab {
+    let dir = tempfile::tempdir().unwrap();
+    let key = initialize(dir.path()).unwrap();
+    let lab = Lab { dir, key };
+    lab.ok(json!({"op":"install","package":family_package()}));
     lab.ok(json!({"op":"create","plugin":"family","space":"demo","instance":"home"}));
     lab.ok(
         json!({"op":"space","command":"role","space":"demo","role":"parent","plugin":"family",
@@ -193,7 +214,16 @@ pub(crate) fn selected_report(provider: &str, user: &str) -> (TempDir, access::L
 #[test]
 fn plugin_reply_binding_and_stale_results_fail_closed() {
     for mode in [
-        "provider", "actor", "session", "forged", "expired", "revoked", "during", "ok",
+        "provider",
+        "actor",
+        "session",
+        "forged",
+        "expired",
+        "revoked",
+        "during",
+        "changed",
+        "reselected",
+        "ok",
     ] {
         let (dir, lease, reference) = selected_report("mock", "someone");
         let token = lease_token(&lease);
@@ -204,6 +234,22 @@ fn plugin_reply_binding_and_stale_results_fail_closed() {
         };
         if mode == "revoked" {
             disable();
+        }
+        if mode == "changed" {
+            let member = call(
+                dir.path(),
+                &token,
+                json!({"op":"describe","instance":"home"}),
+            )
+            .unwrap()["member"]
+                .clone();
+            call(
+                dir.path(),
+                &token,
+                json!({"op":"run","instance":"home","action":"award",
+                "input":{"member":member,"units":1,"note":"New entry","private":"Private field"},"key":"new"}),
+            )
+            .unwrap();
         }
         if mode == "expired" {
             open(dir.path())
@@ -224,8 +270,18 @@ fn plugin_reply_binding_and_stale_results_fail_closed() {
                 &reference
             },
             |v| {
+                assert_ne!(mode, "changed", "stale reports must never reach layout");
                 if mode == "during" {
                     disable();
+                }
+                if mode == "reselected" {
+                    let next = call(
+                        dir.path(),
+                        &token,
+                        json!({"op":"view","instance":"home","view":"report","reply":true}),
+                    )
+                    .unwrap();
+                    assert_ne!(next["reply_ref"], reference);
                 }
                 Some(v)
             },
