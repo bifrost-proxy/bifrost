@@ -337,6 +337,73 @@ pub fn render_unread_mailbox_summary_block(
 }
 
 impl ImManagerStore {
+    /// Resolve the original task, never implicitly register an old task on a new account.
+    pub(crate) fn worker_mail_allowed(
+        &self,
+        cfg: &super::types::ImProviderConfig,
+        session: &str,
+        task_id: &str,
+        receiver: Option<&str>,
+    ) -> bool {
+        if cfg.provider_type != super::types::ImProviderType::Weixin {
+            return true;
+        }
+        self.check_binding(&self.connection.lock(), cfg, session, task_id, receiver)
+    }
+
+    fn check_binding(
+        &self,
+        connection: &rusqlite::Connection,
+        cfg: &super::types::ImProviderConfig,
+        session: &str,
+        task_id: &str,
+        receiver: Option<&str>,
+    ) -> bool {
+        let Ok(Some(task)) = Self::get_task_on(connection, task_id) else {
+            return false;
+        };
+        let Some(user) = task
+            .im_receive_id
+            .as_deref()
+            .or(cfg.owner_open_id.as_deref())
+            .filter(|v| !v.trim().is_empty())
+        else {
+            return false;
+        };
+        if task.parent_session_key != session
+            || task.provider_id != cfg.id
+            || receiver.is_some_and(|r| r != user)
+        {
+            return false;
+        }
+        let Some(dir) = self.db_path().parent().and_then(Path::parent) else {
+            return false;
+        };
+        let binding = super::weixin::WeixinProvider::binding(cfg, user);
+        super::weixin_context_store::WeixinContextStore::new(dir)
+            .and_then(|store| {
+                store.transaction(&binding, false, |w| Ok(w.workers.contains(task_id)))
+            })
+            .unwrap_or(false)
+    }
+
+    fn can_access_mail(
+        &self,
+        tx: &rusqlite::Connection,
+        mail: &MailboxMessage,
+        providers: Option<&[super::types::ImProviderConfig]>,
+    ) -> bool {
+        let Some(providers) = providers else {
+            return true;
+        };
+        mail.from_kind != MailboxSenderKind::Worker
+            || providers.iter().any(|cfg| {
+                cfg.id == mail.provider_id
+                    && (cfg.provider_type != super::types::ImProviderType::Weixin
+                        || self.check_binding(tx, cfg, &mail.to_session_key, &mail.from_id, None))
+            })
+    }
+
     /// Atomically insert a mailbox message with TTL cleanup, `dedupe_key`
     /// idempotency, Manager `hop_count` loop-prevention downgrade, and Worker
     /// cooldown/per-task rate limiting inside a single `BEGIN IMMEDIATE` transaction.
@@ -437,25 +504,28 @@ impl ImManagerStore {
         if input.from_kind == MailboxSenderKind::Worker
             && effective_mode == MailboxDeliveryMode::Notify
         {
-            let (notify_count, last_notify_at): (i64, Option<i64>) = tx
-                .query_row(
-                    "SELECT COUNT(*), MAX(created_at)
-                     FROM im_manager_mailbox
-                     WHERE from_kind = 'worker' AND from_id = ?1 AND delivery_mode = 'notify'",
-                    params![from_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .map_err(|error| {
-                    format!("query worker notify rate limit for '{from_id}': {error}")
-                })?;
-            let count_exceeded = (notify_count.max(0) as usize) >= worker_max_notifies;
-            let in_cooldown = worker_cooldown_ms > 0
-                && last_notify_at
-                    .map(|ts| ts.max(0) as u64)
-                    .is_some_and(|last| now_ms.saturating_sub(last) < worker_cooldown_ms);
-            if count_exceeded || in_cooldown {
+            // Count accepted notifications in the same transaction as the insert.
+            // A rolled-back or deduplicated send consumes no quota.
+            let quota: Option<(u64, u64)> = tx.query_row(
+                "SELECT notify_count, last_notify_at FROM im_manager_mailbox_quota WHERE task_id = ?1",
+                params![from_id], |row| Ok((row.get(0)?, row.get(1)?)),
+            ).optional().map_err(|e| format!("load worker notification quota: {e}"))?;
+            if worker_max_notifies == 0
+                || quota.is_some_and(|(count, last)| {
+                    count >= worker_max_notifies as u64
+                        || now_ms.saturating_sub(last) < worker_cooldown_ms
+                })
+            {
                 effective_mode = MailboxDeliveryMode::Inbox;
                 rate_limited = true;
+            } else {
+                tx.execute(
+                    "INSERT INTO im_manager_mailbox_quota(task_id,notify_count,last_notify_at)
+                    VALUES (?1,1,?2) ON CONFLICT(task_id) DO UPDATE SET
+                    notify_count=notify_count+1,last_notify_at=excluded.last_notify_at",
+                    params![from_id, now_ms],
+                )
+                .map_err(|e| format!("update worker notification quota: {e}"))?;
             }
         }
 
@@ -614,6 +684,17 @@ impl ImManagerStore {
         mark_read: bool,
         now_ms: u64,
     ) -> Result<MailboxReadOutcome, String> {
+        self.read_mailbox_message_for(mail_id, expected_session_key, mark_read, now_ms, None)
+    }
+
+    pub(crate) fn read_mailbox_message_for(
+        &self,
+        mail_id: &str,
+        expected_session_key: Option<&str>,
+        mark_read: bool,
+        now_ms: u64,
+        providers: Option<&[super::types::ImProviderConfig]>,
+    ) -> Result<MailboxReadOutcome, String> {
         let mail_id = mail_id.trim();
         if mail_id.is_empty() {
             return Ok(MailboxReadOutcome::NotFound);
@@ -652,6 +733,9 @@ impl ImManagerStore {
             return Ok(MailboxReadOutcome::NotFound);
         };
 
+        if !self.can_access_mail(&tx, &msg, providers) {
+            return Ok(MailboxReadOutcome::Forbidden);
+        }
         if let Some(expected_sk) = expected {
             if msg.to_session_key != expected_sk {
                 tx.commit()
@@ -685,6 +769,16 @@ impl ImManagerStore {
         mail_ids: &[String],
         expected_session_key: Option<&str>,
         now_ms: u64,
+    ) -> Result<MailboxAckOutcome, String> {
+        self.ack_mailbox_messages_for(mail_ids, expected_session_key, now_ms, None)
+    }
+
+    pub(crate) fn ack_mailbox_messages_for(
+        &self,
+        mail_ids: &[String],
+        expected_session_key: Option<&str>,
+        now_ms: u64,
+        providers: Option<&[super::types::ImProviderConfig]>,
     ) -> Result<MailboxAckOutcome, String> {
         let expected = expected_session_key
             .map(str::trim)
@@ -729,6 +823,9 @@ impl ImManagerStore {
                 .map_err(|error| format!("query mailbox message '{id}' for ack: {error}"))?
             {
                 Some(msg) => {
+                    if !self.can_access_mail(&tx, &msg, providers) {
+                        return Ok(MailboxAckOutcome::Forbidden);
+                    }
                     if let Some(expected_sk) = expected {
                         if msg.to_session_key != expected_sk {
                             tx.commit().map_err(|error| {
@@ -832,6 +929,77 @@ mod tests {
             hop_count: 0,
             ttl_ms: None,
         }
+    }
+
+    #[test]
+    fn mailbox_migrates_quota_before_purging_legacy_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let make = || {
+            sample_new_mail(
+                &dir.path().display().to_string(),
+                MailboxSenderKind::Worker,
+                "wt_upgrade",
+                "fs:owner",
+                MailboxDeliveryMode::Notify,
+            )
+        };
+        let store = ImManagerStore::new(dir.path());
+        store.send_mailbox_message(make(), 1, 0, 1).unwrap();
+        store.connection.lock().execute_batch("DROP TRIGGER im_manager_mailbox_delete_quota; DROP TABLE im_manager_mailbox_quota;").unwrap();
+        drop(store);
+        for _ in 0..2 {
+            let migrated = ImManagerStore::new(dir.path());
+            assert!(
+                migrated
+                    .send_mailbox_message(make(), 1 + DEFAULT_MAILBOX_TTL_MS, 0, 1)
+                    .unwrap()
+                    .rate_limited
+            );
+        }
+    }
+
+    #[test]
+    fn mailbox_quota_survives_cleanup_restart_and_concurrent_writers() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = || {
+            let mut m = sample_new_mail(
+                &dir.path().display().to_string(),
+                MailboxSenderKind::Worker,
+                "wt_persistent",
+                "fs:owner",
+                MailboxDeliveryMode::Notify,
+            );
+            m.ttl_ms = Some(1);
+            m
+        };
+        assert!(
+            ImManagerStore::new(dir.path())
+                .send_mailbox_message(input(), 100, 30_000, 2)
+                .unwrap()
+                .should_notify
+        );
+        let first = ImManagerStore::new(dir.path());
+        assert!(
+            first
+                .send_mailbox_message(input(), 102, 30_000, 2)
+                .unwrap()
+                .rate_limited
+        );
+        let second = ImManagerStore::new(dir.path());
+        std::thread::scope(|scope| {
+            let a = scope.spawn(|| first.send_mailbox_message(input(), 31_000, 0, 2).unwrap());
+            let b = scope.spawn(|| second.send_mailbox_message(input(), 31_000, 0, 2).unwrap());
+            assert_ne!(
+                a.join().unwrap().should_notify,
+                b.join().unwrap().should_notify
+            );
+        });
+        assert!(
+            ImManagerStore::new(dir.path())
+                .send_mailbox_message(input(), 90_000, 0, 2)
+                .unwrap()
+                .rate_limited
+        );
     }
 
     #[test]

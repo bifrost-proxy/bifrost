@@ -129,3 +129,12 @@
 - **HTTP 与回调集成测试**（`mailbox_tests.rs`）：Manager ↔ Manager 默认 `inbox` 与 `--notify` 唤醒、`hop_count` 防乒乓环路、Worker `report` 默认 `notify`/`--silent`/冷却限流/越权目标拒绝、`PeerTrustLevel` 非 Owner/Webhook 拦截与防探测、跨 Workspace 拦截、`[Context]` 渲染与回调格式化。
 - **CLI 单测**（`agent_mailbox.rs`）：`bifrost agent mailbox send|list|read|ack` 与 `bifrost agent report` 参数解析、环境变量自动继承与 HTTP 往返（使用 `run_with_large_stack` 兼容 Linux 2 MiB 线程栈）。
 - **门禁**：`cargo fmt`、`cargo clippy -D warnings`、`make coverage-changed`（changed-lines ≥ 90%）与远端 GitHub Actions CI 全绿。
+
+## 交付与绑定规则
+
+- 微信 Worker 只在创建任务时登记一次绑定。提交邮件时使用与 Provider 更新相同的进程间锁，按原接收人、父会话和任务核对加密投递窗口。重新登录后，列表、读取、确认、上下文、延迟回调、实际发送分别校验。发送和恢复都不能补登记。相同绑定的重连保留有效邮件。
+- 自动已读需要渠道成功回执、微信加密队列已持久接收，或模型明确返回 `NO_ACTION`。持久接收后由渠道重放，不能当作用户已经收到。回调失败、空回复和忙碌回退应包含批次中的邮件及 Worker 结果。其他主动发送不能代替本批回执。失败时邮件保留未读。回调期间的 hop 只覆盖模型执行，释放后再处理排队用户轮次。
+- 同一 Provider、父会话和排序后的邮件 ID 集合确定通知标识。微信可用相同标识重放，飞书在重试时沿用同一 UUID。群话题必须解析到与目标会话相符的绑定及根消息。文本和附件回复失败均不得转发主群。
+- SQLite 表 `im_manager_mailbox_quota` 按任务记录累计通知数和上次通知时间。与入箱共用立即事务，去重、降级或回滚不计数。升级在 TTL 清理前按仍存在的历史记录回填，已在旧版清理的记录无法还原。删除任务时释放相应计数。
+- 远端调度只通过 `remote exec --env` 指定任务号、父会话和 Provider。远端 `agent run --json` 为每轮创建临时回环通道，运行器通过 `agent report` 传回结构化事件。父端检查派发任务、远端设备和目标身份，复用本地入箱流程。远端 `forwarded` 只表示交给远程流，最终入箱以父端记录为准。两端都需要支持该协议。
+- 邮件持久化与内存唤醒之间仍有中断窗口。进程重启后可查阅未读箱，当前版本不保证恢复所有待唤醒任务。

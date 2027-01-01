@@ -337,7 +337,13 @@ impl ImManagerStore {
     }
 
     pub fn get_task(&self, task_id: &str) -> Result<Option<ManagerTask>, String> {
-        let connection = self.connection.lock();
+        Self::get_task_on(&self.connection.lock(), task_id)
+    }
+
+    pub(super) fn get_task_on(
+        connection: &Connection,
+        task_id: &str,
+    ) -> Result<Option<ManagerTask>, String> {
         connection
             .query_row(
                 &format!("{SELECT_TASK_COLUMNS} FROM im_manager_tasks WHERE task_id = ?1"),
@@ -1379,7 +1385,19 @@ fn init_schema(connection: &Connection) -> Result<(), String> {
             CREATE INDEX IF NOT EXISTS idx_im_manager_mailbox_from
                 ON im_manager_mailbox(from_kind, from_id, created_at);
             CREATE INDEX IF NOT EXISTS idx_im_manager_mailbox_dedupe
-                ON im_manager_mailbox(to_session_key, dedupe_key);",
+                ON im_manager_mailbox(to_session_key, dedupe_key);
+            CREATE TABLE IF NOT EXISTS im_manager_mailbox_quota (
+                task_id TEXT PRIMARY KEY,
+                notify_count INTEGER NOT NULL,
+                last_notify_at INTEGER NOT NULL
+            );
+            INSERT OR IGNORE INTO im_manager_mailbox_quota(task_id, notify_count, last_notify_at)
+                SELECT from_id, COUNT(*), MAX(created_at) FROM im_manager_mailbox
+                WHERE from_kind='worker' AND delivery_mode='notify' GROUP BY from_id;
+            CREATE TRIGGER IF NOT EXISTS im_manager_mailbox_delete_quota
+                AFTER DELETE ON im_manager_tasks BEGIN
+                    DELETE FROM im_manager_mailbox_quota WHERE task_id=OLD.task_id;
+                END;",
         )
         .map_err(|error| format!("initialize im_manager schema: {error}"))?;
     // Idempotent additive migrations for existing im_manager.db instances.

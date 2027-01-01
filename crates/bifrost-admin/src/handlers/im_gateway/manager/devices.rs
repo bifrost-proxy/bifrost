@@ -231,6 +231,7 @@ pub(crate) fn resolve_remote_dispatch_binary() -> PathBuf {
 
 /// Build the argv passed to `bifrost remote --client-id <id> exec ...` for dispatching a
 /// worker prompt to a paired remote device.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_remote_worker_exec_args(
     device_id: &str,
     work_dir: Option<&str>,
@@ -239,6 +240,7 @@ pub(crate) fn build_remote_worker_exec_args(
     model: Option<&str>,
     reasoning_effort: Option<&str>,
     prompt: &str,
+    identity: (&str, &str, &str),
 ) -> Vec<String> {
     let mut args = vec![
         "remote".to_string(),
@@ -251,10 +253,19 @@ pub(crate) fn build_remote_worker_exec_args(
         args.push("--cwd".to_string());
         args.push(cwd.to_string());
     }
+    let (task, parent, provider) = identity;
+    for (key, val) in [
+        (crate::im_gateway::MANAGER_TASK_ID_ENV, task),
+        (crate::im_gateway::MANAGER_PARENT_SESSION_ENV, parent),
+        (crate::im_gateway::MANAGER_PROVIDER_ENV, provider),
+    ] {
+        args.extend(["--env".to_string(), format!("{key}={val}")]);
+    }
     args.push("--".to_string());
     args.push("bifrost".to_string());
     args.push("agent".to_string());
     args.push("run".to_string());
+    args.push("--json".to_string());
     args.push("--runner".to_string());
     args.push(runner_id.to_string());
     args.push("--session".to_string());
@@ -406,6 +417,7 @@ mod tests {
             Some("gpt-5.4"),
             Some("high"),
             "check status",
+            ("wt_1", "feishu-main:ou_owner", "feishu-main"),
         );
         assert_eq!(
             args,
@@ -416,10 +428,17 @@ mod tests {
                 "exec",
                 "--cwd",
                 "/srv/app",
+                "--env",
+                "BIFROST_MANAGER_TASK_ID=wt_1",
+                "--env",
+                "BIFROST_PARENT_SESSION=feishu-main:ou_owner",
+                "--env",
+                "BIFROST_MANAGER_PROVIDER=feishu-main",
                 "--",
                 "bifrost",
                 "agent",
                 "run",
+                "--json",
                 "--runner",
                 "codex",
                 "--session",

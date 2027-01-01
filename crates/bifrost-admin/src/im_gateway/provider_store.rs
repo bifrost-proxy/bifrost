@@ -66,6 +66,26 @@ impl ImProviderStore {
             .map(normalized_provider)
     }
 
+    // Share the writer's file lock across the authorization + SQLite commit.
+    // Never substitute a stale cached or recovery copy for a missing primary.
+    pub(crate) fn mailbox_snapshot(&self, id: &str) -> Option<(File, ImProviderConfig)> {
+        let (lock, providers) = self.mailbox_accounts()?;
+        Some((lock, providers.into_iter().find(|p| p.id == id)?))
+    }
+
+    pub(crate) fn mailbox_accounts(&self) -> Option<(File, Vec<ImProviderConfig>)> {
+        let lock = self.acquire_write_lock().ok()?;
+        let data = Self::load_file(&self.file_path).ok()??;
+        Some((
+            lock,
+            data.providers
+                .into_iter()
+                .filter(|p| p.enabled)
+                .map(normalized_provider)
+                .collect(),
+        ))
+    }
+
     pub fn add(&self, provider: ImProviderConfig) -> Result<()> {
         self.ensure_writable()?;
         let _file_lock = self.acquire_write_lock()?;

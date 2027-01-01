@@ -546,6 +546,11 @@ fn handle_agent_run(host: &str, port: u16, options: AgentRunOptions<'_>) -> Resu
         body["adapterConfig"] = Value::Object(adapter_cfg);
     }
 
+    let _relay = if raw_json {
+        super::agent_report_relay::start(session_key.as_deref(), &mut body)?
+    } else {
+        None
+    };
     // Execute the run via streaming endpoint
     let url = super::client::api_url_with_host(host, port, "/im-gateway/chat/stream");
     debug!(url = %url, runner_id = %runner_id, "agent run: POST stream");
