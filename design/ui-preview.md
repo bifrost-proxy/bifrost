@@ -86,3 +86,7 @@ node convert.mjs < review.openui
 ## 验证
 
 首轮检查校验、权限和绘图预算，运行 `cargo test -p bifrost-admin --lib view_preview`、独立转换测试和[六个真实场景](../human_tests/ui-preview.md)。复查改序、空表、长标签、窄屏、明暗主题和降级，移走转换工具的 node_modules 后在 web 目录执行 `pnpm run build`、`pnpm exec vitest run src/pages/ViewPreview src/pages/Toolbox` 并重跑 HTTP 和 UI 验证。Rust 按 rust-project-validate 执行格式、Clippy 和工作区测试。入口与约束同步到 README 和真实场景索引。
+
+## 官方组件库对照
+
+[独立离线目录与复测方法](../scripts/openui-gallery/README.md)覆盖 react-ui 0.20.8 的 Chat 和通用库。用真实 Renderer、同源预览 API 的 Card JSON 2.0 和 Rust PNG 逐项对照。没有客户端画面时只展示 JSON。仅限固定数据的开发工具，不接入产品运行时。插件中心入口与视图预览入口并存，插件未自动获得预览、分发或交易权限。
