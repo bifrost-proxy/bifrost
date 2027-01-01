@@ -1,3 +1,4 @@
+import { useApprovals } from "./Approvals";
 import { useEffect, useState } from "react";
 import { Alert, Card, Empty, Space, Spin, Tabs, Tag, Typography } from "antd";
 import { useNavigate, useParams } from "react-router-dom";
@@ -26,6 +27,7 @@ export default function Workspace({ api, item, refresh }: Props) {
   const { view } = useParams();
   const [detail, setDetail] = useState<Detail>();
   const [error, setError] = useState("");
+  const { panel, request } = useApprovals(api, item, detail, refresh);
   useEffect(() => {
     let alive = true;
     api<Detail>({ op: "describe", instance: item.id })
@@ -53,6 +55,7 @@ export default function Workspace({ api, item, refresh }: Props) {
         </Tag>
         <Tag>v{item.revision}</Tag>
         <MemberAccess detail={detail} />
+        {panel}
         <SkillGuides api={api} instance={item.id} />
       </Space>
       {selected ? (
@@ -74,6 +77,7 @@ export default function Workspace({ api, item, refresh }: Props) {
           />
           <Content
             key={selected.id}
+            request={request}
             view={selected}
             detail={detail}
             api={api}
@@ -88,12 +92,13 @@ export default function Workspace({ api, item, refresh }: Props) {
   );
 }
 function Content({
+  request,
   api,
   item,
   view,
   detail,
   refresh,
-}: Props & { view: View; detail: Detail }) {
+}: Props & { request: Invoke; view: View; detail: Detail }) {
   const [data, setData] = useState<Fields>();
   const [error, setError] = useState("");
   const { id, revision, generation } = item;
@@ -127,6 +132,8 @@ function Content({
     if (!info || !view.actions.includes(action))
       throw Error("Action unavailable");
     try {
+      if (detail.approvals?.some((r) => r.action === action && r.can_request))
+        return await request(action, input);
       return await api<Receipt>({
         op: "run",
         instance: id,

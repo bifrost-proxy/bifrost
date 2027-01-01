@@ -1,3 +1,4 @@
+import type { ApprovalRule } from "./approval";
 import { apiFetch } from "../../api/apiFetch";
 import { buildApiUrl } from "../../runtime";
 
@@ -63,6 +64,7 @@ interface RecordRights {
 export interface Detail {
   record_access?: Record<string, { own: RecordRights; all: RecordRights }>;
   member?: string;
+  approvals?: ApprovalRule[];
   title: string;
   actions: Action[];
   views: View[];
