@@ -200,3 +200,56 @@ fn records_late_transaction_failure_rolls_back_the_entire_action() {
     assert_eq!(lab.ok(paint("once"))["revision"], 1);
     assert_eq!(lab.ok(read("a"))["output"]["balance"], 1);
 }
+
+#[test]
+fn expired_callback_discards_staged_records_and_action_timeout_rolls_back() {
+    let lab = probe(
+        r#"
+        db.insert("ledger","late",{kind:"paint",color:"red",units:1,name:"late"});
+        host.set({swatches:[{name:"late",color:"red"}]});
+        host.events.emit("swatch.added", {name, color});
+        for (;;) {}
+        "#,
+        false,
+    );
+    let db = open(lab.dir.path()).unwrap();
+    let plugin = package(&db, "studio").unwrap();
+    {
+        let session = crate::plugins::records::Session::new(&db, "a").unwrap();
+        let tx = session.db.unchecked_transaction().unwrap();
+        let perform = session.bind(&plugin.manifest.collections, true);
+        let request = json!({"action":"write","write":true,"state":{"swatches":[]}});
+        let result = bifrost_script::run_plugin_with_db(
+            r#"{write(_, h){h.db.insert("ledger","late",{kind:"paint",color:"red",units:1,name:"late"});return {total:1}}}"#,
+            &request,
+            move |op| {
+                let value = perform(op);
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                value
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(bifrost_script::ScriptError::Timeout(250))
+        ));
+        // The host callback completed successfully in TEMP. Nothing from a
+        // timed out evaluation is eligible for the final write transaction.
+        session.finish().unwrap();
+        assert!(tx
+            .prepare("SELECT 1 FROM changes WHERE id='late'")
+            .unwrap()
+            .exists([])
+            .unwrap());
+    }
+    lab.reject(paint("timeout"));
+    let fresh = lab.ok(read("a"));
+    assert_eq!(fresh["revision"], 0);
+    assert_eq!(fresh["output"]["total"], 0);
+    for table in ["record_rows", "record_index", "receipts", "async_jobs"] {
+        assert!(!db
+            .prepare(&format!("SELECT 1 FROM {table}"))
+            .unwrap()
+            .exists([])
+            .unwrap());
+    }
+}

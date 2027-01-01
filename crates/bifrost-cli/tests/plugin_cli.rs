@@ -37,7 +37,21 @@ fn plugin_cli_and_agent_stdio_send_only_the_authorized_contract() {
         .unwrap()
         .iter()
         .any(|c| c["name"] == "install" && c["usage"].as_str().unwrap().contains("DIRECTORY")));
-    let init = command(&["init"]);
+    // Only a local terminal may bootstrap. An agent lease must never be
+    // accepted, even when the data directory has not been initialized yet.
+    let denied = cli().args(["plugin", "init"]).output().unwrap();
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("local owner terminal required"));
+    let init = cli()
+        .env_remove("BIFROST_PLUGIN_AGENT_TOKEN")
+        .env_remove("BIFROST_MANAGER_TASK_ID")
+        .env_remove("BIFROST_MANAGER_SESSION")
+        .env_remove("BIFROST_EXTERNAL_CLI_WORKER")
+        .args(["plugin", "init", "--json"])
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    let init: Value = serde_json::from_slice(&init.stdout).unwrap();
     assert_eq!(init["token"].as_str().unwrap().len(), 64);
     let missing = cli()
         .args(["plugin", "install"])

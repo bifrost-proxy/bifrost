@@ -1,7 +1,8 @@
 //! One fresh runtime per call. No proxy, file, network or process bindings.
-use crate::sandbox::{Sandbox, SandboxConfig};
 use crate::{Result, ScriptError};
+use bifrost_sandbox::{js, Sandbox};
 use serde_json::Value;
+use std::time::Duration;
 
 const MAX_BYTES: usize = 256 * 1024;
 
@@ -50,12 +51,22 @@ const ENTRY: &str = r#"
         })
         "#;
 
-fn plugin_sandbox() -> Result<Sandbox> {
-    Sandbox::new(SandboxConfig {
-        timeout_ms: 250,
-        max_memory: 16 * 1024 * 1024,
-        ..Default::default()
-    })
+const TIMEOUT_MS: u64 = 250;
+const HEAP_BYTES: usize = 16 * 1024 * 1024;
+
+// One fresh heap and one deadline, including argument decoding, export
+// discovery, JS execution, host callbacks, and serialization of the result.
+fn with_plugin<T>(execute: impl FnOnce(js::Ctx<'_>) -> Result<T>) -> Result<T> {
+    let sandbox = Sandbox::new(HEAP_BYTES, Duration::from_millis(TIMEOUT_MS))
+        .map_err(|error| ScriptError::QuickJsError(error.to_string()))?;
+    let result = sandbox.with(execute);
+    // Short programs can finish after a blocking callback without ever
+    // reaching another QuickJS interrupt poll. Never release a late proposal.
+    if sandbox.expired() {
+        Err(ScriptError::Timeout(TIMEOUT_MS))
+    } else {
+        result
+    }
 }
 
 /// Parse the browser bundle before replacing an installed package. Declaring
@@ -65,13 +76,11 @@ pub fn validate_plugin_view(source: &str) -> Result<()> {
     if source.len() > MAX_BYTES * 2 {
         return Err(invalid());
     }
-    let sandbox = plugin_sandbox()?;
-    let result = sandbox.context.with(|ctx| {
-        rquickjs::Module::declare(ctx, "view.js", source)
+    with_plugin(|ctx| {
+        js::Module::declare(ctx, "view.js", source)
             .map(|_| ())
             .map_err(|_| invalid())
-    });
-    sandbox.check_and_return_timeout_error().unwrap_or(result)
+    })
 }
 
 /// The script evaluates to a map of synchronous actions. A null action probes
@@ -92,23 +101,19 @@ pub fn run_plugin_with_db(
     if source.len() > MAX_BYTES || args.len() > MAX_BYTES {
         return Err(invalid());
     }
-    let sandbox = plugin_sandbox()?;
-    let result = sandbox.context.with(|ctx| {
-        sandbox.remove_dangerous_globals(&ctx)?;
-        let failed =
-            |_: rquickjs::Error| ScriptError::ExecutionFailed("plugin execution failed".into());
-        let call: rquickjs::Function = ctx.eval(ENTRY).map_err(failed)?;
+    with_plugin(|ctx| {
+        let failed = |_: js::Error| ScriptError::ExecutionFailed("plugin execution failed".into());
+        let call: js::Function = ctx.eval(ENTRY).map_err(failed)?;
         let arg = ctx.json_parse(args).map_err(failed)?;
         let code = format!("'use strict'; (\n{source}\n)");
-        let actions: rquickjs::Object = ctx.eval(code).map_err(failed)?;
-        let db = rquickjs::Function::new(ctx.clone(), perform).map_err(failed)?;
+        let actions: js::Object = ctx.eval(code).map_err(failed)?;
+        let db = js::Function::new(ctx.clone(), perform).map_err(failed)?;
         let out: String = call.call((arg, actions, db)).map_err(failed)?;
         if out.len() > MAX_BYTES {
             return Err(invalid());
         }
         serde_json::from_str(&out).map_err(|_| invalid())
-    });
-    sandbox.check_and_return_timeout_error().unwrap_or(result)
+    })
 }
 
 #[cfg(test)]
@@ -157,6 +162,43 @@ mod tests {
             &req
         )
         .is_err());
+    }
+
+    #[test]
+    fn probe_and_action_deadlines_are_independent_and_no_ambient_bindings_exist() {
+        let req = json!({"action":"go"});
+        let names = "{go(){return ['eval','Function','fetch','XMLHttpRequest','process','require','file','net','browser','computer','request','response','db'].filter(k=>k in globalThis)}}";
+        for source in ["(()=>{while(true){}})()", "{get go(){for(;;){}}}"] {
+            assert!(matches!(
+                run_plugin(source, &json!({})),
+                Err(ScriptError::Timeout(250))
+            ));
+            assert_eq!(run_plugin(names, &req).unwrap()["output"], json!([]));
+        }
+        assert!(matches!(
+            run_plugin("{go(){return new ArrayBuffer(16777216)}}", &req),
+            Err(ScriptError::ExecutionFailed(_))
+        ));
+        assert_eq!(run_plugin(names, &json!({})).unwrap(), json!(["go"]));
+        assert!(run_plugin(names, &json!({"input":"a".repeat(MAX_BYTES)})).is_err());
+        validate_plugin_view("for(;;){}").unwrap();
+    }
+
+    #[test]
+    fn late_host_result_cannot_escape_as_a_success_or_a_script_error() {
+        let req = json!({"action":"go","write":true});
+        for response in ["true", ""] {
+            let result = run_plugin_with_db(
+                "{go(_,h){h.set({late:true});return h.db.get('a','b')}}",
+                &req,
+                move |_| {
+                    std::thread::sleep(Duration::from_millis(TIMEOUT_MS + 30));
+                    response.into()
+                },
+            );
+            assert!(matches!(result, Err(ScriptError::Timeout(250))));
+        }
+        assert_eq!(run_plugin("{go(){return 42}}", &req).unwrap()["output"], 42);
     }
 
     #[test]
