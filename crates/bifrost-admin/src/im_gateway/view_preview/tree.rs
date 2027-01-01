@@ -314,10 +314,12 @@ impl SummaryPlan {
                     // Hidden branches count against all validation limits, but do not
                     // ask questions until the corresponding section is active.
                     let before = self.prompts.len();
+                    let lines = self.lines.len();
                     let visible = self.display;
                     self.add(c, d + 1)?;
                     if switchable && i != *active {
                         self.prompts.truncate(before);
+                        self.lines.truncate(lines);
                         self.display = visible;
                     }
                 }
@@ -465,9 +467,17 @@ impl Tree {
         let card = native_limit(feishu, "native_card", 24 * 1024).and_then(|n| self.card(n));
         let (card, warnings) =
             card.unwrap_or_else(|| (None, vec!["该组合暂无完整飞书映射。".into()]));
-        let images = native_limit(weixin, "image", 10 * 1024 * 1024)
-            .filter(|_| pages > 0 && plan.display)
-            .and_then(|n| render_tree(self, pages.min(3), n))
+        let result = if !plan.display {
+            Err("interaction_only")
+        } else if pages == 0 {
+            Err("disabled")
+        } else if let Some(n) = native_limit(weixin, "image", 10 * 1024 * 1024) {
+            render_tree(self, pages.min(3), n)
+        } else {
+            Err("unsupported")
+        };
+        let image_status = result.as_ref().err().copied().unwrap_or("rendered");
+        let images = result
             .unwrap_or_default()
             .into_iter()
             .map(|v| STANDARD.encode(v))
@@ -483,7 +493,7 @@ impl Tree {
             .collect::<Vec<_>>()
             .join("\n\n");
         Ok(
-            json!({"web":{"summary":{"title":self.title,"body":""},"components":[],"choices":[],"tree":self},"text":text,"reply":reply,"display":plan.display,"images":images,"feishu":card,"feishu_warnings":warnings}),
+            json!({"web":{"summary":{"title":self.title,"body":""},"components":[],"choices":[],"tree":self},"text":text,"reply":reply,"display":plan.display,"image_status":image_status,"images":images,"feishu":card,"feishu_warnings":warnings}),
         )
     }
 }
@@ -574,18 +584,17 @@ mod tests {
             }
             let v = tree(json!([p]));
             v.plan().unwrap();
-            if let Some(png) = render_tree(&v, 1, 10 * 1024 * 1024) {
-                assert_eq!(png.len(), 1);
-                assert_eq!(&png[0][..4], b"\x89PNG");
-                assert!(hashes.insert(png[0].clone()));
-            }
+            let png = render_tree(&v, 1, 10 * 1024 * 1024).expect(kind);
+            assert_eq!(png.len(), 1);
+            assert_eq!(&png[0][..4], b"\x89PNG");
+            assert!(hashes.insert(png[0].clone()));
         }
         let v = tree(
             json!([{"type":"Group","layout":"tabs","title":"A","children":[{"type":"Text","style":"markdown","text":"**A**\nB"},{"type":"Text","style":"code","text":"C"}]},{"type":"Rule"},{"type":"Picture","asset":"dawn","alt":"Landscape"},{"type":"Metrics","items":[{"label":"X","value":"+2"}]},{"type":"Table","columns":["Code"],"rows":[["abc"]]}]),
         );
         assert!(v.plan().unwrap().display);
-        assert!(render_tree(&v, 0, 1000).is_none());
-        assert!(render_tree(&v, 2, 1).is_none());
+        assert!(render_tree(&v, 0, 1000).unwrap_err() == "page_limit");
+        assert!(render_tree(&v, 2, 1).unwrap_err() == "image_bytes");
         assert!(v.card(24000).is_none());
     }
 
@@ -614,9 +623,9 @@ mod tests {
             90
         );
         assert_ne!(before["text"], after["text"]);
-        if !before["images"].as_array().unwrap().is_empty() {
-            assert_ne!(before["images"], after["images"])
-        }
+        assert_eq!(before["image_status"], "rendered");
+        assert_eq!(after["image_status"], "rendered");
+        assert_ne!(before["images"], after["images"]);
         let v = run(
             json!([{"type":"Text","style":"title","text":"A"},{"type":"Text","style":"body","text":"B"},line,{"type":"Metrics","items":[{"label":"Balance","value":"4"}]},{"type":"Table","columns":["Date"],"rows":[["today"]]}]),
             0,
@@ -628,6 +637,49 @@ mod tests {
         assert!(repeated["feishu"].is_null());
     }
     #[test]
+    fn view_preview_active_content_only_and_image_reasons() {
+        for layout in ["tabs", "accordion", "carousel"] {
+            let group = |hidden: &str| {
+                json!([{
+                    "type":"Group","layout":layout,"active":1,"children":[
+                        {"type":"Group","layout":"stack","children":[
+                            {"type":"Text","text":hidden,"style":"body"},
+                            {"type":"Question","label":"Private","kind":"input"}
+                        ]},
+                        {"type":"Text","text":"ACTIVE","style":"body"}
+                    ]
+                }])
+            };
+            let first = run(group("HIDDEN"), 1);
+            assert_eq!(first["image_status"], "rendered");
+            assert_eq!(first["images"].as_array().unwrap().len(), 1);
+            assert!(first["text"].as_str().unwrap().contains("ACTIVE"));
+            for v in ["text", "reply"] {
+                let t = first[v].as_str().unwrap();
+                assert!(!t.contains("HIDDEN") && !t.contains("Private"));
+            }
+            assert_eq!(first["images"], run(group("DIFFERENT"), 1)["images"]);
+            assert_eq!(run(group("HIDDEN"), 0)["image_status"], "disabled");
+            assert!(tree(group("https://invalid")).plan().is_err());
+        }
+        let photo = json!({"type":"Picture","alt":"lake","asset":"lake"});
+        let too_many = run(json!(vec![photo; 25]), 3);
+        assert_eq!(too_many["image_status"], "page_limit");
+        assert_eq!(too_many["images"], json!([]));
+        assert_eq!(
+            too_many["text"].as_str().unwrap().matches("lake").count(),
+            25
+        );
+        let question = run(json!([{"type":"Question","kind":"date","label":"When"}]), 3);
+        assert_eq!(question["image_status"], "interaction_only");
+        let missing = run(
+            json!([{"type":"Text","text":"\u{10ffff}","style":"body"}]),
+            1,
+        );
+        assert_eq!(missing["image_status"], "missing_glyph");
+    }
+
+    #[test]
     fn view_preview_tree_pagination_and_bounds() {
         let rows = vec![vec!["sample", "1"]; 45];
         let grid = json!({"type":"Table","columns":["Name","Amount"],"rows":rows});
@@ -635,9 +687,9 @@ mod tests {
         assert!(one["images"].as_array().unwrap().is_empty());
         assert!(one["reply"].as_str().unwrap().contains("45"));
         let three = run(json!([grid]), 3);
-        if !three["images"].as_array().unwrap().is_empty() {
-            assert!(three["images"].as_array().unwrap().len() >= 2)
-        }
+        assert_eq!(one["image_status"], "table_limit");
+        assert_eq!(three["image_status"], "rendered");
+        assert_eq!(three["images"].as_array().unwrap().len(), 2);
         let t = tree(
             json!([{"type":"Group","layout":"accordion","active":1,"children":[{"type":"Question","kind":"input","label":"Hidden"},{"type":"Group","layout":"section","title":"Visible","children":[{"type":"Text","style":"warning","text":"Visible"}]}]}]),
         );
@@ -655,8 +707,7 @@ mod tests {
         }
         let all = tree(json!(all));
         all.plan().unwrap();
-        if let Some(pages) = render_tree(&all, 3, 10 * 1024 * 1024) {
-            assert!(pages.len() >= 2)
-        }
+        let pages = render_tree(&all, 3, 10 * 1024 * 1024).unwrap();
+        assert_eq!(pages.len(), 2);
     }
 }

@@ -1,9 +1,18 @@
 // @vitest-environment node
 import { describe, it, expect } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
+import { imageNotice } from "./imageStatus";
 import { plotOptions, TreeView, type Tree } from "./Tree";
 
 describe("host tree", () => {
+  it("reports why no partial PNG was returned", () => {
+    expect(imageNotice("page_limit", true)).toContain("页数上限");
+    expect(imageNotice("busy", false)).toContain("busy");
+    expect(imageNotice("missing_glyph", true)).toContain("字体");
+    expect(imageNotice("__proto__", false)).toEqual(
+      imageNotice(undefined, false),
+    );
+  });
   it("uses the same signed values, gaps and order for ECharts", () => {
     const values = [-999999, null, 999999];
     const input = {

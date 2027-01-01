@@ -4,6 +4,8 @@ use super::*;
 use crate::im_gateway::view_preview::tree::{
     Asset, Kind, Layout, Node, Plot, Style, Tree, Variant,
 };
+type Draw<T> = Result<T, &'static str>;
+
 const HEIGHT: u32 = 2460;
 const COLORS: [Color; 12] = [
     BLUE,
@@ -33,35 +35,40 @@ struct Flow<'a> {
     title: &'a str,
 }
 impl<'a> Flow<'a> {
-    fn room(&mut self, needed: u32) -> Option<&mut Sheet<'a>> {
+    fn room(&mut self, needed: u32) -> Draw<&mut Sheet<'a>> {
         if self
             .pages
             .last()
             .is_none_or(|s| s.b.height + needed + 64 > HEIGHT)
         {
             if self.pages.len() >= self.max {
-                return None;
+                return Err("page_limit");
             }
             let mut page = Sheet::default();
-            let y = page.b.paragraph(
-                "BIFROST    /    PREVIEW",
-                MARGIN + 48,
-                32,
-                INNER - 48,
-                21,
-                BLUE,
-            )?;
+            let y = page
+                .b
+                .paragraph(
+                    "BIFROST    /    PREVIEW",
+                    MARGIN + 48,
+                    32,
+                    INNER - 48,
+                    21,
+                    BLUE,
+                )
+                .ok_or("missing_glyph")?;
             page.b.height = page
                 .b
-                .paragraph(self.title, MARGIN, y + 12, INNER, 40, INK)?
+                .paragraph(self.title, MARGIN, y + 12, INNER, 40, INK)
+                .ok_or("missing_glyph")?
                 + 18;
             self.pages.push(page)
         }
         self.pages
             .last_mut()
             .filter(|s| s.b.height + needed + 64 <= HEIGHT)
+            .ok_or("component_too_tall")
     }
-    fn text(&mut self, text: &str, style: Style) -> Option<()> {
+    fn text(&mut self, text: &str, style: Style) -> Draw<()> {
         let (size, color) = match style {
             Style::Title | Style::Metric => (36, INK),
             Style::Heading | Style::Strong => (30, INK),
@@ -85,7 +92,7 @@ impl<'a> Flow<'a> {
             } else {
                 size
             };
-            let lines = wrap(letters(&plain, size)?, INNER);
+            let lines = wrap(letters(&plain, size).ok_or("missing_glyph")?, INNER);
             for chunk in lines.chunks(13) {
                 let height = 32 + chunk.len() as u32 * (size + 12);
                 let b = &mut self.room(height + 12)?.b;
@@ -108,9 +115,9 @@ impl<'a> Flow<'a> {
                 b.height += height + 12;
             }
         }
-        Some(())
+        Ok(())
     }
-    fn add(&mut self, n: &'a Node) -> Option<()> {
+    fn add(&mut self, n: &'a Node) -> Draw<()> {
         match n {
             Node::Question(_) => (),
             Node::Group {
@@ -145,9 +152,13 @@ impl<'a> Flow<'a> {
                 let mut end = top;
                 for (i, m) in items.iter().enumerate() {
                     let x = 40 + i as u32 * width;
-                    let y = b.paragraph(&m.label, x, top + 16, width - 52, 23, MUTED)?;
+                    let y = b
+                        .paragraph(&m.label, x, top + 16, width - 52, 23, MUTED)
+                        .ok_or("missing_glyph")?;
                     end = end.max(
-                        b.paragraph(&m.value, x, y + 6, width - 52, 34, accent(&m.value))? + 12,
+                        b.paragraph(&m.value, x, y + 6, width - 52, 34, accent(&m.value))
+                            .ok_or("missing_glyph")?
+                            + 12,
                     );
                 }
                 for i in 0..items.len() as u32 {
@@ -162,7 +173,8 @@ impl<'a> Flow<'a> {
                 sheet.pictures.push((top, *asset));
                 sheet.b.height = sheet
                     .b
-                    .paragraph(alt, MARGIN, top + 350, INNER, 22, MUTED)?
+                    .paragraph(alt, MARGIN, top + 350, INNER, 22, MUTED)
+                    .ok_or("missing_glyph")?
                     + 16;
             }
             Node::Table(grid) => {
@@ -175,7 +187,9 @@ impl<'a> Flow<'a> {
                     row[0] = "暂无记录".into();
                     rows.push(row)
                 }
-                for page in paginate_with_banner(&Table { rows, align }, self.max, 430)? {
+                for page in paginate_with_banner(&Table { rows, align }, self.max, 430)
+                    .ok_or("table_limit")?
+                {
                     let sheet = self.room(page.height + 32)?;
                     let top = sheet.b.height;
                     sheet
@@ -191,7 +205,8 @@ impl<'a> Flow<'a> {
                 let y = if p.title == self.title {
                     16
                 } else {
-                    card.paragraph(&p.title, MARGIN, 20, INNER, 29, INK)?
+                    card.paragraph(&p.title, MARGIN, 20, INNER, 29, INK)
+                        .ok_or("missing_glyph")?
                 };
                 let start = y + 24;
                 let mut y = start
@@ -201,32 +216,41 @@ impl<'a> Flow<'a> {
                         337
                     };
                 if !p.x_label.is_empty() || !p.y_label.is_empty() {
-                    y = card.paragraph(
-                        &format!("{}    {}", p.x_label, p.y_label),
-                        MARGIN,
-                        y,
-                        INNER,
-                        22,
-                        MUTED,
-                    )? + 6
+                    y = card
+                        .paragraph(
+                            &format!("{}    {}", p.x_label, p.y_label),
+                            MARGIN,
+                            y,
+                            INNER,
+                            22,
+                            MUTED,
+                        )
+                        .ok_or("missing_glyph")?
+                        + 6
                 }
                 if p.slices() {
                     for (i, l) in p.labels.iter().enumerate() {
-                        let v = p.series[0].values[i]?;
+                        let v = p.series[0].values[i].ok_or("missing_value")?;
                         card.panels.push(([MARGIN, y + 8, 16, 16], COLORS[i]));
-                        y = card.paragraph(
-                            &format!("{}    {}", l, v),
-                            MARGIN + 32,
-                            y,
-                            INNER - 32,
-                            24,
-                            INK,
-                        )? + 4;
+                        y = card
+                            .paragraph(
+                                &format!("{}    {}", l, v),
+                                MARGIN + 32,
+                                y,
+                                INNER - 32,
+                                24,
+                                INK,
+                            )
+                            .ok_or("missing_glyph")?
+                            + 4;
                     }
                 } else {
                     for (i, v) in p.entries().iter().enumerate() {
                         card.panels.push(([MARGIN, y + 8, 16, 16], COLORS[i]));
-                        y = card.paragraph(v, MARGIN + 32, y, INNER - 32, 23, INK)? + 8;
+                        y = card
+                            .paragraph(v, MARGIN + 32, y, INNER - 32, 23, INK)
+                            .ok_or("missing_glyph")?
+                            + 8;
                     }
                 }
                 let sheet = self.room(y + 32)?;
@@ -247,14 +271,14 @@ impl<'a> Flow<'a> {
                 sheet.b.height += y + 32;
             }
         }
-        Some(())
+        Ok(())
     }
 }
 pub(in crate::im_gateway) fn render_tree(
     tree: &Tree,
     max: usize,
     limit: usize,
-) -> Option<Vec<Vec<u8>>> {
+) -> Draw<Vec<Vec<u8>>> {
     let mut flow = Flow {
         pages: vec![],
         max,
@@ -269,25 +293,28 @@ pub(in crate::im_gateway) fn render_tree(
     for (i, mut sheet) in flow.pages.into_iter().enumerate() {
         let h = sheet.b.height + if count > 1 { 56 } else { 12 };
         if h > HEIGHT {
-            return None;
+            return Err("component_too_tall");
         }
         let mut img = RgbImage::from_pixel(PREVIEW * SCALE, h * SCALE, Rgb(MIST));
         if count > 1 {
-            sheet.b.paragraph(
-                &format!("{}  /  {}", i + 1, count),
-                MARGIN,
-                h - 45,
-                INNER,
-                22,
-                MUTED,
-            )?;
+            sheet
+                .b
+                .paragraph(
+                    &format!("{}  /  {}", i + 1, count),
+                    MARGIN,
+                    h - 45,
+                    INNER,
+                    22,
+                    MUTED,
+                )
+                .ok_or("missing_glyph")?;
         }
         for &(y, p) in &sheet.plots {
-            plot::measure(&mut sheet.b, p, y)?
+            plot::measure(&mut sheet.b, p, y).ok_or("missing_glyph")?
         }
         sheet.b.draw_layers(&mut img, None);
         for (y, p) in sheet.tables {
-            table_card(&mut img, &p, y, 1, 1)?
+            table_card(&mut img, &p, y, 1, 1).ok_or("missing_glyph")?
         }
         for (y, p) in sheet.plots {
             plot::paint(&mut img, p, y)
@@ -295,12 +322,12 @@ pub(in crate::im_gateway) fn render_tree(
         for (y, asset) in sheet.pictures {
             plot::landscape(&mut img, y, asset)
         }
-        let png = encode(&img)?;
+        let png = encode(&img).ok_or("encode_error")?;
         if png.len() > limit {
-            return None;
+            return Err("image_bytes");
         }
-        remaining = remaining.checked_sub(png.len())?;
+        remaining = remaining.checked_sub(png.len()).ok_or("total_bytes")?;
         images.push(png)
     }
-    Some(images)
+    Ok(images)
 }

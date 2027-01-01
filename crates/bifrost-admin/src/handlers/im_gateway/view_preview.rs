@@ -51,9 +51,13 @@ pub(super) async fn handle(
     let weixin = caps(ImProviderType::Weixin);
     let permit = RENDERS.try_acquire().ok();
     let rendered = tokio::task::spawn_blocking(move || {
-        let pages = if permit.is_some() { pages } else { 0 };
+        let busy = pages > 0 && permit.is_none();
         let _guard = permit;
-        preview(spec, &feishu, &weixin, pages)
+        let mut output = preview(spec, &feishu, &weixin, if busy { 0 } else { pages })?;
+        if busy && output["image_status"] == "disabled" {
+            output["image_status"] = "busy".into();
+        }
+        Ok::<_, &'static str>(output)
     })
     .await;
     match rendered {

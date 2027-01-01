@@ -23,6 +23,7 @@ import { getApiErrorPayload, post } from "../../api/client";
 import { useI18n } from "../../i18n";
 import { createDemo, type Role, type Result } from "./demo";
 import { TreeView, type Tree } from "./Tree";
+import { imageNotice } from "./imageStatus";
 import trees from "./fixtures/trees.json";
 import month from "./fixtures/month.json";
 import review from "./fixtures/review.json";
@@ -32,6 +33,7 @@ import styles from "./index.module.css";
 type Output = {
   reply?: string;
   display?: boolean;
+  image_status?: string;
   web: {
     tree?: Tree;
     summary: { title: string; body: string };
@@ -153,11 +155,10 @@ function ChannelOutput({
       <Alert
         type="warning"
         showIcon
-        title={
-          zh
-            ? "受通道、字体或资源限制，已降级为纯文字。"
-            : "Channel, font or resource limit reached. Showing text."
-        }
+        title={imageNotice(
+          channel === "weixin" ? output.image_status : undefined,
+          zh,
+        )}
       />
       <Copy value={text} />
     </>

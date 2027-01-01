@@ -104,3 +104,19 @@ node convert.mjs < review.openui
 | Question | label、kind、options、disabled、current、required、min_length 和滑块 range。当前值必须符合选项和范围。微信只读提示排除禁用选项，不绘制可点击控件。无业务动作、权限、外链或交易参数 |
 
 微信的 `reply` 优先提供自然语言问题和当前状态，纯问答没有 PNG。混合树只画展示节点，`text` 保留完整上下文。回复处理、身份、确认和幂等仍归宿主，未接真实回调。飞书沿用已有分栏、普通文本、折线、表格与 A12 映射，无法表达完整组合时返回空卡和说明。预览服务保持 64 KiB 输入、并发二、最多 3 页和 12 MiB 总 PNG 预算。
+
+### 多层树的显示与诊断
+
+`Group` 是数据与阅读顺序容器。Web 中 card 有边框，row 可水平换行，tabs、accordion、carousel 用本地选择器切换一个 active 分支。stack、list、steps、section、dialog、gallery、form 按纵向内容流显示，表单字段可交互。宿主没有通用弹窗层、轮播动画或栅格布局。PNG 对三种切换容器只遍历当前项，其余容器按输入次序单列展开，标题和子内容可跨页。所有分支都计入深度和数量并接受校验。隐藏正文和问题不会进入当前文字或图片，切换提示可列出选项名。`web.tree` 仍含所有分支，隐藏状态不能用来授权或隔离敏感数据。
+
+Tree 的 `image_status` 说明图片结果。HTTP 200 表示校验和预览成功。调用方应结合状态决定如何展示结果。
+
+| 值 | 含义 |
+| --- | --- |
+| rendered / interaction_only | 已出图 / 纯问答，直接展示文字 |
+| disabled / unsupported / busy | 显式关闭 / 缺通道图片能力 / 两个绘图许可都在使用 |
+| page_limit / component_too_tall | 整组超过本次页数预算 / 单组件放不进空白页 |
+| table_limit / missing_glyph | 表格测量或分页失败（可含缺字） / 字形不可用 |
+| image_bytes / total_bytes / encode_error | 单页字节超限 / 合计字节超限 / 编码失败 |
+
+逻辑页宽 728、高度上限 2460，三倍绘制，单页最多 2184 × 7380。页数为 0 至 3，默认 3。按块顺次装入，图和图片不拆，长文分块，表格按其自身预算分组分页。页面会为页脚和大组件预留空间，未进行全局最紧凑排版。溢出时不会交付前几张造成缺项的图。详见[单页和完整树压力回归](../scripts/view-tree-stress/README.md)。

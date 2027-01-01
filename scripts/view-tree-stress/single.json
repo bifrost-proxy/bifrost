@@ -1,0 +1,75 @@
+{
+  "version": 1,
+  "view": {
+    "type": "Tree",
+    "title": "湖畔骑行 · 周末路线",
+    "children": [
+      {
+        "type": "Text",
+        "style": "body",
+        "text": "周六 08:30 在南门集合，沿湖逆时针骑行。"
+      },
+      {
+        "type": "Picture",
+        "asset": "lake",
+        "alt": "湖畔绿道 · 途中在观景台休息"
+      },
+      {
+        "type": "Group",
+        "layout": "card",
+        "children": [
+          {
+            "type": "Metrics",
+            "items": [
+              { "label": "总里程", "value": "24 km" },
+              { "label": "骑行时间", "value": "90 分钟" },
+              { "label": "累计爬升", "value": "+120 m" }
+            ]
+          },
+          {
+            "type": "Group",
+            "layout": "stack",
+            "children": [
+              {
+                "type": "Plot",
+                "kind": "bar",
+                "title": "各段海拔变化 · 米",
+                "labels": ["南门", "竹林", "观景台", "北岸", "返程"],
+                "series": [{ "name": "升降", "values": [25, 55, 40, -85, -35] }]
+              },
+              {
+                "type": "Plot",
+                "kind": "singleStackedBar",
+                "title": "路面构成 · 公里",
+                "labels": ["绿道", "林道", "石板路"],
+                "series": [{ "name": "里程", "values": [14, 7, 3] }]
+              }
+            ]
+          },
+          { "type": "Rule" },
+          {
+            "type": "Table",
+            "columns": ["补给点", "距起点", "预计到达"],
+            "rows": [
+              ["竹林驿站", "8 km", "09:00"],
+              ["观景台", "12 km", "09:15"],
+              ["北岸码头", "18 km", "09:50"]
+            ]
+          }
+        ]
+      },
+      {
+        "type": "Text",
+        "style": "info",
+        "text": "含中途休息 15 分钟，预计 10:15 返回南门。"
+      },
+      {
+        "type": "Question",
+        "kind": "radio",
+        "label": "周六想一起骑行吗？",
+        "options": ["一起去", "这次不了", "换路线"],
+        "disabled": ["换路线"]
+      }
+    ]
+  }
+}
