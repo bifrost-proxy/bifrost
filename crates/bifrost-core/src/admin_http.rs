@@ -93,7 +93,15 @@ impl Request {
     }
 
     pub fn call(self) -> Result<Response, Error> {
-        self.run(())
+        // With (), ureq 3 frames even an empty PUT as chunked. A server
+        // replying at the end of the headers may reset the connection while
+        // the terminating chunk is in flight. Declare the known zero length.
+        match self.1.method_ref() {
+            Some(&http::Method::POST | &http::Method::PUT | &http::Method::PATCH) => {
+                self.send_bytes(b"")
+            }
+            _ => self.run(()),
+        }
     }
 
     pub fn send_string(self, body: &str) -> Result<Response, Error> {
@@ -169,6 +177,9 @@ mod tests {
                 ("PUT", "hello", "200 OK"),
                 ("PATCH", "abc", "200 OK"),
                 ("POST", "null", "200 OK"),
+                ("POST", "", "200 OK"),
+                ("PUT", "", "200 OK"),
+                ("PATCH", "", "200 OK"),
             ] {
                 let (stream, _) = listener.accept().unwrap();
                 stream
@@ -180,7 +191,13 @@ mod tests {
                     assert_ne!(reader.read_line(&mut headers).unwrap(), 0);
                 }
                 assert!(headers.starts_with(&format!("{method} /admin?q=test HTTP/1.1\r\n")));
-                if method == "POST" {
+                if body.is_empty() {
+                    let headers = headers.to_ascii_lowercase();
+                    assert!(!headers.contains("transfer-encoding:"));
+                    if matches!(method, "POST" | "PUT" | "PATCH") {
+                        assert!(headers.contains("\r\ncontent-length: 0\r\n"));
+                    }
+                } else if method == "POST" {
                     let headers = headers.to_ascii_lowercase();
                     assert_eq!(headers.matches("content-type:").count(), 1);
                     assert!(headers.contains(if body == "null" {
@@ -234,6 +251,9 @@ mod tests {
             Some("application/problem+json")
         );
         assert_eq!(request.send_json(()).unwrap().status(), 200);
+        for method in ["POST", "PUT", "PATCH"] {
+            assert_eq!(agent.request(method, &url).call().unwrap().status(), 200);
+        }
         server.join().unwrap();
         assert!(matches!(
             agent.get("http://").call(),

@@ -260,6 +260,12 @@ PY`。
 2. 检查 `/ws/deflate_frag` 用例。上游通过两个帧发送去掉同步刷新尾部的消息，接收帧预览和完整载荷中都应出现 `hello-deflate-frag`。仅连接成功不算通过。
 3. 确认脚本汇总为 `PASSED=10 FAILED=0`，同时覆盖普通帧、WSS、控制帧、超长载荷及子协议协商。
 
+### TC-RDA-18 Windows 空请求和远程执行拒绝响应
+
+1. 在 Windows 11 隔离目录放入当前代码构建的 bifrost-core、bifrost-cli、bifrost-admin 三个库测试程序及所需运行库。运行 core 的 `admin_http::tests::direct_requests_preserve_verbs_bodies_and_error_diagnostics`，通过真实 TCP 请求核对无正文 POST、PUT、PATCH 均发送零长度且没有分块传输头。
+2. 在 Windows 11 连续运行 20 轮 CLI 的 `test_toggle_single_rule_calls_admin_api_for_disable_then_enable`、`tray_mock_waits_for_complete_headers_after_an_empty_probe` 和 Admin 的 `broker_client_streams_chunked_stdin_stdout_and_terminal_frames`。每轮均应按顺序收到禁用 alpha、启用 beta 两个 PUT，空探测不消耗响应，分块输入和输出完整，拒绝请求时收到 `rejected`，无连接重置。
+3. 测试结束后删除本次创建的隔离目录。
+
 ## 清理步骤
 
 TC-RDA-17 的脚本退出时会停止代理和模拟服务，并清理自行创建的数据目录。`/tmp/bifrost-root-audit.json` 与 `/tmp/bifrost-desktop-audit.json` 可在验证完成后删除。若本地执行过程中产生 Cargo 编译缓存，可保留在标准 `target/` 目录中。

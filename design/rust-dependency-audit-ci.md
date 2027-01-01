@@ -191,7 +191,7 @@ highlight = "all"
 ### 2027-01-01 全量升级与回归
 
 - 同步升级 CLI 的 Tao 0.38、Muda 0.22、tray-icon 0.29 和桌面端 Tauri 2.13。两个锁文件均解析到注册表 glib 0.22，已删除 0.18 补丁和旧 GTK 宏链。桌面构建工具 cargo-platform 0.3.5 要求 Rust 1.97，先保留支持项目工具链的 0.3.3。
-- reqwest 0.13 的远端、下载和出站客户端显式使用 Mozilla 根证书，按原有策略加载系统根和额外 CA。Admin 的阻塞请求通过 [统一适配层](../crates/bifrost-core/src/admin_http.rs) 使用 ureq 3，绕过环境代理，保留非成功状态和错误正文。etcd 独立使用指定 CA 和客户端证书，禁止重定向和连接复用。
+- reqwest 0.13 的远端、下载和出站客户端显式使用 Mozilla 根证书，按原有策略加载系统根和额外 CA。Admin 的阻塞请求通过 [统一适配层](../crates/bifrost-core/src/admin_http.rs) 使用 ureq 3，绕过环境代理，保留非成功状态和错误正文。没有正文的 POST、PUT 和 PATCH 显式发送 `Content-Length: 0`，避免对端提前关闭时仍在写入分块结束标记。etcd 独立使用指定 CA 和客户端证书，禁止重定向和连接复用。
 - rustls 统一使用显式加密提供程序，默认选择 AWS-LC。保留嵌入方已安装的默认实现。同步升级 HTTP、WebSocket、DNS、QUIC、SQLite、JWT、加密库、平台进程和文件监听依赖。验证见 [TC-RDA-16](../human_tests/rust-dependency-audit-ci.md#tc-rda-16-全量升级和私有包上游复核)。
 - 根锁文件的停维护告警剩两种。Linux 网络进程归属由 netstat2 经 netlink-packet-utils 使用 paste。托盘字体 fontdue 和管理端 ab_glyph 经两条路径使用 ttf-parser。桌面端的单实例插件仍要求 zbus 5，间接引入 zbus_names、zvariant、zvariant_derive。保留当前能力和审计输出，后续优先更新这些直接依赖，避免接管整个字体解析器、网络统计库或 D-Bus 栈。
 
