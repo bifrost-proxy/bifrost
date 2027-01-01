@@ -5,6 +5,8 @@ use manifest::Action;
 use std::collections::HashSet;
 
 mod api;
+mod delegation;
+use delegation::Delegation;
 mod resources;
 mod worker;
 pub(super) use api::{events, manage, Command, Events};
@@ -44,7 +46,7 @@ pub(super) fn schema(db: &Connection) -> Result<()> {
         id TEXT PRIMARY KEY, instance TEXT, message TEXT, created INTEGER);
     ",
     )?;
-    Ok(())
+    delegation::schema(db)
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
@@ -197,15 +199,25 @@ fn grant(
 impl Job {
     fn live(&self, db: &Connection) -> Result<bool> {
         Ok(db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM async_jobs WHERE id=? AND status='running' AND lease=?)",
-            params![self.id, self.lease],
+            "SELECT EXISTS(SELECT 1 FROM async_jobs WHERE id=? AND status='running' AND lease=? AND ready>?)",
+            params![self.id, self.lease, now()],
             |r| r.get(0),
         )?)
     }
 
     fn authorize(&self, db: &Connection) -> Result<Actor> {
         let t = &self.ticket;
-        let actor = access::authenticate_hash(db, &t.digest)?;
+        let actor = if t.digest.is_empty() {
+            Delegation::load(db, self)?.resolve(db, self)?
+        } else {
+            if db
+                .prepare_cached("SELECT 1 FROM async_delegations WHERE job=?")?
+                .exists([&self.id])?
+            {
+                return Err(Error::Denied);
+            }
+            access::authenticate_hash(db, &t.digest)?
+        };
         let (m, epoch) = definition(db, &self.instance)?;
         if epoch != t.epoch
             || !m.capabilities.contains(&t.cap)
@@ -256,7 +268,12 @@ impl Job {
                 t.completed = None;
                 t.route = Some(route.clone());
                 t.input = json!({"job":self.id,"capability":t.cap.id,"result":output});
-                insert(db, &self.instance, &actor, &t, "queued", now())?;
+                let child = insert(db, &self.instance, &actor, &t, "queued", now())?;
+                if t.digest.is_empty() {
+                    // Rebind the exact result and route, keeping the original
+                    // deadline, authorization and shared revocation root.
+                    Delegation::load(db, self)?.bind(db, &actor, &child, &self.instance, &t)?;
+                }
             }
         }
         Ok(())
@@ -311,6 +328,8 @@ pub(super) fn enqueue(
     let actor = auth.check(db)?;
     let (digest, trace) = match auth {
         Auth::Token(t) => (access::hash(t), vec![]),
+        // Delegated callbacks are not a general identity for new proposals.
+        Auth::Job(j) if j.ticket.digest.is_empty() => return Err(Error::Denied),
         Auth::Job(j) => (j.ticket.digest.clone(), j.ticket.trace.clone()),
     };
     let mut ids = vec![];
@@ -358,7 +377,7 @@ pub(super) fn enqueue(
         } else {
             subscription(db, instance, epoch, "job.completed")?
         };
-        let ticket = Ticket {
+        let mut ticket = Ticket {
             digest: digest.clone(),
             epoch: epoch.to_owned(),
             grant,
@@ -374,7 +393,21 @@ pub(super) fn enqueue(
         } else {
             "queued"
         };
-        ids.push(insert(db, instance, &actor, &ticket, status, due)?);
+        let delegation = match auth {
+            Auth::Token(_) => Delegation::issue(db, &actor, instance, &ticket, due)?,
+            Auth::Job(_) => None,
+        };
+        if delegation.is_some() {
+            ticket.digest.clear();
+            for route in ticket.route.iter().chain(ticket.completed.iter()) {
+                actor.permits(db, instance, m.action(&route.action)?)?;
+            }
+        }
+        let job = insert(db, instance, &actor, &ticket, status, due)?;
+        if let Some(d) = delegation {
+            d.bind(db, &actor, &job, instance, &ticket)?;
+        }
+        ids.push(job);
     }
     let within_limits:bool=db.query_row(
         "SELECT (SELECT count(*) FROM async_jobs WHERE instance=? AND created>?)<=60
@@ -385,7 +418,23 @@ pub(super) fn enqueue(
 }
 
 #[cfg(test)]
-pub(super) use worker::tick;
+pub(super) use worker::{claim, tick};
+
+// The test worker can move past a real 900-second lease without sleeping
+// or changing the host clock. Production always reads the UTC clock.
+#[cfg(test)]
+thread_local! { static TEST_TIME: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) }; }
+#[cfg(test)]
+fn now() -> i64 {
+    TEST_TIME.get().unwrap_or_else(super::now)
+}
+#[cfg(test)]
+pub(super) fn tick_at(db: &mut Connection, time: i64) -> Result<bool> {
+    let old = TEST_TIME.replace(Some(time));
+    let result = tick(db);
+    TEST_TIME.set(old);
+    result
+}
 
 #[cfg(test)]
 mod tests {

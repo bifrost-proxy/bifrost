@@ -424,7 +424,7 @@ pub(super) fn grant(
     member: &str,
     instance: &str,
     ids: &[String],
-) -> Result<(String, Vec<String>)> {
+) -> Result<(String, Vec<String>, String)> {
     let mut stmt = db.prepare_cached(&format!("{GRANTS} AND i.instance=?3"))?;
     let mut rows = stmt.query((provider, member, instance))?;
     let row = rows.next()?.ok_or(Error::Denied)?;
@@ -441,5 +441,9 @@ pub(super) fn grant(
     if !manifest.can_mount(&role) || !manifest.can_mount(&permissions) {
         return Err(Error::Denied);
     }
-    Ok((row.get(3)?, permissions))
+    Ok((
+        row.get(3)?,
+        permissions,
+        lease_id(&binding, &epoch, instance),
+    ))
 }

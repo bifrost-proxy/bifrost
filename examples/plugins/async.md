@@ -61,6 +61,34 @@ plugin jobs cancel jobs-demo '<尚未完成的任务 ID>'
 
 Admin 使用原 POST /_bifrost/api/plugins 和 X-Bifrost-Plugin 凭据。JSON 包含 op（jobs 或 events）、instance、command。events 支持 list、subscribe（topic、action）、unsubscribe（topic）。jobs 支持 list、preview 和 revoke（capability）、grant（capability、confirm）、show 和 cancel（job）、approve（job、confirm）。示例 `{"op":"events","instance":"lab","command":"list"}`。jobs list 优先显示活动任务，最多 200 条，另有最近 30 条通知。
 
-每笔写动作最多 8 个提案，每个输入最多 8 KiB、结果最多 16 KiB。每实例入队时检查最近一分钟 60 条和活动任务 128 条限制，拒绝重复能力链路和超过 6 层的链路。状态包括 pending（待确认）、queued、running、succeeded、failed、cancelled。服务恢复后继续领取到期任务。可回滚的本地失败最多尝试 3 次，工作租约 30 秒。外部请求的结果不确定时记录失败，不自动重发。取消可阻止后续本地提交，已发出的网络请求不能撤回。安装代次变化需重新授权和订阅，凭据过期、挂载撤销、订阅替换均会阻止旧任务继续投递。业务数据、参数、结果与审计在本机持久保存，请监测磁盘并保护数据目录。
+每笔写动作最多 8 个提案，每个输入最多 8 KiB、结果最多 16 KiB。每实例入队时检查最近一分钟 60 条和活动任务 128 条限制，拒绝重复能力链路和超过 6 层的链路。状态包括 pending（待确认）、queued、running、succeeded、failed、cancelled。服务恢复后继续领取到期任务。可回滚的本地失败最多尝试 3 次，工作租约 30 秒。外部请求的结果不确定时记录失败，不自动重发。取消可阻止后续本地提交，已发出的网络请求不能撤回。安装代次变化需重新授权和订阅，未委托的凭据过期、挂载撤销、订阅替换均会阻止旧任务继续投递。业务数据、参数、结果与审计在本机持久保存，请监测磁盘并保护数据目录。
 
 执行 `bash e2e-tests/tests/test_plugin_async.sh` 使用临时目录、动态回环端口和合成训练数据运行分类模型，不需要外部账号或服务。
+
+## 让指定 Manager 任务在会话后继续
+
+以 async-lab 的 alert 为例。只写本地通知收件箱。管理者在 Web 的“事件与异步任务”中为这项能力选择“委托 1 小时”，预览并确认。CLI 等效操作如下。
+
+```sh
+plugin jobs preview jobs-demo alert --delegate-seconds 3600
+plugin jobs grant jobs-demo alert --delegate-seconds 3600 --confirm '<预览码>'
+```
+
+此授权允许具有 operate 权限的 Manager 每次提案各获得一份 3600 秒委托，授权持续到撤权、重授或插件代次变化。每项从入队计时，期限可设为 1 至 604800 秒。省略参数仍依赖原会话。已授权的能力可先撤权再重新选择，撤权会取消未完成任务。
+
+在已绑定成员的 Manager 上下文执行以下动作，保留回执中的 jobs[0]。请勿向插件或 Agent 提供管理凭据。
+
+```sh
+plugin run jobs-demo submit --key family-message --input '{"capability":"alert","params":{"message":"兑换申请已收到"}}'
+```
+
+会话结束后，管理者仍可在 Web 的任务页检查主体摘要和到期时间。用下列命令核对任务，选择逐项批准或撤销委托。撤销也阻止尚未投递的完成回调，其他任务不受影响。
+
+```sh
+plugin jobs show jobs-demo '<任务 ID>'
+plugin jobs approve jobs-demo '<任务 ID>' --confirm '<本次预览码>'
+# 或撤销尚未完成的这一项
+plugin jobs undelegate jobs-demo '<任务 ID>'
+```
+
+Admin 请求的 preview、grant 同时填写数值字段 delegate_seconds，list 和 show 的任务包含 delegation 或 null。单项撤销为 `{"op":"jobs","command":"undelegate","instance":"jobs-demo","job":"<任务 ID>"}`。Worker 不可签发或管理委托，委托回调不能再生成新任务。详见 [任务委托](../../design/plugin-delegation.md)。

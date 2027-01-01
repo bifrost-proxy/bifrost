@@ -1,9 +1,9 @@
 use super::*;
 
-fn job(command: &str, capability: &str) -> Value {
+pub(super) fn job(command: &str, capability: &str) -> Value {
     json!({"op":"jobs","instance":"a","command":command,"capability":capability})
 }
-fn show(id: &Value) -> Value {
+pub(super) fn show(id: &Value) -> Value {
     json!({"op":"jobs","command":"show","instance":"a","job":id})
 }
 fn event(cmd: &str) -> Value {
@@ -15,14 +15,14 @@ fn announce(key: &str) -> Value {
     req
 }
 impl Lab {
-    fn grant_cap(&self, name: &str) {
+    pub(super) fn grant_cap(&self, name: &str) {
         let mut grant = job("grant", name);
         grant["confirm"] = self.ok(job("preview", name))["confirm"].clone();
         self.ok(grant.clone());
         self.reject(grant);
     }
 
-    fn drain_one(&self) {
+    pub(super) fn drain_one(&self) {
         assert!(jobs::tick(&mut open(self.dir.path()).unwrap()).unwrap())
     }
 }
@@ -166,14 +166,14 @@ fn invalid_capability_resources_are_rejected_during_install() {
     lab.reject(json!({"op":"jobs","instance":"a","command":"list","role":"owner"}));
 }
 
-fn async_package() -> Value {
+pub(super) fn async_package() -> Value {
     let manifest: Value = serde_json::from_str(include_str!(
         "../../../../../examples/plugins/async-lab/manifest.json"
     ))
     .unwrap();
     json!({"op":"install","package":{"manifest":manifest,"script":include_str!("../../../../../examples/plugins/async-lab/main.js")}})
 }
-fn lab_with(package: Value) -> Lab {
+pub(super) fn lab_with(package: Value) -> Lab {
     let dir = tempfile::tempdir().unwrap();
     let key = initialize(dir.path()).unwrap();
     let lab = Lab { dir, key };
@@ -181,16 +181,16 @@ fn lab_with(package: Value) -> Lab {
     lab.ok(json!({"op":"create","plugin":"async-lab","space":"demo","instance":"a"}));
     lab
 }
-fn submit(cap: &str, params: Value) -> Value {
+pub(super) fn submit(cap: &str, params: Value) -> Value {
     json!({"op":"run","instance":"a","action":"submit","key":fresh(),"input":{"capability":cap,"params":params}})
 }
-fn approve(id: &Value, code: &Value) -> Value {
+pub(super) fn approve(id: &Value, code: &Value) -> Value {
     json!({"op":"jobs","command":"approve","instance":"a","job":id,"confirm":code})
 }
-fn list_jobs() -> Value {
+pub(super) fn list_jobs() -> Value {
     json!({"op":"jobs","instance":"a","command":"list"})
 }
-fn subscribe(topic: &str) -> Value {
+pub(super) fn subscribe(topic: &str) -> Value {
     json!({"op":"events","command":"subscribe","instance":"a","topic":topic,"action":"receive"})
 }
 

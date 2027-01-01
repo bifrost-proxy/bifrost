@@ -11,11 +11,19 @@ pub(super) enum Jobs {
     Preview {
         instance: String,
         capability: String,
+        /// Allow each Manager job to outlive its session for this many seconds (1–604800)
+        #[arg(long)]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        delegate_seconds: Option<u32>,
     },
     /// Authorize a declaration using the latest preview code
     Grant {
         instance: String,
         capability: String,
+        /// Allow each Manager job to outlive its session for this many seconds (1–604800)
+        #[arg(long)]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        delegate_seconds: Option<u32>,
         #[arg(long)]
         confirm: String,
     },
@@ -33,6 +41,8 @@ pub(super) enum Jobs {
         #[arg(long)]
         confirm: String,
     },
+    /// Revoke one Manager delegation and cancel outstanding work including its callback
+    Undelegate { instance: String, job: String },
     /// Cancel a pending, queued or running job
     Cancel { instance: String, job: String },
 }

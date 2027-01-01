@@ -5,12 +5,31 @@ use crate::im_gateway::owner_auth::{redact_outbound_json_value, OwnerApprovalDec
 #[serde(tag = "command", rename_all = "lowercase", deny_unknown_fields)]
 pub(in crate::plugins) enum Command {
     List {},
-    Preview { capability: String },
-    Grant { capability: String, confirm: String },
-    Revoke { capability: String },
-    Show { job: String },
-    Approve { job: String, confirm: String },
-    Cancel { job: String },
+    Preview {
+        capability: String,
+        delegate_seconds: Option<i64>,
+    },
+    Grant {
+        capability: String,
+        confirm: String,
+        delegate_seconds: Option<i64>,
+    },
+    Revoke {
+        capability: String,
+    },
+    Show {
+        job: String,
+    },
+    Approve {
+        job: String,
+        confirm: String,
+    },
+    Cancel {
+        job: String,
+    },
+    Undelegate {
+        job: String,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -117,7 +136,12 @@ fn list(db: &Connection, actor: &Actor, i: &str) -> Result<Value> {
     let (m, epoch) = definition(db, i)?;
     let mut capabilities = vec![];
     for cap in m.capabilities {
-        let granted = match grant(db, i, &epoch, &cap) {
+        let current = grant(db, i, &epoch, &cap);
+        let seconds = match &current {
+            Ok((id, _)) => delegation::limit(db, id)?,
+            Err(_) => None,
+        };
+        let granted = match current {
             Ok((_, bound)) if cap.kind == Kind::Plugin => {
                 // Reinstallation or removal on the receiving side invalidates
                 // an otherwise current grant, including in the owner's catalog.
@@ -132,16 +156,17 @@ fn list(db: &Connection, actor: &Actor, i: &str) -> Result<Value> {
             Err(e) => return Err(e),
         };
         capabilities
-            .push(json!({"capability":cap,"granted":granted,"review_each":cap.review_each()}));
+            .push(json!({"capability":cap,"granted":granted,"review_each":cap.review_each(),"delegate_seconds":seconds.filter(|_|granted)}));
     }
-    let mut stmt=db.prepare("SELECT id,capability,status,created,due,attempts,error FROM async_jobs WHERE instance=?
-        ORDER BY CASE WHEN status IN ('pending','queued','running') THEN 0 ELSE 1 END,created DESC,rowid DESC LIMIT 200")?;
+    let mut stmt=db.prepare("SELECT j.id,j.capability,j.status,j.created,j.due,j.attempts,j.error,d.root,d.member,d.expires,d.revoked
+        FROM async_jobs j LEFT JOIN async_delegations d ON d.job=j.id WHERE j.instance=?
+        ORDER BY CASE WHEN status IN ('pending','queued','running') THEN 0 ELSE 1 END,j.created DESC,j.rowid DESC LIMIT 200")?;
     let jobs = stmt
         .query_map([i], |r| {
             Ok(
                 json!({"id":r.get::<_,String>(0)?,"capability":r.get::<_,String>(1)?,
         "status":r.get::<_,String>(2)?,"created":r.get::<_,i64>(3)?,"due":r.get::<_,i64>(4)?,
-        "attempts":r.get::<_,i64>(5)?,"error":r.get::<_,Option<String>>(6)?}),
+        "attempts":r.get::<_,i64>(5)?,"delegation":delegation::metadata(r,7)?,"error":r.get::<_,Option<String>>(6)?}),
             )
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -170,7 +195,19 @@ pub(in crate::plugins) fn manage(
     let mut value = json!({"ok":true});
     let (verb, target, changed) = match cmd {
         Command::List {} => return Ok((list(db, actor, i)?, false)),
-        Command::Preview { capability } | Command::Grant { capability, .. } => {
+        Command::Preview {
+            capability,
+            delegate_seconds,
+        }
+        | Command::Grant {
+            capability,
+            delegate_seconds,
+            ..
+        } => {
+            ensure(
+                delegate_seconds.is_none_or(|s| (1..=604800).contains(&s)),
+                "invalid delegation lifetime",
+            )?;
             let (m, epoch) = definition(db, i)?;
             let cap = m
                 .capabilities
@@ -182,24 +219,48 @@ pub(in crate::plugins) fn manage(
             } else {
                 String::new()
             };
-            let subject = format!("cap/{capability}/{epoch}/{target_epoch}");
+            let subject = format!(
+                "cap/{capability}/{epoch}/{target_epoch}/{}",
+                delegate_seconds.unwrap_or_default()
+            );
             if let Command::Grant { confirm: nonce, .. } = cmd {
                 let decision = confirm(db, i, &subject, nonce)?;
                 if !decision.is_allow() {
                     return Err(Error::Denied);
                 }
+                let grant_id = fresh();
+                delegation::configure(
+                    db,
+                    i,
+                    capability,
+                    delegate_seconds.map(|s| (grant_id.as_str(), s)),
+                )?;
                 db.execute(
                     "INSERT OR REPLACE INTO async_grants VALUES(?,?,?,?,?)",
-                    params![i, capability, epoch, fresh(), target_epoch],
+                    params![i, capability, epoch, grant_id, target_epoch],
                 )?;
+                if let Some(seconds) = delegate_seconds {
+                    audit(
+                        db,
+                        actor,
+                        "job.delegation_limit",
+                        &format!("{i}/{capability}"),
+                        &seconds.to_string(),
+                    )?;
+                }
                 ("job.grant", capability, true)
             } else {
-                value = json!({"instance":i,"capability":cap,"generation":epoch,"risk":cap.risk().as_str(),"review_each":cap.review_each(),
+                // A new preview replaces any earlier lifetime for this capability.
+                let prefix = format!("cap/{capability}/");
+                db.execute("DELETE FROM async_previews WHERE instance=?1 AND substr(subject,1,length(?2))=?2",params![i,prefix])?;
+                value = json!({"instance":i,"capability":cap,"delegate_seconds":delegate_seconds,"generation":epoch,"risk":cap.risk().as_str(),"review_each":cap.review_each(),
                     "confirm":preview(db,i,&subject)?});
                 ("job.preview", capability, false)
             }
         }
         Command::Revoke { capability } => {
+            delegation::configure(db, i, capability, None)?;
+            db.execute("UPDATE async_delegations SET revoked=1 WHERE job IN (SELECT id FROM async_jobs WHERE instance=? AND capability=? AND status IN ('pending','queued','running'))",params![i,capability])?;
             db.execute(
                 "DELETE FROM async_grants WHERE instance=? AND capability=?",
                 params![i, capability],
@@ -211,6 +272,10 @@ pub(in crate::plugins) fn manage(
                 params![i, capability],
             )?;
             ("job.revoke", capability, true)
+        }
+        Command::Undelegate { job } => {
+            delegation::revoke(db, i, job)?;
+            ("job.undelegate", job, true)
         }
         Command::Cancel { job } => {
             ensure(db.execute("UPDATE async_jobs SET status='cancelled',lease=NULL WHERE instance=? AND id=? AND status IN ('pending','queued','running')",
@@ -237,7 +302,7 @@ pub(in crate::plugins) fn manage(
                 lease: String::new(),
                 attempts,
             };
-            let subject = format!("job/{job}");
+            let subject = format!("job/{job}/{}", access::hash(&ticket));
             if let Command::Approve { confirm: nonce, .. } = cmd {
                 ensure(status == "pending", "job is not pending")?;
                 j.authorize(db)?;
@@ -255,6 +320,7 @@ pub(in crate::plugins) fn manage(
                 value = json!({"id":job,"instance":i,"capability":j.ticket.cap,"status":status,"due":due,"attempts":attempts,
                     "error":error,"result":output,"input":j.ticket.input});
                 redact_outbound_json_value(&mut value, &[]);
+                value["delegation"] = delegation::inspect(db, job)?;
                 if status == "pending" && j.authorize(db).is_ok() {
                     if let Ok(runs) = resources::preview(&j.ticket) {
                         value["runs_utc_ms"] = json!(runs);

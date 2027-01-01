@@ -33,7 +33,7 @@ pub fn start_worker(push: crate::push::SharedPushManager) -> tokio::task::JoinHa
     })
 }
 
-fn claim(db: &mut Connection) -> Result<Option<Job>> {
+pub(in crate::plugins) fn claim(db: &mut Connection) -> Result<Option<Job>> {
     // A failed process leaves a finite lease. Use an immediate transaction
     // only if there is eligible work, and recheck under the lock.
     const READY: &str = "SELECT id,instance,ticket,attempts,status FROM async_jobs
@@ -74,7 +74,12 @@ fn claim(db: &mut Connection) -> Result<Option<Job>> {
         params![now() + 30, j.lease, j.attempts, j.id],
     )?;
     if uncertain || attempts >= 3 {
-        j.record_failure(&tx, "worker interrupted", false)?;
+        let reason = if uncertain {
+            "external outcome unknown"
+        } else {
+            "worker interrupted"
+        };
+        j.record_failure(&tx, reason, false)?;
     }
     tx.commit()?;
     Ok(Some(j))
@@ -161,6 +166,9 @@ impl Job {
 }
 
 pub(in crate::plugins) fn tick(db: &mut Connection) -> Result<bool> {
+    if delegation::expire_pending(db)? {
+        return Ok(true);
+    }
     let Some(j) = claim(db)? else {
         return Ok(false);
     };

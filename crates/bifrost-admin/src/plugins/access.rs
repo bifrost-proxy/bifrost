@@ -37,7 +37,7 @@ pub(super) fn hash(token: &str) -> String {
     blake3::hash(token.as_bytes()).to_hex().to_string()
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 pub(super) struct Actor {
     pub role: String,
     provider: String,
@@ -69,7 +69,7 @@ impl Actor {
     pub fn allowed(&self, db: &Connection, instance: &str) -> Result<Vec<String>> {
         Ok(self.grant(db, instance)?.1)
     }
-    fn grant(&self, db: &Connection, instance: &str) -> Result<(String, Vec<String>)> {
+    fn grant(&self, db: &Connection, instance: &str) -> Result<(String, Vec<String>, String)> {
         let grant: Option<(String, String)> = db
             .query_row(
                 "SELECT mount,permissions FROM mounts WHERE instance=? AND provider=? AND member=?",
@@ -77,9 +77,9 @@ impl Actor {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        if let Some((_, names)) = grant.filter(|(m, _)| self.mounts.contains(m)) {
+        if let Some((mount, names)) = grant.filter(|(m, _)| self.mounts.contains(m)) {
             // Retain v1 member receipt keys, even for another channel (Manager/Worker).
-            return Ok((self.legacy_member(), serde_json::from_str(&names)?));
+            return Ok((self.legacy_member(), serde_json::from_str(&names)?, mount));
         }
         space::grant(db, &self.provider, &self.member, instance, &self.mounts)
     }
@@ -121,7 +121,8 @@ pub(super) fn authorization(db: &Connection, actor: &Actor, instance: &str) -> R
     let (subject, mut permissions) = if owner {
         (actor.name(), vec![])
     } else {
-        actor.grant(db, instance)?
+        let (principal, rights, _) = actor.grant(db, instance)?;
+        (principal, rights)
     };
     permissions.sort_unstable();
     Ok(hash(&encode(&(instance, subject, owner, permissions))?))
@@ -373,34 +374,12 @@ pub(crate) fn worker_lease(
     })
 }
 
-// Preserve only the issuing binding. In particular, a Manager turn ending
-// does not transfer its token or turn ID into a business approval.
+// Pin the exact provider binding when recording an applicant or reviewer.
+// Session identifiers and tokens are never needed to recheck a decision.
 pub(super) fn approval_witness(db: &Connection, actor: &Actor, instance: &str) -> Result<Actor> {
     let mounts = match actor.role.as_str() {
         "owner" => vec![],
-        "member" | "manager" | "space" => {
-            let mount: Option<String> = db
-                .query_row(
-                    "SELECT mount FROM mounts WHERE instance=? AND provider=? AND member=?",
-                    params![instance, actor.provider, actor.member],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let lease = if let Some(m) = mount.filter(|m| actor.mounts.contains(m)) {
-                m
-            } else {
-                space::leases(db, &actor.provider, &actor.member)?
-                    .into_iter()
-                    .find(|lease| {
-                        lease.ends_with(&format!(":{instance}"))
-                            && actor.mounts.iter().any(|id| {
-                                lease == id || lease.split(':').next() == Some(id.as_str())
-                            })
-                    })
-                    .ok_or(Error::Denied)?
-            };
-            vec![lease]
-        }
+        "member" | "manager" | "space" => vec![actor.grant(db, instance)?.2],
         _ => return Err(Error::Denied),
     };
     Ok(Actor {
@@ -410,4 +389,63 @@ pub(super) fn approval_witness(db: &Connection, actor: &Actor, instance: &str) -
         session: String::new(),
         mounts,
     })
+}
+
+// A frozen identity is an internal authorization precondition, never an API
+// credential. Retain only the exact installation's lease, even when the
+// original Manager could access many instances, and no private session key.
+#[derive(Serialize, Deserialize)]
+pub(super) struct FrozenActor {
+    actor: Actor,
+    instance: String,
+    principal: String,
+    permissions: Vec<String>,
+}
+
+pub(super) fn freeze(db: &Connection, actor: &Actor, instance: &str) -> Result<FrozenActor> {
+    if !matches!(actor.role.as_str(), "manager" | "member" | "space") {
+        return Err(Error::Denied);
+    }
+    let (principal, permissions, lease) = actor.grant(db, instance)?;
+    let actor = Actor {
+        role: actor.role.clone(),
+        provider: actor.provider.clone(),
+        member: actor.member.clone(),
+        session: hash(&actor.session),
+        mounts: vec![lease],
+    };
+    Ok(FrozenActor {
+        actor,
+        instance: instance.to_owned(),
+        principal,
+        permissions,
+    })
+}
+
+impl FrozenActor {
+    pub(super) fn resolve(&self, db: &Connection, instance: &str) -> Result<Actor> {
+        if self.instance != instance
+            || !matches!(self.actor.role.as_str(), "manager" | "member" | "space")
+        {
+            return Err(Error::Denied);
+        }
+        let (principal, permissions, lease) = self.actor.grant(db, instance)?;
+        if principal != self.principal
+            || permissions != self.permissions
+            || self.actor.mounts != [lease]
+        {
+            return Err(Error::Denied);
+        }
+        Ok(self.actor.clone())
+    }
+}
+
+impl Actor {
+    pub(super) fn include_target(&mut self, target: Self) -> Result<()> {
+        if self.name() != target.name() || self.role != "manager" {
+            return Err(Error::Denied);
+        }
+        self.mounts.extend(target.mounts);
+        Ok(())
+    }
 }

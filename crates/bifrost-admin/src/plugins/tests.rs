@@ -278,5 +278,6 @@ mod records;
 mod worker;
 
 mod approval;
+mod delegation;
 mod identity;
 mod policy;

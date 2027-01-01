@@ -154,6 +154,27 @@ fn plugin_cli_and_agent_stdio_send_only_the_authorized_contract() {
         command(&["jobs", "approve", "a", "j", "--confirm", "review"]),
         json!({"op":"jobs","command":"approve","instance":"a","job":"j","confirm":"review"})
     );
+    assert_eq!(
+        command(&["jobs", "preview", "a", "digest"]),
+        json!({"op":"jobs","command":"preview","instance":"a","capability":"digest"})
+    );
+    assert_eq!(
+        command(&[
+            "jobs",
+            "grant",
+            "a",
+            "digest",
+            "--delegate-seconds",
+            "600",
+            "--confirm",
+            "review"
+        ]),
+        json!({"op":"jobs","command":"grant","instance":"a","capability":"digest","confirm":"review","delegate_seconds":600})
+    );
+    assert_eq!(
+        command(&["jobs", "undelegate", "a", "j"]),
+        json!({"op":"jobs","command":"undelegate","instance":"a","job":"j"})
+    );
     let mut child = cli()
         .arg("mcp")
         .stdin(Stdio::piped())
