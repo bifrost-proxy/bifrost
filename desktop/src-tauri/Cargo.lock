@@ -306,7 +306,7 @@ dependencies = [
 
 [[package]]
 name = "bifrost-core"
-version = "0.0.243"
+version = "0.0.244"
 dependencies = [
  "base64 0.23.1",
  "bifrost-chrono",
@@ -347,7 +347,7 @@ dependencies = [
 
 [[package]]
 name = "bifrost-desktop"
-version = "0.0.243"
+version = "0.0.244"
 dependencies = [
  "bifrost-core",
  "bifrost-storage",
@@ -370,7 +370,7 @@ dependencies = [
 
 [[package]]
 name = "bifrost-storage"
-version = "0.0.243"
+version = "0.0.244"
 dependencies = [
  "base64 0.23.1",
  "bifrost-chrono",
@@ -395,7 +395,7 @@ dependencies = [
 
 [[package]]
 name = "bifrost-tls"
-version = "0.0.243"
+version = "0.0.244"
 dependencies = [
  "bifrost-chrono",
  "bifrost-core",
