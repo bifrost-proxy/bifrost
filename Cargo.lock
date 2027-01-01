@@ -571,13 +571,13 @@ name = "bifrost-automation"
 version = "0.0.243"
 dependencies = [
  "base64 0.22.1",
+ "bifrost-sandbox",
  "core-foundation 0.10.1",
  "core-foundation-sys",
  "dirs 5.0.1",
  "futures-util",
  "parking_lot",
  "reqwest",
- "rquickjs",
  "serde",
  "serde_json",
  "tempfile",
@@ -850,15 +850,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "bifrost-sandbox"
+version = "0.0.243"
+dependencies = [
+ "rquickjs",
+ "tokio",
+]
+
+[[package]]
 name = "bifrost-script"
 version = "0.0.243"
 dependencies = [
  "base64 0.22.1",
  "bifrost-core",
+ "bifrost-sandbox",
  "bifrost-storage",
  "chrono",
  "reqwest",
- "rquickjs",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1666,15 +1674,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "convert_case"
-version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1af709f1f33454bf52eadfc8c78b3b9ef9cb26fb54d16dc9cd9a7299f899fd1b"
-dependencies = [
- "unicode-segmentation",
-]
-
-[[package]]
 name = "cookie"
 version = "0.18.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2192,7 +2191,7 @@ version = "2.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "799a97264921d8623a957f6c3b9011f3b5492f557bbb7a5a19b7fa6d06ba8dcb"
 dependencies = [
- "convert_case 0.10.0",
+ "convert_case",
  "proc-macro2",
  "quote",
  "rustc_version",
@@ -6345,7 +6344,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7a4dcc7db1e888829a16605ecec1c3a9a77aced8f768f2edd8206aabfeeef5eb"
 dependencies = [
  "rquickjs-core",
- "rquickjs-macro",
 ]
 
 [[package]]
@@ -6358,21 +6356,6 @@ dependencies = [
  "hashbrown 0.17.2",
  "relative-path",
  "rquickjs-sys",
-]
-
-[[package]]
-name = "rquickjs-macro"
-version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "81590547a29773caee283d5c11185a51d3f3e7b99a311276ec57ffdd15c18e14"
-dependencies = [
- "convert_case 0.12.0",
- "indexmap",
- "proc-macro-crate 3.5.0",
- "proc-macro2",
- "quote",
- "rquickjs-core",
- "syn 3.0.10",
 ]
 
 [[package]]
