@@ -91,6 +91,14 @@ http://127.0.0.1:9900/_bifrost/
 
 检查通过后，页面会显示可点击复制的代理地址 `<局域网 IP>:<端口>`，也可以打开代理二维码继续配置。若检查失败，页面会按 iOS/Android 给出下一步：安装 CA、iOS 进入 `设置 > 通用 > 关于本机 > 证书信任设置` 开启完全信任，或到管理端批准该设备的代理访问。
 
+## 本地插件中心
+
+从工具箱或 AI 中心打开插件中心。使用 `bifrost plugin init` 初始化本地管理凭据，再用 `bifrost plugin install <目录>` 安装插件。一个 QuickJS 动作可由声明式页面、隔离的 React 视图、CLI 和已授权的 Agent 调用。见[可复制的调色室示例与开发指南](examples/plugins/README.md)和[签名分发、版本回滚与凭据恢复](examples/plugins/lifecycle/README.md)。
+
+[家庭积分示例](examples/plugins/family/README.md)演示记录与字段权限、跨会话任务委托，以及孩子申请、家长审批和追加补偿。
+
+开发指南还包括[结构化集合](examples/plugins/records.md)、[空间成员与 Skills](examples/plugins/identity.md)及[事件与异步任务](examples/plugins/async.md)。
+
 ## 和AI集成
 
 ```bash

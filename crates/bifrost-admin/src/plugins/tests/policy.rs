@@ -1,0 +1,464 @@
+use super::*;
+
+fn install() -> Value {
+    let manifest: Value = serde_json::from_str(include_str!(
+        "../../../../../examples/plugins/policy/manifest.json"
+    ))
+    .unwrap();
+    json!({"op":"install","package":{"manifest":manifest,
+        "script":include_str!("../../../../../examples/plugins/policy/main.js")}})
+}
+
+fn setup(package: Value) -> Lab {
+    let dir = tempfile::tempdir().unwrap();
+    let key = initialize(dir.path()).unwrap();
+    let lab = Lab { dir, key };
+    lab.ok(package);
+    lab.ok(json!({"op":"create","plugin":"policy","space":"demo","instance":"a"}));
+    for (role, permissions) in [
+        ("reader", json!(["browse"])),
+        ("admin", json!(["browse", "manage"])),
+    ] {
+        lab.ok(json!({"op":"space","command":"role","space":"demo","role":role,"plugin":"policy","permissions":permissions}));
+    }
+    lab
+}
+
+fn bind(lab: &Lab, subject: &str, role: &str, provider: &str) -> String {
+    if !role.is_empty() {
+        lab.ok(
+            json!({"op":"space","command":"assign","space":"demo","subject":subject,"role":role}),
+        );
+    }
+    let pending=lab.ok(json!({"op":"space","command":"bind","space":"demo","subject":subject,"provider":provider,"member":"local"}));
+    lab.ok(json!({"op":"space","command":"confirm","challenge":pending["challenge"]}))["token"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+fn summary() -> Value {
+    json!({"op":"run","instance":"a","action":"summary","input":{}})
+}
+fn annotate(id: &str, key: &str) -> Value {
+    json!({"op":"run","instance":"a","action":"annotate","input":{"id":id,"note":"edited"},"key":key})
+}
+fn award(member: &Value, delta: i64) -> Value {
+    json!({"op":"run","instance":"a","action":"award","input":{"member":member,"delta":delta,"note":"shared","review":99},"key":format!("k{delta}")})
+}
+fn who(lab: &Lab, token: &str) -> Value {
+    call(lab.dir.path(), token, summary()).unwrap()["output"]["member"].clone()
+}
+
+// Exercise a deliberately uncooperative action through the real QuickJS bridge.
+fn probe(script: &str) -> Value {
+    let mut package = install();
+    let src = package["package"]["script"].as_str().unwrap();
+    package["package"]["script"] = json!(src.replace(
+        "if (note.length",
+        &format!("const db = host.db, c = 'ledger'; {script} if (note.length")
+    ));
+    package
+}
+
+#[test]
+fn policy_same_subject_shares_rows_and_receipts_but_cross_subject_does_not() {
+    let lab = setup(install());
+    let dir = lab.dir.path();
+    let a = bind(&lab, "alex", "reader", "one");
+    let b = bind(&lab, "alex", "", "two");
+    let other = bind(&lab, "bea", "reader", "three");
+    let manager = bind(&lab, "parent", "admin", "four");
+    let member = who(&lab, &a);
+    assert_eq!(member, who(&lab, &b));
+    assert_ne!(member, who(&lab, &other));
+    assert!(call(dir, &a, award(&member, 1)).is_err());
+    assert!(call(dir, &manager, award(&json!("alex"), 1)).is_err());
+    call(dir, &manager, award(&member, 5)).unwrap();
+    call(dir, &manager, award(&who(&lab, &other), 9)).unwrap();
+    let data = call(dir, &b, summary()).unwrap();
+    assert_eq!(
+        data["output"],
+        json!({"member":member,"balance":5,"count":1,
+            "rows":[{"id":"entry-0","member":member,"delta":5,"note":"shared"}]})
+    );
+    let write = annotate("entry-0", "once");
+    let receipt = call(dir, &a, write.clone()).unwrap();
+    assert_eq!(receipt, call(dir, &b, write.clone()).unwrap());
+    assert!(receipt["output"]["entry"].get("review").is_none());
+    assert!(call(dir, &other, write).is_err());
+    let data = call(dir, &manager, summary()).unwrap();
+    assert_eq!(data["revision"], 3);
+    assert_eq!(data["output"]["balance"], 14);
+    assert_eq!(data["output"]["rows"][1]["review"], 99);
+    assert_eq!(data["output"]["rows"][1]["note"], "edited");
+    let describe = json!({"op":"describe","instance":"a"});
+    let access = call(dir, &a, describe.clone()).unwrap();
+    assert_eq!(
+        access["record_access"]["ledger"],
+        json!({
+            "own":{"read":["delta","member","note"],"write":["note"],"remove":false},
+            "all":{"read":[],"write":[],"remove":false}
+        })
+    );
+    assert_eq!(
+        call(dir, &manager, describe).unwrap()["record_access"]["ledger"]["all"]["remove"],
+        true
+    );
+    let visible = lab.ok(json!({"op":"records","instance":"a"}));
+    assert_eq!(visible["ledger"]["policy"]["owner"], "member");
+    assert!(call(dir, &a, json!({"op":"records","instance":"a"})).is_err());
+}
+
+#[test]
+fn policy_filtered_cursors_indexes_and_aggregates_include_only_visible_staged_rows() {
+    let lab = setup(probe(
+        r#"
+        if(id==="continue") return {entry:db.query(c,{after:Number(note),limit:1})};
+        if (db.get(c,"entry-0")!==null || db.get(c,"entry-2")!==null) throw Error();
+        db.batch([{op:"update",collection:c,id:"entry-1",data:{note:"edited"}},
+                  {op:"update",collection:c,id:"entry-3",data:{note:"again"}}]);
+        const page=db.query(c,{limit:1});
+        const next=db.query(c,{after:page.next,limit:1});
+        const desc=db.query(c,{limit:1,descending:true});
+        const last=db.query(c,{after:desc.next,limit:1,descending:true});
+        return {entry:{page,next,desc,last,
+            filtered:db.query(c,{where:{note:"edited",member:host.context.member}}),
+            total:db.aggregate(c),previous:db.aggregate(c,{where:{note:"shared"}}),
+            sums:["min","max","avg","sum"].map(op=>db.aggregate(c,{field:"delta",op})),
+            current:db.aggregate(c,{op:"sum",field:"delta",where:{note:"edited"}})}};
+    "#,
+    ));
+    let a = bind(&lab, "alex", "reader", "one");
+    let other = bind(&lab, "bea", "reader", "two");
+    let member = who(&lab, &a);
+    let theirs = who(&lab, &other);
+    for (id, delta) in [
+        (&theirs, 20),
+        (&member, 2),
+        (&theirs, 30),
+        (&member, 4),
+        (&theirs, 40),
+    ] {
+        lab.ok(award(id, delta));
+    }
+    let response = call(lab.dir.path(), &a, annotate("entry-1", "edit")).unwrap();
+    let out = &response["output"]["entry"];
+    assert_eq!(out["total"], 2);
+    assert_eq!(out["previous"], 0);
+    assert_eq!(out["sums"], json!([2, 4, 3, 6]));
+    assert_eq!(out["current"], 2);
+    assert_eq!(out["page"]["next"], 1);
+    assert_eq!(out["desc"]["next"], 1);
+    assert!(out["next"]["next"].is_null() && out["last"]["next"].is_null());
+    assert_eq!(out["page"]["rows"], out["last"]["rows"]);
+    assert_eq!(out["desc"]["rows"], out["next"]["rows"]);
+    assert_eq!(out["filtered"]["rows"], out["page"]["rows"]);
+    assert_eq!(out["page"]["rows"][0]["id"], "entry-1");
+    assert_eq!(out["next"]["rows"][0]["id"], "entry-3");
+    assert!(!out.to_string().contains("review"));
+    let mut resume = annotate("continue", "resume");
+    resume["input"]["note"] = json!(out["page"]["next"].to_string());
+    let resumed = call(lab.dir.path(), &a, resume.clone()).unwrap();
+    assert_eq!(resumed["output"]["entry"], out["next"]);
+    let other_page = call(lab.dir.path(), &other, resume).unwrap();
+    assert_eq!(other_page["output"]["entry"]["rows"][0]["id"], "entry-2");
+    assert!(!other_page.to_string().contains("review"));
+    assert_eq!(lab.ok(summary())["output"]["rows"][1]["review"], 99);
+}
+
+#[test]
+fn policy_hidden_operands_forged_owners_and_unauthorized_batch_poison_the_action() {
+    for attack in [
+        "db.query(c,{where:{review:99}})",
+        "db.aggregate(c,{where:{review:99}})",
+        "db.aggregate(c,{op:'sum',field:'review'})",
+        "db.update(c,id,{review:98})",
+        "db.update(c,id,{delta:999})",
+        "db.update(c,id,{member:'f'.repeat(64)})",
+        "db.update(c,'entry-1',{note:'not mine'})",
+        "db.remove(c,id)",
+        "db.remove(c,'entry-1')",
+        "db.insert(c,'self',{delta:1,note:'own',review:1})",
+        "db.batch([{op:'update',collection:c,id,data:{note:'ok'}},{op:'update',collection:c,id:'entry-1',data:{note:'no'}}])",
+    ] {
+        let lab=setup(probe(&format!("db.update(c,id,{{note:'staged'}}); try{{ {attack} }}catch(_){{}}")));
+        let a=bind(&lab,"alex","reader","red");
+        let b=bind(&lab,"bea","reader","blue");
+        lab.ok(award(&who(&lab,&a),2));
+        lab.ok(award(&who(&lab,&b),4));
+        assert!(call(lab.dir.path(),&a,annotate("entry-0","bad")).is_err(),"{attack}");
+        let summary=lab.ok(summary());
+        assert_eq!(summary["revision"],2);
+        assert_eq!(summary["output"]["rows"][1]["note"],"shared");
+    }
+}
+
+#[test]
+fn policy_own_inserts_use_host_identity_and_delete_requires_a_separate_grant() {
+    let mut package = probe(
+        r#"
+        const data={note:"test",review:1,delta:3};
+        if(id==="spoof") data.member="f".repeat(64);
+        if(id==="change") {db.update(c,"own",{member:"f".repeat(64)});return {entry:{}};}
+        if(id==="delete") {
+            db.remove(c,"own");return {entry:{count:db.aggregate(c),removed:db.get(c,"own")}};
+        }
+        db.insert(c,id,data);
+        return {entry:db.get(c,id)};
+    "#,
+    );
+    let rule = &mut package["package"]["manifest"]["collections"]["ledger"]["policy"]["rules"][0];
+    rule["write"] = json!(["member", "note", "review", "delta"]);
+    rule["remove"] = json!(true);
+    let lab = setup(package);
+    let a = bind(&lab, "alex", "reader", "red");
+    let b = bind(&lab, "bea", "reader", "blue");
+    let run = |token: &str, op: &str| call(lab.dir.path(), token, annotate(op, op));
+    assert!(run(&a, "spoof").is_err());
+    let own = run(&a, "own").unwrap();
+    assert_eq!(
+        own["output"]["entry"],
+        json!({"member":who(&lab,&a),"note":"test","delta":3})
+    );
+    assert!(run(&a, "change").is_err());
+    assert!(run(&b, "delete").is_err());
+    assert_eq!(
+        run(&a, "delete").unwrap()["output"]["entry"],
+        json!({"count":0,"removed":null})
+    );
+    assert_eq!(lab.ok(summary())["output"]["count"], 0);
+}
+
+#[test]
+fn policy_composes_all_and_own_without_extending_private_filters_to_shared_rows() {
+    let mut package = probe(
+        r#"
+        return {entry:{rows:db.query(c,{}).rows,
+            byNote:db.query(c,{where:{note:"shared"}}).rows,
+            count:db.aggregate(c),sum:db.aggregate(c,{field:"delta",op:"sum"})}};
+    "#,
+    );
+    let rules = &mut package["package"]["manifest"]["collections"]["ledger"]["policy"]["rules"];
+    rules
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"permission":"browse","scope":"all","read":["member"]}));
+    let lab = setup(package);
+    let a = bind(&lab, "alex", "reader", "red");
+    let b = bind(&lab, "bea", "reader", "blue");
+    lab.ok(award(&who(&lab, &a), 5));
+    let other = who(&lab, &b);
+    lab.ok(award(&other, 12));
+    let result = call(lab.dir.path(), &a, annotate("entry-0", "mix")).unwrap();
+    let entry = &result["output"]["entry"];
+    assert_eq!(entry["rows"][1]["data"], json!({"member":other}));
+    assert_eq!(entry["byNote"], json!([entry["rows"][0]]));
+    assert_eq!(entry["count"], 2);
+    assert_eq!(entry["sum"], 5);
+}
+
+#[test]
+fn policy_rejects_invalid_rules_and_defaults_to_deny() {
+    for invalid in [
+        Value::Null,
+        json!({"owner":"delta","rules":[]}),
+        json!({"owner":"member","rules":[{"permission":"unknown","scope":"own","read":["delta"]}]}),
+        json!({"owner":"member","rules":[{"permission":"browse","scope":"own","read":["missing"]}]}),
+        json!({"owner":"member","rules":[{"permission":"browse","scope":"any","remove":true}]}),
+        json!({"owner":"member","rules":[{"permission":"browse","scope":"own","write":["note","note"]}]}),
+    ] {
+        let mut pkg = install();
+        pkg["package"]["manifest"]["collections"]["ledger"]["policy"] = invalid;
+        assert!(!serde_json::from_value::<Package>(pkg["package"].take())
+            .is_ok_and(|p| p.validate().is_ok()));
+    }
+    let mut pkg = install();
+    pkg["package"]["manifest"]["collections"]["ledger"]["policy"]["rules"] = json!([]);
+    let lab = setup(pkg);
+    let a = bind(&lab, "alex", "admin", "red");
+    assert!(call(lab.dir.path(), &a, summary()).is_err());
+    assert!(call(lab.dir.path(), &a, award(&who(&lab, &lab.key), 5)).is_err());
+    assert_eq!(lab.ok(summary())["output"]["count"], 0);
+}
+
+#[test]
+fn policy_upgrade_and_rollback_check_relaxation_and_revoke_grants() {
+    let lab = setup(install());
+    let a = bind(&lab, "alex", "reader", "red");
+    lab.ok(award(&who(&lab, &a), 2));
+    let update = |version: &str| {
+        let mut pkg = install();
+        pkg["replace_digest"] = lab.ok(json!({"op":"history","plugin":"policy"}))["digest"].clone();
+        pkg["package"]["manifest"]["version"] = json!(version);
+        pkg
+    };
+    let mut narrow = update("1.1.0");
+    narrow["package"]["manifest"]["collections"]["ledger"]["policy"]["rules"][0]["write"] =
+        json!([]);
+    lab.ok(narrow);
+    assert!(call(lab.dir.path(), &a, annotate("entry-0", "try")).is_err());
+    assert_eq!(
+        call(lab.dir.path(), &a, summary()).unwrap()["output"]["balance"],
+        2
+    );
+    lab.reject(json!({"op":"rollback","plugin":"policy","version":"1.0.0"}));
+    let mut widen = update("1.2.0");
+    let collection = &mut widen["package"]["manifest"]["collections"]["ledger"];
+    collection["policy"]["rules"][0]["scope"] = json!("all");
+    lab.reject(widen.clone());
+    widen["confirm_permissions"] = json!(true);
+    let mut changed = widen.clone();
+    changed["package"]["manifest"]["collections"]["ledger"]["policy"]["owner"] = json!("note");
+    lab.reject(changed);
+    assert_eq!(lab.ok(widen)["grants_revoked"], true);
+    assert!(call(lab.dir.path(), &a, summary()).is_err());
+    let mut share = update("1.3.0");
+    share["package"]["manifest"]["collections"]["ledger"]
+        .as_object_mut()
+        .unwrap()
+        .remove("policy");
+    lab.reject(share.clone());
+    share["confirm_permissions"] = json!(true);
+    assert_eq!(lab.ok(share)["grants_revoked"], true);
+    assert_eq!(lab.ok(summary())["output"]["balance"], 2);
+}
+
+#[test]
+fn policy_revocation_blocks_old_receipt_even_when_action_remains_allowed() {
+    let lab = setup(install());
+    let a = bind(&lab, "alex", "admin", "red");
+    let b = bind(&lab, "alex", "", "blue");
+    lab.ok(award(&who(&lab, &a), 2));
+    let edit = annotate("entry-0", "original");
+    assert_eq!(
+        call(lab.dir.path(), &a, edit.clone()).unwrap()["output"]["entry"]["review"],
+        99
+    );
+    lab.ok(json!({"op":"space","command":"override","subject":"alex","space":"demo","instance":"a","permissions":["browse"]}));
+    assert!(matches!(
+        call(lab.dir.path(), &b, edit),
+        Err(Error::Conflict)
+    ));
+    let result = call(lab.dir.path(), &b, annotate("entry-0", "new")).unwrap();
+    assert_eq!(result["revision"], 3);
+    assert!(result["output"]["entry"].get("review").is_none());
+}
+
+#[test]
+fn policy_revocation_between_snapshot_and_commit_discards_staged_changes() {
+    use std::{
+        sync::atomic::{AtomicBool, Ordering},
+        time::Duration,
+    };
+    static WAITING: AtomicBool = AtomicBool::new(false);
+    let lab = setup(install());
+    let token = bind(&lab, "alex", "admin", "red");
+    lab.ok(award(&who(&lab, &token), 2));
+    let mut reader = open(lab.dir.path()).unwrap();
+    reader
+        .busy_handler(Some(|tries| {
+            WAITING.store(true, Ordering::Release);
+            std::thread::sleep(Duration::from_millis(5));
+            tries < 1000
+        }))
+        .unwrap();
+    let mut writer = open(lab.dir.path()).unwrap();
+    let lock = writer
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .unwrap();
+    // WAL lets JS read the old grant, then blocks its final IMMEDIATE transaction.
+    let pending = std::thread::spawn(move || {
+        dispatch(
+            &mut reader,
+            &token,
+            serde_json::from_value(annotate("entry-0", "race")).unwrap(),
+        )
+    });
+    for _ in 0..1000 {
+        if WAITING.load(Ordering::Acquire) || pending.is_finished() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(WAITING.load(Ordering::Acquire));
+    lock.execute(
+        "INSERT INTO identity_overrides VALUES('demo','alex','a',?)",
+        [r#"["browse"]"#],
+    )
+    .unwrap();
+    lock.commit().unwrap();
+    assert!(matches!(pending.join().unwrap(), Err(Error::Denied)));
+    let result = lab.ok(summary());
+    assert_eq!(result["revision"], 1);
+    assert_eq!(result["output"]["rows"][0]["note"], "shared");
+}
+
+#[test]
+fn policy_member_debit_binds_owner_without_an_owner_write_grant_and_worker_only_reads() {
+    let mut pkg = install();
+    let m = &mut pkg["package"]["manifest"];
+    m["permissions"] = json!(["browse", "manage", "redeem"]);
+    m["mounts"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(["browse", "redeem"]));
+    m["collections"]["ledger"]["policy"]["rules"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"permission":"redeem","scope":"own","write":["delta","note","review"]}));
+    m["actions"].as_array_mut().unwrap().push(json!({
+        "id":"debit","description":"Spend points","permission":"redeem","mode":"write",
+        "input":{"units":"integer","note":"string"},"output":{"balance":"integer"},
+        "example":{"units":2,"note":"book"}
+    }));
+    let source = pkg["package"]["script"].as_str().unwrap();
+    pkg["package"]["script"] = json!(source.replacen(
+        "summary(_, host)",
+        r#"
+        debit({units,note},host) {
+            const balance = () => host.db.aggregate("ledger",{op:"sum",field:"delta"});
+            if(units <= 0 || balance() < units) throw Error();
+            host.db.insert("ledger","debit",{delta:-units,note,review:0});
+            return {balance:balance()};
+        },
+        summary(_, host)"#,
+        1
+    ));
+    let lab = setup(pkg);
+    let dir = lab.dir.path();
+    lab.ok(json!({"op":"space","command":"role","space":"demo","role":"spender","plugin":"policy","permissions":["browse","redeem"]}));
+    let a = bind(&lab, "alex", "spender", "red");
+    let b = bind(&lab, "alex", "", "blue");
+    let other = bind(&lab, "bea", "reader", "green");
+    lab.ok(award(&who(&lab, &a), 5));
+    lab.ok(award(&who(&lab, &other), 20));
+    let debit = json!({"op":"run","instance":"a","action":"debit","key":"book","input":{"units":2,"note":"book"}});
+    let mut forged = debit.clone();
+    forged["input"]["member"] = who(&lab, &other);
+    assert!(call(dir, &a, forged).is_err());
+    let mut excess = debit.clone();
+    excess["input"]["units"] = json!(6);
+    assert!(call(dir, &a, excess).is_err());
+    let lease_key = |lease: &access::Lease| {
+        let mut env = std::collections::BTreeMap::new();
+        lease.attach(&mut env, None);
+        env.remove("BIFROST_PLUGIN_AGENT_TOKEN").unwrap()
+    };
+    let manager = access::manager_lease(dir, "red", "local", "s").unwrap();
+    let worker = access::worker_lease(dir, &lease_key(&manager), "red", "s", "task").unwrap();
+    let key = lease_key(&worker);
+    assert!(call(dir, &key, debit.clone()).is_err());
+    let desc = call(dir, &key, json!({"op":"describe","instance":"a"})).unwrap();
+    assert_eq!(desc["record_access"]["ledger"]["own"]["write"], json!([]));
+    let receipt = call(dir, &lease_key(&manager), debit.clone()).unwrap();
+    assert_eq!(receipt["output"]["balance"], 3);
+    assert_eq!(call(dir, &b, debit).unwrap(), receipt);
+    let data = call(dir, &key, summary()).unwrap();
+    assert_eq!(data["output"]["balance"], 3);
+    assert_eq!(data["output"]["rows"][0]["member"], who(&lab, &a));
+    assert!(data["output"]["rows"][0].get("review").is_none());
+    assert_eq!(
+        call(dir, &other, summary()).unwrap()["output"]["balance"],
+        20
+    );
+}

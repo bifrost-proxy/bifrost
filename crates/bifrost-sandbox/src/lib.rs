@@ -15,7 +15,8 @@ use rquickjs::{AsyncContext, AsyncRuntime, Context, Ctx, Runtime};
 pub mod js {
     pub use rquickjs::{
         context::EvalOptions, function::Rest, function::This, object::Accessor, object::Property,
-        Array, AsyncContext, Ctx, Error, Function, JobError, Object, Promise, Result, Value,
+        Array, AsyncContext, Ctx, Error, Function, JobError, Module, Object, Promise, Result,
+        Value,
     };
 }
 

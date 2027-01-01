@@ -23,6 +23,8 @@ const en = {
   "tool.remoteInvoke.description": "Device pairing, remote shell policies, and file access.",
   "tool.automation.title": "Computer Use & Browser Use",
   "tool.automation.description": "App permissions, browser connections, and automation policies.",
+  "tool.plugins.title": "Plugin Center",
+  "tool.plugins.description": "Install local plugins and manage member access, delegated jobs and approvals.",
   "tool.ai.title": "Agent Manager & IM",
   "tool.ai.description": "Feishu & Weixin channels, Agent Manager workspaces, and runners.",
 };

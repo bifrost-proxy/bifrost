@@ -774,7 +774,9 @@ pub async fn handle_mcp_request_with_mode(
                 arguments = json!({});
             }
             let device = extract_device_override(&mut arguments);
-            let result = if name == "list_devices" {
+            let result = if name == "plugin" && device.is_none() {
+                super::plugin::mcp(arguments.clone()).await
+            } else if name == "list_devices" {
                 executor.list_devices(&arguments).await
             } else if name == "automation_repl" {
                 if let Some(ep) = endpoint_override {

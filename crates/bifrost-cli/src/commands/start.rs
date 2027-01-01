@@ -2276,7 +2276,8 @@ pub fn run_foreground(
 
             let phase_started_at = begin_startup_phase("push_manager.init");
             let push_manager = Arc::new(PushManager::new(admin_state_arc.clone()));
-            let push_tasks = start_push_tasks(push_manager.clone());
+            let mut push_tasks = start_push_tasks(push_manager.clone());
+            push_tasks.push(bifrost_admin::plugins::start_worker(push_manager.clone()));
             let admin_push_watcher_task = spawn_admin_push_watcher_task(
                 config_manager_for_resolver.clone(),
                 push_manager.clone(),
@@ -3611,6 +3612,7 @@ pub fn run_daemon(
 
                     let push_manager = Arc::new(PushManager::new(admin_state_arc.clone()));
                     let _push_tasks = start_push_tasks(push_manager.clone());
+                    let _plugin_jobs = bifrost_admin::plugins::start_worker(push_manager.clone());
                     let _admin_push_watcher_task = spawn_admin_push_watcher_task(
                         config_manager_for_resolver.clone(),
                         push_manager.clone(),

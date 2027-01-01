@@ -73,6 +73,14 @@ http://127.0.0.1:9900/_bifrost/
 
 For direct browser access, configure the [dedicated HTTPS admin port](docs-en/client-admin.md), for example `https://admin.example.net:9443/_bifrost/`. It is off by default. Configure a dedicated server identity and an admin password, then use `bifrost admin remote enable --https-only` to restrict remote administration to HTTPS.
 
+## Local Plugin Center
+
+Open Plugin Center from Toolbox or AI. Run `bifrost plugin init` once and protect the returned credential. Install a local package with `bifrost plugin install <directory>`. See the [studio template and development guide](examples/plugins/README.md) for QuickJS actions, declarative cards, sandboxed React and scoped Agent access.
+
+The [synthetic family ledger](examples/plugins/family/README.md) combines row and field policies, revocable background jobs, independent review and compensation.
+
+See [collections](examples/plugins/records.md), [Space and Skills](examples/plugins/identity.md), [events and tasks](examples/plugins/async.md) and [offline releases and recovery](examples/plugins/lifecycle/README.md).
+
 ## AI Integration
 
 ```bash

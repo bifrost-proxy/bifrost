@@ -1,0 +1,83 @@
+{
+  "id": "policy",
+  "title": "Points journal · 积分记录",
+  "version": "1.0.0",
+  "host": ">=0.0.243, <1",
+  "permissions": ["browse", "manage"],
+  "mounts": [["browse"], ["browse", "manage"]],
+  "data": { "version": 1, "fields": {}, "initial": {} },
+  "collections": {
+    "ledger": {
+      "fields": {
+        "member": "string",
+        "delta": "integer",
+        "note": "string",
+        "review": "integer"
+      },
+      "indexes": ["member", "note", "review"],
+      "policy": {
+        "owner": "member",
+        "rules": [
+          {
+            "permission": "browse",
+            "scope": "own",
+            "read": ["member", "delta", "note"],
+            "write": ["note"]
+          },
+          {
+            "permission": "manage",
+            "scope": "all",
+            "read": ["member", "delta", "note", "review"],
+            "write": ["member", "delta", "note", "review"],
+            "remove": true
+          }
+        ]
+      }
+    }
+  },
+  "actions": [
+    {
+      "id": "summary",
+      "description": "Read your member ID and the latest visible entries.",
+      "permission": "browse",
+      "mode": "read",
+      "input": {},
+      "example": {},
+      "output": { "member": "string", "balance": "integer", "count": "integer", "rows": "array" }
+    },
+    {
+      "id": "award",
+      "description": "Credit a member using the ID returned by their summary. Review codes are private.",
+      "permission": "manage",
+      "mode": "write",
+      "input": { "member": "string", "delta": "integer", "note": "string", "review": "integer" },
+      "example": { "member": "replace-with-member-id", "delta": 5, "note": "Reading", "review": 7 },
+      "output": { "id": "string" }
+    },
+    {
+      "id": "annotate",
+      "description": "Update the note on an entry you can edit.",
+      "permission": "browse",
+      "mode": "write",
+      "input": { "id": "string", "note": "string" },
+      "example": { "id": "entry-0", "note": "Finished a chapter" },
+      "output": { "entry": "object" }
+    }
+  ],
+  "views": [
+    {
+      "id": "journal",
+      "title": "Journal · 积分记录",
+      "kind": "declarative",
+      "query": "summary",
+      "actions": ["award", "annotate"],
+      "components": [
+        { "type": "statistic", "label": "Visible points · 可见积分", "field": "balance" },
+        { "type": "statistic", "label": "Entries · 记录数", "field": "count" },
+        { "type": "table", "label": "Latest entries · 最新记录", "field": "rows", "columns": ["id", "delta", "note"] },
+        { "type": "form", "label": "Award · 奖励", "action": "award" },
+        { "type": "form", "label": "Save note · 保存备注", "action": "annotate" }
+      ]
+    }
+  ]
+}

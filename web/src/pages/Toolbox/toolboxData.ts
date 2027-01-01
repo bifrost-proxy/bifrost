@@ -4,6 +4,7 @@ export type ToolboxAccent = "teal" | "blue" | "amber";
 
 export type ToolboxToolId =
   | "values"
+  | "plugins"
   | "scripts"
   | "replay"
   | "devtools"
@@ -41,6 +42,7 @@ export const TOOLBOX_ROUTE_PREFIXES = [
   "/remote-invoke",
   "/automation",
   "/ai",
+  "/plugins",
 ] as const;
 
 export function isToolboxRoute(pathname: string): boolean {
@@ -134,6 +136,15 @@ export const TOOLBOX_GROUPS: ToolboxGroup[] = [
         tag: "AI",
         accent: "teal",
         subTags: ["Manager", "IM", "Agents"],
+      },
+      {
+        id: "plugins",
+        to: "/plugins",
+        titleKey: "toolbox.tool.plugins.title",
+        descriptionKey: "toolbox.tool.plugins.description",
+        accent: "blue",
+        tag: "JS",
+        subTags: ["QuickJS", "React"],
       },
     ],
   },

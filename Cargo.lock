@@ -523,6 +523,7 @@ dependencies = [
  "rusqlite",
  "rust-embed",
  "rustls",
+ "semver",
  "serde",
  "serde_json",
  "serde_urlencoded",

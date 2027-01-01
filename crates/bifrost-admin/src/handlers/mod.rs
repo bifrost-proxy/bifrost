@@ -50,7 +50,7 @@ use serde::Serialize;
 
 pub type BoxBody = http_body_util::combinators::BoxBody<Bytes, hyper::Error>;
 pub const ADMIN_CORS_ALLOW_HEADERS: &str =
-    "Content-Type, Authorization, X-Client-Id, X-Bifrost-CSRF, X-Bifrost-Desktop-Upgrade-Origin";
+    "Content-Type, Authorization, X-Client-Id, X-Bifrost-CSRF, X-Bifrost-Plugin, X-Bifrost-Desktop-Upgrade-Origin";
 pub const ADMIN_CORS_ALLOW_METHODS: &str = "GET, POST, PUT, PATCH, DELETE, OPTIONS";
 pub const PUBLIC_CORS_ALLOW_METHODS: &str = "GET, HEAD, OPTIONS";
 

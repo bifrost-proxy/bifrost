@@ -1,0 +1,111 @@
+use super::*;
+
+fn lease_token(lease: &access::Lease) -> String {
+    let mut env = std::collections::BTreeMap::new();
+    lease.attach(&mut env, None);
+    env.remove("BIFROST_PLUGIN_AGENT_TOKEN").unwrap()
+}
+
+fn family() -> Lab {
+    let dir = tempfile::tempdir().unwrap();
+    let key = initialize(dir.path()).unwrap();
+    let lab = Lab { dir, key };
+    let manifest: Value = serde_json::from_str(include_str!(
+        "../../../../../examples/plugins/family/manifest.json"
+    ))
+    .unwrap();
+    lab.ok(json!({"op":"install","package":{
+        "manifest":manifest,
+        "script":include_str!("../../../../../examples/plugins/family/main.js"),
+        "react":include_str!("../../../../../examples/plugins/family/view.js")
+    }}));
+    lab.ok(json!({"op":"create","plugin":"family","space":"demo","instance":"home"}));
+    lab.ok(
+        json!({"op":"space","command":"role","space":"demo","role":"parent","plugin":"family",
+        "permissions":["browse","redeem","manage","review"]}),
+    );
+    lab.ok(
+        json!({"op":"space","command":"assign","space":"demo","subject":"alex","role":"parent"}),
+    );
+    let preview = lab.ok(
+        json!({"op":"space","command":"bind","space":"demo","subject":"alex",
+        "provider":"local","member":"guest"}),
+    );
+    lab.ok(json!({"op":"space","command":"confirm","challenge":preview["challenge"]}));
+    lab
+}
+
+#[test]
+fn family_reminder_outlives_manager_but_not_revocation() {
+    // The new process has no session objects, credentials or test-owned data
+    // except the on-disk queue and its synthetic Space.
+    const MARKER: &str = ".family-reminder-test";
+    if let Ok(time) = std::env::var("BIFROST_TEST_FAMILY_TICK") {
+        let time = time.parse().unwrap();
+        let dir = std::env::current_dir().unwrap();
+        assert!(dir.join(MARKER).is_file());
+        let mut db = open(&dir).unwrap();
+        assert!(jobs::tick_at(&mut db, time).unwrap());
+        assert!(!jobs::tick_at(&mut db, time + 60).unwrap());
+        return;
+    }
+    let lab = family();
+    let dir = lab.dir.path();
+    let summary = json!({"op":"run","instance":"home","action":"summary","input":{}});
+    let due = now() + 1800;
+    let submit = |key: &str| json!({"op":"run","instance":"home","action":"reminder","key":key,"input":{"at":due}});
+    let show = |id: &Value| json!({"op":"jobs","command":"show","instance":"home","job":id});
+    let grant = |command: &str| json!({"op":"jobs","instance":"home","command":command,"capability":"reminder","delegate_seconds":3600});
+    let mut request = grant("grant");
+    request["confirm"] = lab.ok(grant("preview"))["confirm"].clone();
+    lab.ok(request);
+    lab.ok(json!({"op":"events","command":"subscribe","instance":"home","topic":"family.reminder","action":"receive"}));
+    let lease = access::manager_lease(dir, "local", "guest", "turn").unwrap();
+    let token = lease_token(&lease);
+    let worker = access::worker_lease(dir, &token, "local", "turn", "task").unwrap();
+    let read_only = lease_token(&worker);
+    assert_eq!(
+        call(dir, &read_only, summary.clone()).unwrap()["output"]["reminders"],
+        0
+    );
+    assert!(call(dir, &read_only, submit("worker")).is_err());
+    assert!(call(
+        dir,
+        &read_only,
+        json!({"op":"approval","command":"request","instance":"home",
+        "action":"debit","key":"denied","input":{"units":1,"note":"test"}})
+    )
+    .is_err());
+    drop(worker);
+    let first = call(dir, &token, submit("keep")).unwrap();
+    assert_eq!(first, call(dir, &token, submit("keep")).unwrap());
+    let keep = &first["jobs"][0];
+    let stop = &call(dir, &token, submit("stop")).unwrap()["jobs"][0];
+    drop(lease);
+    assert!(call(dir, &token, summary.clone()).is_err());
+    for id in [keep, stop] {
+        let preview = lab.ok(show(id));
+        assert_eq!(preview["status"], "pending");
+        lab.ok(json!({"op":"jobs","command":"approve","instance":"home","job":id,"confirm":preview["confirm"]}));
+    }
+    lab.ok(json!({"op":"jobs","command":"undelegate","instance":"home","job":stop}));
+    assert_eq!(lab.ok(show(stop))["status"], "cancelled");
+    // Simulate the scheduled wake-up after an interrupted delivery.
+    let db = open(dir).unwrap();
+    assert_eq!(db.execute("UPDATE async_jobs SET status='running',ready=due+30,lease='lost',attempts=1 WHERE status='queued'",[]).unwrap(),1);
+    drop(db);
+    std::fs::write(dir.join(MARKER), []).unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .env("BIFROST_TEST_FAMILY_TICK", (due + 40).to_string())
+        .current_dir(dir)
+        .args([
+            "--exact",
+            "plugins::tests::family::family_reminder_outlives_manager_but_not_revocation",
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(lab.ok(show(keep))["status"], "succeeded");
+    assert_eq!(lab.ok(summary)["output"]["reminders"], 1);
+    assert!(!jobs::tick(&mut open(dir).unwrap()).unwrap());
+}
