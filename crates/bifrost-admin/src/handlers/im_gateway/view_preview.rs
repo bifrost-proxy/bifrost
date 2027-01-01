@@ -132,7 +132,16 @@ mod tests {
             }
             if body == review {
                 assert_eq!(result["web"]["choices"][0]["action"], "A12.approve");
-                assert_eq!(result["feishu"]["body"]["elements"][3]["disabled"], true);
+                let body = &result["feishu"]["body"]["elements"];
+                assert_eq!(body[2]["tag"], "markdown");
+                for i in [0, 1] {
+                    let button = &body[3]["columns"][i]["elements"][0];
+                    assert_eq!(button["disabled"], true);
+                    assert_eq!(
+                        button["behaviors"][0]["value"],
+                        serde_json::json!({"preview_only":true})
+                    );
+                }
                 assert!(result["text"].as_str().unwrap().contains("拒绝 A12"));
             } else {
                 assert_eq!(

@@ -22,9 +22,46 @@ curl -fsS "$api/im-gateway/view-preview" -H 'Content-Type: application/json' \
 
 ## 通道与资源
 
-匿名配置只用于读取已有 Provider 的 `channel_capabilities`。飞书要求原生卡片能力，输出 2.0 卡片，[普通文本](https://open.feishu.cn/document/feishu-cards/card-components/content-components/plain-text)呈现趋势和表格，审批按钮禁用。Web 近似预览卡片，未接平台回调。微信要求原生图片能力，展示真实 PNG、可复制文字和模拟回复。CLI 面板展示完整纯文字，命令行通过上面的 HTTP 调用取值。没有新增 CLI 子命令。
+匿名配置只用于读取已有 Provider 的 `channel_capabilities`。飞书要求 native_card 原生能力，输出 [Card JSON 2.0](#飞书组件映射与边界)。网页根据同一份可复制 JSON 模拟布局和翻页，图表按 VChart 字段取值，用已有 ECharts 绘制。未连接飞书平台。微信要求原生图片能力，展示真实 PNG、可复制文字和模拟回复。CLI 面板展示完整纯文字，命令行通过上面的 HTTP 调用取值。没有新增 CLI 子命令。
 
-Rust 复用微信表格的 ab_glyph、image、字体查找、换行、分列和分页。三倍采样，每页宽 2184 像素，最多 16 Mi 像素。表格分页时保留表头及页面其他组件。带负值的图标注零线，关闭面积填充。Web 和 PNG 共用两行刻度，密集时抽样，完整标签保留在文字中。最多两个并发绘图，单图上限取通道限制与 10 MiB 的较小值，总计至多 12 MiB。缺字、超限、忙碌时整组退回文字，不展示半张报表。卡片上限 24 KiB，超限返回 null。中文出图需系统有受支持的中文字体，例如 Linux 的 Noto Sans CJK。
+Rust 复用微信表格的 ab_glyph、image、字体查找、换行、分列和分页。三倍采样，每页宽 2184 像素，最多 16 Mi 像素。表格分页时保留表头及页面其他组件。带负值的图标注零线，关闭面积填充。Web 和 PNG 共用两行刻度，密集时抽样，完整标签保留在文字中。最多两个并发绘图，单图上限取通道限制与 10 MiB 的较小值，总计至多 12 MiB。缺字、超限、忙碌时整组退回文字，不展示半张报表。报告采用雾蓝底和圆角白卡。表格为内缩的无竖线布局，仍按整张画布计算像素预算。折线按真实坐标线性插值，用像素覆盖率消除锯齿，只有非负数列填渐变。原有聊天 Markdown 表格仍用旧布局。中文出图需系统有受支持的中文字体，例如 Linux 的 Noto Sans CJK。
+
+## 飞书组件映射与边界
+
+[卡片结构](https://open.feishu.cn/document/feishu-cards/card-json-v2-structure)要求声明 `schema: "2.0"`，面向 7.20 及更新客户端。旧版可能只显示标题和升级提示。只用共享卡片 `config.update_multi=true`，单卡最多 200 个元素或组件。这里固定一个摘要和至多三个不同组件，审批另由宿主定义，元素总量远低于此限。正文数组保持源顺序。下列链接指向官方 2.0 组件文档。
+
+| 输入 | 输出与官方约束 | 预览选择 |
+| --- | --- | --- |
+| Summary | [标题](https://open.feishu.cn/document/feishu-cards/card-json-v2-components/content-components/title)放在顶层 header，正文第一项是 [div](https://open.feishu.cn/document/feishu-cards/card-json-v2-components/content-components/plain-text) | 标题带“演示”，摘要使用 plain_text。内容不参与模板替换 |
+| Metrics | [column_set](https://open.feishu.cn/document/feishu-cards/card-json-v2-components/containers/column-set) 内放 column，最多嵌套五层。列内不允许 table 或 form。weighted 宽度在 flex_mode 为 none 时生效，权重 1–5 | 一层 1–3 个等宽列，各放标签和 heading-2 数值两个 div，符号原样显示 |
+| Chart | [chart](https://open.feishu.cn/document/feishu-cards/card-json-v2-components/content-components/chart) 使用 VChart 1.6.x 的 chart_spec，单卡建议至多五图。不支持 JS，移动端还限制纹理、圆锥渐变和部分图元背景 | 根级单折线，固定 period 和 amount 字段，数值保留正负和输入次序。含负值加 [markLine](https://visactor.io/vchart/guide/tutorial_docs/Chart_Concepts/marker) 零线。保留平台自适应，实际标签取舍可能与本地不同。分类重复可能合并点位，因此保留原序转文字并提示 |
+| Table | [table](https://open.feishu.cn/document/feishu-cards/card-json-v2-components/content-components/table) 只能在 body.elements 根层，不容纳子组件。每卡至多五表，每表至多 50 列，page_size 为 1–10。auto 行高需 7.33+ | 每页五行，使用 low 行高，冻结首列。列名用 c0 等内部键，用户列头仅进入 display_name。单元格均为 text，数值列右对齐，保留前导零和原始符号。空表改为带列头的文字。长内容可能被平台省略，CLI 提供全文 |
+| Review / Choice | [Markdown](https://open.feishu.cn/document/feishu-cards/card-json-v2-components/content-components/rich-text) 放宿主状态，[按钮](https://open.feishu.cn/document/feishu-cards/card-json-v2-components/interactive-components/button) 放分栏内，不使用旧版 action 容器 | 两按钮始终 disabled。所需 behaviors 只放不可触发的 callback 占位，值只有 preview_only，不传操作编号、角色、交易数据或地址。网页通过卡片外的受控演示区决定，状态写入当前展示和复制的 JSON 副本，无远端更新 |
+
+原生卡片沿用现有 `feishu_card_exceeds_limit`，取 Bifrost 的 24 KiB 保守上限与通道限制中的较小值，以紧凑 JSON 的 UTF-8 字节计。超限先保留其余组件，表格改为带说明的前十行以内，仍过大则减半或只保留提示。无法容纳时返回 null，完整输出始终在 text。API 的 `feishu_warnings` 给出局部降级原因。所有类型、字段和样式由宿主生成。用户内容只进入 JSON 数据值，不接受卡片 JSON 透传，不解析标签或链接。只有固定状态文案调用现有 `convert_to_feishu_markdown`。普通消息压缩标题与原生卡片保留标题的旧路径均不变。
+
+使用光伏输入复验分页时，把第一项表格的 rows 扩至 33 行，图表改为 [-999999, 0, 999999]，可看到七页飞书表格。改为 90 行、每行 128 个汉字可触发局部降级。保留图表，分别改用空表及重复横轴可验证其余分支。拿到 JSON 可独立检查，预览入口没有收件人、发布或发送能力。
+
+### 官方 SDK 与社区对照
+
+核查了[飞书网页组件 SDK](https://open.feishu.cn/document/common-capabilities/web-components/component-sdk-authentication-process)、[网页应用](https://open.feishu.cn/document/client-docs/h5/introduction)、[官方 Node SDK](https://github.com/larksuite/node-sdk) 和 [CardKit 服务端组件接口](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/cardkit-v1/card-element/create)。在上述公开入口及 npm 检索中，没有找到可以在任意浏览器中离线加载 Card JSON 2.0 的官方通用渲染 SDK。服务端操作卡片实体、修改组件和在浏览器中绘制卡片是不同能力。未登录搭建器，未请求飞书凭证，也没有验证真实客户端回调。
+
+独立目录中用 `npm install --ignore-scripts` 安装 [feishu-card-renderer](https://github.com/meixg/feishu-card-renderer) 0.2.0（社区项目，MIT）、React 和 React DOM 19.2.7。传给 CardRenderer 的是同一批七份已生成 JSON，设备 pc、语言 zh_cn、浅色 600 CSS 像素、3 倍采样。只在回环地址提供本地资源，禁用网络连接，不注册 onAction。结果如下。
+
+| 样本 | 社区渲染观察 |
+| --- | --- |
+| 月报、光伏 | 真实 VChart 2.2.3 画布，能看到五个时间点、负数和零线。列对齐、字号与本地模拟存在差异 |
+| 审批 | 禁用按钮和状态可见。没有提供处理器，报告 missing_on_action |
+| 33 行、超限 | 第一页分别为 1/7 与 1/2，保留图表。极值标签在社区版本中可能靠近折线 |
+| 空表、重复横轴 | 空表显示文字和折线。重复横轴显示原始顺序的文字 |
+
+esbuild 0.25.12 将这个独立入口及七份样本打成单包，JS 2,902,321 字节（gzip 836,991），CSS 42,256 字节。社区库实际使用的 VChart 与飞书文档标明的 1.6.x 版本不同，截图仅作非官方交叉检查。产品未引入社区渲染器、VChart 或 OpenUI。
+
+### 内置边界与最小接入建议
+
+- **宿主已内置**。Admin 的 [独立处理器](../crates/bifrost-admin/src/handlers/im_gateway/view_preview.rs) 限制请求并查询匿名通道能力，[转换器](../crates/bifrost-admin/src/im_gateway/view_preview/feishu_card.rs)与 Rust 离屏绘图负责生成数据。Web 工具箱和预览 API 可以直接使用。当前没有自动解析模型消息、注册插件入口、上传文件、选择收件人或扣分。
+- **插件或 Runner 接入建议**。先让可信宿主按调用方现有权限代为请求 preview，插件只交付 ViewSpec，宿主展示返回结果。不要把管理凭据、地址、收件人、卡片脚本或业务参数交给生成端。无需加运行时。尚未注册自动触发的插件或工具。
+- **将来如需分发**。另行授权后，在宿主显式确认收件人并针对实际账号重新协商能力、执行脱敏和大小检查。可复用 [messages.rs](../crates/bifrost-admin/src/handlers/im_gateway/messages.rs) 的 SendPartRequest、NativeCard 与上传后的 Image 以及 [ImProvider](../crates/bifrost-admin/src/im_gateway/provider.rs) 发送路径，保留幂等标识和文字降级。真实审批还需宿主绑定身份、对象和有效期，验签、去重并持久化决策。当前的演示卡片不能直接用于审批，也没有连接这些路径。
 
 ## 可选 OpenUI 转换
 
@@ -48,4 +85,4 @@ node convert.mjs < review.openui
 
 ## 验证
 
-首轮检查校验、权限和绘图预算，运行 `cargo test -p bifrost-admin --lib view_preview`、独立转换测试和[四个真实场景](../human_tests/ui-preview.md)。复查改序、空表、长标签、窄屏、明暗主题和降级，移走转换工具的 node_modules 后在 web 目录执行 `pnpm run build`、`pnpm exec vitest run src/pages/ViewPreview src/pages/Toolbox` 并重跑 HTTP 和 UI 验证。Rust 按 rust-project-validate 执行格式、Clippy 和工作区测试。入口与约束同步到 README 和真实场景索引。
+首轮检查校验、权限和绘图预算，运行 `cargo test -p bifrost-admin --lib view_preview`、独立转换测试和[六个真实场景](../human_tests/ui-preview.md)。复查改序、空表、长标签、窄屏、明暗主题和降级，移走转换工具的 node_modules 后在 web 目录执行 `pnpm run build`、`pnpm exec vitest run src/pages/ViewPreview src/pages/Toolbox` 并重跑 HTTP 和 UI 验证。Rust 按 rust-project-validate 执行格式、Clippy 和工作区测试。入口与约束同步到 README 和真实场景索引。

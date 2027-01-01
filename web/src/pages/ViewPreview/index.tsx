@@ -17,9 +17,9 @@ import {
   DownloadOutlined,
   ReloadOutlined,
 } from "@ant-design/icons";
-import ReactECharts from "echarts-for-react";
+import { Block, type Component, useAccent } from "./Block";
+import { FeishuCard, type Card, reviewCard } from "./FeishuCard";
 import { getApiErrorPayload, post } from "../../api/client";
-import { useThemeStore } from "../../stores/useThemeStore";
 import { useI18n } from "../../i18n";
 import { createDemo, type Role, type Result } from "./demo";
 import month from "./fixtures/month.json";
@@ -27,14 +27,6 @@ import review from "./fixtures/review.json";
 import energy from "./fixtures/energy.json";
 import styles from "./index.module.css";
 
-type Component =
-  | { type: "Metrics"; items: { label: string; value: string }[] }
-  | { type: "Chart"; title: string; labels: string[]; values: number[] }
-  | { type: "Table"; columns: string[]; rows: string[][] };
-type Card = {
-  header: { title: { content: string } };
-  body: { elements: { tag: "div" | "button"; text: { content: string } }[] };
-};
 type Output = {
   web: {
     summary: { title: string; body: string };
@@ -43,6 +35,7 @@ type Output = {
   };
   ticks: string[] | null;
   feishu: Card | null;
+  feishu_warnings: string[];
   images: string[];
   text: string;
 };
@@ -50,144 +43,6 @@ const samples = { month, review, energy };
 type Scene = keyof typeof samples;
 type Channel = "web" | "feishu" | "weixin" | "text";
 const format = (data: unknown) => JSON.stringify(data, null, 2);
-
-function useAccent() {
-  const { token } = theme.useToken();
-  const dark = useThemeStore((state) => state.resolvedTheme === "dark");
-  return dark ? token.colorPrimaryTextHover : token.colorPrimaryTextActive;
-}
-
-function Block({ part, ticks }: { part: Component; ticks: string[] | null }) {
-  const { token } = theme.useToken();
-  const color = useAccent();
-  if (part.type === "Metrics")
-    return (
-      <div className={styles.metrics}>
-        {part.items.map((item, i) => (
-          <div key={i}>
-            {item.label}
-            <strong>{item.value}</strong>
-          </div>
-        ))}
-      </div>
-    );
-  if (part.type === "Table")
-    return (
-      <div className={styles.scroll}>
-        <table>
-          <thead>
-            <tr>
-              {part.columns.map((col, i) => (
-                <th key={i}>{col}</th>
-              ))}
-            </tr>
-          </thead>
-          <tbody>
-            {part.rows.length === 0 ? (
-              <tr>
-                <td colSpan={part.columns.length}>暂无记录</td>
-              </tr>
-            ) : (
-              part.rows.map((row, i) => (
-                <tr key={i}>
-                  {row.map((cell, j) => (
-                    <td key={j}>{cell}</td>
-                  ))}
-                </tr>
-              ))
-            )}
-          </tbody>
-        </table>
-      </div>
-    );
-  const signed = part.values.some((n) => n < 0);
-  // Only reserve horizontal scrolling for labels that really need it.
-  const width = (label: string) =>
-    Array.from(label).reduce(
-      (sum, ch) => sum + (/^[ -~]$/.test(ch) ? 8 : 12),
-      0,
-    );
-  const visible = ticks?.filter(Boolean) ?? part.labels;
-  const slot =
-    Math.max(
-      ...visible.flatMap((t) => t.split("\n").map(width)),
-      ...part.values.map((v) => width(String(v))),
-    ) + 6;
-  return (
-    <section>
-      <b>{part.title}</b>
-      <div className={styles.scroll}>
-        <ReactECharts
-          notMerge
-          style={{
-            height: 208,
-            minWidth: 72 + (visible.length - 1) * slot,
-          }}
-          option={{
-            animation: false,
-            aria: { enabled: true },
-            tooltip: { trigger: "axis", renderMode: "richText", confine: true },
-            grid: { left: 36, right: 36, top: 32, bottom: signed ? 62 : 50 },
-            xAxis: {
-              type: "category",
-              data: part.labels,
-              boundaryGap: false,
-              axisLine: { show: false },
-              axisTick: { show: false },
-              axisLabel: {
-                interval: 0,
-                lineHeight: 16,
-                margin: signed ? 26 : 16,
-                color: token.colorTextSecondary,
-                formatter: (_: string, i: number) =>
-                  ticks?.[i] ?? part.labels[i],
-              },
-            },
-            yAxis: {
-              type: "value",
-              splitNumber: 3,
-              axisLabel: { show: false },
-              splitLine: { lineStyle: { color: token.colorBorderSecondary } },
-            },
-            series: [
-              {
-                type: "line",
-                symbol: "circle",
-                symbolSize: 8,
-                color,
-                areaStyle: signed ? undefined : { opacity: 0.08 },
-                markLine: signed
-                  ? {
-                      silent: true,
-                      symbol: "none",
-                      lineStyle: {
-                        color: token.colorTextSecondary,
-                        type: "solid",
-                      },
-                      label: {
-                        formatter: "0",
-                        position: "start",
-                        color: token.colorText,
-                      },
-                      data: [{ yAxis: 0 }],
-                    }
-                  : undefined,
-                data: part.values.map((value, i) => ({
-                  value,
-                  label: {
-                    show: !!ticks?.[i],
-                    position: value < 0 ? "bottom" : "top",
-                    color: token.colorText,
-                  },
-                })),
-              },
-            ],
-          }}
-        />
-      </div>
-    </section>
-  );
-}
 
 function Copy({ value }: { value: string }) {
   return (
@@ -200,13 +55,17 @@ function Copy({ value }: { value: string }) {
 function ChannelOutput({
   output,
   channel,
+  state,
 }: {
   output: Output;
   channel: Channel;
+  state?: Result;
 }) {
   const { locale } = useI18n();
   const zh = locale === "zh-CN";
-  const { web, images, feishu, text, ticks } = output;
+  const { web, images, text, ticks } = output;
+  const feishu =
+    channel === "feishu" && output.feishu && reviewCard(output.feishu, state);
   if (channel === "web")
     return (
       <>
@@ -223,18 +82,10 @@ function ChannelOutput({
   if (channel === "feishu" && feishu)
     return (
       <>
-        <div className={styles.card}>
-          <h3>{feishu.header.title.content}</h3>
-          {feishu.body.elements.map(({ tag, text }, i) =>
-            tag === "button" ? (
-              <Button disabled key={i}>
-                {text.content}
-              </Button>
-            ) : (
-              <div key={i}>{text.content}</div>
-            ),
-          )}
-        </div>
+        {output.feishu_warnings?.map((note) => (
+          <Alert type="warning" key={note} title={note} showIcon />
+        ))}
+        <FeishuCard card={feishu} />
         <details>
           <summary>{zh ? "查看卡片 JSON" : "Card JSON"}</summary>
           <Copy value={format(feishu)} />
@@ -513,7 +364,11 @@ export default function ViewPreview() {
                     : "Card 2.0 simulation · No callbacks"}
                 </span>
               )}
-              <ChannelOutput output={output} channel={channel} />
+              <ChannelOutput
+                output={output}
+                channel={channel}
+                state={demo?.decision ?? result}
+              />
               {demo && output.web.choices.length > 0 && (
                 <div className={styles.actions}>
                   <div className={styles.bar}>

@@ -145,10 +145,55 @@
   background: var(--wash);
   color: var(--accent);
 }
-.card div,
-.card button {
-  margin: 12px 14px 0;
+.cardBody {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  padding: 12px 12px 0;
 }
+.columns {
+  display: flex;
+  gap: 8px;
+  font-variant-numeric: tabular-nums;
+}
+.columns > div {
+  display: grid;
+  align-content: start;
+  gap: 4px;
+  min-width: 0;
+}
+.columns button {
+  min-width: 0;
+  padding: 3px;
+}
+.frozen td:first-child,
+.frozen th:first-child {
+  position: sticky;
+  left: 0;
+  background: var(--surface);
+}
+.card .scroll th {
+  background: var(--well);
+  white-space: nowrap;
+}
+.card .scroll th:first-child {
+  background: var(--surface);
+  box-shadow: inset 0 0 0 80px var(--well);
+}
+.card .scroll td {
+  white-space: nowrap;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.card .scroll td:focus,
+.card .scroll td:hover {
+  white-space: normal;
+}
+.cardBody :global(.ant-pagination) {
+  margin-top: 8px;
+}
+
 .preview summary {
   cursor: pointer;
   color: var(--accent);

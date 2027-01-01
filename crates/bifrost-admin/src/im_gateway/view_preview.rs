@@ -1,4 +1,6 @@
 //! Versioned data-only views. Neither a sender nor a tool executor.
+mod feishu_card;
+
 use super::{weixin::table::render_report, ImChannelCapabilities, ImSendSupportLevel};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
@@ -108,7 +110,9 @@ fn valid(text: &str, max: usize) -> bool {
         && !text.chars().any(|c| {
             c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
         })
-        && !text.contains("://")
+        && !text.contains("//")
+        && !text.contains("${")
+        && !text.contains("{{")
         && !text.to_ascii_lowercase().contains("javascript:")
         && !text.contains(['<', '>'])
 }
@@ -264,22 +268,6 @@ fn native_limit(caps: &ImChannelCapabilities, kind: &str, limit: u64) -> Option<
         .then(|| part.max_bytes.unwrap_or(limit).min(limit) as usize)
 }
 
-fn card(report: &Report, lines: &[String], limit: usize) -> Option<Value> {
-    let mut elements = vec![];
-    for line in lines {
-        elements.push(json!({"tag":"div","text":{"tag":"plain_text","content":line}}));
-    }
-    for choice in &report.choices {
-        elements.push(json!({"tag":"button","disabled":true,"text":{"tag":"plain_text","content":choice.label}}));
-    }
-    let card = json!({
-        "schema":"2.0",
-        "header":{"template":"turquoise","title":{"tag":"plain_text","content":format!("演示 · {}", report.summary.title)}},
-        "body":{"elements":elements}
-    });
-    (serde_json::to_vec(&card).ok()?.len() <= limit).then_some(card)
-}
-
 pub(crate) fn preview(
     spec: ViewSpec,
     feishu: &ImChannelCapabilities,
@@ -289,8 +277,9 @@ pub(crate) fn preview(
     let report = spec.resolve()?;
     let lines = report.lines();
     let text = format!("演示 · {}\n{}", report.summary.title, lines.join("\n\n"));
-    let feishu = native_limit(feishu, "native_card", 24 * 1024)
-        .and_then(|limit| card(&report, &lines, limit));
+    let (feishu, warnings) = native_limit(feishu, "native_card", 24 * 1024)
+        .map(|limit| feishu_card::build(&report, &lines, limit))
+        .unwrap_or_default();
     let images = native_limit(weixin, "image", 10 * 1024 * 1024)
         .filter(|_| pages > 0)
         .and_then(|limit| render_report(&report, pages.min(3), limit))
@@ -302,7 +291,9 @@ pub(crate) fn preview(
         Component::Chart(c) => Some(c.ticks()),
         _ => None,
     });
-    Ok(json!({"ticks":ticks,"web":report,"text":text,"feishu":feishu,"images":images}))
+    Ok(
+        json!({"ticks":ticks,"web":report,"text":text,"feishu":feishu,"feishu_warnings":warnings,"images":images}),
+    )
 }
 
 #[cfg(test)]
@@ -334,6 +325,9 @@ mod tests {
             "<script>",
             "\u{202e}",
             "javascript:alert(1)",
+            "![x](//outside)",
+            "{{target}}",
+            "${name}",
             &"x".repeat(241),
         ] {
             let v:ViewSpec=serde_json::from_value(json!({"version":1,"view":{"type":"Report","summary":{"title":"ok","body":body},"components":[]}})).unwrap();
@@ -425,5 +419,76 @@ mod tests {
         .ticks();
         assert_eq!(labels[0], "这是很长\n的横坐…");
         assert_eq!(labels.iter().filter(|t| !t.is_empty()).count(), 3);
+    }
+
+    #[test]
+    fn view_preview_cards_are_typed_ordered_and_non_executable() {
+        let full = caps(24 * 1024);
+        let literal = "**[a](x)**";
+        let metrics = json!({"type":"Metrics","items":[{"label":literal,"value":"+78"}]});
+        let chart =
+            json!({"type":"Chart","title":"净电量","labels":["清晨","午后"],"values":[-4,8]});
+        let table = json!({"type":"Table","columns":["__proto__","净电量"],"rows":vec![vec![literal,"−001"];12]});
+        let value = preview(spec(json!([table, chart, metrics])), &full, &full, 0).unwrap();
+        let card = &value["feishu"];
+        assert!(!super::super::feishu::feishu_card_exceeds_limit(card));
+        let elements = &card["body"]["elements"];
+        assert_eq!(elements[1]["tag"], "table");
+        assert_eq!(elements[1]["columns"][0]["name"], "c0");
+        assert_eq!(elements[1]["columns"][1]["horizontal_align"], "right");
+        assert_eq!(elements[1]["rows"][11]["c1"], "−001");
+        assert_eq!(elements[1]["page_size"], 5);
+        assert_eq!(elements[2]["chart_spec"]["markLine"]["y"], 0);
+        assert_eq!(elements[2]["chart_spec"]["data"]["values"][0]["amount"], -4);
+        let label = &elements[3]["columns"][0]["elements"][0]["text"];
+        assert_eq!(label["tag"], "plain_text");
+        assert_eq!(label["content"], literal);
+        assert!(!card.to_string().contains("behaviors"));
+        let mut offline = full.clone();
+        offline.send.parts.clear();
+        assert!(preview(spec(json!([])), &offline, &full, 0).unwrap()["feishu"].is_null());
+    }
+
+    #[test]
+    fn view_preview_card_degrades_only_the_affected_component() {
+        let full = caps(24 * 1024);
+        let table = json!({"type":"Table","columns":["x"],"rows":vec![vec!["行".repeat(240)];60]});
+        let chart = json!({"type":"Chart","title":"电","labels":["A","B"],"values":[0,1]});
+        let parts = json!([table, chart]);
+        for limit in [24 * 1024, 3200, 900] {
+            let value = preview(spec(parts.clone()), &caps(limit), &full, 0).unwrap();
+            assert_eq!(value["feishu_warnings"].as_array().unwrap().len(), 1);
+            let card = &value["feishu"];
+            assert!(card.to_string().len() <= limit as usize);
+            let elements = card["body"]["elements"].as_array().unwrap();
+            assert_eq!(elements.last().unwrap()["tag"], "chart");
+            if limit == 900 {
+                assert_eq!(elements[1]["tag"], "div")
+            } else {
+                assert!(elements[1]["rows"].as_array().unwrap().len() <= 10);
+            }
+            assert_eq!(
+                value["web"]["components"][0]["rows"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                60
+            );
+        }
+        let mut repeated = chart.clone();
+        repeated["labels"] = json!(["午后", "午后"]);
+        let out = preview(
+            spec(json!([repeated,{"type":"Table","columns":["x"],"rows":[]}])),
+            &full,
+            &full,
+            0,
+        )
+        .unwrap();
+        assert_eq!(out["feishu"]["body"]["elements"][1]["tag"], "div");
+        assert!(out["feishu"]["body"]["elements"][2]["text"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("暂无记录"));
+        assert_eq!(out["feishu_warnings"].as_array().unwrap().len(), 1);
     }
 }

@@ -8,6 +8,9 @@ export function createDemo(now = Date.now()) {
   const deadline = now + 5 * 60_000;
   let decision: Decision | undefined;
   return {
+    get decision() {
+      return decision;
+    },
     decide(role: Role, action: string, time = Date.now()): Result {
       if (role !== "parent" || !["A12.approve", "A12.reject"].includes(action))
         return "forbidden";
