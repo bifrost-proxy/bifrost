@@ -2095,17 +2095,28 @@ async fn mailbox_policy_object_authorization_and_revocation() {
 
 #[tokio::test]
 async fn mailbox_policy_restart_alert_and_unknown_fence() {
+    use crate::handlers::im_gateway::tests::{EnvVarGuard, IM_GATEWAY_TEST_ENV_LOCK};
+    let _lock = IM_GATEWAY_TEST_ENV_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
+    let _allow = EnvVarGuard::set("BIFROST_E2E_ALLOW_FEISHU_LOOPBACK_BASE_URL", "1");
+    // An explicit rejection exercises all attempts without relying on OS connect timeouts.
+    let (endpoint, captured, channel) = super::super::http_tests::spawn_fake_feishu_server().await;
     let d = tempfile::tempdir().unwrap();
-    let session = "durable:ou_owner";
+    let session = "durable:ou_mailbox_reject";
     let s = Arc::new(ImGatewayService::new(d.path()));
-    let cfg = provider_with_ws(
+    let mut cfg = provider_with_ws(
         "durable",
         ImProviderType::Feishu,
-        Some("ou_owner"),
+        Some("ou_mailbox_reject"),
         d.path(),
     );
-    s.provider_store.add(cfg.clone()).unwrap();
-    let task = sample_worker_task("wt_durable", "durable", session, d.path());
+    cfg.base_url = Some(endpoint.clone());
+    cfg.secret_ref = Some("synthetic".into());
+    s.provider_store.add(cfg).unwrap();
+    let mut task = sample_worker_task("wt_durable", "durable", session, d.path());
+    task.im_receive_id = Some("ou_mailbox_reject".into());
     s.manager_store.create_task(&task).unwrap();
     let (addr, server) = spawn_test_server(s.clone()).await;
     let url = "/_bifrost/api/im-gateway/manager/mailbox/send";
@@ -2180,27 +2191,41 @@ async fn mailbox_policy_restart_alert_and_unknown_fence() {
             matches!(store.read_mailbox_message(state,None,false,now_ms()),Ok(crate::im_gateway::MailboxReadOutcome::Found(m)) if m.status==MailboxStatus::Read)
         );
     }
+    assert_eq!(
+        service
+            .provider_store
+            .get("durable")
+            .unwrap()
+            .base_url
+            .as_deref(),
+        Some(endpoint.as_str())
+    );
     new("wake");
     service.start_scheduler();
     super::super::mail_replay::wake(&service);
-    for _ in 0..100 {
-        if matches!(
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !matches!(
             store.mail_state("wake").as_deref(),
-            Some("unknown" | "failed")
+            Some("unknown" | "failed" | "delivered")
         ) {
-            break;
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(
-        matches!(
-            store.mail_state("wake").as_deref(),
-            Some("unknown" | "failed")
-        ),
-        "{:?}",
-        store.mail_state("wake")
-    );
+    })
+    .await
+    .expect("scheduler should finish the synthetic delivery attempts");
+    assert_eq!(store.mail_state("wake").as_deref(), Some("unknown"));
+    channel.abort();
+    let attempts: Vec<_> = captured
+        .lock()
+        .iter()
+        .filter(|(path, _)| path.ends_with("/im/v1/messages"))
+        .map(|(_, body)| body["uuid"].clone())
+        .collect();
+    assert_eq!(attempts.len(), 3);
+    assert!(attempts[0].as_str().is_some_and(|id| !id.is_empty()));
+    assert!(attempts.iter().all(|id| id == &attempts[0]));
     let logs = service.message_log_store.list_by_provider("durable");
+    assert!(!logs.is_empty());
     assert!(!serde_json::to_string(&logs)
         .unwrap()
         .contains("private-secret"));
@@ -2235,13 +2260,15 @@ async fn mailbox_policy_migrate_243_crash_and_two_restarts() {
         .execute_batch(include_str!("mailbox_v243.sql"))
         .unwrap();
     let now = now_ms();
+    // v0.0.243 stored a canonical workspace key (including Windows case and separator normalization).
+    let workspace = crate::im_gateway::peer_registry::normalize_workspace_dir(d.path());
     for (id, author, state) in [
         ("old", "wt_proven", "unread"),
         ("unowned", "wt_unknown", "unread"),
         ("handled", "wt_proven", "acked"),
     ] {
         legacy.execute("INSERT INTO im_manager_mailbox(mail_id,workspace_dir,provider_id,to_session_key,from_kind,from_id,kind,body,delivery_mode,hop_count,status,created_at,expires_at) VALUES(?1,?2,'wx-migrate',?3,'worker',?4,'alert','historical','notify',0,?5,?6,?7)",
- params![id,d.path().display().to_string(),session,author,state,now,now+600000]).unwrap();
+ params![id,workspace,session,author,state,now,now+600000]).unwrap();
     }
     let snapshot = d.path().join("backup.db");
     legacy

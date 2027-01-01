@@ -98,9 +98,13 @@ pub(super) async fn spawn_fake_feishu_server() -> (
                             .unwrap_or_default();
                         let payload: Value =
                             serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+                        let reject_mail = path.ends_with("/im/v1/messages")
+                            && payload["receive_id"] == "ou_mailbox_reject";
                         captured.lock().push((path.clone(), payload));
 
-                        let body = if path.ends_with("/auth/v3/tenant_access_token/internal") {
+                        let body = if reject_mail {
+                            json!({"code":230001,"msg":"synthetic mailbox rejection"})
+                        } else if path.ends_with("/auth/v3/tenant_access_token/internal") {
                             json!({"code": 0, "tenant_access_token": "tok_test", "expire": 7200})
                         } else if path.ends_with("/im/v1/files") {
                             json!({"code":0,"data":{"file_key":"fake-upload"}})
