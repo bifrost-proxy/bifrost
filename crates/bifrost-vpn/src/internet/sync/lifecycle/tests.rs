@@ -72,9 +72,20 @@ async fn profile_sync_real_wireguard_trial_and_recovery() {
     };
     let rt = config.prepare(p, None).await.unwrap();
     let opts = options();
+    // Keep the full gateway and client futures off the same test thread's
+    // stack. The fixture drives both peers together, unlike a deployed client.
+    let gateway = Box::pin(gateway_with_sync(sock, &visible, false, lookup));
+    let client = Box::pin(st.run(
+        config,
+        rt,
+        dir,
+        &opts,
+        std::slice::from_ref(&dev),
+        "fixture",
+    ));
     tokio::select! {
-        _=gateway_with_sync(sock,&visible,false,lookup)=>panic!(),
-        r=st.run(config,rt,dir,&opts,std::slice::from_ref(&dev),"fixture")=>panic!("{r:?}"),
+        _=gateway=>panic!(),
+        r=client=>panic!("{r:?}"),
         _=sleep(Duration::from_secs(15))=>panic!("no receipt"),
         _=async{
             loop{
