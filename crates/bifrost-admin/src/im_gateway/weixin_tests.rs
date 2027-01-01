@@ -3727,4 +3727,4 @@ async fn delivery_policy_revises_only_unconfirmed_worker_fragments() {
 }
 
 #[path = "weixin/table_tests.rs"]
-mod table_tests;
+pub(crate) mod table_tests;

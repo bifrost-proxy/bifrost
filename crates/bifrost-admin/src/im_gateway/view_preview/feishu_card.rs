@@ -83,6 +83,7 @@ pub(super) fn build(
     report: &Report,
     lines: &[String],
     limit: usize,
+    demo: bool,
 ) -> (Option<Value>, Vec<String>) {
     let mut warnings = vec![];
     let mut body = vec![text(&report.summary.body)];
@@ -124,10 +125,15 @@ pub(super) fn build(
             ]
         })));
     }
+    let title = if demo {
+        format!("演示 · {}", report.summary.title)
+    } else {
+        report.summary.title.clone()
+    };
     let assemble = |elements: &[Value]| {
         json!({
             "schema":"2.0","config":{"update_multi":true},
-            "header":{"template":"blue","title":{"tag":"plain_text","content":format!("演示 · {}",report.summary.title)}},
+            "header":{"template":"blue","title":{"tag":"plain_text","content":title}},
             "body":{"elements":elements}
         })
     };

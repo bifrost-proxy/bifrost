@@ -12,13 +12,15 @@ const REPORT: &str = "| 门店 | 营业额（元） | 订单量 | 环比 | 当�
 const LUNCH: &str = "| 午餐示例 | 菜品 | 数量 | 单价 | 小计 | 点餐备注 |\n|:---|:---|---:|---:|---:|:---|\n| 招牌 | 片皮鸭 | 1 | 138 | 138 | 片皮配薄饼 |\n| 海鲜 | 黄花鱼 | 1 | 98 | 98 | 先确认按份还是按重量计价 |\n| 热菜 | 黑豆腐 | 1 | 48 | 48 | 少油 |\n| 蔬菜 | 时蔬 | 1 | 38 | 38 | 清炒 |\n| 主食 | 米饭茶位 | 5 | 8.2 | 41 | 按人数 |\n| 合计 | | | | 363 | 约363元 |";
 
 #[derive(Default)]
-struct Capture {
-    messages: Vec<Value>,
+pub(crate) struct Capture {
+    pub(crate) messages: Vec<Value>,
     uploads: usize,
     ciphertext: Vec<Vec<u8>>,
 }
 
-async fn table_mock(mode: &'static str) -> (ImProviderConfig, Arc<parking_lot::Mutex<Capture>>) {
+pub(crate) async fn table_mock(
+    mode: &'static str,
+) -> (ImProviderConfig, Arc<parking_lot::Mutex<Capture>>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut cfg = test_provider();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -96,14 +98,14 @@ async fn table_mock(mode: &'static str) -> (ImProviderConfig, Arc<parking_lot::M
     (cfg, capture)
 }
 
-fn ready(temp: &tempfile::TempDir, cfg: &ImProviderConfig) -> WeixinProvider {
+pub(crate) fn ready(temp: &tempfile::TempDir, cfg: &ImProviderConfig) -> WeixinProvider {
     let wx = WeixinProvider::new_with_data_dir(temp.path());
     wx.store_context_for_test(cfg, &test_target().receive_id, "table-context")
         .unwrap();
     wx
 }
 
-fn kinds(c: &Capture) -> Vec<u64> {
+pub(crate) fn kinds(c: &Capture) -> Vec<u64> {
     c.messages
         .iter()
         .map(|m| m["item_list"][0]["type"].as_u64().unwrap())
@@ -382,4 +384,19 @@ async fn weixin_table_column_groups_only_replay_unconfirmed_cells() {
             assert!(png.len() <= MAX_OUTBOUND_IMAGE_BYTES);
         }
     }
+}
+
+pub(crate) fn last_reply_only(wx: &WeixinProvider, config: &ImProviderConfig) {
+    wx.window(config, &test_target().receive_id, true, |s| {
+        s.used = WeixinProvider::budget().limit - 1;
+        Ok(())
+    })
+    .unwrap();
+}
+
+pub(crate) fn decode_view(c: &Capture) -> Vec<u8> {
+    let key = c.messages[0]["item_list"][0]["image_item"]["aeskey"]
+        .as_str()
+        .unwrap();
+    WeixinProvider::decrypt_aes_128_ecb(&c.ciphertext[0], key, "report").unwrap()
 }

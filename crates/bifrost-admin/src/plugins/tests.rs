@@ -280,5 +280,6 @@ mod worker;
 mod approval;
 mod delegation;
 mod family;
+pub(crate) use family::selected_report;
 mod identity;
 mod policy;

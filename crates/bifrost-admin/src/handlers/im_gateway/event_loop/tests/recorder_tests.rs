@@ -283,6 +283,7 @@ async fn exercise_external_runner_terminal_notification(
             manager_context: None,
         },
         ExternalRunnerProgressFinish {
+            plugin: None,
             explicit_followups: false,
             session_key: "terminal-notification-session",
             final_text,
@@ -685,6 +686,7 @@ async fn progress_and_terminal_cards_are_both_persisted_as_derivation_anchors() 
             manager_context: None,
         },
         ExternalRunnerProgressFinish {
+            plugin: None,
             explicit_followups: false,
             session_key: "anchor-session",
             final_text: "done",
@@ -1655,4 +1657,117 @@ async fn thread_anchor_request_planning_covers_active_wait_fallback_and_missing_
     .await;
     assert_eq!(missing.operation, "chat");
     assert_eq!(missing.message, "database error fallback");
+}
+
+async fn selected_report_reply(
+    provider: &ImProviderConfig,
+    client: &ImProviderClient,
+    user: &str,
+    group: bool,
+    logs: &Arc<ImMessageLogStore>,
+) -> AgentReplyReceipt {
+    let (_dir, lease, mut marker) = crate::plugins::selected_report(&provider.id, user);
+    let mut lease = Some(lease);
+    let mut extra = vec!["another".into()];
+    assert!(plugin_reply::Selected::take(&mut lease, &mut marker, &mut extra).is_none());
+    let mut replies = vec![marker.clone()];
+    let selected = plugin_reply::Selected::take(&mut lease, &mut marker, &mut replies).unwrap();
+    assert!(lease.is_none() && replies.is_empty() && !marker.contains("bifrost-view"));
+    let mut event = group_test_event(&provider.id, "trigger", "我的积分报表", false, 1);
+    event.provider_type = provider.provider_type;
+    event.source.user_id = Some(user.into());
+    if !group {
+        event.source.chat_type = Some("p2p".into());
+        event.source.chat_id = Some(
+            if provider.provider_type == ImProviderType::Feishu {
+                "oc_private"
+            } else {
+                user
+            }
+            .into(),
+        );
+    }
+    plugin_reply::send(selected, client, provider, &event, "turn", logs).await
+}
+
+#[tokio::test]
+async fn plugin_reply_feishu_sends_native_tree_only_to_bound_private_peer() {
+    let server = crate::im_gateway::progress_card::tests::spawn_mock_feishu_progress_server().await;
+    let temp = tempfile::tempdir().unwrap();
+    let logs = Arc::new(ImMessageLogStore::new(temp.path()));
+    let cfg = crate::im_gateway::progress_card::tests::mock_feishu_provider(&server.base_url);
+    let client =
+        ImProviderClient::Feishu(Arc::new(crate::im_gateway::feishu::FeishuProvider::new()));
+    assert!(
+        selected_report_reply(&cfg, &client, "ou_sender", true, &logs)
+            .await
+            .message_id
+            .is_none()
+    );
+    let receipt = selected_report_reply(&cfg, &client, "ou_sender", false, &logs).await;
+    let sent = server.message_payloads.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["receive_id"], "oc_private");
+    assert_eq!(sent[0]["msg_type"], "interactive");
+    let card: serde_json::Value =
+        serde_json::from_str(sent[0]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(card["schema"], "2.0");
+    assert_eq!(card["header"]["title"]["content"], "我的积分账本");
+    if let Some(path) = std::env::var_os("BIFROST_TEST_PLUGIN_CARD") {
+        std::fs::write(path, serde_json::to_vec_pretty(&card).unwrap()).unwrap();
+    }
+    let body = &card["body"]["elements"];
+    assert_eq!(body[1]["tag"], "column_set");
+    assert_eq!(body[2]["tag"], "chart");
+    assert_eq!(body[3]["tag"], "table");
+    assert!(body.to_string().contains("Reading") && body.to_string().contains("14"));
+    assert!(receipt.message_id.is_some());
+    assert_eq!(logs.list()[0].message_id, receipt.message_id);
+    assert!(logs.list()[0].content.is_none());
+}
+
+#[tokio::test]
+async fn plugin_reply_weixin_uses_native_image_or_text_and_respects_budget() {
+    use crate::im_gateway::weixin::weixin_tests::table_tests::*;
+    for mode in ["ok", "budget", "upload", "reject", "limit"] {
+        let temp = tempfile::tempdir().unwrap();
+        let logs = Arc::new(ImMessageLogStore::new(temp.path()));
+        let (cfg, capture) = table_mock(mode).await;
+        let wx = ready(&temp, &cfg);
+        if mode == "budget" {
+            last_reply_only(&wx, &cfg);
+        }
+        let client = ImProviderClient::Weixin(Arc::new(wx));
+        let receipt = selected_report_reply(&cfg, &client, "user@im.wechat", false, &logs).await;
+        let c = capture.lock();
+        let kinds = kinds(&c);
+        let sample = std::env::var_os("BIFROST_TEST_PLUGIN_PNG");
+        if mode == "ok" && (kinds == [2] || sample.is_some()) {
+            assert_eq!(kinds, [2]);
+            let png = decode_view(&c);
+            assert!(image::load_from_memory(&png).unwrap().width() >= 1080);
+            if let Some(path) = sample {
+                std::fs::write(path, png).unwrap();
+            }
+        } else if mode == "limit" && kinds == [2] {
+            assert!(receipt.message_id.is_none());
+            assert_eq!(logs.list()[0].status, MessageStatus::Failed);
+            continue;
+        } else {
+            assert!(kinds == [1] || (mode == "reject" && kinds == [2, 1]));
+            let text = c.messages.last().unwrap()["item_list"][0]["text_item"]["text"]
+                .as_str()
+                .unwrap();
+            assert!(
+                text.contains("14") && text.contains("Reading"),
+                "{mode}: {text}"
+            );
+        }
+        assert!(receipt.message_id.is_some());
+        assert_eq!(logs.list()[0].message_id, receipt.message_id);
+        assert!(c
+            .messages
+            .iter()
+            .all(|m| m["to_user_id"] == "user@im.wechat"));
+    }
 }

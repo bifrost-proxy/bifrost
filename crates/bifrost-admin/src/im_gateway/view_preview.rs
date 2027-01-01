@@ -1,6 +1,7 @@
 //! Versioned data-only views. Neither a sender nor a tool executor.
 mod feishu_card;
 pub(super) mod tree;
+pub(crate) use tree::{plugin_view, PluginView};
 
 use super::{weixin::table::render_report, ImChannelCapabilities, ImSendSupportLevel};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -307,7 +308,7 @@ pub(crate) fn preview_batch(
     let lines = report.lines();
     let text = format!("演示 · {}\n{}", report.summary.title, lines.join("\n\n"));
     let (feishu, warnings) = native_limit(feishu, "native_card", 24 * 1024)
-        .map(|limit| feishu_card::build(&report, &lines, limit))
+        .map(|limit| feishu_card::build(&report, &lines, limit, true))
         .unwrap_or_default();
     let images = native_limit(weixin, "image", 10 * 1024 * 1024)
         .filter(|_| pages > 0)

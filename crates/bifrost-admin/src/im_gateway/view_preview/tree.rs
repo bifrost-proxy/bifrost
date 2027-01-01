@@ -269,6 +269,7 @@ impl Plot {
 }
 #[derive(Default)]
 struct SummaryPlan {
+    continuous: bool,
     count: usize,
     display: bool,
     lines: Vec<String>,
@@ -401,7 +402,7 @@ impl SummaryPlan {
                         r.len() == grid.columns.len() && r.iter().all(|v| optional(v, 256))
                     }) =>
             {
-                if grid.rows.len() > 5 {
+                if grid.rows.len() > 5 && !self.continuous {
                     self.prompts.push(format!(
                         "共 {} 行。想看哪几行？可以直接回复范围，例如前五行。",
                         grid.rows.len()
@@ -432,10 +433,16 @@ pub(super) fn normalize(value: &Value) -> Check<Value> {
 
 impl Tree {
     fn plan(&self) -> Check<SummaryPlan> {
+        self.plan_for(false)
+    }
+    fn plan_for(&self, continuous: bool) -> Check<SummaryPlan> {
         if !valid(&self.title, 40) || self.children.is_empty() {
             return Err("Invalid tree");
         }
-        let mut plan = SummaryPlan::default();
+        let mut plan = SummaryPlan {
+            continuous,
+            ..Default::default()
+        };
         for node in &self.children {
             plan.add(node, 1, "")?
         }
@@ -444,7 +451,7 @@ impl Tree {
         }
         Ok(plan)
     }
-    fn card(&self, limit: usize) -> Option<(Option<Value>, Vec<String>)> {
+    fn card(&self, limit: usize, demo: bool) -> Option<(Option<Value>, Vec<String>)> {
         let mut components = vec![];
         let mut body = None;
         let children = match self.children.as_slice() {
@@ -508,7 +515,7 @@ impl Tree {
             components,
             choices: vec![],
         };
-        Some(feishu_card::build(&report, &report.lines(), limit))
+        Some(feishu_card::build(&report, &report.lines(), limit, demo))
     }
     pub(super) fn preview(
         &self,
@@ -518,7 +525,7 @@ impl Tree {
         pages: usize,
     ) -> Check<Value> {
         let mut plan = self.plan()?;
-        let card = native_limit(feishu, "native_card", 24 * 1024).and_then(|n| self.card(n));
+        let card = native_limit(feishu, "native_card", 24 * 1024).and_then(|n| self.card(n, true));
         let (card, warnings) =
             card.unwrap_or_else(|| (None, vec!["该组合暂无完整飞书映射。".into()]));
         let result = if !plan.display {
@@ -580,6 +587,48 @@ impl Tree {
             json!({"web":{"summary":{"title":self.title,"body":""},"components":[],"choices":[],"tree":self},"text":text,"reply":reply,"display":plan.display,"image_status":image_status,"first_page":first,"total_pages":total,"next_page":next,"batch_limit":limit,"page_message":page_message,"images":images,"feishu":card,"feishu_warnings":warnings}),
         )
     }
+}
+
+/// Render the same normalized tree as the business application, without the
+/// preview envelope, base64 conversion, demo labels or simulated callbacks.
+pub(crate) enum PluginView {
+    Card(Value),
+    Report { text: String, png: Option<Vec<u8>> },
+}
+pub(crate) fn plugin_view(
+    value: Value,
+    caps: &ImChannelCapabilities,
+    allow_png: bool,
+) -> Option<PluginView> {
+    let tree: Tree = serde_json::from_value(value).ok()?;
+    let mut plan = tree.plan_for(true).ok()?;
+    if let Some((Some(card), warnings)) =
+        native_limit(caps, "native_card", 24 * 1024).and_then(|n| tree.card(n, false))
+    {
+        if warnings.is_empty() {
+            return Some(PluginView::Card(card));
+        }
+    }
+    let interactive = !plan.switches.is_empty() || !plan.prompts.is_empty();
+    let png = if allow_png && plan.display && !interactive {
+        native_limit(caps, "image", 10 * 1024 * 1024)
+            .and_then(|n| render_tree(&tree, 1, 1, n).ok())
+            .filter(|b| b.total == 1)
+            .and_then(|mut b| b.images.pop())
+    } else {
+        None
+    };
+    if interactive {
+        plan.prompts
+            .push("以上为只读内容。回复不会自动提交或执行操作。".into());
+    }
+    let text = std::iter::once(tree.title)
+        .chain(plan.lines)
+        .chain(plan.switches)
+        .chain(plan.prompts)
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some(PluginView::Report { text, png })
 }
 
 #[cfg(test)]
@@ -679,7 +728,7 @@ mod tests {
         assert!(v.plan().unwrap().display);
         assert!(render_tree(&v, 1, 0, 1000).unwrap_err() == "disabled");
         assert!(render_tree(&v, 1, 2, 1).unwrap_err() == "image_bytes");
-        assert!(v.card(24000).is_none());
+        assert!(v.card(24000, true).is_none());
     }
 
     fn run(nodes: Value, pages: usize) -> Value {
@@ -690,6 +739,26 @@ mod tests {
         .unwrap();
         preview(v, &caps, &caps, pages).unwrap()
     }
+    #[test]
+    fn plugin_reply_mixed_data_keeps_the_visible_question_as_text() {
+        let caps = super::super::tests::caps(10 * 1024 * 1024);
+        let tree = json!({"title":"Reading","children":[
+            {"type":"Group","layout":"tabs","children":[
+                {"type":"Text","style":"body","text":"ACTIVE"},
+                {"type":"Text","style":"body","text":"HIDDEN"}]},
+            {"type":"Question","kind":"options","label":"Which?","options":["A","B"],"current":["A"]}
+        ]});
+        let Some(PluginView::Report { text, png: None }) = plugin_view(tree, &caps, true) else {
+            panic!("expected plain text")
+        };
+        assert!(
+            text.contains("ACTIVE")
+                && !text.contains("HIDDEN")
+                && text.contains("A或B")
+                && text.contains("只读")
+        );
+    }
+
     #[test]
     fn view_preview_tree_same_input_controls_render_and_language() {
         let q = json!({"type":"Question","label":"Choose","kind":"options","options":["A","B"],"current":["A"]});

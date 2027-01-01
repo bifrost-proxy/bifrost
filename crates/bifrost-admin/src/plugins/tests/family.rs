@@ -144,3 +144,93 @@ fn family_tree_uses_the_visible_query_only() {
     drop(lease);
     assert!(call(dir, &token, query).is_err());
 }
+
+// Bind an independent browser identity and a private Manager identity to one
+// subject, then write on both sides before resolving the shared report.
+pub(crate) fn selected_report(provider: &str, user: &str) -> (TempDir, access::Lease, String) {
+    let lab = family();
+    let bind = |provider: &str, user: &str| {
+        let ticket=lab.ok(json!({"op":"space","command":"bind","space":"demo","subject":"alex","provider":provider,"member":user}));
+        lab.ok(json!({"op":"space","command":"confirm","challenge":ticket["challenge"]}))["token"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let web = bind("browser", "me");
+    bind(provider, user);
+    let dir = lab.dir.path();
+    let lease = access::manager_lease(dir, provider, user, "turn").unwrap();
+    let token = lease_token(&lease);
+    let detail = call(dir, &token, json!({"op":"describe","instance":"home"})).unwrap();
+    assert_eq!(detail["react"], "");
+    let report = json!({"op":"view","instance":"home","view":"report"});
+    let request = json!({"op":"view","instance":"home","view":"report","reply":true});
+    assert!(call(dir, &web, request.clone()).is_err());
+    let worker = access::worker_lease(dir, &token, provider, "turn", "task").unwrap();
+    assert!(call(dir, &lease_token(&worker), request.clone()).is_err());
+    for (key, who, other, points) in [("web", &web, &token, 7), ("im", &token, &web, 14)] {
+        let award = json!({"op":"run","instance":"home","action":"award","input":{"member":detail["member"],"units":7,"note":"Reading","private":"Private field"},"key":key});
+        assert_eq!(
+            call(dir, who, award.clone()).unwrap(),
+            call(dir, other, award).unwrap()
+        );
+        let value = call(dir, other, report.clone()).unwrap();
+        assert_eq!(
+            value["output"]["tree"]["children"][1]["items"][0]["value"],
+            points.to_string()
+        );
+        assert!(!value.to_string().contains("Private field"));
+    }
+    let selected = call(dir, &token, request).unwrap();
+    assert_eq!(selected.as_object().unwrap().len(), 1);
+    (
+        lab.dir,
+        lease,
+        selected["reply_ref"].as_str().unwrap().to_owned(),
+    )
+}
+
+#[test]
+fn plugin_reply_binding_and_stale_results_fail_closed() {
+    for mode in [
+        "provider", "actor", "session", "forged", "expired", "revoked", "during", "ok",
+    ] {
+        let (dir, lease, reference) = selected_report("mock", "someone");
+        let token = lease_token(&lease);
+        let disable = || {
+            let db = open(dir.path()).unwrap();
+            db.execute("UPDATE definitions SET enabled=0 WHERE plugin='family'", [])
+                .unwrap();
+        };
+        if mode == "revoked" {
+            disable();
+        }
+        if mode == "expired" {
+            open(dir.path())
+                .unwrap()
+                .execute(
+                    "UPDATE credentials SET expires=0 WHERE hash=?",
+                    [access::hash(&token)],
+                )
+                .unwrap();
+        }
+        let tree = lease.render_reply(
+            if mode == "provider" { "other" } else { "mock" },
+            if mode == "actor" { "bad" } else { "someone" },
+            if mode == "session" { "old" } else { "turn" },
+            if mode == "forged" {
+                "forged"
+            } else {
+                &reference
+            },
+            |v| {
+                if mode == "during" {
+                    disable();
+                }
+                Some(v)
+            },
+        );
+        assert_eq!(tree.is_some(), mode == "ok", "{mode}");
+        assert!(call(dir.path(), &token, json!({"op":"list"})).is_err());
+    }
+}

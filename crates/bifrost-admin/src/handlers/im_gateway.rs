@@ -55,6 +55,7 @@ mod messages;
 mod owner_approval;
 #[cfg(test)]
 mod owner_approval_tests;
+mod plugin_reply;
 mod providers;
 pub(crate) mod schedules;
 mod service;

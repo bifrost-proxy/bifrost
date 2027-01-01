@@ -2,7 +2,7 @@ use super::*;
 use crate::im_gateway::view_preview::{preview_batch, ViewSpec, MAX_TREE_PAGES};
 use tokio::sync::Semaphore;
 
-static RENDERS: Semaphore = Semaphore::const_new(2);
+pub(super) static RENDERS: Semaphore = Semaphore::const_new(2);
 
 fn window(query: Option<&str>) -> Option<(usize, usize)> {
     let mut pages = None;

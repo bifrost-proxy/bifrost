@@ -17,6 +17,8 @@ mod skills;
 mod space;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::selected_report;
 
 use crate::handlers::{error_response, json_response, BoxBody};
 use access::{authenticate, Actor};
@@ -140,6 +142,8 @@ enum Op {
     View {
         instance: String,
         view: String,
+        #[serde(default)]
+        reply: bool,
         generation: Option<String>,
     },
     Describe {
@@ -231,10 +235,17 @@ fn dispatch(db: &mut Connection, token: &str, op: Op) -> Result<(Value, bool)> {
     if let Op::View {
         instance,
         view,
+        reply,
         generation,
     } = op
     {
-        return query_view(db, token, &instance, &view, generation.as_deref()).map(|v| (v, false));
+        let report = query_view(db, token, &instance, &view, generation.as_deref())?;
+        let value = if reply {
+            access::reply::select(db, token, &report)?
+        } else {
+            report
+        };
+        return Ok((value, false));
     }
     if let Op::Run { call } = op {
         return actions::run(db, token, call);

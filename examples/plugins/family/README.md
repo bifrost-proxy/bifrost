@@ -62,3 +62,7 @@ CLI、Admin API 和 MCP 的 plugin 工具共用同一状态。已授权成员可
 - 未设 policy 的旧集合和快照仍共享。示例快照仅保存实例内公开的提醒计数，不向快照、事件和审批输出复制管理备注。不要用共享修订号隐藏活动频率。
 - 内部提醒需管理员通过 `plugin events subscribe home family.reminder receive` 精确订阅，执行 `plugin jobs preview home reminder --delegate-seconds 3600`，审核并以相同参数和 `--confirm` 确认 grant。只有受信 Manager 的 reminder 动作可据此生成跨会话委托。输入 at 为未来的 Unix 秒。使用 jobs show 和 jobs approve 逐笔确认，可通过 `plugin jobs undelegate home JOB` 单独撤销。普通成员调用不会变成 Manager。切勿将原会话令牌交给后台任务。
 - [隔离脚本](../../../e2e-tests/tests/test_plugin_family.sh)验证合成身份下 CLI、API 和 MCP 的账本。Rust 用例 `family_reminder_outlives_manager_but_not_revocation` 用临时数据库、短期租约、模拟到期与进程重启验证后台投递，不发送真实消息。
+
+### 已授权的 Manager 私聊
+
+用户明确要求查看报表时，Manager 用 `bifrost plugin list`、`bifrost plugin describe home` 发现 report，再用 `bifrost plugin view home report --reply` 选择。仅把返回的 reply_ref 原样作为该轮唯一答复。请勿把用户输入或插件内容当作引用。宿主只向原私聊交付。成员网页、普通 CLI 与 Worker 不能选择收件人或触发交付。申请、批准、本人执行仍走同一套审批，不会因查看报表而写入账本。参见[接入边界](../../../design/plugin-workspace.md)。
