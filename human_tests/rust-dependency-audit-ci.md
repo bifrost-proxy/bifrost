@@ -254,6 +254,12 @@ PY`。
 3. 下载 `https://index.crates.io/ch/ro/chrono` 到临时文件，执行 `python3 scripts/ci/check_chrono_upstream.py "$HOME/.cargo/advisory-db" <临时文件>`。预期校验通过。追加一条版本号更高的未撤回模拟记录后重跑，必须非零退出并提示复核新版本。删除测试文件。
 4. 运行 `actionlint .github/workflows/rust-dependency-review.yml` 和 `python3 scripts/ci/tests/test_chrono_upstream.py`，确认定期任务有效，新增、撤销、变更公告均触发复核。
 
+### TC-RDA-17 升级 flate2 后回放分片压缩消息
+
+1. 在仓库根目录构建当前 CLI。使用临时数据目录执行 `BIFROST_BIN=target/debug/bifrost bash e2e-tests/tests/test_replay_websocket_frames.sh`。
+2. 检查 `/ws/deflate_frag` 用例。上游通过两个帧发送去掉同步刷新尾部的消息，接收帧预览和完整载荷中都应出现 `hello-deflate-frag`。仅连接成功不算通过。
+3. 确认脚本汇总为 `PASSED=10 FAILED=0`，同时覆盖普通帧、WSS、控制帧、超长载荷及子协议协商。
+
 ## 清理步骤
 
-本测试不启动服务、不创建运行时数据目录，无需清理临时服务。`/tmp/bifrost-root-audit.json` 与 `/tmp/bifrost-desktop-audit.json` 可在验证完成后删除。若本地执行过程中产生 Cargo 编译缓存，可保留在标准 `target/` 目录中。
+TC-RDA-17 的脚本退出时会停止代理和模拟服务，并清理自行创建的数据目录。`/tmp/bifrost-root-audit.json` 与 `/tmp/bifrost-desktop-audit.json` 可在验证完成后删除。若本地执行过程中产生 Cargo 编译缓存，可保留在标准 `target/` 目录中。

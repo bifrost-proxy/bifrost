@@ -194,9 +194,13 @@ pub(super) fn decompress_permessage_deflate_payload(payload: &Bytes) -> Bytes {
         return payload.clone();
     }
 
-    let mut data = payload.to_vec();
-    // permessage-deflate 需要追加 tail bytes 才能解码完整消息（RFC 7692）
+    // RFC 7692 removes the last four bytes of a SYNC_FLUSH. Restore them,
+    // then terminate this local copy with an empty BFINAL stored block.
+    // flate2 1.2 rejects the non-final stream at EOF, even after decoding it.
+    let mut data = Vec::with_capacity(payload.len() + 9);
+    data.extend_from_slice(payload);
     data.extend_from_slice(&[0x00, 0x00, 0xff, 0xff]);
+    data.extend_from_slice(&[0x01, 0x00, 0x00, 0xff, 0xff]);
 
     let mut decoder = DeflateDecoder::new(&data[..]);
     let mut decompressed = Vec::new();
@@ -622,6 +626,19 @@ mod tests {
 
         let err = validate_frame_header(&buf).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn replay_decodes_a_fragmented_sync_flush_message_without_changing_wire_bytes() {
+        // Raw zlib Z_SYNC_FLUSH output from the replay WS fixture, minus its
+        // final four bytes. Unlike finish(), this does not set BFINAL.
+        let wire = hex::decode("ca48cdc9c9d74d494dcb492c49d54d2b4a4c0700").unwrap();
+        let payload = Bytes::copy_from_slice(&wire);
+        let decoded = decompress_permessage_deflate_payload(&payload);
+        assert_eq!(decoded.as_ref(), b"hello-deflate-frag");
+        assert_eq!(payload.as_ref(), wire);
+        let malformed = Bytes::from_static(&[0xff, 0xff]);
+        assert_eq!(decompress_permessage_deflate_payload(&malformed), malformed);
     }
 
     #[test]
