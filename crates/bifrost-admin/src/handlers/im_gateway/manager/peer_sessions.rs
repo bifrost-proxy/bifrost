@@ -118,7 +118,10 @@ fn resolve_requested_workspace(
     ))
 }
 
-fn resolve_session_workspace_dir(service: &ImGatewayService, session_key: &str) -> Option<PathBuf> {
+pub(super) fn resolve_session_workspace_dir(
+    service: &ImGatewayService,
+    session_key: &str,
+) -> Option<PathBuf> {
     if let Some(state) = load_latest_session_state(session_key, None, None) {
         if let Some(ws) = state
             .work_dir

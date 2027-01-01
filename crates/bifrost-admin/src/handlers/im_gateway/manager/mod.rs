@@ -37,6 +37,7 @@ pub(crate) mod devices;
 pub(crate) mod followups;
 #[cfg(test)]
 mod http_tests;
+pub(crate) mod mailbox;
 pub(crate) mod peer_sessions;
 pub(crate) mod progress_card;
 #[cfg(test)]
@@ -337,6 +338,12 @@ pub(super) async fn handle_manager(
                 req, service, peer_rest,
             ))
             .await;
+        }
+    }
+
+    if let Some(mailbox_rest) = rest.strip_prefix("/mailbox") {
+        if mailbox_rest.is_empty() || mailbox_rest.starts_with('/') {
+            return Box::pin(mailbox::handle_manager_mailbox(req, service, mailbox_rest)).await;
         }
     }
 
@@ -1470,6 +1477,9 @@ fn build_worker_runtime_instructions(
         lines.push(format!("Isolated Git Worktree Branch: {branch}"));
     }
     lines.extend([
+        format!(
+            "Key milestone/blocker/artifact only (no spam): {cli_prefix} agent report \"<summary>\""
+        ),
         format!("Blocked on a decision? AskUserQuestion or {cli_prefix} agent ask {} --question \"<question>\" --option \"<A>\" --option \"<B>\"", task.task_id),
         "[End Bifrost Managed Worker Context]".to_string(),
     ]);
@@ -1582,6 +1592,18 @@ async fn execute_local_worker_task(
         );
         request.work_dir = Some(PathBuf::from(&task.work_dir));
         request.allow_work_dirs = vec![task.work_dir.clone()];
+        request.adapter_config.env.insert(
+            crate::im_gateway::MANAGER_TASK_ID_ENV.to_string(),
+            task.task_id.clone(),
+        );
+        request.adapter_config.env.insert(
+            crate::im_gateway::MANAGER_PARENT_SESSION_ENV.to_string(),
+            task.parent_session_key.clone(),
+        );
+        request.adapter_config.env.insert(
+            crate::im_gateway::MANAGER_PROVIDER_ENV.to_string(),
+            task.provider_id.clone(),
+        );
 
         let cli_prefix = resolve_manager_cli_prefix(&service.data_dir, service.proxy_port);
         let provider_config = service.provider_store.get(&task.provider_id);
@@ -2085,6 +2107,12 @@ async fn execute_remote_worker_task(
         let mut cmd = TokioCommand::new(&bin);
         cmd.args(&args)
             .env("BIFROST_DATA_DIR", &service.data_dir)
+            .env(crate::im_gateway::MANAGER_TASK_ID_ENV, &task.task_id)
+            .env(
+                crate::im_gateway::MANAGER_PARENT_SESSION_ENV,
+                &task.parent_session_key,
+            )
+            .env(crate::im_gateway::MANAGER_PROVIDER_ENV, &task.provider_id)
             .kill_on_drop(true)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
@@ -4003,6 +4031,20 @@ pub(super) fn render_manager_runtime_context_for_source(
                 facts.push(peer_block);
             }
         }
+        if let Ok(unread_mails) = manager_store.list_mailbox_messages(
+            session_key,
+            Some(crate::im_gateway::MailboxStatus::Unread),
+            crate::im_gateway::MAX_UNREAD_MAILBOX_CONTEXT_ITEMS,
+            now_ms(),
+        ) {
+            if let Some(mailbox_block) = crate::im_gateway::render_unread_mailbox_summary_block(
+                &unread_mails,
+                &cli_prefix,
+                session_key,
+            ) {
+                facts.push(mailbox_block);
+            }
+        }
         return Some(facts.join("\n"));
     }
     let workspace_path = ensure_manager_workspace(service_data_dir, provider)
@@ -4160,6 +4202,24 @@ pub(super) fn render_manager_runtime_context_for_source(
             lines.push(format!(
                 "Read peer session context on demand: {cli_prefix} agent sessions read <SESSION_KEY> --tail 10 --json"
             ));
+            lines.push(format!(
+                "Workspace mailbox (same-workspace Manager mail, default inbox; --notify wakes peer once): {cli_prefix} agent mailbox send --to <SESSION_KEY> --from-session '{session_key}' \"<MESSAGE>\" [--notify] --json | {cli_prefix} agent mailbox list --session '{session_key}' --json"
+            ));
+        }
+    }
+
+    if let Ok(unread_mails) = manager_store.list_mailbox_messages(
+        session_key,
+        Some(crate::im_gateway::MailboxStatus::Unread),
+        crate::im_gateway::MAX_UNREAD_MAILBOX_CONTEXT_ITEMS,
+        now_ms(),
+    ) {
+        if let Some(mailbox_block) = crate::im_gateway::render_unread_mailbox_summary_block(
+            &unread_mails,
+            &cli_prefix,
+            session_key,
+        ) {
+            lines.push(mailbox_block);
         }
     }
 

@@ -2196,6 +2196,14 @@ pub(super) async fn run_external_cli_agent_chat(
                             None,
                         );
                         request.work_dir = Some(ws_path.clone());
+                        request.adapter_config.env.insert(
+                            crate::im_gateway::MANAGER_SESSION_ENV.to_string(),
+                            input.session_key.clone(),
+                        );
+                        request.adapter_config.env.insert(
+                            crate::im_gateway::MANAGER_PROVIDER_ENV.to_string(),
+                            ctx.provider.id.clone(),
+                        );
                         let mut allowed = vec![ws_path.display().to_string()];
                         if let Some(target_dir) = default_target_work_dir.as_ref() {
                             if target_dir.exists() {

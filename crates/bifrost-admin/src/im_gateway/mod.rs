@@ -8,6 +8,7 @@ pub mod external_cli;
 pub mod feishu;
 pub mod feishu_group_permission;
 pub mod group_context;
+pub mod manager_mailbox;
 pub mod manager_schedule_types;
 pub mod manager_store;
 pub mod manager_workspace;
@@ -40,6 +41,16 @@ pub use conversation_scope::{resolve_per_conversation_session_key, ConversationS
 pub use event_store::ImEventStore;
 pub use feishu_group_permission::FeishuGroupPermissionStore;
 pub use group_context::ImGroupContextStore;
+pub use manager_mailbox::{
+    render_unread_mailbox_summary_block, worker_notify_cooldown_ms, worker_notify_max_per_task,
+    MailboxAckOutcome, MailboxDeliveryMode, MailboxMessage, MailboxMessageKind, MailboxReadOutcome,
+    MailboxSendStoreOutcome, MailboxSenderKind, MailboxStatus, NewMailboxMessage,
+    DEFAULT_MAILBOX_TTL_MS, DEFAULT_WORKER_NOTIFY_COOLDOWN_SECS,
+    DEFAULT_WORKER_NOTIFY_MAX_PER_TASK, MAILBOX_HOP_ENV, MANAGER_PARENT_SESSION_ENV,
+    MANAGER_PROVIDER_ENV, MANAGER_SESSION_ENV, MANAGER_TASK_ID_ENV, MAX_MAILBOX_BODY_BYTES,
+    MAX_MAILBOX_NOTIFY_HOPS, MAX_UNREAD_MAILBOX_CONTEXT_ITEMS, WORKER_NOTIFY_COOLDOWN_SECS_ENV,
+    WORKER_NOTIFY_MAX_PER_TASK_ENV,
+};
 pub use manager_schedule_types::{
     is_no_action_response, schedule_max_per_provider, schedule_min_interval_ms,
     scheduler_max_concurrent_runs, ManagerScheduleDeliveryMode, ManagerScheduleSessionMode,

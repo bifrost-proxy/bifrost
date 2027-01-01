@@ -65,7 +65,7 @@ pub(crate) fn http_get_json(url: &str, context: &str) -> Result<Value> {
     parse_ureq_response(res, context)
 }
 
-fn http_post_json(url: &str, body: &Value, context: &str) -> Result<Value> {
+pub(crate) fn http_post_json(url: &str, body: &Value, context: &str) -> Result<Value> {
     let agent = bifrost_core::direct_ureq_agent();
     let res = super::client::authenticated_request(&agent, "POST", url).send_json(body);
     parse_ureq_response(res, context)
@@ -1772,7 +1772,7 @@ mod tests {
         let (port, handle) = spawn_mock_manager_http_server(responses);
 
         for cmd in [
-            AgentCommands::Spawn {
+            AgentCommands::Spawn(Box::new(crate::cli::AgentSpawnCliArgs {
                 prompt: "p".into(),
                 name: Some("n".into()),
                 runner: Some("Codex".into()),
@@ -1793,7 +1793,7 @@ mod tests {
                 no_notify: true,
                 timeout_secs: Some(30),
                 json: true,
-            },
+            })),
             AgentCommands::List {
                 provider: None,
                 parent_session: None,
@@ -1817,7 +1817,7 @@ mod tests {
                 limit: 10,
                 json: true,
             },
-            AgentCommands::Send {
+            AgentCommands::Send(Box::new(crate::cli::AgentSendCliArgs {
                 task_id: "wt_disp1".into(),
                 message: "next".into(),
                 mode: "steer".into(),
@@ -1826,7 +1826,7 @@ mod tests {
                 effort: Some("medium".into()),
                 timeout_secs: None,
                 json: true,
-            },
+            })),
             AgentCommands::Guide {
                 message: "steer".into(),
                 session: None,
@@ -1892,7 +1892,7 @@ mod tests {
                 limit: 10,
                 json: true,
             },
-            AgentCommands::Adopt {
+            AgentCommands::Adopt(Box::new(crate::cli::AgentAdoptCliArgs {
                 external_session_id: "ext1".into(),
                 adapter: "codex".into(),
                 runner: None,
@@ -1901,7 +1901,7 @@ mod tests {
                 provider: None,
                 parent_session: None,
                 json: true,
-            },
+            })),
             AgentCommands::Devices { json: true },
             AgentCommands::Workspaces {
                 provider: None,

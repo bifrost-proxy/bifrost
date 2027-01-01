@@ -521,19 +521,33 @@ fn sensitive_read_command_reason(cmd: &str) -> Option<String> {
                     // The Manager's CLI prefix includes the local gateway address.
                     if matches!(
                         program.as_slice(),
-                        [_, "-h", _, "-p", _, "agent", "result" | "sessions", ..]
+                        [
+                            _,
+                            "-h",
+                            _,
+                            "-p",
+                            _,
+                            "agent",
+                            "result" | "sessions" | "mailbox",
+                            ..
+                        ]
                     ) {
                         return Some(
-                            "Reading Owner managed worker results or peer sessions".to_string(),
+                            "Reading Owner managed worker results, peer sessions, or mailbox"
+                                .to_string(),
                         );
                     }
                     if sub == "agent"
                         && program.get(2).is_some_and(|a| {
-                            matches!(*a, "list" | "status" | "logs" | "result" | "sessions")
+                            matches!(
+                                *a,
+                                "list" | "status" | "logs" | "result" | "sessions" | "mailbox"
+                            )
                         })
                     {
                         return Some(
-                            "Reading Owner managed agent tasks, logs, or peer sessions".to_string(),
+                            "Reading Owner managed agent tasks, logs, peer sessions, or mailbox"
+                                .to_string(),
                         );
                     }
                 }
