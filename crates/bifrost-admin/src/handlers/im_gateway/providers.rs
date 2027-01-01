@@ -334,71 +334,6 @@ fn disables_provider_connection(patch: &serde_json::Value) -> bool {
             .is_some_and(|enabled| !enabled)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{apply_weixin_login_account_to_provider, disables_provider_connection};
-    use crate::im_gateway::types::{ImProviderConfig, ImProviderType};
-    use crate::im_gateway::weixin::WeixinLoginAccount;
-
-    #[test]
-    fn provider_patch_detects_connection_disabling_changes() {
-        assert!(disables_provider_connection(&serde_json::json!({
-            "enabled": false
-        })));
-        assert!(disables_provider_connection(&serde_json::json!({
-            "event_connection_enabled": false
-        })));
-        assert!(!disables_provider_connection(&serde_json::json!({
-            "enabled": true,
-            "event_connection_enabled": true
-        })));
-        assert!(!disables_provider_connection(&serde_json::json!({
-            "display_name": "Renamed"
-        })));
-    }
-
-    #[test]
-    fn weixin_login_completion_keeps_fixed_provider_base_url() {
-        let mut provider = ImProviderConfig {
-            id: "weixin-main".to_string(),
-            provider_type: ImProviderType::Weixin,
-            display_name: "Weixin Main".to_string(),
-            enabled: false,
-            base_url: Some("https://evil.example".to_string()),
-            app_id: None,
-            secret_ref: None,
-            owner_open_id: None,
-            owner_auth_enabled: true,
-            non_owner_dm_policy: Default::default(),
-            event_connection_enabled: false,
-            event_types: Vec::new(),
-            agent_config: None,
-            group_thread_auto_follow: None,
-            created_at: 0,
-            updated_at: 0,
-        };
-        let account = WeixinLoginAccount {
-            account_id: "bot@im.bot".to_string(),
-            user_id: "owner@im.wechat".to_string(),
-            base_url: "http://127.0.0.1:12345".to_string(),
-            bot_token: "token".to_string(),
-        };
-
-        apply_weixin_login_account_to_provider(&mut provider, account);
-
-        assert_eq!(
-            provider.base_url.as_deref(),
-            Some("https://ilinkai.weixin.qq.com")
-        );
-        assert_eq!(provider.app_id.as_deref(), Some("bot@im.bot"));
-        assert_eq!(provider.owner_open_id.as_deref(), Some("owner@im.wechat"));
-        assert_eq!(provider.secret_ref.as_deref(), Some("token"));
-        assert!(provider.enabled);
-        assert!(provider.event_connection_enabled);
-        assert_eq!(provider.event_types, vec!["message.receive"]);
-    }
-}
-
 pub(super) async fn handle_provider_status(
     req: &Request<Incoming>,
     service: &ImGatewayService,
@@ -1473,6 +1408,71 @@ fn json_u64(data: &serde_json::Value, key: &str) -> Option<u64> {
             .as_u64()
             .or_else(|| value.as_i64().and_then(|n| u64::try_from(n).ok()))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{apply_weixin_login_account_to_provider, disables_provider_connection};
+    use crate::im_gateway::types::{ImProviderConfig, ImProviderType};
+    use crate::im_gateway::weixin::WeixinLoginAccount;
+
+    #[test]
+    fn provider_patch_detects_connection_disabling_changes() {
+        assert!(disables_provider_connection(&serde_json::json!({
+            "enabled": false
+        })));
+        assert!(disables_provider_connection(&serde_json::json!({
+            "event_connection_enabled": false
+        })));
+        assert!(!disables_provider_connection(&serde_json::json!({
+            "enabled": true,
+            "event_connection_enabled": true
+        })));
+        assert!(!disables_provider_connection(&serde_json::json!({
+            "display_name": "Renamed"
+        })));
+    }
+
+    #[test]
+    fn weixin_login_completion_keeps_fixed_provider_base_url() {
+        let mut provider = ImProviderConfig {
+            id: "weixin-main".to_string(),
+            provider_type: ImProviderType::Weixin,
+            display_name: "Weixin Main".to_string(),
+            enabled: false,
+            base_url: Some("https://evil.example".to_string()),
+            app_id: None,
+            secret_ref: None,
+            owner_open_id: None,
+            owner_auth_enabled: true,
+            non_owner_dm_policy: Default::default(),
+            event_connection_enabled: false,
+            event_types: Vec::new(),
+            agent_config: None,
+            group_thread_auto_follow: None,
+            created_at: 0,
+            updated_at: 0,
+        };
+        let account = WeixinLoginAccount {
+            account_id: "bot@im.bot".to_string(),
+            user_id: "owner@im.wechat".to_string(),
+            base_url: "http://127.0.0.1:12345".to_string(),
+            bot_token: "token".to_string(),
+        };
+
+        apply_weixin_login_account_to_provider(&mut provider, account);
+
+        assert_eq!(
+            provider.base_url.as_deref(),
+            Some("https://ilinkai.weixin.qq.com")
+        );
+        assert_eq!(provider.app_id.as_deref(), Some("bot@im.bot"));
+        assert_eq!(provider.owner_open_id.as_deref(), Some("owner@im.wechat"));
+        assert_eq!(provider.secret_ref.as_deref(), Some("token"));
+        assert!(provider.enabled);
+        assert!(provider.event_connection_enabled);
+        assert_eq!(provider.event_types, vec!["message.receive"]);
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -549,7 +549,6 @@ dependencies = [
  "base64 0.23.1",
  "bifrost-core",
  "dashmap",
- "filetime",
  "hex",
  "include_dir",
  "rand 0.10.5",
@@ -601,7 +600,7 @@ dependencies = [
  "num-traits",
  "serde",
  "wasm-bindgen",
- "windows-link 0.2.1",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -695,7 +694,6 @@ dependencies = [
  "base64 0.23.1",
  "bifrost-chrono",
  "dirs 7.0.0",
- "filetime",
  "fs2",
  "hex",
  "ipnet",
@@ -948,7 +946,6 @@ dependencies = [
 name = "bifrost-tests"
 version = "0.0.244"
 dependencies = [
- "async-trait",
  "bifrost-admin",
  "bifrost-core",
  "bifrost-proxy",
@@ -1035,7 +1032,7 @@ dependencies = [
  "clang-sys",
  "itertools 0.13.0",
  "log",
- "prettyplease",
+ "prettyplease 0.2.37",
  "proc-macro2",
  "quote",
  "regex",
@@ -1181,6 +1178,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "bon"
+version = "3.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7ed3b5bb051fa6dea4d3c76a53381fc77e0db320d30da832cdd1d5c1257b2206"
+dependencies = [
+ "bon-macros",
+]
+
+[[package]]
+name = "bon-macros"
+version = "3.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7b8a07831e6b0d9038b116b052b6534bfb96d7a2363c77dcb3a141368bec7b42"
+dependencies = [
+ "darling 0.24.1",
+ "ident_case",
+ "prettyplease 0.3.2",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.15",
+]
+
+[[package]]
 name = "boringtun"
 version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1312,9 +1332,9 @@ dependencies = [
 
 [[package]]
 name = "cc"
-version = "1.16.0"
+version = "1.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7739e4728d64ba8d226aaa7b43327ae0f9c96845bd55e846e2611132900b3be4"
+checksum = "355a626255fbe048b67062f9259b69c73477cf818a1e6a2d106bc5a02759bf6d"
 dependencies = [
  "find-msvc-tools",
  "jobserver",
@@ -1726,10 +1746,11 @@ checksum = "790eea4361631c5e7d22598ecd5723ff611904e3344ce8720784c93e3d83d40b"
 
 [[package]]
 name = "cron"
-version = "0.18.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a9f4425792389911eee4c3d79d672fbb8f23173bec2f9c1f19982992e4c1e2"
+checksum = "284384f9173607fab9768f713ac4bab914cfff17d4755c8c9d309ea7fff96b31"
 dependencies = [
+ "bon",
  "jiff",
  "phf 0.14.0",
  "winnow",
@@ -2526,9 +2547,9 @@ dependencies = [
 
 [[package]]
 name = "find-msvc-tools"
-version = "0.1.18"
+version = "0.1.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
+checksum = "0d1b9ec354a411fa7d951de8ee54c378126d56a67bb89840242de8472ee9322c"
 
 [[package]]
 name = "finl_unicode"
@@ -5688,6 +5709,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "prettyplease"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "34578cb2432d558ff01ef44f21674a72cdce9992b1ee50048d0f27c8f7ffdf40"
+dependencies = [
+ "proc-macro2",
+ "syn 3.0.15",
+]
+
+[[package]]
 name = "proc-macro-crate"
 version = "3.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7058,9 +7089,9 @@ name = "sysproxy"
 version = "0.3.0"
 dependencies = [
  "getifaddrs",
- "thiserror 1.0.69",
- "winapi",
- "winreg 0.10.1",
+ "thiserror 2.0.30",
+ "windows-sys 0.101.0",
+ "winreg 0.56.0",
 ]
 
 [[package]]

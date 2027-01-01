@@ -642,7 +642,7 @@ impl SessionQueueManager {
             return true;
         }
         self.queued_attachment_bytes
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 current
                     .checked_add(bytes)
                     .filter(|total| *total <= self.max_global_attachment_bytes)
@@ -654,7 +654,7 @@ impl SessionQueueManager {
         if bytes == 0 {
             return;
         }
-        let _ = self.queued_attachment_bytes.fetch_update(
+        let _ = self.queued_attachment_bytes.try_update(
             Ordering::AcqRel,
             Ordering::Acquire,
             |current| Some(current.saturating_sub(bytes)),

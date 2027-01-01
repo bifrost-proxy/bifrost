@@ -183,17 +183,27 @@ highlight = "all"
 ### 停止维护的依赖
 
 - 九个 crate 直接使用时间处理，涉及 UTC、本地时钟、跨平台转换、日期运算、格式化和 Serde 历史数据。保留同一套类型，统一指向私有包 [bifrost-chrono](../vendor/bifrost-chrono/BIFROST.md)。由项目负责回移和测试。独立测试锁文件不参与产品构建，Linux CI 单独运行该库测试。注册表扫描不能替代对上游公告的跟踪。
-- 只有 IM 定时任务直接使用 chrono-tz。升级到 cron 0.18，预览与执行共享计算逻辑。Jiff 内置 IANA 数据，更新依赖时需一起复核 jiff-tzdb，验证夏令时重复与缺失的本地时间。
+- IM 定时任务从 chrono-tz 迁到 cron 0.18 和 Jiff，预览与执行共享计算逻辑。Jiff 内置 IANA 数据，更新依赖时需一起复核 jiff-tzdb，验证夏令时重复与缺失的本地时间。
 - Agent 和 Skills 仅需读写 SKILL.md 元数据。在 skills 内共用分隔符和正文保留逻辑。使用 serde-saphyr 处理 YAML 引号、嵌套、多行字段与序列化，移除 serde_yaml 和 unsafe-libyaml。
 - macOS 系统代理只需按来源地址查接口。复用 getifaddrs 移除 interfaces 和 pin-utils 依赖链。升级 fontdue，统一到一份 ttf-parser 0.25.1。
 - 该阶段根锁文件仍提示 paste（Linux netstat2 网络统计）、proc-macro-error（GTK3 宏）和 ttf-parser（字体栈）。桌面锁文件仍提示 proc-macro-error、zbus_names、zvariant、zvariant_derive（Linux 单实例插件的 D-Bus 栈）和 chrono（serde_with 可选功能，当前所有目标平台均未启用）。后续跟随上游升级，保留告警。
 
 ### 2027-01-01 全量升级与回归
 
-- 同步升级 CLI 的 Tao 0.38、Muda 0.22、tray-icon 0.29 和桌面端 Tauri 2.13。两个锁文件均解析到注册表 glib 0.22，已删除 0.18 补丁和旧 GTK 宏链。桌面构建工具 cargo-platform 0.3.5 要求 Rust 1.97，先保留支持项目工具链的 0.3.3。
+- 同步升级 CLI 的 Tao 0.38、Muda 0.22、tray-icon 0.29 和桌面端 Tauri 2.13。两个锁文件均解析到注册表 glib 0.22，已删除 0.18 补丁和旧 GTK 宏链。桌面构建工具 cargo-platform 0.3.5 要求 Rust 1.97，当时保留支持 Rust 1.95 的 0.3.3。
 - reqwest 0.13 的远端、下载和出站客户端显式使用 Mozilla 根证书，按原有策略加载系统根和额外 CA。Admin 的阻塞请求通过 [统一适配层](../crates/bifrost-core/src/admin_http.rs) 使用 ureq 3，绕过环境代理，保留非成功状态和错误正文。没有正文的 POST、PUT 和 PATCH 显式发送 `Content-Length: 0`，避免对端提前关闭时仍在写入分块结束标记。etcd 独立使用指定 CA 和客户端证书，禁止重定向和连接复用。
 - rustls 统一使用显式加密提供程序，默认选择 AWS-LC。保留嵌入方已安装的默认实现。同步升级 HTTP、WebSocket、DNS、QUIC、SQLite、JWT、加密库、平台进程和文件监听依赖。验证见 [TC-RDA-16](../human_tests/rust-dependency-audit-ci.md#tc-rda-16-全量升级和私有包上游复核)。
 - 根锁文件的停维护告警剩两种。Linux 网络进程归属由 netstat2 经 netlink-packet-utils 使用 paste。托盘字体 fontdue 和管理端 ab_glyph 经两条路径使用 ttf-parser。桌面端的单实例插件仍要求 zbus 5，间接引入 zbus_names、zvariant、zvariant_derive。保留当前能力和审计输出，后续优先更新这些直接依赖，避免接管整个字体解析器、网络统计库或 D-Bus 栈。
+
+### 2027-01-02 Rust 1.101.0 和间接依赖复核
+
+以 `08a95ccea` 为基线，[逐项复核表](rust-dependency-review-2027-01-02.csv)覆盖此前 205 条包名与版本组合，另列 5 条 RustSec 停维护告警。对根目录、桌面和私有时间库分别运行 `cargo metadata --locked --all-features --format-version 1`，合并所有平台的解析结果，按父包、依赖类型和目标条件回查版本要求。以 crates.io 未撤回的最高稳定版对照每条引用，用 Cargo 的 semver 规则验证。表中路径仅举一条，父包约束列保留多条引用。锁文件覆盖可选功能和非当前平台，不能由此推断某个发布包实际包含的依赖。
+
+- 三份锁共 952 个注册表包名与版本组合。154 个由仓库内包直接引用的组合均已对齐稳定版。移除 `crates/bifrost-core` 下已失效的独立旧锁，该成员解析到根工作区。
+- 原清单中升级 cron、cc、find-msvc-tools 和 cargo-platform，删除 windows-bindgen。sysproxy 直接使用 thiserror 2、winreg 0.56 和 windows-sys 0.101。私有时间库改用同版 windows-sys。第三方仍要求旧版 thiserror、winreg 和 windows-link，表中单列其余引用。
+- 199 条较旧的间接依赖均存在拒绝最新版的父包，其中 7 条有等号约束。crypto-common、cfg-expr 和 wasm-bindgen-test 分别固定 generic-array 0.14.7、target-lexicon 0.13.5、minicov 0.3.8。route_manager 另要求 netlink-packet-route 1.0.0-rc3，保留预发布版。三个工作区的 `cargo update --dry-run -v` 均无兼容更新。
+- 前述 5 条停维护告警仍来自平台必需依赖。netstat2 的 Linux/Android netlink、fontdue 和 owned_ttf_parser 的字体解析、单实例插件的 Linux zbus 都没有可独立关闭这些引用的功能开关。保留进程识别、字体显示和单实例行为，不用全局补丁强改第三方版本。
+- mise 和 CI Clippy 采用 Rust 1.101.0。cargo-udeps 单独使用 CI 指定的 nightly。cron 0.20 显式配置星期编号、日期与星期同时匹配、可选年份、跳过缺失时刻和两次触发重复时刻。五字段的周日 0 或 7 先转换到六字段的 1，保留已保存任务的触发语义。旧版允许六字段任务在列表、范围、步长的操作符旁有一个空白分隔，例如 `0 1, 15 9 * * *`。在原有七段输入上限内先合并这一处，再交给解析器验证。
 
 ## Review / Fix / Test 闭环
 

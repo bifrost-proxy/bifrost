@@ -163,7 +163,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn throttled_body_waits_for_next_window_before_releasing_remaining_data() {
-        let mut body = Box::pin(ThrottledBoxBody::new(
+        let mut body = std::pin::pin!(ThrottledBoxBody::new(
             full_body(Bytes::from(vec![b'a'; 10])),
             4,
         ));

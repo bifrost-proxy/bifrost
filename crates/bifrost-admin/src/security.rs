@@ -30,16 +30,11 @@ impl AdminSecurityConfig {
 
 pub fn is_cert_public_request<T>(req: &Request<T>) -> bool {
     let path = req.uri().path();
-    if !path.starts_with(CERT_PUBLIC_PATH_PREFIX)
-        && !path.starts_with(MOBILE_PUBLIC_PATH_PREFIX)
-        && !path.starts_with(PROXY_PUBLIC_PATH_PREFIX)
-        && !path.starts_with(TRUST_PROBE_PUBLIC_PATH_PREFIX)
-        && path != TRUST_PROBE_SHORT_PUBLIC_PATH
-    {
-        return false;
-    }
-
-    true
+    path.starts_with(CERT_PUBLIC_PATH_PREFIX)
+        || path.starts_with(MOBILE_PUBLIC_PATH_PREFIX)
+        || path.starts_with(PROXY_PUBLIC_PATH_PREFIX)
+        || path.starts_with(TRUST_PROBE_PUBLIC_PATH_PREFIX)
+        || path == TRUST_PROBE_SHORT_PUBLIC_PATH
 }
 
 pub fn is_valid_admin_request<T>(

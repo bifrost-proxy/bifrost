@@ -33,4 +33,3 @@ url = "2.5"
 
 [dev-dependencies]
 tempfile = "3"
-filetime = "0.2"

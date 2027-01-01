@@ -164,7 +164,7 @@ pub(crate) struct ProtocolActiveGuard {
 impl Drop for ProtocolActiveGuard {
     fn drop(&mut self) {
         let active = &self.plane.protocols.buckets[self.slot].active;
-        let _ = active.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(1)));
+        let _ = active.try_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(1)));
     }
 }
 
@@ -198,7 +198,7 @@ impl Drop for ActiveFlowGuard {
         } else {
             &self.plane.active_tcp_flows
         };
-        let _ = counter.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(1)));
+        let _ = counter.try_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(1)));
     }
 }
 

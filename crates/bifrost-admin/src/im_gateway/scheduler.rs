@@ -1,7 +1,7 @@
 use std::collections::HashMap;
-use std::str::FromStr;
 use std::sync::Arc;
 
+use cron::{DayMatching, Dialect, Presence, RepeatedTimes, SkippedTimes, WeekdayNumbering};
 use jiff::{tz::TimeZone, Timestamp};
 use parking_lot::RwLock;
 use tokio::sync::{Notify, Semaphore};
@@ -352,7 +352,17 @@ impl ImScheduler {
 // Preview and dispatch must agree, including both occurrences of a repeated local time.
 fn cron_runs(expr: &str, timezone: &str, now_ms: u64) -> Result<impl Iterator<Item = u64>, String> {
     let expression = normalize_cron_expression(expr)?;
-    let schedule = cron::Schedule::from_str(&expression)
+    // Stored expressions use the pre-0.19 field layout and Sunday numbering.
+    // Fixed-time jobs must not move forward in spring or lose a run in autumn.
+    let schedule = Dialect::builder()
+        .seconds(Presence::Required)
+        .years(Presence::Optional)
+        .weekday_numbering(WeekdayNumbering::SundayIsOne)
+        .day_matching(DayMatching::Both)
+        .skipped_times(SkippedTimes::Skip)
+        .repeated_times(RepeatedTimes::EachPass)
+        .build()
+        .parse(&expression)
         .map_err(|error| format!("invalid cron expression '{expr}': {error}"))?;
     let zone = TimeZone::get(timezone.trim())
         .ok()
@@ -371,7 +381,7 @@ fn normalize_cron_expression(expr: &str) -> Result<String, String> {
     let fields = expr.split_whitespace().collect::<Vec<_>>();
     match fields.len() {
         // Five-field input follows conventional Unix cron numbering where
-        // Sunday is 0 or 7. The `cron` crate uses Quartz numbering where
+        // Sunday is 0 or 7. Our six-field dialect uses Quartz numbering where
         // Sunday is 1, so translate numeric day-of-week fields while keeping
         // names and wildcard expressions unchanged.
         5 => {
@@ -381,7 +391,21 @@ fn normalize_cron_expression(expr: &str) -> Result<String, String> {
                 fields[0], fields[1], fields[2], fields[3], day_of_week
             ))
         }
-        6 | 7 => Ok(fields.join(" ")),
+        6 => Ok(fields.join(" ")),
+        7 => {
+            // cron 0.18 allowed a space next to a numeric or named operand.
+            // Under our seven-token limit this can only be a six-field job
+            // with one split list, range or step. Never merge a real year.
+            let operand = |c: char| c.is_ascii_alphanumeric();
+            let separator = [',', '-', '/'];
+            if let Some(i) = fields.windows(2).position(|pair| {
+                (pair[0].ends_with(separator) && pair[1].starts_with(operand))
+                    || (pair[0].ends_with(operand) && pair[1].starts_with(separator))
+            }) {
+                return Ok(fields[..=i].join(" ") + &fields[i + 1..].join(" "));
+            }
+            Ok(fields.join(" "))
+        }
         _ => Err(format!(
             "invalid cron expression '{expr}': expected 5, 6, or 7 fields"
         )),
@@ -479,6 +503,50 @@ mod tests {
             .timestamp_millis() as u64;
 
         assert_eq!(ImScheduler::compute_next_run(&trigger, now), Some(expected));
+    }
+
+    #[test]
+    fn cron_preserves_stored_day_intersections_and_optional_year() {
+        let millis = |s: &str| s.parse::<Timestamp>().unwrap().as_millisecond() as u64;
+        let start = millis("2026-01-01T00:00:00Z");
+        // Friday the 13th, not every Friday or every 13th.
+        for expr in ["0 9 13 * 5", "0 0 9 13 * 6", "0 0 9 13 * FRI 2026"] {
+            let mut runs = cron_runs(expr, "UTC", start).unwrap();
+            assert_eq!(runs.next(), Some(millis("2026-02-13T09:00:00Z")), "{expr}");
+            assert_eq!(runs.next(), Some(millis("2026-03-13T09:00:00Z")), "{expr}");
+        }
+        for expr in ["0 9 * * 0", "0 9 * * 7", "0 0 9 * * 1"] {
+            let mut runs = cron_runs(expr, "UTC", start).unwrap();
+            assert_eq!(runs.next(), Some(millis("2026-01-04T09:00:00Z")), "{expr}");
+        }
+        let mut once = cron_runs("5 0 9 1 1 * 2027", "UTC", start).unwrap();
+        assert_eq!(once.next(), Some(millis("2027-01-01T09:00:05Z")));
+        assert_eq!(once.next(), None);
+    }
+
+    #[test]
+    fn legacy_cron_whitespace_keeps_six_field_semantics() {
+        for (stored, canonical) in [
+            ("0 1, 15 9 * * *", "0 1,15 9 * * *"),
+            ("0 1 ,15 9 * * *", "0 1,15 9 * * *"),
+            ("0 0 9 * * MON- FRI", "0 0 9 * * MON-FRI"),
+            ("0 0 9 * * MON -FRI", "0 0 9 * * MON-FRI"),
+            ("0 */ 5 9 * * *", "0 */5 9 * * *"),
+            ("0 1 /5 9 * * *", "0 1/5 9 * * *"),
+            ("0 0 9 * * FRI 2027", "0 0 9 * * FRI 2027"),
+        ] {
+            assert_eq!(normalize_cron_expression(stored).unwrap(), canonical);
+            let runs = |expr| {
+                cron_runs(expr, "UTC", 0)
+                    .unwrap()
+                    .take(3)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(runs(stored), runs(canonical));
+        }
+        for invalid in ["0 * /5 9 * * *", "0 0 9 * * MON - FRI", "0 0 9 * * 1, 9"] {
+            assert!(cron_runs(invalid, "UTC", 0).is_err(), "{invalid}");
+        }
     }
 
     #[test]

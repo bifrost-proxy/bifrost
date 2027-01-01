@@ -2,6 +2,15 @@ use super::*;
 use std::ffi::OsStr;
 
 #[test]
+fn skill_path_requires_an_exact_agents_directory_component() {
+    let home = bifrost_agent::config::user_home_dir();
+    let allowed = |relative: &str| is_skill_path_allowed(&home.join(relative), None, &[]);
+    assert!(allowed(".agents/skills/example/SKILL.md"));
+    assert!(!allowed(".agents-backup/skills/example/SKILL.md"));
+    assert!(!allowed(".agents/../private/SKILL.md"));
+}
+
+#[test]
 fn config_store_load_refreshes_disk_and_preserves_last_known_good() {
     let temp = tempfile::tempdir().unwrap();
     let store = ExternalCliConfigStore::new(temp.path());

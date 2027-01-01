@@ -266,6 +266,13 @@ PY`。
 2. 在 Windows 11 连续运行 20 轮 CLI 的 `test_toggle_single_rule_calls_admin_api_for_disable_then_enable`、`tray_mock_waits_for_complete_headers_after_an_empty_probe` 和 Admin 的 `broker_client_streams_chunked_stdin_stdout_and_terminal_frames`。每轮均应按顺序收到禁用 alpha、启用 beta 两个 PUT，空探测不消耗响应，分块输入和输出完整，拒绝请求时收到 `rejected`，无连接重置。
 3. 测试结束后删除本次创建的隔离目录。
 
+### TC-RDA-19 Rust 1.101 和跨平台依赖
+
+1. 用 `rustc -V` 核实构建版本为 1.101.0。构建调试 CLI，在仓库根执行 `SKIP_BUILD=true BIFROST_BIN="$PWD/target/debug/bifrost" bash e2e-tests/tests/test_im_manager_schedules_e2e.sh`。验证本地模拟服务上的上海工作日任务可预览、创建、立即执行和删除，脚本必须实际执行并成功退出。
+2. 运行 `cargo test --locked -p bifrost-admin --lib im_gateway::scheduler`，核对五、六、七字段、周日编号、日期与星期交集、夏令时前跳与回拨的预览和调度一致性。
+3. 在 Windows 隔离目录运行 `cargo test --manifest-path vendor/sysproxy/Cargo.toml --lib` 和 `cargo test --locked --manifest-path vendor/bifrost-chrono/Cargo.toml --features serde --lib --test bifrost` 或同一源码交叉编译的测试程序。断言临时注册表键的开关、地址、Unicode 例外、缺省值和非法地址按预期读写，退出后无临时键。对照系统时区转换结果。不要写入真实 Internet Settings。
+4. 在宿主与 macOS、Ubuntu、Windows 三台来宾使用隔离数据目录和动态端口启动 CLI，禁用系统代理。通过本地回显服务核对 HTTP、HTTPS CONNECT、SOCKS5、流量查询、规则启停和正常停止。清理本次创建的目录，保留已有系统服务及 VPN。
+
 ## 清理步骤
 
 TC-RDA-17 的脚本退出时会停止代理和模拟服务，并清理自行创建的数据目录。`/tmp/bifrost-root-audit.json` 与 `/tmp/bifrost-desktop-audit.json` 可在验证完成后删除。若本地执行过程中产生 Cargo 编译缓存，可保留在标准 `target/` 目录中。

@@ -1252,6 +1252,7 @@ fn managed_restart_spawn_failure_applies_fail_open_diagnostics() {
 #[cfg(unix)]
 #[test]
 fn managed_restart_grace_applies_both_recovery_policies() {
+    let grace = std::time::Duration::from_secs(MIN_SYSTEM_PROXY_RECOVERY_GRACE_SECS);
     for (mode, applied, expected) in [
         (
             SystemProxyRecoveryMode::FailOpen,
@@ -1290,7 +1291,8 @@ fn managed_restart_grace_applies_both_recovery_policies() {
         assert_eq!(
             restart_managed_runtime_before_cleanup_with_timeout_and_proxy(
                 dir.path(),
-                std::time::Duration::from_millis(3_250),
+                // Leave multiple 250 ms polling intervals after the grace period.
+                grace + std::time::Duration::from_secs(1),
                 &mut proxy,
             ),
             expected
@@ -1304,13 +1306,15 @@ fn managed_restart_grace_applies_both_recovery_policies() {
             }
         );
         let events = bifrost_core::read_recent_system_proxy_events(dir.path(), 20).unwrap();
-        assert!(events.iter().any(|event| {
-            event.event
-                == match mode {
-                    SystemProxyRecoveryMode::FailOpen => "helper_fail_open_applied",
-                    SystemProxyRecoveryMode::FailClosed => "helper_fail_closed_preserved",
-                }
-        }));
+        let expected_event = match mode {
+            SystemProxyRecoveryMode::FailOpen => "helper_fail_open_applied",
+            SystemProxyRecoveryMode::FailClosed => "helper_fail_closed_preserved",
+        };
+        let transition = events
+            .iter()
+            .find(|event| event.event == expected_event)
+            .unwrap_or_else(|| panic!("missing {expected_event} after the grace period"));
+        assert!(std::time::Duration::from_millis(transition.recovery_elapsed_ms.unwrap()) >= grace);
     }
 }
 

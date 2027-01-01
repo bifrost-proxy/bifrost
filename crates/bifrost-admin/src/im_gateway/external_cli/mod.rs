@@ -3284,19 +3284,11 @@ fn register_external_cli_job_artifacts(registry_id: &str, artifacts: &ExternalCl
 }
 
 fn should_run_external_cli_in_current_process() -> bool {
-    if !crate::worker_runtime::worker_execution_enabled(
-        crate::worker_runtime::WorkerKind::ExternalCli,
-    ) {
+    #[cfg(test)]
+    if std::env::var_os("BIFROST_FORCE_EXTERNAL_CLI_WORKER").is_none() {
         return true;
     }
-    #[cfg(test)]
-    {
-        std::env::var_os("BIFROST_FORCE_EXTERNAL_CLI_WORKER").is_none()
-    }
-    #[cfg(not(test))]
-    {
-        false
-    }
+    !crate::worker_runtime::worker_execution_enabled(crate::worker_runtime::WorkerKind::ExternalCli)
 }
 
 pub fn default_runs_root() -> PathBuf {
@@ -3901,10 +3893,7 @@ fn is_skill_path_allowed(
     // Check common skill directories
     let home = bifrost_agent::config::user_home_dir();
     let agents_dir = home.join(".agents");
-    if skill_path.starts_with(&agents_dir) {
-        return true;
-    }
-    false
+    skill_path.starts_with(&agents_dir)
 }
 
 fn append_external_cli_metadata(

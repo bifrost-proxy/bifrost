@@ -78,13 +78,9 @@ pub fn pattern_uses_exact_forward_target_path(pattern: &str) -> bool {
 }
 
 fn is_regex_pattern(pattern: &str) -> bool {
-    if pattern.starts_with('/')
+    pattern.starts_with('/')
         && pattern.len() > 1
         && (pattern.ends_with('/') || pattern.ends_with("/i"))
-    {
-        return true;
-    }
-    false
 }
 
 fn is_ip_pattern(pattern: &str) -> bool {

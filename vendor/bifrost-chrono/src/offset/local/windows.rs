@@ -12,7 +12,10 @@ use std::cmp::Ordering;
 use std::mem::MaybeUninit;
 use std::ptr;
 
-use super::win_bindings::{GetTimeZoneInformationForYear, SYSTEMTIME, TIME_ZONE_INFORMATION};
+use windows_sys::Win32::{
+    Foundation::SYSTEMTIME,
+    System::Time::{GetTimeZoneInformationForYear, TIME_ZONE_INFORMATION},
+};
 
 use crate::offset::local::{lookup_with_dst_transitions, Transition};
 use crate::{Datelike, FixedOffset, MappedLocalTime, NaiveDate, NaiveDateTime, NaiveTime, Weekday};
@@ -141,7 +144,7 @@ impl TzInfo {
         let ref_year = year.clamp(1601, 30827) as u16;
         let tz_info = unsafe {
             let mut tz_info = MaybeUninit::<TIME_ZONE_INFORMATION>::uninit();
-            if GetTimeZoneInformationForYear(ref_year, ptr::null_mut(), tz_info.as_mut_ptr()) == 0 {
+            if GetTimeZoneInformationForYear(ref_year, ptr::null(), tz_info.as_mut_ptr()) == 0 {
                 return None;
             }
             tz_info.assume_init()
@@ -218,13 +221,14 @@ fn naive_date_time_from_system_time(
 
 #[cfg(test)]
 mod tests {
-    use crate::offset::local::win_bindings::{
-        SystemTimeToFileTime, TzSpecificLocalTimeToSystemTime, FILETIME, SYSTEMTIME,
-    };
     use crate::{DateTime, FixedOffset, Local, NaiveDate, NaiveDateTime, TimeDelta};
     use crate::{Datelike, TimeZone, Timelike};
     use std::mem::MaybeUninit;
     use std::ptr;
+    use windows_sys::Win32::{
+        Foundation::{FILETIME, SYSTEMTIME},
+        System::Time::{SystemTimeToFileTime, TzSpecificLocalTimeToSystemTime},
+    };
 
     #[test]
     fn verify_against_tz_specific_local_time_to_system_time() {
@@ -266,7 +270,12 @@ mod tests {
         }
         fn local_to_utc_time(local: &SYSTEMTIME) -> SYSTEMTIME {
             let mut sys_time = MaybeUninit::<SYSTEMTIME>::uninit();
-            unsafe { TzSpecificLocalTimeToSystemTime(ptr::null(), local, sys_time.as_mut_ptr()) };
+            assert_ne!(
+                unsafe {
+                    TzSpecificLocalTimeToSystemTime(ptr::null(), local, sys_time.as_mut_ptr())
+                },
+                0
+            );
             // SAFETY: TzSpecificLocalTimeToSystemTime must have succeeded at this point, so we can
             // assume the value is initialized.
             unsafe { sys_time.assume_init() }
@@ -276,7 +285,7 @@ mod tests {
         fn system_time_as_unix_seconds(st: &SYSTEMTIME) -> i64 {
             let mut init = MaybeUninit::<FILETIME>::uninit();
             unsafe {
-                SystemTimeToFileTime(st, init.as_mut_ptr());
+                assert_ne!(SystemTimeToFileTime(st, init.as_mut_ptr()), 0);
             }
             // SystemTimeToFileTime must have succeeded at this point, so we can assume the value is
             // initialized.
