@@ -33,6 +33,39 @@ auto 按用途分流，不分析源码，也不判断脚本来源是否可信。
 
 真实代理验证见[进程池故障与开销用例](../human_tests/quickjs-pool.md)，自动验证见[跨进程集成测试](../crates/bifrost-cli/tests/sandbox_pool.rs)。
 
+## 共享内存预算
+
+同一个宿主进程里的普通任务、流式响应、REPL 共用[内存账本](../crates/bifrost-sandbox/src/pool/memory.rs)。设置 `BIFROST_SANDBOX_MEMORY_MB` 后重启生效，默认 512 MiB，可设为 32 至 16384 的整数。代理自身、进程内任务及其他宿主各自的内存不在此账本内。
+
+- 创建子进程前原子预留 32 MiB。此后每个 Worker 按 32 MiB 和最近一次 RSS 的较大值计费，直至退出并被父进程回收。默认最多同时预留 16 个 Worker，各池自身的槽位限制仍生效。
+- 普通任务可直接复用已预留内存的空闲 Worker。独占会话需要新进程时，优先回收空闲 Worker。槽位和预算共用排队时限，耗尽时返回忙错误，不计作进程崩溃，不自动重放或切换到进程内。
+- 有 Worker 时按需启用一条共享采样线程，每秒读取系统可用内存和各 Worker RSS。macOS 用总内存减去已用内存估算可用量，避免重复扣减压缩页。在 Linux 上，如果 sysinfo 读到更小的 cgroup 内存上限，同时考虑该限制及剩余额度。以可用百分比向下取整决定下一档，恢复阈值高于收缩阈值，减少频繁创建和退出。
+
+| 状态 | 进入条件 | 恢复条件 | 新进程可用的总预算 | 空闲进程 |
+| --- | --- | --- | --- | --- |
+| 正常 | 初始状态 | — | 配置值 | 按原策略保留 |
+| 内存紧张 | 可用比例 ≤ 10% | ≥ 15% 恢复正常 | 配置值的 1/2，最低 32 MiB | 最多保留 RSS 最小的 1 个 |
+| 严重紧张 | 可用比例 ≤ 5% | ≥ 9% 转为紧张，≥ 15% 直接恢复正常 | 配置值的 1/4，最低 32 MiB | 全部回收 |
+
+软缩容只限制新进程并回收空闲进程。若采样发现单进程 RSS 超过 512 MiB，或回收空闲进程后实测 RSS 总和仍超过原始配置值，监督线程会终止超限进程或按 RSS 从大到小终止必要的进程。此时运行中的任务可能失败，会话状态可能丢失。RSS 含共享页，采样也可能漏掉短时峰值，不能提供操作系统级内存硬限制。
+
+普通任务的请求或最终响应编码后达到 4 MiB，或 Worker 采样 RSS 达到 48 MiB，就在返回结果后提前退出。空闲时观察到高 RSS 也会直接回收。流式脚本和 REPL 在各自的生命周期内保留状态，仍受超时及上述实测超限策略约束。
+
+## 性能回归检查
+
+CI 的 `QuickJS performance and memory` 使用本轮 Linux x86_64 优化构建。在仓库根目录执行以下命令可在 Linux 或 macOS 上复测。
+
+```sh
+cargo build --locked --profile ci-release --bin bifrost
+python3 e2e-tests/tests/quickjs_benchmark.py
+python3 scripts/ci/sandbox_perf.py
+python3 -m unittest discover -s scripts/ci/tests -p test_sandbox_perf.py
+```
+
+[基准](../e2e-tests/tests/quickjs_benchmark.py) 分开测量 50 次进程启动握手、首次求值、预热后的 IPC 与脚本执行。通过真实代理交替测试 auto 和 process 的空请求体、64 KiB 和 1 MiB 负载，并测量 8 路并发、4096 次连续请求的尾延迟、各批次 RSS 和父进程内存增长。脚本校验请求结果、64 MiB 预算下的并发进程数、大帧回收、512 次轮换、空闲退出和恢复。RSS 是采样值，父进程增长按末批减首批且最低为零计算。
+
+[门禁](../scripts/ci/sandbox_perf.py) 从第一次运行起检查固定上限和同机配对开销。process 的 P50 上限为 auto 的 1.6 倍再加按负载划分的固定余量。CI 仅在 main 推送且基准通过时写入最近 5 次样本。缓存命中且有至少 3 次时，耗时中位数上限为历史中位数的 1.5 倍加 0.05 ms，RSS 为 1.25 倍加 2 MiB。尾延迟和父进程增长只用固定上限。缺失、负数及非有限值会失败。结果见任务摘要与 `sandbox-perf-linux` 产物中的 `sandbox-perf.json` 和代理日志。共享执行器存在抖动，阈值内的小幅变化仍需观察趋势。
+
 ## 版本与升级
 
 本次核对的 [rquickjs 0.15.0](https://docs.rs/rquickjs/0.15.0/rquickjs/) 通过 [rquickjs-sys](https://docs.rs/crate/rquickjs-sys/0.15.0/source/quickjs/quickjs.h) 内置 QuickJS-NG 0.18.0。[QuickJS-NG 0.19.0](https://github.com/quickjs-ng/quickjs/releases/tag/v0.19.0) 包含安全修复与中断相关修复。优先跟进包含这些修复的稳定绑定，避免单独替换底层 C 源码造成绑定不匹配。
