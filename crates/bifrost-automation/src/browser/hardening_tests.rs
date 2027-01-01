@@ -703,8 +703,9 @@ async fn background_js_mv3_persistence_non_stealing_tab_and_oopif_session_id_beh
     );
 
     let bg_src = include_str!("../../assets/browser-extension/background.js");
-    let rt = rquickjs::AsyncRuntime::new().unwrap();
-    let ctx = rquickjs::AsyncContext::full(&rt).await.unwrap();
+    let ctx = bifrost_sandbox::async_session(32 * 1024 * 1024, 1024 * 1024, || false)
+        .await
+        .unwrap();
     ctx.with(|ctx| {
         let harness = format!(
             r#"
@@ -793,7 +794,7 @@ async fn background_js_mv3_persistence_non_stealing_tab_and_oopif_session_id_beh
         ctx.eval::<(), _>(harness).unwrap();
     })
     .await;
-    let _ = rt.idle().await;
+    let _ = ctx.runtime().idle().await;
     ctx.with(|ctx| {
         let check: String = ctx
             .eval(
@@ -818,8 +819,7 @@ async fn background_js_mv3_persistence_non_stealing_tab_and_oopif_session_id_beh
 
 #[test]
 fn modern_set_value_js_uses_universal_capability_ladder_without_framework_sniffing() {
-    let rt = rquickjs::Runtime::new().unwrap();
-    let ctx = rquickjs::Context::full(&rt).unwrap();
+    let ctx = bifrost_sandbox::Sandbox::new(32 * 1024 * 1024, Duration::from_secs(5)).unwrap();
     ctx.with(|ctx| {
         let script = format!(
             r#"
@@ -998,8 +998,7 @@ async fn set_element_value_delegates_to_cdp_insert_text_and_backspace_when_reque
 
 #[test]
 fn modern_set_value_js_detects_hidden_proxy_textarea_without_affecting_standard_forms() {
-    let rt = rquickjs::Runtime::new().unwrap();
-    let ctx = rquickjs::Context::full(&rt).unwrap();
+    let ctx = bifrost_sandbox::Sandbox::new(32 * 1024 * 1024, Duration::from_secs(5)).unwrap();
     ctx.with(|ctx| {
         let script = format!(
             r#"
@@ -1433,8 +1432,7 @@ async fn virtual_scroll_skips_scroll_into_view_when_in_viewport_and_disconnected
     // Part A: Execute ACTIONABILITY_FN_JS and VIEWPORT_RECT_DEEP_JS in QuickJS to verify
     // scrollIntoView is skipped for in-viewport elements (preventing virtual list recycling)
     // and still invoked when clipped or outside the viewport.
-    let rt = rquickjs::Runtime::new().unwrap();
-    let ctx = rquickjs::Context::full(&rt).unwrap();
+    let ctx = bifrost_sandbox::Sandbox::new(32 * 1024 * 1024, Duration::from_secs(5)).unwrap();
     ctx.with(|ctx| {
         let script = format!(
             r#"

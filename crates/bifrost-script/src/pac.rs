@@ -1,8 +1,7 @@
 use std::net::{IpAddr, ToSocketAddrs};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use rquickjs::{Context, Function, Runtime};
+use bifrost_sandbox::js::{self, Function};
 
 use crate::{Result, ScriptError};
 
@@ -67,36 +66,27 @@ impl PacEngine {
             ));
         }
 
-        let runtime = Runtime::new().map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
-        runtime.set_memory_limit(self.config.max_memory);
-        let context =
-            Context::full(&runtime).map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
-        context.with(|js_ctx| {
-            install_pac_helpers(&js_ctx)?;
-            remove_dangerous_globals(&js_ctx);
-            Ok::<(), ScriptError>(())
-        })?;
+        let context = bifrost_sandbox::Sandbox::new(
+            self.config.max_memory,
+            Duration::from_millis(self.config.timeout_ms),
+        )
+        .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+        context.with(|js_ctx| install_pac_helpers(&js_ctx))?;
 
         // Only charge the untrusted PAC program against its execution budget.
         // QuickJS context creation and installation of Bifrost's trusted PAC
         // helpers can be delayed by scheduler pressure or coverage
         // instrumentation; counting that setup time caused harmless PAC files
         // to fail closed before their script started running.
-        let deadline = Arc::new(Instant::now() + Duration::from_millis(self.config.timeout_ms));
-        let interrupt_deadline = deadline.clone();
-        runtime.set_interrupt_handler(Some(Box::new(move || {
-            Instant::now() >= *interrupt_deadline
-        })));
-
         let raw = context.with(|js_ctx| {
             js_ctx.eval::<(), _>(script).map_err(|e| {
-                if Instant::now() >= *deadline {
+                if context.expired() {
                     ScriptError::Timeout(self.config.timeout_ms)
                 } else {
                     ScriptError::ExecutionFailed(format_js_error(&js_ctx, e))
                 }
             })?;
-            if Instant::now() >= *deadline {
+            if context.expired() {
                 return Err(ScriptError::Timeout(self.config.timeout_ms));
             }
             let globals = js_ctx.globals();
@@ -106,7 +96,7 @@ impl PacEngine {
             let result: String = finder
                 .call((url.to_string(), host.to_string()))
                 .map_err(|e| {
-                    if Instant::now() >= *deadline {
+                    if context.expired() {
                         ScriptError::Timeout(self.config.timeout_ms)
                     } else {
                         ScriptError::ExecutionFailed(format_js_error(&js_ctx, e))
@@ -115,7 +105,7 @@ impl PacEngine {
             Ok::<String, ScriptError>(result)
         })?;
 
-        if Instant::now() >= *deadline {
+        if context.expired() {
             return Err(ScriptError::Timeout(self.config.timeout_ms));
         }
 
@@ -172,7 +162,7 @@ pub fn parse_pac_decision(raw: &str) -> Result<PacDecision> {
     )))
 }
 
-fn install_pac_helpers(js_ctx: &rquickjs::Ctx<'_>) -> Result<()> {
+fn install_pac_helpers(js_ctx: &js::Ctx<'_>) -> Result<()> {
     let globals = js_ctx.globals();
 
     globals
@@ -257,21 +247,7 @@ fn install_pac_helpers(js_ctx: &rquickjs::Ctx<'_>) -> Result<()> {
     Ok(())
 }
 
-fn remove_dangerous_globals(js_ctx: &rquickjs::Ctx<'_>) {
-    let globals = js_ctx.globals();
-    for name in [
-        "eval",
-        "Function",
-        "fetch",
-        "XMLHttpRequest",
-        "require",
-        "process",
-    ] {
-        let _ = globals.remove(name);
-    }
-}
-
-fn format_js_error(js_ctx: &rquickjs::Ctx<'_>, err: rquickjs::Error) -> String {
+fn format_js_error(js_ctx: &js::Ctx<'_>, err: js::Error) -> String {
     let exc = js_ctx.catch();
     if exc.is_exception() || exc.is_error() {
         if let Some(obj) = exc.as_object() {
@@ -552,6 +528,18 @@ function FindProxyForURL(url, host) {
             .to_string();
 
         assert!(err.contains("pac boom"));
+    }
+
+    #[test]
+    fn interrupts_top_level_pac_before_finder_lookup() {
+        let engine = PacEngine::new(PacEngineConfig {
+            timeout_ms: 10,
+            ..Default::default()
+        });
+        let err = engine
+            .evaluate("while (true) {}", "https://example.com/", "example.com")
+            .unwrap_err();
+        assert!(matches!(err, ScriptError::Timeout(10)));
     }
 
     #[test]

@@ -7,7 +7,7 @@ license-file.workspace = true
 description = "JavaScript scripting engine for Bifrost proxy"
 
 [dependencies]
-rquickjs = { version = "0.15", features = ["futures", "macro"] }
+bifrost-sandbox = { path = "../bifrost-sandbox" }
 tokio.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

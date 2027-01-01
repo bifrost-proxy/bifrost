@@ -37,6 +37,8 @@ Bifrost Remote Invoke 当前已支持只读诊断（`query.readonly`）、受控
 
 ### 2.1 新增 Crate：`crates/bifrost-automation`
 
+REPL 通过 [QuickJS 沙箱](quickjs-sandbox.md) 的异步入口创建会话，自动化模块负责宿主绑定、授权与取消。
+
 职责单一、跨平台可测、零外部 Node 运行时依赖，拆分为以下子模块：
 
 ```text

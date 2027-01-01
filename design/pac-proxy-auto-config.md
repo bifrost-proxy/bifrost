@@ -177,13 +177,13 @@ pub fn parse_pac_decision(raw: &str) -> Result<PacDecision>;
 
 1. 从 `ValueSource` 加载 PAC 脚本文本。
 2. 以 `source_id + sha256(script)` 为 key 编译并缓存。
-3. rquickjs 创建 PAC 专用 runtime/context。
+3. 通过 `bifrost-sandbox` 创建 PAC 专用 runtime/context。
 4. 注入 PAC helper。
 5. 调用 `FindProxyForURL(url, host)`。
 6. 按分号顺序解析候选链。
 7. 选择第一个 Bifrost 支持的 hop；未来 Phase 3 允许失败后 fallback。
 
-复用 `bifrost-script` 的 rquickjs 底层依赖，但 PAC 执行器 API 独立，不暴露 `net.fetch`、文件 API、请求/响应脚本上下文。
+复用 [QuickJS 沙箱](quickjs-sandbox.md) 的同步入口，但 PAC 执行器 API 独立，不暴露 `net.fetch`、文件 API、请求/响应脚本上下文。
 
 ### PAC helper（首期）
 

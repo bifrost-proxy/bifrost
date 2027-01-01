@@ -12,7 +12,7 @@ dirs = { workspace = true }
 futures-util = "0.3"
 parking_lot = { workspace = true }
 reqwest = { workspace = true }
-rquickjs = { version = "0.15", features = ["futures", "macro"] }
+bifrost-sandbox = { path = "../bifrost-sandbox" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
