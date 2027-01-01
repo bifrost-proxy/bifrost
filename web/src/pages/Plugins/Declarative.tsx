@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import {
   Alert,
   Button,
@@ -25,6 +25,7 @@ function ActionForm({
   action: Action;
   run: Invoke;
 }) {
+  const formId = useId();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [output, setOutput] = useState("");
@@ -57,7 +58,12 @@ function ActionForm({
     }
   }
   return (
-    <Form layout="vertical" initialValues={defaults} onFinish={submit}>
+    <Form
+      name={formId}
+      layout="vertical"
+      initialValues={defaults}
+      onFinish={submit}
+    >
       <Typography.Paragraph type="secondary">
         {action.description}
       </Typography.Paragraph>

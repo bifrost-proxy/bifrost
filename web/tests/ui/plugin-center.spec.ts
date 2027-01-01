@@ -88,6 +88,7 @@ test("both plugin views share revisions and revoke the sandbox", async ({
   await page.goto("/_bifrost/plugins/lab/desk");
   await page.locator("#token").fill("a".repeat(64));
   await page.locator("button[type=submit]").click();
+  await expect(page.getByLabel("name", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: /Add swatch/ }).click();
   await expect(page.locator(".ant-statistic-content")).toHaveText(["1", "1"]);
   await page.getByRole("tab", { name: /Gallery/ }).click();
@@ -176,4 +177,110 @@ test("owner inspects collection schemas without exposing records", async ({
   await expect(page.getByText("ledger", { exact: true })).toBeVisible();
   await expect(page.getByText("Indexed", { exact: true })).toHaveCount(2);
   await expect(page.getByText("units", { exact: true })).toBeVisible();
+});
+
+test("family requests leave both views through the trusted preview and disappear on downgrade", async ({
+  page,
+}) => {
+  const family = (file: string) =>
+    readFileSync(
+      new URL("../../../examples/plugins/family/" + file, import.meta.url),
+      "utf8",
+    );
+  const pack = JSON.parse(family("manifest.json"));
+  const requests: string[] = [];
+  let granted = true;
+  let key = "";
+  await page.routeWebSocket("**/_bifrost/api/push**", () => {});
+  await page.route("**/_bifrost/api/security/csrf", (r) =>
+    r.fulfill({ json: { csrf_token: "fixture" } }),
+  );
+  await page.route("**/_bifrost/api/plugins", async (route) => {
+    const body = route.request().postDataJSON();
+    const reply = (json: unknown) => route.fulfill({ json });
+    const instance = {
+      id: "home",
+      plugin: "family",
+      title: pack.title,
+      space: "demo",
+      enabled: true,
+      generation: "g",
+      revision: 1,
+      accessVersion: granted ? "spend" : "browse",
+    };
+    if (body.op === "list")
+      return reply({ role: "space", instances: [instance] });
+    expect(body.instance).toBe("home");
+    if (body.op === "describe") {
+      const allowed = (id: string) =>
+        id === "summary" || (granted && ["award", "debit"].includes(id));
+      return reply({
+        ...pack,
+        actions: pack.actions.filter((a: { id: string }) => allowed(a.id)),
+        approvals: granted ? [{ ...pack.approvals[0], can_request: true }] : [],
+        views: pack.views.map(
+          (v: { actions: string[]; components?: { action?: string }[] }) => ({
+            ...v,
+            actions: v.actions.filter(allowed),
+            components: v.components?.filter(
+              (c) => !c.action || allowed(c.action),
+            ),
+          }),
+        ),
+        react: family("view.js"),
+      });
+    }
+    if (body.op === "run") {
+      expect(body.action).toBe("summary");
+      return reply({
+        revision: 1,
+        output: { mine: 5, total: 1, balance: 5, reminders: 0, rows: [] },
+      });
+    }
+    expect(body.op).toBe("approval");
+    expect(granted).toBe(true);
+    if (body.command === "list") return reply([]);
+    requests.push(body.command);
+    expect(body.input).toEqual({ note: "Story time", units: 2 });
+    expect(body.action).toBe("debit");
+    if (body.command === "preview") {
+      key = body.key;
+      return reply({
+        action: "debit",
+        status: "preview",
+        revision: 1,
+        digest: "quote",
+        output: { balance: 3 },
+      });
+    }
+    expect(body.key).toBe(key);
+    expect(body.digest).toBe("quote");
+    return reply({ id: "one", status: "pending", revision: 1 });
+  });
+  await page.goto("/_bifrost/plugins/home/book");
+  await page.locator("#token").fill("a".repeat(64));
+  await page.locator("button[type=submit]").click();
+  const notes = page.getByLabel("note", { exact: true });
+  await expect(notes).toHaveCount(2);
+  await expect(notes.nth(0)).toHaveValue("Reading");
+  await expect(notes.nth(1)).toHaveValue("Story time");
+  await page.getByRole("button", { name: /申请兑换/ }).click();
+  const submit = page.getByRole("button", { name: "Submit request" });
+  await expect(submit).toBeVisible();
+  await page.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(submit).toBeHidden();
+  await page.getByRole("tab", { name: /Cards/ }).click();
+  const frame = page.frameLocator("iframe[title*='Cards']");
+  await frame.getByRole("button", { name: "Request 2 points" }).click();
+  await submit.click();
+  await expect(page.getByRole("dialog", { name: "Approvals" })).toBeVisible();
+  expect(requests).toEqual(["preview", "preview", "request"]);
+  granted = false;
+  await page.evaluate(() =>
+    window.dispatchEvent(new Event("bifrost-plugins-changed")),
+  );
+  await expect(page.getByRole("dialog", { name: "Approvals" })).toHaveCount(0);
+  await expect(frame.getByRole("heading")).toHaveText("5");
+  await expect(frame.getByRole("button")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Approvals" })).toHaveCount(0);
 });
