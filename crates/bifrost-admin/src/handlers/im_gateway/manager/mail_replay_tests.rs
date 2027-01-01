@@ -115,6 +115,8 @@ async fn until(seconds: u64, check: impl Fn() -> bool) {
     .expect("test event did not arrive");
 }
 
+// Session epochs live in the global agent home. Each runner fixture needs
+// a fresh home as well as a fresh manager database, even across test processes.
 fn setup(root: &std::path::Path, endpoint: &str, providers: &[&str]) -> SharedImGatewayService {
     let service = Arc::new(ImGatewayService::new(root));
     for &id in providers {
@@ -159,6 +161,7 @@ else:
 async fn mailbox_replay_fix_slow_session_does_not_block_another() {
     let _lock = http_tests::env_lock().lock().await;
     let d = tempfile::tempdir().unwrap();
+    let _data_dir = crate::test_env::BifrostDataDirGuard::set(d.path());
     let s = setup(
         d.path(),
         "http://127.0.0.1:1",
@@ -207,6 +210,7 @@ async fn ack_during_callback(id: &str, via_cli: bool) {
     let _allow = EnvVarGuard::set("BIFROST_E2E_ALLOW_FEISHU_LOOPBACK_BASE_URL", "1");
     let (endpoint, calls, channel) = http_tests::spawn_fake_feishu_server().await;
     let d = tempfile::tempdir().unwrap();
+    let _data_dir = crate::test_env::BifrostDataDirGuard::set(d.path());
     let s = setup(d.path(), &endpoint, &[id]);
     assert_eq!(s.provider_store.get(id).unwrap().base_url, Some(endpoint));
     let session = &format!("{id}:ou_owner");
@@ -279,6 +283,7 @@ async fn ack_during_callback(id: &str, via_cli: bool) {
 async fn mailbox_replay_fix_aborted_dispatch_returns_checkout() {
     let _lock = http_tests::env_lock().lock().await;
     let d = tempfile::tempdir().unwrap();
+    let _data_dir = crate::test_env::BifrostDataDirGuard::set(d.path());
     let s = setup(d.path(), "http://127.0.0.1:1", &["slow-replay-abort"]);
     let session = "slow-replay-abort:ou_owner";
     put(
@@ -356,6 +361,7 @@ async fn mailbox_replay_fix_lease_loss_does_not_cancel_foreground() {
     let _allow = EnvVarGuard::set("BIFROST_E2E_ALLOW_FEISHU_LOOPBACK_BASE_URL", "1");
     let (endpoint, calls, channel) = http_tests::spawn_fake_feishu_server().await;
     let d = tempfile::tempdir().unwrap();
+    let _data_dir = crate::test_env::BifrostDataDirGuard::set(d.path());
     let s = setup(d.path(), &endpoint, &["slow-replay-foreground"]);
     let session = "slow-replay-foreground:ou_owner";
     assert_eq!(
@@ -427,6 +433,7 @@ async fn mailbox_replay_fix_lease_loss_does_not_cancel_foreground() {
 async fn mailbox_replay_fix_caps_parallel_sessions_and_refills_slots() {
     let _lock = http_tests::env_lock().lock().await;
     let d = tempfile::tempdir().unwrap();
+    let _data_dir = crate::test_env::BifrostDataDirGuard::set(d.path());
     let ids = (0..=super::MAX_ACTIVE_SESSIONS)
         .map(|i| format!("slow-replay-limit-{i}"))
         .collect::<Vec<_>>();
