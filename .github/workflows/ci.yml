@@ -711,6 +711,49 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  sandbox-perf:
+    name: QuickJS performance and memory
+    needs: [build-linux-x86]
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      BIFROST_BIN: ${{ github.workspace }}/target/release/bifrost
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: bifrost-release-linux
+          path: target/release
+      - name: Check benchmark gate contracts
+        run: |
+          chmod +x "$BIFROST_BIN"
+          python3 -m unittest discover -s scripts/ci/tests -p test_sandbox_perf.py
+      - name: Load recent passing main samples
+        uses: actions/cache/restore@v4
+        with:
+          path: target/sandbox-history
+          key: quickjs-linux-x64-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: quickjs-linux-x64-v1-
+      - name: Measure cold start, IPC, proxy latency, RSS and recycling
+        run: python3 -u e2e-tests/tests/quickjs_benchmark.py
+      - name: Enforce performance and memory budgets
+        run: python3 scripts/ci/sandbox_perf.py --record
+      - name: Publish benchmark report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sandbox-perf-linux
+          path: |
+            target/sandbox-perf.json
+            target/bench-*.log
+          retention-days: 14
+      - name: Save passing main samples
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: target/sandbox-history
+          key: quickjs-linux-x64-v1-${{ github.run_id }}-${{ github.run_attempt }}
+
   e2e-private-network:
     name: E2E Private Network and sing-box profiles (Linux)
     needs: [build-linux-x86]
