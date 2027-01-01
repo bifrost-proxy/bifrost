@@ -1286,10 +1286,10 @@ fn extract_inline_content(value: &str) -> String {
 
 fn get_tls_client_config(unsafe_ssl: bool) -> rustls::ClientConfig {
     bifrost_tls::init_crypto_provider();
-    use rustls::{ClientConfig, RootCertStore};
+    use rustls::RootCertStore;
 
     if unsafe_ssl {
-        ClientConfig::builder()
+        bifrost_tls::client_config_builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoCertificateVerification {}))
             .with_no_client_auth()
@@ -1299,7 +1299,7 @@ fn get_tls_client_config(unsafe_ssl: bool) -> rustls::ClientConfig {
             let _ = root_store.add(rustls::pki_types::CertificateDer::from(cert_der.clone()));
         }
 
-        ClientConfig::builder()
+        bifrost_tls::client_config_builder()
             .with_root_certificates(root_store)
             .with_no_client_auth()
     }

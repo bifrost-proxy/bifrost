@@ -139,7 +139,7 @@ pub(super) fn local(db: &Connection, job: &Job) -> Result<Value> {
             let text = t.input["text"].as_str().ok_or(Error::Denied)?;
             if r == "text.sha256" {
                 use sha2::{Digest, Sha256};
-                Ok(json!({"sha256":format!("{:x}",Sha256::digest(text.as_bytes()))}))
+                Ok(json!({"sha256":hex::encode(Sha256::digest(text.as_bytes()))}))
             } else {
                 let qr =
                     qrcode::QrCode::new(text).map_err(|_| Error::Invalid("invalid QR data"))?;

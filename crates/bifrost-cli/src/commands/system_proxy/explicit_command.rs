@@ -150,7 +150,7 @@ pub(super) fn request_admin_proxy_change(
             println!("✓ System proxy {} via running Bifrost", if enabled { "enabled" } else { "disabled" });
             Ok(())
         }
-        Err(ureq::Error::Status(code, response)) => {
+        Err(bifrost_core::admin_http::Error::Status(code, response)) => {
             let body = response.into_json::<serde_json::Value>().ok();
             let message = body.as_ref().and_then(|body| body.get("message"))
                 .and_then(|value| value.as_str()).unwrap_or("request was not confirmed");

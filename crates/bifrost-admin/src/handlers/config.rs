@@ -2610,8 +2610,8 @@ mod coverage_boost_v2 {
         (base, handle)
     }
 
-    fn put_json(url: &str, body: serde_json::Value) -> ureq::Response {
-        match ureq::AgentBuilder::new()
+    fn put_json(url: &str, body: serde_json::Value) -> bifrost_core::admin_http::Response {
+        match bifrost_core::admin_http::AgentBuilder::default()
             .build()
             .put(url)
             .set("content-type", "application/json")
@@ -2620,7 +2620,7 @@ mod coverage_boost_v2 {
             Ok(resp) => resp,
             // ureq treats any non-2xx status as an error; tests asserting on
             // 4xx responses still need the underlying Response.
-            Err(ureq::Error::Status(_, resp)) => resp,
+            Err(bifrost_core::admin_http::Error::Status(_, resp)) => resp,
             Err(other) => panic!("config api request failed: {other}"),
         }
     }
@@ -2656,7 +2656,7 @@ mod coverage_boost_v2 {
         let harness = TestAdminState::builder().build();
         let (base, _handle) = spawn_config_api_server(harness.state().clone()).await;
         let url = format!("{base}/api/config/vpn/quic");
-        let client = ureq::AgentBuilder::new().build();
+        let client = bifrost_core::admin_http::AgentBuilder::default().build();
         crate::vpn::health::tests::check_api(&url, &client, harness.state());
         crate::vpn::quic_metrics::tests::check_api(&url, &client, harness.state());
     }
@@ -2666,7 +2666,7 @@ mod coverage_boost_v2 {
         let harness = TestAdminState::builder().build();
         let (base, _handle) = spawn_config_api_server(harness.state().clone()).await;
         let url = format!("{base}/api/config/vpn/quic");
-        let client = ureq::AgentBuilder::new().build();
+        let client = bifrost_core::admin_http::AgentBuilder::default().build();
         let body = client.get(&url).call().unwrap().into_string().unwrap();
         let initial: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(initial, json!(bifrost_storage::VpnQuic::default()));
@@ -2684,7 +2684,7 @@ mod coverage_boost_v2 {
         );
         assert!(matches!(
             client.post(&url).call(),
-            Err(ureq::Error::Status(405, _))
+            Err(bifrost_core::admin_http::Error::Status(405, _))
         ));
     }
 
@@ -2693,7 +2693,7 @@ mod coverage_boost_v2 {
         let harness = TestAdminState::builder().build();
         let (base, _handle) = spawn_config_api_server(harness.state().clone()).await;
         let url = format!("{base}/api/config/vpn/tunnel");
-        let client = ureq::AgentBuilder::new().build();
+        let client = bifrost_core::admin_http::AgentBuilder::default().build();
         let body = client.get(&url).call().unwrap().into_string().unwrap();
         let initial: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(initial, json!(bifrost_storage::TunnelTuning::default()));
@@ -2719,7 +2719,7 @@ mod coverage_boost_v2 {
         );
         assert!(matches!(
             client.post(&url).call(),
-            Err(ureq::Error::Status(405, _))
+            Err(bifrost_core::admin_http::Error::Status(405, _))
         ));
     }
 
@@ -2728,7 +2728,7 @@ mod coverage_boost_v2 {
         let harness = TestAdminState::builder().build();
         let (base, _handle) = spawn_config_api_server(harness.state().clone()).await;
         let url = format!("{base}/api/config/vpn");
-        let client = ureq::AgentBuilder::new().build();
+        let client = bifrost_core::admin_http::AgentBuilder::default().build();
         let listeners = format!("{url}/listeners");
         let snapshot = || {
             client
@@ -2770,11 +2770,11 @@ mod coverage_boost_v2 {
         );
         assert!(matches!(
             client.post(&manage_url).call(),
-            Err(ureq::Error::Status(405, _))
+            Err(bifrost_core::admin_http::Error::Status(405, _))
         ));
         assert!(matches!(
             client.post(&listeners).call(),
-            Err(ureq::Error::Status(405, _))
+            Err(bifrost_core::admin_http::Error::Status(405, _))
         ));
         let body = client.get(&url).call().unwrap().into_string().unwrap();
         let public: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -2791,7 +2791,7 @@ mod coverage_boost_v2 {
         );
         assert!(matches!(
             client.post(&url).call(),
-            Err(ureq::Error::Status(405, _))
+            Err(bifrost_core::admin_http::Error::Status(405, _))
         ));
     }
 
@@ -2888,14 +2888,14 @@ mod coverage_boost_v2 {
         let (base, _handle) = spawn_config_api_server(state).await;
         let url = format!("{}/api/config/tls", base);
 
-        let resp = match ureq::AgentBuilder::new()
+        let resp = match bifrost_core::admin_http::AgentBuilder::default()
             .build()
             .put(&url)
             .set("content-type", "application/json")
             .send_string("not-json")
         {
             Ok(resp) => resp,
-            Err(ureq::Error::Status(_, resp)) => resp,
+            Err(bifrost_core::admin_http::Error::Status(_, resp)) => resp,
             Err(other) => panic!("config api request failed: {other}"),
         };
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST.as_u16());

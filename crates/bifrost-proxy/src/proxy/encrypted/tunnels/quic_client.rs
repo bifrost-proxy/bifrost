@@ -318,12 +318,14 @@ fn build_client_config(spec: &QuicUpstreamSpec) -> Result<quinn::ClientConfig> {
 
     let mut tls = if let Some(ech) = &spec.ech {
         rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_ech(ech.mode())
         .map_err(|e| BifrostError::Tls(e.to_string()))?
     } else {
-        rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+        rustls::ClientConfig::builder_with_provider(bifrost_tls::crypto_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("TLS 1.3 supported")
     }
     .with_root_certificates(roots)
     .with_no_client_auth();

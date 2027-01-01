@@ -98,10 +98,11 @@ impl Loopback {
     fn connect(&self, addr: SocketAddr) -> io::Result<(Endpoint, quinn::Connecting)> {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(self.ca.clone()).map_err(io::Error::other)?;
-        let mut tls =
-            rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-                .with_root_certificates(roots)
-                .with_no_client_auth();
+        let mut tls = rustls::ClientConfig::builder_with_provider(bifrost_tls::crypto_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("TLS 1.3 supported")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
         tls.alpn_protocols = vec![b"h3".to_vec()];
         let crypto =
             quinn::crypto::rustls::QuicClientConfig::try_from(tls).map_err(io::Error::other)?;

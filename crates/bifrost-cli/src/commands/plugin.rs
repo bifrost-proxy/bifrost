@@ -202,7 +202,7 @@ pub(super) fn request(port: u16, body: &Value) -> std::result::Result<Value, Str
         .send_json(body);
     match response {
         Ok(r) => r.into_json().map_err(|e| e.to_string()),
-        Err(ureq::Error::Status(code, r)) => Err(format!(
+        Err(bifrost_core::admin_http::Error::Status(code, r)) => Err(format!(
             "plugin request failed ({code}): {}",
             r.into_string().unwrap_or_default()
         )),

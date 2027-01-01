@@ -11,7 +11,7 @@ use tokio_tungstenite::{accept_async, client_async};
 
 fn admin_http_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
-        .danger_accept_invalid_certs(true)
+        .tls_danger_accept_invalid_certs(true)
         .no_proxy()
         .build()
         .map_err(|e| format!("Failed to create admin HTTP client: {}", e))

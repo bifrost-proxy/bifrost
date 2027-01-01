@@ -22,3 +22,7 @@
 ## 验证
 
 在仓库根目录运行 `cargo test --manifest-path vendor/bifrost-chrono/Cargo.toml --locked --features serde --lib --test bifrost`，再运行根和桌面测试。独立测试锁文件不参与产品构建。CI 中的 Linux 单元测试会运行相同命令。更新此包时另行执行 `cargo audit --file vendor/bifrost-chrono/Cargo.lock --deny unmaintained --deny unsound --deny yanked`。
+
+## 每周上游复核
+
+[自动检查](../../scripts/ci/check_chrono_upstream.py) 以 0.4.46 发布归档和两个已审阅的 RustSec 公告为基准。RUSTSEC-2020-0159 已由上游 0.4.20 修复，RUSTSEC-2026-0543 记录上游停止维护。出现新版本、撤回、校验值变化或公告增删改时，先审阅差异、回移必要修复并复测，再更新脚本中的基准并在此记录结论。

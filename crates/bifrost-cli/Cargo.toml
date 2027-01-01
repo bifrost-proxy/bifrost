@@ -31,13 +31,13 @@ bifrost-power = { path = "../bifrost-power" }
 bifrost-automation = { path = "../bifrost-automation" }
 parking_lot.workspace = true
 tracing.workspace = true
-notify = "6"
+notify = "9"
 tokio.workspace = true
 clap.workspace = true
 clap_complete.workspace = true
 dirs.workspace = true
-dialoguer = "0.11"
-bcrypt = "0.17"
+dialoguer = "0.12"
+bcrypt = "0.19"
 toml.workspace = true
 ipnet.workspace = true
 bytes.workspace = true
@@ -51,18 +51,17 @@ regex = "1"
 futures = "0.3"
 reqwest = { workspace = true, features = ["blocking", "json"] }
 flate2 = "1"
-ureq.workspace = true
 chrono.workspace = true
-colored = "2"
+colored = "3"
 tempfile = "3"
 zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 ratatui = { version = "0.30.1", features = ["crossterm_0_28"] }
-crossterm = "0.28"
-tokio-tungstenite = "0.26"
-base64 = "0.22"
-qrcode = "0.14"
+crossterm = "0.29"
+tokio-tungstenite = "0.30"
+base64 = "0.23"
+qrcode = "0.15"
 ring = "0.17"
-zstd = "0.13"
+zstd = "0.14"
 uuid.workspace = true
 fs2 = "0.4"
 unicode-normalization = "0.1"
@@ -74,19 +73,19 @@ plist = "1"
 
 # On macOS even a one-PID refresh otherwise wakes the global Rayon pool.
 [target.'cfg(target_os = "macos")'.dependencies.sysinfo]
-version = "0.31"
+version = "0.40"
 default-features = false
 features = ["system", "disk"]
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
-sysinfo = "0.31"
+sysinfo = "0.40"
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.28", features = ["signal", "process", "fs"] }
+nix = { version = "0.32", features = ["signal", "process", "fs"] }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_System_Console",
     "Win32_Foundation",
     "Win32_System_Threading",
@@ -103,9 +102,9 @@ tracing-subscriber = { workspace = true, features = ["env-filter"] }
 tracing-appender.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
-tray-icon = "0.19"
-muda = "0.15"
-tao = { version = "0.37.3", default-features = false }
+tray-icon = "0.29"
+muda = "0.22"
+tao = { version = "0.38", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png"] }
 fontdue = "0.9.5"
 core-foundation = "0.10"
@@ -139,7 +138,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
 ] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-tray-icon = "0.19"
-muda = "0.15"
-tao = { version = "0.37.3", default-features = false }
+tray-icon = "0.29"
+muda = "0.22"
+tao = { version = "0.38", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png", "ico"] }

@@ -301,7 +301,7 @@ mod tests {
 
     fn config() -> rustls::ClientConfig {
         crate::ensure_crypto_provider();
-        rustls::ClientConfig::builder()
+        bifrost_tls::client_config_builder()
             .with_root_certificates(rustls::RootCertStore::empty())
             .with_no_client_auth()
     }

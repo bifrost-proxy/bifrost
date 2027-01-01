@@ -6184,9 +6184,10 @@ async fn handle_intercepted_websocket(
             && lower != "sec-websocket-protocol"
             && lower != "sec-websocket-extensions"
         {
-            if let (Ok(header_name), Ok(header_value)) =
-                (name.parse::<HeaderName>(), value.parse::<HeaderValue>())
-            {
+            if let (Ok(header_name), Ok(header_value)) = (
+                name.parse::<HeaderName>(),
+                HeaderValue::from_bytes(value.as_bytes()),
+            ) {
                 passthrough_response_headers.insert(header_name, header_value);
             }
         }
@@ -7129,7 +7130,7 @@ fn apply_resolved_req_headers_to_outgoing_request<B>(
     for (name, value) in req_headers {
         let header_name = HeaderName::from_bytes(name.as_bytes())
             .map_err(|_| format!("invalid request header name: {name}"))?;
-        let header_value = HeaderValue::from_str(value)
+        let header_value = HeaderValue::from_bytes(value.as_bytes())
             .map_err(|_| format!("invalid request header value for header: {name}"))?;
         if verbose_logging {
             info!("[{}] [REQ_HEADER] {} = {}", req_id, name, value);

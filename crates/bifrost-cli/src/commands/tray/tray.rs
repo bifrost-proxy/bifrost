@@ -227,11 +227,12 @@ pub fn run(args: TrayArgs) -> Result<(), String> {
 
     let builder = TrayIconBuilder::new()
         .with_menu(Box::new(native_menu.menu.clone()))
-        .with_tooltip(state_tooltip(state))
-        .with_icon(initial_icon_for_builder);
+        .with_tooltip(state_tooltip(state));
+    #[cfg(not(target_os = "macos"))]
+    let builder = builder.with_icon(initial_icon_for_builder);
 
     #[cfg(target_os = "macos")]
-    let builder = builder.with_icon_as_template(true);
+    let builder = builder.with_icon_templated(initial_icon_for_builder);
 
     #[cfg(target_os = "macos")]
     let (tray_icon, mut native_stats_item) = if native_stats_view_enabled {
@@ -486,7 +487,7 @@ pub fn run(args: TrayArgs) -> Result<(), String> {
                 if let Some(native_stats_item) = native_stats_item.as_mut() {
                     native_stats_item.set_tooltip(state_code_tooltip(new_state));
                 } else if let Some(tray_icon) = tray_icon.as_ref() {
-                    let _ = tray_icon.set_icon_with_as_template(Some(new_icon.clone()), true);
+                    let _ = tray_icon.set_icon_templated(Some(new_icon.clone()));
                 }
             }
             #[cfg(not(target_os = "macos"))]
@@ -689,7 +690,7 @@ fn set_menu_bar_stats_indicator(
     let icon = title
         .and_then(menu_bar_stats_icon)
         .unwrap_or_else(|| fallback_icon.clone());
-    let _ = tray_icon.set_icon_with_as_template(Some(icon), true);
+    let _ = tray_icon.set_icon_templated(Some(icon));
 }
 
 #[cfg(target_os = "macos")]
@@ -2869,7 +2870,7 @@ fn hidden_group_candidate(
 }
 
 fn load_group_rules_from_managed_groups(
-    agent: &ureq::Agent,
+    agent: &bifrost_core::admin_http::Agent,
     base: &str,
     groups: &[ManagedGroupForTray],
     active_targets: &[RuleTarget],
@@ -3004,7 +3005,7 @@ fn set_tls_interception_enabled(url: &str, enabled: bool) -> Result<(), String> 
 }
 
 fn load_managed_groups_from_admin(
-    agent: &ureq::Agent,
+    agent: &bifrost_core::admin_http::Agent,
     groups_url: &str,
 ) -> Option<Vec<ManagedGroupForTray>> {
     if remote_group_failure_backoff_active() {
@@ -3123,8 +3124,8 @@ fn clear_remote_group_failure() {
     }
 }
 
-fn http_agent() -> ureq::Agent {
-    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+fn http_agent() -> bifrost_core::admin_http::Agent {
+    static AGENT: OnceLock<bifrost_core::admin_http::Agent> = OnceLock::new();
     AGENT
         .get_or_init(|| {
             bifrost_core::direct_ureq_agent_builder()
@@ -4166,7 +4167,7 @@ fn toggle_single_rule(
 }
 
 fn call_rule_toggle(
-    agent: &ureq::Agent,
+    agent: &bifrost_core::admin_http::Agent,
     admin_url: &str,
     target: &RuleTarget,
     enabled: bool,
@@ -4536,8 +4537,8 @@ fn desktop_owner_executable(
     ) {
         return None;
     }
-    let mut system = System::new();
-    system.refresh_processes(ProcessesToUpdate::All);
+    let mut system = System::new().ok()?;
+    system.refresh_processes(ProcessesToUpdate::All, true);
     let service = system.process(Pid::from_u32(service_pid))?;
     let owner_pid = service.parent()?;
     let executable = system.process(owner_pid)?.exe()?.to_path_buf();

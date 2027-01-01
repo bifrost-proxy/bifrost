@@ -1316,7 +1316,7 @@ mod tests {
             assert!(!transport(value).contains("://"));
         }
         crate::ensure_crypto_provider();
-        let config = rustls::ClientConfig::builder()
+        let config = bifrost_tls::client_config_builder()
             .with_root_certificates(rustls::RootCertStore::empty())
             .with_no_client_auth();
         let mut hello = Vec::new();

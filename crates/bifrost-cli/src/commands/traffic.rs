@@ -8,14 +8,14 @@ use serde_json::Value;
 
 use super::OutputFormat;
 
-fn direct_agent(timeout: Duration) -> ureq::Agent {
+fn direct_agent(timeout: Duration) -> bifrost_core::admin_http::Agent {
     bifrost_core::direct_ureq_agent_builder()
         .redirects(0)
         .timeout(timeout)
         .build()
 }
 
-fn network_request_error(url: &str, e: &ureq::Error) -> BifrostError {
+fn network_request_error(url: &str, e: &bifrost_core::admin_http::Error) -> BifrostError {
     let detail = e.to_string();
     let lower = detail.to_lowercase();
     if lower.contains("connection refused") || lower.contains("connect error") {
@@ -455,7 +455,9 @@ fn fetch_traffic_record(port: u16, id: &str) -> std::result::Result<Value, Fetch
     let agent = direct_agent(Duration::from_secs(10));
     let resp = match super::client::authenticated_request(&agent, "GET", &record_url).call() {
         Ok(r) => r,
-        Err(ureq::Error::Status(404, _)) => return Err(FetchTrafficError::NotFound),
+        Err(bifrost_core::admin_http::Error::Status(404, _)) => {
+            return Err(FetchTrafficError::NotFound)
+        }
         Err(e) => {
             return Err(FetchTrafficError::Other(network_request_error(
                 &record_url,
@@ -1423,7 +1425,7 @@ pub fn run_traffic_auth_status(options: TrafficAuthStatusOptions) -> Result<()> 
     let agent = direct_agent(Duration::from_secs(10));
     let resp = match super::client::authenticated_request(&agent, "GET", &url).call() {
         Ok(r) => r,
-        Err(ureq::Error::Status(404, _)) => {
+        Err(bifrost_core::admin_http::Error::Status(404, _)) => {
             return Err(BifrostError::NotFound(format!(
                 "Traffic record '{}' not found",
                 options.id

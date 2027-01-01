@@ -10,7 +10,7 @@ pub(super) fn listener(ip: IpAddr, h3: bool) -> (Endpoint, String) {
     let cert = rcgen::generate_simple_self_signed(vec!["resolver.test".into()]).unwrap();
     let pem = cert.cert.pem();
     let mut cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .unwrap()

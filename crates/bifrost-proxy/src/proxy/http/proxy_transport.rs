@@ -634,7 +634,7 @@ mod tests {
         crate::ensure_crypto_provider();
         let generator = DynamicCertGenerator::new(generate_root_ca().unwrap().into());
         let key = generator.generate_for_domain("127.0.0.1").unwrap();
-        let fingerprint = format!("{:x}", Sha256::digest(key.cert[0].as_ref()));
+        let fingerprint = hex::encode(Sha256::digest(key.cert[0].as_ref()));
         let acceptor = TlsAcceptor::from(TlsConfig::build_server_config(&key).unwrap());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy = format!("https://user:pass@{}", listener.local_addr().unwrap());

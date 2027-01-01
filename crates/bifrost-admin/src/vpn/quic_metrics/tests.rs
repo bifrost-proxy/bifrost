@@ -272,7 +272,11 @@ fn sanitize_close_reason_covers_categories() {
     assert_eq!(sanitize_close_reason("unknown blob"), "closed");
 }
 
-pub(crate) fn check_api(url: &str, client: &ureq::Agent, state: SharedAdminState) {
+pub(crate) fn check_api(
+    url: &str,
+    client: &bifrost_core::admin_http::Agent,
+    state: SharedAdminState,
+) {
     let base = format!("{url}/connections");
     // Empty list returns valid pagination structure.
     let empty: serde_json::Value = client.get(&base).call().unwrap().into_json().unwrap();
@@ -283,7 +287,7 @@ pub(crate) fn check_api(url: &str, client: &ureq::Agent, state: SharedAdminState
     // Reject unsupported methods & invalid query parameters.
     assert!(matches!(
         client.post(&base).call(),
-        Err(ureq::Error::Status(405, _))
+        Err(bifrost_core::admin_http::Error::Status(405, _))
     ));
     for bad_query in [
         "role=unknown",
@@ -295,28 +299,28 @@ pub(crate) fn check_api(url: &str, client: &ureq::Agent, state: SharedAdminState
     ] {
         assert!(matches!(
             client.get(&format!("{base}?{bad_query}")).call(),
-            Err(ureq::Error::Status(400, _))
+            Err(bifrost_core::admin_http::Error::Status(400, _))
         ));
     }
     assert!(matches!(
         client.get(&format!("{base}/qc-missing")).call(),
-        Err(ureq::Error::Status(404, _))
+        Err(bifrost_core::admin_http::Error::Status(404, _))
     ));
     assert!(matches!(
         client.get(&format!("{base}/qc-1/extra/path")).call(),
-        Err(ureq::Error::Status(404, _))
+        Err(bifrost_core::admin_http::Error::Status(404, _))
     ));
     assert!(matches!(
         client.post(&format!("{base}/qc-missing")).call(),
-        Err(ureq::Error::Status(405, _))
+        Err(bifrost_core::admin_http::Error::Status(405, _))
     ));
     assert!(matches!(
         client.get(&format!("{base}/qc-missing/sampling")).call(),
-        Err(ureq::Error::Status(405, _))
+        Err(bifrost_core::admin_http::Error::Status(405, _))
     ));
     assert!(matches!(
         client.delete(&format!("{base}/qc-missing/sampling")).call(),
-        Err(ureq::Error::Status(404, _))
+        Err(bifrost_core::admin_http::Error::Status(404, _))
     ));
 
     // Register inbound & upstream connections and test filtering, detail, and release.

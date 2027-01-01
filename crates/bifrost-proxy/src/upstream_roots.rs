@@ -97,9 +97,12 @@ mod linux {
             std::fs::remove_file(&path).unwrap();
             std::fs::remove_dir(&dir).unwrap();
             assert_eq!(store.len(), n + 1);
-            let verifier = WebPkiServerVerifier::builder(Arc::new(store))
-                .build()
-                .unwrap();
+            let verifier = WebPkiServerVerifier::builder_with_provider(
+                Arc::new(store),
+                bifrost_tls::crypto_provider(),
+            )
+            .build()
+            .unwrap();
             let verify = |ca, name: &'static str| {
                 let key = bifrost_tls::DynamicCertGenerator::new(ca)
                     .generate_for_domain("service.test")

@@ -305,6 +305,24 @@ impl Default for BreakpointManager {
 
 pub type SharedBreakpointManager = Arc<BreakpointManager>;
 
+/// Decode header edits identically for API validation and forwarding.
+/// Snapshots represent each original byte as a Latin-1 character. HTTP 1.6
+/// accepts non-ASCII header values only through its byte-oriented API.
+pub fn edited_header_value(
+    value: &str,
+) -> Result<hyper::header::HeaderValue, hyper::header::InvalidHeaderValue> {
+    let bytes = value
+        .chars()
+        .map(|character| u8::try_from(u32::from(character)))
+        .collect::<Result<Vec<_>, _>>();
+    match bytes {
+        Ok(bytes) => hyper::header::HeaderValue::from_bytes(&bytes),
+        // Newly entered wider Unicode is encoded as UTF-8; the snapshot itself
+        // always uses byte-preserving Latin-1 characters.
+        Err(_) => hyper::header::HeaderValue::from_bytes(value.as_bytes()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

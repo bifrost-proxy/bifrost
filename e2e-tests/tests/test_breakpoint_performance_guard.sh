@@ -123,6 +123,8 @@ class Handler(BaseHTTPRequestHandler):
             "sha256": hashlib.sha256(body).hexdigest(),
             "prefix": body[:16].decode("utf-8", "replace"),
             "breakpoint_header": self.headers.get("X-Breakpoint-Request", ""),
+            "edited_utf8_hex": self.headers.get("X-Note", "").encode("latin-1").hex(),
+            "snapshot_hex": self.headers.get("X-Opaque", "").encode("latin-1").hex(),
         }
         self._send(200, json.dumps(payload))
 
@@ -446,7 +448,7 @@ phase_mismatch_status="$(curl -sS -o "$TMP_DIR/phase-mismatch.json" -D "$TMP_DIR
 assert_cors_origin "$TMP_DIR/phase-mismatch.headers" "tauri://localhost"
 assert_json_value "$(curl -fsS "$(pending_url)")" ".[0].phase" "request"
 
-request_edit_resume_payload="$(jq -c --arg url "http://127.0.0.1:${MOCK_PORT}/request-edited?mode=e2e" '.headers += [["X-Breakpoint-Request","edited"],["X-Duplicate","one"],["X-Duplicate","two"]] | {request_id: .request_id, phase: .phase, method: "PUT", url: $url, headers: .headers, body: "edited-request-body"}' "$REQ_EDIT_EVENT_FILE")"
+request_edit_resume_payload="$(jq -c --arg url "http://127.0.0.1:${MOCK_PORT}/request-edited?mode=e2e" '.headers += [["X-Breakpoint-Request","edited"],["X-Note","中文"],["X-Opaque","ÿ"],["X-Duplicate","one"],["X-Duplicate","two"]] | {request_id: .request_id, phase: .phase, method: "PUT", url: $url, headers: .headers, body: "edited-request-body"}' "$REQ_EDIT_EVENT_FILE")"
 curl -fsS -X POST "$(resume_url)" -H 'Content-Type: application/json' --data "$request_edit_resume_payload" >/dev/null
 wait "$CURL_PID"
 CURL_PID=""
@@ -456,6 +458,8 @@ request_edit_response="$(cat "$REQ_EDIT_OUT")"
 assert_json_value "$request_edit_response" ".len" "19"
 assert_json_value "$request_edit_response" ".prefix" "edited-request-b"
 assert_json_value "$request_edit_response" ".breakpoint_header" "edited"
+assert_json_value "$request_edit_response" ".edited_utf8_hex" "e4b8ade69687"
+assert_json_value "$request_edit_response" ".snapshot_hex" "ff"
 assert_json_value "$request_edit_response" ".method" "PUT"
 assert_json_value "$request_edit_response" ".path" "/request-edited?mode=e2e"
 

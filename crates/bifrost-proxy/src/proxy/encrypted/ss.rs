@@ -13,7 +13,7 @@ use std::{
 };
 
 use bytes::{BufMut, BytesMut};
-use rand::Rng;
+use rand::RngExt;
 use shadowsocks::{
     config::{method_support_eih, ReplayAttackPolicy, ServerType, ServerUser, ServerUserManager},
     context::{Context, SharedContext},
@@ -258,8 +258,8 @@ pub(crate) async fn client_over<T: AsyncRead + AsyncWrite + Unpin>(
     if is_2022 {
         // A header-only 2022 request requires nonempty padding. The library's
         // empty first write can select zero, which peers must reject.
-        let mut rng = rand::thread_rng();
-        let padding = rng.gen_range(1..=900u16);
+        let mut rng = rand::rng();
+        let padding = rng.random_range(1..=900u16);
         request.put_u16(padding);
         let start = request.len();
         request.resize(start + usize::from(padding), 0);

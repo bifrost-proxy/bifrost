@@ -63,7 +63,7 @@ fn test_tls_config() -> (Arc<TlsConfig>, rustls::ClientConfig) {
     });
     let mut roots = rustls::RootCertStore::empty();
     roots.add(ca.certificate_der().unwrap()).unwrap();
-    let mut client_cfg = rustls::ClientConfig::builder()
+    let mut client_cfg = bifrost_tls::client_config_builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
     client_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];

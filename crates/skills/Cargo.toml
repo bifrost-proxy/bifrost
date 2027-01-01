@@ -6,24 +6,25 @@ license-file.workspace = true
 description = "Skill creator storage, validation, registry, execution, and packaging"
 
 [dependencies]
+hex = "0.4"
 chrono.workspace = true
-notify = "6"
+notify = "9"
 parking_lot.workspace = true
 regex.workspace = true
 semver = "1"
 serde.workspace = true
 serde_json.workspace = true
 serde-saphyr = { version = "3.2", default-features = false, features = ["deserialize", "serialize"] }
-sha2 = "0.10"
+sha2 = "0.11"
 tar = "0.4"
 tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["process", "time", "io-util"] }
 tracing.workspace = true
 uuid = { workspace = true, features = ["v4"] }
-walkdir = "2"
+walkdir = "3"
 zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
-zstd = "0.13"
+zstd = "0.14"
 
 [dev-dependencies]
 tempfile.workspace = true

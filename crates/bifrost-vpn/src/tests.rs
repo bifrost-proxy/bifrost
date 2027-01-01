@@ -274,11 +274,12 @@ fn answer(bytes: &[u8], visible: bool) -> Vec<u8> {
         msg.add_answer(Record::from_rdata(
             query.name().clone(),
             8,
-            RData::TXT(hickory_proto::rr::rdata::TXT::from_bytes(vec![
-                b"BF1",
-                &[OTHER.octets()[3]],
-                &[213],
-            ])),
+            RData::TXT(
+                hickory_proto::rr::rdata::TXT::try_new(
+                    [b"BF1".to_vec(), vec![OTHER.octets()[3]], vec![213]].into_iter(),
+                )
+                .unwrap(),
+            ),
         ));
     } else if visible && name == "_sill._tcp.services.bifrost.internal." {
         msg.add_answer(Record::from_rdata(
@@ -858,12 +859,16 @@ fn authenticated_directory_and_local_limits() {
         vec![b"BF1", &[212], &[212]],
         vec![b"BF1", &[212, 212], &[]],
     ] {
-        assert!(
-            directory::Peers::decode(&TXT::from_bytes(data), LOCAL, 8, Instant::now()).is_none()
-        );
+        assert!(directory::Peers::decode(
+            &TXT::try_new(data.into_iter()).unwrap(),
+            LOCAL,
+            8,
+            Instant::now()
+        )
+        .is_none());
     }
     assert!(directory::Peers::decode(
-        &TXT::from_bytes(vec![b"BF1", &[], &[]]),
+        &TXT::try_new([&b"BF1"[..], &[], &[]].into_iter()).unwrap(),
         LOCAL,
         9,
         Instant::now()

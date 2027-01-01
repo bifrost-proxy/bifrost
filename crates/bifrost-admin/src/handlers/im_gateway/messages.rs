@@ -479,7 +479,7 @@ pub(crate) async fn handle_messages_send_body(
     let outbox_send = if let Some(key) = idempotency_key {
         use sha2::{Digest, Sha256};
         let payload = serde_json::to_vec(&prepared).unwrap_or_default();
-        let payload_sha256 = format!("{:x}", Sha256::digest(payload));
+        let payload_sha256 = hex::encode(Sha256::digest(payload));
         match service.outbox_store.begin(
             key,
             &resolved.provider.id,
@@ -1130,7 +1130,7 @@ pub(super) async fn handle_message_bundle_send(
         if body.reply_in_thread {
             hasher.update(b"\x1freply_in_thread:1");
         }
-        let payload_sha256 = format!("{:x}", hasher.finalize());
+        let payload_sha256 = hex::encode(hasher.finalize());
         let part_key = idempotency_key.map(|key| format!("{key}:{index:03}"));
         let stable_client_id = if let Some(key) = part_key.as_deref() {
             match service.outbox_store.begin(

@@ -815,7 +815,9 @@ impl Network {
                             };
                             RData::PTR(PTR(target))
                         }
-                        RecordType::TXT => RData::TXT(TXT::new(vec![String::new()])),
+                        RecordType::TXT => {
+                            RData::TXT(TXT::try_from(String::new()).expect("empty TXT record"))
+                        }
                         _ => {
                             let Ok(target) = Name::from_ascii(format!("{owner}.bifrost.internal."))
                             else {
@@ -1035,9 +1037,12 @@ impl Network {
             response.add_answer(Record::from_rdata(
                 query.name().clone(),
                 8,
-                RData::TXT(hickory_resolver::proto::rr::rdata::TXT::from_bytes(vec![
-                    b"BF1", &full, &scoped,
-                ])),
+                RData::TXT(
+                    hickory_resolver::proto::rr::rdata::TXT::try_new(
+                        [b"BF1".to_vec(), full, scoped].into_iter(),
+                    )
+                    .ok()?,
+                ),
             ));
         } else if let Some((_, ip)) = target {
             if query.query_type() == RecordType::A {

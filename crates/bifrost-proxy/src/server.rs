@@ -684,7 +684,7 @@ impl TlsConfig {
             ));
         };
 
-        let mut server_config = RustlsServerConfig::builder()
+        let mut server_config = bifrost_tls::server_config_builder()
             .with_no_client_auth()
             .with_cert_resolver(Arc::new(SingleCertResolver(certified_key)));
         server_config.alpn_protocols = alpn_protocols.to_vec();
@@ -723,7 +723,7 @@ pub(crate) async fn accept_proxy_client(
 
 fn enable_client_nodelay(socket: &Socket, peer_addr: SocketAddr) {
     // Keep small response chunks from waiting for the client's delayed ACK.
-    if let Err(error) = socket.set_nodelay(true) {
+    if let Err(error) = socket.set_tcp_nodelay(true) {
         warn!(%peer_addr, %error, "Failed to enable TCP_NODELAY on proxy client connection");
     }
 }
@@ -1844,7 +1844,7 @@ pub fn with_trailers(body: BoxBody, rules: &ResolvedRules) -> BoxBody {
     for (name, value) in &rules.trailers {
         if let (Ok(header_name), Ok(header_value)) = (
             HeaderName::from_bytes(name.as_bytes()),
-            HeaderValue::from_str(value),
+            HeaderValue::from_bytes(value.as_bytes()),
         ) {
             trailers.insert(header_name, header_value);
         }
@@ -2211,7 +2211,7 @@ mod tests {
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = socket.local_addr().unwrap();
         let borrowed = SockRef::from(&socket);
-        assert!(borrowed.set_nodelay(true).is_err());
+        assert!(borrowed.set_tcp_nodelay(true).is_err());
         enable_client_nodelay(&borrowed, addr);
         assert_eq!(socket.local_addr().unwrap(), addr);
     }

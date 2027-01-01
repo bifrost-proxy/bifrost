@@ -363,10 +363,10 @@ pub enum QueryValue {
 }
 
 impl rusqlite::ToSql for QueryValue {
-    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
+    fn to_sql(&self, target: rusqlite::types::Assign<'_>) -> rusqlite::Result<()> {
         match self {
-            QueryValue::Int(i) => i.to_sql(),
-            QueryValue::Text(s) => s.to_sql(),
+            QueryValue::Int(i) => i.to_sql(target),
+            QueryValue::Text(s) => s.to_sql(target),
         }
     }
 }

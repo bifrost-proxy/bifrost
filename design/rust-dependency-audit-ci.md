@@ -195,7 +195,7 @@ dependency-audit:
 
 - 根工作区与桌面端分别定向更新网络、JSON、证书根和撤回版本。根工作区同步升级 Zstd 组件，桌面端通过单实例插件更新 D-Bus 依赖。复核步骤见 [TC-RDA-14](../human_tests/rust-dependency-audit-ci.md)。
 - Admin 继承工作区的 `rusqlite 0.41.1`，保留 `bundled` 和 `backup`。启用 `fallible_uint` 以保留 IM 等模块的 `u64` 读写和越界错误。内置 SQLite 由 `libsqlite3-sys 0.39.1` 提供。两份锁文件统一到 `lru 0.18.5`。
-- Tauri 2.12.7 与 CLI 托盘均解析到 Tao 0.37.3。单独升级 CLI 到 Tao 0.38 会与旧版菜单库引入的 GTK 0.18 产生原生链接冲突。两份依赖图仍需要 [glib 回移补丁](../vendor/glib/BIFROST.md)。
+- Tauri 2.12.7 与 CLI 托盘均解析到 Tao 0.37.3。单独升级 CLI 到 Tao 0.38 会与旧版菜单库引入的 GTK 0.18 产生原生链接冲突。该阶段依赖 [glib 回移补丁](https://github.com/bifrost-proxy/bifrost/blob/9248fe80e/vendor/glib/BIFROST.md)，下文记录移除过程。
 - 本轮未新增审计忽略项。依赖维护边界和复核步骤见下节与 [TC-RDA-15](../human_tests/rust-dependency-audit-ci.md#tc-rda-15-自维护依赖与兼容性)。
 
 ### 停止维护的依赖
@@ -204,7 +204,14 @@ dependency-audit:
 - 只有 IM 定时任务直接使用 chrono-tz。升级到 cron 0.18，预览与执行共享计算逻辑。Jiff 内置 IANA 数据，更新依赖时需一起复核 jiff-tzdb，验证夏令时重复与缺失的本地时间。
 - Agent 和 Skills 仅需读写 SKILL.md 元数据。在 skills 内共用分隔符和正文保留逻辑。使用 serde-saphyr 处理 YAML 引号、嵌套、多行字段与序列化，移除 serde_yaml 和 unsafe-libyaml。
 - macOS 系统代理只需按来源地址查接口。复用 getifaddrs 移除 interfaces 和 pin-utils 依赖链。升级 fontdue，统一到一份 ttf-parser 0.25.1。
-- 根锁文件仍提示 paste（Linux netstat2 网络统计）、proc-macro-error（GTK3 宏）和 ttf-parser（字体栈）。桌面锁文件仍提示 proc-macro-error、zbus_names、zvariant、zvariant_derive（Linux 单实例插件的 D-Bus 栈）和 chrono（serde_with 可选功能，当前所有目标平台均未启用）。后续跟随上游升级，保留告警。
+- 该阶段根锁文件仍提示 paste（Linux netstat2 网络统计）、proc-macro-error（GTK3 宏）和 ttf-parser（字体栈）。桌面锁文件仍提示 proc-macro-error、zbus_names、zvariant、zvariant_derive（Linux 单实例插件的 D-Bus 栈）和 chrono（serde_with 可选功能，当前所有目标平台均未启用）。后续跟随上游升级，保留告警。
+
+### 2027-01-01 全量升级与回归
+
+- 同步升级 CLI 的 Tao 0.38、Muda 0.22、tray-icon 0.29 和桌面端 Tauri 2.13。两个锁文件均解析到注册表 glib 0.22，已删除 0.18 补丁和旧 GTK 宏链。桌面构建工具 cargo-platform 0.3.5 要求 Rust 1.97，先保留支持项目工具链的 0.3.3。
+- reqwest 0.13 的远端、下载和出站客户端显式使用 Mozilla 根证书，按原有策略加载系统根和额外 CA。Admin 的阻塞请求通过 [统一适配层](../crates/bifrost-core/src/admin_http.rs) 使用 ureq 3，绕过环境代理，保留非成功状态和错误正文。etcd 独立使用指定 CA 和客户端证书，禁止重定向和连接复用。
+- rustls 统一使用显式加密提供程序，默认选择 AWS-LC。保留嵌入方已安装的默认实现。同步升级 HTTP、WebSocket、DNS、QUIC、SQLite、JWT、加密库、平台进程和文件监听依赖。验证见 [TC-RDA-16](../human_tests/rust-dependency-audit-ci.md#tc-rda-16-全量升级和私有包上游复核)。
+- 根锁文件的停维护告警剩两种。Linux 网络进程归属由 netstat2 经 netlink-packet-utils 使用 paste。托盘字体 fontdue 和管理端 ab_glyph 经两条路径使用 ttf-parser。桌面端的单实例插件仍要求 zbus 5，间接引入 zbus_names、zvariant、zvariant_derive。保留当前能力和审计输出，后续优先更新这些直接依赖，避免接管整个字体解析器、网络统计库或 D-Bus 栈。
 
 ## Review / Fix / Test 闭环
 
@@ -223,7 +230,6 @@ dependency-audit:
 ## 风险与决策
 
 - **不强制统一重复版本**：短期收益低、回归风险高；用 warn 维持可见度，等上游主要 crate 升级窗口再单独处置。
-- **不加 `cargo audit` 到 CI job**：advisory DB 需要联网、下游误报概率高，改由 Dependabot Security Alerts + 定期 human-review 覆盖。
+- **定期审计**。PR 继续执行 cargo-deny 和 cargo-udeps。[每周独立任务](../.github/workflows/rust-dependency-review.yml) 对三份锁文件执行 cargo audit，并核对 chrono 上游版本、撤回状态、归档校验值和 RustSec 公告变化。任务失败时先复核受影响代码与回移需求，再更新基准，不自动接受变化。
 - **`cargo-udeps` 需要 nightly**：nightly 频繁变化，选择安装固定 `cargo-udeps 0.1.61` 而不是 `cargo install cargo-udeps --git`；上游发新版本时再统一升级。
-- **GTK3 与 glib 0.18**。根工作区和桌面工作区通过 [本地 glib 补丁](../vendor/glib/BIFROST.md) 回移上游对 RUSTSEC-2024-0429 的修复，保留 GTK3 的版本约束。每次依赖审计需人工复核本地副本的新增公告，并检查两个依赖树能否移除补丁。
 - **本地不跑 `make coverage`**：遵循 workspace no-local-coverage 规则，coverage 门禁交给远端 CI。

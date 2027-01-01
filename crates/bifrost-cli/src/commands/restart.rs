@@ -707,16 +707,14 @@ fn close_fds_except(keep: std::os::unix::io::RawFd) {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn redirect_stdio_to_devnull() {
-    use std::os::unix::io::AsRawFd;
     if let Ok(devnull) = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open("/dev/null")
     {
-        let fd = devnull.as_raw_fd();
-        let _ = nix::unistd::dup2(fd, 0);
-        let _ = nix::unistd::dup2(fd, 1);
-        let _ = nix::unistd::dup2(fd, 2);
+        let _ = nix::unistd::dup2_stdin(&devnull);
+        let _ = nix::unistd::dup2_stdout(&devnull);
+        let _ = nix::unistd::dup2_stderr(&devnull);
     }
 }
 

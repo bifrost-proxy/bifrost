@@ -41,7 +41,7 @@ impl ProxyCertificate {
             protocol: protocol.to_owned(),
             address,
             server_name: server_name.to_owned(),
-            ca_pin: format!("ca-sha256={:x}", Sha256::digest(der)),
+            ca_pin: format!("ca-sha256={}", hex::encode(Sha256::digest(der))),
             ca_pem,
         }
     }

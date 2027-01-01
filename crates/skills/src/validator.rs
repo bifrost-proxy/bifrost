@@ -352,7 +352,7 @@ pub fn stable_checksum(skill_dir: &Path) -> Result<String, std::io::Error> {
         }
         hasher.update(std::fs::read(file)?);
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(hex::encode(hasher.finalize()))
 }
 
 fn issue(code: &str, message: &str, field: &str) -> ValidationIssue {

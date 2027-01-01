@@ -228,7 +228,7 @@ async fn check_hysteria_status(c: &Connection, origin: &TcpListener) {
     }
 
     // Pipelined HTTP and TLS still select by name and replay exactly once.
-    let cfg = rustls::ClientConfig::builder()
+    let cfg = bifrost_tls::client_config_builder()
         .with_root_certificates(rustls::RootCertStore::empty())
         .with_no_client_auth();
     let mut tls =

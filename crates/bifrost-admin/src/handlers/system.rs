@@ -133,22 +133,25 @@ async fn get_memory_diagnostics(state: SharedAdminState) -> Response<BoxBody> {
     // 进程级信息：这里做一次“即时刷新”，避免仅依赖 metrics 缓存。
     let pid_u32 = std::process::id();
     let pid = Pid::from_u32(pid_u32);
-    let mut system = System::new_all();
-    system.refresh_processes(ProcessesToUpdate::Some(&[pid]));
+    let mut system = System::new_all().ok();
+    if let Some(system) = &mut system {
+        system.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
+    }
 
-    let (rss_kib, vms_kib, cpu_usage_percent) = if let Some(p) = system.process(pid) {
-        (p.memory(), p.virtual_memory(), p.cpu_usage())
-    } else {
-        warn!(pid = pid_u32, "[SYSTEM] sysinfo missing process info");
-        (0, 0, 0.0)
-    };
+    let (rss_kib, vms_kib, cpu_usage_percent) =
+        if let Some(p) = system.as_ref().and_then(|s| s.process(pid)) {
+            (p.memory(), p.virtual_memory(), p.cpu_usage())
+        } else {
+            warn!(pid = pid_u32, "[SYSTEM] sysinfo missing process info");
+            (0, 0, 0.0)
+        };
 
     let process = ProcessMemoryInfo {
         pid: pid_u32,
         rss_kib,
         vms_kib,
         cpu_usage_percent,
-        system_total_kib: system.total_memory(),
+        system_total_kib: system.as_ref().map_or(0, System::total_memory),
     };
 
     let traffic_db = state.traffic_db_store.as_ref().map(|db| {

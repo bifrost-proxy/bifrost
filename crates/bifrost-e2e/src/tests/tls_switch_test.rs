@@ -133,7 +133,7 @@ async fn test_tls_switch_intercept_to_tunnel() -> Result<(), String> {
 
     let https_client = reqwest::Client::builder()
         .proxy(reqwest::Proxy::all(&proxy_url).unwrap())
-        .danger_accept_invalid_certs(true)
+        .tls_danger_accept_invalid_certs(true)
         .timeout(Duration::from_secs(15))
         .build()
         .map_err(|e| format!("Failed to create HTTPS client: {}", e))?;
@@ -187,7 +187,7 @@ async fn test_tls_switch_intercept_to_tunnel() -> Result<(), String> {
     // reaches the proxy's CONNECT routing decision again.
     let tunnel_client = reqwest::Client::builder()
         .proxy(reqwest::Proxy::all(&proxy_url).unwrap())
-        .danger_accept_invalid_certs(true)
+        .tls_danger_accept_invalid_certs(true)
         .timeout(Duration::from_secs(15))
         .build()
         .map_err(|e| format!("Failed to create post-switch HTTPS client: {e}"))?;
@@ -268,7 +268,7 @@ async fn test_tls_switch_tunnel_to_intercept() -> Result<(), String> {
 
     let https_client = reqwest::Client::builder()
         .proxy(reqwest::Proxy::all(&proxy_url).unwrap())
-        .danger_accept_invalid_certs(true)
+        .tls_danger_accept_invalid_certs(true)
         .timeout(Duration::from_secs(15))
         .build()
         .map_err(|e| format!("Failed to create HTTPS client: {}", e))?;
@@ -356,7 +356,7 @@ async fn test_tls_switch_tunnel_to_intercept() -> Result<(), String> {
 
     let https_client2 = reqwest::Client::builder()
         .proxy(reqwest::Proxy::all(&proxy_url).unwrap())
-        .danger_accept_invalid_certs(true)
+        .tls_danger_accept_invalid_certs(true)
         .timeout(Duration::from_secs(15))
         .build()
         .map_err(|e| format!("Failed to create HTTPS client: {}", e))?;

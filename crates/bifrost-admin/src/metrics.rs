@@ -228,7 +228,7 @@ pub struct MetricsCollector {
     last_bytes_sent: AtomicU64,
     last_bytes_received: AtomicU64,
     last_snapshot_time: AtomicU64,
-    system: RwLock<System>,
+    system: RwLock<Option<System>>,
     pid: Pid,
     max_qps: RwLock<f32>,
     max_bytes_sent_rate: RwLock<f32>,
@@ -257,17 +257,20 @@ pub struct MetricsCollector {
 fn refresh_process_metrics(system: &mut System, pid: Pid) {
     system.refresh_processes_specifics(
         ProcessesToUpdate::Some(&[pid]),
-        ProcessRefreshKind::new().with_cpu().with_memory(),
+        true,
+        ProcessRefreshKind::nothing().with_cpu().with_memory(),
     );
 }
 
 impl MetricsCollector {
     pub fn new(max_history: usize) -> Self {
-        let mut system = System::new();
-        system.refresh_memory_specifics(MemoryRefreshKind::new().with_ram());
         let pid = Pid::from_u32(std::process::id());
-        refresh_process_metrics(&mut system, pid);
-        let memory_total = system.total_memory();
+        let mut system = System::new().ok();
+        if let Some(system) = &mut system {
+            system.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
+            refresh_process_metrics(system, pid);
+        }
+        let memory_total = system.as_ref().map_or(0, System::total_memory);
         Self {
             usage: None,
             total_requests: AtomicU64::new(0),
@@ -499,13 +502,16 @@ impl MetricsCollector {
 
     pub fn refresh_cpu_metrics(&self) {
         let mut system = self.system.write();
-        refresh_process_metrics(&mut system, self.pid);
+        if let Some(system) = system.as_mut() {
+            refresh_process_metrics(system, self.pid);
+        }
 
-        let (memory_used, raw_cpu_usage) = if let Some(process) = system.process(self.pid) {
-            (process.memory(), process.cpu_usage())
-        } else {
-            (0, 0.0)
-        };
+        let (memory_used, raw_cpu_usage) =
+            if let Some(process) = system.as_ref().and_then(|s| s.process(self.pid)) {
+                (process.memory(), process.cpu_usage())
+            } else {
+                (0, 0.0)
+            };
 
         self.cached_cpu
             .memory_used
@@ -754,12 +760,13 @@ pub struct SystemInfo {
 
 // Both HTTP and periodic overview pushes need CPU topology and current RAM,
 // but neither needs a process inventory, CPU frequencies or swap statistics.
-fn overview_system() -> System {
+fn overview_system() -> Option<System> {
     System::new_with_specifics(
-        RefreshKind::new()
-            .with_cpu(CpuRefreshKind::new())
-            .with_memory(MemoryRefreshKind::new().with_ram()),
+        RefreshKind::nothing()
+            .with_cpu(CpuRefreshKind::nothing())
+            .with_memory(MemoryRefreshKind::nothing().with_ram()),
     )
+    .ok()
 }
 
 static RUNTIME_VERSION: OnceLock<&'static str> = OnceLock::new();
@@ -793,13 +800,13 @@ impl SystemInfo {
         Self {
             version: runtime_version().to_string(),
             data_dir_fingerprint: bifrost_storage::data_dir_fingerprint(),
-            device_name: System::host_name().unwrap_or_else(|| "unknown".to_string()),
+            device_name: System::host_name().unwrap_or_else(|_| "unknown".to_string()),
             os: std::env::consts::OS.to_string(),
             arch: std::env::consts::ARCH.to_string(),
-            cpu_logical_cores: system.cpus().len(),
-            cpu_physical_cores: system.physical_core_count(),
-            memory_total_bytes: system.total_memory(),
-            memory_available_bytes: system.available_memory(),
+            cpu_logical_cores: system.as_ref().map_or(0, |s| s.cpus().len()),
+            cpu_physical_cores: System::physical_core_count().ok(),
+            memory_total_bytes: system.as_ref().map_or(0, System::total_memory),
+            memory_available_bytes: system.as_ref().map_or(0, System::available_memory),
             storage_total_bytes: storage.as_ref().map(|s| s.total_bytes),
             storage_available_bytes: storage.as_ref().map(|s| s.available_bytes),
             storage_mount_point: storage.map(|s| s.mount_point),
@@ -817,8 +824,8 @@ struct StorageInfo {
 }
 
 fn current_storage_info(current_dir: Option<&Path>) -> Option<StorageInfo> {
-    let disks = Disks::new_with_refreshed_list();
-    select_storage_disk(disks.list(), current_dir).map(|disk| StorageInfo {
+    let disks = Disks::new_with_refreshed_list().ok()?;
+    select_storage_disk(&disks, current_dir).map(|disk| StorageInfo {
         total_bytes: disk.total_space(),
         available_bytes: disk.available_space(),
         mount_point: disk.mount_point().display().to_string(),
@@ -854,7 +861,8 @@ mod tests {
     fn sampling_keeps_only_the_current_process() {
         let collector = MetricsCollector::new(8);
         collector.refresh_cpu_metrics();
-        let system = collector.system.read();
+        let guard = collector.system.read();
+        let system = guard.as_ref().unwrap();
         assert_eq!(system.processes().len(), 1);
         assert!(system.process(collector.pid).unwrap().memory() > 0);
         assert!(system.total_memory() > 0);
@@ -926,7 +934,7 @@ mod tests {
 
     #[test]
     fn overview_reads_cpu_and_ram_without_loading_processes() {
-        let system = overview_system();
+        let system = overview_system().unwrap();
         assert!(system.processes().is_empty());
         assert!(!system.cpus().is_empty());
         assert!(system.total_memory() > 0);
@@ -936,7 +944,8 @@ mod tests {
     fn collector_only_tracks_its_own_process() {
         let collector = MetricsCollector::new(1);
         collector.refresh_cpu_metrics();
-        let system = collector.system.read();
+        let guard = collector.system.read();
+        let system = guard.as_ref().unwrap();
         assert_eq!(system.processes().len(), 1);
         let process = system.process(collector.pid).unwrap();
         assert!(process.memory() > 0);

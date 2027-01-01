@@ -5,7 +5,7 @@ use bifrost_core::{UserPassAccountConfig, UserPassAuthConfig};
 use bifrost_storage::{ListenerMode, SharedConfigManager, VpnConfig, VpnEnabled, VpnPorts};
 use boringtun::x25519::{PublicKey, StaticSecret};
 use futures_util::{future::BoxFuture, FutureExt};
-use rand::{rngs::OsRng, RngCore};
+use rand::{rngs::SysRng, TryRng};
 use std::{collections::BTreeMap, path::PathBuf};
 use tokio::sync::mpsc;
 
@@ -22,17 +22,19 @@ struct Credentials {
     client_private_key: Option<String>,
     client_public_key: String,
 }
-fn random() -> [u8; 32] {
+fn random() -> Result<[u8; 32]> {
     let mut bytes = [0; 32];
-    OsRng.fill_bytes(&mut bytes);
-    bytes
+    SysRng
+        .try_fill_bytes(&mut bytes)
+        .map_err(std::io::Error::other)?;
+    Ok(bytes)
 }
-fn pair() -> (String, String) {
-    let key = StaticSecret::from(random());
-    (
+fn pair() -> Result<(String, String)> {
+    let key = StaticSecret::from(random()?);
+    Ok((
         STANDARD.encode(key.to_bytes()),
         STANDARD.encode(PublicKey::from(&key).as_bytes()),
-    )
+    ))
 }
 
 impl Credentials {
@@ -48,19 +50,21 @@ impl Credentials {
                 builder.mode(0o700);
             }
             builder.create(&dir)?;
-            let password = || base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(random());
-            let (wireguard_private_key, wireguard_public_key) = pair();
-            let (private, client_public_key) = pair();
+            let password = || {
+                random().map(|bytes| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
+            };
+            let (wireguard_private_key, wireguard_public_key) = pair()?;
+            let (private, client_public_key) = pair()?;
             let creds = Self {
-                https_password: password(),
+                https_password: password()?,
                 ss_password: format!(
                     "{}:{}",
-                    STANDARD.encode(random()),
-                    STANDARD.encode(random())
+                    STANDARD.encode(random()?),
+                    STANDARD.encode(random()?)
                 ),
-                trojan_password: password(),
-                hysteria2_password: password(),
-                tuic_users: BTreeMap::from([(uuid::Uuid::new_v4().to_string(), password())]),
+                trojan_password: password()?,
+                hysteria2_password: password()?,
+                tuic_users: BTreeMap::from([(uuid::Uuid::new_v4().to_string(), password()?)]),
                 wireguard_private_key,
                 wireguard_public_key,
                 client_private_key: Some(private),

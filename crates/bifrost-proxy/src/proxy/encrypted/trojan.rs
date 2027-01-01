@@ -41,7 +41,7 @@ fn token(password: &str) -> io::Result<String> {
             "Empty Trojan password",
         ));
     }
-    Ok(format!("{:x}", Sha224::digest(password)))
+    Ok(hex::encode(Sha224::digest(password)))
 }
 
 pub(crate) async fn handshake<S: AsyncWrite + Unpin>(

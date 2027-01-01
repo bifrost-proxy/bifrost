@@ -1,0 +1,33 @@
+name: Rust dependency review
+
+on:
+  schedule:
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit@0.22.2
+      - name: Audit application and private package lockfiles
+        run: |
+          status=0
+          for lock in Cargo.lock desktop/src-tauri/Cargo.lock vendor/bifrost-chrono/Cargo.lock; do
+            cargo audit --deny unsound --deny yanked --file "$lock" || status=1
+          done
+          exit "$status"
+      - name: Review upstream notices for the private chrono fork
+        if: always() && !cancelled()
+        run: |
+          curl --fail --silent --show-error --retry 3 https://index.crates.io/ch/ro/chrono -o "$RUNNER_TEMP/chrono-index"
+          python3 scripts/ci/check_chrono_upstream.py "$HOME/.cargo/advisory-db" "$RUNNER_TEMP/chrono-index"

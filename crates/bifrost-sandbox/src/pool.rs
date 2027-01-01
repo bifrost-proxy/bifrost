@@ -138,7 +138,13 @@ impl Drop for Supervised {
 
 fn supervise(child: Arc<Mutex<Supervised>>, watch: Weak<Mutex<Watch>>) {
     let pid = Pid::from_u32(child.lock().0.id());
-    let mut system = System::new();
+    let Ok(mut system) = System::new() else {
+        // Never keep a worker in the pool without its RSS guard.
+        if let Some(owner) = watch.upgrade() {
+            owner.lock().state = State::Dead("memory monitor unavailable");
+        }
+        return;
+    };
     let mut sampled = Instant::now();
     loop {
         let Some(owner) = watch.upgrade() else {
@@ -160,7 +166,8 @@ fn supervise(child: Arc<Mutex<Supervised>>, watch: Weak<Mutex<Watch>>) {
             sampled = now;
             system.refresh_processes_specifics(
                 ProcessesToUpdate::Some(&[pid]),
-                ProcessRefreshKind::new().with_memory(),
+                true,
+                ProcessRefreshKind::nothing().with_memory(),
             );
             if system.process(pid).is_some_and(|p| p.memory() > RSS_MAX) {
                 reason = Some("memory limit");

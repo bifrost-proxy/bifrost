@@ -2302,12 +2302,9 @@ pub(super) async fn idempotent_weixin_send_commits_successful_provider_ack() {
                 "weixin-success",
                 "__owner__",
                 "text",
-                &format!(
-                    "{:x}",
-                    sha2::Sha256::digest(
-                        serde_json::to_vec(&serde_json::json!("exactly once")).unwrap()
-                    )
-                )
+                &hex::encode(sha2::Sha256::digest(
+                    serde_json::to_vec(&serde_json::json!("exactly once")).unwrap()
+                ))
             )
             .unwrap(),
         crate::im_gateway::ImOutboxBegin::Replay { .. }
@@ -2664,10 +2661,9 @@ pub(super) async fn idempotent_message_send_rejects_oversized_key_and_not_ready_
                 "weixin-not-ready",
                 "__owner__",
                 "text",
-                &format!(
-                    "{:x}",
-                    sha2::Sha256::digest(serde_json::to_vec(&serde_json::json!("hello")).unwrap())
-                )
+                &hex::encode(sha2::Sha256::digest(
+                    serde_json::to_vec(&serde_json::json!("hello")).unwrap()
+                ))
             )
             .unwrap(),
         crate::im_gateway::ImOutboxBegin::Send { .. }
@@ -2689,10 +2685,7 @@ pub(super) async fn sent_outbox_message_is_replayed_without_contacting_provider(
         .expect("provider should be saved");
 
     let payload = serde_json::json!("already sent");
-    let payload_sha256 = format!(
-        "{:x}",
-        sha2::Sha256::digest(serde_json::to_vec(&payload).unwrap())
-    );
+    let payload_sha256 = hex::encode(sha2::Sha256::digest(serde_json::to_vec(&payload).unwrap()));
     service
         .outbox_store
         .begin(
@@ -3455,17 +3448,30 @@ pub(super) async fn outbound_target_validation_and_upload_error_matrix() {
     server.await.expect("upload method server");
 
     let (address, server) = spawn_im_gateway_http(std::sync::Arc::clone(&service)).await;
-    let response = http
-        .post(format!(
-            "http://{address}/api/im-gateway/messages/upload?provider_id=feishu-main&kind=image&file_name=huge.png"
-        ))
-        .header("connection", "close")
-        .header("content-length", (10 * 1024 * 1024 + 1).to_string())
-        .body(vec![0_u8])
-        .send()
+    // Send only the headers. The server must reject the declared size before
+    // asking for a body. A fixed-size reqwest body cannot lie about its length.
+    {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let headers = format!(
+            "POST /api/im-gateway/messages/upload?provider_id=feishu-main&kind=image&file_name=huge.png HTTP/1.1\r\n\
+             Host: {address}\r\nContent-Length: {}\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n",
+            10 * 1024 * 1024 + 1
+        );
+        stream.write_all(headers.as_bytes()).await.unwrap();
+        let mut status = String::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            BufReader::new(stream).read_line(&mut status),
+        )
         .await
-        .expect("post oversized upload");
-    assert_eq!(response.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+        .expect("oversized upload must be rejected without sending the body")
+        .unwrap();
+        assert!(
+            status.starts_with("HTTP/1.1 413 "),
+            "unexpected status {status:?}"
+        );
+    }
     server.await.expect("oversized upload server");
 
     let (address, server) = spawn_im_gateway_http(std::sync::Arc::clone(&service)).await;

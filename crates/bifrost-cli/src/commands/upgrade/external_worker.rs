@@ -188,7 +188,7 @@ fn request_admin_upgrade(runtime: &RuntimeInfo) -> Result<(u16, String), String>
         request = request.set(DESKTOP_UPGRADE_ORIGIN_HEADER, token);
     }
     let response = match request.call() {
-        Ok(response) | Err(ureq::Error::Status(_, response)) => response,
+        Ok(response) | Err(bifrost_core::admin_http::Error::Status(_, response)) => response,
         Err(error) => return Err(format!("POST {url} failed: {error}")),
     };
     Ok((

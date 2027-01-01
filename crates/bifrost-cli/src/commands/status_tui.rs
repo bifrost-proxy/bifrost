@@ -30,7 +30,7 @@ use tokio_tungstenite::{connect_async, tungstenite::protocol::Message};
 
 use crate::process::{is_process_running, read_pid, read_runtime_port};
 
-fn direct_agent() -> ureq::Agent {
+fn direct_agent() -> bifrost_core::admin_http::Agent {
     bifrost_core::direct_ureq_agent_builder()
         .timeout(HTTP_TIMEOUT)
         .build()

@@ -208,12 +208,16 @@ pub(crate) mod tests {
             })
         }
     }
-    pub(crate) fn check_api(url: &str, client: &ureq::Agent, state: SharedAdminState) {
+    pub(crate) fn check_api(
+        url: &str,
+        client: &bifrost_core::admin_http::Agent,
+        state: SharedAdminState,
+    ) {
         let url = format!("{url}/diagnose");
         let post = |body: serde_json::Value| client.post(&url).send_string(&body.to_string());
         assert!(matches!(
             client.get(&url).call(),
-            Err(ureq::Error::Status(405, _))
+            Err(bifrost_core::admin_http::Error::Status(405, _))
         ));
         for bad in [
             json!({}),
@@ -222,16 +226,19 @@ pub(crate) mod tests {
             json!({"protocol":"tuic","secret":"private"}),
             json!({"protocol":"x".repeat(256)}),
         ] {
-            assert!(matches!(post(bad), Err(ureq::Error::Status(400, _))));
+            assert!(matches!(
+                post(bad),
+                Err(bifrost_core::admin_http::Error::Status(400, _))
+            ));
         }
         assert!(matches!(
             client.post(&format!("{url}?port=42")).send_string("{}"),
-            Err(ureq::Error::Status(400, _))
+            Err(bifrost_core::admin_http::Error::Status(400, _))
         ));
         let valid = json!({"protocol":"tuic"});
         assert!(matches!(
             post(valid.clone()),
-            Err(ureq::Error::Status(409, _))
+            Err(bifrost_core::admin_http::Error::Status(409, _))
         ));
         let _live = state.vpn_listeners.register_with_probe(
             "tuic",
@@ -244,7 +251,10 @@ pub(crate) mod tests {
             json!({"protocol":"tuic","port":8446,"address":"::","scope":"loopback","listening":true,
             "layers":{"client":{"status":"passed","elapsed_ms":2},"auth":{"status":"unknown"},"quic_tls":{"status":"unknown"},"tcp":{"status":"unknown"},"udp":{"status":"unknown"}}})
         );
-        assert!(matches!(post(valid), Err(ureq::Error::Status(429, _))));
+        assert!(matches!(
+            post(valid),
+            Err(bifrost_core::admin_http::Error::Status(429, _))
+        ));
     }
 
     #[tokio::test]

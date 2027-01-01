@@ -819,7 +819,11 @@ pub fn api_url_with_host(local_host: &str, local_port: u16, path: &str) -> Strin
     }
 }
 
-pub fn authenticated_request(agent: &ureq::Agent, method: &str, url: &str) -> ureq::Request {
+pub fn authenticated_request(
+    agent: &bifrost_core::admin_http::Agent,
+    method: &str,
+    url: &str,
+) -> bifrost_core::admin_http::Request {
     let request = agent.request(method, url);
     match active_token() {
         Some(token) => request.set("Authorization", &format!("Bearer {token}")),

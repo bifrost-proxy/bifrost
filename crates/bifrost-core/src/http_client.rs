@@ -164,8 +164,18 @@ impl SharedHttpClientCache {
 static OUTBOUND_HTTP_CLIENT: LazyLock<SharedHttpClientCache> =
     LazyLock::new(SharedHttpClientCache::default);
 
+// reqwest 0.13's platform verifier does not load SSL_CERT_FILE on every
+// platform. Preserve the former WebPKI + rustls-native-certs trust policy.
+fn direct_roots() -> impl Iterator<Item = reqwest::Certificate> {
+    webpki_certs().chain(parse_native_root_certificates(
+        &crate::native_certificates_der(),
+    ))
+}
+
 pub fn direct_reqwest_client_builder() -> reqwest::ClientBuilder {
-    reqwest::Client::builder().no_proxy()
+    reqwest::Client::builder()
+        .no_proxy()
+        .tls_certs_only(direct_roots())
 }
 
 pub fn direct_sse_reqwest_client_builder() -> reqwest::ClientBuilder {
@@ -177,15 +187,15 @@ pub fn direct_sse_reqwest_client_builder() -> reqwest::ClientBuilder {
 }
 
 pub fn direct_blocking_reqwest_client_builder() -> reqwest::blocking::ClientBuilder {
-    reqwest::blocking::Client::builder().no_proxy()
+    reqwest::blocking::Client::builder()
+        .no_proxy()
+        .tls_certs_only(direct_roots())
 }
 
 /// Blocking client builder for plaintext HTTP (e.g. loopback Admin API) that avoids
 /// loading OS/Keychain native root certificates on client construction.
 pub fn direct_blocking_plaintext_reqwest_client_builder() -> reqwest::blocking::ClientBuilder {
-    direct_blocking_reqwest_client_builder()
-        .tls_built_in_webpki_certs(true)
-        .tls_built_in_native_certs(false)
+    webpki_blocking_client_builder()
 }
 
 pub fn remote_relay_uses_native_certs_eagerly() -> bool {
@@ -311,11 +321,32 @@ pub fn proxied_reqwest_client_builder(
     Ok(builder)
 }
 
-pub fn direct_ureq_agent_builder() -> ureq::AgentBuilder {
-    ureq::AgentBuilder::new().try_proxy_from_env(false)
+/// Start from a fresh builder. reqwest's tls_certs_only appends to any
+/// explicit roots already present, so it cannot narrow a direct client.
+pub fn webpki_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .no_proxy()
+        .tls_certs_only(webpki_certs())
 }
 
-pub fn direct_ureq_agent() -> ureq::Agent {
+/// The official upgrade manifest must never inherit local CA overrides.
+pub fn webpki_blocking_client_builder() -> reqwest::blocking::ClientBuilder {
+    reqwest::blocking::Client::builder()
+        .no_proxy()
+        .tls_certs_only(webpki_certs())
+}
+
+fn webpki_certs() -> impl Iterator<Item = reqwest::Certificate> {
+    webpki_root_certs::TLS_SERVER_ROOT_CERTS
+        .iter()
+        .map(|der| reqwest::Certificate::from_der(der.as_ref()).expect("bundled WebPKI root"))
+}
+
+pub fn direct_ureq_agent_builder() -> crate::admin_http::AgentBuilder {
+    crate::admin_http::AgentBuilder::default()
+}
+
+pub fn direct_ureq_agent() -> crate::admin_http::Agent {
     direct_ureq_agent_builder().build()
 }
 
@@ -359,15 +390,13 @@ fn trusted_reqwest_client_builder_with_native_options(
     certificates: &[Vec<u8>],
     include_system_ca_probe: bool,
 ) -> reqwest::ClientBuilder {
-    let mut builder = direct_reqwest_client_builder()
-        .tls_built_in_webpki_certs(true)
-        .tls_built_in_native_certs(false);
+    let mut builder = webpki_client_builder();
     if !certificates.is_empty() {
         builder = add_native_root_certificates(builder, certificates, profile);
     }
     let builder = add_extra_root_certificates(builder, profile, include_system_ca_probe);
     if unsafe_ssl_from_env(profile) {
-        builder.danger_accept_invalid_certs(true)
+        builder.tls_danger_accept_invalid_certs(true)
     } else {
         builder
     }
@@ -417,15 +446,10 @@ fn parse_env_bool(env_name: &str, profile: TlsTrustProfile) -> Option<bool> {
 fn trusted_blocking_reqwest_client_builder(
     profile: TlsTrustProfile,
 ) -> reqwest::blocking::ClientBuilder {
-    let builder = add_blocking_native_root_certificates(
-        direct_blocking_reqwest_client_builder()
-            .tls_built_in_webpki_certs(true)
-            .tls_built_in_native_certs(false),
-        profile,
-    );
+    let builder = add_blocking_native_root_certificates(webpki_blocking_client_builder(), profile);
     let builder = add_blocking_extra_root_certificates(builder, profile);
     if unsafe_ssl_from_env(profile) {
-        builder.danger_accept_invalid_certs(true)
+        builder.tls_danger_accept_invalid_certs(true)
     } else {
         builder
     }
@@ -838,13 +862,14 @@ pub fn parse_remote_relay_headers(
                 header_name
             ));
         }
-        let header_value = reqwest::header::HeaderValue::from_str(value).map_err(|error| {
-            format!(
-                "{REMOTE_RELAY_HEADERS_ENV} entry #{} has invalid value for '{}': {error}",
-                index + 1,
-                header_name
-            )
-        })?;
+        let header_value =
+            reqwest::header::HeaderValue::from_bytes(value.as_bytes()).map_err(|error| {
+                format!(
+                    "{REMOTE_RELAY_HEADERS_ENV} entry #{} has invalid value for '{}': {error}",
+                    index + 1,
+                    header_name
+                )
+            })?;
         headers.insert(header_name, header_value);
     }
     Ok(headers)

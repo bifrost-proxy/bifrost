@@ -54,7 +54,7 @@ pub struct RuleShareUrlParts {
 pub fn content_sha256(content: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(content.as_bytes());
-    format!("{:x}", hasher.finalize())
+    hex::encode(hasher.finalize())
 }
 
 pub fn imported_rule_name(source_name: &str) -> String {

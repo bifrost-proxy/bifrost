@@ -567,7 +567,7 @@ fn handle_agent_run(host: &str, port: u16, options: AgentRunOptions<'_>) -> Resu
     let resp = super::client::authenticated_request(&agent, "POST", &url)
         .send_json(&body)
         .map_err(|error| match error {
-            ureq::Error::Status(status, response) => {
+            bifrost_core::admin_http::Error::Status(status, response) => {
                 let body = response.into_string().unwrap_or_default();
                 let message = serde_json::from_str::<Value>(&body)
                     .ok()

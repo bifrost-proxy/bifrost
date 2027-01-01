@@ -100,7 +100,7 @@ pub(crate) fn parent_upgrade_lock_child_environment(data_dir: &Path) -> Vec<(Str
 
 #[cfg(windows)]
 fn current_parent_pid() -> Option<u32> {
-    let system = sysinfo::System::new_all();
+    let system = sysinfo::System::new_all().ok()?;
     let current = sysinfo::get_current_pid().ok()?;
     system
         .process(current)

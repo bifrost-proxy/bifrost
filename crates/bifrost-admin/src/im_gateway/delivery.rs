@@ -83,7 +83,7 @@ impl MessageStatus {
 }
 
 pub(super) fn digest(input: impl AsRef<[u8]>) -> String {
-    format!("{:x}", Sha256::digest(input))
+    hex::encode(Sha256::digest(input))
 }
 
 #[derive(Clone, Copy, Serialize)]

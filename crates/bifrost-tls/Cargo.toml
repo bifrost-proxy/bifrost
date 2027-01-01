@@ -16,11 +16,11 @@ webpki-roots.workspace = true
 x509-parser = "0.18"
 chrono.workspace = true
 time.workspace = true
-sha2 = "0.10"
+sha2 = "0.11"
 
 [target.'cfg(target_os = "windows")'.dependencies]
-sha1 = "0.10"
-windows = { version = "0.58", features = [
+sha1 = "0.11"
+windows = { version = "0.101", features = [
   "Win32_Foundation",
   "Win32_System_Registry",
   "Win32_System_Threading",

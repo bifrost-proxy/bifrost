@@ -114,11 +114,12 @@ mod darwin {
         if len <= 0 || CStr::from_bytes_until_nul(&name).ok()?.to_bytes() != b"Bifrost MCP" {
             return None;
         }
-        let mut system = System::new();
+        let mut system = System::new().ok()?;
         let id = Pid::from_u32(pid);
         system.refresh_processes_specifics(
             ProcessesToUpdate::Some(&[id]),
-            ProcessRefreshKind::new().with_cmd(UpdateKind::Always),
+            true,
+            ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
         );
         if !mcp_command(system.process(id)?.cmd())
             || executable(pid)? != expected
@@ -152,10 +153,12 @@ mod darwin {
         }
         let root = app.canonicalize()?;
         let expected = root.join(CLI);
-        let mut system = System::new();
+        let mut system = System::new()
+            .map_err(|e| BifrostError::Config(format!("Cannot inspect running processes: {e}")))?;
         system.refresh_processes_specifics(
             ProcessesToUpdate::All,
-            ProcessRefreshKind::new().with_exe(UpdateKind::OnlyIfNotSet),
+            true,
+            ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet),
         );
         let mut processes: Vec<_> = system
             .processes()
@@ -183,7 +186,8 @@ mod darwin {
         }
         system.refresh_processes_specifics(
             ProcessesToUpdate::Some(&ids),
-            ProcessRefreshKind::new().with_cmd(UpdateKind::Always),
+            true,
+            ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
         );
         for p in processes.iter_mut().filter(|p| p.executable.is_some()) {
             p.independent_mcp = system.process(Pid::from_u32(p.pid)).is_none_or(|observed| {
