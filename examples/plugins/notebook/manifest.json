@@ -1,0 +1,46 @@
+{
+  "id": "notebook",
+  "title": "Personal notes",
+  "version": "1.0.0",
+  "host": ">=0.0.243, <1",
+  "permissions": ["read", "write"],
+  "mounts": [["read"], ["read", "write"]],
+  "data": {
+    "version": 1,
+    "fields": { "notes": "object" },
+    "initial": { "notes": {} }
+  },
+  "actions": [
+    {
+      "id": "mine",
+      "description": "Read the current member's note",
+      "mode": "read",
+      "permission": "read",
+      "input": {},
+      "example": {},
+      "output": { "text": "string" }
+    },
+    {
+      "id": "save",
+      "description": "Replace the current member's note",
+      "mode": "write",
+      "permission": "write",
+      "input": { "text": "string" },
+      "example": { "text": "Review the blue swatches" },
+      "output": { "saved": "boolean" }
+    }
+  ],
+  "views": [
+    {
+      "id": "notes",
+      "title": "My note",
+      "kind": "declarative",
+      "query": "mine",
+      "actions": ["save"],
+      "components": [
+        { "type": "statistic", "label": "Note", "field": "text" },
+        { "type": "form", "label": "Save my note", "action": "save" }
+      ]
+    }
+  ]
+}

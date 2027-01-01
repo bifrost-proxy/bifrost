@@ -37,6 +37,7 @@ const ENTRY: &str = r#"
                 events: Object.freeze({emit: (topic, payload = {}) => propose({topic, input:payload})}),
                 db,
                 revision: request.revision,
+                context: Object.freeze(request.context),
                 get: () => state,
                 set: next => {
                     if (!request.write) throw Error('read only');
@@ -114,6 +115,25 @@ pub fn run_plugin_with_db(
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn plugin_member_is_frozen_and_independent_of_input() {
+        let request =
+            json!({"action":"mine","context":{"member":"verified"},"input":{"member":"other"}});
+        assert_eq!(
+            run_plugin(
+                "{mine(i,h){return [h.context.member,Object.isFrozen(h.context)]}}",
+                &request
+            )
+            .unwrap()["output"],
+            json!(["verified", true])
+        );
+        assert!(run_plugin(
+            "{mine(i,h){h.context.member=i.member;return h.context.member}}",
+            &request
+        )
+        .is_err());
+    }
+
     #[test]
     fn plugin_view_is_compiled_without_evaluation() {
         validate_plugin_view("throw Error('must not run');").unwrap();

@@ -9,6 +9,8 @@ pub(super) struct Package {
     pub script: String,
     #[serde(default)]
     pub react: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub skills: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -197,6 +199,7 @@ impl Package {
         )?;
         check(&m.data.fields, &m.data.initial)?;
         jobs::validate(m)?;
+        skills::validate(self)?;
         if !self.react.is_empty() {
             bifrost_script::validate_plugin_view(&self.react)
                 .map_err(|_| Error::Invalid("invalid view.js"))?;

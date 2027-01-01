@@ -67,6 +67,9 @@ impl Actor {
         }
     }
     pub fn allowed(&self, db: &Connection, instance: &str) -> Result<Vec<String>> {
+        Ok(self.grant(db, instance)?.1)
+    }
+    fn grant(&self, db: &Connection, instance: &str) -> Result<(String, Vec<String>)> {
         let grant: Option<(String, String)> = db
             .query_row(
                 "SELECT mount,permissions FROM mounts WHERE instance=? AND provider=? AND member=?",
@@ -74,10 +77,19 @@ impl Actor {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        let (_, names) = grant
-            .filter(|(m, _)| self.mounts.contains(m))
-            .ok_or(Error::Denied)?;
-        Ok(serde_json::from_str(&names)?)
+        if let Some((_, names)) = grant.filter(|(m, _)| self.mounts.contains(m)) {
+            // Retain v1 member receipt keys, even for another channel (Manager/Worker).
+            return Ok((self.legacy_member(), serde_json::from_str(&names)?));
+        }
+        space::grant(db, &self.provider, &self.member, instance, &self.mounts)
+    }
+    pub fn legacy_member(&self) -> String {
+        json!(["member", self.provider, self.member, ""]).to_string()
+    }
+    pub fn allows(&self, permissions: &[String], action: &manifest::Action) -> bool {
+        self.role == "owner"
+            || ((self.role != "worker" || action.mode == Mode::Read)
+                && permissions.contains(&action.permission))
     }
     pub fn permits(
         &self,
@@ -85,15 +97,26 @@ impl Actor {
         instance: &str,
         action: &manifest::Action,
     ) -> Result<()> {
-        if self.role == "owner"
-            || ((self.role != "worker" || action.mode == Mode::Read)
-                && self.allowed(db, instance)?.contains(&action.permission))
-        {
+        if self.role == "owner" || self.allows(&self.allowed(db, instance)?, action) {
             Ok(())
         } else {
             Err(Error::Denied)
         }
     }
+}
+
+/// Shared by the two provider identities of the same space member.
+/// This internal key never crosses the sandbox boundary.
+pub(super) fn principal(db: &Connection, actor: &Actor, instance: &str) -> Result<String> {
+    if actor.role == "owner" {
+        return Ok(actor.name());
+    }
+    Ok(actor.grant(db, instance)?.0)
+}
+
+pub(super) fn context(db: &Connection, actor: &Actor, instance: &str) -> Result<Value> {
+    let identity = principal(db, actor, instance)?;
+    Ok(json!({"member":hash(&json!([instance,identity]).to_string())}))
 }
 
 pub(super) fn issue(
@@ -162,11 +185,17 @@ pub(super) fn catalog(db: &Connection, actor: &Actor) -> Result<Value> {
         },
     )?;
     if !owner {
-        instances.retain(|i| {
-            i["enabled"] == true
-                && i["id"]
-                    .as_str()
-                    .is_some_and(|id| actor.allowed(db, id).is_ok())
+        instances.retain_mut(|i| {
+            if i["enabled"] != true {
+                return false;
+            }
+            let Some(permissions) = i["id"].as_str().and_then(|id| actor.allowed(db, id).ok())
+            else {
+                return false;
+            };
+            // Invalidate the open view (including loaded skill text) on a downgrade.
+            i["accessVersion"] = json!(hash(&json!(permissions).to_string()));
+            true
         });
     }
     let mut catalog = json!({"role":actor.role,"instances":instances});
@@ -265,11 +294,12 @@ pub(crate) fn manager_lease(
     let mut stmt = db
         .prepare("SELECT mount FROM mounts WHERE provider=? AND member=?")
         .ok()?;
-    let mounts = stmt
+    let mut mounts = stmt
         .query_map([provider, member], |r| r.get::<_, String>(0))
         .ok()?
         .collect::<rusqlite::Result<Vec<_>>>()
         .ok()?;
+    mounts.extend(space::leases(&db, provider, member).ok()?);
     if mounts.is_empty() {
         return None;
     }

@@ -23,10 +23,14 @@ impl Call {
         let Some(key) = &self.key else {
             return Ok(None);
         };
+        let principal = access::principal(db, actor, &self.instance)?;
+        // Session-scoped v1 receipts may only be reused by the original actor
+        // while using a v1 mount, never after a different binding is confirmed.
+        let legacy = (principal == actor.legacy_member()).then(|| actor.name());
         let found: Option<(String, String)> = db
             .query_row(
-                "SELECT fingerprint,receipt FROM receipts WHERE instance=? AND actor=? AND key=?",
-                params![self.instance, actor.name(), key],
+                "SELECT fingerprint,receipt FROM receipts WHERE instance=?1 AND actor IN (?2,?3) AND key=?4 ORDER BY actor=?2 DESC LIMIT 1",
+                params![self.instance, principal, legacy, key],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
@@ -93,11 +97,12 @@ fn execute(db: &mut Connection, auth: jobs::Auth<'_>, call: &Call) -> Result<(Va
     if call.revision.is_some_and(|v| v != revision) {
         return Err(Error::Conflict);
     }
+    let context = access::context(&tx, &actor, &call.instance)?;
     // WAL read snapshot and private temporary tables only. JS cannot acquire
     // a writer lock on the main database.
     let store = session.bind(&m.collections, write);
     let snapshot: Value = serde_json::from_str(&state)?;
-    let request = json!({"input":call.input,"event":auth.event(),"state":snapshot,"revision":revision,"write":write,"action":call.action});
+    let request = json!({"context":context,"input":call.input,"event":auth.event(),"state":snapshot,"revision":revision,"write":write,"action":call.action});
     let result = bifrost_script::run_plugin_with_db(&p.script, &request, store)
         .map_err(|_| Error::Invalid("plugin execution failed or timed out"))?;
     session.finish()?;
@@ -117,6 +122,9 @@ fn execute(db: &mut Connection, auth: jobs::Auth<'_>, call: &Call) -> Result<(Va
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let actor = auth.check(&tx)?;
     actor.permits(&tx, &call.instance, action)?;
+    if access::context(&tx, &actor, &call.instance)? != context {
+        return Err(Error::Denied);
+    }
     if generation(&tx, &plugin)? != epoch {
         return Err(Error::Conflict);
     }
@@ -149,7 +157,7 @@ fn execute(db: &mut Connection, auth: jobs::Auth<'_>, call: &Call) -> Result<(Va
             "INSERT INTO receipts VALUES(?,?,?,?,?)",
             params![
                 call.instance,
-                actor.name(),
+                access::principal(&tx, &actor, &call.instance)?,
                 call.key,
                 call.fingerprint(&epoch),
                 encode(&receipt)?

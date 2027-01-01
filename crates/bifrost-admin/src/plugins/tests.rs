@@ -276,3 +276,5 @@ mod lifecycle_tests;
 mod records;
 mod asynchronous;
 mod worker;
+
+mod identity;

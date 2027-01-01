@@ -10,6 +10,8 @@ mod manifest;
 mod records;
 mod jobs;
 pub use jobs::start_worker;
+mod skills;
+mod space;
 #[cfg(test)]
 mod tests;
 
@@ -60,6 +62,7 @@ fn open(dir: &Path) -> Result<Connection> {
     records::schema(&db)?;
     lifecycle::schema(&db)?;
     jobs::schema(&db)?;
+    space::schema(&db)?;
     Ok(db)
 }
 /// Local bootstrap only. Never expose the owner token via Admin or a file.
@@ -127,6 +130,8 @@ enum Op {
         mount: String,
     },
     List {},
+    Skills(skills::Search),
+    Space(space::Command),
     Describe {
         instance: String,
     },
@@ -155,6 +160,7 @@ fn package(db: &Connection, plugin: &str) -> Result<Package> {
     Ok(p)
 }
 fn revoke(db: &Connection, plugin: &str) -> Result<()> {
+    space::revoke(db, plugin)?;
     db.execute(
         "DELETE FROM mounts WHERE instance IN (SELECT instance FROM instances WHERE plugin=?)",
         [plugin],
@@ -163,6 +169,12 @@ fn revoke(db: &Connection, plugin: &str) -> Result<()> {
 }
 
 fn dispatch(db: &mut Connection, token: &str, op: Op) -> Result<(Value, bool)> {
+    if let Op::Skills(search) = op {
+        return skills::dispatch(db, token, &search);
+    }
+    if let Op::Space(command) = op {
+        return space::dispatch(db, token, &command);
+    }
     if let Op::Run { call } = op {
         return actions::run(db, token, call);
     }
@@ -268,6 +280,7 @@ fn dispatch(db: &mut Connection, token: &str, op: Op) -> Result<(Value, bool)> {
                     && m.can_mount(permissions),
                 "invalid mount",
             )?;
+            space::allow_mount(&tx, instance, provider, member)?;
             let mount = fresh();
             tx.execute(
                 "INSERT OR REPLACE INTO mounts VALUES(?,?,?,?,?)",
