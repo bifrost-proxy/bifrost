@@ -280,8 +280,14 @@ fn insert(
     due: i64,
 ) -> Result<String> {
     let job = fresh();
-    db.execute("INSERT INTO async_jobs(id,instance,capability,ticket,created,status,due,ready) VALUES(?,?,?,?,?,?,?,?)",
-        params![job,instance,t.cap.id,encode(t)?,now(),status,due,due])?;
+    let ticket = encode(t)?;
+    // A completion event wraps a plugin result in another JSON object.
+    // Reject over-nested data here, before it can block the head of the queue.
+    serde_json::from_str::<Ticket>(&ticket)?;
+    db.execute(
+        "INSERT INTO async_jobs(id,instance,capability,ticket,created,status,due,ready) VALUES(?,?,?,?,?,?,?,?)",
+        params![job,instance,t.cap.id,ticket,now(),status,due,due],
+    )?;
     audit(db, actor, "job.enqueue", &job, status)?;
     Ok(job)
 }
@@ -380,3 +386,44 @@ pub(super) fn enqueue(
 
 #[cfg(test)]
 pub(super) use worker::tick;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn excessively_nested_ticket_never_blocks_the_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let token = initialize(dir.path()).unwrap();
+        let db = open(dir.path()).unwrap();
+        let actor = authenticate(&db, &token).unwrap();
+        let mut ticket = Ticket {
+            digest: access::hash(&token),
+            epoch: fresh(),
+            grant: fresh(),
+            target_epoch: String::new(),
+            cap: Capability {
+                id: "test".into(),
+                kind: Kind::Event,
+                action: "send".into(),
+                resource: "note".into(),
+            },
+            input: Value::Null,
+            route: None,
+            completed: None,
+            trace: vec![],
+        };
+        for _ in 0..130 {
+            ticket.input = Value::Array(vec![ticket.input]);
+        }
+        assert!(matches!(
+            insert(&db, "source", &actor, &ticket, "queued", now()),
+            Err(Error::Json(_))
+        ));
+        assert!(!db
+            .prepare("SELECT id FROM async_jobs")
+            .unwrap()
+            .exists([])
+            .unwrap());
+    }
+}

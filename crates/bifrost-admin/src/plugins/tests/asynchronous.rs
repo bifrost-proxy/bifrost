@@ -287,6 +287,15 @@ fn cross_instance_requires_same_space_authorized_actor_and_pinned_target() {
         )
         .unwrap();
     lab.grant_cap("snapshot");
+    let active = || {
+        let catalog = lab.ok(list_jobs());
+        catalog["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["capability"]["id"] == "snapshot" && v["granted"] == true)
+    };
+    assert!(active());
     let member = lab.ok(
         json!({"op":"mount","instance":"a","provider":"p","member":"m","permissions":["operate"]}),
     );
@@ -309,6 +318,9 @@ fn cross_instance_requires_same_space_authorized_actor_and_pinned_target() {
     lab.drain_one();
     assert_eq!(lab.ok(show(id))["status"], "failed");
     lab.reject(submit("snapshot", json!({})));
+    assert!(!active());
+    lab.grant_cap("snapshot");
+    assert!(active());
 }
 
 #[test]

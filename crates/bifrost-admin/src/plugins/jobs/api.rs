@@ -113,11 +113,20 @@ fn confirm(db: &Connection, i: &str, subject: &str, nonce: &str) -> Result<Owner
     Ok(OwnerApprovalDecision::AllowOnce)
 }
 
-fn list(db: &Connection, i: &str) -> Result<Value> {
+fn list(db: &Connection, actor: &Actor, i: &str) -> Result<Value> {
     let (m, epoch) = definition(db, i)?;
     let mut capabilities = vec![];
     for cap in m.capabilities {
         let granted = match grant(db, i, &epoch, &cap) {
+            Ok((_, bound)) if cap.kind == Kind::Plugin => {
+                // Reinstallation or removal on the receiving side invalidates
+                // an otherwise current grant, including in the owner's catalog.
+                match resources::target(db, actor, i, &cap, None) {
+                    Ok((_, _, _, current)) => current == bound,
+                    Err(Error::Denied | Error::Invalid(_)) => false,
+                    Err(e) => return Err(e),
+                }
+            }
             Ok(_) => true,
             Err(Error::Denied) => false,
             Err(e) => return Err(e),
@@ -139,7 +148,15 @@ fn list(db: &Connection, i: &str) -> Result<Value> {
     let mut stmt = db.prepare(
         "SELECT id,message,created FROM async_inbox WHERE instance=? ORDER BY rowid DESC LIMIT 30",
     )?;
-    let inbox=stmt.query_map([i],|r|Ok(json!({"id":r.get::<_,String>(0)?,"message":r.get::<_,String>(1)?,"created":r.get::<_,i64>(2)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let inbox = stmt
+        .query_map([i], |r| {
+            Ok(json!({
+                "id": r.get::<_,String>(0)?,
+                "message": r.get::<_,String>(1)?,
+                "created": r.get::<_,i64>(2)?
+            }))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(json!({"capabilities":capabilities,"jobs":jobs,"inbox":inbox}))
 }
 
@@ -152,7 +169,7 @@ pub(in crate::plugins) fn manage(
     actor.owner()?;
     let mut value = json!({"ok":true});
     let (verb, target, changed) = match cmd {
-        Command::List {} => return Ok((list(db, i)?, false)),
+        Command::List {} => return Ok((list(db, actor, i)?, false)),
         Command::Preview { capability } | Command::Grant { capability, .. } => {
             let (m, epoch) = definition(db, i)?;
             let cap = m
@@ -201,9 +218,18 @@ pub(in crate::plugins) fn manage(
             ("job.cancel", job, true)
         }
         Command::Show { job } | Command::Approve { job, .. } => {
-            let (ticket,status,attempts,result,error,due)=db.query_row("SELECT ticket,status,attempts,result,error,due FROM async_jobs WHERE instance=? AND id=?",
-                params![i,job],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,i64>(5)?)))
-                .optional()?.ok_or(Error::Denied)?;
+            let (ticket,status,attempts,result,error,due)=db.query_row(
+                "SELECT ticket,status,attempts,result,error,due FROM async_jobs WHERE instance=? AND id=?",
+                params![i,job],
+                |r|Ok((
+                    r.get::<_,String>(0)?,
+                    r.get::<_,String>(1)?,
+                    r.get::<_,i64>(2)?,
+                    r.get::<_,Option<String>>(3)?,
+                    r.get::<_,Option<String>>(4)?,
+                    r.get::<_,i64>(5)?,
+                )),
+            ).optional()?.ok_or(Error::Denied)?;
             let j = Job {
                 id: job.clone(),
                 instance: i.into(),

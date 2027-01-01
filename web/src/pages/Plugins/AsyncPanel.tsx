@@ -91,10 +91,7 @@ function InstancePanel({ item, api }: { item: Instance; api: Api }) {
   useEffect(() => {
     reload();
     const timer = window.setInterval(reload, 5000);
-    return () => {
-      window.clearInterval(timer);
-      seq.current++;
-    };
+    return () => window.clearInterval(timer);
   }, [reload]);
   async function apply(fields: Fields) {
     setBusy(true);
