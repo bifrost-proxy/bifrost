@@ -69,3 +69,19 @@
     margin-bottom: 14px;
   }
 }
+.report {
+  container-type: inline-size;
+  padding: clamp(14px, 3vw, 26px);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--ink);
+  border-radius: 16px;
+  margin-bottom: 16px;
+}
+.report h2 {
+  font-size: 21px;
+  margin: 0;
+}

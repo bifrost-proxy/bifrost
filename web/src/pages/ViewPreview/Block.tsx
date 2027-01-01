@@ -1,6 +1,6 @@
 import { theme } from "antd";
 import ReactECharts from "echarts-for-react";
-import { useThemeStore } from "../../stores/useThemeStore";
+
 import styles from "./index.module.css";
 
 export type Component =
@@ -9,7 +9,7 @@ export type Component =
   | { type: "Table"; columns: string[]; rows: string[][] };
 export function useAccent() {
   const { token } = theme.useToken();
-  const dark = useThemeStore((state) => state.resolvedTheme === "dark");
+  const dark = token.colorBgBase === "#000";
   return dark ? token.colorPrimaryTextHover : token.colorPrimaryTextActive;
 }
 

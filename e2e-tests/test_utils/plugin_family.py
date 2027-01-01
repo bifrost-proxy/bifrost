@@ -57,6 +57,10 @@ def exercise():
     parent, alternate, reviewer, child, sibling = setup()
     describe = dict(op="describe", instance="home")
     member = api(describe, child)["member"]
+    report = dict(op="view", instance="home", view="report")
+    assert api(report, child)["output"]["tree"]["children"][-1]["rows"] == []
+    denied({**report, "member": member}, parent)
+    denied({**report, "view": "cards"}, child)
     assert member != api(describe, sibling)["member"]
     assert mcp(describe, alternate)["member"] == api(describe, parent)["member"]
     award = dict(member=member, units=5, note="Reading", private="Verified")
@@ -65,6 +69,11 @@ def exercise():
                  "--key", "gift", token=parent)
     assert mcp(run("award", award, "gift"), alternate) == result
     assert summary(child)["mine"] == 5 and summary(sibling)["total"] == 0
+    tree = cli("view", "home", "report", token=child)
+    assert mcp(report, child) == tree
+    assert tree["output"]["tree"]["children"][-1]["rows"] == [["Reading", "+5"]]
+    assert "Verified" not in json.dumps(tree)
+    assert "Reading" not in json.dumps(api(report, sibling))
     assert "private" not in summary(child)["rows"][0]
     assert summary(parent)["rows"][0]["private"] == "Verified"
     spend = dict(units=2, note="Story time")
@@ -116,6 +125,7 @@ def exercise():
         with ThreadPoolExecutor(max_workers=2) as pool:
             assert any(list(pool.map(attempt, range(2))))
         assert summary(child)["mine"] == expected
+        assert api(report, child)["output"]["tree"]["children"][1]["items"][0]["value"] == str(expected)
     assert [r["delta"] for r in summary(child)["rows"]] == [2, -2, 5]
     assert summary(sibling)["total"] == 0
     assert not any(t["id"] == rid for t in api(flow("list"), sibling))
@@ -124,7 +134,7 @@ def exercise():
     cli("space", "override", "demo", "childA", "home", "--permissions", "browse")
     denied(flow("execute", id=pending["id"]), child)
     assert summary(child)["mine"] == 5
-    assert [a["id"] for a in api(describe, child)["actions"]] == ["summary"]
+    assert [a["id"] for a in api(describe, child)["actions"]] == ["summary", "report"]
     denied(flow("execute", id=rid), child)
     cli("space", "override", "demo", "parentA", "home", "--permissions", "browse")
     denied(run("award", award, "gift"), alternate)

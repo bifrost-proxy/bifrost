@@ -23,7 +23,9 @@ import {
 } from "@ant-design/icons";
 import { useI18n } from "../../i18n";
 import ToolboxBreadcrumb from "../../components/ToolboxBreadcrumb";
-import { connect, type Catalog } from "./model";
+import type { Catalog } from "./model";
+import { connect } from "./connect";
+import { appPath } from "./routes";
 import Workspace from "./Workspace";
 import Management from "./Management";
 import Collections from "./Collections";
@@ -180,9 +182,24 @@ function Center({ secret, lock }: { secret: string; lock: () => void }) {
                 </Typography.Text>
               </div>
               {i.enabled ? (
-                <Link to={"/plugins/" + i.id}>
-                  {zh ? "打开实例" : "Open instance"} <ArrowRightOutlined />
-                </Link>
+                <Space wrap>
+                  <a href={"/_bifrost" + appPath(i)}>
+                    {zh ? "打开应用" : "Open app"} <ArrowRightOutlined />
+                  </a>
+                  <Typography.Text
+                    copyable={{
+                      text: new URL(
+                        "/_bifrost" + appPath(i),
+                        window.location.origin,
+                      ).href,
+                    }}
+                  >
+                    {zh ? "复制业务链接" : "Copy app URL"}
+                  </Typography.Text>
+                  <Link to={"/plugins/" + i.id}>
+                    {zh ? "打开实例" : "Open instance"}
+                  </Link>
+                </Space>
               ) : (
                 <Tag>{zh ? "已停用" : "Disabled"}</Tag>
               )}

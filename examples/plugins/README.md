@@ -2,7 +2,11 @@
 
 [studio](studio/) 是可直接复制的目录包。所有色样均为示例输入，数据库初始为空。插件系统不创建真实通道或定时任务。
 
-[家庭积分](family/README.md)是进阶模板。复制 family 目录可试用本人记录与字段裁剪、独立审批和补偿、限期委托。两种视图使用同一个实例，支持用 CLI 和 MCP 接续操作。
+[家庭积分](family/README.md)是进阶模板。复制 family 目录可试用本人记录与字段裁剪、独立审批和补偿、限期委托。三种视图使用同一个实例，支持用 CLI 和 MCP 接续操作。
+
+## 让 Agent 从空目录试跑
+
+运行 `bifrost plugin dev guide` 获取[离线开发指南](../../crates/bifrost-cli/src/commands/plugin/plugin-dev.md)。依次执行 `bifrost plugin dev new notes --id daily`、`bifrost plugin dev check notes` 和 `bifrost plugin dev test notes`。编辑目录中的 manifest、脚本、界面和 tests.json 后可重复试跑。测试使用全新的临时实例，不会安装到现有服务或授予生产权限。包经审查安装后在插件中心打开或复制业务链接。
 
 ## 从安装到第一次调用
 

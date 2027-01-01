@@ -13,7 +13,7 @@ import {
   Typography,
 } from "antd";
 import { AuditOutlined } from "@ant-design/icons";
-import { useI18n } from "../../i18n";
+
 import {
   nonce,
   type Api,
@@ -60,8 +60,10 @@ export function useApprovals(
   item: Instance,
   detail: Detail | undefined,
   refresh: () => void,
+  locale: string,
+  standalone = false,
 ) {
-  const zh = useI18n().locale === "zh-CN";
+  const zh = locale === "zh-CN";
   const label = (s: string) =>
     zh
       ? (labels[s] ?? s)
@@ -184,7 +186,7 @@ export function useApprovals(
           style={{ width: "100%", overflowWrap: "anywhere" }}
         >
           {error && <Alert type="error" title={error} />}
-          {actions.length > 0 && (
+          {!standalone && actions.length > 0 && (
             <Card size="small" title={zh ? "发起申请" : "New request"}>
               <Space orientation="vertical" style={{ width: "100%" }}>
                 <Select

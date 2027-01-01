@@ -1,6 +1,8 @@
 //! Capability-based local plugin service. Only the HTTP adapter accepts bytes.
 pub(crate) mod access;
 mod actions;
+mod develop;
+pub use develop::verify_package;
 mod approval;
 mod lifecycle;
 pub use lifecycle::{
@@ -135,6 +137,11 @@ enum Op {
     Skills(skills::Search),
     Space(space::Command),
     Approval(approval::Command),
+    View {
+        instance: String,
+        view: String,
+        generation: Option<String>,
+    },
     Describe {
         instance: String,
     },
@@ -171,6 +178,46 @@ fn revoke(db: &Connection, plugin: &str) -> Result<()> {
     Ok(())
 }
 
+// Resolve only the manifest's read-only binding. Pin the package generation
+// across resolution and execution, including for callers without a Web catalog.
+fn query_view(
+    db: &mut Connection,
+    token: &str,
+    instance: &str,
+    view: &str,
+    generation: Option<&str>,
+) -> Result<Value> {
+    let tx = db.transaction()?;
+    let actor = authenticate(&tx, token)?;
+    let detail = access::describe(&tx, &actor, instance)?;
+    let binding = detail["views"]
+        .as_array()
+        .and_then(|vs| vs.iter().find(|v| v["id"] == view && v["kind"] == "tree"))
+        .ok_or(Error::Denied)?;
+    let epoch = actions::generation(&tx, detail["id"].as_str().ok_or(Error::Denied)?)?;
+    if generation.is_some_and(|g| g != epoch) {
+        return Err(Error::Conflict);
+    }
+    tx.commit()?;
+    let (receipt, _) = actions::run(
+        db,
+        token,
+        actions::Call {
+            instance: instance.into(),
+            action: binding["query"].as_str().ok_or(Error::Denied)?.into(),
+            input: json!({}),
+            generation: Some(epoch.clone()),
+            revision: None,
+            key: None,
+        },
+    )?;
+    let tree = crate::im_gateway::view_preview::normalize_tree(&receipt["output"]["tree"])
+        .map_err(Error::Invalid)?;
+    Ok(
+        json!({"instance":instance,"view":view,"generation":epoch,"revision":receipt["revision"],"output":{"tree":tree}}),
+    )
+}
+
 fn dispatch(db: &mut Connection, token: &str, op: Op) -> Result<(Value, bool)> {
     if let Op::Approval(command) = op {
         return approval::dispatch(db, token, command);
@@ -180,6 +227,14 @@ fn dispatch(db: &mut Connection, token: &str, op: Op) -> Result<(Value, bool)> {
     }
     if let Op::Space(command) = op {
         return space::dispatch(db, token, &command);
+    }
+    if let Op::View {
+        instance,
+        view,
+        generation,
+    } = op
+    {
+        return query_view(db, token, &instance, &view, generation.as_deref()).map(|v| (v, false));
     }
     if let Op::Run { call } = op {
         return actions::run(db, token, call);

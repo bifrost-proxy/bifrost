@@ -424,6 +424,12 @@ impl SummaryPlan {
         Ok(())
     }
 }
+pub(super) fn normalize(value: &Value) -> Check<Value> {
+    let tree: Tree = serde_json::from_value(value.clone()).map_err(|_| "Invalid component tree")?;
+    tree.plan()?;
+    serde_json::to_value(tree).map_err(|_| "Invalid component tree")
+}
+
 impl Tree {
     fn plan(&self) -> Check<SummaryPlan> {
         if !valid(&self.title, 40) || self.children.is_empty() {

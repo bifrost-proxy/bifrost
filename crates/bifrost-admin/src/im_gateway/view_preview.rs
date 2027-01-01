@@ -271,6 +271,10 @@ fn native_limit(caps: &ImChannelCapabilities, kind: &str, limit: u64) -> Option<
         .then(|| part.max_bytes.unwrap_or(limit).min(limit) as usize)
 }
 
+pub(crate) fn normalize_tree(value: &Value) -> Result<Value, &'static str> {
+    tree::normalize(value)
+}
+
 pub(crate) const MAX_TREE_PAGES: usize = 128;
 
 #[cfg(test)]

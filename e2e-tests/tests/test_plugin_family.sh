@@ -21,10 +21,16 @@ port="$(allocate_free_port)"
 [[ "$port" != 9900 ]]
 export BIFROST_PLUGIN_PORT="$port"
 plugin() { "$BIN" -p "$port" plugin "$@" --json; }
+# Development works before an owner or an HTTP service exists.
+seed="$BIFROST_DATA_DIR/notes"
+mkdir "$seed"
+plugin dev new "$seed" --id daily >/dev/null
+plugin dev check "$seed" | jq -e '.valid' >/dev/null
+plugin dev test "$seed" | jq -e '.isolated and .passed == 3' >/dev/null
 owner="$(plugin init | jq -er .token)"
 url="http://127.0.0.1:$port/_bifrost/api"
 start_service() {
-    BIFROST_PLUGIN_TOKEN="" "$BIN" start -p "$port" --skip-cert-check --no-system-proxy --access-mode local_only >"$BIFROST_DATA_DIR/service.log" 2>&1 &
+    BIFROST_PLUGIN_TOKEN="" "$BIN" start --host 127.0.0.1 -p "$port" --no-intercept --skip-cert-check --no-system-proxy --access-mode local_only >"$BIFROST_DATA_DIR/service.log" 2>&1 &
     pid=$!
     wait_for_http_ready "$url/proxy/address"
 }
@@ -33,6 +39,12 @@ status="$(curl --noproxy '*' -sS -o /dev/null -w '%{http_code}' -X POST "$url/pl
 [[ "$status" == 403 ]]
 export BIFROST_PLUGIN_TOKEN="$owner"
 export BIFROST_BIN="$BIN"
+plugin install "$seed" >/dev/null
+plugin create daily lab --space scratch >/dev/null
+tester="$(plugin mount lab --provider local --member tester --permissions notes | jq -er .token)"
+BIFROST_PLUGIN_TOKEN="$tester" plugin run lab add --input '{"text":"Read"}' --key trial >/dev/null
+BIFROST_PLUGIN_TOKEN="$tester" plugin run lab list --input '{}' | jq -e '.output.rows == [{"text":"Read"}]' >/dev/null
+unset tester
 plugin install "$ROOT/examples/plugins/family" >/dev/null
 plugin create family home --space demo >/dev/null
 python3 -B "$ROOT/e2e-tests/test_utils/plugin_family.py"

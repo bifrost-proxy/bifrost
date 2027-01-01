@@ -1,0 +1,121 @@
+:root {
+  font:
+    16px/1.55 system-ui,
+    sans-serif;
+  color-scheme: light dark;
+  --bg: #f3f6fa;
+  --paper: #fff;
+  --ink: #172b46;
+  --muted: #46607e;
+  --primary: #185eb8;
+  --line: #dce6f2;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #101721;
+    --paper: #192431;
+    --ink: #ecf4ff;
+    --muted: #a8bfda;
+    --primary: #94c2ff;
+    --line: #304259;
+  }
+}
+body {
+  margin: 0;
+  color: var(--ink);
+  background: var(--bg);
+  overflow-wrap: anywhere;
+}
+.launch {
+  display: grid;
+  min-height: 100dvh;
+  place-items: center;
+  padding: 0 20px;
+}
+.launch section {
+  background: var(--paper);
+  border-radius: 22px;
+  padding: clamp(22px, 5vw, 36px);
+  width: min(100%, 410px);
+  box-sizing: border-box;
+  box-shadow: 0 12px 54px #213c630c;
+}
+.launch h1 {
+  margin: 4px 0 24px;
+}
+.launch small {
+  color: var(--muted);
+}
+.launch input,
+.launch button {
+  box-sizing: border-box;
+  font: inherit;
+  width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 12px;
+  margin: 8px 0;
+  background: transparent;
+}
+.launch button {
+  cursor: pointer;
+  background: #1b60bd;
+  color: #fff;
+  border: none;
+}
+.launch .quiet,
+.business header > button:not(.ant-btn),
+.business nav button {
+  font: inherit;
+  font-size: 14px;
+  color: var(--muted);
+  border: 0;
+  cursor: pointer;
+  background: none;
+  padding: 10px 6px;
+  white-space: nowrap;
+}
+.business header,
+.business nav,
+.business main {
+  max-width: 960px;
+  margin: auto;
+  padding: 0 clamp(12px, 3vw, 24px);
+}
+.business header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-top: 12px;
+}
+.business header strong {
+  flex: 1;
+  font-size: 16px;
+}
+.business nav {
+  display: flex;
+  gap: 6px;
+  overflow: auto;
+  margin-block: 12px 20px;
+  border-bottom: 1px solid var(--line);
+}
+.business nav button[aria-current] {
+  color: var(--primary);
+  font-weight: 600;
+  box-shadow: inset 0 -2px;
+}
+.business main {
+  padding-bottom: 36px;
+  margin-top: 14px;
+}
+.business .custom {
+  padding: 0;
+  max-width: none;
+}
+
+@media (max-width: 420px) {
+  .business nav button {
+    font-size: 13px;
+    padding-inline: 4px;
+  }
+}

@@ -90,6 +90,7 @@ pub(super) struct View {
 #[serde(rename_all = "lowercase")]
 pub(super) enum ViewKind {
     Declarative,
+    Tree,
     React,
 }
 
@@ -230,6 +231,13 @@ impl Package {
                     && v.actions.iter().all(|a| m.action(a).is_ok())
                     && !v.title.trim().is_empty()
                     && match v.kind {
+                        ViewKind::Tree => {
+                            q.output.get("tree") == Some(&Kind::Object)
+                                && v.components.len() <= 32
+                                && v.components
+                                    .iter()
+                                    .all(|c| matches!(c, Component::Form { .. }))
+                        }
                         ViewKind::React => !self.react.trim().is_empty() && v.components.is_empty(),
                         ViewKind::Declarative => {
                             !v.components.is_empty() && v.components.len() <= 32

@@ -102,6 +102,7 @@
 | [plugin-async.md](./plugin-async.md) | 插件事件与异步任务 | 2 | 授权、订阅、幂等投递、双主题与撤权 |
 | [plugin-delegation.md](./plugin-delegation.md) | 插件跨会话委托 | 2 | 显式期限、逐次确认、单项撤销和审计 |
 | [plugin-center.md](./plugin-center.md) | 插件中心 | 3 | QuickJS、CLI 与 MCP、双视图、跨实例隔离、撤权及重装 |
+| [plugin-business.md](./plugin-business.md) | 插件独立业务入口 | 2 | 空目录试跑、家庭积分、独立资源、深链接、双身份与撤权 |
 | [plugin-center-v2.md](./plugin-center-v2.md) | 插件中心联合验收 | 3 | 写动作跨请求续页、结构化流水、双视图、身份幂等、事件接管与迁移回滚 |
 | [plugin-family.md](./plugin-family.md) | 家庭账本联合验收 | 3 | 本人记录、双视图审批、补偿和撤权 |
 | [plugin-lifecycle.md](./plugin-lifecycle.md) | 插件生命周期 | 3 | 离线分发、双主题升级回滚、凭据轮换与恢复 |

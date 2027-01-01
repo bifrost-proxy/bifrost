@@ -1,7 +1,7 @@
 {
   "id": "family",
   "title": "积分账本 · Family ledger",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "host": ">=0.0.243, <1",
   "permissions": ["browse", "manage", "review", "redeem"],
   "mounts": [
@@ -11,8 +11,12 @@
   ],
   "data": {
     "version": 1,
-    "fields": { "reminders": "integer" },
-    "initial": { "reminders": 0 }
+    "fields": {
+      "reminders": "integer"
+    },
+    "initial": {
+      "reminders": 0
+    }
   },
   "collections": {
     "ledger": {
@@ -95,46 +99,101 @@
         "note": "Reading",
         "private": "Verified"
       },
-      "output": { "balance": "integer" }
+      "output": {
+        "balance": "integer"
+      }
     },
     {
       "id": "debit",
       "description": "只兑换本人的积分，需他人审批 · Request to spend your own points",
       "mode": "write",
       "permission": "redeem",
-      "input": { "units": "integer", "note": "string" },
-      "example": { "units": 2, "note": "Story time" },
-      "output": { "balance": "integer" }
+      "input": {
+        "units": "integer",
+        "note": "string"
+      },
+      "example": {
+        "units": 2,
+        "note": "Story time"
+      },
+      "output": {
+        "balance": "integer"
+      }
     },
     {
       "id": "refund",
       "description": "仅限宿主补偿 · Compensation only",
       "mode": "write",
       "permission": "manage",
-      "input": { "units": "integer", "note": "string" },
-      "example": { "units": 2, "note": "Story time" },
-      "output": { "balance": "integer" }
+      "input": {
+        "units": "integer",
+        "note": "string"
+      },
+      "example": {
+        "units": 2,
+        "note": "Story time"
+      },
+      "output": {
+        "balance": "integer"
+      }
     },
     {
       "id": "reminder",
       "description": "向本实例投递一次内部提醒 · Schedule one local event at a future Unix second",
       "mode": "write",
       "permission": "manage",
-      "input": { "at": "integer" },
-      "example": { "at": 0 },
-      "output": { "queued": "boolean" }
+      "input": {
+        "at": "integer"
+      },
+      "example": {
+        "at": 0
+      },
+      "output": {
+        "queued": "boolean"
+      }
     },
     {
       "id": "receive",
       "description": "仅限宿主事件 · Subscription only",
       "mode": "write",
       "permission": "manage",
-      "input": { "event": "object" },
-      "example": { "event": {} },
-      "output": { "reminders": "integer" }
+      "input": {
+        "event": "object"
+      },
+      "example": {
+        "event": {}
+      },
+      "output": {
+        "reminders": "integer"
+      }
+    },
+    {
+      "id": "report",
+      "description": "我的积分、最近变动和申请说明 · My points report",
+      "mode": "read",
+      "permission": "browse",
+      "input": {},
+      "example": {},
+      "output": {
+        "tree": "object"
+      }
     }
   ],
   "views": [
+    {
+      "id": "report",
+      "title": "我的积分 · My points",
+      "kind": "tree",
+      "query": "report",
+      "actions": ["debit"],
+      "components": [
+        {
+          "type": "form",
+          "action": "debit",
+          "label": "申请兑换 · Request"
+        }
+      ]
+    },
     {
       "id": "book",
       "title": "明细 · Ledger",
@@ -157,8 +216,16 @@
           "label": "本地提醒 · Local reminders",
           "field": "reminders"
         },
-        { "type": "form", "action": "award", "label": "奖励 · Award" },
-        { "type": "form", "action": "debit", "label": "申请兑换 · Request" },
+        {
+          "type": "form",
+          "action": "award",
+          "label": "奖励 · Award"
+        },
+        {
+          "type": "form",
+          "action": "debit",
+          "label": "申请兑换 · Request"
+        },
         {
           "type": "table",
           "field": "rows",

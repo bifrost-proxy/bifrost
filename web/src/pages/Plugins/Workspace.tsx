@@ -1,21 +1,13 @@
 import { useApprovals } from "./Approvals";
 import { useEffect, useState } from "react";
-import { Alert, Card, Empty, Space, Spin, Tabs, Tag, Typography } from "antd";
+import { Alert, Empty, Space, Spin, Tabs, Tag, Typography } from "antd";
 import { useNavigate, useParams } from "react-router-dom";
-import {
-  nonce,
-  type Fields,
-  type Instance,
-  type Api,
-  type Detail,
-  type View,
-  type Invoke,
-  type Receipt,
-} from "./model";
-import Declarative from "./Declarative";
+import type { Api, Instance, Detail } from "./model";
+import { Content } from "./Content";
+import { useI18n } from "../../i18n";
+import { useThemeStore } from "../../stores/useThemeStore";
 import MemberAccess from "./MemberAccess";
 import SkillGuides from "./SkillGuides";
-import Sandbox from "./Sandbox";
 
 interface Props {
   api: Api;
@@ -23,11 +15,13 @@ interface Props {
   refresh: () => void;
 }
 export default function Workspace({ api, item, refresh }: Props) {
+  const { locale } = useI18n();
+  const mode = useThemeStore((s) => s.resolvedTheme);
   const navigate = useNavigate();
   const { view } = useParams();
   const [detail, setDetail] = useState<Detail>();
   const [error, setError] = useState("");
-  const { panel, request } = useApprovals(api, item, detail, refresh);
+  const { panel, request } = useApprovals(api, item, detail, refresh, locale);
   useEffect(() => {
     let alive = true;
     api<Detail>({ op: "describe", instance: item.id })
@@ -76,7 +70,13 @@ export default function Workspace({ api, item, refresh }: Props) {
             }))}
           />
           <Content
-            key={selected.id}
+            locale={locale}
+            mode={mode}
+            key={
+              selected.kind === "tree"
+                ? selected.id + ":" + item.revision
+                : selected.id
+            }
             request={request}
             view={selected}
             detail={detail}
@@ -89,70 +89,5 @@ export default function Workspace({ api, item, refresh }: Props) {
         <Empty />
       )}
     </>
-  );
-}
-function Content({
-  request,
-  api,
-  item,
-  view,
-  detail,
-  refresh,
-}: Props & { request: Invoke; view: View; detail: Detail }) {
-  const [data, setData] = useState<Fields>();
-  const [error, setError] = useState("");
-  const { id, revision, generation } = item;
-  useEffect(() => {
-    let alive = true;
-    api<Receipt>({
-      op: "run",
-      instance: id,
-      action: view.query,
-      input: {},
-      generation,
-    })
-      .then((r) => {
-        if (alive) {
-          setError("");
-          setData(r.output);
-        }
-      })
-      .catch((e) => {
-        if (alive) {
-          setError(String(e));
-          setData(undefined);
-        }
-      });
-    return () => {
-      alive = false;
-    };
-  }, [api, id, generation, view.query, revision]);
-  const run: Invoke = async (action, input) => {
-    const info = detail.actions.find((a) => a.id === action);
-    if (!info || !view.actions.includes(action))
-      throw Error("Action unavailable");
-    try {
-      if (detail.approvals?.some((r) => r.action === action && r.can_request))
-        return await request(action, input);
-      return await api<Receipt>({
-        op: "run",
-        instance: id,
-        action,
-        input,
-        generation,
-        ...(info.mode === "write" ? { key: nonce(), revision } : {}),
-      });
-    } finally {
-      refresh();
-    }
-  };
-  if (error) return <Alert type="error" title={error} />;
-  if (!data) return <Spin />;
-  return view.kind === "react" ? (
-    <Card>
-      <Sandbox view={view} data={data} code={detail.react} run={run} />
-    </Card>
-  ) : (
-    <Declarative view={view} data={data} actions={detail.actions} run={run} />
   );
 }

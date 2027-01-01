@@ -2,15 +2,19 @@ import { useEffect, useRef } from "react";
 import source from "virtual:plugin-frame";
 import { accepts, bind } from "./bridge";
 import { nonce, type Invoke, type Fields, type View } from "./model";
-import { useI18n } from "../../i18n";
-import { useThemeStore } from "../../stores/useThemeStore";
 
 export default function Sandbox({
+  locale,
+  mode,
+  standalone,
   view,
   code,
   data,
   run,
 }: {
+  locale: string;
+  mode: string;
+  standalone?: boolean;
   view: View;
   code: string;
   data: Fields;
@@ -18,8 +22,7 @@ export default function Sandbox({
 }) {
   const frame = useRef<HTMLIFrameElement>(null);
   const port = useRef<MessagePort | null>(null);
-  const mode = useThemeStore((s) => s.resolvedTheme);
-  const { locale } = useI18n();
+
   const latest = useRef({ data, run, locale, mode });
   useEffect(() => {
     latest.current = { data, run, locale, mode };
@@ -36,6 +39,10 @@ export default function Sandbox({
   useEffect(() => {
     const node = frame.current!;
     const challenge = nonce();
+    const resize = new ResizeObserver(() =>
+      port.current?.postMessage({ frameWidth: node.clientWidth }),
+    );
+    resize.observe(node);
     let dispose: (() => void) | undefined;
     function ready(event: MessageEvent) {
       if (port.current || !accepts(event, node.contentWindow, challenge))
@@ -47,6 +54,7 @@ export default function Sandbox({
         latest.current.run(action, input),
       );
       const { data, locale, mode } = latest.current;
+      channel.postMessage({ frameWidth: node.clientWidth });
       channel.postMessage({
         code,
         props: {
@@ -60,14 +68,16 @@ export default function Sandbox({
     }
     window.addEventListener("message", ready);
     node.srcdoc = `<!doctype html><meta charset=utf-8>
+ <meta name="viewport" content="width=device-width, initial-scale=1">
  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; object-src 'none'; connect-src 'none'; frame-src 'none'; worker-src 'none'">
  <meta name="referrer" content="no-referrer"><style>
  :root{--panel:color-mix(in srgb, CanvasText 7%, Canvas)}
- body{font:15px system-ui;color:CanvasText;overflow-wrap:anywhere;margin:8px}
+ body{font:15px system-ui;color:CanvasText;overflow-wrap:anywhere;margin:8px;max-width:calc(var(--host-width,100vw) - 16px)}
  button{border:none;background:var(--panel);color:inherit;padding:10px 14px;margin:4px;border-radius:8px;cursor:pointer;font:inherit}
  </style><body><div id="root"></div><script data-handshake="${challenge}">${source.replace(/<\/script/gi, "<\\/script")}</script>`;
     return () => {
       window.removeEventListener("message", ready);
+      resize.disconnect();
       dispose?.();
       port.current = null;
     };
@@ -78,7 +88,11 @@ export default function Sandbox({
       title={view.title}
       sandbox="allow-scripts"
       referrerPolicy="no-referrer"
-      style={{ width: "100%", height: 410, border: 0 }}
+      style={{
+        width: "100%",
+        height: standalone ? "calc(100dvh - 135px)" : 410,
+        border: 0,
+      }}
     />
   );
 }

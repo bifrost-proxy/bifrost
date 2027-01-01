@@ -450,7 +450,7 @@ export function TreeView({
   zh,
 }: {
   tree: Tree;
-  commit: (t: Tree) => void;
+  commit?: (t: Tree) => void;
   zh: boolean;
 }) {
   const [draft, set] = useState(tree);
@@ -470,7 +470,7 @@ export function TreeView({
           }
         />
       ))}
-      {draft !== tree && (
+      {commit && draft !== tree && (
         <Button disabled={bad} onClick={() => commit(draft)}>
           {bad
             ? zh

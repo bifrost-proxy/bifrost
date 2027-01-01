@@ -109,3 +109,38 @@ fn family_reminder_outlives_manager_but_not_revocation() {
     assert_eq!(lab.ok(summary)["output"]["reminders"], 1);
     assert!(!jobs::tick(&mut open(dir).unwrap()).unwrap());
 }
+
+#[test]
+fn family_tree_uses_the_visible_query_only() {
+    let lab = family();
+    let dir = lab.dir.path();
+    let lease = access::manager_lease(dir, "local", "guest", "turn").unwrap();
+    let token = lease_token(&lease);
+    let query = json!({"op":"view","instance":"home","view":"report"});
+    let report = call(dir, &token, query.clone()).unwrap();
+    let children = &report["output"]["tree"]["children"];
+    assert_eq!(children[1]["items"][0]["value"], "0");
+    assert_eq!(children[2]["rows"], json!([]));
+    for (k, v) in [
+        ("view", "cards"),
+        ("view", "debit"),
+        ("generation", "stale"),
+        ("member", "other"),
+        ("recipient", "any"),
+    ] {
+        let mut bad = query.clone();
+        bad[k] = json!(v);
+        assert!(call(dir, &token, bad).is_err());
+    }
+    for node in [
+        json!({"type":"Script"}),
+        json!({"type":"Text","style":"body","text":"https://invalid"}),
+    ] {
+        assert!(crate::im_gateway::view_preview::normalize_tree(
+            &json!({"title":"test","children":[node]})
+        )
+        .is_err());
+    }
+    drop(lease);
+    assert!(call(dir, &token, query).is_err());
+}
