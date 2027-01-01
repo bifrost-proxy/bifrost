@@ -148,6 +148,7 @@ async fn accept(sock: TcpListener, exit: Arc<Inbound>) -> io::Result<String> {
         tokio::select! {
             r=sock.accept(), if tasks.len()<128=>{
                 let (stream,source)=r?;
+                let _ = stream.set_nodelay(true);
                 let state=exit.clone();
                 tasks.spawn(async move{session(stream,source,state).await});
             }
@@ -332,9 +333,10 @@ impl Destination {
             };
             let prefix = match socks {
                 Some(handshake)
-                    if ctx.listener.bifrost_hysteria2_fast_open
-                        && route.path.len() == 1
-                        && proto == "hysteria2" =>
+                    if route.path.len() == 1
+                        && (proto == "tuic"
+                            || (ctx.listener.bifrost_hysteria2_fast_open
+                                && proto == "hysteria2")) =>
                 {
                     // Route selection and gateway authentication must precede local success.
                     let paths = &ctx.exit.plan.paths;

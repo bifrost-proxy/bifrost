@@ -1,6 +1,9 @@
-//! Select a stock Quinn controller once, on the first acknowledged flight.
+//! Select a congestion controller once, on the first acknowledged flight.
 //! A low-latency path can fill a small UDP queue before BBR gets feedback.
-//! On longer paths keep BBR, including its existing delivery samples.
+//! On longer paths keep our delivery-rate BBR controller, including its existing samples.
+mod bbr;
+
+use bbr::DeliveryBbr;
 use quinn::congestion::{BbrConfig, Controller, ControllerFactory, ControllerMetrics, CubicConfig};
 use quinn_proto::RttEstimator;
 use std::{
@@ -16,10 +19,11 @@ pub(super) struct Auto {
 
 impl ControllerFactory for Auto {
     fn build(self: Arc<Self>, now: Instant, mtu: u16) -> Box<dyn Controller> {
+        let initial_window = self.bbr.clone().build(now, mtu).initial_window();
         Box::new(Startup {
             brake: LossBrake::default(),
             pending: Some((self.max_rtt, mtu)),
-            inner: self.bbr.clone().build(now, mtu),
+            inner: Box::new(DeliveryBbr::new(initial_window, mtu)),
         })
     }
 }
@@ -75,10 +79,11 @@ impl LossBrake {
             if let Some(previous) = self.severe_flight.replace(flight) {
                 let target = previous.max(flight).saturating_mul(2).max(128 * 1024);
                 let cap = self.cap.unwrap_or(target);
-                // With sustained loss and no queue, allow a small probe only
-                // if both recent delivery samples support the current bound.
+                // With sustained loss and no queue, allow rapid recovery probing
+                // (still bounded by 2x recent delivery) if both recent samples
+                // support the current bound.
                 let next = if !queued && previous.min(flight) >= cap / 2 {
-                    cap.saturating_add(cap / 8)
+                    cap.saturating_add(cap / 2)
                 } else {
                     cap
                 };
@@ -189,7 +194,7 @@ impl Controller for Startup {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use quinn::congestion::{Bbr, Cubic};
+    use quinn::congestion::Cubic;
 
     fn fresh(now: Instant) -> Box<Startup> {
         let mut cfg = BbrConfig::default();
@@ -280,9 +285,8 @@ mod tests {
             (30_000, 50, Some(131_072)),
             (90_000, 50, Some(131_072)),
             (90_000, 35, Some(131_072)),
-            (90_000, 50, Some(147_456)),
-            (90_000, 50, Some(165_888)),
             (90_000, 50, Some(180_000)),
+            (120_000, 50, Some(240_000)),
         ]
         .into_iter()
         .enumerate()
@@ -361,7 +365,7 @@ mod tests {
         assert!(short.inner.into_any().is::<Cubic>());
         long.select(late, t);
         long.select(early, t);
-        assert!(long.inner.into_any().is::<Bbr>());
+        assert!(long.inner.into_any().is::<DeliveryBbr>());
 
         let mut loss = fresh(t);
         loss.on_sent(t, 1200, 1);
@@ -369,6 +373,6 @@ mod tests {
         loss.select(early, t);
         assert!(loss.pending.is_none());
         assert_eq!(loss.metrics().congestion_window, loss.window());
-        assert!(loss.inner.into_any().is::<Bbr>());
+        assert!(loss.inner.into_any().is::<DeliveryBbr>());
     }
 }

@@ -38,14 +38,14 @@ impl Default for QuicTuning {
         Self {
             congestion_control: CongestionControl::Auto,
             auto_cubic_max_rtt_ms: 5,
-            bbr_initial_window_bytes: 131_072,
+            bbr_initial_window_bytes: 262_144,
             send_window_bytes: 16_777_216,
             stream_receive_window_bytes: 4_194_304,
             receive_window_bytes: 16_777_216,
             initial_rtt_ms: 100,
             initial_mtu: 1350,
-            mtu_upper_bound: 1380,
-            max_udp_payload_size: 1380,
+            mtu_upper_bound: 1452,
+            max_udp_payload_size: 1452,
             udp_socket_buffer_bytes: 4_194_304,
             packet_threshold: 8,
             time_threshold_permille: 1250,
@@ -155,7 +155,7 @@ mod tests {
             saved.upstream_tuic,
             saved.upstream_hysteria2,
         ] {
-            assert_eq!(t.bbr_initial_window_bytes, 131_072);
+            assert_eq!(t.bbr_initial_window_bytes, 262_144);
             assert_eq!(t.packet_threshold, 8);
             assert_eq!(t.time_threshold_permille, 1250);
         }
