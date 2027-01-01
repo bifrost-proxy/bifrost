@@ -9,7 +9,8 @@ use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
-use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+mod memory;
+use memory::{Budget, Reservation, LARGE_FRAME};
 
 pub const WORKER_ARG: &str = "__sandbox-worker";
 const STARTUP: Duration = Duration::from_secs(10);
@@ -17,7 +18,6 @@ const GRACE: Duration = Duration::from_millis(100);
 const MAX_WAITERS: usize = 32;
 const MAX_TASKS: usize = 512;
 const IDLE: Duration = Duration::from_secs(60);
-const RSS_MAX: u64 = 512 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Workload {
@@ -62,6 +62,7 @@ struct Settings {
     executable: PathBuf,
     mode: Mode,
     slots: usize,
+    budget: Arc<Budget>,
 }
 
 static SETTINGS: OnceLock<Settings> = OnceLock::new();
@@ -77,6 +78,7 @@ pub fn configure(executable: PathBuf, mode: Mode, slots: usize) -> io::Result<()
             executable,
             mode,
             slots,
+            budget: Budget::from_env()?,
         })
         .map_err(|_| io::Error::other("sandbox pool already configured"))
 }
@@ -112,6 +114,7 @@ enum State {
 }
 
 struct Watch {
+    recycle: bool,
     state: State,
     cancel: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
@@ -128,7 +131,7 @@ impl Watch {
     }
 }
 
-struct Supervised(Child);
+struct Supervised(Child, Reservation);
 impl Drop for Supervised {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -137,15 +140,7 @@ impl Drop for Supervised {
 }
 
 fn supervise(child: Arc<Mutex<Supervised>>, watch: Weak<Mutex<Watch>>) {
-    let pid = Pid::from_u32(child.lock().0.id());
-    let Ok(mut system) = System::new() else {
-        // Never keep a worker in the pool without its RSS guard.
-        if let Some(owner) = watch.upgrade() {
-            owner.lock().state = State::Dead("memory monitor unavailable");
-        }
-        return;
-    };
-    let mut sampled = Instant::now();
+    let pid = child.lock().0.id();
     loop {
         let Some(owner) = watch.upgrade() else {
             // Closing stdin asks an ordinary retiring worker to exit first.
@@ -162,21 +157,21 @@ fn supervise(child: Arc<Mutex<Supervised>>, watch: Weak<Mutex<Watch>>) {
         if !matches!(child.lock().0.try_wait(), Ok(None)) {
             reason = Some("exited");
         }
-        if reason.is_none() && sampled.elapsed() >= Duration::from_secs(1) {
-            sampled = now;
-            system.refresh_processes_specifics(
-                ProcessesToUpdate::Some(&[pid]),
-                true,
-                ProcessRefreshKind::nothing().with_memory(),
-            );
-            if system.process(pid).is_some_and(|p| p.memory() > RSS_MAX) {
-                reason = Some("memory limit");
-            }
-        }
         // Decide and retire while holding the same lock used for checkout.
         let mut watch = owner.lock();
         if let Some(reason) = reason.or_else(|| watch.reason(now)) {
             watch.state = State::Dead(reason);
+            drop(watch);
+            // Release both pipe handles even if no new request ever checks out
+            // the idle worker. Do not take the queue lock before killing busy
+            // workers: their deadline is independent of the admission queue.
+            drop(child);
+            if let Some(pool) = JOBS.get() {
+                pool.queue
+                    .lock()
+                    .idle
+                    .retain(|w| !Arc::ptr_eq(&owner, &w.watch));
+            }
             tracing::debug!(%pid, reason, "retiring sandbox worker");
             return;
         }
@@ -208,7 +203,12 @@ struct Worker {
 }
 
 impl Worker {
-    fn spawn(settings: &Settings, repl: bool) -> io::Result<Self> {
+    fn spawn(
+        settings: &Settings,
+        repl: bool,
+        watch: Arc<Mutex<Watch>>,
+        permit: Reservation,
+    ) -> io::Result<Self> {
         let mut cmd = Command::new(&settings.executable);
         // Do not inherit credentials or application configuration from the proxy.
         cmd.env_clear();
@@ -237,12 +237,10 @@ impl Worker {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x08000000);
         }
-        let mut child = Supervised(cmd.spawn()?);
+        let mut child = Supervised(cmd.spawn()?, permit);
         let pid = child.0.id();
-        let watch = Arc::new(Mutex::new(Watch {
-            state: State::Busy(Instant::now(), STARTUP),
-            cancel: None,
-        }));
+        watch.lock().state = State::Busy(Instant::now(), STARTUP);
+        child.1.bind(pid);
         let input = child.0.stdin.take().unwrap();
         let output = child.0.stdout.take().unwrap();
         let child = Arc::new(Mutex::new(child));
@@ -262,7 +260,13 @@ impl Worker {
         if id != 0 || hello != b"bifrost-sandbox-v1" {
             return Err(io::Error::other("sandbox protocol mismatch"));
         }
-        watch.lock().state = State::Pinned;
+        {
+            let mut w = watch.lock();
+            if let State::Dead(reason) = w.state {
+                return Err(io::Error::other(reason));
+            }
+            w.state = State::Pinned;
+        }
         tracing::debug!(pid, repl, "sandbox worker ready");
         Ok(worker)
     }
@@ -329,38 +333,58 @@ impl Lease {
         let pool = pool.get_or_init(Pool::default);
         let mut queue = pool.queue.lock();
         let start = Instant::now();
-        while queue.active >= slots {
-            let wait = timeout
+        // Acquire the pool slot and memory reservation together. A short job
+        // waiting for memory can reuse the next returned worker without a spawn.
+        let (worker, spawn) = loop {
+            let blocked = if queue.active < slots {
+                let mut worker = None;
+                while let Some(candidate) = queue.idle.pop() {
+                    let child = candidate.child.upgrade();
+                    let mut watch = candidate.watch.lock();
+                    if watch.reason(Instant::now()).is_none()
+                        && child
+                            .as_ref()
+                            .is_some_and(|child| matches!(child.lock().0.try_wait(), Ok(None)))
+                    {
+                        watch.state = State::Pinned;
+                        drop(watch);
+                        worker = Some(candidate);
+                        break;
+                    }
+                }
+                if worker.is_some() {
+                    break (worker, None);
+                }
+                if queue.retry.is_some_and(|until| until > Instant::now()) {
+                    return Err(io::Error::other("sandbox worker restart backoff"));
+                }
+                let watch = Arc::new(Mutex::new(Watch {
+                    recycle: false,
+                    state: State::Pinned,
+                    cancel: None,
+                }));
+                match settings.budget.reserve(&watch, !reusable) {
+                    Ok(permit) => break (None, Some((watch, permit))),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => e,
+                    Err(e) => return Err(e),
+                }
+            } else {
+                io::Error::new(io::ErrorKind::WouldBlock, "sandbox pool saturated")
+            };
+            let mut wait = timeout
                 .min(Duration::from_secs(1))
                 .saturating_sub(start.elapsed());
             if queue.waiters >= MAX_WAITERS || wait.is_zero() {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "sandbox pool saturated",
-                ));
+                return Err(blocked);
+            }
+            if queue.active < slots {
+                // Other pools and the reaper can free memory without waking this queue.
+                wait = wait.min(Duration::from_millis(25));
             }
             queue.waiters += 1;
             pool.available.wait_for(&mut queue, wait);
             queue.waiters -= 1;
-        }
-        let mut worker = None;
-        while let Some(candidate) = queue.idle.pop() {
-            let mut watch = candidate.watch.lock();
-            if watch.reason(Instant::now()).is_none()
-                && candidate
-                    .child
-                    .upgrade()
-                    .is_some_and(|child| matches!(child.lock().0.try_wait(), Ok(None)))
-            {
-                watch.state = State::Pinned;
-                drop(watch);
-                worker = Some(candidate);
-                break;
-            }
-        }
-        if worker.is_none() && queue.retry.is_some_and(|until| until > Instant::now()) {
-            return Err(io::Error::other("sandbox worker restart backoff"));
-        }
+        };
         queue.active += 1;
         drop(queue);
         let mut lease = Self {
@@ -369,8 +393,13 @@ impl Lease {
             reusable,
             healthy: false,
         };
-        if lease.worker.is_none() {
-            lease.worker = Some(Worker::spawn(settings, work == Workload::Repl)?);
+        if let Some((watch, permit)) = spawn {
+            lease.worker = Some(Worker::spawn(
+                settings,
+                work == Workload::Repl,
+                watch,
+                permit,
+            )?);
         }
         lease.healthy = true;
         Ok(lease)
@@ -416,6 +445,8 @@ impl Lease {
                 return Err(io::Error::new(kind, format!("sandbox worker {reason}")));
             }
             watch.state = State::Pinned;
+            watch.recycle |=
+                data.len() >= LARGE_FRAME || result.as_ref().is_ok_and(|r| r.len() >= LARGE_FRAME);
         }
         let result = result
             .map_err(|e| match e.kind() {
@@ -443,7 +474,7 @@ impl Drop for Lease {
                 let worker = self.worker.take().unwrap();
                 if worker.uses < MAX_TASKS {
                     let mut watch = worker.watch.lock();
-                    if !matches!(watch.state, State::Dead(_)) {
+                    if !watch.recycle && !matches!(watch.state, State::Dead(_)) {
                         watch.state = State::Idle(Instant::now());
                         drop(watch);
                         queue.idle.push(worker);
@@ -490,6 +521,7 @@ mod tests {
     fn sandbox_pool_retirement() {
         let now = Instant::now();
         let mut watch = Watch {
+            recycle: false,
             state: State::Idle(now),
             cancel: None,
         };
