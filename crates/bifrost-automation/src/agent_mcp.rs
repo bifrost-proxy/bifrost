@@ -212,7 +212,14 @@ pub fn resolve_agent_home_dir() -> Option<PathBuf> {
     dirs::home_dir()
 }
 
+#[cfg(any(target_os = "macos", all(test, unix)))]
+mod macos;
+
 pub fn default_bifrost_bin() -> String {
+    #[cfg(target_os = "macos")]
+    if let (Ok(exe), Some(home)) = (std::env::current_exe(), resolve_agent_home_dir()) {
+        return macos::registration_path(exe, &home).display().to_string();
+    }
     std::env::current_exe()
         .ok()
         .map(|p| p.display().to_string())
@@ -314,6 +321,15 @@ pub fn apply_agent_mcp_in(
             .map(|s| s.id)
             .collect()
     };
+
+    #[cfg(target_os = "macos")]
+    if !targets.is_empty() && !options.uninstall && !options.dry_run {
+        if let Ok(exe) = std::env::current_exe() {
+            macos::prepare_helper(&exe, home, Path::new(&command)).map_err(|e| {
+                AutomationError::InvalidArgument(format!("Cannot install Bifrost MCP helper: {e}"))
+            })?;
+        }
+    }
 
     let mut results = Vec::with_capacity(targets.len());
     for kind in targets {

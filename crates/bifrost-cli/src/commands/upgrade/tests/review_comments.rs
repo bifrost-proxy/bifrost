@@ -116,6 +116,23 @@ fn macos_legacy_shutdown_targets_exact_app_path() {
 }
 
 #[test]
+fn desktop_child_receipt_requires_readiness_before_reporting_success() {
+    let receipt = DesktopCompanionMode::DesktopHandoff
+        .child_receipt(|| panic!("the desktop still owns the restart"))
+        .unwrap();
+    assert!(receipt.contains("accepted"));
+    assert!(!receipt.contains("success"));
+    let failure = DesktopCompanionMode::CallerManaged
+        .child_receipt(|| Err(BifrostError::Config("not ready".into())))
+        .unwrap_err();
+    assert!(failure.to_string().contains("not ready"));
+    let ready = DesktopCompanionMode::CallerManaged
+        .child_receipt(|| Ok(()))
+        .unwrap();
+    assert!(ready.contains("successfully"));
+}
+
+#[test]
 fn desktop_handoff_flag_requires_matching_restarting_progress() {
     use bifrost_core::upgrade_progress::{UpgradePhase, UpgradeProgress};
 

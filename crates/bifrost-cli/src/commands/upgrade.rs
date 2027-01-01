@@ -2,6 +2,8 @@ mod behavior;
 pub(crate) use behavior::DeferredAppManagedCliRestart;
 use behavior::*;
 mod desktop_companion;
+#[cfg(target_os = "macos")]
+pub(crate) use desktop_companion::{release_retired_mcp, verify_desktop_relaunch};
 pub(crate) mod external_worker;
 mod install_method;
 mod integrity;
