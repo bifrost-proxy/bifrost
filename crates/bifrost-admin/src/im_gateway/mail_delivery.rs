@@ -6,6 +6,8 @@ use serde_json::json;
 use std::path::Path;
 
 pub(crate) fn init(db: &Connection) -> Result<(), String> {
+    // Older databases treated the Manager reading a message as a delivery receipt.
+    // Replace that trigger transactionally. Never reopen previously settled rows.
     db.execute_batch("
  CREATE INDEX IF NOT EXISTS idx_mail_preview ON im_manager_mailbox(to_session_key,status,CASE WHEN kind='alert' AND status='unread' THEN 0 ELSE 1 END,created_at,mail_id);
  CREATE INDEX IF NOT EXISTS idx_mail_target_expiry ON im_manager_mailbox(to_session_key,expires_at);
@@ -18,8 +20,9 @@ pub(crate) fn init(db: &Connection) -> Result<(), String> {
  CREATE INDEX IF NOT EXISTS idx_mail_due ON im_manager_mail_outbox(state,due);
  CREATE TRIGGER IF NOT EXISTS cleanup_mail_intent AFTER DELETE ON im_manager_mailbox BEGIN
  DELETE FROM im_manager_mail_outbox WHERE mail_id=OLD.mail_id; END;
- CREATE TRIGGER IF NOT EXISTS cancel_mail_intent AFTER UPDATE OF status ON im_manager_mailbox
- WHEN NEW.status!='unread' BEGIN
+ DROP TRIGGER IF EXISTS cancel_mail_intent;
+ CREATE TRIGGER IF NOT EXISTS ack_mail_intent AFTER UPDATE OF status ON im_manager_mailbox
+ WHEN NEW.status='acked' BEGIN
  UPDATE im_manager_mail_outbox SET state='user_handled',fence=NULL,lease=0
  WHERE mail_id=NEW.mail_id AND state IN ('queued','leased','best_effort'); END;
  CREATE TABLE IF NOT EXISTS im_mail_authority(digest TEXT PRIMARY KEY,role TEXT NOT NULL,subject TEXT NOT NULL,provider TEXT NOT NULL,session TEXT NOT NULL,binding TEXT NOT NULL,expires INTEGER NOT NULL);
@@ -130,7 +133,7 @@ impl ImManagerStore {
  WHERE (state='sending' OR (state='leased' AND attempts>=4)) AND lease<=?1",[now])?;
         let row=tx.query_row("SELECT o.mail_id,o.attempts FROM im_manager_mail_outbox o JOIN im_manager_mailbox m ON o.mail_id=m.mail_id
  WHERE ((o.state='queued' AND o.due<=?1) OR (o.state='leased' AND o.lease<=?1))
- AND m.status='unread' AND m.expires_at>?1 AND o.attempts<4 ORDER BY o.due,m.created_at,o.mail_id LIMIT 1",
+ AND m.status IN ('unread','read') AND m.expires_at>?1 AND o.attempts<4 ORDER BY o.due,m.created_at,o.mail_id LIMIT 1",
  [now],|r|Ok((r.get::<_,String>(0)?,r.get::<_,u32>(1)?))).optional()?;
         let Some((id, attempts)) = row else {
             tx.commit()?;
@@ -148,7 +151,7 @@ impl ImManagerStore {
     pub(crate) fn renew_mail(&self, l: &Lease, now: u64, send: bool) -> bool {
         self.connection.lock().execute("UPDATE im_manager_mail_outbox SET lease=?3,state=CASE WHEN ?5 THEN 'sending' ELSE state END
  WHERE mail_id=?1 AND fence=?2 AND lease>?4 AND (state='leased' OR (NOT ?5 AND state='sending'))
- AND EXISTS(SELECT 1 FROM im_manager_mailbox WHERE mail_id=?1 AND status='unread' AND expires_at>?4)",
+ AND EXISTS(SELECT 1 FROM im_manager_mailbox WHERE mail_id=?1 AND status IN ('unread','read') AND expires_at>?4)",
  params![l.id,l.token,now+30_000,now,send]).is_ok_and(|n|n==1)
     }
     pub(crate) fn finish_mail(&self, l: &Lease, result: &str, now: u64) -> rusqlite::Result<bool> {

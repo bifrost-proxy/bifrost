@@ -5316,7 +5316,7 @@ async fn feishu_doc_comment_reactions_send_routing_and_merge_forward_hydration()
             && b["content"]
                 .as_str()
                 .unwrap_or_default()
-                .contains("wt_thread_cb_1")
+                .contains("「Thread Worker」正在执行")
     }));
 }
 
@@ -5395,7 +5395,7 @@ async fn manager_callback_deduplicates_fallback_after_proactive_im_send_across_o
     let make_notice = |task_id: &str, summary: &str| WorkerCallbackNotice {
         result_id: None,
         task_id: task_id.to_string(),
-        name: format!("Worker {task_id}"),
+        name: format!("构建 {}", task_id.trim_start_matches("wt_cb_")),
         status: ManagerTaskStatus::Completed,
         runner_id: "mock-mgr".to_string(),
         work_dir: temp.path().display().to_string(),
@@ -5616,7 +5616,7 @@ async fn manager_callback_deduplicates_fallback_after_proactive_im_send_across_o
     assert_eq!(outcome_d, CallbackTurnOutcome::Completed);
     let sent_d = count_feishu_sends();
     assert_eq!(sent_d.len(), 1, "expected fallback send, got: {sent_d:?}");
-    assert!(sent_d[0].to_string().contains("wt_cb_d"));
+    assert!(sent_d[0].to_string().contains("「构建 d」已完成"));
     assert!(sent_d[0].to_string().contains("无主动发送空回复兜底"));
 
     // 5) No proactive send + runner error -> still delivers fallback notice.
@@ -5638,7 +5638,7 @@ async fn manager_callback_deduplicates_fallback_after_proactive_im_send_across_o
         1,
         "expected fallback send on error, got: {sent_e:?}"
     );
-    assert!(sent_e[0].to_string().contains("wt_cb_e"));
+    assert!(sent_e[0].to_string().contains("「构建 e」已完成"));
     assert!(sent_e[0].to_string().contains("无主动发送出错兜底"));
 
     // 6) Previous turn's outbound message + outbound to ANOTHER chat sharing the same 8-char prefix
@@ -5669,7 +5669,7 @@ async fn manager_callback_deduplicates_fallback_after_proactive_im_send_across_o
         .any(|m| m.to_string().contains("发给另一个会话的消息")));
     assert!(sent_f
         .iter()
-        .any(|m| m.to_string().contains("wt_cb_f")
+        .any(|m| m.to_string().contains("「构建 f」已完成")
             && m.to_string().contains("跨会话与旧消息不误抑制")));
 
     // 7) Runner spawn error (`Err(error)` branch) without proactive send -> delivers fallback.
@@ -5712,7 +5712,7 @@ async fn manager_callback_deduplicates_fallback_after_proactive_im_send_across_o
         1,
         "expected fallback on runner spawn error, got: {sent_g:?}"
     );
-    assert!(sent_g[0].to_string().contains("wt_cb_g"));
+    assert!(sent_g[0].to_string().contains("「构建 g」已完成"));
 
     // 8) Repeated preemption through `ManagerCallbackDispatcher::enqueue_task_event`
     //    retries `MAX_PREEMPT_RETRIES` times and sends fallback when no proactive send occurred.
@@ -5814,7 +5814,9 @@ async fn manager_callback_deduplicates_fallback_after_proactive_im_send_across_o
         1,
         "expected repeated preemption fallback notice, got: {sent_h:?}"
     );
-    assert!(sent_h[0].to_string().contains("wt_cb_preempt_repeat"));
+    assert!(sent_h[0]
+        .to_string()
+        .contains("「Repeated Preempt Task」已完成"));
     assert!(sent_h[0].to_string().contains("多次被抢占最终兜底"));
 
     admin_task.abort();

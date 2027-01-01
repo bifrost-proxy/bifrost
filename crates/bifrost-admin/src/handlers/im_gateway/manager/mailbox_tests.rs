@@ -920,6 +920,7 @@ async fn mailbox_notify_debounces_coalesces_sets_hop_env_and_honors_no_action() 
             20,
         )
         .unwrap();
+    // Alerts require a durable lease and are exercised separately below.
     let m2 = service
         .manager_store
         .send_mailbox_message(
@@ -931,7 +932,7 @@ async fn mailbox_notify_debounces_coalesces_sets_hop_env_and_honors_no_action() 
                 from_kind: MailboxSenderKind::Manager,
                 from_id: "weixin-mailbox-debounce:ou_owner".to_string(),
                 from_label: None,
-                kind: MailboxMessageKind::Alert,
+                kind: MailboxMessageKind::Handoff,
                 topic: None,
                 body: "Second coalesced notice".to_string(),
                 delivery_mode: MailboxDeliveryMode::Notify,
@@ -1141,9 +1142,13 @@ async fn mailbox_notify_debounces_coalesces_sets_hop_env_and_honors_no_action() 
     let plain_notice = MailboxCallbackNotice::from_message(&m2.message);
     let fallback_text =
         super::super::callbacks::format_mailbox_fallback_notice(&[long_notice, plain_notice]);
-    assert!(fallback_text.contains("Workspace Mailbox"));
+    assert_eq!(
+        fallback_text,
+        "协作会话有新提醒。\n协作会话有交接事项待确认。"
+    );
+    assert!(!fallback_text.contains("Workspace Mailbox"));
     assert!(!fallback_text.contains("Batch 1"));
-    assert!(fallback_text.contains("mail_deb_2"));
+    assert!(!fallback_text.contains("mail_deb_2"));
 }
 
 #[tokio::test]
@@ -2560,3 +2565,6 @@ fn mailbox_policy_worker_first_report_deadline_and_new_turn() {
         .unwrap());
     assert!(!valid(&next, deadline + 4));
 }
+
+#[path = "mailbox_notice_tests.rs"]
+mod notice;

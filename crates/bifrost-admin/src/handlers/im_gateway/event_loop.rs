@@ -883,6 +883,29 @@ pub(super) fn resolve_worker_anchor_for_event(
         .resolve_worker_anchor(provider_id, &candidates)
         .ok()
         .flatten()?;
+    if anchor.kind == "mailbox_update" {
+        // A quoted message ID is only a lookup key, never proof of access.
+        let cfg = crate::im_gateway::ImProviderStore::new(&mctx.data_dir).get(provider_id)?;
+        let peer = if event.source.chat_type.as_deref() == Some("group") {
+            event.source.chat_id.as_deref()
+        } else {
+            event.source.user_id.as_deref()
+        }?;
+        if anchor.chat_id != peer
+            || task.provider_id != provider_id
+            || anchor.manager_session_key != task.parent_session_key
+            || anchor.worker_session_key != task.worker_session_key
+            || session_key_for_provider_event(&cfg, event) != task.parent_session_key
+            || !mctx.manager_store.worker_mail_allowed(
+                &cfg,
+                &task.parent_session_key,
+                &task.task_id,
+                Some(peer),
+            )
+        {
+            return None;
+        }
+    }
     if event.source.chat_type.as_deref() == Some("group") {
         let current_chat_id = event
             .source

@@ -15,6 +15,10 @@ use crate::im_gateway::types::{
 
 use super::super::*;
 
+#[path = "notice.rs"]
+mod notice;
+use notice::worker_fallback as format_fallback_user_notice;
+
 const DEFAULT_CALLBACK_DEBOUNCE_MS: u64 = 800;
 const CALLBACK_DEBOUNCE_ENV: &str = "BIFROST_MANAGER_CALLBACK_DEBOUNCE_MS";
 const DEFAULT_CALLBACK_TIMEOUT_SECS: u64 = 60;
@@ -145,6 +149,7 @@ impl OutboundTurnBaseline {
 
 #[derive(Debug, Clone)]
 pub(crate) struct MailboxCallbackNotice {
+    public_task: Option<(String, ManagerTaskStatus)>,
     pub(crate) lease: Option<crate::im_gateway::mail_delivery::Lease>,
     pub mail_id: String,
     pub from_kind: crate::im_gateway::MailboxSenderKind,
@@ -159,6 +164,7 @@ pub(crate) struct MailboxCallbackNotice {
 impl MailboxCallbackNotice {
     pub(crate) fn from_message(msg: &crate::im_gateway::MailboxMessage) -> Self {
         Self {
+            public_task: None,
             lease: None,
             mail_id: msg.mail_id.clone(),
             from_kind: msg.from_kind,
@@ -827,7 +833,7 @@ pub(crate) fn format_manager_callback_prompt(notices: &[WorkerCallbackNotice]) -
 
 pub(super) fn codex_mailbox_update(notice: &MailboxCallbackNotice) -> String {
     serde_json::json!({"type":"mailbox_notify","untrusted":true,"mailId":crate::im_gateway::manager_mailbox::safe_id(&notice.mail_id),
-        "fromKind":notice.from_kind.as_str(),"kind":notice.kind.as_str(),"truncated":true,"hasLabel":notice.from_label.is_some(),"hasTopic":notice.topic.is_some()}).to_string()
+        "fromKind":notice.from_kind.as_str(),"kind":notice.kind.as_str(),"truncated":true,"hasLabel":notice.from_label.is_some(),"hasTopic":notice.topic.is_some(),"publicEvent":notice.public_event()}).to_string()
 }
 
 pub(crate) fn format_mailbox_callback_prompt(notices: &[MailboxCallbackNotice]) -> String {
@@ -841,15 +847,12 @@ pub(crate) fn format_mailbox_callback_prompt(notices: &[MailboxCallbackNotice]) 
 }
 
 pub(super) fn format_mailbox_fallback_notice(notices: &[MailboxCallbackNotice]) -> String {
-    let mut rows = vec!["**Workspace Mailbox 通知**".to_string()];
-    for m in notices.iter().take(16) {
-        rows.push(format!(
-            "- `{}` [{}]，请在授权邮箱查阅",
-            crate::im_gateway::manager_mailbox::safe_id(&m.mail_id),
-            m.kind.as_str()
-        ));
-    }
-    rows.join("\n")
+    notices
+        .iter()
+        .take(16)
+        .map(MailboxCallbackNotice::public_event)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn build_synthetic_callback_event(
@@ -955,7 +958,11 @@ fn current_mail(
 ) -> bool {
     matches!(service.manager_store.read_mailbox_message(&notice.mail_id,Some(session),false,now_ms()),
         Ok(crate::im_gateway::MailboxReadOutcome::Found(mail)) if mail.provider_id == provider
-            && mail.status == crate::im_gateway::MailboxStatus::Unread
+            && mail.status != crate::im_gateway::MailboxStatus::Acked
+            && mail.delivery_mode == crate::im_gateway::MailboxDeliveryMode::Notify
+            && mail.kind == notice.kind
+            && matches!((notice.lease.is_some(), service.manager_store.mail_state(&notice.mail_id).as_deref()),
+                (false, Some("best_effort")) | (true, Some("leased" | "sending")))
             && mail.from_kind == notice.from_kind && mail.from_id == notice.from_id
             && mail.body == notice.body && super::mailbox::visible(service,&mail))
 }
@@ -1023,6 +1030,11 @@ async fn deliver_batch_fallback(
     workers: &[WorkerCallbackNotice],
     mails: &[MailboxCallbackNotice],
 ) -> CallbackTurnOutcome {
+    if !valid_batch(service, provider, session, route, mails) {
+        return CallbackTurnOutcome::Rejected;
+    }
+    let projected = notice::public_notices(service, provider, session, mails);
+    let mails = projected.as_slice();
     deliver_callback_parts(
         service,
         provider,
@@ -1089,7 +1101,10 @@ pub(super) async fn dispatch_manager_callback_turn_with_mailbox(
             let Ok(Some(task)) = service.manager_store.get_task(&notice.task_id) else {
                 continue;
             };
-            if task.status != notice.status || task.provider_id != provider.id {
+            if task.status != notice.status
+                || task.provider_id != provider.id
+                || task.parent_session_key != key.parent_session_key
+            {
                 continue;
             }
             if let Some(wx) = service.provider_client(&provider).weixin() {
@@ -1146,10 +1161,13 @@ pub(super) async fn dispatch_manager_callback_turn_with_mailbox(
             current.push(WorkerCallbackNotice::from_task(&task));
             updates.push(WorkerUpdate {
                 text: format!(
-                    "{} · {}\n{}\n\n",
-                    notice.task_id,
-                    notice.status.as_str(),
-                    safe
+                    "{}{}。\n{}\n任务号：{}\n\n",
+                    notice::title(&crate::im_gateway::owner_auth::redact_outbound_credentials(
+                        &task.name, &extra
+                    )),
+                    notice::status_text(task.status),
+                    safe,
+                    task.task_id
                 ),
                 question: task
                     .pending_question
@@ -1209,6 +1227,9 @@ pub(super) async fn dispatch_manager_callback_turn_with_mailbox(
         .await;
     }
 
+    let projected =
+        notice::public_notices(service, &provider, &key.parent_session_key, mailbox_notices);
+    let mailbox_notices = projected.as_slice();
     let codex = managed_instructions::enabled_for_settings(&effective.settings);
     let prompt = if codex {
         let mut parts: Vec<String> = active_notices.iter().map(codex_callback_update).collect();
@@ -1402,6 +1423,12 @@ pub(super) async fn dispatch_manager_callback_turn_with_mailbox(
             )
         };
 
+        if is_callback_turn {
+            request
+                .instructions
+                .get_or_insert_with(String::new)
+                .push_str(notice::REPLY_GUIDE);
+        }
         let queue_priority = if is_callback_turn && is_mailbox_only {
             crate::im_gateway::external_cli::ExternalCliQueuePriority::Background
         } else {
@@ -1541,6 +1568,16 @@ pub(super) async fn dispatch_manager_callback_turn_with_mailbox(
             .history
             .push(bifrost_agent::ChatMessage::user(&current_prompt));
 
+        // The Worker may have changed state while the runner was busy or timed out.
+        let fallback = || {
+            let fresh = notice::public_notices(
+                service,
+                &provider,
+                &key.parent_session_key,
+                mailbox_notices,
+            );
+            batch_fallback(active_notices, &fresh)
+        };
         let reply_text = match result {
             Ok(run_result) => {
                 let text = run_result.response.trim().to_string();
@@ -1548,14 +1585,18 @@ pub(super) async fn dispatch_manager_callback_turn_with_mailbox(
                     run_result.status,
                     ExternalCliRunStatus::Failed | ExternalCliRunStatus::TimedOut
                 );
-                let effective_reply = if is_callback_turn && (text.is_empty() || run_failed) {
+                let effective_reply = if is_callback_turn
+                    && (text.is_empty()
+                        || run_failed
+                        || notice::copied_mail(&text, mailbox_notices))
+                {
                     let reason = if run_failed {
                         "runner non-success status"
                     } else {
                         "empty final reply"
                     };
                     if !mailbox_notices.is_empty() {
-                        batch_fallback(active_notices, mailbox_notices)
+                        fallback()
                     } else {
                         turn_baseline
                             .as_ref()
@@ -1611,7 +1652,7 @@ pub(super) async fn dispatch_manager_callback_turn_with_mailbox(
                 );
                 if is_callback_turn {
                     if !mailbox_notices.is_empty() {
-                        batch_fallback(active_notices, mailbox_notices)
+                        fallback()
                     } else {
                         turn_baseline
                             .as_ref()
@@ -1639,8 +1680,8 @@ pub(super) async fn dispatch_manager_callback_turn_with_mailbox(
         } else {
             &[]
         };
-        if !turn_mail.is_empty() && reply_text.trim().eq_ignore_ascii_case("NO_ACTION") {
-            if !active_notices.is_empty() {
+        if is_callback_turn && reply_text.trim().eq_ignore_ascii_case("NO_ACTION") {
+            if !turn_mail.is_empty() && !active_notices.is_empty() {
                 // A mixed turn still owes the worker result to the same bound thread.
                 deliver_callback_parts(
                     service,
@@ -1726,24 +1767,14 @@ pub(super) async fn dispatch_manager_callback_turn_with_mailbox(
                         .into_iter()
                         .rev()
                         .find(|ev| ev.event_id == event_id)?;
-                    let msg = orig.message.as_ref()?;
-                    let mut cands = Vec::new();
-                    if let Some(root) = msg.root_id.as_deref() {
-                        cands.push(root);
-                    }
-                    if let Some(parent) = msg.parent_id.as_deref() {
-                        cands.push(parent);
-                    }
-                    if let Some(reply_id) =
-                        msg.reply_to.as_ref().and_then(|r| r.message_id.as_deref())
-                    {
-                        cands.push(reply_id);
-                    }
-                    service
-                        .manager_store
-                        .resolve_worker_anchor(&provider.id, &cands)
-                        .ok()
-                        .flatten()
+                    let ctx = EventLoopManagerContext {
+                        data_dir: service.data_dir.clone(),
+                        proxy_port: service.proxy_port,
+                        manager_store: Arc::clone(&service.manager_store),
+                        service: None,
+                    };
+                    resolve_worker_anchor_for_event(Some(&ctx), &provider.id, &orig)
+                        .filter(|(anchor, _)| anchor.manager_session_key == key.parent_session_key)
                         .map(|(_, task)| task.task_id)
                 });
             }
@@ -1904,38 +1935,6 @@ pub(super) fn resolve_callback_fallback_notice(
     }
 }
 
-fn format_fallback_user_notice(notices: &[WorkerCallbackNotice]) -> String {
-    let mut sections = vec!["**Worker 任务状态更新**".to_string()];
-    for notice in notices {
-        let detail = notice
-            .error
-            .as_deref()
-            .or(notice.summary.as_deref())
-            .or(notice.pending_question.as_deref())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .unwrap_or("-");
-        if detail.contains('\n') {
-            sections.push(format!(
-                "- `{}` ({}) → **{}**\n\n{}",
-                notice.task_id,
-                notice.name,
-                notice.status.as_str(),
-                detail
-            ));
-        } else {
-            sections.push(format!(
-                "- `{}` ({}) → **{}**：{}",
-                notice.task_id,
-                notice.name,
-                notice.status.as_str(),
-                detail
-            ));
-        }
-    }
-    sections.join("\n")
-}
-
 fn callback_markdown_attachment_name(notices: &[WorkerCallbackNotice]) -> String {
     if let [single] = notices {
         let sanitized: String = single
@@ -1954,13 +1953,11 @@ fn callback_markdown_attachment_name(notices: &[WorkerCallbackNotice]) -> String
 fn callback_markdown_guide_message(notices: &[WorkerCallbackNotice], file_name: &str) -> String {
     let mut lines = Vec::new();
     if !notices.is_empty() {
-        lines.push("**Worker 任务状态更新**".to_string());
         for notice in notices {
             lines.push(format!(
-                "- `{}` ({}) → **{}**",
-                notice.task_id,
-                notice.name,
-                notice.status.as_str()
+                "{}{}。",
+                notice::title(&notice.name),
+                notice::status_text(notice.status)
             ));
         }
         lines.push(String::new());
@@ -2149,9 +2146,21 @@ async fn deliver_callback_parts(
             } else {
                 format!("callback-{}", {
                     let mut hash = blake3::Hasher::new();
-                    hash.update(text.as_bytes());
+                    if notices.is_empty() {
+                        hash.update(text.as_bytes());
+                    }
                     for notice in notices {
+                        hash.update(notice.task_id.as_bytes());
+                        hash.update(notice.status.as_str().as_bytes());
+                        hash.update(notice.result_id.as_deref().unwrap_or_default().as_bytes());
                         if let Ok(Some(task)) = service.manager_store.get_task(&notice.task_id) {
+                            hash.update(
+                                &task
+                                    .finished_at
+                                    .or(task.started_at)
+                                    .unwrap_or(task.created_at)
+                                    .to_be_bytes(),
+                            );
                             hash.update(
                                 task.latest_run_id.as_deref().unwrap_or_default().as_bytes(),
                             );
@@ -2200,8 +2209,16 @@ async fn deliver_callback_parts(
             ),
         },
     };
-    if let (Some(msg_id), [single_notice]) = (message_id.as_deref(), notices) {
-        if let Ok(Some(task)) = service.manager_store.get_task(&single_notice.task_id) {
+    if let (Some(msg_id), Some(id)) = (message_id.as_deref(), notice::anchor_id(notices, mails)) {
+        if let Some(task) = service
+            .manager_store
+            .get_task(id)
+            .ok()
+            .flatten()
+            .filter(|task| {
+                task.provider_id == provider.id && task.parent_session_key == parent_session_key
+            })
+        {
             let _ = service.manager_store.upsert_worker_anchor(
                 &crate::im_gateway::ManagerWorkerAnchor {
                     provider_id: provider.id.clone(),
@@ -2210,7 +2227,12 @@ async fn deliver_callback_parts(
                     chat_id: receive_id.to_string(),
                     worker_session_key: task.worker_session_key,
                     manager_session_key: parent_session_key.to_string(),
-                    kind: "callback_summary".to_string(),
+                    kind: if mails.is_empty() {
+                        "callback_summary"
+                    } else {
+                        "mailbox_update"
+                    }
+                    .to_string(),
                     created_at: now_ms(),
                 },
             );
@@ -2352,8 +2374,8 @@ mod tests {
         assert!(prompt.contains("All green"));
 
         let fallback = format_fallback_user_notice(&notices);
-        assert!(fallback.contains("wt_abc"));
-        assert!(fallback.contains("completed"));
+        assert!(fallback.starts_with("「Fix tests」已完成"));
+        assert!(!fallback.contains("wt_abc"));
         assert!(fallback.contains("All green"));
     }
 
@@ -2584,7 +2606,7 @@ mod tests {
             "worker-update.md"
         );
         let guide = callback_markdown_guide_message(&multi, "worker-update.md");
-        assert!(guide.contains("wt_table_1"));
+        assert!(guide.starts_with(&notice::title(&notices[0].name)));
         assert!(guide.contains("worker-update.md"));
         let empty_guide = callback_markdown_guide_message(&[], "worker-update.md");
         assert!(empty_guide.contains("worker-update.md"));
@@ -2597,7 +2619,10 @@ mod tests {
         assert!(rendered_q.contains("：请选择方案"));
         single_line.pending_question = None;
         let rendered_empty = format_fallback_user_notice(&[single_line]);
-        assert!(rendered_empty.contains("：-"));
+        assert_eq!(
+            rendered_empty,
+            format!("{}已完成。", notice::title(&notices[0].name))
+        );
     }
 
     #[tokio::test]
@@ -3425,6 +3450,7 @@ mod mailbox_batch_tests {
 
     fn mail(id: &str) -> MailboxCallbackNotice {
         MailboxCallbackNotice {
+            public_task: None,
             lease: None,
             mail_id: id.into(),
             from_kind: MailboxSenderKind::Manager,
@@ -3469,7 +3495,10 @@ mod mailbox_batch_tests {
         };
         let text = batch_fallback(&[worker], &[mail("first")]);
         assert!(
-            text.contains("wt_result") && text.contains("first") && !text.contains("same message")
+            text.starts_with("「builder」已完成：build finished")
+                && text.contains("协作会话有新提醒")
+                && !text.contains("first")
+                && !text.contains("same message")
         );
     }
     #[tokio::test]
