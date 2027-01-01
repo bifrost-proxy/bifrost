@@ -1,4 +1,5 @@
 mod delivery;
+mod text;
 use super::delivery::Intent;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
@@ -1321,30 +1322,6 @@ impl WeixinProvider {
             .enumerate()
             .map(|(idx, chunk)| format!("[{}/{}]\n\n{}", idx + 1, total, chunk))
             .collect()
-    }
-
-    /// Weixin's native text bubble collapses a single LF as inline whitespace,
-    /// while an empty line is rendered as a visible paragraph break. Promote
-    /// single line breaks without expanding existing paragraph spacing.
-    fn render_text_for_weixin(text: &str) -> String {
-        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-        let mut rendered = String::with_capacity(normalized.len());
-        let mut chars = normalized.chars().peekable();
-        while let Some(ch) = chars.next() {
-            if ch != '\n' {
-                rendered.push(ch);
-                continue;
-            }
-            let mut newline_count = 1;
-            while chars.peek() == Some(&'\n') {
-                chars.next();
-                newline_count += 1;
-            }
-            for _ in 0..newline_count.max(2) {
-                rendered.push('\n');
-            }
-        }
-        rendered
     }
 
     pub async fn send_text_with_client_id(

@@ -702,7 +702,8 @@ def send(*args, **kwargs):
 
 root = pathlib.Path(directory)
 (root/"sample.wav").write_bytes(b"RIFF----WAVE")
-(root/"note.txt").write_text("line one\nhttps://example.org")
+menu = "| 日期 | 早餐 | 午餐 |\n| :--- | :---: | ---: |\n| 周一 | **豆浆** | 汤\\|面 |\n| 周二 | | 水果 |"
+(root/"note.txt").write_text("line one\nhttps://example.org\n" + menu + "\n结束")
 card = {"header":{"title":{"content":"Choice"}}, "elements":[{"actions":[
     {"text":{"content":"Approve"},"value":{"token":"PRIVATE_ACTION"}}]}]}
 initial = caps()
@@ -720,7 +721,7 @@ assert [v["delivered_kind"] for v in r["receipts"]] == ["text"]*5+["file","video
 assert all("warning" in v for v in r["receipts"][1:6])
 items = [v["item_list"][0] for v in messages()[-7:]]
 assert [v["type"] for v in items] == [1]*5+[4,5]
-assert "line one\n\nhttps://example.org" in items[0]["text_item"]["text"]
+assert items[0]["text_item"]["text"] == "line one\n\nhttps://example.org\n\n" + menu + "\n\n结束"
 assert "Approve" in str(items[4]) and "PRIVATE_ACTION" not in str(items)
 assert send("--require-native", "--post","no",success=False)["status"] == "failed"
 assert send("--require-native", "--card-json",json.dumps(card),success=False)["receipts"][0]["status"] == "failed"

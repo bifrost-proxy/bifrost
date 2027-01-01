@@ -2224,6 +2224,64 @@ fn weixin_text_renderer_promotes_single_line_breaks_and_preserves_paragraphs() {
 }
 
 #[test]
+fn weixin_table_keeps_rows_together_and_spaces_neighboring_paragraphs() {
+    let menu = "| 日期 | 早餐 | 午餐 |\n| :--- | :---: | ---: |\n| 周一 | **豆浆** | 米饭 |\n| 周二 | | 面包 |";
+    let other = "饮品\\|规格 | 价格\n- | -:\n茶\\|大杯 | **8**";
+    let input = format!("本周菜单\n请查收\n{menu}\n备注\n\n\n{other}\n结束\n");
+    assert_eq!(
+        WeixinProvider::render_text_for_weixin(&input.replace('\n', "\r\n")),
+        format!("本周菜单\n\n请查收\n\n{menu}\n\n备注\n\n\n{other}\n\n结束\n\n")
+    );
+}
+
+#[test]
+fn weixin_table_does_not_match_prose_invalid_delimiters_or_code() {
+    for text in [
+        "正文 | 说明\n继续 | 下一段",
+        "a | b\n--- | : :\nx | y",
+        "a | b\n--- | --- | ---\nx | y",
+        "a \\| b\n--- | ---\nx | y",
+        "标题\n---\n正文",
+        "    a | b\n    --- | ---\n    x | y",
+        "````md\n```\na | b\n--- | ---\nx | y\n````",
+        "~~~\n|a|b|\n|-|-|\n|x|y|\n~~~",
+    ] {
+        assert_eq!(
+            WeixinProvider::render_text_for_weixin(text),
+            text.replace('\n', "\n\n")
+        );
+    }
+}
+
+#[tokio::test]
+async fn weixin_table_scheduled_payload_keeps_markdown_in_one_text_item() {
+    let temp = tempfile::tempdir().unwrap();
+    let (cfg, requests) = delivery_mock().await;
+    let target = test_target();
+    let wx = WeixinProvider::new_with_data_dir(temp.path());
+    wx.store_context_for_test(&cfg, &target.receive_id, "menu-context")
+        .unwrap();
+    let menu = "星期 | 午餐 | 晚餐\n:--- | :---: | ---:\n周一 | **米饭** | 汤\\|面\n周二 | | 水果";
+    wx.text_intent(
+        &cfg,
+        &target,
+        &format!("菜单\n{menu}\n结束"),
+        Some("menu"),
+        Intent::Scheduled,
+    )
+    .await
+    .unwrap();
+    let requests = requests.lock();
+    assert_eq!(requests.len(), 1);
+    let items = requests[0]["msg"]["item_list"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(
+        items[0]["text_item"]["text"],
+        format!("菜单\n\n{menu}\n\n结束")
+    );
+}
+
+#[test]
 fn card_to_text_omits_header_when_body_has_content() {
     let text = WeixinProvider::card_to_text(&serde_json::json!({
         "header": {
