@@ -710,30 +710,7 @@ struct SkillFrontmatter {
 /// Parse YAML frontmatter from a markdown file.
 /// Frontmatter is delimited by `---` lines at the start of the file.
 fn parse_frontmatter(content: &str) -> (Option<SkillFrontmatter>, &str) {
-    let trimmed = content.trim_start();
-    if !trimmed.starts_with("---") {
-        return (None, content);
-    }
-
-    // Find end delimiter
-    let after_first = &trimmed[3..];
-    let after_first = after_first.trim_start_matches(['\r', '\n']);
-
-    if let Some(end_pos) = after_first.find("\n---") {
-        let yaml_str = &after_first[..end_pos];
-        let body_start = end_pos + 4; // skip "\n---"
-        let body = after_first[body_start..].trim_start_matches(['\r', '\n']);
-
-        match serde_yaml::from_str::<SkillFrontmatter>(yaml_str) {
-            Ok(fm) => (Some(fm), body),
-            Err(e) => {
-                warn!(error = %e, "failed to parse SKILL.md frontmatter");
-                (None, content)
-            }
-        }
-    } else {
-        (None, content)
-    }
+    bifrost_skills::store::split_frontmatter(content)
 }
 
 #[cfg(test)]

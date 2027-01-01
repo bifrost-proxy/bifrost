@@ -2,8 +2,7 @@ use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use chrono::{TimeZone, Utc};
-use chrono_tz::Tz;
+use jiff::{tz::TimeZone, Timestamp};
 use parking_lot::RwLock;
 use tokio::sync::{Notify, Semaphore};
 use tracing::{debug, info, warn};
@@ -78,22 +77,7 @@ impl ImScheduler {
                 Ok(now_ms.checked_add(*every_ms))
             }
             ScheduleTrigger::Cron { expr, timezone } => {
-                let expression = normalize_cron_expression(expr)?;
-                let schedule = cron::Schedule::from_str(&expression)
-                    .map_err(|error| format!("invalid cron expression '{expr}': {error}"))?;
-                let timezone = Tz::from_str(timezone.trim())
-                    .map_err(|_| format!("invalid IANA timezone '{timezone}'"))?;
-                let now_ms = i64::try_from(now_ms)
-                    .map_err(|_| format!("timestamp out of range: {now_ms}"))?;
-                let now = Utc
-                    .timestamp_millis_opt(now_ms)
-                    .single()
-                    .ok_or_else(|| format!("timestamp out of range: {now_ms}"))?
-                    .with_timezone(&timezone);
-                Ok(schedule
-                    .after(&now)
-                    .next()
-                    .and_then(|next| u64::try_from(next.timestamp_millis()).ok()))
+                Ok(cron_runs(expr, timezone, now_ms)?.next())
             }
             ScheduleTrigger::Once { run_at } => {
                 if *run_at == 0 {
@@ -123,21 +107,7 @@ impl ImScheduler {
                     .collect())
             }
             ScheduleTrigger::Cron { expr, timezone } => {
-                let expression = normalize_cron_expression(expr)?;
-                let schedule = cron::Schedule::from_str(&expression)
-                    .map_err(|error| format!("invalid cron expression '{expr}': {error}"))?;
-                let timezone = Tz::from_str(timezone.trim())
-                    .map_err(|_| format!("invalid IANA timezone '{timezone}'"))?;
-                let now = Utc
-                    .timestamp_millis_opt(now_ms as i64)
-                    .single()
-                    .ok_or_else(|| format!("timestamp out of range: {now_ms}"))?
-                    .with_timezone(&timezone);
-                Ok(schedule
-                    .after(&now)
-                    .take(count)
-                    .filter_map(|next| u64::try_from(next.timestamp_millis()).ok())
-                    .collect())
+                Ok(cron_runs(expr, timezone, now_ms)?.take(count).collect())
             }
             ScheduleTrigger::Once { run_at } => {
                 if *run_at == 0 {
@@ -379,6 +349,24 @@ impl ImScheduler {
     }
 }
 
+// Preview and dispatch must agree, including both occurrences of a repeated local time.
+fn cron_runs(expr: &str, timezone: &str, now_ms: u64) -> Result<impl Iterator<Item = u64>, String> {
+    let expression = normalize_cron_expression(expr)?;
+    let schedule = cron::Schedule::from_str(&expression)
+        .map_err(|error| format!("invalid cron expression '{expr}': {error}"))?;
+    let zone = TimeZone::get(timezone.trim())
+        .ok()
+        .filter(|zone| !zone.is_unknown())
+        .ok_or_else(|| format!("invalid IANA timezone '{timezone}'"))?;
+    let now = i64::try_from(now_ms)
+        .ok()
+        .and_then(|ms| Timestamp::from_millisecond(ms).ok())
+        .ok_or_else(|| format!("timestamp out of range: {now_ms}"))?;
+    Ok(schedule
+        .after(now.to_zoned_datetime(zone))
+        .filter_map(|next| u64::try_from(next.timestamp().as_millisecond()).ok()))
+}
+
 fn normalize_cron_expression(expr: &str) -> Result<String, String> {
     let fields = expr.split_whitespace().collect::<Vec<_>>();
     match fields.len() {
@@ -518,6 +506,40 @@ mod tests {
             ImScheduler::compute_next_run_result(&trigger, u64::MAX),
             Err(format!("timestamp out of range: {}", u64::MAX))
         );
+    }
+
+    #[test]
+    fn cron_preview_matches_dispatch_across_dst_and_rejects_overflow() {
+        let trigger = ScheduleTrigger::Cron {
+            expr: "30 1 * * *".into(),
+            timezone: "America/New_York".into(),
+        };
+        let millis = |date: &str| date.parse::<Timestamp>().unwrap().as_millisecond() as u64;
+        let start = millis("2026-11-01T05:29:59Z");
+        let first = millis("2026-11-01T05:30:00Z");
+        let second = millis("2026-11-01T06:30:00Z");
+        assert_eq!(
+            ImScheduler::preview_next_runs(&trigger, start, 2).unwrap(),
+            [first, second]
+        );
+        assert_eq!(ImScheduler::compute_next_run(&trigger, first), Some(second));
+        for invalid in [i64::MAX as u64, u64::MAX] {
+            assert!(ImScheduler::preview_next_runs(&trigger, invalid, 1).is_err());
+        }
+        let bad = ScheduleTrigger::Cron {
+            expr: "99 * * * *".into(),
+            timezone: "UTC".into(),
+        };
+        assert!(ImScheduler::compute_next_run_result(&bad, start).is_err());
+    }
+
+    #[test]
+    fn cron_skips_nonexistent_local_times_and_rejects_unknown_zone() {
+        let millis = |date: &str| date.parse::<Timestamp>().unwrap().as_millisecond() as u64;
+        let start = millis("2026-03-08T06:59:59Z");
+        let mut runs = cron_runs("30 2 * * *", "America/New_York", start).unwrap();
+        assert_eq!(runs.next(), Some(millis("2026-03-09T06:30:00Z")));
+        assert!(cron_runs("30 2 * * *", "Etc/Unknown", start).is_err());
     }
 
     #[test]

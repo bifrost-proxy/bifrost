@@ -239,6 +239,14 @@ PY`。
 3. 执行 `cargo tree --locked -e features -i rusqlite`，确认启用了 `bundled`、`backup` 和 `fallible_uint`。
 4. 执行 `SKIP_FRONTEND_BUILD=1 cargo test --locked -p bifrost-admin --lib im_gateway::group_context`，确认群聊上下文测试实际执行并通过，覆盖 SQLite 消息读写与时间戳转换。
 
+### TC-RDA-15 自维护依赖与兼容性
+
+1. 执行 `cargo test --manifest-path vendor/bifrost-chrono/Cargo.toml --locked --features serde --lib --test bifrost`，确认上游单元测试与历史时间字符串、时区转换和日志日期回归通过。执行 `cargo audit --file vendor/bifrost-chrono/Cargo.lock --deny unmaintained --deny unsound --deny yanked`，独立测试依赖应通过审计。
+2. 在 macOS 执行 `cargo test --manifest-path vendor/sysproxy/Cargo.toml --lib finds_loopback_without_touching_system_proxy`，只读查询应将回环地址映射到 lo0。
+3. 执行 `cargo tree --manifest-path desktop/src-tauri/Cargo.toml --all-features --target all --locked -i chrono`，预期无活动依赖。将包名替换为 `bifrost-chrono` 后应看到本地包及使用它的 crate。
+4. 执行 `SKIP_FRONTEND_BUILD=1 cargo test --locked -p skills -p bifrost-agent --lib frontmatter`，验证正常、非法和多行 YAML，正文应保留。
+5. 执行 `SKIP_FRONTEND_BUILD=1 cargo test --locked -p bifrost-admin --lib im_gateway::scheduler`，确认预览与执行一致，夏令时跳时、回拨、非法时区和越界时间的测试全部通过。
+
 ## 清理步骤
 
 本测试不启动服务、不创建运行时数据目录，无需清理临时服务。`/tmp/bifrost-root-audit.json` 与 `/tmp/bifrost-desktop-audit.json` 可在验证完成后删除。若本地执行过程中产生 Cargo 编译缓存，可保留在标准 `target/` 目录中。

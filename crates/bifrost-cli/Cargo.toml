@@ -106,7 +106,7 @@ tray-icon = "0.19"
 muda = "0.15"
 tao = { version = "0.37.3", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png"] }
-fontdue = "0.9"
+fontdue = "0.9.5"
 core-foundation = "0.10"
 core-foundation-sys = "0.8"
 plist = "1"
