@@ -20,7 +20,53 @@ use tokio::{
 const BULK: u64 = 128 * 1024;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CHUNKS: usize = 8192;
+const SOFT_BYTES: usize = MAX_BYTES / 2;
+const CHUNK_WEIGHT: usize = MAX_BYTES / MAX_CHUNKS;
+const MAX_POLL_CHUNKS: usize = 64;
+const DEFAULT_READ_CHUNK: usize = 64 * 1024;
+const PAUSE: Duration = Duration::from_millis(5);
 static SLOTS: Semaphore = Semaphore::const_new(16);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Tier {
+    chunks: usize,
+    bytes: usize,
+    read_limit: usize,
+}
+
+fn tier(pressure: usize) -> Option<Tier> {
+    if pressure < SOFT_BYTES {
+        None
+    } else if pressure < SOFT_BYTES + 3 * MAX_BYTES / 16 {
+        // 4.0 MiB .. 5.5 MiB: drain briskly so Quinn's assembler never nears its 1024-gap cap.
+        Some(Tier {
+            chunks: 32,
+            bytes: 256 * 1024,
+            read_limit: DEFAULT_READ_CHUNK,
+        })
+    } else if pressure < SOFT_BYTES + 5 * MAX_BYTES / 16 {
+        // 5.5 MiB .. 6.5 MiB
+        Some(Tier {
+            chunks: 24,
+            bytes: 192 * 1024,
+            read_limit: DEFAULT_READ_CHUNK,
+        })
+    } else if pressure < MAX_BYTES - 3 * MAX_BYTES / 32 {
+        // 6.5 MiB .. 7.25 MiB
+        Some(Tier {
+            chunks: 12,
+            bytes: 96 * 1024,
+            read_limit: 16 * 1024,
+        })
+    } else {
+        // >= 7.25 MiB: bound each read before the 8 MiB hard limit while still polling repairs.
+        Some(Tier {
+            chunks: 1,
+            bytes: 16 * 1024,
+            read_limit: 4 * 1024,
+        })
+    }
+}
 
 #[derive(Debug)]
 pub(super) struct Reader {
@@ -33,6 +79,8 @@ struct Ahead {
     _slot: SemaphorePermit<'static>,
     queue: Queue,
     delay: Option<Pin<Box<Sleep>>>,
+    batch_chunks: usize,
+    batch_bytes: usize,
 }
 
 impl std::fmt::Debug for Ahead {
@@ -80,9 +128,9 @@ impl Reader {
             .ahead
             .as_mut()
             .unwrap()
-            .poll(cx, &mut self.offset, buf, |cx| {
+            .poll(cx, &mut self.offset, buf, |cx, limit| {
                 // The future is cancel safe. Quinn registers the reader's waker.
-                pin!(recv.read_chunk(64 * 1024, false))
+                pin!(recv.read_chunk(limit, false))
                     .poll(cx)
                     .map_err(io::Error::from)
             });
@@ -101,7 +149,34 @@ impl Ahead {
             _slot: slots.try_acquire().ok()?,
             queue: Queue::default(),
             delay: None,
+            batch_chunks: 0,
+            batch_bytes: 0,
         })
+    }
+
+    fn reset_pacing(&mut self) {
+        self.batch_chunks = 0;
+        self.batch_bytes = 0;
+        self.delay = None;
+    }
+
+    fn read_limit(&self) -> usize {
+        tier(self.queue.pressure()).map_or(DEFAULT_READ_CHUNK, |t| t.read_limit)
+    }
+
+    fn note_out_of_order(&mut self, len: usize) {
+        let Some(tier) = tier(self.queue.pressure()) else {
+            self.batch_chunks = 0;
+            self.batch_bytes = 0;
+            return;
+        };
+        self.batch_chunks += 1;
+        self.batch_bytes = self.batch_bytes.saturating_add(len);
+        if self.batch_chunks >= tier.chunks || self.batch_bytes >= tier.bytes {
+            self.batch_chunks = 0;
+            self.batch_bytes = 0;
+            self.delay = Some(Box::pin(sleep(PAUSE)));
+        }
     }
 
     fn poll(
@@ -109,18 +184,20 @@ impl Ahead {
         cx: &mut Context<'_>,
         offset: &mut u64,
         buf: &mut ReadBuf<'_>,
-        mut read: impl FnMut(&mut Context<'_>) -> Poll<io::Result<Option<Chunk>>>,
+        mut read: impl FnMut(&mut Context<'_>, usize) -> Poll<io::Result<Option<Chunk>>>,
     ) -> Poll<io::Result<()>> {
         // Limit work per poll even when a peer sends very small pieces.
-        for _ in 0..64 {
+        for _ in 0..MAX_POLL_CHUNKS {
             if self.queue.drain(offset, buf) {
+                self.reset_pacing();
                 return Poll::Ready(Ok(()));
             }
             if let Some(delay) = &mut self.delay {
                 ready!(delay.as_mut().poll(cx));
                 self.delay = None;
             }
-            let Some(chunk) = ready!(read(cx))? else {
+            let limit = self.read_limit();
+            let Some(chunk) = ready!(read(cx, limit))? else {
                 return Poll::Ready(if self.queue.chunks.is_empty() {
                     Ok(())
                 } else {
@@ -129,14 +206,18 @@ impl Ahead {
             };
             if chunk.offset == *offset {
                 self.queue.front = chunk.bytes;
+                self.reset_pacing();
+                if self.queue.drain(offset, buf) {
+                    return Poll::Ready(Ok(()));
+                }
                 continue;
             }
+            let len = chunk.bytes.len();
             self.queue.push(chunk)?;
-            // Above the soft limit let Quinn hold the next flight. Recheck
-            // its lowest offset after a short delay so a repair can drain.
-            if self.queue.bytes >= MAX_BYTES / 2 || self.queue.chunks.len() >= MAX_CHUNKS / 2 {
-                self.delay = Some(Box::pin(sleep(Duration::from_millis(5))));
-            }
+            // Above the soft limit pace draining in bounded batches rather than
+            // pausing per chunk, keeping Quinn's assembler below its gap cap
+            // while respecting the 8 MiB / 8192-chunk application ceiling.
+            self.note_out_of_order(len);
         }
         cx.waker().wake_by_ref();
         Poll::Pending
@@ -152,6 +233,10 @@ struct Queue {
 }
 
 impl Queue {
+    fn pressure(&self) -> usize {
+        self.bytes
+            .max(self.chunks.len().saturating_mul(CHUNK_WEIGHT))
+    }
     // Quinn's unordered API deduplicates ranges and only yields unseen bytes.
     fn push(&mut self, chunk: Chunk) -> io::Result<()> {
         if chunk.bytes.len() > MAX_BYTES - self.bytes || self.chunks.len() >= MAX_CHUNKS {
