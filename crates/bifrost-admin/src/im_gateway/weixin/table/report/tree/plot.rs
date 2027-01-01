@@ -2,10 +2,10 @@
 use super::*;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 type Point = (f32, f32);
-const LEFT: f32 = 138.;
-const RIGHT: f32 = 639.;
+const LEFT: f32 = 128.;
+const RIGHT: f32 = 668.;
 const HEIGHT_PLOT: f32 = 244.;
-const GRID: Color = [225, 234, 246];
+const GRID: Color = [220, 227, 235];
 
 fn dot(img: &mut RgbImage, (x, y): Point, r: f32, color: Color) {
     let k = SCALE as f32;
@@ -76,26 +76,134 @@ fn range(p: &Plot) -> (i32, i32) {
 fn polar_label(i: usize, n: usize) -> f32 {
     TAU * i as f32 / n as f32 - FRAC_PI_2
 }
-fn label(b: &mut Banner, text: &str, center: Point, width: u32) -> Option<()> {
+const TICK: u32 = 23;
+fn width(s: &str, size: u32) -> Option<f32> {
+    Some(letters(s, size)?.iter().map(|l| l.advance).sum())
+}
+fn label(b: &mut Banner, text: &str, center: Point, space: u32) -> Option<()> {
     let mut s = text.to_owned();
-    let (glyphs, advance) = loop {
-        let glyphs = letters(&s, 21)?;
-        let advance: f32 = glyphs.iter().map(|g| g.advance).sum();
-        if advance <= width as f32 {
-            break (glyphs, advance);
-        }
+    while width(&s, TICK)? > space as f32 {
         s = s.trim_end_matches('…').to_string();
         s.pop()?;
-        s.push('…')
-    };
+        s.push('…');
+    }
+    let advance = width(&s, TICK)?;
     b.text.push(Text {
-        x: (center.0 - advance / 2.).clamp(26., PREVIEW as f32 - 26. - advance) as u32,
+        x: (center.0 - advance / 2.).clamp(22., PREVIEW as f32 - 22. - advance) as u32,
         y: center.1 as u32,
-        size: 21,
-        color: MUTED,
-        line: (glyphs, advance),
+        size: TICK,
+        color: SECONDARY,
+        line: (letters(&s, TICK)?, advance),
     });
     Some(())
+}
+// Balance long labels by measured advance, including mixed CJK/Latin text.
+fn split_label(s: &str, space: u32) -> Option<(&str, &str)> {
+    let max = space as f32;
+    let full = width(s, TICK)?;
+    if full <= max {
+        return Some((s, ""));
+    }
+    let mut used = 0.;
+    let mut split = 0;
+    let mut best = f32::MAX;
+    for (i, c) in s.char_indices() {
+        used += Letter::sized(c, TICK)?.advance;
+        if used > max {
+            break;
+        }
+        let score = (used - full * 0.5).abs();
+        if score <= best || full > 2. * max {
+            best = score;
+            split = i + c.len_utf8();
+        }
+    }
+    Some(s.split_at(split))
+}
+fn step(p: &Plot) -> f32 {
+    (RIGHT - LEFT) / p.labels.len() as f32
+}
+fn center_x(i: usize, step: f32) -> f32 {
+    LEFT + step * (i as f32 + 0.5)
+}
+// Short categories on a crowded axis can alternate between two baselines.
+// Only stagger if every label fits and the normal two-line layout would elide text.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Labels {
+    Wrapped,
+    Staggered,
+    Elided,
+}
+
+fn categories(p: &Plot) -> Option<Labels> {
+    let space = step(p) as u32 - 6;
+    let mut complete = true;
+    let mut stagger = p.labels.len() >= 8;
+    for name in &p.labels {
+        let (_, tail) = split_label(name, space)?;
+        complete &= width(tail, TICK)? <= space as f32;
+        stagger &= width(name, TICK)? <= (space * 2) as f32;
+    }
+    Some(if complete {
+        Labels::Wrapped
+    } else if stagger {
+        Labels::Staggered
+    } else {
+        Labels::Elided
+    })
+}
+
+fn columns_fit(p: &Plot) -> Option<bool> {
+    if !matches!(p.kind, Kind::Bar | Kind::Area | Kind::Line) || categories(p)? == Labels::Elided {
+        return Some(false);
+    }
+    let space = step(p) as u32 - 6;
+    for s in &p.series {
+        let start = center_x(0, step(p)) - width(&value(s.values[0]), 24)? / 2.;
+        if width(&s.name, 24)? + 58. + 10. > start {
+            return Some(false);
+        }
+        for v in &s.values {
+            if width(&value(*v), 24)? > space as f32 {
+                return Some(false);
+            }
+        }
+    }
+    Some(true)
+}
+fn value(v: Option<i32>) -> String {
+    v.map_or_else(|| "—".into(), |n| n.to_string())
+}
+// The image has no hover. Align exact values with the categories once.
+// Keep explicit category/value pairs if a label or number would be truncated.
+pub(super) fn legend(b: &mut Banner, p: &Plot, mut y: u32) -> Option<u32> {
+    if p.slices() {
+        for (i, l) in p.labels.iter().enumerate() {
+            let v = p.series[0].values[i]?.to_string();
+            let w = width(&v, 26)?.ceil() as u32;
+            b.panels.push(([MARGIN, y + 10, 17, 17], COLORS[i]));
+            b.paragraph(&v, PREVIEW - MARGIN - w, y, w, 26, PRIMARY)?;
+            y = b.paragraph(l, MARGIN + 34, y, INNER - w - 56, 26, PRIMARY)? + 8;
+        }
+    } else if columns_fit(p)? {
+        for (i, s) in p.series.iter().enumerate() {
+            b.panels.push(([34, y + 10, 16, 16], COLORS[i]));
+            b.paragraph(&s.name, 58, y, INNER, 24, SECONDARY)?;
+            for (j, v) in s.values.iter().enumerate() {
+                let number = value(*v);
+                let w = width(&number, 24)?.ceil() as u32;
+                let x = center_x(j, step(p)) as u32 - w / 2;
+                b.paragraph(&number, x, y, w, 24, PRIMARY)?;
+            }
+            y += 42;
+        }
+    } else {
+        for (i, line) in p.entries().iter().enumerate() {
+            b.panels.push(([MARGIN, y + 9, 16, 16], COLORS[i]));
+            y = b.paragraph(line, MARGIN + 32, y, INNER - 32, 24, PRIMARY)? + 6;
+        }
+    }
+    Some(y)
 }
 fn xs(p: &Plot) -> (i32, i32) {
     let mut lo = 0;
@@ -108,6 +216,35 @@ fn xs(p: &Plot) -> (i32, i32) {
 }
 fn ratio(v: i32, (lo, hi): (i32, i32)) -> f32 {
     (v - lo) as f32 / (hi - lo) as f32
+}
+// Keep zero legible even for highly asymmetric signed data.
+fn ticks(lo: i32, hi: i32, horizontal: bool) -> Vec<i32> {
+    let minimum = (hi - lo)
+        .unsigned_abs()
+        .div_ceil(if horizontal { 4 } else { 5 }) as i32;
+    let mut base = 1;
+    while base * 10 < minimum {
+        base *= 10;
+    }
+    let step = [base, base * 2, base * 5, base * 10]
+        .into_iter()
+        .find(|v| *v >= minimum)
+        .unwrap();
+    // Division toward zero rounds both ends inward since lo <= 0 <= hi.
+    (lo / step..=hi / step).map(|i| i * step).collect()
+}
+const PIE_RADIUS: u32 = 208;
+fn full_pie(p: &Plot) -> bool {
+    p.kind == Kind::Pie && !matches!(p.variant, Some(Variant::Donut | Variant::SemiDonut))
+}
+pub(super) fn height(p: &Plot) -> u32 {
+    if full_pie(p) {
+        PIE_RADIUS * 2 + 42
+    } else if p.kind == Kind::SingleStackedBar {
+        96
+    } else {
+        337
+    }
 }
 pub(super) fn measure(b: &mut Banner, p: &Plot, y: u32) -> Option<()> {
     if p.slices() {
@@ -128,25 +265,17 @@ pub(super) fn measure(b: &mut Banner, p: &Plot, y: u32) -> Option<()> {
         return Some(());
     }
     let horizontal = p.kind == Kind::HorizontalBar;
-    let mut last = None;
-    for v in [lo, 0, hi] {
+    for v in ticks(lo, hi, horizontal) {
         let r = ratio(v, (lo, hi));
-        if v == 0 && lo != hi && lo != 0 && hi != 0 && !(0.115..=0.885).contains(&r) {
-            continue;
-        }
-        if last == Some(v) {
-            continue;
-        }
-        last = Some(v);
         label(
             b,
             &v.to_string(),
             if horizontal {
                 (LEFT + r * (RIGHT - LEFT), y + 288.)
             } else {
-                (79., y + (1. - r) * HEIGHT_PLOT + 7.)
+                (71., y + (1. - r) * HEIGHT_PLOT + 7.)
             },
-            102,
+            105,
         )?;
     }
     if p.kind == Kind::Scatter {
@@ -154,9 +283,13 @@ pub(super) fn measure(b: &mut Banner, p: &Plot, y: u32) -> Option<()> {
         label(b, &a.to_string(), (LEFT, y + 285.), 108)?;
         label(b, &z.to_string(), (RIGHT, y + 285.), 108)?;
     } else {
-        let step = (RIGHT - LEFT) / n as f32;
+        let step = step(p);
+        let stagger = !horizontal && categories(p)? == Labels::Staggered;
         for (i, s) in p.labels.iter().enumerate() {
             if horizontal {
+                if n > 9 && i % 2 != 0 {
+                    continue;
+                }
                 label(
                     b,
                     s,
@@ -164,22 +297,21 @@ pub(super) fn measure(b: &mut Banner, p: &Plot, y: u32) -> Option<()> {
                     101,
                 )?;
             } else {
-                let cx = LEFT + step * (i as f32 + 0.5);
+                let cx = center_x(i, step);
                 let width = step as u32 - 6;
-                let fits = letters(s, 21)?.iter().map(|g| g.advance).sum::<f32>() <= width as f32;
-                let count = if fits {
-                    s.chars().count()
-                } else {
-                    s.chars()
-                        .count()
-                        .div_ceil(2)
-                        .min((width / 22).max(1) as usize)
-                };
-                let first: String = s.chars().take(count).collect();
-                label(b, &first, (cx, y + 282.), width)?;
-                let rest: String = s.chars().skip(count).collect();
+                if stagger {
+                    label(
+                        b,
+                        s,
+                        (cx, y + if i % 2 == 0 { 282. } else { 309. }),
+                        width * 2,
+                    )?;
+                    continue;
+                }
+                let (first, rest) = split_label(s, width)?;
+                label(b, first, (cx, y + 282.), width)?;
                 if !rest.is_empty() {
-                    label(b, &rest, (cx, y + 309.), width)?
+                    label(b, rest, (cx, y + 309.), width)?
                 }
             }
         }
@@ -190,7 +322,14 @@ pub(super) fn paint(img: &mut RgbImage, p: &Plot, y: u32) {
     let y = y as f32;
     let (l, h) = range(p);
     let n = p.labels.len();
-    let center = (364., y + 146.);
+    let center = (
+        364.,
+        y + if full_pie(p) {
+            PIE_RADIUS as f32 + 2.
+        } else {
+            146.
+        },
+    );
     if p.slices() {
         let values = &p.series[0].values;
         let sum = values.iter().flatten().sum::<i32>() as f32;
@@ -212,8 +351,10 @@ pub(super) fn paint(img: &mut RgbImage, p: &Plot, y: u32) {
                     134. - i as f32 * 108. / n as f32
                 } else if semi {
                     202.
+                } else if full_pie(p) {
+                    PIE_RADIUS as f32
                 } else {
-                    136.
+                    145.
                 };
                 let origin = if semi { (364., y + 248.) } else { center };
                 let inner = if radial {
@@ -290,28 +431,40 @@ pub(super) fn paint(img: &mut RgbImage, p: &Plot, y: u32) {
     let vertical = |v| y + HEIGHT_PLOT * (1. - ratio(v, (l, h)));
     let horizontal = |v| LEFT + (RIGHT - LEFT) * ratio(v, (l, h));
     let sideways = p.kind == Kind::HorizontalBar;
-    for i in 0..=4 {
-        let r = i as f32 / 4.;
-        let x = LEFT + (RIGHT - LEFT) * r;
-        let yy = y + HEIGHT_PLOT * r;
-        if sideways {
-            stroke(img, (x, y), (x, y + HEIGHT_PLOT), 1., GRID)
-        } else {
-            stroke(img, (LEFT, yy), (RIGHT, yy), 1., GRID)
+    for v in ticks(l, h, sideways) {
+        if v == 0 {
+            continue;
+        }
+        let length = if sideways { HEIGHT_PLOT } else { RIGHT - LEFT };
+        for d in (0..length as u32).step_by(12) {
+            let point = |t: f32| {
+                if sideways {
+                    (horizontal(v), y + t)
+                } else {
+                    (LEFT + t, vertical(v))
+                }
+            };
+            stroke(
+                img,
+                point(d as f32),
+                point((d as f32 + 5.).min(length)),
+                1.,
+                GRID,
+            );
         }
     }
     let base = vertical(0);
-    let axis = [147, 165, 190];
+    let axis = [135, 150, 168];
     if sideways {
         stroke(
             img,
             (horizontal(0), y),
             (horizontal(0), y + HEIGHT_PLOT),
-            2.,
+            1.5,
             axis,
         )
     } else {
-        stroke(img, (LEFT, base), (RIGHT, base), 2., axis)
+        stroke(img, (LEFT, base), (RIGHT, base), 1.5, axis)
     }
     if p.kind == Kind::Scatter {
         let bounds = xs(p);
@@ -329,7 +482,8 @@ pub(super) fn paint(img: &mut RgbImage, p: &Plot, y: u32) {
     }
     let stacks = p.variant == Some(Variant::Stacked);
     let step = (if sideways { HEIGHT_PLOT } else { RIGHT - LEFT }) / n as f32;
-    let band = step * 0.72 / if stacks { 1. } else { p.series.len() as f32 };
+    let count = if stacks { 1. } else { p.series.len() as f32 };
+    let band = (step * 0.65 / count).min(48.);
     let mut sums = vec![[0i32; 2]; n];
     for (i, s) in p.series.iter().enumerate() {
         let color = COLORS[i];
@@ -344,7 +498,7 @@ pub(super) fn paint(img: &mut RgbImage, p: &Plot, y: u32) {
                 let sum = &mut sums[j][usize::from(v < 0)];
                 let a = if stacks { *sum } else { 0 };
                 *sum += v;
-                let offset = mid - 0.36 * step + if stacks { 0. } else { band * i as f32 };
+                let offset = mid - count * band * 0.5 + if stacks { 0. } else { band * i as f32 };
                 if sideways {
                     block(
                         img,
@@ -391,7 +545,7 @@ pub(super) fn paint(img: &mut RgbImage, p: &Plot, y: u32) {
                     stroke(img, prev, curr, 3., color)
                 }
             }
-            dot(img, curr, 4.5, color);
+            dot(img, curr, 3.75, color);
             previous = Some(curr)
         }
     }
@@ -426,6 +580,84 @@ pub(super) fn landscape(img: &mut RgbImage, top: u32, asset: Asset) {
             for j in (yy * k) as u32..(215. * k) as u32 {
                 img.put_pixel(84 * SCALE + i, top * SCALE + j, Rgb([24, 53, 83]))
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn view_preview_ticks_preserve_zero_and_leave_space_for_signed_labels() {
+        assert_eq!(ticks(-16, 24, false), [-10, 0, 10, 20]);
+        assert_eq!(ticks(0, 25, false), [0, 5, 10, 15, 20, 25]);
+        for (lo, hi) in [(-1, 999999), (-3999996, 1), (-20, 20), (0, 1), (0, 25)] {
+            for horizontal in [false, true] {
+                let positions = ticks(lo, hi, horizontal);
+                assert!(positions.contains(&0));
+                for (i, v) in positions.iter().enumerate() {
+                    assert!((lo..=hi).contains(v));
+                    for other in &positions[..i] {
+                        let spacing = (ratio(*v, (lo, hi)) - ratio(*other, (lo, hi))).abs();
+                        assert!(spacing >= if horizontal { 0.22 } else { 0.135 });
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn view_preview_legend_aligns_values_without_hiding_long_categories() {
+        let mut p: Plot = serde_json::from_value(json!({
+            "title":"Report", "kind":"bar", "labels":["Morning","Noon","Night"],
+            "series":[{"name":"kWh","values":[-16,null,24]}]
+        }))
+        .unwrap();
+        let mut b = Banner::default();
+        assert!(columns_fit(&p).unwrap());
+        legend(&mut b, &p, 300).unwrap();
+        assert_eq!(b.text.len(), 4);
+        for (j, t) in b.text[1..].iter().enumerate() {
+            assert!((t.x as f32 + t.line.1 / 2. - center_x(j, step(&p))).abs() < 1.6);
+        }
+        let long = "Plant observation station";
+        let (a, z) = split_label(long, 174).unwrap();
+        assert!(!z.is_empty() && format!("{a}{z}") == long);
+        assert!(width(a, TICK).unwrap() <= 174. && width(z, TICK).unwrap() <= 174.);
+        p.labels[0] = "W".repeat(32);
+        assert!(!columns_fit(&p).unwrap());
+        let mut full = Banner::default();
+        legend(&mut full, &p, 300).unwrap();
+        assert_eq!(
+            full.text.iter().map(|l| l.line.0.len()).sum::<usize>(),
+            p.entries()[0].chars().count()
+        );
+        p.labels = vec!["X".into(); 12];
+        assert_eq!(categories(&p), Some(Labels::Wrapped));
+        p.labels = vec!["WWM".into(); 12];
+        assert_eq!(categories(&p), Some(Labels::Staggered));
+        let mut axis = Banner::default();
+        p.series[0].values = vec![Some(-999999); 12];
+        measure(&mut axis, &p, 20).unwrap();
+        let labels = &axis.text[axis.text.len() - 12..];
+        assert!(labels
+            .iter()
+            .enumerate()
+            .all(|(i, t)| t.y == 302 + 27 * (i as u32 % 2) && t.line.0.len() == 3));
+        assert!(!columns_fit(&p).unwrap());
+    }
+    #[test]
+    fn view_preview_pie_legend_right_aligns_exact_totals() {
+        let p: Plot = serde_json::from_value(json!({
+            "title":"Report", "kind":"pie", "labels":["A","B","C"],
+            "series":[{"name":"min","values":[0,42,999999]}]
+        }))
+        .unwrap();
+        let mut b = Banner::default();
+        legend(&mut b, &p, 300).unwrap();
+        assert_eq!(b.panels.len(), 3);
+        for t in b.text.iter().step_by(2) {
+            assert_eq!(t.x + t.line.1.ceil() as u32, PREVIEW - MARGIN);
         }
     }
 }

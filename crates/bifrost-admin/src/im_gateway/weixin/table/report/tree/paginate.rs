@@ -8,22 +8,11 @@ use crate::im_gateway::view_preview::MAX_TREE_PAGES;
 
 fn page(title: &str) -> Draw<Sheet<'_>> {
     let mut sheet = Sheet::default();
-    let y = sheet
-        .b
-        .paragraph(
-            "BIFROST    /    PREVIEW",
-            MARGIN + 48,
-            32,
-            INNER - 48,
-            21,
-            BLUE,
-        )
-        .ok_or("missing_glyph")?;
     sheet.b.height = sheet
         .b
-        .paragraph(title, MARGIN, y + 12, INNER, 40, INK)
+        .paragraph(title, MARGIN, 30, INNER, 40, PRIMARY)
         .ok_or("missing_glyph")?
-        + 18;
+        + 20;
     Ok(sheet)
 }
 

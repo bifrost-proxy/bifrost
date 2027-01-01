@@ -195,15 +195,15 @@ impl Banner {
         for (rect, color) in &self.panels {
             rounded(img, *rect, 24, *color);
         }
-        for (i, h) in [14, 26, 20].into_iter().enumerate() {
-            rounded(
-                img,
-                [MARGIN + i as u32 * 12, 56 - h, 8, h],
-                4,
-                [BLUE, BLUE, [76, 192, 170]][i],
-            );
-        }
         if let Some(r) = report {
+            for (i, h) in [14, 26, 20].into_iter().enumerate() {
+                rounded(
+                    img,
+                    [MARGIN + i as u32 * 12, 56 - h, 8, h],
+                    4,
+                    [BLUE, BLUE, [76, 192, 170]][i],
+                );
+            }
             self.draw_plot(img, r)
         }
         for t in &self.text {
@@ -310,13 +310,20 @@ fn table_card(
     mut y: u32,
     number: usize,
     total: usize,
-    top_aligned: bool,
+    tree_layout: bool,
 ) -> Option<()> {
     for (i, row) in std::iter::once(page.header.as_ref())
         .chain(&page.rows)
         .enumerate()
     {
-        if i == 0 {
+        if i == 0 && tree_layout {
+            rounded(
+                img,
+                [MARGIN, y + row.height - 1, INNER, 2],
+                0,
+                [220, 226, 233],
+            );
+        } else if i == 0 {
             rounded(
                 img,
                 [REPORT_INSET - 10, y + 4, page.width + 20, row.height - 8],
@@ -333,12 +340,17 @@ fn table_card(
                 cell,
                 col,
                 x,
-                if top_aligned {
+                if tree_layout {
                     y + 13 + cell.len() as u32 * LINE / 2
                 } else {
                     y + row.height / 2
                 },
-                if i == 0 { MUTED } else { INK },
+                match (tree_layout, i == 0) {
+                    (true, true) => tree::SECONDARY,
+                    (true, false) => tree::PRIMARY,
+                    (false, true) => MUTED,
+                    (false, false) => INK,
+                },
                 if i == 0 { 0.4 } else { 0.2 },
             );
             x += col.width;

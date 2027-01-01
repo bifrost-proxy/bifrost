@@ -11,11 +11,15 @@ use paginate::paginate;
 type Draw<T> = Result<T, &'static str>;
 
 const HEIGHT: u32 = 2460;
+// Tree typography is measured at roughly twice the display size on a phone.
+pub(super) const PRIMARY: Color = [28, 36, 49];
+pub(super) const SECONDARY: Color = [79, 92, 111];
+const SURFACE: Color = [245, 247, 250];
 const COLORS: [Color; 12] = [
-    BLUE,
-    MINT,
-    [154, 103, 230],
-    [226, 135, 56],
+    [30, 120, 212],
+    [20, 142, 127],
+    [120, 100, 199],
+    [218, 140, 55],
     [72, 170, 212],
     [214, 97, 126],
     [70, 135, 155],
@@ -44,15 +48,15 @@ struct Measure<'a> {
 
 fn typography(style: Style) -> (u32, Color) {
     match style {
-        Style::Title | Style::Metric => (36, INK),
-        Style::Heading | Style::Strong => (30, INK),
-        Style::Muted | Style::Strike => (24, MUTED),
+        Style::Title | Style::Metric => (36, PRIMARY),
+        Style::Heading | Style::Strong => (31, PRIMARY),
+        Style::Muted | Style::Strike => (24, SECONDARY),
         Style::Error => (26, [170, 67, 64]),
-        Style::Success => (26, MINT),
+        Style::Success => (26, [5, 117, 96]),
         Style::Info | Style::Tag => (26, BLUE),
         Style::Warning => (26, [164, 93, 22]),
-        Style::Code => (23, INK),
-        _ => (26, INK),
+        Style::Code => (23, PRIMARY),
+        _ => (26, PRIMARY),
     }
 }
 impl<'a> Measure<'a> {
@@ -141,7 +145,7 @@ impl<'a> Measure<'a> {
             height = height.max(y + 8);
         }
         for x in [36, 386] {
-            b.panels.push(([x, 0, 306, height], [239, 245, 255]))
+            b.panels.push(([x, 0, 306, height], SURFACE))
         }
         b.height = height + 12;
         self.block()?.b = b;
@@ -157,25 +161,16 @@ impl<'a> Measure<'a> {
                 active,
             } => {
                 let previous = self.card;
-                if *layout == Layout::Card && (!title.is_empty() || children.len() > 1) {
+                if *layout == Layout::Card {
                     self.card = Some(self.blocks.len());
                 }
                 if !title.is_empty() {
                     let start = self.blocks.len();
                     self.text(title, Style::Heading)?;
-                    for heading in &mut self.blocks[start..] {
-                        let accent = if *layout == Layout::Section {
-                            MINT
-                        } else {
-                            BLUE
-                        };
-                        if *layout == Layout::Section {
+                    if *layout == Layout::Section {
+                        for heading in &mut self.blocks[start..] {
                             heading.b.panels.clear();
-                            for text in &mut heading.b.text {
-                                text.color = accent
-                            }
                         }
-                        heading.b.panels.push(([28, 16, 6, 30], accent));
                     }
                 }
                 let mut i = 0;
@@ -213,28 +208,43 @@ impl<'a> Measure<'a> {
             Node::Rule {} => {
                 let b = &mut self.block()?.b;
                 b.panels
-                    .push(([MARGIN, b.height + 5, INNER, 2], [210, 223, 240]));
+                    .push(([MARGIN, b.height + 5, INNER, 1], [210, 223, 240]));
                 b.height += 24;
             }
             Node::Metrics { items } => {
+                let in_card = self.card.is_some();
                 let b = &mut self.block()?.b;
                 let top = b.height;
-                let width = (PREVIEW - 28) / items.len() as u32;
+                let inset = if in_card { MARGIN } else { 20 };
+                let width = (PREVIEW - 2 * inset + 14) / items.len() as u32;
                 let mut end = top;
                 for (i, m) in items.iter().enumerate() {
-                    let x = 40 + i as u32 * width;
+                    let x = inset + 18 + i as u32 * width;
                     let y = b
-                        .paragraph(&m.label, x, top + 16, width - 52, 23, MUTED)
+                        .paragraph(&m.label, x, top + 17, width - 50, 25, SECONDARY)
                         .ok_or("missing_glyph")?;
                     end = end.max(
-                        b.paragraph(&m.value, x, y + 6, width - 52, 34, accent(&m.value))
-                            .ok_or("missing_glyph")?
+                        b.paragraph(
+                            &m.value,
+                            x,
+                            y + 8,
+                            width - 50,
+                            36,
+                            match m.value.chars().next() {
+                                Some('+') => [5, 117, 96],
+                                Some('-' | '−') => [165, 66, 52],
+                                _ => PRIMARY,
+                            },
+                        )
+                        .ok_or("missing_glyph")?
                             + 12,
                     );
                 }
                 for i in 0..items.len() as u32 {
-                    b.panels
-                        .push(([20 + i * width, top, width - 12, end - top], PAPER))
+                    b.panels.push((
+                        [inset + i * width, top, width - 14, end - top],
+                        if in_card { SURFACE } else { PAPER },
+                    ))
                 }
                 b.height = end + 16;
             }
@@ -244,7 +254,7 @@ impl<'a> Measure<'a> {
                 sheet.pictures.push((top, *asset));
                 sheet.b.height = sheet
                     .b
-                    .paragraph(alt, MARGIN, top + 350, INNER, 22, MUTED)
+                    .paragraph(alt, MARGIN, top + 350, INNER, 22, SECONDARY)
                     .ok_or("missing_glyph")?
                     + 16;
             }
@@ -279,16 +289,11 @@ impl<'a> Measure<'a> {
                 let y = if p.title == self.title {
                     16
                 } else {
-                    card.paragraph(&p.title, MARGIN, 20, INNER, 29, INK)
+                    card.paragraph(&p.title, MARGIN, 20, INNER, 31, PRIMARY)
                         .ok_or("missing_glyph")?
                 };
-                let start = y + 24;
-                let mut y = start
-                    + if p.kind == Kind::SingleStackedBar {
-                        96
-                    } else {
-                        337
-                    };
+                let start = y + 28;
+                let mut y = start + plot::height(p);
                 if !p.x_label.is_empty() || !p.y_label.is_empty() {
                     y = card
                         .paragraph(
@@ -297,36 +302,12 @@ impl<'a> Measure<'a> {
                             y,
                             INNER,
                             22,
-                            MUTED,
+                            SECONDARY,
                         )
                         .ok_or("missing_glyph")?
                         + 6
                 }
-                if p.slices() {
-                    for (i, l) in p.labels.iter().enumerate() {
-                        let v = p.series[0].values[i].ok_or("missing_value")?;
-                        card.panels.push(([MARGIN, y + 8, 16, 16], COLORS[i]));
-                        y = card
-                            .paragraph(
-                                &format!("{}    {}", l, v),
-                                MARGIN + 32,
-                                y,
-                                INNER - 32,
-                                24,
-                                INK,
-                            )
-                            .ok_or("missing_glyph")?
-                            + 4;
-                    }
-                } else {
-                    for (i, v) in p.entries().iter().enumerate() {
-                        card.panels.push(([MARGIN, y + 8, 16, 16], COLORS[i]));
-                        y = card
-                            .paragraph(v, MARGIN + 32, y, INNER - 32, 23, INK)
-                            .ok_or("missing_glyph")?
-                            + 8;
-                    }
-                }
+                y = plot::legend(&mut card, p, y).ok_or("missing_glyph")?;
                 let sheet = self.block()?;
                 let top = sheet.b.height;
                 sheet
@@ -401,7 +382,7 @@ pub(in crate::im_gateway) fn render_tree(
                     h - 45,
                     INNER,
                     22,
-                    MUTED,
+                    SECONDARY,
                 )
                 .ok_or("missing_glyph")?;
         }
