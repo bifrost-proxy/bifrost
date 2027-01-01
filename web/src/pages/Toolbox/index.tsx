@@ -2,6 +2,7 @@ import { useCallback, type ReactNode } from "react";
 import {
   ApiOutlined,
   AreaChartOutlined,
+  AppstoreOutlined,
   BranchesOutlined,
   BugOutlined,
   CodeOutlined,
@@ -37,6 +38,7 @@ const TOOL_ICONS: Record<ToolboxToolId, ReactNode> = {
   automation: <DesktopOutlined />,
   ai: <RobotOutlined />,
   "view-preview": <AreaChartOutlined />,
+  plugins: <AppstoreOutlined />,
 };
 
 export default function Toolbox() {

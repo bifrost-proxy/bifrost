@@ -7,6 +7,9 @@ pub fn mcp_tools_schema() -> Value {
 
 pub fn mcp_tools_schema_for_mode(mode: &str) -> Value {
     let mut tools = vec![list_devices_tool_schema()];
+    if crate::commands::plugin::credential().is_some() {
+        tools.push(crate::commands::plugin::schema());
+    }
     tools.extend(repl_mcp_tools_schema());
     if mode.eq_ignore_ascii_case("repl") {
         let computer = computer_mcp_tools_schema();

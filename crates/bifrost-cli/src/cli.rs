@@ -530,6 +530,8 @@ pub struct SearchCommandArgs {
 
 #[derive(Subcommand)]
 pub enum Commands {
+    /// Local QuickJS plugins, instances and grants
+    Plugin(Box<crate::commands::plugin::PluginArgs>),
     #[command(hide = true)]
     AppIconWorker {
         #[arg(long, value_hint = ValueHint::FilePath)]

@@ -1,0 +1,178 @@
+{
+  "id": "family",
+  "title": "积分账本 · Family ledger",
+  "version": "1.0.0",
+  "host": ">=0.0.243, <1",
+  "permissions": ["browse", "manage", "review", "redeem"],
+  "mounts": [
+    ["browse"],
+    ["browse", "redeem"],
+    ["browse", "manage", "review", "redeem"]
+  ],
+  "data": {
+    "version": 1,
+    "fields": { "reminders": "integer" },
+    "initial": { "reminders": 0 }
+  },
+  "collections": {
+    "ledger": {
+      "fields": {
+        "member": "string",
+        "delta": "integer",
+        "note": "string",
+        "private": "string"
+      },
+      "indexes": ["member"],
+      "policy": {
+        "owner": "member",
+        "rules": [
+          {
+            "permission": "browse",
+            "scope": "own",
+            "read": ["member", "delta", "note"]
+          },
+          {
+            "permission": "manage",
+            "scope": "all",
+            "read": ["member", "delta", "note", "private"],
+            "write": ["member", "delta", "note", "private"]
+          },
+          {
+            "permission": "redeem",
+            "scope": "own",
+            "write": ["delta", "note", "private"]
+          }
+        ]
+      }
+    }
+  },
+  "approvals": [
+    {
+      "action": "debit",
+      "permission": "review",
+      "ttl": 600,
+      "compensate": "refund"
+    }
+  ],
+  "capabilities": [
+    {
+      "id": "reminder",
+      "kind": "schedule",
+      "resource": "family.reminder",
+      "action": "reminder"
+    }
+  ],
+  "actions": [
+    {
+      "id": "summary",
+      "description": "查看可见范围的余额和最近 30 笔记录 · Visible balance and recent entries",
+      "mode": "read",
+      "permission": "browse",
+      "input": {},
+      "example": {},
+      "output": {
+        "balance": "integer",
+        "total": "integer",
+        "rows": "array",
+        "reminders": "integer",
+        "mine": "integer"
+      }
+    },
+    {
+      "id": "award",
+      "description": "填入本实例的成员标识和奖励分数 · Enter a member ID and points",
+      "mode": "write",
+      "permission": "manage",
+      "input": {
+        "member": "string",
+        "units": "integer",
+        "note": "string",
+        "private": "string"
+      },
+      "example": {
+        "member": "",
+        "units": 5,
+        "note": "Reading",
+        "private": "Verified"
+      },
+      "output": { "balance": "integer" }
+    },
+    {
+      "id": "debit",
+      "description": "只兑换本人的积分，需他人审批 · Request to spend your own points",
+      "mode": "write",
+      "permission": "redeem",
+      "input": { "units": "integer", "note": "string" },
+      "example": { "units": 2, "note": "Story time" },
+      "output": { "balance": "integer" }
+    },
+    {
+      "id": "refund",
+      "description": "仅限宿主补偿 · Compensation only",
+      "mode": "write",
+      "permission": "manage",
+      "input": { "units": "integer", "note": "string" },
+      "example": { "units": 2, "note": "Story time" },
+      "output": { "balance": "integer" }
+    },
+    {
+      "id": "reminder",
+      "description": "向本实例投递一次内部提醒 · Schedule one local event at a future Unix second",
+      "mode": "write",
+      "permission": "manage",
+      "input": { "at": "integer" },
+      "example": { "at": 0 },
+      "output": { "queued": "boolean" }
+    },
+    {
+      "id": "receive",
+      "description": "仅限宿主事件 · Subscription only",
+      "mode": "write",
+      "permission": "manage",
+      "input": { "event": "object" },
+      "example": { "event": {} },
+      "output": { "reminders": "integer" }
+    }
+  ],
+  "views": [
+    {
+      "id": "book",
+      "title": "明细 · Ledger",
+      "kind": "declarative",
+      "query": "summary",
+      "actions": ["award", "debit"],
+      "components": [
+        {
+          "type": "statistic",
+          "label": "我的积分 · My points",
+          "field": "mine"
+        },
+        {
+          "type": "statistic",
+          "label": "流水笔数 · Entries",
+          "field": "total"
+        },
+        {
+          "type": "statistic",
+          "label": "本地提醒 · Local reminders",
+          "field": "reminders"
+        },
+        { "type": "form", "action": "award", "label": "奖励 · Award" },
+        { "type": "form", "action": "debit", "label": "申请兑换 · Request" },
+        {
+          "type": "table",
+          "field": "rows",
+          "columns": ["note", "delta", "account"],
+          "label": "最近流水 · Latest entries"
+        }
+      ]
+    },
+    {
+      "id": "cards",
+      "title": "卡片 · Cards",
+      "kind": "react",
+      "query": "summary",
+      "actions": ["award", "debit"]
+    }
+  ]
+}

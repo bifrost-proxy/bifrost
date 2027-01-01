@@ -23,6 +23,7 @@ import Replay from "./pages/Replay";
 import Activity from "./pages/Activity";
 import Observe from "./pages/Observe";
 import ViewPreview from "./pages/ViewPreview";
+import Plugins from "./pages/Plugins";
 import Toolbox from "./pages/Toolbox";
 import VpnClient from "./pages/VpnClient";
 import PolicyCenter from "./pages/Policy";
@@ -358,6 +359,7 @@ function AppRoutes() {
           <Route path="rules" element={<Rules />} />
           <Route path="observe" element={<Observe />} />
           <Route path="toolbox" element={<Toolbox />} />
+          <Route path="plugins/:instance?/:view?" element={<Plugins />} />
           <Route
             path="view-preview"
             element={

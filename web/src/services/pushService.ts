@@ -207,6 +207,7 @@ export type PushMessageType =
   | 'error'
   | 'disconnect'
   | 'notification'
+  | 'plugins_changed'
   | 'replay_request_updated'
   | 'replay_history_updated'
   | 'breakpoint_paused'
@@ -569,6 +570,9 @@ class PushService {
         this.notificationHandlers.forEach((handler) => handler(data));
         break;
       }
+      case 'plugins_changed':
+        window.dispatchEvent(new Event('bifrost-plugins-changed'));
+        break;
       case 'replay_request_updated': {
         const data = message.data as ReplayRequestUpdatedData;
         this.replayRequestHandlers.forEach((handler) => handler(data));

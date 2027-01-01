@@ -474,7 +474,7 @@ test("6-tab sidebar, Toolbox hub with ion hover, Observe views, and slim 5-tab S
   await expect(notifyBtn).toBeVisible();
   await expect(notifyBtn).toContainText("3");
 
-  // Toolbox groups and 10 cards
+  // Toolbox groups and 11 cards
   await expect(page.getByTestId("toolbox-group-proxy-debug")).toBeVisible();
   await expect(page.getByTestId("toolbox-group-remote-ai")).toBeVisible();
   for (const id of [
@@ -488,6 +488,7 @@ test("6-tab sidebar, Toolbox hub with ion hover, Observe views, and slim 5-tab S
     "automation",
     "ai",
     "view-preview",
+    "plugins",
   ]) {
     await expect(page.getByTestId(`toolbox-card-${id}`)).toBeVisible();
   }
@@ -552,7 +553,7 @@ test("toolbox routes have one return link and an explicit scroll container", asy
   await page.setViewportSize({ width: 1180, height: 540 });
   await page.goto("/_bifrost/toolbox");
   const cards = page.locator('[data-testid^="toolbox-card-"]');
-  await expect(cards).toHaveCount(10);
+  await expect(cards).toHaveCount(11);
   const pageScroll = new Set(["vpn-client", "automation", "remote-invoke", "view-preview"]);
   for (const card of await cards.all()) {
     const id = (await card.getAttribute("data-testid"))!.slice(
@@ -562,7 +563,14 @@ test("toolbox routes have one return link and an explicit scroll container", asy
     const breadcrumb = page.getByTestId("toolbox-breadcrumb");
     await expect(breadcrumb).toHaveCount(1);
     await expect(breadcrumb.getByRole("link")).toHaveCount(1);
-    if (id === "ai") {
+    if (id === "plugins") {
+      const login = page.locator("#token");
+      await expect(login).toBeVisible();
+      await expect(login.locator("xpath=ancestor::main[1]")).toHaveCSS(
+        "overflow-y",
+        "auto",
+      );
+    } else if (id === "ai") {
       await expect(page.getByTestId("ai-module-hub")).toHaveCSS(
         "overflow-y",
         "auto",

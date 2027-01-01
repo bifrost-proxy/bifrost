@@ -4,6 +4,7 @@ export type ToolboxAccent = "teal" | "blue" | "amber";
 
 export type ToolboxToolId =
   | "values"
+  | "plugins"
   | "scripts"
   | "replay"
   | "devtools"
@@ -43,6 +44,7 @@ export const TOOLBOX_ROUTE_PREFIXES = [
   "/automation",
   "/ai",
   "/view-preview",
+  "/plugins",
 ] as const;
 
 export function isToolboxRoute(pathname: string): boolean {
@@ -144,6 +146,15 @@ export const TOOLBOX_GROUPS: ToolboxGroup[] = [
         descriptionKey: "toolbox.tool.viewPreview.description",
         tag: "JSON",
         accent: "blue",
+      },
+      {
+        id: "plugins",
+        to: "/plugins",
+        titleKey: "toolbox.tool.plugins.title",
+        descriptionKey: "toolbox.tool.plugins.description",
+        accent: "blue",
+        tag: "JS",
+        subTags: ["QuickJS", "React"],
       },
     ],
   },

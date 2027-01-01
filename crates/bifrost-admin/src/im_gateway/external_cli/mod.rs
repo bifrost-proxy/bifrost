@@ -1948,6 +1948,9 @@ struct CommandOutput {
 }
 
 fn apply_command_environment(command: &mut Command, env: &BTreeMap<String, String>) {
+    // Never inherit ambient plugin authority from the daemon. A short-lived
+    // lease may be supplied explicitly in the current turn's environment.
+    command.env_remove("BIFROST_PLUGIN_AGENT_TOKEN");
     if !has_explicit_path_environment(env) {
         if let Some(path) = bifrost_core::inherited_executable_path() {
             command.env("PATH", path);
@@ -1956,6 +1959,7 @@ fn apply_command_environment(command: &mut Command, env: &BTreeMap<String, Strin
     for (key, value) in env {
         command.env(key, value);
     }
+    command.env_remove("BIFROST_PLUGIN_TOKEN");
 }
 
 fn has_explicit_path_environment(env: &BTreeMap<String, String>) -> bool {

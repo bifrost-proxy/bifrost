@@ -1,5 +1,27 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
+import { buildSync } from 'esbuild';
+import { fileURLToPath } from 'node:url';
+
+// Only trusted host code is bundled. Plugin sources never enter the Vite graph.
+function pluginFrame() {
+  const entry = fileURLToPath(new URL('./src/pages/Plugins/frame.ts', import.meta.url));
+  return {
+    name: 'plugin-frame',
+    resolveId(id: string) {
+      if (id === 'virtual:plugin-frame') return '\0plugin-frame';
+    },
+    load(this: {addWatchFile: (id:string)=>void}, id:string) {
+      if (id !== '\0plugin-frame') return;
+      this.addWatchFile(entry);
+      const bundle = buildSync({
+        entryPoints: [entry], write: false, bundle: true, minify: true,
+        format: 'iife', platform: 'browser', define: {'process.env.NODE_ENV': '"production"'},
+      });
+      return 'export default ' + JSON.stringify(bundle.outputFiles[0].text);
+    },
+  };
+}
 
 const webPort = Number(process.env.WEB_PORT ?? 3000);
 const defaultBackendPort = 9900;
@@ -33,7 +55,7 @@ export default defineConfig(({ mode }) => {
   const isDesktop = mode === 'desktop';
 
   return {
-    plugins: [react()],
+    plugins: [react(), pluginFrame()],
     optimizeDeps: {
       include: ['monaco-editor'],
     },
