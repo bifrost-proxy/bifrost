@@ -77,6 +77,8 @@ For direct browser access, configure the [dedicated HTTPS admin port](docs-en/cl
 
 Open Plugin Center from Toolbox or AI. Run `bifrost plugin init` once and protect the returned credential. Install a local package with `bifrost plugin install <directory>`. See the [studio template and development guide](examples/plugins/README.md) for QuickJS actions, declarative cards, sandboxed React and scoped Agent access.
 
+The [synthetic family ledger](examples/plugins/family/README.md) combines row and field policies, revocable background jobs, independent review and compensation.
+
 See [collections](examples/plugins/records.md), [Space and Skills](examples/plugins/identity.md), [events and tasks](examples/plugins/async.md) and [offline releases and recovery](examples/plugins/lifecycle/README.md).
 
 ## AI Integration

@@ -1,4 +1,4 @@
-"""Run against the test_plugin_center.sh service only, using its temporary owner."""
+"""Run against the isolated plugin services only, using its temporary owner."""
 
 import concurrent.futures
 import json
@@ -13,7 +13,7 @@ BIN = os.environ["BIFROST_BIN"]
 PORT = os.environ["BIFROST_PLUGIN_PORT"]
 DATA = Path(os.environ["BIFROST_DATA_DIR"])
 OWNER = os.environ["BIFROST_PLUGIN_TOKEN"]
-assert PORT != "9900" and DATA.name.startswith(".bifrost-e2e-studio.")
+assert PORT != "9900" and DATA.name.startswith((".bifrost-e2e-studio.", ".bifrost-e2e-family."))
 URL = "http://127.0.0.1:" + PORT + "/_bifrost/api/plugins"
 
 

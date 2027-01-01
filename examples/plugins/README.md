@@ -2,6 +2,8 @@
 
 [studio](studio/) 是可直接复制的目录包。所有色样均为示例输入，数据库初始为空。插件系统不创建真实通道或定时任务。
 
+[家庭积分](family/README.md)是进阶模板。复制 family 目录可试用本人记录与字段裁剪、独立审批和补偿、限期委托。两种视图使用同一个实例，支持用 CLI 和 MCP 接续操作。
+
 ## 从安装到第一次调用
 
 下面使用已启动的本地服务，终端与服务必须使用同一数据目录。示例假设服务端口为 18867，按实际端口修改。构建源码可执行 `cd web && pnpm install --frozen-lockfile && pnpm run build && cd ..` 和 `SKIP_FRONTEND_BUILD=1 cargo build --bin bifrost`。以下命令需要 jq。
@@ -32,7 +34,7 @@ plugin run lab palette | jq '.output'
 | --- | --- | --- |
 | [结构化集合](records.md) | 管理员执行 `plugin records lab`。用 paint 写入，history 分页，redeem 兑换 | 仅限当前实例的已声明集合，等值索引和受限聚合。128 KiB 仍是快照上限。历史全部保留，palette 只展示最近 50 个色样及它们的分布 |
 | [包内 Skills](identity.md) | `plugin skills lab` 发现，`plugin skills lab --path skills/SKILL.md` 加载 | 只有拥有所需动作权限的成员可见。文档为不可信文本，不授予执行权限 |
-| [Space 成员](identity.md) | 下方用两个 Provider 绑定同一成员，另见 [notebook](notebook/) 的本人记录示例 | 确认前由管理员核实真实身份。相同昵称不会自动合并。个人数据由作者根据 host.context.member 隔离 |
+| [Space 成员](identity.md) | 下方用两个 Provider 绑定同一成员，另见 [notebook](notebook/) 的本人记录示例 | 确认前由管理员核实真实身份。相同昵称不会自动合并。未声明策略的集合仍共享。需要宿主隔离时配置集合 policy |
 | [事件订阅](async.md) | 预览并授权 swatchEvent，订阅 swatch.added，运行 announce，查看 palette | 按实例、精确主题和授权代次投递。未订阅的历史事件不补发 |
 | [异步能力](async.md) | 通过 jobs show 查看回执中 jobs 数组对应的任务。[async-lab](async-lab/) 覆盖其余能力 | 显式授权和逐项审批。存储为私有虚拟文件，通知留在本地，AI 使用配置的端点。外部请求结果不明时不自动重发 |
 | [生命周期](lifecycle/README.md) | `plugin backup studio`，生成 2.0.0 目录，审查摘要后安装，再 `plugin rollback studio 1.0.0` | 离线签名分发，迁移限逐版添加或重命名状态字段。备份同库，回滚不恢复撤销的授权。代次变化后重配能力和订阅 |
@@ -70,7 +72,7 @@ plugin audit
 {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"plugin","arguments":{"op":"run","instance":"lab","action":"palette","input":{}}}}
 ```
 
-MCP 只开放 list、describe、skills、run。未配置插件凭据时不注册。使用单独的成员凭据，切勿给 MCP 配置管理凭据。主动私聊的 Manager 会话按宿主入站身份匹配挂载，最长授权 15 分钟。使用已有 `bifrost agent spawn` 派发给同 Provider 和父会话的本地 Worker 时，只传递原挂载下的只读能力，限首次执行，结束后撤销，最迟在原到期时间失效。已授权的本地派发默认携带当前 Provider 和会话，显式指定的值仍由服务端与签发凭据比对。授予新权限需重新获取授权。群聊、被动跟进、回调、远程 Worker、重试与 Webhook 不自动授权。Runner 必须转发宿主提供的环境变量。不要把管理 token 放在服务进程、全局 shell 配置或 Runner 配置中。
+MCP 提供 list、describe、skills、run 和受权限约束的 approval。未配置插件凭据时不注册。使用单独的成员凭据，切勿给 MCP 配置管理凭据。主动私聊的 Manager 会话按宿主入站身份匹配挂载，最长授权 15 分钟。使用已有 `bifrost agent spawn` 派发给同 Provider 和父会话的本地 Worker 时，只传递原挂载下的只读能力，限首次执行，结束后撤销，最迟在原到期时间失效。已授权的本地派发默认携带当前 Provider 和会话，显式指定的值仍由服务端与签发凭据比对。授予新权限需重新获取授权。群聊、被动跟进、回调、远程 Worker、重试与 Webhook 不自动授权。Runner 必须转发宿主提供的环境变量。不要把管理 token 放在服务进程、全局 shell 配置或 Runner 配置中。
 
 [check.sh](studio/check.sh) 是现有 Manager 调度的外部预检脚本。它不属于安装内容。先由管理员将单独 browse 凭据放在工作区外的私有文件，配置运行环境的 `STUDIO_READER_FILE`、`STUDIO_INSTANCE`、`BIFROST_PLUGIN_PORT` 和可选 `BIFROST_BIN`。先手工执行 `sh examples/plugins/studio/check.sh`，空实例返回 NO_ACTION，有数据时只返回计数。需要定时时再通过现有 `agent schedule preview` 的 `--check-script-file` 核对脚本、目标与投递策略。无须新建系统服务。预检不应含管理密钥、原始记录或可执行的模型指令。
 
@@ -81,13 +83,13 @@ MCP 只开放 list、describe、skills、run。未配置插件凭据时不注册
 - data 声明 version、fields 和 initial。actions 包含 id、description、mode、permission、input、output 与合法 example。每种 schema 都是字段名到类型的映射，字段全部必填，拒绝多余字段。支持 string、number、integer、boolean、array 和 object，嵌套内容由动作自行检查。
 - permissions 列出权限名，mounts 列出可授予的权限组合。每个挂载必须精确匹配其中一组。多个权限不要复用同名。视图 query 必须是无参数的 read 动作，actions 为额外可调用动作的白名单。宿主会按当前权限过滤动作与组件。
 - [main.js](studio/main.js) 是求值为同步函数表的表达式。每次调用使用新的 QuickJS。签名为 `action(input, host)`，通过 `host.get()` 读快照、`host.revision` 读版本、`host.set(next)` 提交写提案。返回符合 output 的对象，异常回滚。读动作不能更改状态。不能直接访问文件、网络、进程、原始 SQL 或代理脚本 API。每次 16 MiB 堆、250 ms 中断预算。输入 32 KiB、状态 128 KiB、输出 64 KiB。插件服务最多同时处理 8 个请求。
-- 标准管理认证和浏览器 CSRF 保护外，`POST /_bifrost/api/plugins` 要求 `X-Bifrost-Plugin` 凭据。JSON 格式如 `{"op":"run","instance":"lab","action":"palette","input":{}}`。写动作还需 key，可选 revision 与 generation。list 返回实例版本和安装代次。describe 以 instance 查询。基础管理操作包括 install（package 内含 manifest 对象、script 与可选 react 字符串）、create、mount、unmount、enable、disable、uninstall 和 audit，字段与 CLI 同名。缺权限返回 403，过期版本或键冲突返回 409，忙时返回 429。调用者身份不接受请求体传入。
+- 标准管理认证和浏览器 CSRF 保护外，`POST /_bifrost/api/plugins` 要求 `X-Bifrost-Plugin` 凭据。JSON 格式如 `{"op":"run","instance":"lab","action":"palette","input":{}}`。写动作还需 key，可选 revision 与 generation。list 返回实例版本和安装代次。describe 以 instance 查询，member 为当前实例的本人标识。基础管理操作包括 install（package 内含 manifest 对象、script 与可选 react 字符串）、create、mount、unmount、enable、disable、uninstall 和 audit，字段与 CLI 同名。缺权限返回 403，过期版本或键冲突返回 409，忙时返回 429。调用者身份不接受请求体传入。
 
 ## 两类视图
 
 声明式 components 可以混排 form（action）、statistic（field）、table（field 和 columns）、list（field）和 chart（field 指向 `[{label,value}]`）。表单按动作的输入 schema 生成，初值取 example。数组展示最多前 200 项，长列表建议在动作中分页。
 
-[view.js](studio/view.js) 使用沙箱内提供的 React 19 和 `Bifrost.mount(Component)`。组件 props 为 data（查询结果）、actions（有权限的动作名）、view、theme、locale、sdk。调用 `await sdk.run(name, input)` 得到回执。宿主提交后重新查询并更新 props。可使用 JSX 开发，用自选构建器输出普通 IIFE 脚本，指定经典 JSX 转换并引用全局 React。安装时 QuickJS 仅编译检查视图脚本。请使用兼容的普通 JavaScript，并在浏览器中测试挂载和渲染。不能使用外部 CDN、动态 import、父页面 DOM、宿主路由或管理密钥。消息只接受当前独立端口和白名单内动作，单个请求不超过 32768 个字符，每次只允许一个在途请求，两次请求至少间隔 150 ms。
+[view.js](studio/view.js) 使用沙箱内提供的 React 19 和 `Bifrost.mount(Component)`。组件 props 为 data（查询结果）、actions（有权限的动作名）、view、theme、locale、sdk。调用 `await sdk.run(name, input)` 得到回执。受审批保护的动作由宿主预览并确认，挂起时不可提示已执行。宿主提交后重新查询并更新 props。可使用 JSX 开发，用自选构建器输出普通 IIFE 脚本，指定经典 JSX 转换并引用全局 React。安装时 QuickJS 仅编译检查视图脚本。请使用兼容的普通 JavaScript，并在浏览器中测试挂载和渲染。不能使用外部 CDN、动态 import、父页面 DOM、宿主路由或管理密钥。消息只接受当前独立端口和白名单内动作，单个请求不超过 32768 个字符，每次只允许一个在途请求，两次请求至少间隔 150 ms。
 
 ## 升级、恢复与边界
 
