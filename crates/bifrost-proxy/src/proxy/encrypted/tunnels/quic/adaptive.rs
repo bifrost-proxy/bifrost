@@ -16,6 +16,10 @@ use std::{
 use tokio::task::JoinSet;
 
 const SAMPLE: Duration = Duration::from_millis(500);
+// A blocked stream may require this many flights for retransmissions.
+const REPAIR_FLIGHTS: u64 = 10;
+// Undo at most one maximum pressure cut in a recovery probe.
+const MAX_CUT: u64 = 8;
 const FLOOR: u64 = 512 * 1024;
 const BUDGET: u64 = 128 * 1024 * 1024;
 const TTL: Duration = Duration::from_secs(300);
@@ -73,6 +77,8 @@ struct Load {
     net_rate: u64,
     loss_window: Option<u64>,
     repair_window: Option<u64>,
+    disrupted: bool,
+    delivered_flight: u64,
     pressured: bool,
     can_probe: bool,
     headroom: u64,
@@ -117,7 +123,7 @@ fn observe(old: ConnectionStats, now: ConnectionStats, elapsed: Duration) -> Opt
         let flights = if bdp >= FLOOR / 2
             && now.frame_tx.stream_data_blocked > old.frame_tx.stream_data_blocked
         {
-            10
+            REPAIR_FLIGHTS
         } else {
             6
         };
@@ -140,10 +146,39 @@ fn observe(old: ConnectionStats, now: ConnectionStats, elapsed: Duration) -> Opt
         net_rate,
         loss_window,
         repair_window: repair.then_some(retained),
+        // A severe loss burst can also leave the sender at its floor
+        // with no RTT increase. Require both counters before arming.
+        disrupted: delay
+            || (measured
+                && lost.saturating_mul(2) >= packets
+                && lost_bytes.saturating_mul(2) >= bytes),
+        delivered_flight: if repair && lost_bytes < bytes / 2 && lost < packets / 2 {
+            bdp
+        } else {
+            0
+        },
         can_probe: measured && !min.is_zero() && !delay && (!severe || repair),
         pressured: delay || lost.saturating_mul(50) >= packets,
         headroom: headroom.max(FLOOR),
     })
+}
+
+// A temporary bottleneck can hide a large increase in available capacity.
+// Track only a cut actually made on this connection, never a cached hint.
+#[derive(Default)]
+enum Reopen {
+    #[default]
+    Inactive,
+    Cut {
+        before: u64,
+        stable: bool,
+        attempts: u8,
+    },
+    Trial {
+        before: u64,
+        rate: u64,
+        attempts: u8,
+    },
 }
 
 struct Policy {
@@ -157,6 +192,7 @@ struct Policy {
     previous_loss_window: Option<u64>,
     probe_rate: u64,
     recent_repair: u64,
+    reopen: Reopen,
 }
 
 impl Policy {
@@ -167,6 +203,7 @@ impl Policy {
             previous_loss_window: None,
             probe_rate: 0,
             recent_repair: 0,
+            reopen: Reopen::default(),
             bad: 0,
             good: 0,
             probe_limit: 0,
@@ -202,6 +239,7 @@ impl Policy {
     // Return a history mutation only once a probe has been evaluated.
     fn step(&mut self, load: Option<Load>, active: usize) -> Option<Option<u64>> {
         let Some(mut load) = load else {
+            self.reopen = Reopen::Inactive;
             self.recent_repair = 0;
             self.previous_loss_window = None;
             self.bad = 0;
@@ -229,6 +267,7 @@ impl Policy {
         }
         let current = self.decision.window_bytes;
         if current > ceiling {
+            self.reopen = Reopen::Inactive;
             self.change("fair_share", ceiling, load.rate);
             return None;
         }
@@ -236,6 +275,7 @@ impl Policy {
             self.decision.after_bytes_sec = Some(load.rate);
             if self.decision.reason == "pressure" {
                 if load.net_rate < self.probe_rate.saturating_mul(3) / 4 {
+                    self.reopen = Reopen::Inactive;
                     self.decision.rollbacks = self.decision.rollbacks.saturating_add(1);
                     self.change(
                         "rollback",
@@ -248,6 +288,60 @@ impl Policy {
                 return Some(Some(current));
             }
         }
+        // A small send buffer also limits the delivered rate used to size
+        // it. Break that feedback loop for one sample after a queue or loss burst.
+        // The transport's congestion window and pacer still govern packets.
+        match &mut self.reopen {
+            Reopen::Cut {
+                before,
+                stable,
+                attempts,
+            } => {
+                let ready = self.cooldown == 0
+                    && load.delivered_flight.saturating_mul(REPAIR_FLIGHTS) >= current;
+                let target = (*before).min(current.saturating_mul(MAX_CUT)).min(ceiling);
+                if ready && *stable && target >= current.saturating_mul(2) {
+                    self.reopen = Reopen::Trial {
+                        before: *before,
+                        rate: load.net_rate,
+                        attempts: *attempts,
+                    };
+                    self.change("recovery", target, load.rate);
+                    return None;
+                }
+                *stable = ready;
+            }
+            Reopen::Trial {
+                before,
+                rate,
+                attempts,
+            } => {
+                let useful = !load.disrupted
+                    && load.can_probe
+                    && load.net_rate >= rate.saturating_add(*rate / 8);
+                let prev_before = *before;
+                let prev_attempts = *attempts;
+                self.reopen = Reopen::Inactive;
+                if !useful {
+                    let restored = self.decision.previous_bytes.min(ceiling);
+                    self.decision.rollbacks = self.decision.rollbacks.saturating_add(1);
+                    self.change("rollback", restored, load.rate);
+                    self.recent_repair = 0;
+                    // Exponential cooldown (8 -> 16 -> 32 samples, i.e. 4s -> 8s -> 16s)
+                    // prevents thrashing on a persistent bottleneck while allowing a later
+                    // reopen once a longer temporary bottleneck actually clears.
+                    self.cooldown = 8u8.saturating_mul(1u8 << prev_attempts.min(2));
+                    self.reopen = Reopen::Cut {
+                        before: prev_before,
+                        stable: false,
+                        attempts: prev_attempts.saturating_add(1),
+                    };
+                    return Some(None);
+                }
+            }
+            Reopen::Inactive => {}
+        }
+
         // A full 50% step can strand a stream just below its measured
         // repair budget. Only stable loss samples can justify a partial
         // step. Ignore marginal changes to avoid tracking sample noise.
@@ -267,7 +361,7 @@ impl Policy {
             if self.bad >= 2 {
                 let target = if let Some((first, second)) = sustained {
                     // Keep the better sample and bound the first reduction.
-                    first.max(second).max(current / 8)
+                    first.max(second).max(current / MAX_CUT)
                 } else {
                     self.hint
                         .take()
@@ -276,6 +370,21 @@ impl Policy {
                         .max(load.headroom)
                 };
                 if target < current {
+                    if load.disrupted {
+                        let (before, attempts) = match self.reopen {
+                            Reopen::Cut {
+                                before, attempts, ..
+                            } => (before.max(current), attempts),
+                            _ => (current, 0),
+                        };
+                        self.reopen = Reopen::Cut {
+                            before,
+                            stable: false,
+                            attempts,
+                        };
+                    } else {
+                        self.reopen = Reopen::Inactive;
+                    }
                     self.probe_rate = load.net_rate;
                     self.change("pressure", target, load.rate);
                 }
@@ -296,6 +405,10 @@ impl Policy {
             };
             self.good = self.good.saturating_add(1);
             if self.good >= 3 {
+                // A normal increase changes the baseline for a larger trial.
+                if let Reopen::Cut { stable, .. } = &mut self.reopen {
+                    *stable = false;
+                }
                 self.change("recovery", self.probe_limit, load.rate);
             }
         }
@@ -367,10 +480,195 @@ mod tests {
             net_rate: rate,
             loss_window: None,
             repair_window: None,
+            disrupted: false,
+            delivered_flight: 0,
             pressured,
             can_probe: false,
             headroom: FLOOR,
         })
+    }
+
+    fn recovery_sample(delivered: u64, lost: u64, rtt: u64) -> Load {
+        let mut stats = ConnectionStats::default();
+        stats.frame_tx.stream = 1000;
+        stats.path.min_rtt = Duration::from_millis(50);
+        stats.path.rtt = Duration::from_millis(rtt);
+        stats.path.cwnd = MAX;
+        stats.udp_tx.bytes = delivered + lost;
+        stats.path.sent_packets = (delivered + lost) / 1000;
+        stats.path.lost_packets = lost / 1000;
+        stats.path.lost_bytes = lost;
+        observe(ConnectionStats::default(), stats, SAMPLE).unwrap()
+    }
+
+    fn after_queue() -> Policy {
+        let mut policy = Policy::new(MAX, None);
+        let slow = recovery_sample(600_000, 400_000, 85);
+        for _ in 0..6 {
+            policy.step(Some(slow), 1);
+        }
+        assert_eq!(policy.decision.window_bytes, FLOOR);
+        policy
+    }
+
+    #[test]
+    fn recovery_confirms_two_fresh_samples_and_a_real_gain() {
+        let mut p = after_queue();
+        let fast = recovery_sample(2_000_000, 1_000_000, 50);
+        p.step(Some(fast), 1);
+        assert_eq!(p.decision.window_bytes, FLOOR);
+        p.step(Some(fast), 1);
+        assert_eq!(p.decision.window_bytes, 8 * FLOOR);
+        assert!(matches!(p.reopen, Reopen::Trial { .. }));
+        let gain = recovery_sample(3_000_000, 1_000_000, 50);
+        p.step(Some(gain), 1);
+        assert!(matches!(p.reopen, Reopen::Inactive));
+        assert_eq!(p.decision.window_bytes, 8 * FLOOR);
+        assert_eq!(p.decision.rollbacks, 0);
+    }
+
+    #[test]
+    fn loss_burst_without_delay_must_end_before_probing() {
+        let mut p = Policy::new(MAX, None);
+        let burst = recovery_sample(200_000, 800_000, 50);
+        for _ in 0..10 {
+            p.step(Some(burst), 1);
+        }
+        assert_eq!(p.decision.window_bytes, FLOOR);
+        let weak = recovery_sample(300_000, 100_000, 50);
+        let fast = recovery_sample(2_000_000, 1_000_000, 50);
+        for sample in [fast, weak] {
+            p.step(Some(sample), 1);
+            assert_eq!(p.decision.window_bytes, FLOOR);
+        }
+        // The regular three-sample increase can still use recent repair
+        // history, but the weak sample cannot qualify for a larger trial.
+        let ordinary = FLOOR + FLOOR / 2;
+        for _ in 0..2 {
+            p.step(Some(fast), 1);
+            assert_eq!(p.decision.window_bytes, ordinary);
+        }
+        p.step(Some(fast), 1);
+        assert_eq!(p.decision.window_bytes, 8 * ordinary);
+        let relapsed = recovery_sample(3_000_000, 3_000_000, 50);
+        assert_eq!(p.step(Some(relapsed), 1), Some(None));
+        assert_eq!(p.decision.window_bytes, ordinary);
+    }
+
+    #[test]
+    fn unsuccessful_reopening_rolls_back_once_and_cannot_poison_history() {
+        let fast = recovery_sample(2_000_000, 1_000_000, 50);
+        let queued = recovery_sample(3_000_000, 1_000_000, 80);
+        let unmeasured = recovery_sample(3_000_000, 1_000_000, 0);
+        for after in [fast, queued, unmeasured] {
+            let mut p = after_queue();
+            p.step(Some(fast), 1);
+            p.step(Some(fast), 1);
+            assert_eq!(p.step(Some(after), 1), Some(None));
+            assert_eq!(p.decision.window_bytes, FLOOR);
+            assert_eq!(p.decision.reason, "rollback");
+            assert_eq!(p.decision.rollbacks, 1);
+            assert_eq!(p.recent_repair, 0);
+            for _ in 0..8 {
+                assert_eq!(p.step(Some(fast), 1), None);
+                assert_eq!(p.decision.window_bytes, FLOOR);
+            }
+        }
+    }
+
+    #[test]
+    fn queue_probe_needs_two_samples_after_cooldown_and_respects_the_original_limit() {
+        let fast = recovery_sample(2_000_000, 1_000_000, 50);
+        let mut p = Policy::new(3 * FLOOR, None);
+        let slow = recovery_sample(600_000, 400_000, 85);
+        for _ in 0..6 {
+            p.step(Some(slow), 1);
+        }
+        assert_eq!(p.decision.window_bytes, FLOOR);
+        p.cooldown = 1;
+        for _ in 0..2 {
+            p.step(Some(fast), 1);
+            assert_eq!(p.decision.window_bytes, FLOOR);
+        }
+        assert_eq!(p.step(Some(fast), 1), None);
+        assert_eq!(p.decision.window_bytes, 3 * FLOOR);
+        assert!(matches!(p.reopen, Reopen::Trial { .. }));
+    }
+
+    #[test]
+    fn queue_probe_never_uses_stale_or_retransmitted_bytes() {
+        let fast = recovery_sample(2_000_000, 1_000_000, 50);
+        let queued = recovery_sample(2_000_000, 1_000_000, 80);
+        let severe = recovery_sample(1_000_000, 2_000_000, 50);
+        assert_eq!(severe.delivered_flight, 0);
+        assert_eq!(queued.delivered_flight, 0);
+        for interrupted in [queued, severe] {
+            let mut p = after_queue();
+            p.step(Some(fast), 1);
+            p.step(Some(interrupted), 1);
+            p.step(Some(fast), 1);
+            assert!(!matches!(p.reopen, Reopen::Trial { .. }));
+            p.step(None, 1);
+            assert!(matches!(p.reopen, Reopen::Inactive));
+        }
+        let mut p = after_queue();
+        p.step(Some(fast), 1);
+        p.step(Some(fast), 64);
+        assert_eq!(p.decision.window_bytes, BUDGET / 64);
+        p.step(Some(fast), 128);
+        assert_eq!(p.decision.window_bytes, BUDGET / 128);
+        assert!(matches!(p.reopen, Reopen::Inactive));
+    }
+
+    #[test]
+    fn failed_reopen_rearms_with_exponential_cooldown_and_recovers_after_bottleneck_lifts() {
+        let fast = recovery_sample(2_000_000, 1_000_000, 50);
+        let gain = recovery_sample(3_000_000, 1_000_000, 50);
+        let mut p = after_queue();
+
+        // Attempt 1 fires prematurely while bottleneck is still present -> rolls back, cooldown = 8.
+        p.step(Some(fast), 1);
+        p.step(Some(fast), 1);
+        assert_eq!(p.decision.window_bytes, 8 * FLOOR);
+        assert_eq!(p.step(Some(fast), 1), Some(None));
+        assert_eq!(p.decision.window_bytes, FLOOR);
+        assert_eq!(p.cooldown, 8);
+        assert!(matches!(p.reopen, Reopen::Cut { attempts: 1, .. }));
+
+        // Cooldown (8) + 2 stable samples -> Attempt 2 fires -> fails again -> cooldown = 16.
+        for _ in 0..9 {
+            p.step(Some(fast), 1);
+            assert_eq!(p.decision.window_bytes, FLOOR);
+        }
+        p.step(Some(fast), 1);
+        assert_eq!(p.decision.window_bytes, 8 * FLOOR);
+        assert_eq!(p.step(Some(fast), 1), Some(None));
+        assert_eq!(p.decision.window_bytes, FLOOR);
+        assert_eq!(p.cooldown, 16);
+        assert!(matches!(p.reopen, Reopen::Cut { attempts: 2, .. }));
+
+        // Cooldown (16) + 2 stable samples -> Attempt 3 fires -> fails -> cooldown capped at 32.
+        for _ in 0..17 {
+            p.step(Some(fast), 1);
+            assert_eq!(p.decision.window_bytes, FLOOR);
+        }
+        p.step(Some(fast), 1);
+        assert_eq!(p.decision.window_bytes, 8 * FLOOR);
+        assert_eq!(p.step(Some(fast), 1), Some(None));
+        assert_eq!(p.decision.window_bytes, FLOOR);
+        assert_eq!(p.cooldown, 32);
+        assert!(matches!(p.reopen, Reopen::Cut { attempts: 3, .. }));
+
+        // After bottleneck finally clears, the next trial succeeds and disarms reopen.
+        for _ in 0..33 {
+            p.step(Some(fast), 1);
+            assert_eq!(p.decision.window_bytes, FLOOR);
+        }
+        p.step(Some(fast), 1);
+        assert_eq!(p.decision.window_bytes, 8 * FLOOR);
+        p.step(Some(gain), 1);
+        assert_eq!(p.decision.window_bytes, 8 * FLOOR);
+        assert!(matches!(p.reopen, Reopen::Inactive));
     }
 
     #[test]
