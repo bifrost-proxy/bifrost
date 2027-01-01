@@ -24,8 +24,24 @@ fn verify(value: Value, examples: Option<Value>, mount: usize) -> Result<Value> 
     let package: Package = serde_json::from_value(value)?;
     package.validate()?;
     let plugin = package.manifest.id.clone();
+    let version = package.manifest.version.clone();
+    let digest = blake3::hash(encode(&package)?.as_bytes())
+        .to_hex()
+        .to_string();
+    let pairs: Vec<_> = package
+        .manifest
+        .views
+        .iter()
+        .filter_map(|v| {
+            v.paired_tree
+                .as_ref()
+                .map(|target| json!({"react":v.id,"tree":target,"query":v.query}))
+        })
+        .collect();
     let Some(cases) = examples else {
-        return Ok(json!({"valid":true,"plugin":plugin}));
+        return Ok(
+            json!({"valid":true,"plugin":plugin,"version":version,"digest":digest,"pairs":pairs}),
+        );
     };
     let tests: Vec<Example> = serde_json::from_value(cases)?;
     ensure((1..=32).contains(&tests.len()), "expected 1–32 test cases")?;
@@ -91,16 +107,21 @@ fn verify(value: Value, examples: Option<Value>, mount: usize) -> Result<Value> 
     }
     let actor = authenticate(&db, member)?;
     let detail = access::describe(&db, &actor, instance)?;
+    let mut reports = Vec::new();
     for view in detail["views"].as_array().ok_or(Error::Denied)? {
         if view["kind"] == "tree" {
-            query_view(
+            let receipt = query_view(
                 &mut db,
                 member,
                 instance,
                 view["id"].as_str().ok_or(Error::Denied)?,
                 None,
             )?;
+            let analysis = components::inspect(&receipt["output"]["tree"])?;
+            reports.push(json!({"view":view["id"],"analysis":analysis}));
         }
     }
-    Ok(json!({"valid":true,"plugin":plugin,"passed":tests.len(),"isolated":true}))
+    Ok(
+        json!({"valid":true,"plugin":plugin,"passed":tests.len(),"isolated":true,"reports":reports,"version":version,"digest":digest,"mount":mount,"pairs":pairs}),
+    )
 }

@@ -81,6 +81,13 @@ pub(super) struct View {
     pub id: String,
     pub title: String,
     pub kind: ViewKind,
+    #[serde(
+        default,
+        rename = "pairedTree",
+        deserialize_with = "pairing::reference",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub paired_tree: Option<String>,
     pub query: String,
     pub actions: Vec<String>,
     #[serde(default)]
@@ -223,6 +230,7 @@ impl Package {
             )?;
             check(&a.input, &a.example)?;
         }
+        pairing::validate(m)?;
         for v in &m.views {
             let q = m.action(&v.query)?;
             ensure(

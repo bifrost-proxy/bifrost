@@ -1,7 +1,10 @@
 //! Capability-based local plugin service. Only the HTTP adapter accepts bytes.
 pub(crate) mod access;
 mod actions;
+mod components;
+pub use components::components;
 mod develop;
+mod pairing;
 pub use develop::verify_package;
 mod approval;
 mod lifecycle;
@@ -194,10 +197,7 @@ fn query_view(
     let tx = db.transaction()?;
     let actor = authenticate(&tx, token)?;
     let detail = access::describe(&tx, &actor, instance)?;
-    let binding = detail["views"]
-        .as_array()
-        .and_then(|vs| vs.iter().find(|v| v["id"] == view && v["kind"] == "tree"))
-        .ok_or(Error::Denied)?;
+    let binding = pairing::resolve(&detail, view)?;
     let epoch = actions::generation(&tx, detail["id"].as_str().ok_or(Error::Denied)?)?;
     if generation.is_some_and(|g| g != epoch) {
         return Err(Error::Conflict);

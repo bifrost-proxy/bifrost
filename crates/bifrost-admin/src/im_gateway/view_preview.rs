@@ -1,5 +1,7 @@
 //! Versioned data-only views. Neither a sender nor a tool executor.
 mod feishu_card;
+#[cfg(test)]
+mod registry_tests;
 pub(super) mod tree;
 pub(crate) use tree::{plugin_view, PluginView};
 

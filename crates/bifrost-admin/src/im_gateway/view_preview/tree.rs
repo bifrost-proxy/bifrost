@@ -7,6 +7,10 @@ macro_rules! kinds {
  #[derive(Clone,Copy,Debug,PartialEq,Eq,Deserialize,Serialize)]
  #[serde(rename_all="camelCase")]
  pub(in crate::im_gateway) enum $name {$($kind),+}
+ #[cfg(test)]
+ impl $name {
+    pub(super) const VARIANTS: &'static [Self] = &[$(Self::$kind),+];
+ }
  }
 }
 kinds!(Layout: Card, Stack, Row, List, Steps, Tabs, Accordion, Carousel, Section, Dialog, Gallery, Form);
