@@ -51,6 +51,7 @@ STABLE_SHELL_TESTS=(
   "test_plugin_center.sh"
   "test_plugin_lifecycle.sh"
   "test_plugin_async.sh"
+  "test_plugin_identity.sh"
   "test_system_admin_api.sh"
   "test_proxy_admin_api.sh"
   "test_admin_same_port_proxy.sh"
