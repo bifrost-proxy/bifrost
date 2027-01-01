@@ -29,6 +29,8 @@ pub(super) struct Manifest {
     pub mounts: Vec<Vec<String>>,
     pub actions: Vec<Action>,
     pub views: Vec<View>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<jobs::Capability>,
 }
 
 #[derive(Debug, Deserialize, Serialize, PartialEq)]
@@ -194,6 +196,7 @@ impl Package {
             "invalid manifest or package size",
         )?;
         check(&m.data.fields, &m.data.initial)?;
+        jobs::validate(m)?;
         if !self.react.is_empty() {
             bifrost_script::validate_plugin_view(&self.react)
                 .map_err(|_| Error::Invalid("invalid view.js"))?;

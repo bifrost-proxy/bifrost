@@ -107,6 +107,38 @@
         "rows": "array",
         "next": "integer"
       }
+    },
+    {
+      "id": "announce",
+      "description": "Queue a swatch for the subscribed handler",
+      "mode": "write",
+      "permission": "paint",
+      "input": {
+        "name": "string",
+        "color": "string"
+      },
+      "example": {
+        "name": "Lagoon",
+        "color": "#007D83"
+      },
+      "output": {
+        "queued": "boolean"
+      }
+    },
+    {
+      "id": "onSwatch",
+      "description": "Add the swatch from an authorized event",
+      "mode": "write",
+      "permission": "paint",
+      "input": {
+        "event": "object"
+      },
+      "example": {
+        "event": {}
+      },
+      "output": {
+        "total": "integer"
+      }
     }
   ],
   "views": [
@@ -185,5 +217,13 @@
         "color"
       ]
     }
-  }
+  },
+  "capabilities": [
+    {
+      "id": "swatchEvent",
+      "kind": "event",
+      "resource": "swatch.added",
+      "action": "announce"
+    }
+  ]
 }

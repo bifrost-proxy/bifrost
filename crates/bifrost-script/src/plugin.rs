@@ -26,7 +26,15 @@ const ENTRY: &str = r#"
                 aggregate: (collection, options = {}) => invoke("aggregate", collection, {options}),
                 batch: entries => invoke("batch", "", {entries}),
             });
+            const proposals = [];
+            const propose = entry => {
+                if (!request.write || proposals.length >= 8) throw Error('job not allowed');
+                return proposals.push(entry) - 1;
+            };
             const host = Object.freeze({
+                event: request.event || null,
+                jobs: Object.freeze({enqueue: (capability, input = {}) => propose({capability, input})}),
+                events: Object.freeze({emit: (topic, payload = {}) => propose({topic, input:payload})}),
                 db,
                 revision: request.revision,
                 get: () => state,
@@ -37,7 +45,7 @@ const ENTRY: &str = r#"
             });
             const output = actions[request.action](request.input, host);
             if (output == null || typeof output.then === 'function') throw Error('expected synchronous result');
-            return JSON.stringify({output, state});
+            return JSON.stringify({output, state, proposals});
         })
         "#;
 
@@ -111,6 +119,24 @@ mod tests {
         validate_plugin_view("throw Error('must not run');").unwrap();
         assert!(validate_plugin_view("Bifrost.mount((").is_err());
         assert!(validate_plugin_view(&" ".repeat(MAX_BYTES * 2 + 1)).is_err());
+    }
+
+    #[test]
+    fn plugin_proposals_are_bounded_and_do_not_run_io() {
+        let js = "{go(_,h){return [h.events.emit('foo',{x:1}),h.jobs.enqueue('get'),h.event]}}";
+        assert!(run_plugin(js, &json!({"action":"go"})).is_err());
+        let req = json!({"action":"go","write":true});
+        let out = run_plugin(js, &req).unwrap();
+        assert_eq!(out["output"], json!([0, 1, null]));
+        assert_eq!(
+            out["proposals"],
+            json!([{"topic":"foo","input":{"x":1}},{"capability":"get","input":{}}])
+        );
+        assert!(run_plugin(
+            "{go(_,h){for(let i=0;i<9;i++)h.jobs.enqueue('x');return {}}}",
+            &req
+        )
+        .is_err());
     }
 
     #[test]

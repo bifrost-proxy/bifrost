@@ -10,7 +10,7 @@ pub(super) struct Call {
     revision: Option<i64>,
     generation: Option<String>,
 }
-fn generation(db: &Connection, plugin: &str) -> Result<String> {
+pub(super) fn generation(db: &Connection, plugin: &str) -> Result<String> {
     Ok(db.query_row(
         "SELECT generation FROM definitions WHERE plugin=? AND enabled=1",
         [plugin],
@@ -55,16 +55,16 @@ pub(super) fn run(db: &mut Connection, token: &str, call: Call) -> Result<(Value
         "invalid action request",
     )?;
     let actor = authenticate(db, token)?;
-    let result = execute(db, token, &call);
+    let result = execute(db, jobs::Auth::Token(token), &call);
     if result.is_err() {
         audit(db, &actor, &call.action, &call.instance, "rejected")?;
     }
     result
 }
-fn execute(db: &mut Connection, token: &str, call: &Call) -> Result<(Value, bool)> {
+fn execute(db: &mut Connection, auth: jobs::Auth<'_>, call: &Call) -> Result<(Value, bool)> {
     let session = records::Session::new(db, &call.instance)?;
     let tx = session.db.unchecked_transaction()?;
-    let actor = authenticate(&tx, token)?;
+    let actor = auth.check(&tx)?;
     if actor.role != "owner" {
         actor.allowed(&tx, &call.instance)?;
     }
@@ -77,7 +77,7 @@ fn execute(db: &mut Connection, token: &str, call: &Call) -> Result<(Value, bool
     check(&action.input, &call.input)?;
     ensure(
         if write {
-            call.key.as_deref().is_some_and(id)
+            matches!(auth, jobs::Auth::Job(_)) || call.key.as_deref().is_some_and(id)
         } else {
             call.key.is_none()
         },
@@ -97,7 +97,7 @@ fn execute(db: &mut Connection, token: &str, call: &Call) -> Result<(Value, bool
     // a writer lock on the main database.
     let store = session.bind(&m.collections, write);
     let snapshot: Value = serde_json::from_str(&state)?;
-    let request = json!({"input":call.input,"state":snapshot,"revision":revision,"write":write,"action":call.action});
+    let request = json!({"input":call.input,"event":auth.event(),"state":snapshot,"revision":revision,"write":write,"action":call.action});
     let result = bifrost_script::run_plugin_with_db(&p.script, &request, store)
         .map_err(|_| Error::Invalid("plugin execution failed or timed out"))?;
     session.finish()?;
@@ -110,12 +110,12 @@ fn execute(db: &mut Connection, token: &str, call: &Call) -> Result<(Value, bool
         "plugin quota exceeded",
     )?;
     ensure(
-        write || snapshot == result["state"],
+        write || (snapshot == result["state"] && result["proposals"] == json!([])),
         "read attempted mutation",
     )?;
 
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let actor = authenticate(&tx, token)?;
+    let actor = auth.check(&tx)?;
     actor.permits(&tx, &call.instance, action)?;
     if generation(&tx, &plugin)? != epoch {
         return Err(Error::Conflict);
@@ -123,8 +123,20 @@ fn execute(db: &mut Connection, token: &str, call: &Call) -> Result<(Value, bool
     if let Some(receipt) = call.replay(&tx, &actor, &epoch)? {
         return Ok((receipt, false));
     }
-    let receipt = json!({"instance":call.instance,"action":call.action,"revision":revision+i64::from(write),"output":result["output"],"key":call.key});
+    let mut receipt = json!({"instance":call.instance,"action":call.action,"revision":revision+i64::from(write),"output":result["output"],"key":call.key});
     if write {
+        let ids = jobs::enqueue(
+            &tx,
+            auth,
+            &call.instance,
+            &epoch,
+            action,
+            m,
+            &result["proposals"],
+        )?;
+        if !ids.is_empty() {
+            receipt["jobs"] = json!(ids);
+        }
         if tx.execute(
             "UPDATE instances SET state=?,revision=revision+1 WHERE instance=? AND revision=?",
             params![next, call.instance, revision],
@@ -144,7 +156,28 @@ fn execute(db: &mut Connection, token: &str, call: &Call) -> Result<(Value, bool
             ],
         )?;
     }
+    auth.complete(&tx, &receipt["output"])?;
     audit(&tx, &actor, &call.action, &call.instance, "ok")?;
     tx.commit()?;
     Ok((receipt, write))
+}
+
+pub(super) fn deliver(
+    db: &mut Connection,
+    job: &jobs::Job,
+    instance: String,
+    action: String,
+    input: Value,
+    write: bool,
+) -> Result<()> {
+    let call = Call {
+        instance,
+        action,
+        input,
+        key: write.then(|| format!("job:{}", job.id)),
+        revision: None,
+        generation: None,
+    };
+    execute(db, jobs::Auth::Job(job), &call)?;
+    Ok(())
 }

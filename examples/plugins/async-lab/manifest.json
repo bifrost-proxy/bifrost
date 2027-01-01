@@ -1,0 +1,54 @@
+{
+  "id": "async-lab",
+  "title": "Studio jobs",
+  "version": "1.0.0",
+  "host": ">=0.0.243, <1",
+  "permissions": ["operate"],
+  "mounts": [["operate"]],
+  "data": {
+    "version": 1,
+    "fields": { "last": "object", "received": "integer" },
+    "initial": { "last": {}, "received": 0 }
+  },
+  "capabilities": [
+    { "id": "file", "action": "submit", "kind": "storage", "resource": "drafts/note.txt" },
+    { "id": "digest", "action": "submit", "kind": "tool", "resource": "text.sha256" },
+    { "id": "qr", "action": "submit", "kind": "tool", "resource": "text.qr" },
+    { "id": "news", "action": "submit", "kind": "http", "resource": "http://127.0.0.1:18881/news" },
+    { "id": "classify", "action": "submit", "kind": "ai", "resource": "http://127.0.0.1:18881/v1/chat/completions" },
+    { "id": "reminder", "action": "submit", "kind": "schedule", "resource": "studio.reminder" },
+    { "id": "alert", "action": "submit", "kind": "notify", "resource": "inbox" },
+    { "id": "snapshot", "action": "submit", "kind": "plugin", "resource": "second/palette" },
+    { "id": "update", "action": "submit", "kind": "event", "resource": "studio.update" }
+  ],
+  "actions": [
+    {
+      "id": "submit",
+      "description": "Propose a task using a declared capability",
+      "permission": "operate",
+      "mode": "write",
+      "input": { "capability": "string", "params": "object" },
+      "example": { "capability": "digest", "params": { "text": "Lagoon" } },
+      "output": { "index": "integer" }
+    },
+    {
+      "id": "receive",
+      "description": "Remember an authenticated event or task result",
+      "permission": "operate",
+      "mode": "write",
+      "input": { "event": "object" },
+      "example": { "event": {} },
+      "output": { "received": "integer" }
+    },
+    {
+      "id": "latest",
+      "description": "Read the last event",
+      "permission": "operate",
+      "mode": "read",
+      "input": {},
+      "example": {},
+      "output": { "last": "object", "received": "integer" }
+    }
+  ],
+  "views": []
+}

@@ -8,6 +8,8 @@ pub use lifecycle::{
 };
 mod manifest;
 mod records;
+mod jobs;
+pub use jobs::start_worker;
 #[cfg(test)]
 mod tests;
 
@@ -57,6 +59,7 @@ fn open(dir: &Path) -> Result<Connection> {
     db.busy_timeout(std::time::Duration::from_secs(2))?;
     records::schema(&db)?;
     lifecycle::schema(&db)?;
+    jobs::schema(&db)?;
     Ok(db)
 }
 /// Local bootstrap only. Never expose the owner token via Admin or a file.
@@ -131,6 +134,8 @@ enum Op {
         instance: String,
     },
     Audit {},
+    Jobs(jobs::Management<jobs::Command>),
+    Events(jobs::Management<jobs::Events>),
     Run {
         #[serde(flatten)]
         call: actions::Call,
@@ -186,6 +191,19 @@ fn dispatch(db: &mut Connection, token: &str, op: Op) -> Result<(Value, bool)> {
         Op::List {} => return Ok((access::catalog(&tx, &actor)?, false)),
         Op::Describe { instance } => return Ok((access::describe(&tx, &actor, instance)?, false)),
         _ => actor.owner()?,
+    }
+    let management = match &op {
+        Op::Jobs(jobs::Management { instance, command }) => {
+            Some(jobs::manage(&tx, &actor, instance, command)?)
+        }
+        Op::Events(jobs::Management { instance, command }) => {
+            Some(jobs::events(&tx, &actor, instance, command)?)
+        }
+        _ => None,
+    };
+    if let Some(result) = management {
+        tx.commit()?;
+        return Ok(result);
     }
     let mut result = json!({"ok":true});
     let (verb, target) = match &op {

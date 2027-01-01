@@ -132,6 +132,14 @@ fn plugin_cli_and_agent_stdio_send_only_the_authorized_contract() {
         assert_eq!(command(&[op, "a"])["op"], op);
     }
     assert_eq!(command(&["list"])["op"], "list");
+    assert_eq!(
+        command(&["events", "subscribe", "a", "swatch.added", "onSwatch"]),
+        json!({"op":"events","command":"subscribe","instance":"a","topic":"swatch.added","action":"onSwatch"})
+    );
+    assert_eq!(
+        command(&["jobs", "approve", "a", "j", "--confirm", "review"]),
+        json!({"op":"jobs","command":"approve","instance":"a","job":"j","confirm":"review"})
+    );
     let mut child = cli()
         .arg("mcp")
         .stdin(Stdio::piped())

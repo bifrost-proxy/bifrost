@@ -33,7 +33,7 @@ pub(crate) fn credential<T>(req: &Request<T>) -> Option<String> {
         .filter(|s| s.len() == 64)
         .map(str::to_owned)
 }
-fn hash(token: &str) -> String {
+pub(super) fn hash(token: &str) -> String {
     blake3::hash(token.as_bytes()).to_hex().to_string()
 }
 
@@ -121,10 +121,13 @@ pub(super) fn issue(
     Ok(token)
 }
 pub(super) fn authenticate(db: &Connection, token: &str) -> Result<Actor> {
+    authenticate_hash(db, &hash(token))
+}
+pub(super) fn authenticate_hash(db: &Connection, digest: &str) -> Result<Actor> {
     let text: String = db
         .query_row(
             "SELECT actor FROM credentials WHERE hash=? AND expires>?",
-            params![hash(token), now()],
+            params![digest, now()],
             |r| r.get(0),
         )
         .optional()?

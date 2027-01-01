@@ -19,6 +19,15 @@
         series: Array.from(mix, ([label, value]) => ({ label, value })),
       };
     },
+    announce(input, host) {
+      host.events.emit("swatch.added", input);
+      return { queued: true };
+    },
+    onSwatch({ event }, host) {
+      if (host.event?.topic !== "swatch.added" || host.event.id !== event.id)
+        throw Error("Expected a swatch event");
+      return this.paint(event.payload, host);
+    },
     paint({ name, color }, host) {
       if (!name.trim() || name.length > 40 || !/^#[0-9a-f]{6}$/i.test(color))
         throw Error("Invalid swatch");

@@ -1,3 +1,4 @@
+import AsyncPanel from "./AsyncPanel";
 import { useRef, useState } from "react";
 import {
   Alert,
@@ -148,6 +149,11 @@ export default function Management({
       ))}
       <Collapse
         items={[
+          {
+            key: "async",
+            label: zh ? "事件与异步任务" : "Events and jobs",
+            children: <AsyncPanel api={api} store={store} />,
+          },
           {
             key: "create",
             label: zh ? "创建实例" : "Create instance",

@@ -1,4 +1,5 @@
 mod lifecycle;
+mod jobs;
 use bifrost_core::{BifrostError, Result};
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
@@ -96,6 +97,12 @@ enum Command {
     Records {
         instance: String,
     },
+    /// Manage per-instance capability approvals, tasks and notifications
+    #[command(subcommand)]
+    Jobs(jobs::Jobs),
+    /// Manage per-instance event subscriptions
+    #[command(subcommand)]
+    Events(jobs::Events),
     /// Show the latest 100 audit entries
     Audit,
     /// Invoke an action. For writes supply a unique --key, reused only on retry.
@@ -238,6 +245,8 @@ pub fn handle(args: PluginArgs, port: u16) -> Result<()> {
         Command::Disable { plugin } => json!({"op":"disable","plugin":plugin}),
         Command::Uninstall { plugin } => json!({"op":"uninstall","plugin":plugin}),
         Command::Records { instance } => json!({"op":"records","instance":instance}),
+        Command::Jobs(cmd) => jobs::body("jobs", cmd),
+        Command::Events(cmd) => jobs::body("events", cmd),
         Command::Audit => json!({"op":"audit"}),
         Command::Run {
             instance,
