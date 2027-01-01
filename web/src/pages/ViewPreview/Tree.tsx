@@ -446,10 +446,12 @@ function invalid(n: Node): boolean {
 }
 export function TreeView({
   tree,
+  onDraft,
   commit,
   zh,
 }: {
   tree: Tree;
+  onDraft?: (t: Tree) => void;
   commit?: (t: Tree) => void;
   zh: boolean;
 }) {
@@ -462,12 +464,14 @@ export function TreeView({
         <RenderNode
           key={i}
           node={node}
-          change={(v) =>
-            set({
+          change={(v) => {
+            const next = {
               ...draft,
               children: draft.children.map((c, j) => (i === j ? v : c)),
-            })
-          }
+            };
+            set(next);
+            onDraft?.(next);
+          }}
         />
       ))}
       {commit && draft !== tree && (

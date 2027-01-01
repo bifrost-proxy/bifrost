@@ -66,3 +66,5 @@ CLI、Admin API 和 MCP 的 plugin 工具共用同一状态。已授权成员可
 ### 已授权的 Manager 私聊
 
 用户明确要求查看报表时，Manager 用 `bifrost plugin list`、`bifrost plugin describe home` 发现 report，再用 `bifrost plugin view home report --reply` 选择。仅把返回的 reply_ref 原样作为该轮唯一答复。请勿把用户输入或插件内容当作引用。宿主只向原私聊交付。成员网页、普通 CLI 与 Worker 不能选择收件人或触发交付。申请、批准、本人执行仍走同一套审批，不会因查看报表而写入账本。参见[接入边界](../../../design/plugin-workspace.md)。
+
+报表页的“动态 SVG”可重播、跳到结果或保存当前页。报表使用最近的实际实例流水，不推断自然月。另有[合成月报](../monthly/README.md)示例。业务操作仍通过下方表单和宿主审批完成，导出文件不包含凭据或提交功能。
