@@ -48,6 +48,16 @@ test("both plugin views share revisions and revoke the sandbox", async ({
         json: {
           ...manifest,
           member: "b".repeat(64),
+          record_access: {
+            ledger: {
+              own: {
+                read: ["points", "note"],
+                write: ["points"],
+                remove: false,
+              },
+              all: { read: [], write: [], remove: false },
+            },
+          },
           react: example("view.js"),
         },
       });
@@ -115,6 +125,8 @@ test("both plugin views share revisions and revoke the sandbox", async ({
   await expect(
     access.getByText("paint", { exact: true }).first(),
   ).toBeVisible();
+  await expect(access).toContainText("Read fields · points, note");
+  await expect(access).toContainText("Write fields · None");
   await expect(access).not.toContainText("a".repeat(64));
   active = false;
   await page.evaluate(() =>

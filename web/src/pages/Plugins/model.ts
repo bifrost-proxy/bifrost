@@ -55,7 +55,13 @@ export interface View {
   actions: string[];
   components: Component[];
 }
+interface RecordRights {
+  read: string[];
+  write: string[];
+  remove: boolean;
+}
 export interface Detail {
+  record_access?: Record<string, { own: RecordRights; all: RecordRights }>;
   member?: string;
   title: string;
   actions: Action[];
