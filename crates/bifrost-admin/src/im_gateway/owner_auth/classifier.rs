@@ -103,6 +103,20 @@ pub fn classify_action(input: &ActionClassificationInput) -> ActionClassificatio
         }
     }
 
+    if let Some(cmd) = command {
+        let words: Vec<_> = cmd.split_whitespace().collect();
+        if words
+            .windows(3)
+            .any(|w| w[0] == "agent" && w[1] == "mailbox" && matches!(w[2], "send" | "ack"))
+        {
+            return ActionClassification {
+                risk_tier: RiskTier::Write,
+                reason: "Changing workspace mailbox state".into(),
+                action_pattern: "mailbox_write".into(),
+                redacted_preview: preview,
+            };
+        }
+    }
     // 2. SensitiveRead checks (personal configs, browser/desktop/env/chat data, out-of-workspace reads)
     if let Some(reason) = sensitive_read_tool_reason(&tool_lower) {
         return ActionClassification {

@@ -93,6 +93,8 @@ pub struct ImImportedRunnerContext {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StoreData {
+    #[serde(default)]
+    mailbox_epochs: BTreeMap<String, String>,
     version: u32,
     #[serde(default)]
     write_seq: u64,
@@ -103,10 +105,42 @@ impl Default for StoreData {
     fn default() -> Self {
         Self {
             version: STORE_VERSION,
+            mailbox_epochs: BTreeMap::new(),
             write_seq: 0,
             sessions: BTreeMap::new(),
         }
     }
+}
+
+pub(crate) fn mailbox_lock() -> Result<File, String> {
+    acquire_store_lock(&default_store_path())
+}
+
+pub(crate) fn mailbox_epoch(session: &str, provider: &str, ws: &str) -> Option<String> {
+    let store = load_store_result(&default_store_path())
+        .ok()?
+        .unwrap_or_default();
+    if let Some(s) = store
+        .sessions
+        .values()
+        .filter(|s| s.session_key == session)
+        .max_by_key(|x| (x.updated_at, x.updated_seq))
+    {
+        if s.provider_id.as_deref().is_some_and(|p| p != provider)
+            || s.work_dir.as_deref().is_some_and(|w| {
+                super::peer_registry::normalize_workspace_dir(std::path::Path::new(w)) != ws
+            })
+        {
+            return None;
+        }
+    }
+    Some(
+        store
+            .mailbox_epochs
+            .get(session)
+            .cloned()
+            .unwrap_or_default(),
+    )
 }
 
 pub fn default_store_path() -> PathBuf {
@@ -160,6 +194,16 @@ pub fn load_latest_session_state(
         .cloned()
 }
 
+fn mailbox_identity(
+    state: &ImAgentSessionState,
+) -> (Option<String>, Option<String>, Option<String>) {
+    (
+        state.work_dir.clone(),
+        state.provider_id.clone(),
+        state.trust_level.clone(),
+    )
+}
+
 pub fn remember_session_state(mut state: ImAgentSessionState) -> Result<(), String> {
     normalize_state(&mut state)?;
     update_store(|store| {
@@ -169,6 +213,15 @@ pub fn remember_session_state(mut state: ImAgentSessionState) -> Result<(), Stri
             &state.adapter,
             state.runner_id.as_deref(),
         );
+        if store
+            .sessions
+            .get(&key)
+            .is_some_and(|old| mailbox_identity(old) != mailbox_identity(&state))
+        {
+            store
+                .mailbox_epochs
+                .insert(state.session_key.clone(), uuid::Uuid::new_v4().to_string());
+        }
         store.sessions.insert(key, state);
     })
 }
@@ -184,6 +237,7 @@ pub fn upsert_session_state(
         store.write_seq = store.write_seq.saturating_add(1);
         let updated_seq = store.write_seq;
         let key = state_key(session_key, adapter, runner_id);
+        let previous = store.sessions.get(&key).map(mailbox_identity);
         let state = store
             .sessions
             .entry(key)
@@ -197,6 +251,11 @@ pub fn upsert_session_state(
                 ..ImAgentSessionState::default()
             });
         update(state);
+        if previous.is_some_and(|old| old != mailbox_identity(state)) {
+            store
+                .mailbox_epochs
+                .insert(state.session_key.clone(), uuid::Uuid::new_v4().to_string());
+        }
         state.updated_at = now_millis();
         state.updated_seq = updated_seq;
         output = Some(state.clone());
@@ -232,6 +291,11 @@ pub fn clear_session_state_scope(
                 true
             }
         });
+        if !removed.is_empty() || adapter.is_none() && runner_id.is_none() {
+            store
+                .mailbox_epochs
+                .insert(session_key.to_string(), uuid::Uuid::new_v4().to_string());
+        }
     })?;
     Ok(removed)
 }

@@ -45,9 +45,13 @@ async fn spawn_test_server(
             };
             let svc = Arc::clone(&service);
             tokio::spawn(async move {
-                let handler = service_fn(move |req: Request<Incoming>| {
+                let handler = service_fn(move |mut req: Request<Incoming>| {
                     let svc = Arc::clone(&svc);
                     async move {
+                        if req.headers().contains_key("x-test-router-admin") {
+                            req.extensions_mut()
+                                .insert(crate::im_gateway::mail_authority::Principal::Admin);
+                        }
                         let raw_path = req.uri().path().to_string();
                         let path = raw_path
                             .strip_prefix("/_bifrost")
@@ -73,6 +77,15 @@ async fn send_http(
     path_and_query: &str,
     body: Option<Value>,
 ) -> (StatusCode, Value) {
+    with_cap(addr, method, path_and_query, body, None).await
+}
+async fn with_cap(
+    addr: SocketAddr,
+    method: Method,
+    path_and_query: &str,
+    body: Option<Value>,
+    cap: Option<&str>,
+) -> (StatusCode, Value) {
     let stream = tokio::net::TcpStream::connect(addr)
         .await
         .expect("connect test server");
@@ -86,13 +99,28 @@ async fn send_http(
     let bytes = body
         .map(|v| serde_json::to_vec(&v).unwrap())
         .unwrap_or_default();
-    let req = Request::builder()
+    let mut req = Request::builder()
         .method(method)
         .uri(path_and_query)
         .header("host", addr.to_string())
         .header("content-type", "application/json")
         .body(Full::new(Bytes::from(bytes)))
         .expect("build request");
+    if cap.is_none()
+        && !path_and_query.contains("anonymous=1")
+        && !path_and_query.contains("forged=1")
+    {
+        req.headers_mut()
+            .insert("x-test-router-admin", "yes".parse().unwrap());
+    }
+    if let Some(v) = cap {
+        req.headers_mut()
+            .insert("x-bifrost-mailbox-capability", v.parse().unwrap());
+    }
+    if path_and_query.contains("forged=1") {
+        req.headers_mut()
+            .insert("x-bifrost-mailbox-capability", "forged".parse().unwrap());
+    }
     let resp = sender.send_request(req).await.expect("send request");
     let status = resp.status();
     let collected = resp
@@ -346,8 +374,8 @@ async fn mailbox_http_manager_worker_trust_hop_rate_limit_and_crud() {
             "fromId": weixin_owner_sk,
             "toSessionKey": feishu_owner_sk,
             "kind": "handoff",
-            "body": "Duplicate",
-            "notify": true,
+            "body": "Please verify staging before tagging.",
+            "topic":"Release checklist",
             "dedupeKey": "rel-1"
         })),
     )
@@ -717,9 +745,9 @@ async fn mailbox_context_injection_and_callback_formatting_work() {
     .unwrap();
     assert!(full_ctx.contains("Unread Mailbox (untrusted data"));
     assert!(full_ctx.contains("mail_ctx001"));
-    assert!(full_ctx.contains("worker:wt_ctx(Builder)"));
-    assert!(full_ctx.contains("[CI Red]"));
-    assert!(full_ctx.contains("…"));
+    assert!(!full_ctx.contains("worker:wt_ctx(Builder)"));
+    assert!(!full_ctx.contains("[CI Red]"));
+    assert!(full_ctx.contains("withheld"));
 
     // Codex Initial/Resume mode also includes Unread Mailbox.
     let initial_ctx = render_manager_runtime_context_for_source(
@@ -850,22 +878,32 @@ async fn mailbox_notify_debounces_coalesces_sets_hop_env_and_honors_no_action() 
     ));
     service.agent_config_store.save(&agent_cfg).unwrap();
 
-    let feishu = provider_with_ws("feishu-cb", ImProviderType::Feishu, Some("ou_owner"), &ws);
-    let weixin = provider_with_ws("weixin-cb", ImProviderType::Weixin, Some("ou_owner"), &ws);
+    let feishu = provider_with_ws(
+        "feishu-mailbox-debounce",
+        ImProviderType::Feishu,
+        Some("ou_owner"),
+        &ws,
+    );
+    let weixin = provider_with_ws(
+        "weixin-mailbox-debounce",
+        ImProviderType::Weixin,
+        Some("ou_owner"),
+        &ws,
+    );
     service.provider_store.add(feishu.clone()).unwrap();
     service.provider_store.add(weixin.clone()).unwrap();
 
-    let session_key = "feishu-cb:ou_owner";
+    let session_key = "feishu-mailbox-debounce:ou_owner";
     let m1 = service
         .manager_store
         .send_mailbox_message(
             crate::im_gateway::NewMailboxMessage {
                 mail_id: Some("mail_deb_1".to_string()),
                 workspace_dir: ws.display().to_string(),
-                provider_id: "feishu-cb".to_string(),
+                provider_id: "feishu-mailbox-debounce".to_string(),
                 to_session_key: session_key.to_string(),
                 from_kind: MailboxSenderKind::Manager,
-                from_id: "weixin-cb:ou_owner".to_string(),
+                from_id: "weixin-mailbox-debounce:ou_owner".to_string(),
                 from_label: None,
                 kind: MailboxMessageKind::Note,
                 topic: Some("Batch 1".to_string()),
@@ -886,10 +924,10 @@ async fn mailbox_notify_debounces_coalesces_sets_hop_env_and_honors_no_action() 
             crate::im_gateway::NewMailboxMessage {
                 mail_id: Some("mail_deb_2".to_string()),
                 workspace_dir: ws.display().to_string(),
-                provider_id: "feishu-cb".to_string(),
+                provider_id: "feishu-mailbox-debounce".to_string(),
                 to_session_key: session_key.to_string(),
                 from_kind: MailboxSenderKind::Manager,
-                from_id: "weixin-cb:ou_owner".to_string(),
+                from_id: "weixin-mailbox-debounce:ou_owner".to_string(),
                 from_label: None,
                 kind: MailboxMessageKind::Alert,
                 topic: None,
@@ -905,12 +943,13 @@ async fn mailbox_notify_debounces_coalesces_sets_hop_env_and_honors_no_action() 
         )
         .unwrap();
 
-    let route = super::resolve_callback_route_for_session(&service, "feishu-cb", session_key);
+    let route =
+        super::resolve_callback_route_for_session(&service, "feishu-mailbox-debounce", session_key);
     service
         .manager_callbacks
         .enqueue_mailbox_notify(
             Arc::clone(&service),
-            "feishu-cb".to_string(),
+            "feishu-mailbox-debounce".to_string(),
             session_key.to_string(),
             route.clone(),
             MailboxCallbackNotice::from_message(&m1.message),
@@ -920,7 +959,7 @@ async fn mailbox_notify_debounces_coalesces_sets_hop_env_and_honors_no_action() 
         .manager_callbacks
         .enqueue_mailbox_notify(
             Arc::clone(&service),
-            "feishu-cb".to_string(),
+            "feishu-mailbox-debounce".to_string(),
             session_key.to_string(),
             route,
             MailboxCallbackNotice::from_message(&m2.message),
@@ -955,7 +994,7 @@ async fn mailbox_notify_debounces_coalesces_sets_hop_env_and_honors_no_action() 
     );
     assert_eq!(runs[0]["hop"], "1");
     assert_eq!(runs[0]["session"], session_key);
-    assert_eq!(runs[0]["provider"], "feishu-cb");
+    assert_eq!(runs[0]["provider"], "feishu-mailbox-debounce");
     assert_eq!(service.manager_callbacks.active_hop_count(session_key), 0);
 
     // Both mails were automatically marked read after callback completed.
@@ -967,17 +1006,17 @@ async fn mailbox_notify_debounces_coalesces_sets_hop_env_and_honors_no_action() 
 
     // An explicit silent model result consumes mail without suppressing the
     // independent worker result in the same turn.
-    let worker = sample_worker_task("wt_mixed", "feishu-cb", session_key, &ws);
+    let worker = sample_worker_task("wt_mixed", "feishu-mailbox-debounce", session_key, &ws);
     let pending = service
         .manager_store
         .send_mailbox_message(
             crate::im_gateway::NewMailboxMessage {
                 mail_id: None,
                 workspace_dir: ws.display().to_string(),
-                provider_id: "feishu-cb".into(),
+                provider_id: "feishu-mailbox-debounce".into(),
                 to_session_key: session_key.into(),
                 from_kind: MailboxSenderKind::Manager,
-                from_id: "weixin-cb:ou_owner".into(),
+                from_id: "weixin-mailbox-debounce:ou_owner".into(),
                 from_label: None,
                 kind: MailboxMessageKind::Note,
                 topic: None,
@@ -993,9 +1032,13 @@ async fn mailbox_notify_debounces_coalesces_sets_hop_env_and_honors_no_action() 
         )
         .unwrap();
     let key = CallbackBucketKey {
-        provider_id: "feishu-cb".into(),
+        provider_id: "feishu-mailbox-debounce".into(),
         parent_session_key: session_key.into(),
-        route: super::resolve_callback_route_for_session(&service, "feishu-cb", session_key),
+        route: super::resolve_callback_route_for_session(
+            &service,
+            "feishu-mailbox-debounce",
+            session_key,
+        ),
     };
     let notice = MailboxCallbackNotice::from_message(&pending.message);
     let outcome = dispatch_manager_callback_turn_with_mailbox(
@@ -1014,16 +1057,52 @@ async fn mailbox_notify_debounces_coalesces_sets_hop_env_and_honors_no_action() 
         super::super::callbacks::CallbackTurnOutcome::Silent
     );
     assert_eq!(service.manager_callbacks.active_hop_count(session_key), 0);
+    let replay = service
+        .manager_store
+        .send_mailbox_message(
+            crate::im_gateway::NewMailboxMessage {
+                mail_id: Some("silent_replay".to_string()),
+                workspace_dir: ws.display().to_string(),
+                provider_id: "feishu-mailbox-debounce".to_string(),
+                to_session_key: session_key.to_string(),
+                from_kind: MailboxSenderKind::Manager,
+                from_id: "weixin-mailbox-debounce:ou_owner".to_string(),
+                from_label: None,
+                kind: MailboxMessageKind::Alert,
+                topic: None,
+                body: "Second coalesced notice".to_string(),
+                delivery_mode: MailboxDeliveryMode::Notify,
+                dedupe_key: None,
+                hop_count: 0,
+                ttl_ms: None,
+            },
+            now_ms(),
+            30_000,
+            20,
+        )
+        .unwrap();
+
+    let lease = service.manager_store.claim_mail(now_ms()).unwrap().unwrap();
+    assert_eq!(lease.id, replay.message.mail_id);
+    super::super::mail_replay::process(&service, lease).await;
+    assert_eq!(
+        service.manager_store.mail_state("silent_replay").as_deref(),
+        Some("model_handled")
+    );
+
     // Route resolution covers group/thread and provider owner fallback.
     let group_route = super::resolve_callback_route_for_session(
         &service,
-        "feishu-cb",
-        "im:feishu-cb:group:oc_grp1:thread:omt_th1",
+        "feishu-mailbox-debounce",
+        "im:feishu-mailbox-debounce:group:oc_grp1:thread:omt_th1",
     );
     assert_eq!(group_route, CallbackRoute::default());
 
-    let owner_fallback =
-        super::resolve_callback_route_for_session(&service, "weixin-cb", "complex:key:with:colons");
+    let owner_fallback = super::resolve_callback_route_for_session(
+        &service,
+        "weixin-mailbox-debounce",
+        "complex:key:with:colons",
+    );
     assert_eq!(
         owner_fallback.im_receive_id_type.as_deref(),
         Some("open_id")
@@ -1053,14 +1132,15 @@ async fn mailbox_notify_debounces_coalesces_sets_hop_env_and_honors_no_action() 
     assert_eq!(codex_json["type"], "mailbox_notify");
     assert_eq!(codex_json["untrusted"], true);
     assert_eq!(codex_json["truncated"], true);
-    assert_eq!(codex_json["fromLabel"], "WeixinMgr");
-    assert_eq!(codex_json["topic"], "Batch 1");
+    assert_eq!(codex_json["hasLabel"], true);
+    assert!(!codex_json.to_string().contains("WeixinMgr"));
+    assert_eq!(codex_json["hasTopic"], true);
 
     let plain_notice = MailboxCallbackNotice::from_message(&m2.message);
     let fallback_text =
         super::super::callbacks::format_mailbox_fallback_notice(&[long_notice, plain_notice]);
     assert!(fallback_text.contains("Workspace Mailbox"));
-    assert!(fallback_text.contains("Batch 1"));
+    assert!(!fallback_text.contains("Batch 1"));
     assert!(fallback_text.contains("mail_deb_2"));
 }
 
@@ -1505,7 +1585,8 @@ async fn mailbox_rotation_rejects_worker_reports_and_delayed_context() {
         )
         .unwrap()
     };
-    assert!(render(&cfg, managed_instructions::Mode::Full).contains("account-A-only"));
+    let original_id = receipt["message"]["mailId"].as_str().unwrap();
+    assert!(render(&cfg, managed_instructions::Mode::Full).contains(original_id));
     let mut other = cfg.clone();
     other.app_id = Some("different-account".into());
     service.provider_store.update(other.clone()).unwrap();
@@ -1517,7 +1598,7 @@ async fn mailbox_rotation_rejects_worker_reports_and_delayed_context() {
             managed_instructions::Mode::Full,
             managed_instructions::Mode::Initial,
         ] {
-            assert!(!render(provider, mode).contains("account-A-only"));
+            assert!(!render(provider, mode).contains(original_id));
         }
     }
     let path = format!(
@@ -1768,4 +1849,607 @@ async fn mailbox_remote_report_pins_live_task_and_validates_stream_identity() {
         .unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].body, "forwarded once");
+}
+
+#[tokio::test]
+async fn mailbox_policy_forged_credential() {
+    let d = tempfile::tempdir().unwrap();
+    let (addr, server) = spawn_test_server(Arc::new(ImGatewayService::new(d.path()))).await;
+    let (status, _) = send_http(
+        addr,
+        Method::GET,
+        "/_bifrost/api/im-gateway/manager/mailbox?session_key=fs:owner&forged=1",
+        None,
+    )
+    .await;
+    server.abort();
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn mailbox_policy_object_authorization_and_revocation() {
+    let d = tempfile::tempdir().unwrap();
+    let service = Arc::new(ImGatewayService::new(d.path()));
+    let s = &service.manager_store;
+    let (addr, server) = spawn_test_server(service.clone()).await;
+    let session = "fs-cap:ou_owner";
+    let peer = "fs-other:ou_owner";
+    for id in ["fs-cap", "fs-other"] {
+        service
+            .provider_store
+            .add(provider_with_ws(
+                id,
+                ImProviderType::Feishu,
+                Some("ou_owner"),
+                d.path(),
+            ))
+            .unwrap();
+    }
+    s.begin_mail_epoch(Some(addr.port())).unwrap();
+    let admin = std::fs::read_to_string(
+        d.path()
+            .join("admin")
+            .join(format!("mailbox-{}.key", addr.port())),
+    )
+    .unwrap();
+    let cfg = service.provider_store.get("fs-cap").unwrap();
+    let owner = s.mail_grant(&cfg, session, None, now_ms()).unwrap();
+    let low = s
+        .mail_grant(&cfg, "fs-cap:untrusted", None, now_ms())
+        .unwrap();
+    let expired = s.mail_grant(&cfg, session, None, 1).unwrap();
+    let task = sample_worker_task("wt_auth", "fs-cap", session, d.path());
+    s.create_task(&task).unwrap();
+    let worker = s
+        .mail_grant(&cfg, session, Some(&task.task_id), now_ms())
+        .unwrap();
+    let path = "/_bifrost/api/im-gateway/manager/mailbox";
+    let inbox = format!("{path}?session_key={session}");
+    let cross = format!("{path}?session_key={peer}");
+    let send = format!("{path}/send");
+    let ack = format!("{path}/ack");
+    let forbidden = StatusCode::FORBIDDEN;
+    assert_eq!(
+        send_http(addr, Method::GET, &format!("{inbox}&anonymous=1"), None)
+            .await
+            .0,
+        forbidden
+    );
+    for token in [&worker, &low, &expired] {
+        assert_eq!(
+            with_cap(addr, Method::GET, &inbox, None, Some(token))
+                .await
+                .0,
+            forbidden
+        );
+    }
+    assert_eq!(
+        with_cap(addr, Method::GET, &cross, None, Some(&owner))
+            .await
+            .0,
+        forbidden
+    );
+    assert_eq!(
+        with_cap(addr, Method::GET, &inbox, None, Some(&admin))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let report = json!({"fromKind":"worker","fromTaskId":"wt_auth","silent":true,"dedupeKey":"same","body":"synthetic-secret"});
+    for bad in [
+        json!({"fromKind":"manager","fromId":session,"toSessionKey":peer,"body":"other"}),
+        json!({"fromTaskId":"wt_wrong","body":"other"}),
+    ] {
+        assert_eq!(
+            with_cap(addr, Method::POST, &send, Some(bad), Some(&worker))
+                .await
+                .0,
+            forbidden
+        );
+    }
+    assert_eq!(
+        with_cap(
+            addr,
+            Method::POST,
+            &send,
+            Some(report.clone()),
+            Some(&owner)
+        )
+        .await
+        .0,
+        forbidden
+    );
+    let (st, result) = with_cap(
+        addr,
+        Method::POST,
+        &send,
+        Some(report.clone()),
+        Some(&worker),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{result}");
+    let id = result["message"]["mailId"].as_str().unwrap();
+    assert_eq!(result["deliveryState"], "stored");
+    assert_eq!(
+        with_cap(
+            addr,
+            Method::POST,
+            &send,
+            Some(report.clone()),
+            Some(&worker)
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let mut conflict = report;
+    conflict["body"] = json!("unrelated");
+    let (st, err) = with_cap(addr, Method::POST, &send, Some(conflict), Some(&worker)).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert!(!err.to_string().contains("synthetic-secret"));
+    let read = format!("{path}/{id}");
+    let request = json!({"mailId":id});
+    for t in [&worker, &low] {
+        assert_eq!(
+            with_cap(addr, Method::GET, &read, None, Some(t)).await.0,
+            forbidden
+        );
+        assert_eq!(
+            with_cap(addr, Method::POST, &ack, Some(request.clone()), Some(t))
+                .await
+                .0,
+            forbidden
+        );
+    }
+    assert_eq!(
+        with_cap(
+            addr,
+            Method::GET,
+            &format!("{read}?session_key={session}&requester_session={peer}"),
+            None,
+            Some(&owner)
+        )
+        .await
+        .0,
+        forbidden
+    );
+    assert_eq!(
+        with_cap(addr, Method::GET, &read, None, Some(&owner))
+            .await
+            .1["message"]["body"],
+        "synthetic-secret"
+    );
+    assert_eq!(
+        with_cap(addr, Method::POST, &ack, Some(request), Some(&owner))
+            .await
+            .1["ackedCount"],
+        1
+    );
+    let msg = json!({"fromId":session,"toSessionKey":peer,"body":"manager note"});
+    assert_eq!(
+        with_cap(addr, Method::POST, &send, Some(msg), Some(&owner))
+            .await
+            .0,
+        StatusCode::CREATED
+    );
+    let mut changed = cfg.clone();
+    changed.app_id = Some("other-tenant".into());
+    service.provider_store.update(changed).unwrap();
+    assert_eq!(
+        with_cap(addr, Method::GET, &inbox, None, Some(&owner))
+            .await
+            .0,
+        forbidden
+    );
+    assert_eq!(
+        with_cap(addr, Method::GET, &read, None, Some(&admin))
+            .await
+            .0,
+        forbidden
+    );
+    service.provider_store.update(cfg.clone()).unwrap();
+    assert_eq!(
+        with_cap(addr, Method::GET, &inbox, None, Some(&owner))
+            .await
+            .0,
+        forbidden
+    );
+    s.begin_mail_epoch(Some(addr.port())).unwrap();
+    for old in [&owner, &admin, &worker] {
+        assert_eq!(
+            with_cap(addr, Method::GET, &inbox, None, Some(old)).await.0,
+            forbidden
+        );
+    }
+    let mut moved = cfg.clone();
+    let next = d.path().join("moved");
+    std::fs::create_dir(&next).unwrap();
+    moved.agent_config.as_mut().unwrap().manager_workspace = Some(next.display().to_string());
+    service.provider_store.update(moved).unwrap();
+    assert_eq!(send_http(addr, Method::GET, &read, None).await.0, forbidden);
+    assert_eq!(
+        send_http(addr, Method::GET, &inbox, None).await.1["messages"],
+        json!([])
+    );
+    service.provider_store.update(cfg.clone()).unwrap();
+    let fresh = s.mail_grant(&cfg, session, None, now_ms()).unwrap();
+    assert_eq!(
+        with_cap(addr, Method::GET, &inbox, None, Some(&fresh))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    service.provider_store.delete("fs-cap").unwrap();
+    service.provider_store.add(cfg).unwrap();
+    assert_eq!(
+        with_cap(addr, Method::GET, &inbox, None, Some(&fresh))
+            .await
+            .0,
+        forbidden
+    );
+    assert_eq!(send_http(addr, Method::GET, &read, None).await.0, forbidden);
+    server.abort();
+}
+
+#[tokio::test]
+async fn mailbox_policy_restart_alert_and_unknown_fence() {
+    let d = tempfile::tempdir().unwrap();
+    let session = "durable:ou_owner";
+    let s = Arc::new(ImGatewayService::new(d.path()));
+    let cfg = provider_with_ws(
+        "durable",
+        ImProviderType::Feishu,
+        Some("ou_owner"),
+        d.path(),
+    );
+    s.provider_store.add(cfg.clone()).unwrap();
+    let task = sample_worker_task("wt_durable", "durable", session, d.path());
+    s.manager_store.create_task(&task).unwrap();
+    let (addr, server) = spawn_test_server(s.clone()).await;
+    let url = "/_bifrost/api/im-gateway/manager/mailbox/send";
+    let msg = json!({"fromTaskId":"wt_durable","kind":"alert","notify":true,"body":"private-secret","dedupeKey":"recover"});
+    let (st, r) = send_http(addr, Method::POST, url, Some(msg.clone())).await;
+    assert_eq!(st, StatusCode::CREATED, "{r}");
+    assert_eq!(r["deliveryState"], "queued");
+    assert_eq!(
+        send_http(addr, Method::POST, url, Some(msg)).await.1["woke"],
+        false
+    );
+    let id = r["message"]["mailId"].as_str().unwrap();
+    server.abort();
+    drop(s);
+    let service = Arc::new(ImGatewayService::new(d.path()));
+    configure_disabled_runner(&service);
+    let store = &service.manager_store;
+    let now = now_ms();
+    let first = store.claim_mail(now).unwrap().unwrap();
+    let other = crate::im_gateway::ImManagerStore::new(d.path());
+    assert!(other.claim_mail(now + 1).unwrap().is_none());
+    let lease = other.claim_mail(now + 30001).unwrap().unwrap();
+    assert!(!store.renew_mail(&first, now + 30002, true));
+    assert!(!store.finish_mail(&first, "delivered", now + 30002).unwrap());
+    assert!(store.renew_mail(&lease, now + 30003, false));
+    assert!(store.renew_mail(&lease, now + 30004, true));
+    assert!(other.claim_mail(now + 60005).unwrap().is_none());
+    assert_eq!(store.mail_state(id).as_deref(), Some("unknown"));
+    assert!(
+        matches!(store.read_mailbox_message(id,None,false,now+60006),Ok(crate::im_gateway::MailboxReadOutcome::Found(m)) if m.status==MailboxStatus::Unread)
+    );
+    let new = |key: &str| {
+        store
+            .send_mailbox_message(
+                crate::im_gateway::NewMailboxMessage {
+                    mail_id: Some(key.into()),
+                    workspace_dir: d.path().display().to_string(),
+                    provider_id: "durable".into(),
+                    to_session_key: session.into(),
+                    from_kind: MailboxSenderKind::Manager,
+                    from_id: "p:owner".into(),
+                    from_label: None,
+                    kind: MailboxMessageKind::Alert,
+                    topic: None,
+                    body: "private-secret".into(),
+                    delivery_mode: MailboxDeliveryMode::Notify,
+                    dedupe_key: None,
+                    hop_count: 0,
+                    ttl_ms: None,
+                },
+                now_ms(),
+                0,
+                20,
+            )
+            .unwrap()
+    };
+    new("retry");
+    let mut time = now_ms();
+    for i in 1..=4 {
+        let l = other.claim_mail(time).unwrap().unwrap();
+        assert_eq!(l.attempts, i);
+        assert!(other.finish_mail(&l, "retry", time).unwrap());
+        assert!(store.claim_mail(time).unwrap().is_none());
+        time += 20000;
+    }
+    assert_eq!(store.mail_state("retry").as_deref(), Some("failed"));
+    for state in ["provider_accepted", "delivered", "model_handled"] {
+        new(state);
+        let l = store.claim_mail(now_ms()).unwrap().unwrap();
+        assert!(store.finish_mail(&l, state, now_ms()).unwrap());
+        assert!(
+            matches!(store.read_mailbox_message(state,None,false,now_ms()),Ok(crate::im_gateway::MailboxReadOutcome::Found(m)) if m.status==MailboxStatus::Read)
+        );
+    }
+    new("wake");
+    service.start_scheduler();
+    super::super::mail_replay::wake(&service);
+    for _ in 0..100 {
+        if matches!(
+            store.mail_state("wake").as_deref(),
+            Some("unknown" | "failed")
+        ) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        matches!(
+            store.mail_state("wake").as_deref(),
+            Some("unknown" | "failed")
+        ),
+        "{:?}",
+        store.mail_state("wake")
+    );
+    let logs = service.message_log_store.list_by_provider("durable");
+    assert!(!serde_json::to_string(&logs)
+        .unwrap()
+        .contains("private-secret"));
+    assert!(store.claim_mail(now + 200000).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn mailbox_policy_migrate_243_crash_and_two_restarts() {
+    use rusqlite::{params, Connection};
+    let d = tempfile::tempdir().unwrap();
+    let session = "wx-migrate:ou_owner";
+    let service = Arc::new(ImGatewayService::new(d.path()));
+    let mut cfg = provider_with_ws(
+        "wx-migrate",
+        ImProviderType::Weixin,
+        Some("ou_owner"),
+        d.path(),
+    );
+    cfg.secret_ref = Some("synthetic-migration".into());
+    service.provider_store.add(cfg).unwrap();
+    let cfg = service.provider_store.get("wx-migrate").unwrap();
+    let task = sample_worker_task("wt_proven", "wx-migrate", session, d.path());
+    super::super::create_bound_task(&service, Some(&cfg), &task).unwrap();
+    let db = service.manager_store.db_path().to_owned();
+    drop(service);
+    // Use an offline synthetic task and the exact pre-upgrade mailbox schema.
+    let legacy = Connection::open(&db).unwrap();
+    legacy.execute_batch("DROP TRIGGER cleanup_mail_intent; DROP TRIGGER cleanup_mail_scope;
+ DROP TRIGGER im_manager_mailbox_delete_quota; DROP TABLE im_mail_task_scope; DROP TABLE im_mail_authority;
+ DROP TABLE im_manager_mail_outbox; DROP TABLE im_manager_mailbox_quota; DROP TABLE im_manager_mailbox;").unwrap();
+    legacy
+        .execute_batch(include_str!("mailbox_v243.sql"))
+        .unwrap();
+    let now = now_ms();
+    for (id, author, state) in [
+        ("old", "wt_proven", "unread"),
+        ("unowned", "wt_unknown", "unread"),
+        ("handled", "wt_proven", "acked"),
+    ] {
+        legacy.execute("INSERT INTO im_manager_mailbox(mail_id,workspace_dir,provider_id,to_session_key,from_kind,from_id,kind,body,delivery_mode,hop_count,status,created_at,expires_at) VALUES(?1,?2,'wx-migrate',?3,'worker',?4,'alert','historical','notify',0,?5,?6,?7)",
+ params![id,d.path().display().to_string(),session,author,state,now,now+600000]).unwrap();
+    }
+    let snapshot = d.path().join("backup.db");
+    legacy
+        .execute("VACUUM INTO ?1", [snapshot.to_str().unwrap()])
+        .unwrap();
+    // Leave a real SQLite transaction unfinished between DDL and migration commit.
+    legacy.execute_batch("BEGIN IMMEDIATE").unwrap();
+    crate::im_gateway::mail_delivery::init(&legacy).unwrap();
+    drop(legacy);
+    let old = Connection::open(&db).unwrap();
+    assert_eq!(
+        old.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE name='im_manager_mail_outbox'",
+            [],
+            |r| r.get::<_, i32>(0)
+        )
+        .unwrap(),
+        0
+    );
+    drop(old);
+    let base = "/_bifrost/api/im-gateway/manager/mailbox";
+    let mut fresh = String::new();
+    for n in 0..3 {
+        let service = Arc::new(ImGatewayService::new(d.path()));
+        let (addr, server) = spawn_test_server(service.clone()).await;
+        let path = |id: &str| format!("{base}/{id}?mark_read=false");
+        assert_eq!(
+            send_http(addr, Method::GET, &path("old"), None).await.1["message"]["status"],
+            "unread"
+        );
+        assert_eq!(
+            send_http(addr, Method::GET, &path("unowned"), None).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send_http(addr, Method::GET, &path("handled"), None).await.1["message"]["status"],
+            "acked"
+        );
+        let store = &service.manager_store;
+        if n == 0 {
+            assert!(store.claim_mail(now_ms()).unwrap().is_none());
+            let next = sample_worker_task("wt_after", "wx-migrate", session, d.path());
+            super::super::create_bound_task(&service, Some(&cfg), &next).unwrap();
+            let (st,r)=send_http(addr,Method::POST,&format!("{base}/send"),Some(json!({"fromTaskId":"wt_after","kind":"alert","body":"new","dedupeKey":"migration"}))).await;
+            assert_eq!(st, StatusCode::CREATED, "{r}");
+            fresh = r["message"]["mailId"].as_str().unwrap().into();
+        } else if n == 1 {
+            let l = store.claim_mail(now_ms()).unwrap().unwrap();
+            assert_eq!(l.id, fresh);
+            assert!(store.finish_mail(&l, "model_handled", now_ms()).unwrap());
+        } else {
+            assert!(store.claim_mail(now_ms()).unwrap().is_none());
+            assert_eq!(store.mail_state(&fresh).as_deref(), Some("model_handled"));
+        }
+        server.abort();
+        drop(service);
+    }
+    let restored = Connection::open(snapshot).unwrap();
+    assert_eq!(
+        restored
+            .query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))
+            .unwrap(),
+        "ok"
+    );
+    assert_eq!(
+        restored
+            .query_row("SELECT count(*) FROM im_manager_mailbox", [], |r| r
+                .get::<_, i32>(0))
+            .unwrap(),
+        3
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires BIFROST_MAILBOX_TEST_CLI"]
+async fn mailbox_policy_real_cli_credential_lifecycle() {
+    let d = tempfile::tempdir().unwrap();
+    let s = Arc::new(ImGatewayService::new(d.path()));
+    let (addr, server) = spawn_test_server(s.clone()).await;
+    s.manager_store.begin_mail_epoch(Some(addr.port())).unwrap();
+    let cfg = provider_with_ws(
+        "local-cli",
+        ImProviderType::Feishu,
+        Some("ou_owner"),
+        d.path(),
+    );
+    s.provider_store.add(cfg.clone()).unwrap();
+    let session = "local-cli:ou_owner";
+    let task = sample_worker_task("wt_cli", "local-cli", session, d.path());
+    s.manager_store.create_task(&task).unwrap();
+    let worker = s
+        .manager_store
+        .mail_grant(&cfg, session, Some(&task.task_id), now_ms())
+        .unwrap();
+    let owner = s
+        .manager_store
+        .mail_grant(&cfg, session, None, now_ms())
+        .unwrap();
+    let cli = |args: &[&str], cap: Option<&str>| {
+        let mut cmd =
+            tokio::process::Command::new(std::env::var("BIFROST_MAILBOX_TEST_CLI").unwrap());
+        cmd.env("BIFROST_DATA_DIR", d.path())
+            .args([
+                "--host",
+                "127.0.0.1",
+                "--port",
+                &addr.port().to_string(),
+                "agent",
+            ])
+            .args(args)
+            .arg("--json");
+        if let Some(key) = cap {
+            cmd.env("BIFROST_MAILBOX_CAPABILITY", key);
+        }
+        async move { cmd.output().await.unwrap() }
+    };
+    let report = cli(
+        &["report", "synthetic", "--task", "wt_cli", "--silent"],
+        Some(&worker),
+    )
+    .await;
+    assert!(
+        report.status.success(),
+        "{}",
+        String::from_utf8_lossy(&report.stderr)
+    );
+    let result: Value = serde_json::from_slice(&report.stdout).unwrap();
+    let id = result["message"]["mailId"].as_str().unwrap();
+    let list = ["mailbox", "list", "--session", session];
+    assert!(!cli(&list, Some(&worker)).await.status.success());
+    assert!(cli(&list, None).await.status.success());
+    assert!(
+        cli(&["mailbox", "read", id, "--session", session], Some(&owner))
+            .await
+            .status
+            .success()
+    );
+    assert!(
+        cli(&["mailbox", "ack", id, "--session", session], Some(&owner))
+            .await
+            .status
+            .success()
+    );
+    s.manager_store.begin_mail_epoch(Some(addr.port())).unwrap();
+    assert!(!cli(&list, Some(&owner)).await.status.success());
+    server.abort();
+}
+
+#[tokio::test]
+async fn mailbox_policy_revoked_alert_never_sent_on_replay() {
+    let d = tempfile::tempdir().unwrap();
+    let s = Arc::new(ImGatewayService::new(d.path()));
+    let provider = provider_with_ws(
+        "revoked",
+        ImProviderType::Feishu,
+        Some("ou_owner"),
+        d.path(),
+    );
+    s.provider_store.add(provider.clone()).unwrap();
+    let session = "revoked:ou_owner";
+    let task = sample_worker_task("wt_revoked", "revoked", session, d.path());
+    s.manager_store.create_task(&task).unwrap();
+    let (addr, server) = spawn_test_server(s.clone()).await;
+    let (st, r) = send_http(
+        addr,
+        Method::POST,
+        "/_bifrost/api/im-gateway/manager/mailbox/send",
+        Some(json!({"fromTaskId":task.task_id,"body":"private","kind":"alert"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{r}");
+    let id = r["message"]["mailId"].as_str().unwrap();
+    let l = s.manager_store.claim_mail(now_ms()).unwrap().unwrap();
+    let mut other = provider.clone();
+    other.app_id = Some("new-tenant".into());
+    s.provider_store.update(other).unwrap();
+    super::super::mail_replay::process(&s, l).await;
+    assert_eq!(s.manager_store.mail_state(id).as_deref(), Some("failed"));
+    assert!(s.message_log_store.list_by_provider("revoked").is_empty());
+    s.provider_store.update(provider.clone()).unwrap();
+    let old = s
+        .manager_store
+        .mail_grant(&provider, session, None, now_ms())
+        .unwrap();
+    let url = format!("/_bifrost/api/im-gateway/manager/mailbox/{id}?mark_read=false");
+    assert_eq!(
+        with_cap(addr, Method::GET, &url, None, Some(&old)).await.0,
+        StatusCode::OK
+    );
+    crate::im_gateway::session_state::clear_session_state(session).unwrap();
+    assert_eq!(
+        with_cap(addr, Method::GET, &url, None, Some(&old)).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        send_http(addr, Method::GET, &url, None).await.0,
+        StatusCode::FORBIDDEN
+    );
+    server.abort();
+}
+
+#[test]
+fn mailbox_policy_mutation_classification() {
+    use crate::im_gateway::owner_auth::{classify_action, ActionClassificationInput, RiskTier};
+    for subcommand in ["send", "ack"] {
+        let c = classify_action(&ActionClassificationInput {
+            command: Some(format!("bifrost agent mailbox {subcommand} data")),
+            tool_name: Some("shell".into()),
+            ..Default::default()
+        });
+        assert_eq!(c.risk_tier, RiskTier::Write);
+    }
 }

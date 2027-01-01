@@ -18,6 +18,10 @@ const MAX_STORE_FILE_BYTES: u64 = 256 * 1024 * 1024;
 struct StoreData {
     version: u32,
     providers: Vec<ImProviderConfig>,
+    #[serde(default)]
+    grant_epochs: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    workspace_epochs: std::collections::BTreeMap<String, String>,
 }
 
 pub struct ImProviderStore {
@@ -36,12 +40,22 @@ impl ImProviderStore {
         let data = loaded.unwrap_or_else(|| StoreData {
             version: STORE_VERSION,
             providers: Vec::new(),
+            grant_epochs: Default::default(),
+            workspace_epochs: Default::default(),
         });
         Self {
             file_path,
             data: RwLock::new(data),
             write_blocked,
         }
+    }
+
+    pub(crate) fn mailbox_epochs(dir: &Path, id: &str) -> Option<(String, String)> {
+        let data = Self::load_file(&dir.join("admin").join(STORE_FILENAME)).ok()??;
+        Some((
+            data.grant_epochs.get(id).cloned().unwrap_or_default(),
+            data.workspace_epochs.get(id).cloned().unwrap_or_default(),
+        ))
     }
 
     pub fn list(&self) -> Vec<ImProviderConfig> {
@@ -98,6 +112,8 @@ impl ImProviderStore {
                 provider.id
             )));
         }
+        data.grant_epochs
+            .insert(provider.id.clone(), uuid::Uuid::new_v4().to_string());
         data.providers.push(provider);
         self.save_locked(&data)
     }
@@ -109,7 +125,32 @@ impl ImProviderStore {
         let mut data = self.data.write();
         self.refresh_locked(&mut data);
         if let Some(existing) = data.providers.iter_mut().find(|p| p.id == provider.id) {
+            let id = provider.id.clone();
+            let moved = existing
+                .agent_config
+                .as_ref()
+                .and_then(|a| a.manager_workspace.as_ref())
+                != provider
+                    .agent_config
+                    .as_ref()
+                    .and_then(|a| a.manager_workspace.as_ref());
+            let revoke = moved
+                || existing.enabled != provider.enabled
+                || existing.app_id != provider.app_id
+                || existing.provider_type != provider.provider_type
+                || existing.owner_open_id != provider.owner_open_id
+                || existing.owner_auth_enabled != provider.owner_auth_enabled
+                || super::weixin::WeixinProvider::binding(existing, "")
+                    != super::weixin::WeixinProvider::binding(&provider, "");
             *existing = provider;
+            if moved {
+                data.workspace_epochs
+                    .insert(id.clone(), uuid::Uuid::new_v4().to_string());
+            }
+            if revoke {
+                data.grant_epochs
+                    .insert(id, uuid::Uuid::new_v4().to_string());
+            }
             self.save_locked(&data)
         } else {
             Err(BifrostError::Config(format!(
@@ -129,6 +170,9 @@ impl ImProviderStore {
         if data.providers.len() == before {
             return Err(BifrostError::Config(format!("provider '{id}' not found")));
         }
+        data.grant_epochs.remove(id);
+        data.workspace_epochs
+            .insert(id.to_string(), uuid::Uuid::new_v4().to_string());
         self.save_locked(&data)
     }
 
