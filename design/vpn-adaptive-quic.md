@@ -108,3 +108,26 @@ Quinn 要保留首个空洞之后已被选择确认的流数据。丢包率很�
 只试探一个采样周期。下个有效样本若重新出现严重延迟排队（>50% 且 >20 ms）、再次严重丢包（≥50%）、不再适合试探，或估算净速率没有提高至少 12.5%，立即退回原值，清理重传估算和历史提示，并按**拥堵感知指数冷却**重新挂起试探资格：触发真实拥堵或反馈失效时采用完整 `8 → 16 → 32` 周期（4s → 8s → 16s）；无拥堵仅增益不足时采用 `2 → 4 → 8 → 16` 周期（1s → 2s → 4s → 8s），既避免持续瓶颈下抖动，又防止提前试探失败将解限后前 3 秒锁死在冷却期内。试探成功后恢复常规调整；空闲、地址变化和公平份额收缩会撤销试探状态。该机制只影响发送端保留的流数据，保持 Quinn 的拥塞窗口、发包节奏和接收额度不变。两种客户端都可受益。
 
 [TC-QUIC-08](../human_tests/vpn-sg-startup.md) 分开记录首块、首 MiB、解除限速后的有效吞吐和连续达标时间。首 MiB 较慢时还要对照实际到达的字节和服务端判丢数据，避免把数据传输时间算作握手耗时。
+
+## 终极版五项模块化增强（向后兼容、独立可回退）
+
+在不放宽 Quinn 1024 碎片保护、不触动 Apple 平台 `PlainUdpSocket`（绕开 `sendmsg_x` 校验和损坏）红线的前提下，新增 5 项解耦配置与传输增强（全部位于 `QuicTuning` 且提供 `#[serde(default)]` 与 `validate()` 校验，旧配置零变更兼容）：
+
+1. **HY2 0-RTT / 快速首包与队列感知安全 Brutal 补偿**：
+   - 服务端与客户端支持 `zero_rtt_handshake`（默认 `true`）。Hysteria2 按 `PoolKey` 严格隔离会话票据缓存（仅在首次完成 1-RTT 握手、SPKI pin 校验与 HTTP 233 鉴权后缓存），复用票据时仅在 0-RTT 飞行中发送幂等 `POST https://hysteria/auth`，并强制等待 1-RTT 确认与 pin 复核后才放行业务流；若服务端拒绝 0-RTT，自动在同一已建连 1-RTT 连接上无缝重发 H3 鉴权。
+   - 显式开启 `bifrost_hysteria2_fast_open` 时，客户端写入合并后的 `TCPRequest + prefix` 后立即返回流，由 `Hy2ResponseParser` 在首次 `poll_read` 中非阻塞剥离 `TCPResponse`（计入 `reorder::Reader` 偏移；非 0 状态直接返回 `ConnectionRefused` 且零载荷泄漏）；默认严格模式仍同步等待 `TCPResponse`。
+   - `DeliveryBbr` 新增队列感知的安全 Brutal 补偿：配置 `hysteria_cc_rx_bps > 0` 或 Auto 模式下处于无排队随机丢包（`!queued`、丢包率 5%–60%）时，按 `1 / (1 - loss.min(0.60))`（上限 2.5×）反向补偿并在随机丢包 Startup 期加速爬坡；一旦检测到排队（RTT 较 `min_rtt` 抬升 ≥ 20% 且 ≥ 10 ms）立即解除 Brutal 补偿进入 `0.85 × BDP` 排空并冷却 4 个周期，绝不灌爆队列。
+   - 服务端 `quic.rs::tcp` 对符合条件的上行流复用 `reorder::Reader`，本机 SOCKS/HTTP 上行复制缓冲同步升至 64 KiB，实现双向（下行 + 上行）同等吞吐与抗丢包能力。
+2. **Port Hopping（端口跳跃）与 UDP 黑洞快速熔断**：
+   - `QuicTuning` 支持可选 `port_hopping: Option<String>`（兼容 `"20000-50000"`、`"20000:50000"`、`"8443,20000-20010"`，经 `QuicTuning::parse_port_hopping` 紧凑存储为有序区间）与 `hop_interval_secs`（默认 30 秒，0 关闭定时跳跃）。原生 sing-box JSON 配置的无混淆 `server_ports` 自动提升到同一连接级机制。
+   - 定时到期时采用 make-before-break：后台预热新端口连接通过鉴权后原子切换新流，旧连接标记 `Draining` 由在途流持有的 `PoolStreamGuard` 优雅排空释放，零中断、零句柄泄漏。
+   - 每条池连接运行 200 ms 轻量健康探测：连续发包零收包（≥ `clamp(3 * min_rtt, 350..800ms)`）、持续 ≥ 90% 上行判丢（600 ms）或 ≥ 80% 持续丢包（800 ms）立即熔断并隔离劣质端口（30s→60s→120s 指数退避），主动关闭黑洞连接并触发换端口重拨，将单端口 100% 黑洞恢复压缩至 2 秒以内。
+3. **健康度感知的轻量多连接池（Elastic Multi-Connection Pool）**：
+   - `QuicTuning` 新增 `pool_max_connections`（默认 4，范围 1..8；设为 1 即可回退经典单连接池）与 `pool_streams_per_connection`（默认 2，范围 1..128）。
+   - 单流健康流量保持 1 条连接以压低 RSS；活跃 TCP 流数达阈值或单连接健康度劣化（高丢包/高 RTT/`cwnd ≤ 32 KiB`）时弹性扩展至多 4 条连接，按 `(health_penalty, active_streams, rtt)` 调度并仅在突发高并发（≥ 2× 阈值）时短等 120 ms 以实现对称分摊；并发 UDP 关联独立计数不触发 TCP 扩容；空闲次连接 20 秒后自动收缩回 1 条连接。
+4. **Linux 默认开启 UDP GSO + 运行时自动回退**：
+   - `QuicTuning.segmentation_offload` 在 Linux 默认 `true`，macOS / iOS / Windows 保持 `false` 且 Apple 平台 `PlainUdpSocket` 完整保留。
+   - Linux 端通过 `GsoFallbackSocket` 零开销封装 `quinn` 套接字：首次发送遇 `EIO`/`EINVAL`/`ENOPROTOOPT`/`EOPNOTSUPP`/`ENOSYS` 自动原子关闭该端点 GSO、记录单次警告，并立即将当前批次拆分为单段重发，零丢批、零中断。
+
+双向全矩阵与故障注入验证见 [TC-QUIC-10](../human_tests/vpn-sg-startup.md)。
+

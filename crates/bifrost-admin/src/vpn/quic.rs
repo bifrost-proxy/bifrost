@@ -58,14 +58,14 @@ async fn apply(cm: &ConfigManager, body: &[u8]) -> Response<BoxBody> {
         return invalid();
     };
     let current = cm.vpn_quic().await;
-    let mut next = current;
+    let mut next = current.clone();
     let selected = match protocol {
         Protocol::Hysteria2 => &mut next.hysteria2,
         Protocol::Tuic => &mut next.tuic,
         Protocol::UpstreamHysteria2 => &mut next.upstream_hysteria2,
         Protocol::UpstreamTuic => &mut next.upstream_tuic,
     };
-    let mut merged = serde_json::json!(*selected);
+    let mut merged = serde_json::json!(&*selected);
     if expected != merged {
         return conflict();
     }
@@ -83,7 +83,7 @@ async fn apply(cm: &ConfigManager, body: &[u8]) -> Response<BoxBody> {
         return error_response(StatusCode::BAD_REQUEST, message);
     }
     *selected = tuning;
-    match cm.replace_vpn_quic(current, next).await {
+    match cm.replace_vpn_quic(current, next.clone()).await {
         Ok(true) => json_response(&next),
         Ok(false) => conflict(),
         Err(_) => error_response(

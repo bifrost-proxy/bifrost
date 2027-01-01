@@ -74,3 +74,14 @@
 3. 补测边界矩阵：0% 丢包、90 ms RTT、4 流并发、512 KiB/s 慢读者、3 秒主动取消与 20 流并发（触发 16 名额耗尽回退），校验每块序号与内容按序、无重复、无静默截断，且进程 RSS 与应用缓存峰值得以受控。
 
 预期原版可复现 `too many gaps in stream buffer` 断流与高碎片事件，候选零断流、零高碎片、吞吐与首 MiB 优于原版且 250 Mbps 压力边界追平或优于 sing-box，所有边界场景校验通过。
+
+## TC-QUIC-10 终极版五项增强与双向全矩阵验证
+
+1. 在 Ubuntu 来宾独立网络命名空间（`unshare -nmpf --kill-child --mount-proc` + `tc netem` + `nftables`）固定候选服务端，按逐 16 KiB 序号+伪随机内容校验（禁用压缩，保留所有失败样本）对比原生终版与 `sing-box 1.14.11`：
+   - **下行**：0% 丢包 200M、25% 丢包 200M/250M（HY2 & TUIC）、50% 重丢包 200M、15→200M 解限恢复、4 流/16 流并发；
+   - **上行（客户端 → 服务端）**：0% 丢包 200M 与 25% 丢包 200M（HY2 & TUIC）；
+   - **故障注入**：`nftables` DNAT `20000-20005 → 18445` 模拟运行中对当前 UDP 端口 100% 黑洞丢包，记录从注入到新流完整传输 1 MiB 的恢复耗时与 `/proc/<pid>/fd` 计数；80% 突发丢包 4 流并发验证多连接池自愈与公平性；Linux GSO 开启/关闭吞吐与 CPU 对比及禁用网卡 `tx-udp-segmentation` 运行时回退；同口径 `QFRAG` 诊断验证 `QFRAG > 750 = 0`、0 断流。
+2. 核对单测与工程门禁：`cargo fmt --all -- --check`、`cargo clippy -p bifrost-proxy -p bifrost-vpn -p bifrost-storage --all-targets --all-features -- -D warnings`、`make coverage-changed`（≥ 90%）与 `e2e-tests/tests/test_vpn_tls_transport.py`（10/10 PASS）。
+
+预期 HY2 25% 丢包首 MiB ≤ 430 ms、15→200M `post3` ≥ 65 Mbps 且 `post9` ≥ 100 Mbps、单端口黑洞 < 2 秒恢复且无句柄泄漏、多连接池高并发 Jain ≥ 0.98 且 RSS 显著低于 sing-box、Linux GSO 明显降低 CPU 且可干净回退、双向吞吐全面领先 sing-box、`QFRAG > 750 = 0`。
+

@@ -286,7 +286,7 @@ impl ExtraListeners {
                 VpnProfile::managed_idle(dir, stored)?
             }
         };
-        let mut extra = Self::load_with_quic(dir, quic_tuning, |key| {
+        let mut extra = Self::load_with_quic(dir, quic_tuning.clone(), |key| {
             if key
                 .strip_prefix("BIFROST_")
                 .and_then(|s| s.strip_suffix("_LISTEN"))
@@ -308,7 +308,7 @@ impl ExtraListeners {
         let mut bound = Bound::new();
         for (name, port) in profile.config.ports.entries() {
             if profile.active(name) {
-                bound.insert(name, profile.bind(name, port, quic_tuning).await?);
+                bound.insert(name, profile.bind(name, port, quic_tuning.clone()).await?);
             }
         }
         // The CLI starts ordinary listeners immediately after bind_profile.
@@ -442,7 +442,7 @@ impl Managed {
                 return Err(BifrostError::Config("Inactive listener".into()));
             }
             let next = p
-                .bind(name, port, quic_tuning)
+                .bind(name, port, quic_tuning.clone())
                 .await
                 .map_err(|_| BifrostError::Config(format!("Cannot bind {name} port {port}")))?;
             ExtraListeners::ensure_live_private_namespace(state, &next)?;

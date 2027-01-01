@@ -15,15 +15,23 @@ use std::{
 pub(super) struct Auto {
     pub bbr: Arc<BbrConfig>,
     pub max_rtt: Duration,
+    pub brutal_target_bps: Option<u64>,
 }
 
 impl ControllerFactory for Auto {
     fn build(self: Arc<Self>, now: Instant, mtu: u16) -> Box<dyn Controller> {
         let initial_window = self.bbr.clone().build(now, mtu).initial_window();
         Box::new(Startup {
-            brake: LossBrake::default(),
+            brake: LossBrake {
+                brutal_target_bps: self.brutal_target_bps,
+                ..Default::default()
+            },
             pending: Some((self.max_rtt, mtu)),
-            inner: Box::new(DeliveryBbr::new(initial_window, mtu)),
+            inner: Box::new(DeliveryBbr::new_with_target(
+                initial_window,
+                mtu,
+                self.brutal_target_bps,
+            )),
         })
     }
 }
@@ -39,6 +47,7 @@ struct LossBrake {
     severe_flight: Option<u64>,
     bulk: [u64; 2],
     cap: Option<u64>,
+    brutal_target_bps: Option<u64>,
 }
 
 impl LossBrake {
@@ -48,6 +57,7 @@ impl LossBrake {
         if elapsed > period * 5 {
             *self = Self {
                 start: Some(now),
+                brutal_target_bps: self.brutal_target_bps,
                 ..Default::default()
             };
         }
@@ -77,13 +87,31 @@ impl LossBrake {
             self.severe_flight = None;
         } else if self.lost >= 8 * 1200 && self.lost.saturating_mul(4) >= total {
             if let Some(previous) = self.severe_flight.replace(flight) {
-                let target = previous.max(flight).saturating_mul(2).max(128 * 1024);
+                // Under unqueued 45%..55% random loss, `2 * flight` equals `1.0 * cwnd`
+                // and would pin cwnd at 128 KiB forever. Allow a 3x unqueued ceiling so
+                // DeliveryBbr's safe Brutal compensation can sustain high goodput while
+                // queueing or >55% collapse remains tightly bounded.
+                let unqueued_heavy_random = !queued
+                    && self.lost.saturating_mul(100) >= total.saturating_mul(45)
+                    && self.lost.saturating_mul(100) <= total.saturating_mul(55);
+                let mut target = if unqueued_heavy_random {
+                    previous.max(flight).saturating_mul(3).max(256 * 1024)
+                } else {
+                    previous.max(flight).saturating_mul(2).max(128 * 1024)
+                };
+                if !queued {
+                    if let Some(bps) = self.brutal_target_bps.filter(|&b| b > 0) {
+                        let brutal_floor = (bps as f64 * min_rtt.as_secs_f64() * 2.5) as u64;
+                        target = target.max(brutal_floor);
+                    }
+                }
                 let cap = self.cap.unwrap_or(target);
-                // With sustained loss and no queue, allow rapid recovery probing
-                // (still bounded by 2x recent delivery) if both recent samples
+                // With sustained loss and no queue, allow brisk 2x recovery probing
+                // (still bounded by recent delivery target) if both recent samples
                 // support the current bound.
-                let next = if !queued && previous.min(flight) >= cap / 2 {
-                    cap.saturating_add(cap / 2)
+                let floor_div = if unqueued_heavy_random { 3 } else { 2 };
+                let next = if !queued && previous.min(flight) >= cap / floor_div {
+                    cap.saturating_mul(2)
                 } else {
                     cap
                 };
@@ -202,6 +230,7 @@ mod tests {
         let factory = Arc::new(Auto {
             bbr: Arc::new(cfg),
             max_rtt: Duration::from_millis(7),
+            brutal_target_bps: None,
         });
         factory
             .build(now, 1200)
@@ -374,5 +403,35 @@ mod tests {
         assert!(loss.pending.is_none());
         assert_eq!(loss.metrics().congestion_window, loss.window());
         assert!(loss.inner.into_any().is::<DeliveryBbr>());
+    }
+
+    #[test]
+    fn loss_brake_honors_brutal_floor_only_when_unqueued() {
+        let t = Instant::now();
+        let rtt = Duration::from_millis(50);
+        let mut brake = LossBrake {
+            brutal_target_bps: Some(20_000_000),
+            ..Default::default()
+        };
+        brake.ack(t, 0, rtt, rtt, 4_000_000);
+        for i in 1..=2 {
+            brake.lost = 100_000;
+            brake.ack(t + rtt * i, 100_000, rtt, rtt, 4_000_000);
+        }
+        // Unqueued: 20 MB/s * 50 ms * 2.5 = 2.5 MB floor keeps Brutal target unthrottled.
+        assert!(brake.cap.unwrap() >= 2_400_000);
+
+        // Once RTT rises (queueing), LossBrake immediately caps based on measured delivery.
+        let mut queued_brake = LossBrake {
+            brutal_target_bps: Some(20_000_000),
+            ..Default::default()
+        };
+        let queued_rtt = Duration::from_millis(80);
+        queued_brake.ack(t, 0, queued_rtt, rtt, 4_000_000);
+        for i in 1..=2 {
+            queued_brake.lost = 100_000;
+            queued_brake.ack(t + queued_rtt * i, 100_000, queued_rtt, rtt, 4_000_000);
+        }
+        assert!(queued_brake.cap.unwrap() <= 300_000);
     }
 }
