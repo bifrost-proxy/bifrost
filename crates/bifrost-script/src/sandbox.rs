@@ -131,7 +131,7 @@ fn normalize_stream_js_step(value: Value<'_>) -> Result<StreamScriptStep> {
     })
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct SandboxConfig {
     pub timeout_ms: u64,
     pub max_memory: usize,
