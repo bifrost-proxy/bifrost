@@ -1,14 +1,12 @@
 //! Bounded, offline table rasterization. Missing glyphs fall back to Markdown.
-use super::{Alignment, Table};
+use super::{
+    layout::{Page, EM, LINE, PAD, SCALE},
+    Alignment,
+};
 use ab_glyph::{point, Font, FontArc, GlyphId, PxScale};
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ImageEncoder, Rgb, RgbImage};
 use std::sync::OnceLock;
-
-const EM: f32 = 30.0;
-const LINE: u32 = 44;
-const PAD: u32 = 20;
-const MAX_WIDTH: u32 = 1800;
-const MAX_HEIGHT: u32 = 3200;
 
 fn load_font(paths: &[&str]) -> Option<FontArc> {
     paths.iter().find_map(|path| {
@@ -55,31 +53,31 @@ fn font_for(ch: char) -> Option<(&'static FontArc, GlyphId)> {
         .or_else(|| cjk().as_ref().and_then(find))
 }
 
-struct Letter {
+pub(super) struct Letter {
     font: &'static FontArc,
     id: GlyphId,
-    advance: f32,
-    break_after: bool,
+    pub advance: f32,
+    pub break_after: bool,
     scale: PxScale,
 }
 
 impl Letter {
-    fn new(ch: char) -> Option<Self> {
+    pub fn new(ch: char) -> Option<Self> {
         let (font, id) = font_for(ch)?;
-        let factor = EM / font.units_per_em()?;
+        let factor = EM as f32 / font.units_per_em()?;
         Some(Self {
             font,
             id,
             advance: font.h_advance_unscaled(id) * factor,
             break_after: ch.is_whitespace() || "，。；、：".contains(ch),
-            scale: PxScale::from(font.height_unscaled() * factor),
+            scale: PxScale::from(font.height_unscaled() * factor * SCALE as f32),
         })
     }
 
     fn draw(&self, image: &mut RgbImage, x: f32, y: u32, color: [u8; 3]) {
         let glyph = self
             .id
-            .with_scale_and_position(self.scale, point(x, y as f32));
+            .with_scale_and_position(self.scale, point(x * SCALE as f32, (y * SCALE) as f32));
         if let Some(outline) = self.font.outline_glyph(glyph) {
             let bounds = outline.px_bounds();
             outline.draw(|dx, dy, alpha| {
@@ -95,141 +93,95 @@ impl Letter {
     }
 }
 
-type Line = (Vec<Letter>, f32);
+const RULE: [u8; 3] = [210, 225, 228];
 
-fn wrap(letters: Vec<Letter>, width: u32) -> Vec<Line> {
-    let mut lines = vec![];
-    let mut line: Vec<Letter> = Vec::new();
-    let mut used = 0.0;
-    for letter in letters {
-        if !line.is_empty() && used + letter.advance > width as f32 {
-            let split = line
-                .iter()
-                .rposition(|l| l.break_after)
-                .map(|i| i + 1)
-                .filter(|&i| i * 3 >= line.len())
-                .unwrap_or(line.len());
-            let tail = line.split_off(split);
-            let carry: f32 = tail.iter().map(|l| l.advance).sum();
-            lines.push((line, used - carry));
-            line = tail;
-            used = carry;
-        }
-        used += letter.advance;
-        line.push(letter);
+fn fill(image: &mut RgbImage, y: u32, height: u32, color: [u8; 3]) {
+    let width = image.width() as usize;
+    let from = (y * SCALE) as usize * width;
+    let count = (height * SCALE) as usize * width;
+    // Reuse one solid scanline for the entire stripe.
+    let pixels: &mut [u8] = image.as_mut();
+    pixels[from * 3..(from + width) * 3]
+        .as_chunks_mut::<3>()
+        .0
+        .fill(color);
+    for offset in (width..count).step_by(width) {
+        pixels.copy_within(from * 3..(from + width) * 3, (from + offset) * 3);
     }
-    lines.push((line, used));
-    lines
 }
 
-pub(super) fn render(table: &Table) -> Option<Vec<u8>> {
-    let cols = table.align.len();
-    let mut widths = vec![118; cols];
-    let mut rows = Vec::new();
-    for row in &table.rows {
-        let mut cells = Vec::new();
-        for (cell, width) in row.iter().zip(&mut widths) {
-            let letters = cell.chars().map(Letter::new).collect::<Option<Vec<_>>>()?;
-            let natural: f32 = letters.iter().map(|l| l.advance).sum();
-            *width = (*width).max(natural.ceil() as u32 + 2 * PAD);
-            cells.push(letters);
-        }
-        rows.push(cells);
-    }
-    // Keep compact columns at their measured width. Share the rest among
-    // the longer columns so one long description cannot squeeze out numbers.
-    let mut cap = 560;
-    while widths.iter().map(|&w| w.min(cap)).sum::<u32>() > MAX_WIDTH {
-        cap -= 4;
-    }
-    widths.iter_mut().for_each(|w| *w = (*w).min(cap));
-    let width = widths.iter().sum();
-    let mut height = 0;
-    let mut layout = Vec::new();
-    for row in rows {
-        let lines: Vec<_> = row
-            .into_iter()
-            .zip(&widths)
-            .map(|(letters, w)| wrap(letters, w - 2 * PAD))
-            .collect();
-        let h = LINE * lines.iter().map(Vec::len).max()? as u32 + 28;
-        height += h;
-        if height > MAX_HEIGHT {
-            return None;
-        }
-        layout.push((lines, h));
-    }
-    let mut image = RgbImage::new(width, height);
+pub(super) fn render(page: &Page, number: usize, total: usize) -> Option<Vec<u8>> {
+    let height = page.height + if total > 1 { LINE } else { 0 };
+    let mut image = RgbImage::new(page.width * SCALE, height * SCALE);
     let mut y = 0;
-    for (i, (row, h)) in layout.iter().enumerate() {
+    for (i, row) in std::iter::once(page.header.as_ref())
+        .chain(&page.rows)
+        .enumerate()
+    {
         let bg = match i {
-            0 => [22, 60, 77],
+            0 => [18, 57, 74],
             n if n % 2 == 0 => [237, 245, 246],
             _ => [255, 255, 255],
         };
         let color = if i == 0 {
             [255, 255, 255]
         } else {
-            [22, 45, 59]
+            [13, 36, 50]
         };
-        for py in y..y + h {
-            for px in 0..width {
-                image.put_pixel(px, py, Rgb(bg));
-            }
-        }
+        let h = row.height;
+        fill(&mut image, y, h, bg);
         let mut x = 0;
-        for ((cell, w), align) in row.iter().zip(&widths).zip(&table.align) {
-            let mut baseline = y + (h - cell.len() as u32 * LINE) / 2 + 33;
+        for (cell, col) in row.cells.iter().zip(&page.columns) {
+            let w = col.width;
+            let mut baseline = y + (h - cell.len() as u32 * LINE) / 2 + 29;
             for (letters, used) in cell {
                 let mut pos = x as f32
-                    + match align {
+                    + match col.align {
                         Alignment::Left => PAD as f32,
-                        Alignment::Center => (*w as f32 - used) / 2.,
+                        Alignment::Center => (w as f32 - used) / 2.,
                         Alignment::Right => (w - PAD) as f32 - used,
                     };
                 for letter in letters {
                     letter.draw(&mut image, pos, baseline, color);
-                    if i == 0 {
-                        letter.draw(&mut image, pos + 0.8, baseline, color);
-                    }
+                    let weight = if i == 0 { 1.0 } else { 0.55 };
+                    letter.draw(&mut image, pos + weight, baseline, color);
                     pos += letter.advance;
                 }
                 baseline += LINE;
             }
             x += w;
-            if x < width {
-                for py in y..y + h {
-                    image.put_pixel(
-                        x,
-                        py,
-                        Rgb(if i == 0 {
-                            [55, 94, 109]
-                        } else {
-                            [211, 227, 229]
-                        }),
-                    );
+            if x < page.width {
+                let rule = Rgb(if i == 0 { [55, 94, 109] } else { RULE });
+                for py in y * SCALE..(y + h) * SCALE {
+                    for dx in 0..SCALE {
+                        image.put_pixel(x * SCALE + dx, py, rule);
+                    }
                 }
             }
         }
         y += h;
-        for px in 0..width {
-            image.put_pixel(
-                px,
-                y - 1,
-                Rgb(if i == 0 {
-                    [26, 162, 148]
-                } else {
-                    [211, 227, 229]
-                }),
-            );
+        fill(
+            &mut image,
+            y - 1,
+            1,
+            if i == 0 { [26, 162, 148] } else { RULE },
+        );
+    }
+    if total > 1 {
+        fill(&mut image, y, LINE, [237, 245, 246]);
+        let mut x = PAD as f32;
+        for ch in format!("{number}/{total}").chars() {
+            let letter = Letter::new(ch)?;
+            letter.draw(&mut image, x, y + 29, [33, 76, 86]);
+            x += letter.advance;
         }
     }
     let mut bytes = Vec::new();
-    image::codecs::png::PngEncoder::new(&mut bytes)
+    PngEncoder::new_with_quality(&mut bytes, CompressionType::Level(1), FilterType::NoFilter)
         .write_image(
             image.as_raw(),
-            width,
-            height,
+            image.width(),
+            image.height(),
             image::ExtendedColorType::Rgb8,
         )
         .ok()?;

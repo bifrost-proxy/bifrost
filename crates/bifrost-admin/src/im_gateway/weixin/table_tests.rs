@@ -9,12 +9,13 @@ const WIDE: &str = "Desk | Mon | Tue | Wed | Thu | Fri\n--- | ---: | ---: | ---:
 const MENU: &str =
     "星期 | 午餐 | 晚餐\n:--- | :---: | ---:\n周一 | **米饭** | 汤\\|面\n周二 | | 水果";
 const REPORT: &str = "| 门店 | 营业额（元） | 订单量 | 环比 | 当日推荐 | 备货建议 |\n|:---|---:|---:|---:|:---:|:---|\n| **西湖店** | 12,680 | 386 | +8.6% | 桂花藕粉 | 午间客流稳定，提前备好当季桂花和莲藕。 |\n| 武林店 | 9,520 | 287 | +3.2% | 龙井虾仁 | 鲜虾分批处理，晚市按需补货。 |\n| 滨江店 | 15,430 | 421 | +12.5% | 片儿川 | 工作日外卖订单集中，增加面条和雪菜备货。 |\n| 运河店 | 8,760 | 251 | -1.8% | 葱包桧 | 保持常规库存。 |";
+const LUNCH: &str = "| 午餐示例 | 菜品 | 数量 | 单价 | 小计 | 点餐备注 |\n|:---|:---|---:|---:|---:|:---|\n| 招牌 | 片皮鸭 | 1 | 138 | 138 | 片皮配薄饼 |\n| 海鲜 | 黄花鱼 | 1 | 98 | 98 | 先确认按份还是按重量计价 |\n| 热菜 | 黑豆腐 | 1 | 48 | 48 | 少油 |\n| 蔬菜 | 时蔬 | 1 | 38 | 38 | 清炒 |\n| 主食 | 米饭茶位 | 5 | 8.2 | 41 | 按人数 |\n| 合计 | | | | 363 | 约363元 |";
 
 #[derive(Default)]
 struct Capture {
     messages: Vec<Value>,
     uploads: usize,
-    ciphertext: Vec<u8>,
+    ciphertext: Vec<Vec<u8>>,
 }
 
 async fn table_mock(mode: &'static str) -> (ImProviderConfig, Arc<parking_lot::Mutex<Capture>>) {
@@ -47,7 +48,7 @@ async fn table_mock(mode: &'static str) -> (ImProviderConfig, Arc<parking_lot::M
                                 }
                             }
                             "/cdn" => {
-                                capture.ciphertext = bytes.to_vec();
+                                capture.ciphertext.push(bytes.to_vec());
                                 response = response.header("x-encrypted-param", "local");
                                 json!({})
                             }
@@ -58,6 +59,17 @@ async fn table_mock(mode: &'static str) -> (ImProviderConfig, Arc<parking_lot::M
                                 match mode {
                                     "oversize" if capture.messages.len() == 1 => {
                                         json!({"ret":40003,"errmsg":"message too long"})
+                                    }
+                                    "oversize_page"
+                                        if capture.uploads == 2 && capture.messages.len() <= 4 =>
+                                    {
+                                        json!({"ret":40003,"errmsg":"message too long"})
+                                    }
+                                    "second" if image && capture.uploads == 2 => {
+                                        json!({"ret":429,"errmsg":"rate limited"})
+                                    }
+                                    "reject_second" if image && capture.uploads == 2 => {
+                                        json!({"ret":1,"errmsg":"unsupported"})
                                     }
                                     "reject" if image => json!({"ret":1,"errmsg":"unsupported"}),
                                     "limit" if image => json!({"ret":429,"errmsg":"rate limited"}),
@@ -123,7 +135,7 @@ async fn weixin_table_mixed_native_and_png_retries_are_idempotent() {
     let key = c.messages[1]["item_list"][0]["image_item"]["aeskey"]
         .as_str()
         .unwrap();
-    let png = WeixinProvider::decrypt_aes_128_ecb(&c.ciphertext, key, "table").unwrap();
+    let png = WeixinProvider::decrypt_aes_128_ecb(&c.ciphertext[0], key, "table").unwrap();
     assert!(image::load_from_memory(&png).unwrap().width() > 500);
 }
 
@@ -132,19 +144,21 @@ async fn weixin_table_chinese_png_or_missing_font_fallback() {
     let temp = tempfile::tempdir().unwrap();
     let (cfg, capture) = table_mock("ok").await;
     let wx = ready(&temp, &cfg);
-    wx.send_text(&cfg, &test_target(), REPORT).await.unwrap();
+    wx.send_text(&cfg, &test_target(), LUNCH).await.unwrap();
     let c = capture.lock();
     let sample = std::env::var_os("BIFROST_TEST_TABLE_SAMPLE");
     if kinds(&c) == [1] && sample.is_none() {
-        assert_eq!(c.messages[0]["item_list"][0]["text_item"]["text"], REPORT);
+        assert_eq!(c.messages[0]["item_list"][0]["text_item"]["text"], LUNCH);
         return;
     }
     assert_eq!(kinds(&c), [2]);
     let key = c.messages[0]["item_list"][0]["image_item"]["aeskey"]
         .as_str()
         .unwrap();
-    let png = WeixinProvider::decrypt_aes_128_ecb(&c.ciphertext, key, "table").unwrap();
-    assert!(image::load_from_memory(&png).unwrap().height() > 240);
+    let png = WeixinProvider::decrypt_aes_128_ecb(&c.ciphertext[0], key, "table").unwrap();
+    let decoded = image::load_from_memory(&png).unwrap();
+    assert_eq!(decoded.width(), 26 * 28 * 3);
+    assert_eq!(decoded.height(), (7 * 54 + 38) * 3);
     if let Some(path) = sample {
         std::fs::write(path, png).unwrap();
     }
@@ -238,24 +252,134 @@ async fn weixin_table_long_cells_multiple_tables_and_resource_fallback() {
     let code = format!("```md\n{WIDE}\n```");
     let mixed = format!("{long}\n{code}\n{WIDE}");
     let (body, spans) = WeixinProvider::render_with_tables(&mixed);
-    let plan = table::Plan::prepare("many", &body, spans).await;
+    let plan = table::Plan::prepare("many", &body, spans, 6).await;
     assert_eq!(plan.images.len(), 2);
     assert_eq!(plan.parts.len(), 3);
     assert_eq!(plan.parts[1].1, code.replace('\n', "\n\n"));
     assert_eq!(plan.parts[0].1, long);
+    let (body, spans) = WeixinProvider::render_with_tables(REPORT);
+    let report = table::Plan::prepare("report", &body, spans, 6).await;
+    if std::env::var_os("BIFROST_TEST_TABLE_SAMPLE").is_some() || !report.images.is_empty() {
+        assert_eq!(report.parts[0].1, REPORT);
+        assert_eq!(report.images.len(), 1);
+    }
     let large = "x".repeat(12000);
     for text in [
-        format!("{WIDE}\n{}", "a|b|c|d|e|f\n".repeat(61)),
         format!("{WIDE}\n1|2|3|4|5|6|7"),
+        format!("{WIDE}\n1|2|3|4|5|{}", "x".repeat(1024 * 1024)),
+        format!(
+            "{}\n{}\n{}",
+            "x|".repeat(500),
+            "-|".repeat(500),
+            "x|y\n".repeat(500)
+        ),
         format!("{WIDE}\n1|2|3|4|5|{large}"),
         format!("{WIDE}\n1|2|3|4|5|\u{10ffff}"),
         format!("{WIDE}\n\n").repeat(4),
         format!("{WIDE}\n\n").repeat(500),
     ] {
         let (body, spans) = WeixinProvider::render_with_tables(&text);
-        assert!(table::Plan::prepare("fallback", &body, spans)
+        assert!(table::Plan::prepare("fallback", &body, spans, 6)
             .await
             .images
             .is_empty());
+    }
+}
+
+#[tokio::test]
+async fn weixin_table_column_groups_only_replay_unconfirmed_cells() {
+    let columns = (1..=11).map(|n| format!("Col{n:02}")).collect::<Vec<_>>();
+    let values = (1..=11).map(|n| format!("**v{n:02}**")).collect::<Vec<_>>();
+    let text = format!(
+        "Before\nKey|{}\n---|{}\nK\\|1|{}\nAfter",
+        columns.join("|"),
+        "---|".repeat(11),
+        values.join("|")
+    );
+    let (rendered, spans) = WeixinProvider::render_with_tables(&text);
+    let plan = table::Plan::prepare("wide", &rendered, spans, 6).await;
+    assert_eq!(plan.images.len(), 2);
+    let first = &plan.parts[1].1;
+    let second = &plan.parts[2].1;
+    for part in [first, second] {
+        assert!(part.starts_with("|Key|"));
+        assert!(part.contains("\n|K\\|1|"));
+    }
+    for (header, value) in columns.iter().zip(&values) {
+        assert_ne!(first.contains(value), second.contains(value));
+        assert_eq!(first.contains(header), first.contains(value));
+        assert_eq!(second.contains(header), second.contains(value));
+    }
+    for mode in ["second", "reject_second", "oversize_page", "budget"] {
+        let temp = tempfile::tempdir().unwrap();
+        let (cfg, capture) = table_mock(mode).await;
+        let wx = ready(&temp, &cfg);
+        let target = test_target();
+        if mode == "budget" {
+            wx.window(&cfg, &target.receive_id, true, |window| {
+                window.used = 1;
+                Ok(())
+            })
+            .unwrap();
+        }
+        let result = wx
+            .text_intent(&cfg, &target, &text, Some("wide"), Intent::Proactive)
+            .await;
+        if matches!(mode, "second" | "oversize_page") {
+            assert!(matches!(
+                result,
+                Err(bifrost_core::BifrostError::DeliveryDeferred(_))
+            ));
+            let expected = if mode == "second" {
+                vec![1, 2, 2]
+            } else {
+                vec![1, 2, 2, 1]
+            };
+            assert_eq!(kinds(&capture.lock()), expected);
+            let mut inbound = json!({"message_type":1, "message_id":"next", "from_user_id":target.receive_id,
+                "context_token":"next","text":"resume"});
+            WeixinProvider::new_with_data_dir(temp.path())
+                .accept_inbound(&cfg, &mut inbound)
+                .await
+                .unwrap();
+        } else {
+            result.unwrap();
+        }
+        wx.text_intent(&cfg, &target, &text, Some("wide"), Intent::Proactive)
+            .await
+            .unwrap();
+        let c = capture.lock();
+        if mode == "budget" {
+            assert_eq!(kinds(&c), [1]);
+            assert_eq!(c.messages[0]["item_list"][0]["text_item"]["text"], rendered);
+            assert_eq!(c.uploads, 0);
+            continue;
+        }
+        if mode == "oversize_page" {
+            assert_eq!(kinds(&c), [1, 2, 2, 1, 1, 1]);
+            assert_eq!(c.messages[3]["client_id"], c.messages[4]["client_id"]);
+            assert_eq!(c.messages[4]["item_list"][0]["text_item"]["text"], *second);
+            assert_eq!(c.messages[5]["item_list"][0]["text_item"]["text"], "After");
+            continue;
+        }
+        assert_eq!(kinds(&c), [1, 2, 2, 1, 1]);
+        assert_eq!(c.messages[3]["item_list"][0]["text_item"]["text"], *second);
+        assert_eq!(c.messages[4]["item_list"][0]["text_item"]["text"], "After");
+        assert_eq!(
+            c.messages[2]["client_id"] == c.messages[3]["client_id"],
+            mode == "second"
+        );
+        for (i, ciphertext) in c.ciphertext.iter().enumerate() {
+            let msg = &c.messages[i + 1];
+            let key = msg["item_list"][0]["image_item"]["aeskey"]
+                .as_str()
+                .unwrap();
+            let png = WeixinProvider::decrypt_aes_128_ecb(ciphertext, key, "page").unwrap();
+            assert_eq!(
+                png.as_slice(),
+                plan.images[msg["client_id"].as_str().unwrap()]
+            );
+            assert!(png.len() <= MAX_OUTBOUND_IMAGE_BYTES);
+        }
     }
 }

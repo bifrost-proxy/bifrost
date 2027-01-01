@@ -267,3 +267,13 @@
 4. 新版本发布并重启后，在微信手机端检查宽表图片的实际显示及点开大图的可读性。
 
 **验收状态**：实机部分待新版本发布和服务重启后执行。
+
+### TC-WNAE-15：高清午餐菜单与超宽、超长表格分页
+
+使用临时目录、当前 debug CLI 和回环模拟 iLink/CDN。全程不接入真实微信，不操作已有服务。
+
+1. 在有中文字体的环境运行 `BIFROST_TEST_TABLE_SAMPLE="$PWD/target/lunch.png" cargo test --locked -p bifrost-admin --lib weixin_table`。打开解密后的 PNG，与旧图等宽查看。六列午餐示例应为单张 2184 × 1248 PNG，字形按 84 px 绘制。检查片皮鸭、黄花鱼、黑豆腐、时蔬、米饭茶位和合计 363，备注“先确认按份还是按重量计价”完整分两行，数字靠右。三列短菜单保持原文。
+2. 检查同组测试中的 12 列列组、65 行导出和异常输入。各列组保留首列和表头，转义竖线与强调可从每页文字恢复，数据列逐一覆盖。纵向数据行按序拼回应等于原文。巨格、稀疏网格、缺字和预算不足时保留文字。第二张被拒或限流后，仅补未确认页及后文，重复请求不多发。
+3. 运行 `SKIP_FRONTEND_BUILD=1 cargo build --locked --bin bifrost`，指定空闲端口运行 `SKIP_BUILD=true BIFROST_BIN="$PWD/target/debug/bifrost" BIFROST_PORT=18937 bash e2e-tests/tests/test_weixin_provider_e2e.sh`。检查大于 32 KiB 的 62 行表按前文、两张图片、后文顺序发送，模拟 CDN 解密的两张图包含两行表头、62 个数据行和两个页码，单图至多 10 MiB、16777216 像素。确认预算只剩一次时完整回退，最终回复预留不变。
+
+手机端缩略图压缩与点开原图的效果需另行实机确认。
