@@ -100,6 +100,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn helper_publication_never_clobbers_a_dangling_link() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let source = home.join("Bifrost.app/Contents/Resources/resources/bin/bifrost");
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::write(&source, "original").unwrap();
+        let command = helper(home);
+        let destination = home.join("outside");
+        fs::create_dir_all(command.parent().unwrap()).unwrap();
+        // The existence probe sees no file, but atomic publication must still
+        // reject the occupied directory entry, just like a concurrent writer.
+        std::os::unix::fs::symlink(&destination, &command).unwrap();
+        assert!(prepare_helper(&source, home, &command).is_err());
+        assert_eq!(fs::read_link(&command).unwrap(), destination);
+        assert!(!destination.exists());
+        assert_eq!(fs::read_dir(command.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[test]
     fn registration_uses_identical_standalone_or_private_versioned_copy() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path();

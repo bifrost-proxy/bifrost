@@ -61,6 +61,21 @@ const DESKTOP_UPGRADE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 const DESKTOP_UPGRADE_INTERNAL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl DesktopCompanionMode {
+    pub(super) fn child_receipt(
+        self,
+        verify: impl FnOnce() -> Result<(), BifrostError>,
+    ) -> Result<colored::ColoredString, BifrostError> {
+        match self {
+            Self::DesktopHandoff => Ok(
+                "Desktop update accepted; waiting for restart and service readiness.".bright_cyan(),
+            ),
+            Self::CallerManaged => {
+                verify()?;
+                Ok("✓ Bifrost desktop app updated successfully.".bright_green())
+            }
+        }
+    }
+
     fn progress_source(self) -> &'static str {
         match self {
             Self::CallerManaged => "cli-upgrade",
@@ -991,23 +1006,15 @@ pub(super) fn update_desktop_app_with_runtime_and_package(
             {
                 mark_desktop_handoff_scheduled();
             }
-            if mode == DesktopCompanionMode::DesktopHandoff {
-                println!(
-                    "{}",
-                    "Desktop update accepted; waiting for restart and service readiness."
-                        .bright_cyan()
-                );
-            } else {
+            // Keep readiness failures in the same recovery path as child errors.
+            mode.child_receipt(|| {
                 #[cfg(target_os = "macos")]
                 if desktop_was_shut_down {
                     verify_desktop_relaunch(&app_path, previous_runtime.as_ref(), target_version)?;
                 }
-                println!(
-                    "{}",
-                    "✓ Bifrost desktop app updated successfully.".bright_green()
-                );
-            }
-            Ok(())
+                Ok(())
+            })
+            .map(|receipt| println!("{receipt}"))
         }
         Ok(output) => {
             let reason = summarize_command_output(&output);

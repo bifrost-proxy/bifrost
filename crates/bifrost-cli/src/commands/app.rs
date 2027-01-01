@@ -1428,18 +1428,7 @@ fn copy_dir_replace(
     }
     #[cfg(not(target_os = "macos"))]
     {
-        if target.exists() {
-            fs::rename(target, &backup)?;
-        }
-        if let Err(error) = fs::rename(&staging, target) {
-            if backup.exists() {
-                let _ = fs::rename(&backup, target);
-            }
-            let _ = fs::remove_dir_all(&staging);
-            return Err(BifrostError::Io(error));
-        }
-        let _ = fs::remove_dir_all(&backup);
-        Ok(())
+        publish_with_backup(&staging, target, &backup)
     }
 }
 

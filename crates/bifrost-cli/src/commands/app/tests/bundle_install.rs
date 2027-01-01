@@ -60,3 +60,22 @@ fn app_bundle_install_atomically_replaces_verified_target_and_cleans_backup() {
     .expect_err("empty target has no parent directory");
     assert!(no_parent.to_string().contains("target has no parent"));
 }
+
+#[test]
+fn portable_publish_restores_previous_bundle_if_staging_disappears() {
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join(MACOS_APP_BUNDLE);
+    let staging = root.path().join(".staging");
+    let backup = root.path().join(".backup");
+    fs::create_dir(&target).unwrap();
+    fs::write(target.join("payload"), "old").unwrap();
+    let error = publish_with_backup(&staging, &target, &backup).unwrap_err();
+    assert!(matches!(error, BifrostError::Io(err) if err.kind() == std::io::ErrorKind::NotFound));
+    assert_eq!(fs::read(target.join("payload")).unwrap(), b"old");
+    assert!(!backup.exists());
+    fs::create_dir(&staging).unwrap();
+    fs::write(staging.join("payload"), "new").unwrap();
+    publish_with_backup(&staging, &target, &backup).unwrap();
+    assert_eq!(fs::read(target.join("payload")).unwrap(), b"new");
+    assert!(!staging.exists() && !backup.exists());
+}

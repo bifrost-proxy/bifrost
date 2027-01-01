@@ -919,3 +919,30 @@ pub(super) fn install_desktop_package(
         ))),
     }
 }
+
+/// Portable replacement for platforms without the macOS directory swap.
+/// Restore the displaced bundle if the second rename fails.
+#[cfg(any(test, not(target_os = "macos")))]
+pub(super) fn publish_with_backup(
+    staging: &Path,
+    target: &Path,
+    backup: &Path,
+) -> Result<(), BifrostError> {
+    if target.exists() {
+        fs::rename(target, backup)?;
+    }
+    if let Err(error) = fs::rename(staging, target) {
+        if backup.exists() {
+            fs::rename(backup, target).map_err(|rollback| {
+                BifrostError::Config(format!(
+                    "{error}; unable to restore previous desktop from {}: {rollback}",
+                    backup.display()
+                ))
+            })?;
+        }
+        let _ = fs::remove_dir_all(staging);
+        return Err(BifrostError::Io(error));
+    }
+    let _ = fs::remove_dir_all(backup);
+    Ok(())
+}
