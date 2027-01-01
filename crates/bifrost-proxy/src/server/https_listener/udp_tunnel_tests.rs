@@ -339,7 +339,7 @@ async fn quic_tcp_udp_and_authentication() {
                 ("wrong", Bbr),
             ] {
                 let old = cm.vpn_quic().await;
-                let mut next = old;
+                let mut next = old.clone();
                 if i == 0 {
                     next.hysteria2.congestion_control = algorithm;
                 } else {
@@ -628,11 +628,14 @@ async fn quic_upstream_hysteria2_and_tuic_tcp_udp_and_negative_cases() {
         let _upstream_guard = quic_client::UPSTREAM_CONFIG_TEST_LOCK.lock().await;
         let cm = Arc::new(bifrost_storage::ConfigManager::new(dir.path().into()).unwrap());
         let old_quic = cm.vpn_quic().await;
-        let mut custom_quic = old_quic;
+        let mut custom_quic = old_quic.clone();
         custom_quic.upstream_hysteria2.max_udp_payload_size = 1340;
         custom_quic.upstream_hysteria2.udp_socket_buffer_bytes = 2 * 1024 * 1024;
         custom_quic.upstream_hysteria2.packet_threshold = 20;
-        assert!(cm.replace_vpn_quic(old_quic, custom_quic).await.unwrap());
+        assert!(cm
+            .replace_vpn_quic(old_quic, custom_quic.clone())
+            .await
+            .unwrap());
         let mut admin = bifrost_admin::AdminState::new(0);
         admin.config_manager = Some(cm.clone());
         let state = Arc::new(admin);

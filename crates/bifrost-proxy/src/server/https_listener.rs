@@ -209,12 +209,17 @@ impl QuicListener {
             .with_no_client_auth()
             .with_cert_resolver(identity.clone());
         tls.alpn_protocols = vec![b"h3".to_vec()];
-        tls.send_tls13_tickets = 0;
+        if tuning.zero_rtt_handshake {
+            tls.send_tls13_tickets = 2;
+            tls.max_early_data_size = u32::MAX;
+        } else {
+            tls.send_tls13_tickets = 0;
+        }
         let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
             .map_err(|e| BifrostError::Config(e.to_string()))?;
         let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(crypto));
-        cfg.transport_config(auth.transport(tuning));
-        let endpoint = quic::socket::bind_server_endpoint(cfg.clone(), addr, tuning)?;
+        cfg.transport_config(auth.transport(&tuning));
+        let endpoint = quic::socket::bind_server_endpoint(cfg.clone(), addr, &tuning)?;
         Ok(Self {
             identity,
             endpoint,

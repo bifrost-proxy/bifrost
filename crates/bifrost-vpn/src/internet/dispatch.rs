@@ -506,6 +506,25 @@ impl Exit {
         host: &str,
         prefix: &mut &[u8],
     ) -> io::Result<bifrost_proxy::vpn_egress::Connection> {
+        self.open_tcp_mode(path, dst, host, prefix, false).await
+    }
+    pub(super) async fn open_tcp_fast_open(
+        &self,
+        path: &paths::Route,
+        dst: SocketAddr,
+        host: &str,
+        prefix: &mut &[u8],
+    ) -> io::Result<bifrost_proxy::vpn_egress::Connection> {
+        self.open_tcp_mode(path, dst, host, prefix, true).await
+    }
+    async fn open_tcp_mode(
+        &self,
+        path: &paths::Route,
+        dst: SocketAddr,
+        host: &str,
+        prefix: &mut &[u8],
+        fast_open: bool,
+    ) -> io::Result<bifrost_proxy::vpn_egress::Connection> {
         let start = Instant::now();
         if path.path.is_empty() {
             if synthetic(dst.ip()) {
@@ -536,7 +555,12 @@ impl Exit {
                     return Err(err);
                 }
             };
-            match client.tcp_with_prefix(host, dst.port(), prefix).await {
+            let result = if fast_open {
+                client.tcp_fast_open(host, dst.port(), prefix).await
+            } else {
+                client.tcp_with_prefix(host, dst.port(), prefix).await
+            };
+            match result {
                 Ok(conn) => {
                     let elapsed = start.elapsed();
                     self.plan

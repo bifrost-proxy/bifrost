@@ -431,7 +431,7 @@ impl Policy {
 
 pub(in crate::proxy::encrypted::tunnels) fn monitor(
     c: &Connection,
-    tuning: QuicTuning,
+    tuning: &QuicTuning,
     identity: impl Hash,
     metrics: Option<QuicConnectionHandle>,
 ) -> JoinSet<()> {
@@ -441,8 +441,8 @@ pub(in crate::proxy::encrypted::tunnels) fn monitor(
     }
     let id = HASH.hash_one(identity);
     let c = c.clone();
+    let max = u64::from(tuning.send_window_bytes);
     tasks.spawn(async move {
-        let max = u64::from(tuning.send_window_bytes);
         let mut peer = c.remote_address();
         let key = HASH.hash_one((id, peer.ip()));
         let mut policy = Policy::new(max, HISTORY.lock().lookup(key, Instant::now()));

@@ -593,7 +593,17 @@ pub(crate) fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
         Some(Commands::Group { action }) => handle_group_command(action),
         Some(Commands::Port { action }) => handle_port_command(action),
         Some(Commands::Vpn { action, system }) => {
-            bifrost_vpn::run_scoped(action, data_dir(), system)
+            let dir = data_dir();
+            let _vpn_cm = dir
+                .join("config.toml")
+                .exists()
+                .then(|| bifrost_storage::ConfigManager::new(dir.clone()).ok())
+                .flatten()
+                .map(std::sync::Arc::new);
+            if let Some(cm) = &_vpn_cm {
+                bifrost_proxy::vpn_egress::register_config_manager(cm);
+            }
+            bifrost_vpn::run_scoped(action, dir, system)
                 .map_err(|err| BifrostError::Config(format!("Private VPN: {err}")))
         }
         Some(Commands::Device { action }) => {

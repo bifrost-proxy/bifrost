@@ -56,6 +56,41 @@ impl HysteriaOptions {
     pub fn hopping(&self) -> bool {
         self.ports.len() > 1
     }
+    pub(crate) fn has_obfs(&self) -> bool {
+        self.key.is_some()
+    }
+    pub(crate) fn hop_interval_secs(&self) -> u32 {
+        self.interval.as_secs().clamp(5, 3600) as u32
+    }
+    pub(crate) fn port_hopping_spec(&self) -> Option<String> {
+        if self.ports.len() <= 1 {
+            return None;
+        }
+        let mut ranges = Vec::new();
+        let mut start = self.ports[0];
+        let mut prev = start;
+        for &p in &self.ports[1..] {
+            if p == prev.saturating_add(1) {
+                prev = p;
+            } else {
+                ranges.push((start, prev));
+                start = p;
+                prev = p;
+            }
+        }
+        ranges.push((start, prev));
+        let formatted: Vec<String> = ranges
+            .into_iter()
+            .map(|(a, b)| {
+                if a == b {
+                    a.to_string()
+                } else {
+                    format!("{a}-{b}")
+                }
+            })
+            .collect();
+        Some(formatted.join(","))
+    }
     pub(crate) fn fingerprint(&self) -> [u8; 32] {
         self.fingerprint
     }
@@ -270,5 +305,26 @@ mod tests {
             };
             timeout(Duration::from_secs(5), exercise).await.unwrap();
         }
+    }
+
+    #[test]
+    fn hysteria_options_formats_port_hopping_spec_and_interval() {
+        let single = HysteriaOptions::new(None, vec![8445], Duration::from_secs(10)).unwrap();
+        assert!(!single.has_obfs());
+        assert_eq!(single.port_hopping_spec(), None);
+        assert_eq!(single.hop_interval_secs(), 10);
+
+        let multi = HysteriaOptions::new(
+            Some("k".into()),
+            vec![8443, 20000, 20001, 20002, 30000],
+            Duration::from_secs(45),
+        )
+        .unwrap();
+        assert!(multi.has_obfs());
+        assert_eq!(
+            multi.port_hopping_spec().as_deref(),
+            Some("8443,20000-20002,30000")
+        );
+        assert_eq!(multi.hop_interval_secs(), 45);
     }
 }
