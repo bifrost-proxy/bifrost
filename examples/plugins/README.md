@@ -9,7 +9,7 @@
 ```sh
 export BIFROST_PLUGIN_PORT=18867
 plugin() { ./target/debug/bifrost -p "$BIFROST_PLUGIN_PORT" plugin "$@"; }
-# 仅首次初始化。用密码管理器保管输出的 token，切勿保存进插件目录或发给模型。
+# 仅首次初始化。分别保管输出的 token 和一次性恢复码，切勿保存进插件目录或发给模型。
 plugin init
 # Bash 下隐藏输入。已有凭据时直接从这里开始。
 read -rs BIFROST_PLUGIN_TOKEN
@@ -65,6 +65,6 @@ MCP 只开放 list、describe、run。未配置插件凭据时不注册。使用
 
 ## 升级、恢复与边界
 
-更改版本后再次 install。定义替换与撤销旧授权在同一 SQLite 事务中完成。版本未增加、宿主不兼容、导出缺失、视图脚本语法错误、视图引用失效、数据版本或字段变化都会拒绝升级并保留旧版。停用使用 `plugin disable studio`，恢复使用 `plugin enable studio`。卸载使用 `plugin uninstall studio`，保留数据与历史，再装相同或更高兼容版本后重新挂载。对已经通过校验但业务行为错误的版本，应用修复后的更高版本。尚无在线数据迁移、自动业务回滚、远程市场、凭据找回或清除数据命令。
+兼容升级保留合法授权和实例数据。未签名包更改内容时，先审查来源，再提供当前包摘要。扩权需重新确认并撤销原授权。升级、恢复及卸载前自动备份。执行 `plugin history studio` 查看版本和快照，`plugin backup studio` 手动备份。使用 `plugin disable studio` 停用，`plugin enable studio` 恢复。卸载使用 `plugin uninstall studio`，保留数据与历史，重装后重新授权。详见[签名分发、迁移、版本回滚与凭据恢复](lifecycle/README.md)。
 
 仅安装已审查的本地包。iframe 使用不透明源、受限 CSP 和独立消息端口。隔离限制对管理台的访问，无法保证恶意页面不会滥用它被授予的显示数据、动作或浏览器资源。不要把含敏感数据的插件交给不受信任的视图。具有同用户任意文件或进程权限的程序需要另行使用操作系统级隔离。业务数据、回执和审计存储在数据目录的 plugins.sqlite3。备份时应包括 WAL，或在停服后复制。审计和回执未自动清理，需监控磁盘使用。

@@ -93,7 +93,7 @@ http://127.0.0.1:9900/_bifrost/
 
 ## 本地插件中心
 
-从工具箱或 AI 中心打开插件中心。使用 `bifrost plugin init` 初始化本地管理凭据，再用 `bifrost plugin install <目录>` 安装插件。一个 QuickJS 动作可由声明式页面、隔离的 React 视图、CLI 和已授权的 Agent 调用。见[可复制的调色室示例与开发指南](examples/plugins/README.md)。
+从工具箱或 AI 中心打开插件中心。使用 `bifrost plugin init` 初始化本地管理凭据，再用 `bifrost plugin install <目录>` 安装插件。一个 QuickJS 动作可由声明式页面、隔离的 React 视图、CLI 和已授权的 Agent 调用。见[可复制的调色室示例与开发指南](examples/plugins/README.md)和[签名分发、版本回滚与凭据恢复](examples/plugins/lifecycle/README.md)。
 
 ## 和AI集成
 

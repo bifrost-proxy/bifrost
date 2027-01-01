@@ -97,6 +97,7 @@
 | [network-export.md](./network-export.md) | Network 导出与 Body 保真 | 5 | 默认端口与自定义端口 Network `.bifrost` 导出携带对应端口生效规则快照，保持空选择和旧文件兼容；标准 HTTP 压缩编码及多层编码在请求/响应侧展示明文，未知编码保留给自定义 decoder |
 | [webui-rules.md](./webui-rules.md) | Web UI Rules 页面 | 53 | 规则列表、创建/编辑/删除、排序方式 UI 配置持久化、语法高亮、自动补全、Desktop 启动早期 syntax 请求失败后的补全恢复与 Tauri CORS 回归、树形视图、目录展开收起状态记忆（刷新/切页/搜索/深链/亮暗主题）、`@规则名称` 与 `@组名称/规则名称` 引用解析、候选检索、模糊补全、编辑器原位展开、缺失引用标红和 hover 错误提示、保存时后端语法错误反馈且不落盘、`commented-*` 规则名与注释内 `@` 边界、全局 Dynamic Island、空 active summary 不显示遮挡控件的 `0 active` 胶囊、Merged Rules 一键复制与生效/覆盖智能高亮、Group active summary 与代理运行时本地 fallback、远端失败和快速本地变更稳定性、Group name 深链不返回 502、退出/重新登录后 Group ID 跳转保持、导入导出、桌面端编辑器快捷键回归、Undo 后保存清理黄点、编辑器恢复已保存语义后的末行光标稳定性与 Save 禁用回归、快速键盘/鼠标选择与延迟 URL 渲染竞态回归 |
 | [plugin-center.md](./plugin-center.md) | 插件中心 | 3 | QuickJS、CLI 与 MCP、双视图、跨实例隔离、撤权及重装 |
+| [plugin-lifecycle.md](./plugin-lifecycle.md) | 插件生命周期 | 3 | 离线分发、双主题升级回滚、凭据轮换与恢复 |
 | [webui-scripts.md](./webui-scripts.md) | Web UI Scripts 页面 | 26 | 脚本创建（Req/Res/Dec/Parser）、顶部 + 创建菜单、... 更多操作菜单、真实 Import 文件选择器、编辑、保存、测试运行、日志查看、名称校验、树形目录、Parser/Decode 运行时上下文字段补全、亮暗主题下类型切换与声明重复加载诊断回归、桌面端编辑器快捷键回归、Undo 后保存清理黄点 |
 | [webui-values.md](./webui-values.md) | Web UI Values 页面 | 21 | Value 列表、创建/编辑/删除、编辑器、规则引用、导入导出、桌面端编辑器快捷键回归、Undo 后保存清理黄点、创建响应与 push 交错去重排序 |
 | [webui-replay.md](./webui-replay.md) | Web UI Replay 页面 | 24 | HTTP 请求重放、集合管理、SSE/WebSocket 重放、Replay WebSocket 规则头回归、curl 导入、多种 Body 类型、localhost 转发与 passthrough 优先级回归 |
