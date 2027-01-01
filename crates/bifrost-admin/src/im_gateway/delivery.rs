@@ -352,6 +352,7 @@ impl Window {
 
     pub fn duplicates_proactive(&self, job: &Pending) -> bool {
         matches!(job.intent, Intent::Final | Intent::WorkerResult)
+            && !job.ids.iter().any(|id| id.starts_with("mailbox-"))
             && self.proactive.contains(&job.fingerprint)
     }
 

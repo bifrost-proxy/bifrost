@@ -228,6 +228,14 @@ pub(crate) fn handle_agent_report(host: &str, port: u16, args: AgentReportArgs) 
     }
 
     let url = manager_url(host, port, "/mailbox/send");
+    if super::agent_report_relay::forward(&body)? {
+        if args.raw_json {
+            print_json(&json!({"forwarded":true,"receipt":"remote_stream"}));
+        } else {
+            println!("Forwarded to parent stream. Mailbox receipt pending.");
+        }
+        return Ok(());
+    }
     let value = http_post_json(&url, &body, "report worker progress to parent manager")?;
     if args.raw_json {
         print_json(&value);

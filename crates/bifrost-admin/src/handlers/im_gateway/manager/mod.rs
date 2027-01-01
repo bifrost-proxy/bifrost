@@ -2119,6 +2119,7 @@ async fn execute_remote_worker_task(
             task.model.as_deref(),
             task.reasoning_effort.as_deref(),
             &turn_message,
+            (&task.task_id, &task.parent_session_key, &task.provider_id),
         );
         let _ = service.manager_store.append_task_event(
             &task.task_id,
@@ -2134,12 +2135,6 @@ async fn execute_remote_worker_task(
         let mut cmd = TokioCommand::new(&bin);
         cmd.args(&args)
             .env("BIFROST_DATA_DIR", &service.data_dir)
-            .env(crate::im_gateway::MANAGER_TASK_ID_ENV, &task.task_id)
-            .env(
-                crate::im_gateway::MANAGER_PARENT_SESSION_ENV,
-                &task.parent_session_key,
-            )
-            .env(crate::im_gateway::MANAGER_PROVIDER_ENV, &task.provider_id)
             .kill_on_drop(true)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
@@ -2178,6 +2173,20 @@ async fn execute_remote_worker_task(
                     }, if !stdout_done => {
                         match line {
                             Ok(Some(text)) => {
+                                let text = if let Some(frame) = text.strip_prefix("BIFROST_REPORT_V1 ") {
+                                    if !mailbox::remote_report(&service,&task,frame).await {
+                                        warn!(task_id=%task.task_id,"rejected remote worker mailbox report");
+                                    }
+                                    continue;
+                                } else if let Ok(event) = serde_json::from_str::<serde_json::Value>(&text) {
+                                    // Only the final response belongs in the task summary. Never
+                                    // interpret tool output or assistant content as control frames.
+                                    match event["eventType"].as_str() {
+                                        Some("run_finished") => event["response"].as_str().unwrap_or_default().to_owned(),
+                                        Some(_) => continue,
+                                        None => text,
+                                    }
+                                } else { text };
                                 let _ = service.manager_store.append_task_event(
                                     &task.task_id,
                                     "remote_stdout",
@@ -4061,19 +4070,15 @@ pub(super) fn render_manager_runtime_context_for_source(
                 facts.push(peer_block);
             }
         }
-        if let Ok(unread_mails) = manager_store.list_mailbox_messages(
+        if let Some(block) = mailbox::unread_context(
+            service_data_dir,
+            manager_store,
+            provider,
             session_key,
-            Some(crate::im_gateway::MailboxStatus::Unread),
-            crate::im_gateway::MAX_UNREAD_MAILBOX_CONTEXT_ITEMS,
-            now_ms(),
+            im_route.map(|(_, id)| id),
+            &cli_prefix,
         ) {
-            if let Some(mailbox_block) = crate::im_gateway::render_unread_mailbox_summary_block(
-                &unread_mails,
-                &cli_prefix,
-                session_key,
-            ) {
-                facts.push(mailbox_block);
-            }
+            facts.push(block);
         }
         return Some(facts.join("\n"));
     }
@@ -4238,19 +4243,15 @@ pub(super) fn render_manager_runtime_context_for_source(
         }
     }
 
-    if let Ok(unread_mails) = manager_store.list_mailbox_messages(
+    if let Some(block) = mailbox::unread_context(
+        service_data_dir,
+        manager_store,
+        provider,
         session_key,
-        Some(crate::im_gateway::MailboxStatus::Unread),
-        crate::im_gateway::MAX_UNREAD_MAILBOX_CONTEXT_ITEMS,
-        now_ms(),
+        im_route.map(|(_, id)| id),
+        &cli_prefix,
     ) {
-        if let Some(mailbox_block) = crate::im_gateway::render_unread_mailbox_summary_block(
-            &unread_mails,
-            &cli_prefix,
-            session_key,
-        ) {
-            lines.push(mailbox_block);
-        }
+        lines.push(block);
     }
 
     Some(lines.join("\n"))

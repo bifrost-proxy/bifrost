@@ -1097,6 +1097,58 @@ impl FeishuMarkdownDelivery {
 }
 
 impl FeishuProvider {
+    /// Mailbox retries keep the same UUID and destination. A failed thread
+    /// reply must never fall through to a direct group send, including files.
+    pub(crate) async fn send_mailbox_markdown(
+        &self,
+        config: &ImProviderConfig,
+        target: &ImTarget,
+        text: &str,
+        root: Option<&str>,
+        file_name: &str,
+        uuid: &str,
+    ) -> Result<FeishuMarkdownDelivery> {
+        if !feishu_post_markdown_exceeds_limit(text) {
+            let result = match root {
+                Some(id) => {
+                    self.reply_post_markdown(config, id, text, true, Some(uuid))
+                        .await
+                }
+                None => {
+                    self.send_post_markdown(config, target, text, Some(uuid))
+                        .await
+                }
+            };
+            match result {
+                Ok(sent) => return Ok(FeishuMarkdownDelivery::Inline(sent)),
+                Err(err) if is_feishu_message_oversize_error(&err) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        let file_key = self
+            .upload_file(
+                config,
+                file_name,
+                text.as_bytes().to_vec(),
+                Some("text/markdown; charset=utf-8"),
+            )
+            .await?;
+        let file_result = match root {
+            Some(id) => {
+                self.reply_file(config, id, &file_key, true, Some(uuid))
+                    .await?
+            }
+            None => {
+                self.send_file(config, target, &file_key, Some(uuid))
+                    .await?
+            }
+        };
+        Ok(FeishuMarkdownDelivery::MarkdownFile {
+            file_result,
+            notice_result: None,
+        })
+    }
+
     async fn send_post_markdown_with_routing(
         &self,
         config: &ImProviderConfig,

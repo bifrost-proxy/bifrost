@@ -65,7 +65,7 @@ pub(crate) async fn spawn_im_gateway_server(
     (addr, task)
 }
 
-async fn spawn_fake_feishu_server() -> (
+pub(super) async fn spawn_fake_feishu_server() -> (
     String,
     Arc<parking_lot::Mutex<Vec<(String, Value)>>>,
     tokio::task::JoinHandle<()>,
@@ -102,6 +102,10 @@ async fn spawn_fake_feishu_server() -> (
 
                         let body = if path.ends_with("/auth/v3/tenant_access_token/internal") {
                             json!({"code": 0, "tenant_access_token": "tok_test", "expire": 7200})
+                        } else if path.ends_with("/im/v1/files") {
+                            json!({"code":0,"data":{"file_key":"fake-upload"}})
+                        } else if path.ends_with("/messages/om_rejected/reply") {
+                            json!({"code":230001,"msg":"synthetic thread error"})
                         } else if path.ends_with("/bot/v3/info") {
                             json!({"code": 0, "bot": {"open_id": "ou_bot_self", "app_name": "BifrostBot"}})
                         } else if path.ends_with("/cardkit/v1/cards") {
@@ -6675,4 +6679,165 @@ async fn manager_list_tasks_views_filters_and_pagination() {
     }
 
     srv.abort();
+}
+
+/// Run against the freshly built CLI. Only the paired-device transport is
+/// replaced. The remote gateway and origin have distinct stores.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires BIFROST_MAILBOX_TEST_CLI pointing to a freshly built CLI"]
+async fn mailbox_remote_exec_cli_round_trip() {
+    let bin = std::fs::canonicalize(std::env::var("BIFROST_MAILBOX_TEST_CLI").unwrap()).unwrap();
+    mailbox_remote_round_trip(&bin).await;
+}
+
+/// Exercise both gateways and the controller protocol even on lib-only CI builds.
+#[cfg(unix)]
+#[tokio::test]
+async fn mailbox_remote_exec_protocol_round_trip() {
+    mailbox_remote_round_trip(std::path::Path::new("")).await;
+}
+
+#[cfg(unix)]
+async fn mailbox_remote_round_trip(bin: &std::path::Path) {
+    let _guard = env_lock().lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let remote = tempfile::tempdir().unwrap();
+    let origin = Arc::new(ImGatewayService::new(dir.path()));
+    let guest = Arc::new(ImGatewayService::new(remote.path()));
+    add_feishu_provider(
+        &origin,
+        "fs-remote",
+        "http://127.0.0.1:9/open-apis",
+        None,
+        None,
+    );
+    configure_mock_runner(&origin, "raise RuntimeError('must run remotely')");
+    configure_mock_runner(
+        &guest,
+        &format!(
+            r#"
+import json, os, subprocess, sys
+sys.stdin.buffer.read()
+cli={bin:?}
+assert 'BIFROST_WORKER_RELAY' in os.environ
+assert os.environ['BIFROST_MANAGER_PROVIDER']=='fs-remote'
+assert os.environ['BIFROST_PARENT_SESSION']=='fs-remote:ou_owner'
+assert os.environ['BIFROST_MANAGER_TASK_ID'].startswith('wt_')
+if cli:
+    cmd=[cli,'agent','report','fixture remote progress','--silent','--json']
+    bad=subprocess.run(cmd+['--task','wt_wrong'],capture_output=True)
+    assert bad.returncode!=0
+    ok=subprocess.run(cmd,capture_output=True,text=True,check=True)
+    assert json.loads(ok.stdout)['forwarded']
+print(json.dumps({{'type':'assistant_final','content':'guest complete'}}))
+"#
+        ),
+    );
+    let (addr, server) = spawn_im_gateway_server(guest.clone()).await;
+    let (invalid, _) = http_json(
+        addr,
+        "POST",
+        "/api/im-gateway/chat/stream",
+        Some(
+            json!({"message":"invalid","sessionKey":"mgr-worker:fs:wrong",
+        "params":{"remoteMailbox":{"provider":"fs","parent":"fs:owner","task":"wt_fixture",
+        "relay":"12123:12345678-aaaa-bbbb-cccc-000000000000"}}}),
+        ),
+    )
+    .await;
+    assert_eq!(invalid, 400);
+    let (parent, worker) = spawn_im_gateway_server(origin.clone()).await;
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import os,sys
+args=sys.argv[1:]
+assert args[:4]==['remote','--client-id','test-device','exec'],args
+args=args[4:]
+env={{'PATH':os.environ['PATH'],'HOME':{home:?},'BIFROST_DATA_DIR':{home:?}}}
+while args[0]!='--':
+    flag,value=args[:2]
+    args=args[2:]
+    if flag=='--cwd':
+        continue
+    assert flag=='--env'
+    k,v=value.split('=',1)
+    assert k in ('BIFROST_MANAGER_TASK_ID','BIFROST_PARENT_SESSION','BIFROST_MANAGER_PROVIDER')
+    env[k]=v
+assert args[1:4]==['bifrost','agent','run']
+assert env['BIFROST_PARENT_SESSION']=='fs-remote:ou_owner'
+assert env['BIFROST_MANAGER_PROVIDER']=='fs-remote'
+assert env['BIFROST_MANAGER_TASK_ID'].startswith('wt_')
+print('BIFROST_REPORT_V1 not-json',flush=True)
+print('BIFROST_REPORT_V1 {{"fromKind":"manager","body":"cross-session"}}',flush=True)
+if {bin:?}:
+    os.execve({bin:?},[{bin:?},'--host','127.0.0.1','--port','{port}']+args[2:],env)
+import json, http.client
+task=env['BIFROST_MANAGER_TASK_ID']
+identity=dict(task=task,provider=env['BIFROST_MANAGER_PROVIDER'],parent=env['BIFROST_PARENT_SESSION'],
+              relay='12345:12345678-aaaa-bbbb-cccc-000000000000')
+req=dict(message='fixture',sessionKey=args[args.index('--session')+1],params=dict(remoteMailbox=identity))
+conn=http.client.HTTPConnection('127.0.0.1',{port},timeout=5)
+conn.request('POST','/api/im-gateway/chat/stream',json.dumps(req),{{'Content-Type':'application/json'}})
+resp=conn.getresponse()
+assert resp.status==200 and b'guest complete' in resp.read()
+frame=dict(fromKind='worker',fromTaskId=task,toSessionKey=identity['parent'],providerId=identity['provider'],
+           body='fixture remote progress',deliveryMode='inbox')
+print('BIFROST_REPORT_V1 '+json.dumps(frame))
+print(json.dumps(dict(eventType='tool_output',response='BIFROST_REPORT_V1 '+json.dumps(frame))))
+print(json.dumps(dict(eventType='run_finished',response='guest complete')))
+"#,
+        home = remote.path(),
+        port = addr.port()
+    );
+    let fake = write_fake_remote_script(dir.path(), "mailbox-remote", &script, "");
+    std::fs::write(
+        dir.path().join("remote-connections.json"),
+        json!({"version":2,"connections":[{
+            "client_instance_id":"test-device","device_name":"test-guest","platform":"linux",
+            "grant_id":"synthetic","grant_mode":"permanent","caller_fingerprint":"synthetic",
+            "connected_at":1700000000,"grant_session_expires_at":"2099-01-01T00:00:00Z"
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    let previous = std::env::var_os("BIFROST_MANAGER_REMOTE_BIN");
+    std::env::set_var("BIFROST_MANAGER_REMOTE_BIN", fake);
+    let (status,result)=http_json(parent,"POST","/api/im-gateway/manager/tasks/spawn",
+        Some(json!({"prompt":"run fixture","providerId":"fs-remote","parentSessionKey":"fs-remote:ou_owner",
+        "device":"test-guest","workDir":remote.path(),"silent":true,"notifyParent":false}))).await;
+    assert_eq!(status, 202, "{result}");
+    let id = result["task"]["taskId"].as_str().unwrap();
+    let mut task = origin.manager_store.get_task(id).unwrap().unwrap();
+    for _ in 0..200 {
+        if task.status.is_terminal() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        task = origin.manager_store.get_task(id).unwrap().unwrap();
+    }
+    if let Some(prev) = previous {
+        std::env::set_var("BIFROST_MANAGER_REMOTE_BIN", prev)
+    } else {
+        std::env::remove_var("BIFROST_MANAGER_REMOTE_BIN")
+    }
+    server.abort();
+    worker.abort();
+    assert_eq!(
+        task.status,
+        ManagerTaskStatus::Completed,
+        "{:?} {:?}",
+        task.error,
+        task.summary
+    );
+    let list = |svc: &ImGatewayService| {
+        svc.manager_store
+            .list_mailbox_messages("fs-remote:ou_owner", None, 10, now_ms())
+            .unwrap()
+    };
+    assert!(list(&guest).is_empty());
+    let mails = list(&origin);
+    assert_eq!(mails.len(), 1, "{:?}", task.summary);
+    assert_eq!(mails[0].body, "fixture remote progress");
+    assert_eq!(mails[0].from_id, id);
 }

@@ -538,6 +538,23 @@ pub(super) fn install_macos_dmg(
     target_version: &str,
     progress_source: &str,
 ) -> Result<(), BifrostError> {
+    let prepared = MacPackage::prepare(package, install_path, target_version, progress_source)?;
+    copy_dir_replace(
+        &prepared.bundle,
+        install_path,
+        target_version,
+        progress_source,
+    )?;
+    clear_macos_xattrs(install_path);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn mount_macos_dmg(
+    package: &Path,
+    target_version: &str,
+    progress_source: &str,
+) -> Result<PathBuf, BifrostError> {
     let mut command = Command::new("hdiutil");
     command
         .args(["attach", "-nobrowse", "-readonly"])
@@ -557,12 +574,7 @@ pub(super) fn install_macos_dmg(
         .find(|part| part.starts_with("/Volumes/"))
         .map(PathBuf::from)
         .ok_or_else(|| BifrostError::Parse("failed to find mounted dmg volume".to_string()))?;
-    let source_app = mount.join(MACOS_APP_BUNDLE);
-    let result = copy_dir_replace(&source_app, install_path, target_version, progress_source);
-    let _ = Command::new("hdiutil").arg("detach").arg(&mount).status();
-    result?;
-    clear_macos_xattrs(install_path);
-    Ok(())
+    Ok(mount)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -871,4 +883,66 @@ pub(super) fn run_desktop_install_command_output_with_timeout(
         stdout: stdout_text,
         stderr: stderr_text,
     })
+}
+
+pub(super) fn install_desktop_package(
+    package: &Path,
+    install_dir: &Path,
+    install_path: &Path,
+    target_version: &str,
+    progress_source: &str,
+) -> Result<(), BifrostError> {
+    fs::create_dir_all(install_dir)?;
+
+    if package.is_dir()
+        && package.file_name().and_then(|name| name.to_str()) == Some(MACOS_APP_BUNDLE)
+    {
+        copy_dir_replace(package, install_path, target_version, progress_source)?;
+        clear_macos_xattrs(install_path);
+        return Ok(());
+    }
+
+    let extension = package
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    match extension.as_str() {
+        "dmg" => install_macos_dmg(package, install_path, target_version, progress_source),
+        "exe" => run_windows_installer(package, &["/S"], target_version, progress_source),
+        "msi" => run_windows_msi(package, install_dir, target_version, progress_source),
+        "zip" => install_windows_zip(package, install_path),
+        _ => Err(BifrostError::Config(format!(
+            "unsupported desktop package type: {}",
+            package.display()
+        ))),
+    }
+}
+
+/// Portable replacement for platforms without the macOS directory swap.
+/// Restore the displaced bundle if the second rename fails.
+#[cfg(any(test, not(target_os = "macos")))]
+pub(super) fn publish_with_backup(
+    staging: &Path,
+    target: &Path,
+    backup: &Path,
+) -> Result<(), BifrostError> {
+    if target.exists() {
+        fs::rename(target, backup)?;
+    }
+    if let Err(error) = fs::rename(staging, target) {
+        if backup.exists() {
+            fs::rename(backup, target).map_err(|rollback| {
+                BifrostError::Config(format!(
+                    "{error}; unable to restore previous desktop from {}: {rollback}",
+                    backup.display()
+                ))
+            })?;
+        }
+        let _ = fs::remove_dir_all(staging);
+        return Err(BifrostError::Io(error));
+    }
+    let _ = fs::remove_dir_all(backup);
+    Ok(())
 }

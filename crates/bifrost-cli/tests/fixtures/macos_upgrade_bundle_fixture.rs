@@ -2,7 +2,7 @@
 // not copy Apple system binaries or launch an installed Desktop application.
 use std::{
     env, fs,
-    process::{self, Child, Command, Stdio},
+    process::{Child, Command, Stdio},
     thread,
     time::Duration,
 };
@@ -46,11 +46,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     fs::write(pid_file, format!("{} {}\n", mcp.0.id(), ordinary.0.id()))?;
     let status = mcp.0.wait()?;
-    // Both handles are ours. Reap the sibling before propagating MCP status.
+    // Reap only the fixture-owned sibling.
     drop(mcp);
     drop(ordinary);
-    if !status.success() {
-        process::exit(status.code().unwrap_or(1));
-    }
+    use std::os::unix::process::ExitStatusExt;
+    assert_eq!(status.signal(), Some(15), "expected targeted SIGTERM");
+    // Report the child's exit and keep the agent host alive until stdin EOF.
+    println!("released");
+    let mut byte = [0u8; 1];
+    std::io::Read::read_exact(&mut std::io::stdin(), &mut byte).ok();
     Ok(())
 }

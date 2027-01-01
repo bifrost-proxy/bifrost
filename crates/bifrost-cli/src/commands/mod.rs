@@ -5,6 +5,7 @@ pub mod agent_cli_http;
 mod agent_mailbox;
 mod agent_manager;
 mod agent_peer_sessions;
+mod agent_report_relay;
 pub(crate) mod agent_schedule;
 mod app;
 mod bifrost_file;

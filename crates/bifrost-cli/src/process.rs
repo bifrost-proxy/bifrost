@@ -349,6 +349,13 @@ fn preserve_recorded_runtime_metadata(
 /// `start --yes` from treating an already-running Bifrost as an arbitrary port
 /// owner and terminating it.
 fn probe_bifrost_runtime(port: u16) -> Option<(RuntimeInfo, Option<String>)> {
+    probe_runtime_version(port, None)
+}
+
+fn probe_runtime_version(
+    port: u16,
+    version: Option<&str>,
+) -> Option<(RuntimeInfo, Option<String>)> {
     let url = format!("http://127.0.0.1:{port}/_bifrost/api/system/overview");
     let response = bifrost_core::direct_ureq_agent_builder()
         .timeout(std::time::Duration::from_secs(2))
@@ -357,6 +364,11 @@ fn probe_bifrost_runtime(port: u16) -> Option<(RuntimeInfo, Option<String>)> {
         .call()
         .ok()?;
     let overview = response.into_json::<AdminRuntimeOverview>().ok()?;
+    if version.is_some_and(|expected| {
+        overview.system.version.trim_start_matches('v') != expected.trim_start_matches('v')
+    }) {
+        return None;
+    }
     let data_dir_fingerprint = overview.system.data_dir_fingerprint.clone();
     let listener_pid = find_process_on_port(port).map(|process| process.pid);
     let runtime = runtime_info_from_admin_overview(port, overview, listener_pid, None)?;
@@ -369,8 +381,12 @@ fn probe_bifrost_runtime(port: u16) -> Option<(RuntimeInfo, Option<String>)> {
 /// merely proving that the port speaks the Bifrost Admin protocol: lifecycle
 /// commands must never stop or adopt an instance from another profile.
 pub fn discover_bifrost_runtime(port: u16) -> Option<RuntimeInfo> {
+    discover_runtime_version(port, None)
+}
+
+pub(crate) fn discover_runtime_version(port: u16, version: Option<&str>) -> Option<RuntimeInfo> {
     let expected = bifrost_storage::data_dir_fingerprint();
-    let (runtime, observed) = probe_bifrost_runtime(port)?;
+    let (runtime, observed) = probe_runtime_version(port, version)?;
     (observed.as_deref() == Some(expected.as_str())).then_some(runtime)
 }
 

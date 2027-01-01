@@ -309,3 +309,15 @@ Tauri 官方 updater plugin 支持静态 JSON endpoint、签名和 install mode�
 - 复核 release 资产名与 `.dmg/.msi` 对齐，检查 Windows/macOS 条件编译。
 - 复跑受影响测试和 workspace 关键校验。
 - 若发现 channel 串台、进度 source 错误或 desktop shell 判断缺口，继续追加 Review/Fix/Test 轮次。
+
+## macOS 升级时的 MCP 会话
+
+#744 区分了桌面壳与独立占用者。Codex 等宿主可能直接运行包内的 `bifrost mcp --mode repl`，也可能经 Desktop 的子孙进程启动它。两种会话都属于代理客户端，退出桌面壳无法保证它们随之退出。
+
+- **注册**。从包内 CLI 注册时，优先使用用户安装目录中与当前程序逐字节相同、有执行权限且不可被组或其他用户写入的独立 CLI。拒绝指回 App 的路径、符号链接和同一文件的硬链接。不执行 PATH 中的陌生程序。找不到时，在实际注册时以独占方式发布 `~/.local/share/bifrost/mcp/<version>/bifrost`，校验内容后才写配置。预览和卸载不创建副本。副本固定到注册时的版本，重新注册可选择新版。升级不批改存量 Agent 配置。
+- **准备**。`upgrade` / `update` 的伴随安装、`app upgrade`、Admin 后台任务和 Desktop 委托进入相同的 App 替换路径。预检只读。停壳前确认本地包可读，挂载 DMG 或打开目录，校验目标版本及原安装使用的可执行文件。复制后再次检查 staging 和占用。错误包、未知占用、同版本跳过和 dry-run 均不向 MCP 发信号。
+- **交接**。用 macOS 的 `RENAME_SWAP` 交换同目录中的已验证 App 与旧 App。新连接直接打开原路径上的新版本。通过内核 `proc_pidpath` 识别已移到暂存路径的旧进程，避免启动参数中保留的旧路径误伤新连接。交换失败则保持原安装。交换后出现无法确认的占用或释放失败时换回旧目录，换回失败时保留旧目录并报告路径。失败恢复沿用原有桌面壳去重、端口、归属和代理意图检查。
+- **释放边界**。只处理当前用户真实和有效 UID 都匹配、内核可执行路径严格指向旧包的 `Contents/Resources/resources/bin/bifrost`、角色为 `Bifrost MCP` 且 CLI 参数可解析为 MCP 服务的进程。每次信号前重新核对以上条件与 PID、微秒级启动时间。先发送 SIGTERM，等待 2 秒，仅对仍匹配的原进程使用 SIGKILL，再限时检查。拒绝依据名称、参数片段或父子关系终止进程。无关客户端、其他安装、宿主和独立 CLI 不属于清退目标。
+- **结果**。HTTP 202 表示受理。WebView handoff 保持 `restarting`，由重启后的 Desktop 确认服务就绪。同步路径在原壳运行时等待壳重新出现，存在已验证运行时快照时还要核对 Admin 响应、数据目录、PID、端口、归属和系统代理意图，桌面托管 Core 还须匹配目标版本。旧 stdio 连接无法跨进程转移，客户端可按原配置重连，未完成的调用可能需要重试。
+
+回归入口见 [TC-DAU-20](../human_tests/desktop-app-auto-update.md#tc-dau-20-macos-升级时释放已确认的-mcp-会话)。
