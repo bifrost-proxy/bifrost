@@ -180,8 +180,10 @@ impl Question {
         } else if choice {
             if available.is_empty() {
                 "目前没有可选项。".into()
+            } else if *kind == Field::FollowUp {
+                format!("可以回复「{}」。", available.join("」或「"))
             } else if multiple {
-                format!("可以多选，请回复想选的内容：{}。", available.join("、"))
+                format!("可多选，回复{}。", available.join("、"))
             } else {
                 format!("请直接回复{}。", available.join("或"))
             }
@@ -189,11 +191,13 @@ impl Question {
             match kind {
                 Field::Date => "请回复一个日期，例如明天。",
                 Field::DateRange => "请回复开始和结束日期。",
-                _ => "请直接回复你的答案。",
+                Field::TextArea => "可分行回复。",
+                _ if label.ends_with(['？', '?']) => "",
+                _ => "请回复这项内容。",
             }
             .into()
         });
-        Ok(lines.join(" "))
+        Ok(lines.join(" ").trim_end().to_owned())
     }
 }
 impl Plot {
@@ -269,16 +273,26 @@ struct SummaryPlan {
     display: bool,
     lines: Vec<String>,
     prompts: Vec<String>,
+    switches: Vec<String>,
+    last_context: String,
 }
 impl SummaryPlan {
-    fn add(&mut self, n: &Node, d: usize) -> Check<()> {
+    fn add(&mut self, n: &Node, d: usize, context: &str) -> Check<()> {
         self.count += 1;
         if d > 8 || self.count > 128 {
             return Err("Tree too large");
         }
         let line = match n {
             Node::Question(q) => {
-                self.prompts.push(q.prompt()?);
+                let question = q.prompt()?;
+                if !context.is_empty()
+                    && self.last_context != context
+                    && !q.label.starts_with(context)
+                {
+                    self.prompts.push(format!("「{context}」"));
+                }
+                self.last_context = context.to_owned();
+                self.prompts.push(question);
                 return Ok(());
             }
             Node::Group {
@@ -295,33 +309,66 @@ impl SummaryPlan {
                 }
                 let switchable =
                     matches!(layout, Layout::Tabs | Layout::Accordion | Layout::Carousel);
-                if switchable && children.len() > 1 {
-                    let options = children
-                        .iter()
-                        .enumerate()
-                        .map(|(i, c)| match c {
-                            Node::Group { title, .. } if !title.is_empty() => title.clone(),
-                            _ => format!("第 {} 项", i + 1),
-                        })
-                        .collect::<Vec<_>>();
-                    self.prompts.push(format!(
-                        "当前为{}。想看哪一项？请回复{}。",
-                        options[*active],
-                        options.join("、")
-                    ))
-                }
+                let context = if title.is_empty() { context } else { title };
+                let start = self.lines.len();
+                let group = self.switches.len();
+                let first_prompt = self.prompts.len();
                 for (i, c) in children.iter().enumerate() {
                     // Hidden branches count against all validation limits, but do not
                     // ask questions until the corresponding section is active.
                     let before = self.prompts.len();
                     let lines = self.lines.len();
                     let visible = self.display;
-                    self.add(c, d + 1)?;
+                    let switches = self.switches.len();
+                    let old_context = self.last_context.clone();
+                    self.add(c, d + 1, context)?;
                     if switchable && i != *active {
+                        self.last_context = old_context;
+                        self.switches.truncate(switches);
                         self.prompts.truncate(before);
                         self.lines.truncate(lines);
                         self.display = visible;
                     }
+                }
+                if switchable && children.len() > 1 {
+                    // An option may expose its declared label, never a hidden
+                    // child, its question, or a value taken from that child.
+                    let noun = if *layout == Layout::Carousel {
+                        "张"
+                    } else {
+                        "项"
+                    };
+                    let name = |i: usize| match &children[i] {
+                        Node::Group { title, .. } if !title.is_empty() => title.clone(),
+                        _ => format!("第 {} {noun}", i + 1),
+                    };
+                    let active_name = self
+                        .lines
+                        .get(start)
+                        .or_else(|| {
+                            self.prompts
+                                .get(first_prompt..)?
+                                .iter()
+                                .find(|s| !s.starts_with('「'))
+                        })
+                        .and_then(|s| s.lines().next())
+                        .map(|s| s.chars().take(36).collect::<String>())
+                        .unwrap_or_else(|| name(*active));
+                    let alternatives = (0..children.len())
+                        .filter(|i| i != active)
+                        .map(name)
+                        .collect::<Vec<_>>()
+                        .join("」或「");
+                    let owner = if context.is_empty() || context == active_name {
+                        String::new()
+                    } else {
+                        format!("{context} · ")
+                    };
+                    self.switches.insert(
+                        group,
+                        format!("• {owner}{active_name}　可选「{alternatives}」"),
+                    );
+                    self.lines.push(format!("还可查看「{alternatives}」。"));
                 }
                 return Ok(());
             }
@@ -384,9 +431,9 @@ impl Tree {
         }
         let mut plan = SummaryPlan::default();
         for node in &self.children {
-            plan.add(node, 1)?
+            plan.add(node, 1, "")?
         }
-        if !plan.display && plan.prompts.is_empty() {
+        if !plan.display && plan.prompts.is_empty() && plan.switches.is_empty() {
             return Err("Empty tree");
         }
         Ok(plan)
@@ -505,14 +552,22 @@ impl Tree {
             };
             format!("共 {n} 页，本次为第 {range} 页。想看哪一页？可直接回复页码。当前为只读预览。")
         });
-        if !plan.prompts.is_empty() {
+        if !plan.prompts.is_empty() || !plan.switches.is_empty() {
             plan.prompts
                 .push("当前为只读预览，回复不会提交或执行操作。".into())
         }
-        let reply = plan.prompts.join("\n");
+        let prompts = plan.prompts.join("\n");
+        let reply = if plan.switches.is_empty() {
+            prompts.clone()
+        } else {
+            format!(
+                "想换个内容？请回复要看的名称或序号。\n{}\n{prompts}",
+                plan.switches.join("\n")
+            )
+        };
         let text = std::iter::once(self.title.as_str())
             .chain(plan.lines.iter().map(String::as_str))
-            .chain(std::iter::once(reply.as_str()))
+            .chain(std::iter::once(prompts.as_str()))
             .collect::<Vec<_>>()
             .join("\n\n");
         Ok(
@@ -733,12 +788,18 @@ mod tests {
         let mut all = tree(json!(all));
         all.plan().unwrap();
         let pages = render_tree(&all, 1, 3, 10 * 1024 * 1024).unwrap().images;
-        // Actual image heights now fit these three pictures without the old
-        // fixed 480px reservation. One more image must still break the page.
+        // Grouped text frees enough space for four photos. A fifth must
+        // still break the page and should not be orphaned.
         assert_eq!(pages.len(), 1);
         all.children.push(Node::Picture {
             asset: Asset::Lake,
             alt: "another".into(),
+        });
+        let four = render_tree(&all, 1, 1, 10 * 1024 * 1024).unwrap();
+        assert_eq!((four.total, four.images.len()), (1, 1));
+        all.children.push(Node::Picture {
+            asset: Asset::Dawn,
+            alt: "last".into(),
         });
         let first = render_tree(&all, 1, 1, 10 * 1024 * 1024).unwrap();
         assert_eq!(
@@ -771,5 +832,30 @@ mod tests {
             json!([{"type":"Text","style":"body","text":"a\n".repeat(2047)},{"type":"Text","style":"body","text":"a\n".repeat(2047)},{"type":"Text","style":"body","text":"a\n".repeat(2047)}]),
         );
         assert_eq!(render_tree(&plan, 1, 1, 200).unwrap_err(), "plan_limit");
+    }
+
+    #[test]
+    fn view_preview_switches_describe_only_visible_context_and_public_option_names() {
+        let result = run(
+            json!([{"type":"Group","title":"Tasks","layout":"tabs","children":[
+                {"type":"Group","layout":"card","children":[{"type":"Text","text":"Now","style":"heading"},
+                    {"type":"Question","kind":"radio","label":"Choose","options":["A","B"],"disabled":["B"],"current":["A"]},
+                    {"type":"Question","kind":"input","label":"Notes?"}]},
+                {"type":"Group","title":"Later","layout":"carousel","children":[
+                    {"type":"Text","text":"SECRET","style":"body"},
+                    {"type":"Group","title":"PRIVATE","layout":"card","children":[{"type":"Question","kind":"input","label":"Hidden"}]}]}
+            ]}]),
+            0,
+        );
+        let reply = result["reply"].as_str().unwrap();
+        assert!(reply.contains("Tasks · Now") && reply.contains("Later"));
+        assert_eq!(reply.matches("「Tasks」").count(), 1);
+        assert!(reply.contains("当前为A") && !reply.contains("B"));
+        for key in ["text", "reply"] {
+            let contents = result[key].as_str().unwrap();
+            for hidden in ["PRIVATE", "SECRET", "Hidden"] {
+                assert!(!contents.contains(hidden));
+            }
+        }
     }
 }

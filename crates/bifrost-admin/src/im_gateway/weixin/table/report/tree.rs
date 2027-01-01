@@ -1,10 +1,12 @@
 //! Flow layout for display nodes. Interaction nodes never paint simulated controls.
+mod flow;
 mod plot;
 use super::super::layout::{tree_tables, Row};
 use super::*;
 use crate::im_gateway::view_preview::tree::{
     Asset, Kind, Layout, Node, Plot, Style, Tree, Variant,
 };
+use flow::Picture;
 mod paginate;
 use paginate::paginate;
 
@@ -14,6 +16,7 @@ const HEIGHT: u32 = 2460;
 // Tree typography is measured at roughly twice the display size on a phone.
 pub(super) const PRIMARY: Color = [28, 36, 49];
 pub(super) const SECONDARY: Color = [79, 92, 111];
+const TAG: Color = [38, 83, 158];
 const SURFACE: Color = [245, 247, 250];
 const COLORS: [Color; 12] = [
     [30, 120, 212],
@@ -35,7 +38,7 @@ struct Sheet<'a> {
     b: Banner,
     tables: Vec<(u32, Page)>,
     plots: Vec<(u32, &'a Plot)>,
-    pictures: Vec<(u32, Asset)>,
+    pictures: Vec<Picture>,
     keep: bool,
     backgrounds: Vec<(usize, u32, u32)>,
     card: Option<usize>,
@@ -53,7 +56,7 @@ fn typography(style: Style) -> (u32, Color) {
         Style::Muted | Style::Strike => (24, SECONDARY),
         Style::Error => (26, [170, 67, 64]),
         Style::Success => (26, [5, 117, 96]),
-        Style::Info | Style::Tag => (26, BLUE),
+        Style::Info | Style::Tag => (26, TAG),
         Style::Warning => (26, [164, 93, 22]),
         Style::Code => (23, PRIMARY),
         _ => (26, PRIMARY),
@@ -72,7 +75,16 @@ impl<'a> Measure<'a> {
     }
     fn text(&mut self, text: &str, style: Style) -> Draw<()> {
         let (size, color) = typography(style);
+        let previous = self.card;
+        if text.contains('\n') && previous.is_none() {
+            self.card = Some(self.blocks.len())
+        }
+        let mut gap = 0;
         for line in text.lines() {
+            if line.trim().is_empty() {
+                gap = 14;
+                continue;
+            }
             let rich = style == Style::Markdown;
             let plain = if rich {
                 line.replace("**", "")
@@ -86,14 +98,18 @@ impl<'a> Measure<'a> {
             };
             let lines = wrap(letters(&plain, size).ok_or("missing_glyph")?, INNER);
             for chunk in lines.chunks(13) {
-                let height = 32 + chunk.len() as u32 * (size + 12);
+                let compact = self.card.is_some();
+                let top = if compact { 8 } else { 12 };
+                let height = top + gap + chunk.len() as u32 * (size + 12);
                 let sheet = self.block()?;
-                sheet.keep = matches!(style, Style::Heading | Style::Title);
+                sheet.keep = matches!(style, Style::Heading | Style::Title | Style::Strike)
+                    || (rich && line.starts_with("**"));
                 let b = &mut sheet.b;
-                let top = b.height;
-                b.panels.push(([20, top, PREVIEW - 40, height], PAPER));
+                if !compact {
+                    b.panels.push(([20, 0, PREVIEW - 40, height + 6], PAPER));
+                }
                 for (i, line) in chunk.iter().enumerate() {
-                    let y = top + 14 + size + (size + 12) * i as u32;
+                    let y = top + gap + size + (size + 12) * i as u32;
                     if style == Style::Strike {
                         b.panels
                             .push(([MARGIN, y - size / 3, line.1 as u32, 2], color))
@@ -106,16 +122,25 @@ impl<'a> Measure<'a> {
                         line: line.clone(),
                     })
                 }
-                b.height += height + 12;
+                b.height = height + if compact { 0 } else { 18 };
+                gap = 0;
             }
         }
+        if self.card != previous {
+            self.blocks.last_mut().ok_or("missing_glyph")?.b.height += 18;
+        }
+        self.card = previous;
         Ok(())
     }
     // Compact text siblings share a row only when both fit naturally.
     // The fallback keeps full-size text and source order.
     fn pair(&mut self, left: &Node, right: &Node) -> Draw<bool> {
         let mut b = Banner::default();
-        let mut height = 0;
+        let (Node::Text { style: a, .. }, Node::Text { style: b_style, .. }) = (left, right) else {
+            return Ok(false);
+        };
+        let size = typography(*a).0.max(typography(*b_style).0);
+        let height = size + 24;
         for (i, n) in [left, right].into_iter().enumerate() {
             let Node::Text { text, style } = n else {
                 return Ok(false);
@@ -135,19 +160,18 @@ impl<'a> Measure<'a> {
             {
                 return Ok(false);
             }
-            let (size, color) = typography(*style);
+            let (_, color) = typography(*style);
             let y = b
-                .paragraph(text, MARGIN + i as u32 * 350, 16, INNER - 350, size, color)
+                .paragraph(text, MARGIN + i as u32 * 350, 9, INNER - 350, size, color)
                 .ok_or("missing_glyph")?;
-            if y > 16 + size + 12 {
+            if y > 9 + size + 12 {
                 return Ok(false);
             }
-            height = height.max(y + 8);
         }
         for x in [36, 386] {
             b.panels.push(([x, 0, 306, height], SURFACE))
         }
-        b.height = height + 12;
+        b.height = height + 9;
         self.block()?.b = b;
         Ok(true)
     }
@@ -161,7 +185,11 @@ impl<'a> Measure<'a> {
                 active,
             } => {
                 let previous = self.card;
-                if *layout == Layout::Card {
+                if matches!(layout, Layout::Card | Layout::Dialog)
+                    || (previous.is_none()
+                        && matches!(layout, Layout::List | Layout::Steps | Layout::Stack)
+                        && children.iter().all(|n| matches!(n, Node::Text { .. })))
+                {
                     self.card = Some(self.blocks.len());
                 }
                 if !title.is_empty() {
@@ -182,6 +210,26 @@ impl<'a> Measure<'a> {
                         continue;
                     }
                     let node = &children[i];
+                    if matches!(
+                        layout,
+                        Layout::Row | Layout::Gallery | Layout::Stack | Layout::Section
+                    ) {
+                        let n = if matches!(
+                            node,
+                            Node::Text {
+                                style: Style::Tag,
+                                ..
+                            }
+                        ) {
+                            self.tags(&children[i..])?
+                        } else {
+                            self.grid(&children[i..])?
+                        };
+                        if n > 0 {
+                            i += n;
+                            continue;
+                        }
+                    }
                     if *layout == Layout::Row
                         && i + 1 < children.len()
                         && self.pair(node, &children[i + 1])?
@@ -201,6 +249,13 @@ impl<'a> Measure<'a> {
                     }
                     self.add(node)?;
                     i += 1;
+                }
+                if let Some(last) = self
+                    .blocks
+                    .last_mut()
+                    .filter(|l| self.card != previous && l.card == self.card)
+                {
+                    last.b.height += 18;
                 }
                 self.card = previous;
             }
@@ -251,7 +306,12 @@ impl<'a> Measure<'a> {
             Node::Picture { asset, alt } => {
                 let sheet = self.block()?;
                 let top = sheet.b.height;
-                sheet.pictures.push((top, *asset));
+                sheet.pictures.push(Picture {
+                    x: 84,
+                    y: top,
+                    width: 560,
+                    asset: *asset,
+                });
                 sheet.b.height = sheet
                     .b
                     .paragraph(alt, MARGIN, top + 350, INNER, 22, SECONDARY)
@@ -348,8 +408,41 @@ pub(in crate::im_gateway) fn render_tree(
         title: &tree.title,
         card: None,
     };
-    for node in &tree.children {
-        plan.add(node)?
+    let mut nodes = tree.children.as_slice();
+    while !nodes.is_empty() {
+        // Root-level text siblings also form a reading group. Never cross
+        // a rule, question, picture, or other intervening node.
+        let run = nodes
+            .iter()
+            .take_while(|n| matches!(n, Node::Text { .. }))
+            .count();
+        if run > 1 {
+            plan.card = Some(plan.blocks.len());
+            for node in &nodes[..run] {
+                plan.add(node)?;
+            }
+            if let Some(last) = plan.blocks.last_mut() {
+                last.b.height += 18;
+            }
+            plan.card = None;
+            nodes = &nodes[run..];
+            continue;
+        }
+        let n = if matches!(
+            nodes[0],
+            Node::Group {
+                layout: Layout::Card,
+                ..
+            }
+        ) {
+            plan.grid(nodes)?
+        } else {
+            0
+        };
+        if n == 0 {
+            plan.add(&nodes[0])?;
+        }
+        nodes = &nodes[n.max(1)..];
     }
     let sheets = paginate(plan.blocks, &tree.title)?;
     let count = sheets.len();
@@ -399,8 +492,8 @@ pub(in crate::im_gateway) fn render_tree(
         for (y, p) in sheet.plots {
             plot::paint(&mut img, p, y)
         }
-        for (y, asset) in sheet.pictures {
-            plot::landscape(&mut img, y, asset)
+        for pic in sheet.pictures {
+            plot::landscape(&mut img, pic)
         }
         let png = encode(&img).ok_or("encode_error")?;
         if png.len() > limit {

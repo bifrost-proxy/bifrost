@@ -156,11 +156,29 @@ def limits(client):
         assert collect(client, spec, size)["images"] == expected["images"]
     extra = copy.deepcopy(spec)
     extra["view"]["children"].append(dict(type="Picture", asset="lake", alt="额外图片"))
+    assert all(label in expected["reply"] for label in
+               ("来园方式", "公交站点", "最喜欢的活动", "活动安排", "体验评分", "评分说明"))
+    assert "想看哪一项" not in expected["reply"] and "每名观察员" not in expected["reply"]
+    extra2 = copy.deepcopy(extra)
+    extra2["view"]["children"].append(dict(type="Picture", asset="sunset", alt="最后一幅"))
     counts = {}
-    for name, case in [("extra", extra), ("long", long_table()), ("wide", wide_table())]:
+    for name, case in [("extra", extra), ("extra2", extra2), ("long", long_table()), ("wide", wide_table())]:
         joined = collect(client, case)
         counts[name] = joined["total_pages"]
-        assert counts[name] > 3, (name, counts)
+        assert counts[name] == {"extra": 3, "extra2": 4, "long": 4, "wide": 7}[name], counts
+        if name == "extra2":
+            # Both trailing pictures belong on the final page, in source order.
+            original = pages(joined)
+            edits = []
+            for pos in (-2, -1):
+                changed = copy.deepcopy(case)
+                changed["view"]["children"][pos]["asset"] = "dawn"
+                compared = pages(collect(client, changed))
+                assert original[:-1] == compared[:-1] and len(compared) == 4
+                marks = bands(original[-1], compared[-1])
+                assert marks
+                edits.append((marks[0][0], marks[-1][-1]))
+            assert edits[0][1] < edits[1][0]
         assert collect(client, case, 1)["images"] == joined["images"]
         assert joined["text"] == client.post(case, 0)["text"]
         if name == "extra":

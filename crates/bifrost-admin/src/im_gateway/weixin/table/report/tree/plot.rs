@@ -77,7 +77,7 @@ fn polar_label(i: usize, n: usize) -> f32 {
     TAU * i as f32 / n as f32 - FRAC_PI_2
 }
 const TICK: u32 = 23;
-fn width(s: &str, size: u32) -> Option<f32> {
+pub(super) fn width(s: &str, size: u32) -> Option<f32> {
     Some(letters(s, size)?.iter().map(|l| l.advance).sum())
 }
 fn label(b: &mut Banner, text: &str, center: Point, space: u32) -> Option<()> {
@@ -174,17 +174,63 @@ fn columns_fit(p: &Plot) -> Option<bool> {
 fn value(v: Option<i32>) -> String {
     v.map_or_else(|| "—".into(), |n| n.to_string())
 }
+// One geometry decision for both the measured legend and painted arcs.
+fn key_width(p: &Plot) -> Option<u32> {
+    let mut label = 0;
+    let mut number = 0;
+    for (i, name) in p.labels.iter().enumerate() {
+        label = label.max(width(name, 26)?.ceil() as u32);
+        number = number.max(width(&p.series[0].values[i]?.to_string(), 26)?.ceil() as u32);
+    }
+    Some(34 + label + 26 + number)
+}
+fn beside(p: &Plot) -> bool {
+    matches!(p.kind, Kind::Pie | Kind::Radial)
+        && p.variant != Some(Variant::SemiDonut)
+        && p.x_label.is_empty()
+        && p.y_label.is_empty()
+        && p.labels.len() <= 6
+        && key_width(p).is_some_and(|w| w <= 264)
+}
+fn slice_labels(b: &mut Banner, p: &Plot, y: u32) -> Option<u32> {
+    let w = key_width(p)?.max(194);
+    let side = beside(p);
+    let pair = !side && w <= INNER / 2 - 22 && p.labels.len() > 1;
+    let (start, top, pitch, cell) = if side {
+        (
+            392 + (288 - w) / 2,
+            y - height(p) + (300 - 46 * p.labels.len() as u32) / 2,
+            0,
+            w,
+        )
+    } else if pair {
+        (MARGIN + (INNER / 2 - w) / 2, y, INNER / 2, w)
+    } else {
+        (MARGIN, y, 0, INNER)
+    };
+    let mut bottom = y;
+    for (i, name) in p.labels.iter().enumerate() {
+        let x = start + pitch * (i as u32 % 2);
+        let t = if pair {
+            top + 46 * (i as u32 / 2)
+        } else if side {
+            top + 46 * i as u32
+        } else {
+            bottom
+        };
+        let v = p.series[0].values[i]?.to_string();
+        let num = width(&v, 26)?.ceil() as u32;
+        b.panels.push(([x, t + 10, 17, 17], COLORS[i]));
+        b.paragraph(&v, x + cell - num, t, num, 26, PRIMARY)?;
+        bottom = bottom.max(b.paragraph(name, x + 34, t, cell - 34 - num - 20, 26, PRIMARY)? + 8);
+    }
+    Some(bottom)
+}
 // The image has no hover. Align exact values with the categories once.
 // Keep explicit category/value pairs if a label or number would be truncated.
 pub(super) fn legend(b: &mut Banner, p: &Plot, mut y: u32) -> Option<u32> {
     if p.slices() {
-        for (i, l) in p.labels.iter().enumerate() {
-            let v = p.series[0].values[i]?.to_string();
-            let w = width(&v, 26)?.ceil() as u32;
-            b.panels.push(([MARGIN, y + 10, 17, 17], COLORS[i]));
-            b.paragraph(&v, PREVIEW - MARGIN - w, y, w, 26, PRIMARY)?;
-            y = b.paragraph(l, MARGIN + 34, y, INNER - w - 56, 26, PRIMARY)? + 8;
-        }
+        return slice_labels(b, p, y);
     } else if columns_fit(p)? {
         for (i, s) in p.series.iter().enumerate() {
             b.panels.push(([34, y + 10, 16, 16], COLORS[i]));
@@ -238,12 +284,24 @@ fn full_pie(p: &Plot) -> bool {
     p.kind == Kind::Pie && !matches!(p.variant, Some(Variant::Donut | Variant::SemiDonut))
 }
 pub(super) fn height(p: &Plot) -> u32 {
-    if full_pie(p) {
-        PIE_RADIUS * 2 + 42
+    if beside(p) {
+        304
+    } else if full_pie(p) {
+        PIE_RADIUS * 2 + 24
+    } else if p.variant == Some(Variant::SemiDonut) {
+        274
     } else if p.kind == Kind::SingleStackedBar {
-        96
+        78
+    } else if matches!(p.kind, Kind::Line | Kind::Area | Kind::Bar)
+        && p.labels
+            .iter()
+            .all(|s| width(s, TICK).is_some_and(|w| w <= step(p) - 6.))
+    {
+        300
+    } else if matches!(p.kind, Kind::HorizontalBar | Kind::Scatter) {
+        306
     } else {
-        337
+        326
     }
 }
 pub(super) fn measure(b: &mut Banner, p: &Plot, y: u32) -> Option<()> {
@@ -322,9 +380,12 @@ pub(super) fn paint(img: &mut RgbImage, p: &Plot, y: u32) {
     let y = y as f32;
     let (l, h) = range(p);
     let n = p.labels.len();
+    let side = beside(p);
     let center = (
-        364.,
-        y + if full_pie(p) {
+        if side { 204. } else { 364. },
+        y + if side {
+            151.
+        } else if full_pie(p) {
             PIE_RADIUS as f32 + 2.
         } else {
             146.
@@ -351,7 +412,7 @@ pub(super) fn paint(img: &mut RgbImage, p: &Plot, y: u32) {
                     134. - i as f32 * 108. / n as f32
                 } else if semi {
                     202.
-                } else if full_pie(p) {
+                } else if full_pie(p) && !side {
                     PIE_RADIUS as f32
                 } else {
                     145.
@@ -550,18 +611,31 @@ pub(super) fn paint(img: &mut RgbImage, p: &Plot, y: u32) {
         }
     }
 }
-pub(super) fn landscape(img: &mut RgbImage, top: u32, asset: Asset) {
+pub(super) fn landscape(
+    img: &mut RgbImage,
+    Picture {
+        x: left,
+        y: top,
+        width,
+        asset,
+    }: Picture,
+) {
     let (sky, cx) = match asset {
         Asset::Dawn => ([96, 133, 236], 90.),
         Asset::Lake => ([50, 175, 154], 170.),
         Asset::Sunset => ([229, 163, 82], 250.),
     };
-    let scale = 560. / 360.;
-    let origin = (84., top as f32);
-    block(img, origin, (644., origin.1 + 215. * scale), sky);
+    let scale = width as f32 / 360.;
+    let origin = (left as f32, top as f32);
+    block(
+        img,
+        origin,
+        (origin.0 + width as f32, origin.1 + 215. * scale),
+        sky,
+    );
     dot(
         img,
-        (84. + cx * scale, origin.1 + 74. * scale),
+        (origin.0 + cx * scale, origin.1 + 74. * scale),
         36. * scale,
         [255, 241, 195],
     );
@@ -578,7 +652,7 @@ pub(super) fn landscape(img: &mut RgbImage, top: u32, asset: Asset) {
         for i in (x * k) as u32..(x1 * k) as u32 {
             let yy = y + (i as f32 / k - x) * (y1 - y) / (x1 - x);
             for j in (yy * k) as u32..(215. * k) as u32 {
-                img.put_pixel(84 * SCALE + i, top * SCALE + j, Rgb([24, 53, 83]))
+                img.put_pixel(left * SCALE + i, top * SCALE + j, Rgb([24, 53, 83]))
             }
         }
     }
@@ -654,10 +728,14 @@ mod tests {
         }))
         .unwrap();
         let mut b = Banner::default();
-        legend(&mut b, &p, 300).unwrap();
+        legend(&mut b, &p, height(&p)).unwrap();
+        assert!(beside(&p));
         assert_eq!(b.panels.len(), 3);
         for t in b.text.iter().step_by(2) {
-            assert_eq!(t.x + t.line.1.ceil() as u32, PREVIEW - MARGIN);
+            assert_eq!(
+                t.x + t.line.1.ceil() as u32,
+                b.text[0].x + b.text[0].line.1.ceil() as u32
+            );
         }
     }
 }

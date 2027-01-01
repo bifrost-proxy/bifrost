@@ -44,7 +44,10 @@ impl<'a> Sheet<'a> {
         self.plots
             .extend(block.plots.into_iter().map(|(t, p)| (t + y, p)));
         self.pictures
-            .extend(block.pictures.into_iter().map(|(t, p)| (t + y, p)));
+            .extend(block.pictures.into_iter().map(|mut pic| {
+                pic.y += y;
+                pic
+            }));
         self.b.height += block.b.height;
     }
     fn minimum(&self) -> u32 {
@@ -88,7 +91,11 @@ pub(super) fn paginate<'a>(blocks: Vec<Sheet<'a>>, title: &'a str) -> Draw<Vec<S
     let mut queue = VecDeque::from(blocks);
     while let Some(mut block) = queue.pop_front() {
         let mut need = block.minimum().min(space);
-        if block.keep {
+        // If only the final photo would be pushed onto its own page,
+        // carry its sibling with it. Never move content across a table.
+        let final_pair =
+            queue.len() == 1 && !block.pictures.is_empty() && !queue[0].pictures.is_empty();
+        if block.keep || final_pair {
             for next in &queue {
                 if need + next.minimum() > space {
                     break;
