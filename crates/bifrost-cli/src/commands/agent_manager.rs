@@ -144,7 +144,23 @@ pub(crate) fn build_spawn_payload(args: &SpawnCommandArgs) -> Value {
 pub(crate) fn handle_agent_spawn(host: &str, port: u16, args: SpawnCommandArgs) -> Result<()> {
     let payload = build_spawn_payload(&args);
     let url = manager_url(host, port, "/tasks/spawn");
-    let value = http_post_json(&url, &payload, "spawn managed worker")?;
+    let value = if let Some(token) = std::env::var("BIFROST_PLUGIN_AGENT_TOKEN")
+        .ok()
+        .filter(|_| host == "127.0.0.1" && !super::client::is_active())
+    {
+        let agent = bifrost_core::direct_ureq_agent_builder()
+            .redirects(0)
+            .build();
+        parse_ureq_response(
+            agent
+                .post(&url)
+                .set("X-Bifrost-Plugin", &token)
+                .send_json(&payload),
+            "spawn managed worker",
+        )?
+    } else {
+        http_post_json(&url, &payload, "spawn managed worker")?
+    };
     if args.raw_json {
         print_json(&value);
         return Ok(());

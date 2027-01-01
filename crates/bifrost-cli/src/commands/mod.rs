@@ -24,6 +24,7 @@ mod install_skill;
 pub mod keepawake;
 mod metrics;
 pub mod ops;
+pub mod plugin;
 pub mod policy;
 pub(crate) mod port;
 pub(crate) mod relay_admin_bridge;

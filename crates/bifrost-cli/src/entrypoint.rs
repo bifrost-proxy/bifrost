@@ -211,6 +211,7 @@ fn should_run_update_notice(stdout_is_terminal: bool, command: Option<&Commands>
             | Some(Commands::Workers(_))
             | Some(Commands::Notify(_))
             | Some(Commands::Diagnostics(_))
+            | Some(Commands::Plugin(_))
             | Some(Commands::Mcp(_))
             | Some(Commands::Browser(_))
             | Some(Commands::Computer(_))
@@ -257,6 +258,7 @@ fn command_uses_stdout_protocol(command: Option<&Commands>) -> bool {
         Some(Commands::Agent {
             action: cli::AgentCommands::ExternalRunnerWorker,
         }) | Some(Commands::AuxiliaryWorker { .. })
+            | Some(Commands::Plugin(_))
             | Some(Commands::Mcp(_))
             | Some(Commands::Remote {
                 action: cli::RemoteCommands::Automation(
@@ -625,6 +627,9 @@ pub(crate) fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
         }
         Some(Commands::Agent { action }) => {
             commands::agent::handle_agent_command("127.0.0.1", get_effective_port(cli.port), action)
+        }
+        Some(Commands::Plugin(args)) => {
+            commands::plugin::handle(*args, get_effective_port(cli.port))
         }
         Some(Commands::Script { action }) => {
             handle_script_command_with_port(action, get_effective_port(cli.port))

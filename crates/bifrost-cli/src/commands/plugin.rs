@@ -1,0 +1,245 @@
+use bifrost_core::{BifrostError, Result};
+use clap::{Args, Subcommand};
+use serde_json::{json, Value};
+use std::{io::Read, path::PathBuf};
+
+#[derive(Debug, Args)]
+pub struct PluginArgs {
+    /// Machine-readable output (the default)
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    command: Command,
+}
+#[derive(Debug, Subcommand)]
+#[command(disable_help_subcommand = true)]
+enum Command {
+    /// Generate the local owner credential once. Protect the returned token.
+    Init,
+    /// Show the JSON tool contract
+    Help,
+    /// List authorized instances and their Space
+    List,
+    /// Discover actions, schemas, permissions, examples and views
+    Describe {
+        instance: String,
+    },
+    /// Install or atomically upgrade a local package directory
+    #[command(alias = "upgrade")]
+    Install {
+        directory: PathBuf,
+    },
+    /// Create an isolated instance
+    #[command(alias = "instance")]
+    Create {
+        plugin: String,
+        instance: String,
+        #[arg(long)]
+        space: String,
+    },
+    /// Grant or replace permissions. The returned member credential is secret.
+    Mount {
+        instance: String,
+        #[arg(long)]
+        provider: String,
+        #[arg(long)]
+        member: String,
+        #[arg(long, value_delimiter = ',', required = true)]
+        permissions: Vec<String>,
+    },
+    /// Revoke a mount and all derived access
+    Unmount {
+        mount: String,
+    },
+    Enable {
+        plugin: String,
+    },
+    Disable {
+        plugin: String,
+    },
+    /// Remove code and grants while keeping instance data
+    Uninstall {
+        plugin: String,
+    },
+    /// Show the latest 100 audit entries
+    Audit,
+    /// Invoke an action. For writes supply a unique --key, reused only on retry.
+    Run {
+        instance: String,
+        action: String,
+        #[arg(long, default_value = "{}")]
+        input: String,
+        #[arg(long)]
+        key: Option<String>,
+        #[arg(long)]
+        revision: Option<i64>,
+    },
+}
+
+fn read_package(directory: PathBuf) -> Result<Value> {
+    let read = |name: &str, limit: u64| -> Result<String> {
+        let path = directory.join(name);
+        if !path.symlink_metadata()?.is_file() {
+            return Err(BifrostError::Config(format!(
+                "expected a regular file: {name}"
+            )));
+        }
+        let mut text = String::new();
+        std::fs::File::open(path)?
+            .take(limit + 1)
+            .read_to_string(&mut text)?;
+        if text.len() as u64 > limit {
+            return Err(BifrostError::Config(format!("oversized {name}")));
+        }
+        Ok(text)
+    };
+    let manifest: Value = serde_json::from_str(&read("manifest.json", 65536)?)
+        .map_err(|e| BifrostError::Parse(e.to_string()))?;
+    let script = read("main.js", 262144)?;
+    let react = if directory.join("view.js").try_exists()? {
+        read("view.js", 524288)?
+    } else {
+        String::new()
+    };
+    Ok(json!({"manifest":manifest,"script":script,"react":react}))
+}
+pub(super) const TOKEN: &str = "BIFROST_PLUGIN_TOKEN";
+pub(super) fn credential() -> Option<String> {
+    let managed = [
+        "BIFROST_MANAGER_TASK_ID",
+        "BIFROST_MANAGER_SESSION",
+        "BIFROST_EXTERNAL_CLI_WORKER",
+    ]
+    .iter()
+    .any(|k| std::env::var_os(k).is_some());
+    std::env::var("BIFROST_PLUGIN_AGENT_TOKEN")
+        .ok()
+        .or_else(|| {
+            if managed {
+                None
+            } else {
+                std::env::var(TOKEN).ok()
+            }
+        })
+}
+pub(super) fn request(port: u16, body: &Value) -> std::result::Result<Value, String> {
+    let token = credential().ok_or("BIFROST_PLUGIN_TOKEN is required")?;
+    let agent = bifrost_core::direct_ureq_agent_builder()
+        .redirects(0)
+        .timeout(std::time::Duration::from_secs(10))
+        .build();
+    let url = format!("http://127.0.0.1:{port}/_bifrost/api/plugins");
+    let response = agent
+        .post(&url)
+        .set("X-Bifrost-Plugin", &token)
+        .send_json(body);
+    match response {
+        Ok(r) => r.into_json().map_err(|e| e.to_string()),
+        Err(ureq::Error::Status(code, r)) => Err(format!(
+            "plugin request failed ({code}): {}",
+            r.into_string().unwrap_or_default()
+        )),
+        Err(e) => Err(e.to_string()),
+    }
+}
+pub fn handle(args: PluginArgs, port: u16) -> Result<()> {
+    if super::client::is_active() {
+        return Err(BifrostError::Config(
+            "plugins require a local endpoint".into(),
+        ));
+    }
+    let body = match args.command {
+        Command::Help => {
+            println!("{}", schema());
+            return Ok(());
+        }
+        Command::Init => {
+            let dir = bifrost_storage::data_dir();
+            std::fs::create_dir_all(&dir)?;
+            let token = bifrost_admin::plugins::initialize(&dir).map_err(BifrostError::Config)?;
+            println!("{}", json!({"token":token}));
+            return Ok(());
+        }
+        Command::List => json!({"op":"list"}),
+        Command::Describe { instance } => json!({"op":"describe","instance":instance}),
+        Command::Install { directory } => {
+            json!({"op":"install","package":read_package(directory)?})
+        }
+        Command::Create {
+            plugin,
+            instance,
+            space,
+        } => json!({"op":"create","plugin":plugin,"instance":instance,"space":space}),
+        Command::Mount {
+            instance,
+            member,
+            provider,
+            permissions,
+        } => {
+            json!({"op":"mount","instance":instance,"member":member,"provider":provider,"permissions":permissions})
+        }
+        Command::Unmount { mount } => json!({"op":"unmount","mount":mount}),
+        Command::Enable { plugin } => json!({"op":"enable","plugin":plugin}),
+        Command::Disable { plugin } => json!({"op":"disable","plugin":plugin}),
+        Command::Uninstall { plugin } => json!({"op":"uninstall","plugin":plugin}),
+        Command::Audit => json!({"op":"audit"}),
+        Command::Run {
+            instance,
+            action,
+            input,
+            key,
+            revision,
+        } => {
+            let input: Value =
+                serde_json::from_str(&input).map_err(|e| BifrostError::Parse(e.to_string()))?;
+            json!({"op":"run","instance":instance,"action":action,"input":input,"key":key,"revision":revision})
+        }
+    };
+    let port = if std::env::var_os("BIFROST_PLUGIN_AGENT_TOKEN").is_some() {
+        std::env::var("BIFROST_PLUGIN_PORT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(port)
+    } else {
+        port
+    };
+    let value = request(port, &body).map_err(BifrostError::Config)?;
+    println!("{value}");
+    Ok(())
+}
+
+pub(super) fn schema() -> Value {
+    json!({
+        "name":"plugin",
+        "description":"List local instances, describe an instance for schemas, or run with instance, action and input. Supply a unique key only for writes and reuse it for retries.",
+        "inputSchema":{
+            "type":"object", "additionalProperties":false, "required":["op"],
+            "properties":{
+                "op":{"type":"string","enum":["list","describe","run"]},
+                "instance":{"type":"string"}, "action":{"type":"string"},
+                "input":{"type":"object"}, "key":{"type":"string"}, "revision":{"type":"integer"}
+            }
+        }
+    })
+}
+pub(super) async fn mcp(args: Value) -> std::result::Result<Value, String> {
+    if !matches!(args["op"].as_str(), Some("list" | "describe" | "run")) {
+        return Err("unsupported plugin operation".into());
+    }
+    let port = std::env::var("BIFROST_PLUGIN_PORT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .or_else(crate::process::read_runtime_port)
+        .ok_or("missing local plugin port")?;
+    tokio::task::spawn_blocking(move || {
+        let mut response = request(port, &args)?;
+        if args["op"] == "describe" {
+            if let Some(m) = response.as_object_mut() {
+                m.remove("react");
+            }
+        }
+        Ok(response)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}

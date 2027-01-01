@@ -48,6 +48,7 @@ STABLE_SHELL_TESTS=(
   "test_rules_admin_api.sh"
   "test_values_admin_api.sh"
   "test_scripts_admin_api.sh"
+  "test_plugin_center.sh"
   "test_system_admin_api.sh"
   "test_proxy_admin_api.sh"
   "test_admin_same_port_proxy.sh"

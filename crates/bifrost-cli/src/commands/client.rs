@@ -526,6 +526,7 @@ fn target_command(args: Vec<OsString>) -> Result<()> {
 
 pub(crate) fn validate_client_command(command: &Commands) -> Result<()> {
     let unsupported = match command {
+        Commands::Plugin(_)=>Some("plugin credentials are local-only"),
         Commands::Device { action: super::device::DeviceCommand::Bonjour { .. } } => Some("Run device bonjour locally on the connected Mac"),
         Commands::Status { tui: false, .. }
         | Commands::Rule { .. }
