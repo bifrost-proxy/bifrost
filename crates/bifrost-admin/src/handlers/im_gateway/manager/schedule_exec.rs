@@ -17,14 +17,13 @@ use crate::im_gateway::task_executor::{
     sha1_hex, truncate_preview, ImTaskExecutor, MatchContext, ScriptExecutionError,
 };
 use crate::im_gateway::types::{
-    script_task_input_preview, ImEvent, ImEventMessage, ImEventSource, ImMessageLog,
-    ImProviderConfig, ImProviderType, ImSchedule, ImTarget, ImTaskRun, MessageDirection,
-    MessageStatus, ScheduleTaskType, TaskRunStatus, TriggerSource,
+    script_task_input_preview, ImEvent, ImEventMessage, ImEventSource, ImProviderConfig,
+    ImSchedule, ImTarget, ImTaskRun, ScheduleTaskType, TaskRunStatus, TriggerSource,
 };
 
 use super::super::schedules::{
     finish_failed_run, resolve_schedule_message_target,
-    schedule_conversation_ref_from_external_result,
+    schedule_conversation_ref_from_external_result, send_schedule_bubble,
 };
 use super::super::*;
 
@@ -678,7 +677,7 @@ pub(crate) async fn execute_manager_schedule_once(
                         session
                             .history
                             .push(bifrost_agent::ChatMessage::assistant(&text));
-                        let _ = send_manager_schedule_bubble(
+                        let _ = send_schedule_bubble(
                             service,
                             schedule,
                             &text,
@@ -770,7 +769,7 @@ pub(crate) async fn deliver_manager_schedule_result(
     };
 
     let delivered =
-        send_manager_schedule_bubble(service, schedule, &message_text, "manager_schedule").await;
+        send_schedule_bubble(service, schedule, &message_text, "manager_schedule").await;
     task_run.delivery_status = Some(delivered.to_owned());
     let _ = service.run_store.update(task_run.clone());
 }
@@ -786,71 +785,7 @@ pub(crate) async fn send_schedule_auto_paused_alert(
         schedule.name, schedule.id, reason, schedule.id
     );
     let _ =
-        send_manager_schedule_bubble(service, schedule, &text, "manager_schedule_circuit_breaker")
-            .await;
-}
-
-async fn send_manager_schedule_bubble(
-    service: &ImGatewayService,
-    schedule: &ImSchedule,
-    text: &str,
-    trigger_tag: &str,
-) -> &'static str {
-    let (target, provider) = resolve_schedule_message_target(service, schedule);
-    let (Some(provider), Some(target)) = (provider, target) else {
-        return "failed";
-    };
-    let client = service.provider_client(&provider);
-    let send_result = match (provider.provider_type, client.feishu()) {
-        (ImProviderType::Feishu, Some(feishu)) => {
-            let uuid = uuid::Uuid::new_v4().to_string();
-            feishu
-                .send_post_markdown(&provider, &target, text, Some(&uuid))
-                .await
-        }
-        _ => {
-            client
-                .send_intent(
-                    &provider,
-                    &target,
-                    text,
-                    None,
-                    crate::im_gateway::delivery::Intent::Scheduled,
-                )
-                .await
-        }
-    };
-    let (status, message_id, error_msg) = match &send_result {
-        Ok(res) => (MessageStatus::Success, res.message_id.clone(), None),
-        Err(err) => (MessageStatus::from_error(err), None, Some(err.to_string())),
-    };
-    let _ = service.message_log_store.add(ImMessageLog {
-        id: uuid_short(),
-        provider_id: provider.id.clone(),
-        direction: MessageDirection::Outbound,
-        status,
-        timestamp: now_ms(),
-        target_id: Some(target.id),
-        target_name: Some(target.display_name),
-        message_id,
-        msg_type: Some(if provider.provider_type == ImProviderType::Feishu {
-            "post".to_string()
-        } else {
-            outbound_log_msg_type(&provider, "text")
-        }),
-        content_preview: Some(truncate_str(text, 200)),
-        content: Some(text.to_string()),
-        trigger: Some(format!("{trigger_tag}:{}", schedule.id)),
-        error: error_msg,
-        sender_open_id: None,
-        event_id: None,
-        reaction_added: None,
-    });
-    match status {
-        MessageStatus::Success => "delivered",
-        MessageStatus::Deferred => "deferred",
-        _ => "failed",
-    }
+        send_schedule_bubble(service, schedule, &text, "manager_schedule_circuit_breaker").await;
 }
 
 fn persist_manager_schedule_conversation_ref(

@@ -40,6 +40,7 @@ chrono = { version = "0.4", features = ["serde"] }
 chrono-tz.workspace = true
 cron.workspace = true
 parking_lot = "0.12"
+pulldown-cmark = { version = "0.13", default-features = false }
 rust-embed = { version = "8", features = ["interpolate-folder-path"] }
 mime_guess = "2"
 urlencoding = "2"

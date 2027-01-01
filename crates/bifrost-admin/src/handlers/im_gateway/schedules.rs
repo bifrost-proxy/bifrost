@@ -1307,6 +1307,81 @@ pub(super) fn finish_failed_run(run: &mut crate::im_gateway::types::ImTaskRun, e
     run.duration_ms = Some(ended.saturating_sub(run.started_at));
 }
 
+mod schedule_reply;
+
+pub(super) async fn send_schedule_bubble(
+    service: &ImGatewayService,
+    schedule: &ImSchedule,
+    text: &str,
+    trigger_tag: &str,
+) -> &'static str {
+    let (target, provider) = resolve_schedule_message_target(service, schedule);
+    let (Some(provider), Some(target)) = (provider, target) else {
+        return "failed";
+    };
+    let rendered;
+    let text = if matches!(
+        provider.provider_type,
+        ImProviderType::Weixin | ImProviderType::WeChat
+    ) {
+        rendered = schedule_reply::weixin_text(text);
+        rendered.as_str()
+    } else {
+        text
+    };
+    let client = service.provider_client(&provider);
+    let send_result = match (provider.provider_type, client.feishu()) {
+        (ImProviderType::Feishu, Some(feishu)) => {
+            let uuid = uuid::Uuid::new_v4().to_string();
+            feishu
+                .send_post_markdown(&provider, &target, text, Some(&uuid))
+                .await
+        }
+        _ => {
+            client
+                .send_intent(
+                    &provider,
+                    &target,
+                    text,
+                    None,
+                    crate::im_gateway::delivery::Intent::Scheduled,
+                )
+                .await
+        }
+    };
+    let (status, message_id, error_msg) = match &send_result {
+        Ok(res) => (MessageStatus::Success, res.message_id.clone(), None),
+        Err(err) => (MessageStatus::from_error(err), None, Some(err.to_string())),
+    };
+    let _ = service.message_log_store.add(ImMessageLog {
+        id: uuid_short(),
+        provider_id: provider.id.clone(),
+        direction: MessageDirection::Outbound,
+        status,
+        timestamp: now_ms(),
+        target_id: Some(target.id),
+        target_name: Some(target.display_name),
+        message_id,
+        msg_type: Some(if provider.provider_type == ImProviderType::Feishu {
+            "post".to_string()
+        } else {
+            outbound_log_msg_type(&provider, "text")
+        }),
+        content_preview: Some(truncate_str(text, 200)),
+        content: Some(text.to_string()),
+        trigger: Some(format!("{trigger_tag}:{}", schedule.id)),
+        error: error_msg,
+        sender_open_id: None,
+        event_id: None,
+        reaction_added: None,
+    });
+    match status {
+        MessageStatus::Success => "delivered",
+        MessageStatus::Deferred => "deferred",
+        _ => "failed",
+    }
+}
+
 pub(super) async fn send_schedule_run_notification(
     service: &ImGatewayService,
     schedule: &ImSchedule,
@@ -1315,6 +1390,20 @@ pub(super) async fn send_schedule_run_notification(
     if schedule.task_type == crate::im_gateway::types::ScheduleTaskType::Manager {
         super::manager::schedule_exec::deliver_manager_schedule_result(service, schedule, task_run)
             .await;
+        return;
+    }
+
+    if schedule.task_type == crate::im_gateway::types::ScheduleTaskType::Agent {
+        let body = schedule_reply::agent_body(
+            &schedule.name,
+            task_run.status,
+            task_run.agent_final_response.as_deref(),
+            task_run.stdout_preview.as_deref(),
+            schedule.max_output_bytes.min(4096) as usize,
+        );
+        let delivery = send_schedule_bubble(service, schedule, &body, "schedule").await;
+        task_run.delivery_status = Some(delivery.to_owned());
+        let _ = service.run_store.update(task_run.clone());
         return;
     }
 
