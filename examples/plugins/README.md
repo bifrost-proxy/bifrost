@@ -76,7 +76,7 @@ plugin audit
 {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"plugin","arguments":{"op":"run","instance":"lab","action":"palette","input":{}}}}
 ```
 
-MCP 提供 list、describe、skills、run 和受权限约束的 approval。未配置插件凭据时不注册。使用单独的成员凭据，切勿给 MCP 配置管理凭据。主动私聊的 Manager 会话按宿主入站身份匹配挂载，最长授权 15 分钟。使用已有 `bifrost agent spawn` 派发给同 Provider 和父会话的本地 Worker 时，只传递原挂载下的只读能力，限首次执行，结束后撤销，最迟在原到期时间失效。已授权的本地派发默认携带当前 Provider 和会话，显式指定的值仍由服务端与签发凭据比对。授予新权限需重新获取授权。群聊、被动跟进、回调、远程 Worker、重试与 Webhook 不自动授权。Runner 必须转发宿主提供的环境变量。不要把管理 token 放在服务进程、全局 shell 配置或 Runner 配置中。
+MCP 提供 list、describe、skills、run 和受权限约束的 approval。未配置插件凭据时不注册。使用单独的成员凭据，切勿给 MCP 配置管理凭据。主动私聊的 Manager 会话按宿主入站身份匹配挂载，最长授权 15 分钟。外部模型只获取只读能力。家庭积分私聊申请和确认由[宿主](../../design/plugin-p0.md)按明确用户输入处理。使用已有 `bifrost agent spawn` 派发给同 Provider 和父会话的本地 Worker 时，只传递原挂载下的只读能力，限首次执行，结束后撤销，最迟在原到期时间失效。已授权的本地派发默认携带当前 Provider 和会话，显式指定的值仍由服务端与签发凭据比对。授予新权限需重新获取授权。群聊、被动跟进、回调、远程 Worker、重试与 Webhook 不自动授权。Runner 必须转发宿主提供的环境变量。不要把管理 token 放在服务进程、全局 shell 配置或 Runner 配置中。
 
 [check.sh](studio/check.sh) 是现有 Manager 调度的外部预检脚本。它不属于安装内容。先由管理员将单独 browse 凭据放在工作区外的私有文件，配置运行环境的 `STUDIO_READER_FILE`、`STUDIO_INSTANCE`、`BIFROST_PLUGIN_PORT` 和可选 `BIFROST_BIN`。先手工执行 `sh examples/plugins/studio/check.sh`，空实例返回 NO_ACTION，有数据时只返回计数。需要定时时再通过现有 `agent schedule preview` 的 `--check-script-file` 核对脚本、目标与投递策略。无须新建系统服务。预检不应含管理密钥、原始记录或可执行的模型指令。
 

@@ -172,7 +172,7 @@ fn rule<'a>(m: &'a Manifest, action: &str) -> Result<&'a Rule> {
 }
 fn review(db: &Connection, actor: &Actor, instance: &str, r: &Rule) -> bool {
     actor.role == "owner"
-        || (actor.role != "worker"
+        || (!actor.read_only()
             && actor
                 .allowed(db, instance)
                 .is_ok_and(|p| p.contains(&r.permission)))
@@ -282,7 +282,7 @@ impl Ticket {
 
 pub(super) fn dispatch(db: &mut Connection, token: &str, cmd: Command) -> Result<(Value, bool)> {
     let actor = authenticate(db, token)?;
-    let result = if actor.role == "worker" {
+    let result = if actor.read_only() {
         Err(Error::Denied)
     } else {
         handle(db, token, cmd)

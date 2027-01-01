@@ -18,7 +18,10 @@ pub(in crate::plugins) fn select(
 ) -> Result<Value> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let actor = authenticate(&tx, token)?;
-    ensure(actor.role == "manager", "requires a private Manager turn")?;
+    ensure(
+        matches!(actor.role.as_str(), "manager" | "assistant"),
+        "requires a private Manager turn",
+    )?;
     let instance = report["instance"].as_str().ok_or(Error::Denied)?;
     let selection = Selection {
         reference: format!("[[bifrost-view:{}]]", fresh()),
@@ -50,7 +53,7 @@ impl Lease {
         let mut db = open(&self.dir).ok()?;
         let token = &self.token;
         let actor = authenticate(&db, token).ok()?;
-        if actor.role != "manager"
+        if !matches!(actor.role.as_str(), "manager" | "assistant")
             || actor.provider != provider
             || actor.member != member
             || actor.session != session

@@ -77,10 +77,10 @@ impl Browser {
         let origin = value("origin");
         let (scheme, host) = origin.split_once("://").ok_or(Error::Denied)?;
         let secure = scheme == "https";
-        if (!secure
-            && !(scheme == "http"
-                && matches!(host.split(':').next(), Some("localhost" | "127.0.0.1")))
-            && !(scheme == "http" && (host == "[::1]" || host.starts_with("[::1]:"))))
+        let local = matches!(host.split(':').next(), Some("localhost" | "127.0.0.1"))
+            || host == "[::1]"
+            || host.starts_with("[::1]:");
+        if !(secure || scheme == "http" && local)
             || host.is_empty()
             || !host.eq_ignore_ascii_case(value("host"))
             || !matches!(value("sec-fetch-site"), "" | "same-origin")
@@ -278,7 +278,7 @@ pub(super) fn recheck(db: &Connection, key: &str, actor: &Actor) -> Result<()> {
         )
         .optional()?;
     if let Some((plugin, generation, instance, issuer, source)) = row {
-        if actions::generation(db, &plugin)? != generation
+        if actions::generation(db, &plugin).ok().as_ref() != Some(&generation)
             || actor.allowed(db, &instance).is_err()
             || !issuer.is_empty() && !allowed_host(db, &serde_json::from_str(&issuer)?, &instance)?
             || !source.is_empty()

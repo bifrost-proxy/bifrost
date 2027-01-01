@@ -1828,3 +1828,131 @@ async fn plugin_reply_weixin_uses_native_image_or_text_and_respects_budget() {
             .all(|m| m["to_user_id"] == "user@im.wechat"));
     }
 }
+
+#[tokio::test]
+async fn plugin_reply_private_approval_across_loopback_providers() {
+    use crate::im_gateway::{
+        feishu::card_action::normalize_feishu_card_action_detailed, progress_card::tests::*,
+        weixin::weixin_tests::table_tests::*,
+    };
+    use serde_json::json;
+    let server = spawn_mock_feishu_progress_server().await;
+    let fs = mock_feishu_provider(&server.base_url);
+    let fc = ImProviderClient::Feishu(Arc::new(crate::im_gateway::feishu::FeishuProvider::new()));
+    let (wx, capture) = table_mock("ok").await;
+    let (dir, web) = crate::plugins::channel_family(&wx.id, &fs.id);
+    let wc = ImProviderClient::Weixin(Arc::new(ready(&dir, &wx)));
+    let logs = Arc::new(ImMessageLogStore::new(dir.path()));
+    let make = |p: &ImProviderConfig, text: &str| {
+        let mut e = group_test_event(&p.id, &uuid::Uuid::new_v4().to_string(), text, false, 1);
+        e.provider_type = p.provider_type;
+        e.event_type = "message.receive".into();
+        let (user, chat) = if p.provider_type == ImProviderType::Feishu {
+            ("ou_sender", "oc_private")
+        } else {
+            ("user@im.wechat", "user@im.wechat")
+        };
+        e.source.chat_type = Some("p2p".into());
+        e.source.user_id = Some(user.into());
+        e.source.chat_id = Some(chat.into());
+        e.source.message_id = Some(e.event_id.clone());
+        e.source.sender_type = Some("user".into());
+        e.message = Some(crate::im_gateway::types::ImEventMessage {
+            text: text.into(),
+            raw_type: Some("text".into()),
+            ..Default::default()
+        });
+        e
+    };
+    let wx_reply = async |e: &ImEvent| {
+        plugin_reply::handle_private(dir.path(), &wc, &wx, e, "wx", &logs).await
+    };
+    let fs_reply = async |e: &ImEvent| {
+        plugin_reply::handle_private(dir.path(), &fc, &fs, e, "fs", &logs).await
+    };
+    let last = || {
+        capture.lock().messages.last().expect("outbound")["item_list"][0]["text_item"]["text"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let response = || {
+        last()
+            .split_once("单独回复「")
+            .unwrap()
+            .1
+            .split_once('」')
+            .unwrap()
+            .0
+            .to_string()
+    };
+    assert!(!wx_reply(&make(&wx, "你好")).await);
+    assert_eq!(web("balance"), 32);
+    assert!(wx_reply(&make(&wx, "家庭积分 申请兑换2分 阅读")).await);
+    let confirm = make(&wx, &response());
+    let mut quoted = confirm.clone();
+    quoted.message.as_mut().unwrap().parent_id = Some("quote".into());
+    assert!(wx_reply(&quoted).await);
+    assert_eq!(web("list"), json!([]));
+    assert!(wx_reply(&confirm).await);
+    assert!(last().contains("已提交"));
+    assert!(wx_reply(&confirm).await);
+    assert_eq!(web("list").as_array().unwrap().len(), 1);
+    assert!(fs_reply(&make(&fs, "家庭积分 待审批")).await);
+    let card: serde_json::Value = serde_json::from_str(
+        server.message_payloads.lock().unwrap()[0]["content"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(card["schema"], "2.0");
+    assert!(card.to_string().contains("兑换 2 分"));
+    let value = &card["body"]["elements"][1]["behaviors"][0]["value"];
+    let raw = json!({"header":{"event_type":"card.action.trigger","event_id":"click"},"event":{"operator":{"open_id":"ou_sender"},"context":{"open_chat_id":"oc_private","open_message_id":"om_1"},"action":{"tag":"button","value":value}}});
+    let decode = |r: &serde_json::Value| {
+        normalize_feishu_card_action_detailed(r, &fs.id, now_ms(), fs.secret_ref.as_deref())
+    };
+    let mut altered = raw.clone();
+    altered["event"]["action"]["value"]["command"] = json!("/plugin_decide 000000000000");
+    assert!(decode(&altered).is_err());
+    assert!(normalize_feishu_card_action_detailed(&raw, &fs.id, now_ms(), None).is_err());
+    let mut stranger = raw.clone();
+    stranger["event"]["operator"]["open_id"] = json!("ou_other");
+    assert!(decode(&stranger).is_err());
+    assert!(normalize_feishu_card_action_detailed(
+        &raw,
+        &fs.id,
+        now_ms() + 301000,
+        fs.secret_ref.as_deref()
+    )
+    .is_err());
+    let (click, toast) = decode(&raw).unwrap().unwrap();
+    assert!(toast.to_string().contains("等待权限校验"));
+    let mut wrong = click.clone();
+    wrong.message.as_mut().unwrap().parent_id = Some("another".into());
+    assert!(fs_reply(&wrong).await);
+    assert_eq!(web("list")[0]["status"], "pending");
+    assert!(fs_reply(&click).await);
+    assert!(fs_reply(&click).await);
+    assert_eq!(web("list")[0]["status"], "approved");
+    assert_eq!(web("balance"), 32);
+    assert!(wx_reply(&make(&wx, "家庭积分 申请进度")).await);
+    let execute = make(&wx, &response());
+    // Simulate a failed final receipt after the actual approval commit.
+    let (broken, failed) = table_mock("oversize").await;
+    let broken_client = ImProviderClient::Weixin(Arc::new(ready(&dir, &broken)));
+    assert!(
+        plugin_reply::handle_private(dir.path(), &broken_client, &broken, &execute, "wx", &logs)
+            .await
+    );
+    assert_eq!(failed.lock().messages.len(), 1);
+    assert!(logs
+        .list()
+        .iter()
+        .any(|r| r.status == MessageStatus::Failed && r.message_id.is_none()));
+    assert_eq!(web("balance"), 30);
+    assert!(wx_reply(&execute).await);
+    assert_eq!(web("execute")["status"], "executed");
+    assert_eq!(web("balance"), 30);
+    assert!(logs.list().iter().all(|log| log.content.is_none()));
+}

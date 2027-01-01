@@ -18,7 +18,7 @@ mod space;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-pub(crate) use tests::selected_report;
+pub(crate) use tests::{channel_family, selected_report};
 
 use crate::handlers::{error_response, json_response, BoxBody};
 use access::{authenticate, Actor};

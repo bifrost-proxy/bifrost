@@ -280,6 +280,6 @@ mod worker;
 mod approval;
 mod delegation;
 mod family;
-pub(crate) use family::selected_report;
+pub(crate) use family::{channel_family, selected_report};
 mod identity;
 mod policy;

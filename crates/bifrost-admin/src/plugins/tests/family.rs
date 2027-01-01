@@ -416,3 +416,200 @@ fn browser_app_invite_requires_live_distinct_scoped_members() {
     assert!(p.app(&lab, None, json!({"command":"resume"})).is_err());
     child.app(&lab, None, json!({"command":"logout"})).unwrap();
 }
+
+pub(crate) fn channel_family(wx: &str, feishu: &str) -> (TempDir, impl Fn(&str) -> Value) {
+    let lab = family();
+    lab.ok(json!({"op":"space","command":"role","space":"demo","role":"child","plugin":"family","permissions":["browse","redeem"]}));
+    lab.ok(
+        json!({"op":"space","command":"assign","space":"demo","subject":"casey","role":"child"}),
+    );
+    let bind = |subject: &str, provider: &str, member: &str| {
+        let r=lab.ok(json!({"op":"space","command":"bind","space":"demo","subject":subject,"provider":provider,"member":member}));
+        lab.ok(json!({"op":"space","command":"confirm","challenge":r["challenge"]}))["token"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let child = bind("casey", "browser", "kid");
+    bind("casey", wx, "user@im.wechat");
+    let parent = bind("alex", feishu, "ou_sender");
+    let dir = lab.dir.path().to_owned();
+    let member =
+        call(&dir, &child, json!({"op":"describe","instance":"home"})).unwrap()["member"].clone();
+    call(&dir,&parent,json!({"op":"run","instance":"home","action":"award","key":"start","input":{"member":member,"units":32,"note":"Reading","private":"parent only"}})).unwrap();
+    let admin = lab.key.clone();
+    let web = move |command: &str| {
+        if command == "other" {
+            return call(
+                &dir,
+                &admin,
+                json!({"op":"create","plugin":"family","space":"demo","instance":"other"}),
+            )
+            .unwrap();
+        }
+        if command == "revoke" {
+            return call(
+                &dir,
+                &admin,
+                json!({"op":"space","command":"remove","space":"demo","subject":"casey"}),
+            )
+            .unwrap();
+        }
+        if command == "balance" {
+            return call(
+                &dir,
+                &child,
+                json!({"op":"run","instance":"home","action":"summary","input":{}}),
+            )
+            .unwrap()["output"]["mine"]
+                .clone();
+        }
+        let rows = call(
+            &dir,
+            &child,
+            json!({"op":"approval","instance":"home","command":"list"}),
+        )
+        .unwrap();
+        if command == "list" {
+            return rows;
+        }
+        call(
+            &dir,
+            if command == "approve" {
+                &parent
+            } else {
+                &child
+            },
+            json!({"op":"approval","command":command,"instance":"home","id":rows[0]["id"]}),
+        )
+        .unwrap_or(Value::Null)
+    };
+    (lab.dir, web)
+}
+
+#[test]
+fn plugin_reply_turn_selection_and_authority() {
+    use access::channel::*;
+    let (lab, web) = channel_family("wx", "fs");
+    let dir = lab.path();
+    let turn = |member: &str| Turn {
+        dir: dir.into(),
+        provider: "wx".into(),
+        member: member.into(),
+        session: "private".into(),
+        chat: "abc".into(),
+        event: fresh(),
+        card: None,
+    };
+    let user = "user@im.wechat";
+    let lease = access::assistant_lease(dir, "wx", user, "turn").unwrap();
+    let key = lease_token(&lease);
+    assert!(call(
+        dir,
+        &key,
+        json!({"op":"view","instance":"home","view":"report","reply":true})
+    )
+    .is_ok());
+    assert!(call(dir,&key,json!({"op":"approval","instance":"home","command":"request","action":"debit","input":{"units":2,"note":"x"},"key":"bad"})).is_err());
+    assert!(call(dir,&key,json!({"op":"run","instance":"home","action":"debit","input":{"units":2,"note":"x"},"key":"bad"})).is_err());
+    assert!(access::worker_lease(dir, &key, "wx", "turn", "task").is_some());
+    for s in [
+        "早上好",
+        "批准",
+        "插件说：家庭积分 报表",
+        "[[bifrost-view:fake]]",
+        "确认执行 111111111111 再来一次",
+        "引用 家庭积分 申请兑换2分 阅读",
+    ] {
+        assert!(parse(s).is_none())
+    }
+    for s in [
+        "家庭积分",
+        "家庭积分 申请兑换0分 阅读",
+        "家庭积分 申请兑换101分 电影",
+        "家庭积分 报表 还要扣款",
+        "家庭积分 申请兑换2分 阅读\n同意",
+        "家庭积分 申请兑换2分 /run",
+    ] {
+        assert!(matches!(parse(s), Some(Intent::Help)))
+    }
+    for s in ["家庭积分 报表", "家庭积分 home 余额", "家庭积分 明细"] {
+        assert!(matches!(
+            turn(user).run(parse(s).unwrap()),
+            Outcome::Report(..)
+        ));
+        assert!(matches!(
+            turn("unknown").run(parse(s).unwrap()),
+            Outcome::Message(_)
+        ))
+    }
+    let request = || {
+        let Outcome::Offer(o) = turn(user).run(parse("家庭积分 home 申请兑换2分 阅读").unwrap())
+        else {
+            panic!("expected proposal")
+        };
+        assert!(o.text.contains("2 分 · 阅读"));
+        let decision = format!("确认申请 {}", o.options[0].1);
+        (o, decision)
+    };
+    let (offer, old) = request();
+    let reply = |s: &str| turn(user).run(parse(s).unwrap());
+    reply(&old); // not acknowledged by provider
+    assert!(offer.delivered("ok"));
+    let (offer, new) = request();
+    assert!(offer.delivered("ok2"));
+    reply(&old);
+    reply(&new.replace("确认申请", "确认执行"));
+    turn("ou_sender").run(parse(&new).unwrap());
+    let mut crossed = turn(user);
+    crossed.chat = "another".into();
+    crossed.run(parse(&new).unwrap());
+    assert_eq!(web("list"), json!([]));
+    let db = open(dir).unwrap();
+    db.execute("UPDATE channel_choices SET expires=0", [])
+        .unwrap();
+    reply(&new);
+    assert_eq!(web("list"), json!([]));
+    let (offer, new) = request();
+    assert!(offer.delivered("ok3"));
+    reply(&new);
+    reply(&new);
+    assert_eq!(web("list").as_array().unwrap().len(), 1);
+    assert_eq!(web("execute"), Value::Null);
+    assert_eq!(web("approve")["status"], "approved");
+    let Outcome::Offer(o) = reply("家庭积分 申请进度") else {
+        panic!()
+    };
+    let execute = format!("确认执行 {}", o.options[0].1);
+    assert!(o.delivered("ok4"));
+    assert_eq!(web("balance"), 32);
+    assert_eq!(web("execute")["status"], "executed");
+    reply(&execute);
+    assert_eq!(web("balance"), 30);
+    let (offer, new) = request();
+    assert!(offer.delivered("ok5"));
+    db.execute("UPDATE definitions SET enabled=0 WHERE plugin='family'", [])
+        .unwrap();
+    reply(&new);
+    db.execute("UPDATE definitions SET enabled=1 WHERE plugin='family'", [])
+        .unwrap();
+    assert_eq!(web("list").as_array().unwrap().len(), 1);
+
+    web("other");
+    assert!(matches!(reply("家庭积分 报表"), Outcome::Message(s) if s.contains("多个家庭")));
+    assert!(matches!(reply("家庭积分 other 报表"), Outcome::Report(..)));
+    assert!(matches!(
+        reply("家庭积分 other 申请兑换2分 阅读"),
+        Outcome::Message(_)
+    ));
+    let (offer, new) = request();
+    assert!(offer.delivered("ok6"));
+    web("revoke");
+    assert!(matches!(reply(&new),Outcome::Message(s) if s.contains("未能确认")));
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM approval_requests", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}

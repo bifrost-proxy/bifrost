@@ -146,7 +146,7 @@ impl Access {
                     }
                 } else {
                     let mut rights = policy.rights(&permissions, scope);
-                    if actor.role == "worker" {
+                    if actor.read_only() {
                         rights.write.clear();
                         rights.remove = false;
                     }

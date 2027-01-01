@@ -1,4 +1,5 @@
 pub(super) mod app;
+pub(crate) mod channel;
 pub(super) mod reply;
 use super::*;
 use manifest::Component;
@@ -53,7 +54,7 @@ impl Actor {
             self.role,
             self.provider,
             self.member,
-            if self.role == "manager" {
+            if matches!(self.role.as_str(), "manager" | "assistant") {
                 hash(&self.session)
             } else {
                 self.session.clone()
@@ -88,9 +89,12 @@ impl Actor {
     pub fn legacy_member(&self) -> String {
         json!(["member", self.provider, self.member, ""]).to_string()
     }
+    pub fn read_only(&self) -> bool {
+        matches!(self.role.as_str(), "worker" | "assistant")
+    }
     pub fn allows(&self, permissions: &[String], action: &manifest::Action) -> bool {
         self.role == "owner"
-            || ((self.role != "worker" || action.mode == Mode::Read)
+            || ((!self.read_only() || action.mode == Mode::Read)
                 && permissions.contains(&action.permission))
     }
     pub fn permits(
@@ -270,7 +274,7 @@ pub(super) fn describe(db: &Connection, actor: &Actor, instance_id: &str) -> Res
     }
     let record_access = records::describe(db, actor, instance_id, &m)?;
     let react = if m.views.iter().any(|v| v.kind == manifest::ViewKind::React)
-        && !matches!(actor.role.as_str(), "worker" | "manager")
+        && !matches!(actor.role.as_str(), "worker" | "manager" | "assistant")
     {
         p.react
     } else {
@@ -312,6 +316,23 @@ pub(crate) fn manager_lease(
     member: &str,
     session: &str,
 ) -> Option<Lease> {
+    turn_lease(dir, provider, member, session, "manager")
+}
+pub(crate) fn assistant_lease(
+    dir: &Path,
+    provider: &str,
+    member: &str,
+    session: &str,
+) -> Option<Lease> {
+    turn_lease(dir, provider, member, session, "assistant")
+}
+fn turn_lease(
+    dir: &Path,
+    provider: &str,
+    member: &str,
+    session: &str,
+    role: &str,
+) -> Option<Lease> {
     if !dir.join("plugins.sqlite3").is_file() {
         return None;
     }
@@ -328,16 +349,7 @@ pub(crate) fn manager_lease(
     if mounts.is_empty() {
         return None;
     }
-    let token = issue(
-        &db,
-        "manager",
-        provider,
-        member,
-        session,
-        &mounts,
-        now() + 900,
-    )
-    .ok()?;
+    let token = issue(&db, role, provider, member, session, &mounts, now() + 900).ok()?;
     Some(Lease {
         dir: dir.to_owned(),
         token,
@@ -352,7 +364,10 @@ pub(crate) fn worker_lease(
 ) -> Option<Lease> {
     let db = open(dir).ok()?;
     let actor = authenticate(&db, parent).ok()?;
-    if actor.role != "manager" || actor.provider != provider || actor.session != session {
+    if !matches!(actor.role.as_str(), "manager" | "assistant")
+        || actor.provider != provider
+        || actor.session != session
+    {
         return None;
     }
     let expiry: i64 = db

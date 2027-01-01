@@ -2467,6 +2467,32 @@ pub(super) async fn run_event_loop_with_options(
         } else {
             ImEventRouter::match_routes(&event, &routes)
         };
+        if !is_group_event
+            && !is_doc_comment_event
+            && provider.is_manager_mode()
+            && inbound_dispatch.priority_worker_task_id.is_none()
+            && matched_worker_anchor.is_none()
+            && matches
+                .first()
+                .is_none_or(|m| matches!(m.route.action, ImRouteAction::AgentChat { .. }))
+            && agent_config_store.load().enabled
+        {
+            if let Some(context) = options.manager_context.as_ref() {
+                if plugin_reply::handle_private(
+                    &context.data_dir,
+                    &client,
+                    &provider,
+                    &event,
+                    &inbound_dispatch.session_key,
+                    &message_log_store,
+                )
+                .await
+                {
+                    pending_completion.complete();
+                    continue;
+                }
+            }
+        }
         if matches.is_empty() {
             // No route matched — try default agent chat if agent is enabled
             let agent_config = agent_config_store.load();
