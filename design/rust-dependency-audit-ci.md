@@ -191,6 +191,13 @@ dependency-audit:
 - 2026-06-19：`jsonwebtoken` 升级到 10.4 + `aws_lc_rs` provider、`tar 0.4.46`、`openssl 0.10.80`、`tauri 2.11.1+`、desktop `rand 0.7.3` 通过 Tauri 升级消除。
 - 未能安全关闭：`glib 0.18.5`（GTK/Tauri Linux stack）、`fxhash 0.2.1`（`bm25`）、`paste 1.0.15`（ASR/tokenizers/netstat2）、`proc-macro-error2 2.0.1`（`local-ip-address`）、桌面 `rand 0.7.3`（`tauri-utils/phf_codegen 0.8`）、桌面 `unic-*`（Tauri Linux stack）。
 
+### 2027-01-01 双锁文件升级
+
+- 根工作区与桌面端分别定向更新网络、JSON、证书根和撤回版本。根工作区同步升级 Zstd 组件，桌面端通过单实例插件更新 D-Bus 依赖。复核步骤见 [TC-RDA-14](../human_tests/rust-dependency-audit-ci.md)。
+- Admin 继承工作区的 `rusqlite 0.41.1`，保留 `bundled` 和 `backup`。启用 `fallible_uint` 以保留 IM 等模块的 `u64` 读写和越界错误。内置 SQLite 由 `libsqlite3-sys 0.39.1` 提供。两份锁文件统一到 `lru 0.18.5`。
+- Tauri 2.12.7 与 CLI 托盘均解析到 Tao 0.37.3。单独升级 CLI 到 Tao 0.38 会与旧版菜单库引入的 GTK 0.18 产生原生链接冲突。两份依赖图仍需要 [glib 回移补丁](../vendor/glib/BIFROST.md)。
+- 本轮未新增审计忽略项。停止维护的依赖仍需单独评估，重点包括时间处理、YAML 解析和 Linux D-Bus 相关上游库。
+
 ## Review / Fix / Test 闭环
 
 ### 第 1 轮

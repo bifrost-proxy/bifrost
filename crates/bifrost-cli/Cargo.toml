@@ -104,7 +104,7 @@ tracing-appender.workspace = true
 [target.'cfg(target_os = "macos")'.dependencies]
 tray-icon = "0.19"
 muda = "0.15"
-tao = { version = "0.31", default-features = false }
+tao = { version = "0.37.3", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png"] }
 fontdue = "0.9"
 core-foundation = "0.10"
@@ -140,5 +140,5 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
 [target.'cfg(target_os = "windows")'.dependencies]
 tray-icon = "0.19"
 muda = "0.15"
-tao = { version = "0.31", default-features = false }
+tao = { version = "0.37.3", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png", "ico"] }

@@ -232,6 +232,13 @@ PY`。
 4. `cargo test -p bifrost-admin admin_auth --lib` 通过，证明 JWT HS256 发放、校验、撤销路径在 `jsonwebtoken 10` + `aws_lc_rs` provider 下可用。
 5. `glib 0.18.5` 如仍存在，必须在设计文档中说明它来自 `tao` / Tauri Wry / GTK3 上游平台栈，且本轮没有新增 cargo-audit ignore 或强行跨 gtk-rs major patch 来隐藏风险。
 
+### TC-RDA-14 双锁文件安全审计与 SQLite 无符号整数兼容性
+
+1. 执行 `bash scripts/ci/sync-cargo-lockfiles.sh --check`，确认两份锁文件与清单一致。
+2. 执行 `cargo audit --deny unsound --deny yanked` 和 `cargo audit --no-fetch --deny unsound --deny yanked --file desktop/src-tauri/Cargo.lock`，用同一份 RustSec 数据库审计两个工作区。两条命令均应成功，单独记录停止维护的警告。
+3. 执行 `cargo tree --locked -e features -i rusqlite`，确认启用了 `bundled`、`backup` 和 `fallible_uint`。
+4. 执行 `SKIP_FRONTEND_BUILD=1 cargo test --locked -p bifrost-admin --lib im_gateway::group_context`，确认群聊上下文测试实际执行并通过，覆盖 SQLite 消息读写与时间戳转换。
+
 ## 清理步骤
 
 本测试不启动服务、不创建运行时数据目录，无需清理临时服务。`/tmp/bifrost-root-audit.json` 与 `/tmp/bifrost-desktop-audit.json` 可在验证完成后删除。若本地执行过程中产生 Cargo 编译缓存，可保留在标准 `target/` 目录中。
