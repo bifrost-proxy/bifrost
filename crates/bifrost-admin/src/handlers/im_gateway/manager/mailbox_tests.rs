@@ -699,7 +699,9 @@ async fn mailbox_context_injection_and_callback_formatting_work() {
     let service = Arc::new(ImGatewayService::new(dir.path()));
     configure_disabled_runner(&service);
     let feishu = provider_with_ws("feishu-ctx", ImProviderType::Feishu, Some("ou_owner"), &ws);
-    service.provider_store.add(feishu.clone()).unwrap();
+    service.provider_store.add(feishu).unwrap();
+    // Use the stored endpoint identity even when loopback overrides are disabled.
+    let feishu = service.provider_store.get("feishu-ctx").unwrap();
 
     let session_key = "feishu-ctx:ou_owner";
     let sent = service
@@ -2326,7 +2328,9 @@ async fn mailbox_policy_real_cli_credential_lifecycle() {
         Some("ou_owner"),
         d.path(),
     );
-    s.provider_store.add(cfg.clone()).unwrap();
+    s.provider_store.add(cfg).unwrap();
+    // Use the stored endpoint identity even when loopback overrides are disabled.
+    let cfg = s.provider_store.get("local-cli").unwrap();
     let session = "local-cli:ou_owner";
     let task = sample_worker_task("wt_cli", "local-cli", session, d.path());
     s.manager_store.create_task(&task).unwrap();
@@ -2398,7 +2402,9 @@ async fn mailbox_policy_revoked_alert_never_sent_on_replay() {
         Some("ou_owner"),
         d.path(),
     );
-    s.provider_store.add(provider.clone()).unwrap();
+    s.provider_store.add(provider).unwrap();
+    // Use the stored endpoint identity even when loopback overrides are disabled.
+    let provider = s.provider_store.get("revoked").unwrap();
     let session = "revoked:ou_owner";
     let task = sample_worker_task("wt_revoked", "revoked", session, d.path());
     s.manager_store.create_task(&task).unwrap();
@@ -2413,18 +2419,44 @@ async fn mailbox_policy_revoked_alert_never_sent_on_replay() {
     assert_eq!(st, StatusCode::CREATED, "{r}");
     let id = r["message"]["mailId"].as_str().unwrap();
     let l = s.manager_store.claim_mail(now_ms()).unwrap().unwrap();
-    let mut other = provider.clone();
-    other.app_id = Some("new-tenant".into());
-    s.provider_store.update(other).unwrap();
-    super::super::mail_replay::process(&s, l).await;
-    assert_eq!(s.manager_store.mail_state(id).as_deref(), Some("failed"));
-    assert!(s.message_log_store.list_by_provider("revoked").is_empty());
-    s.provider_store.update(provider.clone()).unwrap();
-    let old = s
+    let original = s
         .manager_store
         .mail_grant(&provider, session, None, now_ms())
         .unwrap();
     let url = format!("/_bifrost/api/im-gateway/manager/mailbox/{id}?mark_read=false");
+    assert_eq!(
+        with_cap(addr, Method::GET, &url, None, Some(&original))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let mut other = provider.clone();
+    other.app_id = Some("new-tenant".into());
+    s.provider_store.update(other).unwrap();
+    assert_eq!(
+        with_cap(addr, Method::GET, &url, None, Some(&original))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        send_http(addr, Method::GET, &url, None).await.0,
+        StatusCode::FORBIDDEN
+    );
+    super::super::mail_replay::process(&s, l).await;
+    assert_eq!(s.manager_store.mail_state(id).as_deref(), Some("failed"));
+    assert!(s.message_log_store.list_by_provider("revoked").is_empty());
+    s.provider_store.update(provider.clone()).unwrap();
+    assert_eq!(
+        with_cap(addr, Method::GET, &url, None, Some(&original))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let old = s
+        .manager_store
+        .mail_grant(&provider, session, None, now_ms())
+        .unwrap();
     assert_eq!(
         with_cap(addr, Method::GET, &url, None, Some(&old)).await.0,
         StatusCode::OK
@@ -2452,4 +2484,52 @@ fn mailbox_policy_mutation_classification() {
         });
         assert_eq!(c.risk_tier, RiskTier::Write);
     }
+}
+
+#[test]
+fn mailbox_policy_worker_first_report_deadline_and_new_turn() {
+    let d = tempfile::tempdir().unwrap();
+    let service = ImGatewayService::new(d.path());
+    let s = &service.manager_store;
+    let session = "clock-worker:ou_owner";
+    service
+        .provider_store
+        .add(provider_with_ws(
+            "clock-worker",
+            ImProviderType::Feishu,
+            Some("ou_owner"),
+            d.path(),
+        ))
+        .unwrap();
+    let cfg = service.provider_store.get("clock-worker").unwrap();
+    let task = sample_worker_task("wt_clock", "clock-worker", session, d.path());
+    s.create_task(&task).unwrap();
+    let grant = |clock| {
+        s.mail_grant(&cfg, session, Some(&task.task_id), clock)
+            .unwrap()
+    };
+    let valid = |token: &str, clock| matches!(s.mail_principal(token,std::slice::from_ref(&cfg),clock),Some(crate::im_gateway::mail_authority::Principal::Worker(id,_,_,_)) if id==task.task_id);
+    let start = 10_000;
+    let first = grant(start);
+    let deadline = start + 900_000;
+    assert!(valid(&first, deadline - 1));
+    assert!(!valid(&first, deadline));
+    // No use or implicit refresh on the original turn. Only the service issues a new grant.
+    let next = grant(deadline + 1);
+    assert!(!valid(&first, deadline + 2));
+    assert!(valid(&next, deadline + 2));
+    assert!(s
+        .update_task_state(
+            &task.task_id,
+            ManagerTaskStatus::Stopped,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(deadline + 3),
+            deadline + 3
+        )
+        .unwrap());
+    assert!(!valid(&next, deadline + 4));
 }
