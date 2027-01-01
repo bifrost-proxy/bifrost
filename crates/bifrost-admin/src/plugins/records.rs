@@ -1,0 +1,474 @@
+//! Instance-bound collections. Scripts never receive a SQL string or connection.
+//! The action snapshot is read-only; staged rows live only in SQLite TEMP.
+use super::*;
+use manifest::{Kind, Schema};
+use rusqlite::{params_from_iter, types::Value as Sql, OpenFlags};
+use std::{
+    cell::Cell,
+    collections::BTreeMap,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Clone)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Collection {
+    fields: Schema,
+    #[serde(default)]
+    indexes: Vec<String>,
+}
+type Collections = BTreeMap<String, Collection>;
+
+pub(super) fn validate(m: &Manifest) -> Result<()> {
+    ensure(
+        m.collections.len() <= 16
+            && m.collections.iter().all(|(name, c)| {
+                id(name)
+                    && !c.fields.is_empty()
+                    && manifest::unique(c.fields.keys().map(String::as_str))
+                    && c.indexes.len() <= 8
+                    && manifest::unique(c.indexes.iter().map(String::as_str))
+                    && c.indexes.iter().all(|key| {
+                        matches!(
+                            c.fields.get(key),
+                            Some(Kind::String | Kind::Boolean | Kind::Integer)
+                        )
+                    })
+            }),
+        "invalid collection schema or indexes",
+    )
+}
+
+pub(super) fn schema(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS record_rows(
+          instance TEXT NOT NULL, collection TEXT NOT NULL, id TEXT NOT NULL, doc TEXT NOT NULL,
+          seq INTEGER PRIMARY KEY AUTOINCREMENT, UNIQUE(instance,collection,id));
+        CREATE INDEX IF NOT EXISTS record_pages ON record_rows(instance,collection,seq);
+        CREATE TABLE IF NOT EXISTS record_index(
+          instance TEXT NOT NULL, collection TEXT NOT NULL, field TEXT NOT NULL,
+          value TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(instance,collection,field,value,id));
+        CREATE INDEX IF NOT EXISTS record_lookup ON record_index(instance,collection,id);
+    ",
+    )?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
+enum Request {
+    Get {
+        collection: String,
+        id: String,
+    },
+    Query {
+        collection: String,
+        options: Page,
+    },
+    Aggregate {
+        collection: String,
+        options: Aggregate,
+    },
+    Batch {
+        collection: String,
+        entries: Vec<Mutation>,
+    },
+    Insert {
+        collection: String,
+        id: String,
+        data: Value,
+    },
+    Update {
+        collection: String,
+        id: String,
+        data: Value,
+    },
+    Remove {
+        collection: String,
+        id: String,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Mutation {
+    op: Change,
+    collection: String,
+    id: String,
+    data: Option<Value>,
+}
+#[derive(Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum Change {
+    Insert,
+    Update,
+    Remove,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Page {
+    #[serde(default, rename = "where")]
+    conditions: BTreeMap<String, Value>,
+    after: Option<i64>,
+    #[serde(default)]
+    descending: bool,
+    limit: Option<u32>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Aggregate {
+    #[serde(default, rename = "where")]
+    conditions: BTreeMap<String, Value>,
+    op: Option<String>,
+    field: Option<String>,
+}
+
+pub(super) struct Session {
+    pub db: Connection,
+    instance: String,
+    failed: Cell<bool>,
+    remaining: Cell<usize>,
+    bytes: Cell<usize>,
+}
+impl Session {
+    pub fn new(db: &Connection, instance: &str) -> Result<Rc<Self>> {
+        let path = db.path().ok_or(Error::Invalid("missing plugin database"))?;
+        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        db.busy_timeout(Duration::from_millis(100))?;
+        db.execute_batch("
+            PRAGMA temp_store=MEMORY;
+            CREATE TEMP TABLE changes(collection TEXT,id TEXT,doc TEXT,seq INTEGER,PRIMARY KEY(collection,id));
+            CREATE TEMP TABLE entries(collection TEXT,field TEXT,value TEXT,id TEXT);
+        ")?;
+        Ok(Rc::new(Self {
+            db,
+            instance: instance.to_owned(),
+            failed: Cell::new(false),
+            remaining: Cell::new(128),
+            bytes: Cell::new(512 * 1024),
+        }))
+    }
+    pub fn bind(
+        self: &Rc<Self>,
+        collections: &Collections,
+        write: bool,
+    ) -> impl Fn(String) -> String + 'static {
+        let session = Rc::clone(self);
+        let definitions = collections.clone();
+        let deadline = Instant::now() + Duration::from_millis(250);
+        self.db
+            .progress_handler(1000, Some(move || Instant::now() >= deadline));
+        move |text| {
+            if !session.failed.get() {
+                if let Ok(value) = session.request(&definitions, write, &text) {
+                    return value;
+                }
+                session.failed.set(true);
+            }
+            String::new()
+        }
+    }
+    pub fn finish(&self) -> Result<()> {
+        self.db.progress_handler(0, None::<fn() -> bool>);
+        ensure(!self.failed.get(), "record operation rejected")
+    }
+    fn charge(&self, n: usize) -> Result<()> {
+        self.bytes.set(
+            self.bytes
+                .get()
+                .checked_sub(n)
+                .ok_or(Error::Invalid("record byte budget exceeded"))?,
+        );
+        Ok(())
+    }
+    fn request(&self, defs: &Collections, write: bool, text: &str) -> Result<String> {
+        ensure(text.len() <= 256 * 1024, "record request too large")?;
+        self.charge(text.len())?;
+        let req: Request = serde_json::from_str(text)?;
+        let cost = if let Request::Batch { entries, .. } = &req {
+            entries.len()
+        } else {
+            1
+        };
+        ensure(
+            cost > 0 && cost <= self.remaining.get(),
+            "record operation limit",
+        )?;
+        self.remaining.set(self.remaining.get() - cost);
+        let out = match req {
+            Request::Get {
+                collection,
+                id: key,
+            } => {
+                ensure(
+                    defs.contains_key(&collection) && id(&key),
+                    "invalid record key",
+                )?;
+                self.get(&collection, &key)?
+                    .map(|(_, s)| s)
+                    .unwrap_or_else(|| "null".to_owned())
+            }
+            Request::Query {
+                collection,
+                options,
+            } => self.query(defs, collection, options)?,
+            Request::Aggregate {
+                collection,
+                options,
+            } => self.aggregate(defs, collection, options)?,
+            req => {
+                ensure(write, "read cannot mutate records")?;
+                let changes = match req {
+                    Request::Batch {
+                        collection,
+                        entries,
+                    } => {
+                        ensure(collection.is_empty(), "invalid batch")?;
+                        entries
+                    }
+                    Request::Insert {
+                        collection,
+                        id,
+                        data,
+                    } => vec![Mutation {
+                        op: Change::Insert,
+                        collection,
+                        id,
+                        data: Some(data),
+                    }],
+                    Request::Update {
+                        collection,
+                        id,
+                        data,
+                    } => vec![Mutation {
+                        op: Change::Update,
+                        collection,
+                        id,
+                        data: Some(data),
+                    }],
+                    Request::Remove { collection, id } => vec![Mutation {
+                        op: Change::Remove,
+                        collection,
+                        id,
+                        data: None,
+                    }],
+                    _ => unreachable!(),
+                };
+                for delta in changes {
+                    self.change(defs, delta)?;
+                }
+                "true".to_owned()
+            }
+        };
+        self.charge(out.len())?;
+        Ok(out)
+    }
+    fn get(&self, name: &str, key: &str) -> Result<Option<(i64, String)>> {
+        let staged: Option<(i64, Option<String>)> = self
+            .db
+            .query_row(
+                "SELECT seq,doc FROM changes WHERE collection=? AND id=?",
+                params![name, key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((seq, doc)) = staged {
+            return Ok(doc.map(|d| (seq, d)));
+        }
+        Ok(self
+            .db
+            .query_row(
+                "SELECT seq,doc FROM record_rows WHERE instance=? AND collection=? AND id=?",
+                params![self.instance, name, key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+    fn change(&self, defs: &Collections, delta: Mutation) -> Result<()> {
+        let Mutation {
+            op,
+            collection: name,
+            id: key,
+            data,
+        } = delta;
+        ensure(id(&key), "invalid record key")?;
+        let def = defs
+            .get(&name)
+            .ok_or(Error::Invalid("unknown collection"))?;
+        let old = self.get(&name, &key)?;
+        ensure(
+            old.is_none() == (op == Change::Insert) && data.is_none() == (op == Change::Remove),
+            "record conflict",
+        )?;
+        self.db.execute(
+            "DELETE FROM entries WHERE collection=? AND id=?",
+            params![name, key],
+        )?;
+        let doc = if let Some(data) = data {
+            check(&def.fields, &data)?;
+            let text = encode(&data)?;
+            ensure(text.len() <= 8192, "record too large")?;
+            for field in &def.indexes {
+                let value = encode(&data[field])?;
+                ensure(value.len() <= 512, "index too large")?;
+                self.db.execute(
+                    "INSERT INTO entries VALUES(?,?,?,?)",
+                    params![name, field, value, key],
+                )?;
+            }
+            Some(text)
+        } else {
+            None
+        };
+        // Replacing a tombstone must keep the position that the final upsert
+        // will retain, even if remove and insert occur in different batches.
+        self.db.execute(
+            "INSERT INTO changes VALUES(?,?,?,COALESCE(?,
+                MAX((SELECT COALESCE(MAX(seq),0) FROM record_rows),
+                    (SELECT COALESCE(MAX(seq),0) FROM changes))+1))
+             ON CONFLICT(collection,id) DO UPDATE SET doc=excluded.doc",
+            params![name, key, doc, old.map(|pair| pair.0)],
+        )?;
+        Ok(())
+    }
+
+    // Never interpolate plugin data into SQL. All variable conditions use the
+    // same index lookup with separately bound field names and JSON scalars.
+    fn visible(
+        &self,
+        def: &Collection,
+        name: String,
+        conditions: BTreeMap<String, Value>,
+    ) -> Result<(String, Vec<Sql>)> {
+        let mut args = vec![self.instance.clone().into(), name.into()];
+        let mut main = String::from(
+            "SELECT seq,id,doc FROM record_rows r WHERE instance=?1 AND collection=?2
+            AND NOT EXISTS(SELECT 1 FROM changes c WHERE c.collection=?2 AND c.id=r.id)",
+        );
+        let mut temp =
+            String::from("SELECT seq,id,doc FROM changes WHERE collection=?2 AND doc IS NOT NULL");
+        for (field, val) in conditions {
+            ensure(
+                def.indexes.contains(&field),
+                "condition needs a declared index",
+            )?;
+            let a = args.len() + 1;
+            let b = a + 1;
+            args.push(field.into());
+            args.push(encode(&val)?.into());
+            main.push_str(&format!(" AND id IN (SELECT id FROM record_index WHERE instance=?1 AND collection=?2 AND field=?{a} AND value=?{b})"));
+            temp.push_str(&format!(" AND id IN (SELECT id FROM entries WHERE collection=?2 AND field=?{a} AND value=?{b})"));
+        }
+        Ok((format!("({main} UNION ALL {temp})"), args))
+    }
+
+    fn query(&self, defs: &Collections, name: String, page: Page) -> Result<String> {
+        let def = defs
+            .get(&name)
+            .ok_or(Error::Invalid("unknown collection"))?;
+        let limit = page.limit.unwrap_or(20);
+        let after = page
+            .after
+            .unwrap_or(if page.descending { i64::MAX } else { 0 });
+        ensure(
+            (1..=100).contains(&limit) && after >= 0,
+            "invalid record page",
+        )?;
+        let (from, mut args) = self.visible(def, name, page.conditions)?;
+        args.push(after.into());
+        args.push(i64::from(limit + 1).into());
+        let order = if page.descending {
+            "seq<? ORDER BY seq DESC"
+        } else {
+            "seq>? ORDER BY seq"
+        };
+        let mut stmt = self.db.prepare(&format!(
+            "SELECT seq,id,doc FROM {from} WHERE {order} LIMIT ?"
+        ))?;
+        let mut list = stmt.query(params_from_iter(args))?;
+        let mut page = Vec::new();
+        let mut cursor = None;
+        let mut seq = 0i64;
+        let mut bytes = 0;
+        while let Some(row) = list.next()? {
+            let text: String = row.get(2)?;
+            bytes += text.len() + 128;
+            if page.len() == limit as usize || bytes > 56 * 1024 {
+                cursor = Some(seq);
+                break;
+            }
+            seq = row.get(0)?;
+            page.push(
+                json!({"id":row.get::<_,String>(1)?,"data":serde_json::from_str::<Value>(&text)?}),
+            );
+        }
+        encode(&json!({"rows":page,"next":cursor}))
+    }
+    fn aggregate(&self, defs: &Collections, name: String, options: Aggregate) -> Result<String> {
+        let def = defs
+            .get(&name)
+            .ok_or(Error::Invalid("unknown collection"))?;
+        let (from, mut args) = self.visible(def, name, options.conditions)?;
+        let op = options.op.as_deref().unwrap_or("count");
+        let expression = match (op, options.field) {
+            ("count", None) => "count(*)".to_owned(),
+            ("sum" | "min" | "max" | "avg", Some(field))
+                if matches!(def.fields.get(&field), Some(Kind::Integer | Kind::Number)) =>
+            {
+                args.push(format!("$.\"{field}\"").into());
+                format!("{op}(json_extract(doc,?{}))", args.len())
+            }
+            _ => return Err(Error::Invalid("invalid aggregate")),
+        };
+        Ok(self.db.query_row(
+            &format!("SELECT json_quote({expression}) FROM {from}"),
+            params_from_iter(args),
+            |r| r.get(0),
+        )?)
+    }
+    pub fn apply(&self, tx: &Connection) -> Result<()> {
+        let mut stmt = self
+            .db
+            .prepare("SELECT collection,id,doc FROM changes ORDER BY seq")?;
+        let mut list = stmt.query([])?;
+        while let Some(row) = list.next()? {
+            let name: String = row.get(0)?;
+            let key: String = row.get(1)?;
+            let doc: Option<String> = row.get(2)?;
+            tx.execute(
+                "DELETE FROM record_index WHERE instance=? AND collection=? AND id=?",
+                params![self.instance, name, key],
+            )?;
+            if let Some(text) = doc {
+                tx.execute(
+                    "INSERT INTO record_rows(instance,collection,id,doc) VALUES(?,?,?,?)
+                    ON CONFLICT(instance,collection,id) DO UPDATE SET doc=excluded.doc",
+                    params![self.instance, name, key, text],
+                )?;
+            } else {
+                tx.execute(
+                    "DELETE FROM record_rows WHERE instance=? AND collection=? AND id=?",
+                    params![self.instance, name, key],
+                )?;
+            }
+        }
+        let mut stmt = self
+            .db
+            .prepare("SELECT collection,field,value,id FROM entries")?;
+        let mut indexes = stmt.query([])?;
+        while let Some(row) = indexes.next()? {
+            tx.execute(
+                "INSERT INTO record_index(instance,collection,field,value,id) VALUES(?,?,?,?,?)",
+                params![
+                    self.instance,
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?
+                ],
+            )?;
+        }
+        Ok(())
+    }
+}

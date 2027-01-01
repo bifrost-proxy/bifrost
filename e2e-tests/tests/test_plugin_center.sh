@@ -63,4 +63,5 @@ plugin install "$ROOT/examples/plugins/studio"
 plugin run first palette | jq -e '.output.total==1'
 plugin run second palette | jq -e '.output.total==0'
 plugin audit | jq -e 'any(.[]; .outcome=="rejected")'
+python3 "$ROOT/e2e-tests/test_utils/plugin_records.py"
 echo "Plugin center E2E passed"

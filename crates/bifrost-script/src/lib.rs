@@ -3,7 +3,7 @@ mod engine;
 mod error;
 mod pac;
 mod plugin;
-pub use plugin::{run_plugin, validate_plugin_view};
+pub use plugin::{run_plugin, run_plugin_with_db, validate_plugin_view};
 mod sandbox;
 mod types;
 

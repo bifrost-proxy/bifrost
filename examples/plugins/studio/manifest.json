@@ -3,12 +3,27 @@
   "title": "Color studio · 调色室",
   "version": "1.0.0",
   "host": ">=0.0.243, <1",
-  "permissions": ["browse", "paint"],
-  "mounts": [["browse"], ["browse", "paint"]],
+  "permissions": [
+    "browse",
+    "paint"
+  ],
+  "mounts": [
+    [
+      "browse"
+    ],
+    [
+      "browse",
+      "paint"
+    ]
+  ],
   "data": {
     "version": 1,
-    "fields": { "swatches": "array" },
-    "initial": { "swatches": [] }
+    "fields": {
+      "swatches": "array"
+    },
+    "initial": {
+      "swatches": []
+    }
   },
   "actions": [
     {
@@ -22,7 +37,8 @@
         "total": "integer",
         "swatches": "array",
         "names": "array",
-        "series": "array"
+        "series": "array",
+        "balance": "integer"
       }
     },
     {
@@ -30,9 +46,67 @@
       "description": "Add one swatch using a name and #RRGGBB color",
       "mode": "write",
       "permission": "paint",
-      "input": { "name": "string", "color": "string" },
-      "example": { "name": "Lagoon", "color": "#007D83" },
-      "output": { "total": "integer" }
+      "input": {
+        "name": "string",
+        "color": "string"
+      },
+      "example": {
+        "name": "Lagoon",
+        "color": "#007D83"
+      },
+      "output": {
+        "total": "integer"
+      }
+    },
+    {
+      "id": "redeem",
+      "description": "Spend color credits atomically",
+      "mode": "write",
+      "permission": "paint",
+      "input": {
+        "units": "integer"
+      },
+      "example": {
+        "units": 1
+      },
+      "output": {
+        "balance": "integer"
+      }
+    },
+    {
+      "id": "supply",
+      "description": "Add a batch of sample credits with a short reference",
+      "mode": "write",
+      "permission": "paint",
+      "input": {
+        "count": "integer",
+        "note": "string"
+      },
+      "example": {
+        "count": 2,
+        "note": "Workshop"
+      },
+      "output": {
+        "balance": "integer"
+      }
+    },
+    {
+      "id": "history",
+      "description": "Page through the studio ledger, start at cursor zero",
+      "mode": "read",
+      "permission": "paint",
+      "input": {
+        "after": "integer",
+        "limit": "integer"
+      },
+      "example": {
+        "after": 0,
+        "limit": 20
+      },
+      "output": {
+        "rows": "array",
+        "next": "integer"
+      }
     }
   ],
   "views": [
@@ -41,17 +115,49 @@
       "title": "Palette · 调色板",
       "kind": "declarative",
       "query": "palette",
-      "actions": ["paint"],
+      "actions": [
+        "paint",
+        "redeem"
+      ],
       "components": [
-        { "type": "statistic", "label": "Swatches · 色样数", "field": "total" },
-        { "type": "form", "label": "Add swatch · 添加色样", "action": "paint" },
-        { "type": "chart", "label": "Mix · 配色比例", "field": "series" },
-        { "type": "list", "label": "Names · 色名", "field": "names" },
+        {
+          "type": "statistic",
+          "label": "Swatches · 色样数",
+          "field": "total"
+        },
+        {
+          "type": "statistic",
+          "label": "Credits · 可用色点",
+          "field": "balance"
+        },
+        {
+          "type": "form",
+          "label": "Add swatch · 添加色样",
+          "action": "paint"
+        },
+        {
+          "type": "form",
+          "label": "Redeem · 兑换",
+          "action": "redeem"
+        },
+        {
+          "type": "chart",
+          "label": "Mix · 配色比例",
+          "field": "series"
+        },
+        {
+          "type": "list",
+          "label": "Names · 色名",
+          "field": "names"
+        },
         {
           "type": "table",
           "label": "Collection · 色样集",
           "field": "swatches",
-          "columns": ["name", "color"]
+          "columns": [
+            "name",
+            "color"
+          ]
         }
       ]
     },
@@ -60,7 +166,24 @@
       "title": "Gallery · 画廊",
       "kind": "react",
       "query": "palette",
-      "actions": ["paint"]
+      "actions": [
+        "paint",
+        "redeem"
+      ]
     }
-  ]
+  ],
+  "collections": {
+    "ledger": {
+      "fields": {
+        "kind": "string",
+        "name": "string",
+        "color": "string",
+        "units": "integer"
+      },
+      "indexes": [
+        "kind",
+        "color"
+      ]
+    }
+  }
 }

@@ -19,6 +19,8 @@ pub(super) struct Manifest {
     pub version: String,
     pub host: String,
     pub data: Data,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub collections: BTreeMap<String, records::Collection>,
     pub permissions: Vec<String>,
     pub mounts: Vec<Vec<String>>,
     pub actions: Vec<Action>,
@@ -33,8 +35,8 @@ pub(super) struct Data {
     pub initial: Value,
 }
 
-type Schema = BTreeMap<String, Kind>;
-#[derive(Debug, Deserialize, Serialize, PartialEq)]
+pub(super) type Schema = BTreeMap<String, Kind>;
+#[derive(Debug, Deserialize, Serialize, PartialEq, Clone)]
 #[serde(rename_all = "lowercase")]
 pub(super) enum Kind {
     String,
@@ -113,7 +115,7 @@ pub(super) fn id(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
         && !matches!(s, "__proto__" | "constructor" | "prototype" | "." | "..")
 }
-fn unique<'a>(names: impl Iterator<Item = &'a str>) -> bool {
+pub(super) fn unique<'a>(names: impl Iterator<Item = &'a str>) -> bool {
     let mut seen = HashSet::new();
     names.into_iter().all(|n| id(n) && seen.insert(n)) && seen.len() <= 64
 }
@@ -166,6 +168,7 @@ impl Package {
         let m = &self.manifest;
         m.version()?;
         m.compatible()?;
+        records::validate(m)?;
         ensure(
             id(&m.id)
                 && !m.title.trim().is_empty()

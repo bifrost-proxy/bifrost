@@ -1,0 +1,202 @@
+use super::*;
+
+fn history(instance: &str, after: i64, limit: i64) -> Value {
+    json!({"op":"run","instance":instance,"action":"history","input":{"after":after,"limit":limit}})
+}
+
+#[test]
+fn records_large_ledger_is_paged_indexed_and_isolated() {
+    let lab = Lab::new();
+    let schema = lab.ok(json!({"op":"records","instance":"a"}));
+    assert_eq!(schema["ledger"]["indexes"], json!(["kind", "color"]));
+    let grant = lab.ok(mount("remote"));
+    assert!(matches!(
+        call(
+            lab.dir.path(),
+            grant["token"].as_str().unwrap(),
+            json!({"op":"records","instance":"a"})
+        ),
+        Err(Error::Denied)
+    ));
+    let note = "x".repeat(1000);
+    for i in 0..4 {
+        let v = json!({"op":"run","action":"supply","instance":"a","key":format!("part{i}"),
+            "input":{"count":48,"note":note}});
+        let receipt = lab.ok(v.clone());
+        assert_eq!(receipt["output"]["balance"], (i + 1) * 48);
+        assert_eq!(lab.ok(v), receipt);
+    }
+    let db = open(lab.dir.path()).unwrap();
+    let bytes: i64 = db
+        .query_row("SELECT sum(length(doc)) FROM record_rows", [], |r| r.get(0))
+        .unwrap();
+    assert!(bytes > 128 * 1024);
+    let mut cursor = 0;
+    let mut all = std::collections::HashSet::new();
+    loop {
+        let p = lab.ok(history("a", cursor, 100));
+        let page = p["output"]["rows"].as_array().unwrap();
+        assert!(!page.is_empty() && page.len() < 100);
+        for row in page {
+            assert!(all.insert(row["id"].as_str().unwrap().to_owned()));
+            assert_eq!(row["data"]["name"], note);
+        }
+        cursor = p["output"]["next"].as_i64().unwrap();
+        if cursor == 0 {
+            break;
+        }
+    }
+    assert_eq!(all.len(), 192);
+    assert_eq!(lab.ok(history("b", 0, 10))["output"]["rows"], json!([]));
+    lab.reject(history("a", 0, 101));
+    assert_eq!(lab.ok(paint("add"))["output"]["total"], 1);
+    let palette = lab.ok(read("a"));
+    assert_eq!(palette["output"]["balance"], 193);
+    assert_eq!(palette["output"]["swatches"][0]["name"], "Iris");
+}
+
+#[test]
+fn records_concurrent_redemption_never_overdraws() {
+    let lab = Lab::new();
+    lab.ok(paint("add"));
+    let attempt = |i| {
+        json!({"op":"run","action":"redeem","instance":"a",
+                              "input":{"units":1},"key":format!("try{i}")})
+    };
+    let dir = lab.dir.path();
+    let key = &lab.key;
+    let results = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..6)
+            .map(|i| scope.spawn(move || call(dir, key, attempt(i))))
+            .collect();
+        threads
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    let idx = results.iter().position(|r| r.is_ok()).unwrap();
+    assert_eq!(&lab.ok(attempt(idx)), results[idx].as_ref().unwrap());
+    let read = lab.ok(read("a"));
+    assert_eq!(read["revision"], 2);
+    assert_eq!(read["output"]["balance"], 0);
+    assert_eq!(
+        lab.ok(history("a", 0, 50))["output"]["rows"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+fn probe(body: &str, read_only: bool) -> Lab {
+    let dir = tempfile::tempdir().unwrap();
+    let key = initialize(dir.path()).unwrap();
+    let lab = Lab { dir, key };
+    let mut package = install_studio();
+    let name = if read_only {
+        "palette(_, host) {"
+    } else {
+        "paint({ name, color }, host) {"
+    };
+    let script = package["package"]["script"].as_str().unwrap();
+    assert!(script.contains(name));
+    package["package"]["script"] =
+        json!(script.replace(name, &format!("{name} const db=host.db; {body}")));
+    lab.ok(package);
+    lab.ok(json!({"op":"create","plugin":"studio","space":"lab","instance":"a"}));
+    lab
+}
+
+#[test]
+fn records_crud_and_aggregates_include_staged_changes_and_preserve_order() {
+    let lab = probe(
+        r#"
+        const key="ledger", a={kind:"a",color:"red",units:2,name:"a"};
+        if (!db.get(key,"a")) {
+            db.insert(key,"a",a);
+            db.insert(key,"b",{...a,units:6});
+        } else {
+            db.remove(key,"a");
+            db.insert(key,"a",a);
+            if(db.query(key,{limit:1}).rows[0].id!=="a")throw Error();
+            db.update(key,"a",{...a,color:"blue",units:4});
+            if(db.get(key,"a").units!==4) throw Error();
+            if(db.query(key,{where:{color:"red",kind:"a"}}).rows.length!==1) throw Error();
+            for(const [op,expected] of [["max",6],["min",4],["avg",5],["sum",10]]) {
+              if(db.aggregate(key,{op,field:"units"})!==expected)throw Error();
+            }
+            db.remove(key,"b");
+            if(db.get(key,"b")!==null)throw Error();
+        }
+        return {total:db.aggregate(key,{where:{kind:"a"}})};
+    "#,
+        false,
+    );
+    assert_eq!(lab.ok(paint("create"))["output"]["total"], 2);
+    assert_eq!(lab.ok(paint("change"))["output"]["total"], 1);
+    let rows = lab.ok(history("a", 0, 100));
+    assert_eq!(
+        rows["output"]["rows"],
+        json!([{"id":"a","data":{"kind":"a","color":"blue","units":4,"name":"a"}}])
+    );
+    let db = open(lab.dir.path()).unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM record_index", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+}
+
+#[test]
+fn records_rejections_poison_the_whole_action_even_when_caught() {
+    for invalid in [
+        "db.remove('ledger','missing')", "db.update('ledger','b',data)",
+        "db.insert('ledger','a',data)", "db.insert('ledger','b',{})",
+        "db.insert('ledger','b',{...data,name:'x'.repeat(8193)})",
+        "db.insert('ledger','b',{...data,kind:'x'.repeat(513)})",
+        "db.batch([{op:'insert',collection:'ledger',id:'x',data},{op:'remove',collection:'bad',id:'y'}])",
+        "db.batch([])", "db.get('other','x')", "db.query('ledger',{where:{name:'a'}})",
+        "db.query('ledger',{sql:'SELECT 1'})", "db.aggregate('ledger',{op:'sum',field:'color'})",
+        "db.aggregate('ledger',{op:'not-an-aggregate'})",
+        "for(let i=0;i<129;i++) db.get('ledger','a')",
+    ]{
+        let lab=probe(&format!(r#"const data={{kind:"a",color:"red",units:2,name:"a"}};
+            db.insert("ledger","a",data); host.set({{swatches:[{{name:"x",color:"red"}}]}});
+            try {{ {invalid} }} catch (_) {{}} return {{total:1}};"#),false);
+        lab.reject(paint("attempt"));
+        assert_eq!(lab.ok(read("a"))["revision"],0);
+        let db=open(lab.dir.path()).unwrap();
+        for table in ["record_rows","record_index","receipts"] {
+            assert_eq!(db.query_row(&format!("SELECT count(*) FROM {table}"),[],|r|r.get::<_,i64>(0)).unwrap(),0,"{invalid}");
+        }
+    }
+    let lab = probe("try {db.remove('ledger','a')} catch (_) {}", true);
+    lab.reject(read("a"));
+    for (field, value) in [
+        ("indexes", json!(["missing"])),
+        ("indexes", json!(["kind", "kind"])),
+        ("fields", json!({})),
+    ] {
+        let mut bad = install_studio();
+        bad["package"]["manifest"]["collections"]["ledger"][field] = value;
+        let p: Package = serde_json::from_value(bad["package"].clone()).unwrap();
+        assert!(p.validate().is_err());
+    }
+}
+
+#[test]
+fn records_late_transaction_failure_rolls_back_the_entire_action() {
+    let lab = Lab::new();
+    let db = open(lab.dir.path()).unwrap();
+    db.execute_batch("CREATE TRIGGER reject_success BEFORE INSERT ON audit
+        WHEN NEW.outcome='ok' AND NEW.verb='paint' BEGIN SELECT RAISE(ABORT,'simulated disk error'); END;").unwrap();
+    lab.reject(paint("once"));
+    assert_eq!(lab.ok(read("a"))["revision"], 0);
+    assert_eq!(lab.ok(read("a"))["output"]["balance"], 0);
+    db.execute_batch("DROP TRIGGER reject_success").unwrap();
+    assert_eq!(lab.ok(paint("once"))["revision"], 1);
+    assert_eq!(lab.ok(paint("once"))["revision"], 1);
+    assert_eq!(lab.ok(read("a"))["output"]["balance"], 1);
+}

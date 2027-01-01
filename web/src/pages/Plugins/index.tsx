@@ -11,6 +11,7 @@ import {
   Space,
   Spin,
   Tag,
+  Tabs,
   Typography,
   theme,
 } from "antd";
@@ -25,6 +26,7 @@ import ToolboxBreadcrumb from "../../components/ToolboxBreadcrumb";
 import { connect, type Catalog } from "./model";
 import Workspace from "./Workspace";
 import Management from "./Management";
+import Collections from "./Collections";
 import styles from "./index.module.css";
 
 export default function Plugins() {
@@ -130,11 +132,14 @@ function Center({ secret, lock }: { secret: string; lock: () => void }) {
         </Space>
         <Space wrap>
           {store?.role === "owner" && (
-            <Button icon={<SettingOutlined />} onClick={() => setManage(true)}>
+            <Button
+              icon={<SettingOutlined aria-hidden="true" />}
+              onClick={() => setManage(true)}
+            >
               {zh ? "管理" : "Manage"}
             </Button>
           )}
-          <Button icon={<LockOutlined />} onClick={lock}>
+          <Button icon={<LockOutlined aria-hidden="true" />} onClick={lock}>
             {zh ? "锁定" : "Lock"}
           </Button>
         </Space>
@@ -187,12 +192,29 @@ function Center({ secret, lock }: { secret: string; lock: () => void }) {
       )}
       {store?.role === "owner" && (
         <Drawer
+          size="min(840px, 100vw)"
           open={manage}
           destroyOnHidden
           onClose={() => setManage(false)}
           title={t("toolbox.tool.plugins.title")}
         >
-          <Management api={api} store={store} refresh={refresh} />
+          <Tabs
+            destroyOnHidden
+            items={[
+              {
+                key: "general",
+                label: zh ? "插件与实例" : "Plugins & instances",
+                children: (
+                  <Management api={api} store={store} refresh={refresh} />
+                ),
+              },
+              {
+                key: "collections",
+                label: zh ? "数据集合" : "Collections",
+                children: <Collections api={api} store={store} />,
+              },
+            ]}
+          />
         </Drawer>
       )}
     </>

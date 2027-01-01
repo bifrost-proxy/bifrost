@@ -8,11 +8,11 @@ function Gallery({ data, sdk, locale, actions }) {
     ["Iris", "#7165CD"],
     ["Apricot", "#F09958"],
   ];
-  const paint = async ([name, color]) => {
+  const invoke = async (action, input) => {
     setPending(true);
     setError("");
     try {
-      await sdk.run("paint", { name, color });
+      await sdk.run(action, input);
     } catch {
       setError(zh ? "写入失败，请重试" : "Could not save. Try again.");
     } finally {
@@ -56,11 +56,21 @@ function Gallery({ data, sdk, locale, actions }) {
           {
             key: name,
             disabled: pending,
-            onClick: () => paint([name, color]),
+            onClick: () => invoke("paint", { name, color }),
             style: { borderBottom: "4px solid " + color },
           },
           "+ " + name,
         ),
+      ),
+    h("p", null, (zh ? "可用色点" : "Credits") + " · " + data.balance),
+    actions.includes("redeem") &&
+      h(
+        "button",
+        {
+          disabled: pending || data.balance < 1,
+          onClick: () => invoke("redeem", { units: 1 }),
+        },
+        zh ? "兑换 1 色点" : "Redeem 1 credit",
       ),
     h("p", { role: "alert" }, error),
   );

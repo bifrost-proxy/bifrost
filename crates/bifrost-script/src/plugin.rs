@@ -6,13 +6,28 @@ use serde_json::Value;
 const MAX_BYTES: usize = 256 * 1024;
 
 const ENTRY: &str = r#"
-        (function(request, actions) {
+        (function(request, actions, perform) {
             "use strict";
             if (!request.action) {
                 return JSON.stringify(Object.keys(actions).filter(k => typeof actions[k] === 'function'));
             }
             let state = request.state;
+            const invoke = (op, collection, args) => {
+                const response = perform(JSON.stringify({op, collection, ...args}));
+                if (!response) throw Error('record operation rejected');
+                return JSON.parse(response);
+            };
+            const db = Object.freeze({
+                get: (collection, id) => invoke("get", collection, {id}),
+                insert: (collection, id, data) => invoke("insert", collection, {id, data}),
+                update: (collection, id, data) => invoke("update", collection, {id, data}),
+                remove: (collection, id) => invoke("remove", collection, {id}),
+                query: (collection, options = {}) => invoke("query", collection, {options}),
+                aggregate: (collection, options = {}) => invoke("aggregate", collection, {options}),
+                batch: entries => invoke("batch", "", {entries}),
+            });
             const host = Object.freeze({
+                db,
                 revision: request.revision,
                 get: () => state,
                 set: next => {
@@ -53,6 +68,16 @@ pub fn validate_plugin_view(source: &str) -> Result<()> {
 /// The script evaluates to a map of synchronous actions. A null action probes
 /// exports during install. JS can propose a new snapshot but cannot commit it.
 pub fn run_plugin(source: &str, request: &Value) -> Result<Value> {
+    run_plugin_with_db(source, request, |_| String::new())
+}
+
+/// The callback only receives serialized record requests. The caller binds
+/// its instance and transaction, and checks failures even if JS catches them.
+pub fn run_plugin_with_db(
+    source: &str,
+    request: &Value,
+    perform: impl Fn(String) -> String + 'static,
+) -> Result<Value> {
     let args = request.to_string();
     let invalid = || ScriptError::ExecutionFailed("invalid or oversized plugin data".into());
     if source.len() > MAX_BYTES || args.len() > MAX_BYTES {
@@ -67,7 +92,8 @@ pub fn run_plugin(source: &str, request: &Value) -> Result<Value> {
         let arg = ctx.json_parse(args).map_err(failed)?;
         let code = format!("'use strict'; (\n{source}\n)");
         let actions: rquickjs::Object = ctx.eval(code).map_err(failed)?;
-        let out: String = call.call((arg, actions)).map_err(failed)?;
+        let db = rquickjs::Function::new(ctx.clone(), perform).map_err(failed)?;
+        let out: String = call.call((arg, actions, db)).map_err(failed)?;
         if out.len() > MAX_BYTES {
             return Err(invalid());
         }

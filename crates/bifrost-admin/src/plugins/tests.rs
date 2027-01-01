@@ -266,4 +266,5 @@ async fn plugins_http_limits_authorization_and_conflict() {
     lab.reject(invalid_mount);
 }
 
+mod records;
 mod worker;

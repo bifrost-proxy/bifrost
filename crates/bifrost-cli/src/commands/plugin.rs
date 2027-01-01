@@ -61,6 +61,10 @@ enum Command {
     Uninstall {
         plugin: String,
     },
+    /// Inspect collection schemas for an instance (owner only)
+    Records {
+        instance: String,
+    },
     /// Show the latest 100 audit entries
     Audit,
     /// Invoke an action. For writes supply a unique --key, reused only on retry.
@@ -188,6 +192,7 @@ pub fn handle(args: PluginArgs, port: u16) -> Result<()> {
         Command::Enable { plugin } => json!({"op":"enable","plugin":plugin}),
         Command::Disable { plugin } => json!({"op":"disable","plugin":plugin}),
         Command::Uninstall { plugin } => json!({"op":"uninstall","plugin":plugin}),
+        Command::Records { instance } => json!({"op":"records","instance":instance}),
         Command::Audit => json!({"op":"audit"}),
         Command::Run {
             instance,

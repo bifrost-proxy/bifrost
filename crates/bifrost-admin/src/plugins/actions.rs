@@ -62,7 +62,8 @@ pub(super) fn run(db: &mut Connection, token: &str, call: Call) -> Result<(Value
     result
 }
 fn execute(db: &mut Connection, token: &str, call: &Call) -> Result<(Value, bool)> {
-    let tx = db.transaction()?;
+    let session = records::Session::new(db, &call.instance)?;
+    let tx = session.db.unchecked_transaction()?;
     let actor = authenticate(&tx, token)?;
     if actor.role != "owner" {
         actor.allowed(&tx, &call.instance)?;
@@ -92,13 +93,15 @@ fn execute(db: &mut Connection, token: &str, call: &Call) -> Result<(Value, bool
     if call.revision.is_some_and(|v| v != revision) {
         return Err(Error::Conflict);
     }
-    tx.commit()?;
-
-    // Keep untrusted code outside SQLite transactions, including read locks.
+    // WAL read snapshot and private temporary tables only. JS cannot acquire
+    // a writer lock on the main database.
+    let store = session.bind(&m.collections, write);
     let snapshot: Value = serde_json::from_str(&state)?;
     let request = json!({"input":call.input,"state":snapshot,"revision":revision,"write":write,"action":call.action});
-    let result = bifrost_script::run_plugin(&p.script, &request)
+    let result = bifrost_script::run_plugin_with_db(&p.script, &request, store)
         .map_err(|_| Error::Invalid("plugin execution failed or timed out"))?;
+    session.finish()?;
+    tx.commit()?;
     check(&action.output, &result["output"])?;
     check(&m.data.fields, &result["state"])?;
     let next = encode(&result["state"])?;
@@ -129,6 +132,7 @@ fn execute(db: &mut Connection, token: &str, call: &Call) -> Result<(Value, bool
         {
             return Err(Error::Conflict);
         }
+        session.apply(&tx)?;
         tx.execute(
             "INSERT INTO receipts VALUES(?,?,?,?,?)",
             params![

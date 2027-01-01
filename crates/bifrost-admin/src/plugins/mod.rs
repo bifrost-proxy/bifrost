@@ -2,6 +2,7 @@
 pub(crate) mod access;
 mod actions;
 mod manifest;
+mod records;
 #[cfg(test)]
 mod tests;
 
@@ -49,6 +50,7 @@ fn fresh() -> String {
 fn open(dir: &Path) -> Result<Connection> {
     let db = Connection::open(dir.join("plugins.sqlite3"))?;
     db.busy_timeout(std::time::Duration::from_secs(2))?;
+    records::schema(&db)?;
     Ok(db)
 }
 /// Local bootstrap only. Never expose the owner token via Admin or a file.
@@ -87,6 +89,9 @@ enum Op {
     },
     List {},
     Describe {
+        instance: String,
+    },
+    Records {
         instance: String,
     },
     Audit {},
@@ -152,7 +157,10 @@ fn dispatch(db: &mut Connection, token: &str, op: Op) -> Result<(Value, bool)> {
         authenticate(db, token)?.owner()?;
         package.validate()?;
     }
-    let read = matches!(op, Op::List {} | Op::Describe { .. } | Op::Audit {});
+    let read = matches!(
+        op,
+        Op::Records { .. } | Op::List {} | Op::Describe { .. } | Op::Audit {}
+    );
     let tx = db.transaction_with_behavior(if read {
         TransactionBehavior::Deferred
     } else {
@@ -250,6 +258,10 @@ fn dispatch(db: &mut Connection, token: &str, op: Op) -> Result<(Value, bool)> {
                 "unknown mount",
             )?;
             ("unmount", mount)
+        }
+        Op::Records { instance } => {
+            let (plugin, _, _) = access::instance(&tx, instance)?;
+            return Ok((json!(package(&tx, &plugin)?.manifest.collections), false));
         }
         Op::Audit {} => {
             return Ok((
