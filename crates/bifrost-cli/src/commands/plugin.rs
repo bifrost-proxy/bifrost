@@ -1,3 +1,4 @@
+mod lifecycle;
 use bifrost_core::{BifrostError, Result};
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
@@ -14,8 +15,36 @@ pub struct PluginArgs {
 #[derive(Debug, Subcommand)]
 #[command(disable_help_subcommand = true)]
 enum Command {
-    /// Generate the local owner credential once. Protect the returned token.
+    /// Generate a local owner token and one-time recovery code. Protect both secrets.
     Init,
+    /// Rotate an owner token or recover with the offline code. Local CLI only.
+    #[command(subcommand)]
+    Credential(lifecycle::Credential),
+    /// Sign, publish and distribute offline releases.
+    #[command(subcommand)]
+    Release(lifecycle::Release),
+    /// Snapshot this plugin and its instances.
+    Backup {
+        plugin: String,
+    },
+    /// Inspect the installed digest, publisher and backup IDs.
+    History {
+        plugin: String,
+    },
+    /// Restore the latest backup of an earlier version including its data.
+    Rollback {
+        plugin: String,
+        version: String,
+        #[arg(long)]
+        confirm_permissions: bool,
+    },
+    /// Restore a specific backup including its code and data, keeping current grants only.
+    Restore {
+        plugin: String,
+        backup: String,
+        #[arg(long)]
+        confirm_permissions: bool,
+    },
     /// Show the JSON tool contract
     Help,
     /// List authorized instances and their Space
@@ -28,6 +57,8 @@ enum Command {
     #[command(alias = "upgrade")]
     Install {
         directory: PathBuf,
+        #[command(flatten)]
+        review: lifecycle::Review,
     },
     /// Create an isolated instance
     #[command(alias = "instance")]
@@ -108,18 +139,20 @@ fn read_package(directory: PathBuf) -> Result<Value> {
     Ok(json!({"manifest":manifest,"script":script,"react":react}))
 }
 pub(super) const TOKEN: &str = "BIFROST_PLUGIN_TOKEN";
-pub(super) fn credential() -> Option<String> {
-    let managed = [
+fn managed() -> bool {
+    [
         "BIFROST_MANAGER_TASK_ID",
         "BIFROST_MANAGER_SESSION",
         "BIFROST_EXTERNAL_CLI_WORKER",
     ]
     .iter()
-    .any(|k| std::env::var_os(k).is_some());
+    .any(|k| std::env::var_os(k).is_some())
+}
+pub(super) fn credential() -> Option<String> {
     std::env::var("BIFROST_PLUGIN_AGENT_TOKEN")
         .ok()
         .or_else(|| {
-            if managed {
+            if managed() {
                 None
             } else {
                 std::env::var(TOKEN).ok()
@@ -163,17 +196,29 @@ pub fn handle(args: PluginArgs, port: u16) -> Result<()> {
             println!("{help}");
             return Ok(());
         }
-        Command::Init => {
-            let dir = bifrost_storage::data_dir();
-            std::fs::create_dir_all(&dir)?;
-            let token = bifrost_admin::plugins::initialize(&dir).map_err(BifrostError::Config)?;
-            println!("{}", json!({"token":token}));
-            return Ok(());
+        Command::Init => return lifecycle::bootstrap(),
+        Command::Credential(command) => return lifecycle::credential_command(command),
+        Command::Release(command) => return lifecycle::release(command, port),
+        Command::Backup { plugin } => json!({"op":"backup","plugin":plugin}),
+        Command::History { plugin } => json!({"op":"history","plugin":plugin}),
+        Command::Rollback {
+            plugin,
+            version,
+            confirm_permissions,
+        } => {
+            json!({"op":"rollback","plugin":plugin,"version":version,"confirm_permissions":confirm_permissions})
+        }
+        Command::Restore {
+            plugin,
+            backup,
+            confirm_permissions,
+        } => {
+            json!({"op":"restore","plugin":plugin,"backup":backup,"confirm_permissions":confirm_permissions})
         }
         Command::List => json!({"op":"list"}),
         Command::Describe { instance } => json!({"op":"describe","instance":instance}),
-        Command::Install { directory } => {
-            json!({"op":"install","package":read_package(directory)?})
+        Command::Install { directory, review } => {
+            review.apply(json!({"op":"install","package":read_package(directory)?}))
         }
         Command::Create {
             plugin,
