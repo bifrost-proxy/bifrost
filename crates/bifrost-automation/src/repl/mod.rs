@@ -19,12 +19,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use parking_lot::{Mutex, RwLock};
-use rquickjs::context::EvalOptions;
-use rquickjs::{
-    AsyncContext, AsyncRuntime, Ctx, Error as QjsError, Function, JobError, Promise,
+use bifrost_sandbox::js::{
+    self, AsyncContext, Ctx, Error as QjsError, EvalOptions, Function, JobError, Promise,
     Value as JsValue,
 };
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::runtime::Handle as TokioHandle;
@@ -525,7 +524,6 @@ fn spawn_repl_session_thread(
 }
 
 struct ReplWorkerRuntime {
-    runtime: AsyncRuntime,
     context: AsyncContext,
     eval_state: Rc<RefCell<EvalContextState>>,
     interrupt: Arc<InterruptControl>,
@@ -538,20 +536,14 @@ async fn init_repl_runtime(
     services: &Arc<ReplHostServices>,
     tokio_handle: &TokioHandle,
 ) -> Result<ReplWorkerRuntime> {
-    let runtime = AsyncRuntime::new()
-        .map_err(|e| AutomationError::ComputerUse(format!("quickjs runtime init failed: {e}")))?;
-    runtime.set_memory_limit(MEMORY_LIMIT_BYTES).await;
-    runtime.set_max_stack_size(MAX_STACK_SIZE_BYTES).await;
-
     let interrupt = Arc::new(InterruptControl::new(services.abort_switch.clone()));
     let interrupt_cb = interrupt.clone();
-    runtime
-        .set_interrupt_handler(Some(Box::new(move || interrupt_cb.should_interrupt())))
-        .await;
-
-    let context = AsyncContext::full(&runtime)
+    let context =
+        bifrost_sandbox::async_session(MEMORY_LIMIT_BYTES, MAX_STACK_SIZE_BYTES, move || {
+            interrupt_cb.should_interrupt()
+        })
         .await
-        .map_err(|e| AutomationError::ComputerUse(format!("quickjs context init failed: {e}")))?;
+        .map_err(|e| AutomationError::ComputerUse(format!("quickjs session init failed: {e}")))?;
     let eval_state = Rc::new(RefCell::new(EvalContextState::default()));
     let in_flight_async = Arc::new(AtomicUsize::new(0));
     let idle_notify = Arc::new(Notify::new());
@@ -572,7 +564,6 @@ async fn init_repl_runtime(
         .await?;
 
     Ok(ReplWorkerRuntime {
-        runtime,
         context,
         eval_state,
         interrupt,
@@ -732,7 +723,7 @@ fn install_host_bindings<'js>(
         let sid = session_id.clone();
         let func = Function::new(
             ctx.clone(),
-            move |ctx: Ctx<'js>, op: String, args_json: String| -> rquickjs::Result<Promise<'js>> {
+            move |ctx: Ctx<'js>, op: String, args_json: String| -> js::Result<Promise<'js>> {
                 if let Some(err_json) = check_interrupt_host_error(&intr) {
                     return Promise::wrap_future(&ctx, async move { Some(err_json) });
                 }
@@ -892,7 +883,7 @@ fn install_host_bindings<'js>(
         let repl_sid = session_id.clone();
         let func = Function::new(
             ctx.clone(),
-            move |ctx: Ctx<'js>, op: String, args_json: String| -> rquickjs::Result<Promise<'js>> {
+            move |ctx: Ctx<'js>, op: String, args_json: String| -> js::Result<Promise<'js>> {
                 if let Some(err_json) = check_interrupt_host_error(&intr) {
                     return Promise::wrap_future(&ctx, async move { Some(err_json) });
                 }
@@ -1013,7 +1004,7 @@ fn install_host_bindings<'js>(
         let idle = idle_notify.clone();
         let func = Function::new(
             ctx.clone(),
-            move |ctx: Ctx<'js>, ms: f64| -> rquickjs::Result<Promise<'js>> {
+            move |ctx: Ctx<'js>, ms: f64| -> js::Result<Promise<'js>> {
                 if let Some(err_json) = check_interrupt_host_error(&intr) {
                     return Promise::wrap_future(&ctx, async move { Some(err_json) });
                 }
@@ -1205,7 +1196,7 @@ fn install_host_bindings<'js>(
                   surface: String,
                   op: String,
                   args_json: String|
-                  -> rquickjs::Result<Promise<'js>> {
+                  -> js::Result<Promise<'js>> {
                 if let Some(err_json) = check_interrupt_host_error(&intr) {
                     return Promise::wrap_future(&ctx, async move { Some(err_json) });
                 }
@@ -1436,7 +1427,7 @@ async fn execute_eval_in_context(
     worker.interrupt.disarm();
     let _ = tokio::time::timeout(
         Duration::from_millis(IDLE_DRAIN_TIMEOUT_MS),
-        worker.runtime.idle(),
+        worker.context.runtime().idle(),
     )
     .await;
 

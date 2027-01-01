@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-exclude = ["vendor/glib"]
+exclude = ["vendor/glib", "vendor/bifrost-chrono", "vendor/sysproxy"]
 members = [
   "crates/agent",
   "crates/bifrost-command",
@@ -18,6 +18,7 @@ members = [
   "crates/bifrost-power",
   "crates/bifrost-tests",
   "crates/bifrost-e2e",
+  "crates/bifrost-sandbox",
   "crates/bifrost-script",
 ]
 
@@ -77,7 +78,7 @@ ipnet = "2.9"
 lazy_static = "1.4"
 rcgen = { version = "0.14", features = ["pem", "x509-parser"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-lru = "0.16"
+lru = "0.18.5"
 parking_lot = "0.12"
 webpki-roots = "1.0"
 serde_json = "1.0"
@@ -100,13 +101,12 @@ reqwest = { version = "0.12", default-features = false, features = [
 ] }
 openssl-probe = "0.2"
 uuid = { version = "1.10", features = ["v4", "v7"] }
-rusqlite = { version = "0.33", features = ["bundled", "backup"] }
+rusqlite = { version = "0.41.1", features = ["bundled", "backup", "fallible_uint"] }
 rand = "0.8.6"
 url = "2.5"
 urlencoding = "2.1"
-chrono = "0.4"
-chrono-tz = "0.10"
-cron = "0.17"
+chrono = { package = "bifrost-chrono", path = "vendor/bifrost-chrono" }
+cron = "0.18"
 once_cell = "1.19"
 sysproxy = "0.3"
 time = "0.3"

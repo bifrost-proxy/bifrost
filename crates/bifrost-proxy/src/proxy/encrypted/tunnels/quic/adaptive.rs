@@ -78,6 +78,7 @@ struct Load {
     loss_window: Option<u64>,
     repair_window: Option<u64>,
     disrupted: bool,
+    arm_reopen: bool,
     delivered_flight: u64,
     pressured: bool,
     can_probe: bool,
@@ -105,6 +106,8 @@ fn observe(old: ConnectionStats, now: ConnectionStats, elapsed: Duration) -> Opt
     let rtt = now.path.rtt;
     let delay =
         !min.is_zero() && rtt.saturating_sub(min) > (min / 2).max(Duration::from_millis(20));
+    let queued =
+        !min.is_zero() && rtt.saturating_sub(min) >= (min / 10).max(Duration::from_millis(5));
     let bdp = (net_rate as f64 * rtt.as_secs_f64()) as u64;
     let measured = !rtt.is_zero() && rtt <= elapsed / 4 && net_rate > 0;
     let severe = lost.saturating_mul(4) >= packets && lost_bytes.saturating_mul(4) >= bytes;
@@ -141,17 +144,19 @@ fn observe(old: ConnectionStats, now: ConnectionStats, elapsed: Duration) -> Opt
     } else {
         bdp.saturating_mul(3).max(now.path.cwnd.saturating_mul(2))
     };
+    let severe_burst =
+        measured && lost.saturating_mul(2) >= packets && lost_bytes.saturating_mul(2) >= bytes;
     Some(Load {
         rate,
         net_rate,
         loss_window,
         repair_window: repair.then_some(retained),
-        // A severe loss burst can also leave the sender at its floor
-        // with no RTT increase. Require both counters before arming.
-        disrupted: delay
-            || (measured
-                && lost.saturating_mul(2) >= packets
-                && lost_bytes.saturating_mul(2) >= bytes),
+        // Only severe delay (>50% & >20 ms) or >=50% loss burst rejects an
+        // active reopen trial; normal ~5-10 ms pacing ripples must not roll back.
+        disrupted: delay || severe_burst,
+        // Arm reopen on any queued bottleneck (even when BBR holds queue delay
+        // down to ~5-10 ms) or >=50% loss burst.
+        arm_reopen: delay || queued || severe_burst,
         delivered_flight: if repair && lost_bytes < bytes / 2 && lost < packets / 2 {
             bdp
         } else {
@@ -327,10 +332,16 @@ impl Policy {
                     self.decision.rollbacks = self.decision.rollbacks.saturating_add(1);
                     self.change("rollback", restored, load.rate);
                     self.recent_repair = 0;
-                    // Exponential cooldown (8 -> 16 -> 32 samples, i.e. 4s -> 8s -> 16s)
-                    // prevents thrashing on a persistent bottleneck while allowing a later
-                    // reopen once a longer temporary bottleneck actually clears.
-                    self.cooldown = 8u8.saturating_mul(1u8 << prev_attempts.min(2));
+                    // Congestion-aware exponential cooldown:
+                    // - Real disruption or invalid feedback: full 8 -> 16 -> 32 samples (4s -> 8s -> 16s).
+                    // - Clean unqueued probe (no harm done, just waiting for bottleneck to lift):
+                    //   shorter 2 -> 4 -> 8 -> 16 samples (1s -> 2s -> 4s -> 8s) so post-release
+                    //   recovery is not paralyzed for 4 full seconds.
+                    self.cooldown = if load.disrupted || !load.can_probe {
+                        8u8.saturating_mul(1u8 << prev_attempts.min(2))
+                    } else {
+                        2u8.saturating_mul(1u8 << prev_attempts.min(3))
+                    };
                     self.reopen = Reopen::Cut {
                         before: prev_before,
                         stable: false,
@@ -370,7 +381,7 @@ impl Policy {
                         .max(load.headroom)
                 };
                 if target < current {
-                    if load.disrupted {
+                    if load.arm_reopen {
                         let (before, attempts) = match self.reopen {
                             Reopen::Cut {
                                 before, attempts, ..
@@ -382,8 +393,10 @@ impl Policy {
                             stable: false,
                             attempts,
                         };
-                    } else {
-                        self.reopen = Reopen::Inactive;
+                    } else if let Reopen::Cut { stable, .. } = &mut self.reopen {
+                        // Preserve an already-armed bottleneck reopen across a
+                        // follow-up low-delay cut while requiring fresh stability.
+                        *stable = false;
                     }
                     self.probe_rate = load.net_rate;
                     self.change("pressure", target, load.rate);
@@ -481,6 +494,7 @@ mod tests {
             loss_window: None,
             repair_window: None,
             disrupted: false,
+            arm_reopen: false,
             delivered_flight: 0,
             pressured,
             can_probe: false,
@@ -560,7 +574,7 @@ mod tests {
         let fast = recovery_sample(2_000_000, 1_000_000, 50);
         let queued = recovery_sample(3_000_000, 1_000_000, 80);
         let unmeasured = recovery_sample(3_000_000, 1_000_000, 0);
-        for after in [fast, queued, unmeasured] {
+        for (after, expected_cooldown) in [(fast, 2), (queued, 8), (unmeasured, 8)] {
             let mut p = after_queue();
             p.step(Some(fast), 1);
             p.step(Some(fast), 1);
@@ -569,7 +583,8 @@ mod tests {
             assert_eq!(p.decision.reason, "rollback");
             assert_eq!(p.decision.rollbacks, 1);
             assert_eq!(p.recent_repair, 0);
-            for _ in 0..8 {
+            assert_eq!(p.cooldown, expected_cooldown);
+            for _ in 0..expected_cooldown {
                 assert_eq!(p.step(Some(fast), 1), None);
                 assert_eq!(p.decision.window_bytes, FLOOR);
             }
@@ -623,38 +638,39 @@ mod tests {
     #[test]
     fn failed_reopen_rearms_with_exponential_cooldown_and_recovers_after_bottleneck_lifts() {
         let fast = recovery_sample(2_000_000, 1_000_000, 50);
+        let queued = recovery_sample(2_000_000, 1_000_000, 80);
         let gain = recovery_sample(3_000_000, 1_000_000, 50);
         let mut p = after_queue();
 
-        // Attempt 1 fires prematurely while bottleneck is still present -> rolls back, cooldown = 8.
+        // Attempt 1 rolls back cleanly (!disrupted) -> short cooldown = 2.
         p.step(Some(fast), 1);
         p.step(Some(fast), 1);
         assert_eq!(p.decision.window_bytes, 8 * FLOOR);
         assert_eq!(p.step(Some(fast), 1), Some(None));
         assert_eq!(p.decision.window_bytes, FLOOR);
-        assert_eq!(p.cooldown, 8);
+        assert_eq!(p.cooldown, 2);
         assert!(matches!(p.reopen, Reopen::Cut { attempts: 1, .. }));
 
-        // Cooldown (8) + 2 stable samples -> Attempt 2 fires -> fails again -> cooldown = 16.
-        for _ in 0..9 {
+        // Cooldown (2) + 2 stable samples -> Attempt 2 hits real queue -> cooldown = 16.
+        for _ in 0..3 {
             p.step(Some(fast), 1);
             assert_eq!(p.decision.window_bytes, FLOOR);
         }
         p.step(Some(fast), 1);
         assert_eq!(p.decision.window_bytes, 8 * FLOOR);
-        assert_eq!(p.step(Some(fast), 1), Some(None));
+        assert_eq!(p.step(Some(queued), 1), Some(None));
         assert_eq!(p.decision.window_bytes, FLOOR);
         assert_eq!(p.cooldown, 16);
         assert!(matches!(p.reopen, Reopen::Cut { attempts: 2, .. }));
 
-        // Cooldown (16) + 2 stable samples -> Attempt 3 fires -> fails -> cooldown capped at 32.
+        // Cooldown (16) + 2 stable samples -> Attempt 3 hits queue -> cooldown capped at 32.
         for _ in 0..17 {
             p.step(Some(fast), 1);
             assert_eq!(p.decision.window_bytes, FLOOR);
         }
         p.step(Some(fast), 1);
         assert_eq!(p.decision.window_bytes, 8 * FLOOR);
-        assert_eq!(p.step(Some(fast), 1), Some(None));
+        assert_eq!(p.step(Some(queued), 1), Some(None));
         assert_eq!(p.decision.window_bytes, FLOOR);
         assert_eq!(p.cooldown, 32);
         assert!(matches!(p.reopen, Reopen::Cut { attempts: 3, .. }));
