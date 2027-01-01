@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# The static suite registry shares this runner for shard discovery. Keep test logic in e2e-tests/tests.
 : "${BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT:=1}"
 : "${BIFROST_DISABLE_TRAY:=1}"
 : "${BIFROST_SYSTEM_PROXY_DISABLE_LIFECYCLE_HELPER:=1}"
@@ -55,6 +56,7 @@ STABLE_SHELL_TESTS=(
   "test_plugin_async.sh"
   "test_plugin_delegation.sh"
   "test_plugin_identity.sh"
+  "test_plugin_policy.sh"
   "test_system_admin_api.sh"
   "test_proxy_admin_api.sh"
   "test_admin_same_port_proxy.sh"

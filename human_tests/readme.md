@@ -103,6 +103,7 @@
 | [plugin-center-v2.md](./plugin-center-v2.md) | 插件中心联合验收 | 2 | 结构化流水、双视图、身份幂等、事件接管与迁移回滚 |
 | [plugin-lifecycle.md](./plugin-lifecycle.md) | 插件生命周期 | 3 | 离线分发、双主题升级回滚、凭据轮换与恢复 |
 | [plugin-identity.md](./plugin-identity.md) | 插件身份与 Skills | 3 | 跨通道个人记录、技能筛选、绑定确认与撤权 |
+| [plugin-policy.md](./plugin-policy.md) | 插件记录与字段授权 | 2 | 本人记录、跨通道备注、隐藏字段与明暗主题策略面板 |
 | [webui-scripts.md](./webui-scripts.md) | Web UI Scripts 页面 | 26 | 脚本创建（Req/Res/Dec/Parser）、顶部 + 创建菜单、... 更多操作菜单、真实 Import 文件选择器、编辑、保存、测试运行、日志查看、名称校验、树形目录、Parser/Decode 运行时上下文字段补全、亮暗主题下类型切换与声明重复加载诊断回归、桌面端编辑器快捷键回归、Undo 后保存清理黄点 |
 | [webui-values.md](./webui-values.md) | Web UI Values 页面 | 21 | Value 列表、创建/编辑/删除、编辑器、规则引用、导入导出、桌面端编辑器快捷键回归、Undo 后保存清理黄点、创建响应与 push 交错去重排序 |
 | [webui-replay.md](./webui-replay.md) | Web UI Replay 页面 | 24 | HTTP 请求重放、集合管理、SSE/WebSocket 重放、Replay WebSocket 规则头回归、curl 导入、多种 Body 类型、localhost 转发与 passthrough 优先级回归 |

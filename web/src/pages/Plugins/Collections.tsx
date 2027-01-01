@@ -2,11 +2,12 @@ import { useEffect, useState } from "react";
 import { Alert, Card, Empty, Select, Space, Spin, Tag, Typography } from "antd";
 import { useI18n } from "../../i18n";
 import type { Api, Catalog } from "./model";
+import { RecordsPolicy, type Policy } from "./RecordsPolicy";
 import styles from "./index.module.css";
 
 type Schema = Record<
   string,
-  { fields: Record<string, string>; indexes: string[] }
+  { fields: Record<string, string>; indexes: string[]; policy?: Policy }
 >;
 
 export default function Collections({
@@ -47,8 +48,8 @@ export default function Collections({
     <Space orientation="vertical" style={{ width: "100%" }} size="middle">
       <Typography.Text type="secondary">
         {zh
-          ? "按实例查看字段与索引。读写记录请使用已授权的插件动作。"
-          : "Inspect fields and indexes by instance. Read and write records through authorized actions."}
+          ? "成员权限按规则合并。中心管理员拥有全部权限。实例快照仍共享，请勿存放受保护数据。"
+          : "Member rules combine. The center owner has full access. Keep protected data out of the shared instance snapshot."}
       </Typography.Text>
       <Select
         style={{ width: "100%" }}
@@ -69,6 +70,7 @@ export default function Collections({
       ) : (
         Object.entries(schemas).map(([name, def]) => (
           <Card key={name} title={name} size="small">
+            <RecordsPolicy policy={def.policy} zh={zh} />
             {Object.entries(def.fields).map(([field, kind]) => (
               <div key={field} className={styles.line}>
                 <Typography.Text code>{field}</Typography.Text>

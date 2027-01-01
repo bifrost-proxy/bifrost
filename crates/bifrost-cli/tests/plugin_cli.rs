@@ -32,6 +32,9 @@ fn plugin_cli_and_agent_stdio_send_only_the_authorized_contract() {
     };
     let help = command(&["help"]);
     assert_eq!(help["name"], "plugin");
+    assert!(help["commands"].as_array().unwrap().iter().any(|c| {
+        c["name"] == "describe" && c["description"].as_str().unwrap().contains("record_access")
+    }));
     assert!(help["commands"]
         .as_array()
         .unwrap()
@@ -146,6 +149,10 @@ fn plugin_cli_and_agent_stdio_send_only_the_authorized_contract() {
         assert_eq!(command(&[op, "a"])["op"], op);
     }
     assert_eq!(command(&["list"])["op"], "list");
+    assert_eq!(
+        command(&["records", "a"]),
+        json!({"op":"records","instance":"a"})
+    );
     assert_eq!(
         command(&["events", "subscribe", "a", "swatch.added", "onSwatch"]),
         json!({"op":"events","command":"subscribe","instance":"a","topic":"swatch.added","action":"onSwatch"})
