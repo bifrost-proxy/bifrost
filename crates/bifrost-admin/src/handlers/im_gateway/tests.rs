@@ -4098,9 +4098,10 @@ pub(super) async fn outbound_weixin_bundle_degrades_markdown_and_reports_unknown
     assert_eq!(body["receipts"][0]["status"], "success");
     assert_eq!(body["receipts"][0]["requested_kind"], "markdown");
     assert_eq!(body["receipts"][0]["delivered_kind"], "text");
-    assert!(body["receipts"][0]["warning"]
-        .as_str()
-        .is_some_and(|value| value.contains("plain text")));
+    assert_eq!(
+        body["receipts"][0]["warning"],
+        "Weixin delivers Markdown in text messages; rendering depends on the client"
+    );
     assert_eq!(body["receipts"][1]["status"], "failed");
     assert!(body["receipts"][1]["error"]
         .as_str()
