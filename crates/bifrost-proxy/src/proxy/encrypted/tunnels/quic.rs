@@ -89,7 +89,7 @@ pub(crate) enum Auth {
 impl Auth {
     pub(crate) fn transport(
         &self,
-        settings: bifrost_storage::QuicTuning,
+        settings: &bifrost_storage::QuicTuning,
     ) -> Arc<quinn::TransportConfig> {
         match self {
             Self::Tuic(_) => transport_with_credit(settings, TUIC_RELAY_CREDIT),
@@ -202,12 +202,12 @@ async fn tuic(c: &Connection, users: &HashMap<Uuid, String>) -> io::Result<Strin
     Ok(uuid.to_string())
 }
 
-pub(crate) fn transport(settings: bifrost_storage::QuicTuning) -> Arc<quinn::TransportConfig> {
+pub(crate) fn transport(settings: &bifrost_storage::QuicTuning) -> Arc<quinn::TransportConfig> {
     transport_with_credit(settings, 32)
 }
 
 fn transport_with_credit(
-    settings: bifrost_storage::QuicTuning,
+    settings: &bifrost_storage::QuicTuning,
     uni_credit: u32,
 ) -> Arc<quinn::TransportConfig> {
     use bifrost_storage::CongestionControl;
@@ -220,6 +220,8 @@ fn transport_with_credit(
             CongestionControl::Auto => Arc::new(congestion::Auto {
                 bbr: Arc::new(bbr),
                 max_rtt: std::time::Duration::from_millis(settings.auto_cubic_max_rtt_ms.into()),
+                brutal_target_bps: (settings.hysteria_cc_rx_bps > 0)
+                    .then_some(settings.hysteria_cc_rx_bps),
             }),
             CongestionControl::Bbr => Arc::new(bbr),
             CongestionControl::Cubic => Arc::new(CubicConfig::default()),
@@ -319,14 +321,15 @@ pub(crate) async fn serve(
                         Auth::Tuic(_) => next.tuic,
                     };
                     if settings != applied {
-                        Arc::make_mut(&mut server_config).transport_config(auth.transport(settings));
+                        Arc::make_mut(&mut server_config)
+                            .transport_config(auth.transport(&settings));
                         applied = settings;
                     }
                     cm.vpn_tunnel().await
                 } else {
                     bifrost_storage::TunnelTuning::default()
                 };
-                let tuning = applied;
+                let tuning = applied.clone();
                 let config = server_config.clone();
                 let accounts = auth.clone();
                 let site = site.clone();
@@ -353,7 +356,20 @@ pub(crate) async fn serve(
                     });
                     let hs_start = Instant::now();
                     let accepted = match incoming.accept_with(config) {
-                        Ok(connecting) => timeout(HANDSHAKE, connecting).await,
+                        Ok(connecting) => {
+                            if tuning.zero_rtt_handshake {
+                                match connecting.into_0rtt() {
+                                    Ok((conn, zero_rtt)) => Ok(Ok((conn, Some(zero_rtt)))),
+                                    Err(connecting) => timeout(HANDSHAKE, connecting)
+                                        .await
+                                        .map(|r| r.map(|conn| (conn, None))),
+                                }
+                            } else {
+                                timeout(HANDSHAKE, connecting)
+                                    .await
+                                    .map(|r| r.map(|conn| (conn, None)))
+                            }
+                        }
                         Err(e) => {
                             if let Some(h) = &handle {
                                 h.mark_closed("handshake_failed");
@@ -361,13 +377,13 @@ pub(crate) async fn serve(
                             return Err(e.into());
                         }
                     };
-                    let c = match accepted {
-                        Ok(Ok(conn)) => {
+                    let (c, zero_rtt) = match accepted {
+                        Ok(Ok(pair)) => {
                             if let Some(h) = &handle {
                                 h.mark_handshake_ok(hs_start.elapsed().as_millis() as u64);
-                                h.record_sample(snapshot_connection(&conn));
+                                h.record_sample(snapshot_connection(&pair.0));
                             }
-                            conn
+                            pair
                         }
                         Ok(Err(e)) => {
                             if let Some(h) = &handle {
@@ -384,6 +400,7 @@ pub(crate) async fn serve(
                     };
                     let result = session(
                         c.clone(),
+                        zero_rtt,
                         &accounts,
                         routes,
                         site.as_deref(),
@@ -413,6 +430,7 @@ pub(crate) async fn serve(
 #[allow(clippy::too_many_arguments)]
 async fn session(
     c: Connection,
+    zero_rtt: Option<quinn::ZeroRttAccepted>,
     auth: &Auth,
     routes: Routes,
     site: Option<&Site>,
@@ -426,11 +444,19 @@ async fn session(
     let auth_start = Instant::now();
     let (user, _http) = match auth {
         Auth::Hysteria(_) => {
+            // Allow idempotent Hysteria2 POST /auth in 0-RTT, then require full 1-RTT
+            // TLS handshake completion before admitting any relay streams or datagrams.
             let (user, http) = timeout(
                 HANDSHAKE,
                 hysteria(&c, &accounts, site, tuning.hysteria_cc_rx_bps),
             )
             .await??;
+            if let Some(accepted) = zero_rtt {
+                let confirmed = timeout(HANDSHAKE, accepted).await?;
+                if !confirmed && c.close_reason().is_some() {
+                    return Err(denied());
+                }
+            }
             let Some(user) = user else {
                 drop(accounts);
                 return web::serve(site.ok_or_else(denied)?, http).await;
@@ -438,6 +464,12 @@ async fn session(
             (user, Some(http))
         }
         Auth::Tuic(_) => {
+            if let Some(accepted) = zero_rtt {
+                let confirmed = timeout(HANDSHAKE, accepted).await?;
+                if !confirmed && c.close_reason().is_some() {
+                    return Err(denied());
+                }
+            }
             let users = accounts
                 .iter()
                 .filter_map(|a| Uuid::parse_str(&a.id).ok().map(|id| (id, a.secret.clone())))
@@ -469,7 +501,7 @@ async fn session(
     probe.authenticated(&user, &mut ctx);
     let _adaptive = adaptive::monitor(
         &c,
-        tuning,
+        &tuning,
         ("inbound", auth.protocol(), &user, c.local_ip()),
         metrics.clone(),
     );
@@ -544,7 +576,18 @@ async fn session(
             }
             incoming = c.accept_bi(), if streams.len() < MAX_FLOWS => {
                 let (send, recv) = incoming?;
-                streams.spawn(tcp(ctx.clone(), send, recv, hy, metrics.clone()));
+                let reorder_eligible = tuning.congestion_control
+                    == bifrost_storage::CongestionControl::Auto
+                    && tuning.stream_receive_window_bytes == 4 * 1024 * 1024
+                    && c.rtt() >= std::time::Duration::from_millis(15);
+                streams.spawn(tcp(
+                    ctx.clone(),
+                    send,
+                    recv,
+                    hy,
+                    reorder_eligible,
+                    metrics.clone(),
+                ));
                 continue;
             }
             incoming = c.accept_uni(), if !hy && uni.len() < UNI_READERS => {
@@ -712,13 +755,34 @@ async fn send_uni(
     .await?
 }
 
+struct ReorderRecvStream {
+    recv: RecvStream,
+    reader: super::quic_client::reorder::Reader,
+}
+
+impl tokio::io::AsyncRead for ReorderRecvStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        let this = &mut *self;
+        this.reader.poll_read(&mut this.recv, cx, buf)
+    }
+}
+
 async fn tcp(
     ctx: Session,
     send: SendStream,
-    mut recv: RecvStream,
+    recv: RecvStream,
     hy: bool,
+    reorder_eligible: bool,
     metrics: Option<QuicConnectionHandle>,
 ) -> io::Result<()> {
+    let mut recv = ReorderRecvStream {
+        recv,
+        reader: super::quic_client::reorder::Reader::new(reorder_eligible),
+    };
     let dest = timeout(HANDSHAKE, packet::connect(&mut recv, hy)).await??;
     if ctx.rules.private_network_reserved()
         && super::super::routing::is_private_overlay_host(&dest.host())
@@ -882,10 +946,10 @@ mod transport_tuning_tests {
 
     #[tokio::test]
     async fn only_tuic_listeners_advertise_burst_credit_during_handshake() {
-        let settings = Default::default();
-        check_credit(Auth::Tuic(HashMap::new()).transport(settings), 1024).await;
-        check_credit(Auth::Hysteria(Vec::new()).transport(settings), 32).await;
-        check_credit(transport(settings), 32).await;
+        let settings = bifrost_storage::QuicTuning::default();
+        check_credit(Auth::Tuic(HashMap::new()).transport(&settings), 1024).await;
+        check_credit(Auth::Hysteria(Vec::new()).transport(&settings), 32).await;
+        check_credit(transport(&settings), 32).await;
     }
 
     async fn check_credit(transport: Arc<quinn::TransportConfig>, limit: usize) {
@@ -934,8 +998,8 @@ mod transport_tuning_tests {
                 congestion_control: bifrost_storage::CongestionControl::Cubic,
                 ..Default::default()
             };
-            assert!(adaptive::monitor(&sender, fixed, 1, None).is_empty());
-            let _tasks = adaptive::monitor(&sender, Default::default(), 1, Some(h.clone()));
+            assert!(adaptive::monitor(&sender, &fixed, 1, None).is_empty());
+            let _tasks = adaptive::monitor(&sender, &Default::default(), 1, Some(h.clone()));
             timeout(Duration::from_secs(3), async {
                 loop {
                     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -971,12 +1035,12 @@ mod transport_tuning_tests {
     #[test]
     fn transport_config_accepts_idle_timeout_and_keepalive_variants() {
         let mut settings = bifrost_storage::QuicTuning::default();
-        let _default_cfg = transport(settings);
+        let _default_cfg = transport(&settings);
         settings.max_idle_timeout_secs = 180;
         settings.keep_alive_interval_secs = 0;
-        let _no_keepalive_cfg = transport(settings);
+        let _no_keepalive_cfg = transport(&settings);
         settings.keep_alive_interval_secs = 25;
         settings.congestion_control = bifrost_storage::CongestionControl::Bbr;
-        let _bbr_cfg = transport(settings);
+        let _bbr_cfg = transport(&settings);
     }
 }

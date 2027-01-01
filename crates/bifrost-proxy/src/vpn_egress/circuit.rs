@@ -183,7 +183,7 @@ mod tests {
                         let endpoint =
                             crate::proxy::encrypted::tunnels::quic::socket::bind_client_endpoint(
                                 addr,
-                                Default::default(),
+                                &Default::default(),
                             )
                             .unwrap();
                         assert!(endpoint.local_addr().unwrap().is_ipv4());

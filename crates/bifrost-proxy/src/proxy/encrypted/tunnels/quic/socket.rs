@@ -15,7 +15,13 @@ use quinn::{Endpoint, EndpointConfig, ServerConfig};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::io;
 use std::net::SocketAddr;
+#[cfg(not(any(target_os = "linux", test)))]
 use std::sync::Arc;
+#[cfg(any(target_os = "linux", test))]
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 fn tuned_endpoint_config(max_udp_payload_size: u16) -> EndpointConfig {
     let mut cfg = EndpointConfig::default();
@@ -46,19 +52,24 @@ pub(crate) fn bind_tuned_udp(
     Ok(sock.into())
 }
 
-/// Create a Quinn server `Endpoint` with tuned UDP buffers (and safe Apple socket).
+/// Create a Quinn server `Endpoint` with tuned UDP buffers (and safe Apple socket / Linux GSO fallback).
 pub(crate) fn bind_server_endpoint(
     config: ServerConfig,
     addr: SocketAddr,
-    tuning: QuicTuning,
+    tuning: &QuicTuning,
 ) -> io::Result<Endpoint> {
     let std_sock = bind_tuned_udp(addr, tuning.udp_socket_buffer_bytes)?;
-    build_endpoint(Some(config), std_sock, tuning.max_udp_payload_size)
+    build_endpoint(
+        Some(config),
+        std_sock,
+        tuning.max_udp_payload_size,
+        tuning.segmentation_offload,
+    )
 }
 
-/// Create a Quinn client `Endpoint` with tuned UDP buffers (and safe Apple socket).
+/// Create a Quinn client `Endpoint` with tuned UDP buffers (and safe Apple socket / Linux GSO fallback).
 #[cfg(test)]
-pub(crate) fn bind_client_endpoint(addr: SocketAddr, tuning: QuicTuning) -> io::Result<Endpoint> {
+pub(crate) fn bind_client_endpoint(addr: SocketAddr, tuning: &QuicTuning) -> io::Result<Endpoint> {
     bind_upstream(
         addr,
         tuning,
@@ -68,7 +79,7 @@ pub(crate) fn bind_client_endpoint(addr: SocketAddr, tuning: QuicTuning) -> io::
 }
 pub(crate) fn bind_upstream(
     addr: SocketAddr,
-    tuning: QuicTuning,
+    tuning: &QuicTuning,
     remote: SocketAddr,
     options: &super::super::quic_client::Options,
 ) -> io::Result<Endpoint> {
@@ -98,7 +109,12 @@ pub(crate) fn bind_upstream(
             io: Arc::new(tokio::net::UdpSocket::from_std(std_sock)?),
         }));
     }
-    build_endpoint(None, std_sock, tuning.max_udp_payload_size)
+    build_endpoint(
+        None,
+        std_sock,
+        tuning.max_udp_payload_size,
+        tuning.segmentation_offload,
+    )
 }
 
 #[cfg(target_vendor = "apple")]
@@ -106,6 +122,7 @@ fn build_endpoint(
     server_config: Option<ServerConfig>,
     std_sock: std::net::UdpSocket,
     max_udp_payload_size: u16,
+    _segmentation_offload: bool,
 ) -> io::Result<Endpoint> {
     std_sock.set_nonblocking(true)?;
     let local = std_sock.local_addr()?;
@@ -121,11 +138,30 @@ fn build_endpoint(
     )
 }
 
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(target_os = "linux")]
 fn build_endpoint(
     server_config: Option<ServerConfig>,
     std_sock: std::net::UdpSocket,
     max_udp_payload_size: u16,
+    segmentation_offload: bool,
+) -> io::Result<Endpoint> {
+    use quinn::Runtime;
+    let inner = quinn::TokioRuntime.wrap_udp_socket(std_sock)?;
+    let wrapped = Arc::new(GsoFallbackSocket::new(inner, segmentation_offload));
+    Endpoint::new_with_abstract_socket(
+        tuned_endpoint_config(max_udp_payload_size),
+        server_config,
+        wrapped,
+        Arc::new(quinn::TokioRuntime),
+    )
+}
+
+#[cfg(all(not(target_vendor = "apple"), not(target_os = "linux")))]
+fn build_endpoint(
+    server_config: Option<ServerConfig>,
+    std_sock: std::net::UdpSocket,
+    max_udp_payload_size: u16,
+    _segmentation_offload: bool,
 ) -> io::Result<Endpoint> {
     Endpoint::new(
         tuned_endpoint_config(max_udp_payload_size),
@@ -133,6 +169,132 @@ fn build_endpoint(
         std_sock,
         Arc::new(quinn::TokioRuntime),
     )
+}
+
+/// Detect kernel / virtual NIC errors indicating UDP GSO (`UDP_SEGMENT`) is unsupported.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn is_gso_unsupported(err: &io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if let Some(code) = err.raw_os_error() {
+        return matches!(
+            code,
+            libc::EIO | libc::EINVAL | libc::ENOPROTOOPT | libc::EOPNOTSUPP | libc::ENOSYS
+        );
+    }
+    false
+}
+
+/// Zero-overhead `AsyncUdpSocket` wrapper that enables UDP GSO when configured and
+/// automatically falls back to single-segment UDP sends on the first runtime
+/// `EIO`/`EINVAL`/`ENOPROTOOPT` failure without dropping the triggering batch.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug)]
+pub(crate) struct GsoFallbackSocket {
+    inner: Arc<dyn quinn::AsyncUdpSocket>,
+    gso_enabled: AtomicBool,
+    fallback_logged: AtomicBool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl GsoFallbackSocket {
+    pub(crate) fn new(inner: Arc<dyn quinn::AsyncUdpSocket>, enable_gso: bool) -> Self {
+        let supported = enable_gso && inner.max_transmit_segments() > 1;
+        Self {
+            inner,
+            gso_enabled: AtomicBool::new(supported),
+            fallback_logged: AtomicBool::new(false),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gso_enabled(&self) -> bool {
+        self.gso_enabled.load(Ordering::Relaxed)
+    }
+
+    fn send_unsegmented(&self, transmit: &quinn::udp::Transmit, seg: usize) -> io::Result<()> {
+        let step = seg.max(1);
+        for (idx, chunk) in transmit.contents.chunks(step).enumerate() {
+            let single = quinn::udp::Transmit {
+                destination: transmit.destination,
+                ecn: transmit.ecn,
+                contents: chunk,
+                segment_size: None,
+                src_ip: transmit.src_ip,
+            };
+            if let Err(err) = self.inner.try_send(&single) {
+                if idx > 0 && err.kind() == io::ErrorKind::WouldBlock {
+                    return Ok(());
+                }
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl quinn::AsyncUdpSocket for GsoFallbackSocket {
+    fn create_io_poller(self: Arc<Self>) -> std::pin::Pin<Box<dyn quinn::UdpPoller>> {
+        self.inner.clone().create_io_poller()
+    }
+
+    fn try_send(&self, transmit: &quinn::udp::Transmit) -> io::Result<()> {
+        let Some(seg) = transmit.segment_size else {
+            return self.inner.try_send(transmit);
+        };
+        if !self.gso_enabled.load(Ordering::Relaxed) {
+            return self.send_unsegmented(transmit, seg);
+        }
+        match self.inner.try_send(transmit) {
+            Ok(()) => Ok(()),
+            Err(err) if is_gso_unsupported(&err) => {
+                self.gso_enabled.store(false, Ordering::Relaxed);
+                if !self.fallback_logged.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        error = %err,
+                        "UDP GSO send failed; disabling segmentation_offload for this endpoint and falling back to single-segment UDP"
+                    );
+                }
+                self.send_unsegmented(transmit, seg)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut std::task::Context,
+        bufs: &mut [io::IoSliceMut<'_>],
+        meta: &mut [quinn::udp::RecvMeta],
+    ) -> std::task::Poll<io::Result<usize>> {
+        self.inner.poll_recv(cx, bufs, meta)
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        if self.gso_enabled.load(Ordering::Relaxed) {
+            self.inner.max_transmit_segments()
+        } else {
+            1
+        }
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        self.inner.max_receive_segments()
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.inner.may_fragment()
+    }
 }
 
 #[derive(Debug)]
@@ -232,9 +394,9 @@ mod tests {
         let custom_tuning = QuicTuning {
             max_udp_payload_size: 1320,
             udp_socket_buffer_bytes: 512 * 1024,
-            ..default_tuning
+            ..default_tuning.clone()
         };
-        let ep = bind_client_endpoint(addr, custom_tuning).unwrap();
+        let ep = bind_client_endpoint(addr, &custom_tuning).unwrap();
         assert!(ep.local_addr().unwrap().port() > 0);
         assert_eq!(
             tuned_endpoint_config(default_tuning.max_udp_payload_size).get_max_udp_payload_size(),
@@ -244,6 +406,196 @@ mod tests {
             tuned_endpoint_config(custom_tuning.max_udp_payload_size).get_max_udp_payload_size(),
             1320
         );
+    }
+
+    #[derive(Debug)]
+    struct MockGsoSocket {
+        max_segs: usize,
+        fail_gso_code: Option<i32>,
+        sent: std::sync::Mutex<Vec<(Vec<u8>, Option<usize>)>>,
+    }
+
+    impl quinn::AsyncUdpSocket for MockGsoSocket {
+        fn create_io_poller(self: Arc<Self>) -> std::pin::Pin<Box<dyn quinn::UdpPoller>> {
+            struct ReadyPoller;
+            impl std::fmt::Debug for ReadyPoller {
+                fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("ReadyPoller")
+                }
+            }
+            impl quinn::UdpPoller for ReadyPoller {
+                fn poll_writable(
+                    self: std::pin::Pin<&mut Self>,
+                    _cx: &mut std::task::Context,
+                ) -> std::task::Poll<io::Result<()>> {
+                    std::task::Poll::Ready(Ok(()))
+                }
+            }
+            Box::pin(ReadyPoller)
+        }
+
+        fn try_send(&self, transmit: &quinn::udp::Transmit) -> io::Result<()> {
+            if transmit.segment_size.is_some() {
+                if let Some(code) = self.fail_gso_code {
+                    return Err(io::Error::from_raw_os_error(code));
+                }
+            }
+            self.sent
+                .lock()
+                .unwrap()
+                .push((transmit.contents.to_vec(), transmit.segment_size));
+            Ok(())
+        }
+
+        fn poll_recv(
+            &self,
+            _cx: &mut std::task::Context,
+            _bufs: &mut [io::IoSliceMut<'_>],
+            _meta: &mut [quinn::udp::RecvMeta],
+        ) -> std::task::Poll<io::Result<usize>> {
+            std::task::Poll::Pending
+        }
+
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40000))
+        }
+
+        fn max_transmit_segments(&self) -> usize {
+            self.max_segs
+        }
+
+        fn max_receive_segments(&self) -> usize {
+            8
+        }
+    }
+
+    #[test]
+    fn gso_fallback_socket_passes_through_and_falls_back_cleanly_on_runtime_error() {
+        use quinn::AsyncUdpSocket;
+        let dest = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4433);
+
+        // Healthy GSO passes segmented transmit through untouched.
+        let healthy_mock = Arc::new(MockGsoSocket {
+            max_segs: 16,
+            fail_gso_code: None,
+            sent: std::sync::Mutex::new(Vec::new()),
+        });
+        let healthy = Arc::new(GsoFallbackSocket::new(healthy_mock.clone(), true));
+        assert!(healthy.gso_enabled());
+        assert_eq!(healthy.max_transmit_segments(), 16);
+        assert_eq!(healthy.max_receive_segments(), 8);
+        assert_eq!(healthy.local_addr().unwrap().port(), 40000);
+        let _ = healthy.may_fragment();
+        let _poller = healthy.clone().create_io_poller();
+        // Unsegmented transmit passes directly to inner.
+        healthy
+            .try_send(&quinn::udp::Transmit {
+                destination: dest,
+                ecn: None,
+                contents: b"plain",
+                segment_size: None,
+                src_ip: None,
+            })
+            .unwrap();
+        let payload = [0xABu8; 2400];
+        healthy
+            .try_send(&quinn::udp::Transmit {
+                destination: dest,
+                ecn: None,
+                contents: &payload,
+                segment_size: Some(1200),
+                src_ip: None,
+            })
+            .unwrap();
+        assert_eq!(healthy_mock.sent.lock().unwrap().len(), 2);
+        assert_eq!(healthy_mock.sent.lock().unwrap()[0].1, None);
+        assert_eq!(healthy_mock.sent.lock().unwrap()[1].1, Some(1200));
+
+        // EIO / EINVAL / ENOPROTOOPT disables GSO and immediately splits the batch without loss.
+        #[cfg(unix)]
+        for code in [libc::EIO, libc::EINVAL, libc::ENOPROTOOPT] {
+            let failing_mock = Arc::new(MockGsoSocket {
+                max_segs: 16,
+                fail_gso_code: Some(code),
+                sent: std::sync::Mutex::new(Vec::new()),
+            });
+            let sock = Arc::new(GsoFallbackSocket::new(failing_mock.clone(), true));
+            assert!(sock.gso_enabled());
+            sock.try_send(&quinn::udp::Transmit {
+                destination: dest,
+                ecn: None,
+                contents: &payload,
+                segment_size: Some(1000),
+                src_ip: None,
+            })
+            .unwrap();
+            assert!(!sock.gso_enabled());
+            assert_eq!(sock.max_transmit_segments(), 1);
+            let recorded = failing_mock.sent.lock().unwrap();
+            assert_eq!(recorded.len(), 3);
+            assert_eq!(recorded[0].0.len(), 1000);
+            assert_eq!(recorded[1].0.len(), 1000);
+            assert_eq!(recorded[2].0.len(), 400);
+            assert!(recorded.iter().all(|(_, seg)| seg.is_none()));
+        }
+
+        // Explicitly disabled GSO reports max_transmit_segments == 1 and splits immediately.
+        let disabled_mock = Arc::new(MockGsoSocket {
+            max_segs: 16,
+            fail_gso_code: None,
+            sent: std::sync::Mutex::new(Vec::new()),
+        });
+        let disabled = GsoFallbackSocket::new(disabled_mock.clone(), false);
+        assert!(!disabled.gso_enabled());
+        assert_eq!(disabled.max_transmit_segments(), 1);
+        disabled
+            .try_send(&quinn::udp::Transmit {
+                destination: dest,
+                ecn: None,
+                contents: &payload,
+                segment_size: Some(1200),
+                src_ip: None,
+            })
+            .unwrap();
+        assert_eq!(disabled_mock.sent.lock().unwrap().len(), 2);
+
+        // Non-GSO errors (e.g. WouldBlock) are not treated as GSO unsupported.
+        assert!(!is_gso_unsupported(&io::Error::from(
+            io::ErrorKind::WouldBlock
+        )));
+        assert!(is_gso_unsupported(&io::Error::from(
+            io::ErrorKind::InvalidInput
+        )));
+
+        // Non-GSO send errors propagate without disabling GSO, and poll_recv delegates cleanly.
+        #[cfg(unix)]
+        {
+            let perm_mock = Arc::new(MockGsoSocket {
+                max_segs: 16,
+                fail_gso_code: Some(libc::EACCES),
+                sent: std::sync::Mutex::new(Vec::new()),
+            });
+            let perm_sock = GsoFallbackSocket::new(perm_mock, true);
+            let err = perm_sock
+                .try_send(&quinn::udp::Transmit {
+                    destination: dest,
+                    ecn: None,
+                    contents: &payload,
+                    segment_size: Some(1200),
+                    src_ip: None,
+                })
+                .unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(libc::EACCES));
+            assert!(perm_sock.gso_enabled());
+            let mut rbuf = [0u8; 64];
+            let mut rmeta = [quinn::udp::RecvMeta::default()];
+            let waker = futures_util::task::noop_waker();
+            let mut cx = std::task::Context::from_waker(&waker);
+            let mut slices = [io::IoSliceMut::new(&mut rbuf)];
+            assert!(perm_sock
+                .poll_recv(&mut cx, &mut slices, &mut rmeta)
+                .is_pending());
+        }
     }
 
     #[cfg(target_vendor = "apple")]

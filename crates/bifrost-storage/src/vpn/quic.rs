@@ -10,7 +10,7 @@ pub enum CongestionControl {
     NewReno,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct QuicTuning {
     pub congestion_control: CongestionControl,
@@ -31,6 +31,12 @@ pub struct QuicTuning {
     pub max_idle_timeout_secs: u32,
     pub keep_alive_interval_secs: u32,
     pub hysteria_cc_rx_bps: u64,
+    pub zero_rtt_handshake: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port_hopping: Option<String>,
+    pub hop_interval_secs: u32,
+    pub pool_max_connections: u8,
+    pub pool_streams_per_connection: u16,
 }
 
 impl Default for QuicTuning {
@@ -50,16 +56,77 @@ impl Default for QuicTuning {
             packet_threshold: 8,
             time_threshold_permille: 1250,
             persistent_congestion_threshold: 3,
-            segmentation_offload: false,
+            segmentation_offload: cfg!(target_os = "linux"),
             max_idle_timeout_secs: 90,
             keep_alive_interval_secs: 15,
             hysteria_cc_rx_bps: 0,
+            zero_rtt_handshake: true,
+            port_hopping: None,
+            hop_interval_secs: 30,
+            pool_max_connections: 4,
+            pool_streams_per_connection: 2,
         }
     }
 }
 
+/// Parse a Hysteria2-compatible port-hopping specification such as
+/// `"20000-50000"`, `"20000:50000"`, or `"8443,20000-20010,30000"`.
+/// Returns sorted, merged inclusive `(start, end)` port ranges.
+pub fn parse_port_hopping(spec: &str) -> Result<Vec<(u16, u16)>, &'static str> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err("port_hopping must not be empty");
+    }
+    let mut ranges = Vec::new();
+    for part in trimmed.split(',') {
+        let token = part.trim();
+        if token.is_empty() || ranges.len() >= 64 {
+            return Err("port_hopping contains an empty or excessive number of segments");
+        }
+        let (start, end) =
+            if let Some((a, b)) = token.split_once('-').or_else(|| token.split_once(':')) {
+                let a = a
+                    .trim()
+                    .parse::<u16>()
+                    .map_err(|_| "port_hopping range start must be 1..65535")?;
+                let b = b
+                    .trim()
+                    .parse::<u16>()
+                    .map_err(|_| "port_hopping range end must be 1..65535")?;
+                (a, b)
+            } else {
+                let p = token
+                    .parse::<u16>()
+                    .map_err(|_| "port_hopping port must be 1..65535")?;
+                (p, p)
+            };
+        if start == 0 || end == 0 || start > end {
+            return Err("port_hopping range must satisfy 1 <= start <= end <= 65535");
+        }
+        ranges.push((start, end));
+    }
+    ranges.sort_unstable();
+    let mut merged: Vec<(u16, u16)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1.saturating_add(1) {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    Ok(merged)
+}
+
 impl QuicTuning {
-    pub fn validate(self) -> Result<(), &'static str> {
+    /// Parse a Hysteria2-compatible port-hopping specification such as
+    /// `"20000-50000"`, `"20000:50000"`, or `"8443,20000-20010,30000"`.
+    pub fn parse_port_hopping(spec: &str) -> Result<Vec<(u16, u16)>, &'static str> {
+        parse_port_hopping(spec)
+    }
+
+    pub fn validate(&self) -> Result<(), &'static str> {
         if !(1..=5000).contains(&self.auto_cubic_max_rtt_ms) {
             return Err("auto_cubic_max_rtt_ms must be 1..5000");
         }
@@ -118,11 +185,23 @@ impl QuicTuning {
         {
             return Err("hysteria_cc_rx_bps must be 0 or 125000..1250000000");
         }
+        if let Some(spec) = &self.port_hopping {
+            parse_port_hopping(spec)?;
+        }
+        if self.hop_interval_secs > 0 && !(5..=3600).contains(&self.hop_interval_secs) {
+            return Err("hop_interval_secs must be 0 or 5..3600");
+        }
+        if !(1..=8).contains(&self.pool_max_connections) {
+            return Err("pool_max_connections must be 1..8");
+        }
+        if !(1..=128).contains(&self.pool_streams_per_connection) {
+            return Err("pool_streams_per_connection must be 1..128");
+        }
         Ok(())
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct VpnQuic {
     pub hysteria2: QuicTuning,
@@ -132,7 +211,7 @@ pub struct VpnQuic {
 }
 
 impl VpnQuic {
-    pub fn validate(self) -> Result<(), &'static str> {
+    pub fn validate(&self) -> Result<(), &'static str> {
         self.hysteria2.validate()?;
         self.tuic.validate()?;
         self.upstream_hysteria2.validate()?;
@@ -148,20 +227,94 @@ mod tests {
     fn quic_tuning_startup_defaults_respect_persisted_overrides() {
         let saved: VpnQuic = toml::from_str(
             "[tuic]\nbbr_initial_window_bytes=65536\npacket_threshold=16\ntime_threshold_permille=1500",
-        ).unwrap();
+        )
+        .unwrap();
         saved.validate().unwrap();
         for t in [
-            saved.hysteria2,
-            saved.upstream_tuic,
-            saved.upstream_hysteria2,
+            &saved.hysteria2,
+            &saved.upstream_tuic,
+            &saved.upstream_hysteria2,
         ] {
             assert_eq!(t.bbr_initial_window_bytes, 262_144);
             assert_eq!(t.packet_threshold, 8);
             assert_eq!(t.time_threshold_permille, 1250);
+            assert_eq!(t.segmentation_offload, cfg!(target_os = "linux"));
+            assert!(t.zero_rtt_handshake);
+            assert_eq!(t.port_hopping, None);
+            assert_eq!(t.hop_interval_secs, 30);
+            assert_eq!(t.pool_max_connections, 4);
+            assert_eq!(t.pool_streams_per_connection, 2);
         }
         assert_eq!(saved.tuic.bbr_initial_window_bytes, 65_536);
         assert_eq!(saved.tuic.packet_threshold, 16);
         assert_eq!(saved.tuic.time_threshold_permille, 1500);
+    }
+
+    #[test]
+    fn port_hopping_and_pool_validation_cover_valid_and_invalid_inputs() {
+        assert_eq!(
+            parse_port_hopping("20000-50000").unwrap(),
+            vec![(20000, 50000)]
+        );
+        assert_eq!(
+            parse_port_hopping("8443, 20000:20010, 20005-20020, 8444").unwrap(),
+            vec![(8443, 8444), (20000, 20020)]
+        );
+        for bad in [
+            "",
+            "   ",
+            "0",
+            "0-100",
+            "200-100",
+            "65536",
+            "abc",
+            "20000-",
+            "20000,,20001",
+        ] {
+            assert!(parse_port_hopping(bad).is_err(), "should reject {bad:?}");
+        }
+
+        let valid = QuicTuning {
+            port_hopping: Some("20000-20010".into()),
+            hop_interval_secs: 0,
+            pool_max_connections: 1,
+            pool_streams_per_connection: 1,
+            zero_rtt_handshake: false,
+            ..Default::default()
+        };
+        valid.validate().unwrap();
+        let encoded = toml::to_string(&valid).unwrap();
+        assert_eq!(toml::from_str::<QuicTuning>(&encoded).unwrap(), valid);
+
+        for bad_hop in [1, 4, 3601] {
+            let t = QuicTuning {
+                hop_interval_secs: bad_hop,
+                ..Default::default()
+            };
+            assert!(t.validate().unwrap_err().contains("hop_interval_secs"));
+        }
+        for bad_pool in [0, 9] {
+            let t = QuicTuning {
+                pool_max_connections: bad_pool,
+                ..Default::default()
+            };
+            assert!(t.validate().unwrap_err().contains("pool_max_connections"));
+        }
+        for bad_spc in [0, 129] {
+            let t = QuicTuning {
+                pool_streams_per_connection: bad_spc,
+                ..Default::default()
+            };
+            assert!(t
+                .validate()
+                .unwrap_err()
+                .contains("pool_streams_per_connection"));
+        }
+        let bad_ports = QuicTuning {
+            port_hopping: Some("50000-20000".into()),
+            ..Default::default()
+        };
+        assert!(bad_ports.validate().unwrap_err().contains("port_hopping"));
     }
 
     #[test]
@@ -268,16 +421,21 @@ hysteria_cc_rx_bps=12500000",
         let open = || crate::ConfigManager::new(tmp.path().to_owned()).unwrap();
         let cm = open();
         let initial = cm.vpn_quic().await;
-        let mut next = initial;
+        let mut next = initial.clone();
         next.tuic.packet_threshold = 7;
         next.hysteria2.max_idle_timeout_secs = 120;
         next.hysteria2.keep_alive_interval_secs = 20;
         next.hysteria2.hysteria_cc_rx_bps = 25_000_000;
-        assert!(cm.replace_vpn_quic(initial, next).await.unwrap());
-        assert!(!cm.replace_vpn_quic(initial, initial).await.unwrap());
-        let mut bad = next;
+        next.upstream_hysteria2.port_hopping = Some("20000-20010".into());
+        next.upstream_hysteria2.pool_max_connections = 3;
+        assert!(cm
+            .replace_vpn_quic(initial.clone(), next.clone())
+            .await
+            .unwrap());
+        assert!(!cm.replace_vpn_quic(initial.clone(), initial).await.unwrap());
+        let mut bad = next.clone();
         bad.hysteria2.initial_rtt_ms = 0;
-        assert!(cm.replace_vpn_quic(next, bad).await.is_err());
+        assert!(cm.replace_vpn_quic(next.clone(), bad).await.is_err());
         assert_eq!(cm.vpn_quic().await, next);
         assert_eq!(open().vpn_quic().await, next);
     }

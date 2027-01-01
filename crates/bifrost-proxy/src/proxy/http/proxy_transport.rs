@@ -214,7 +214,7 @@ pub(super) async fn connect(
 enum Transport {
     Shadowsocks { method: String, password: String },
     Trojan { pin: ProxyPin, password: String },
-    Quic(QuicUpstreamSpec),
+    Quic(Box<QuicUpstreamSpec>),
 }
 
 struct TunnelQuery<'a> {
@@ -318,7 +318,7 @@ fn transport(url: &Url, lookup: impl Fn(&str) -> Option<String>) -> Result<Trans
                         .filter(|v| !v.trim().is_empty())
                 })
                 .unwrap_or_else(|| host.trim_matches(['[', ']']).to_owned());
-            Ok(Transport::Quic(QuicUpstreamSpec {
+            Ok(Transport::Quic(Box::new(QuicUpstreamSpec {
                 protocol: QuicUpstreamProtocol::Hysteria2,
                 host: host.trim_matches(['[', ']']).to_owned(),
                 port,
@@ -331,7 +331,7 @@ fn transport(url: &Url, lookup: impl Fn(&str) -> Option<String>) -> Result<Trans
                 options: Default::default(),
                 udp_relay_mode: TuicUdpRelayMode::Native,
                 tuning: quic_client::current_upstream_tuning(QuicUpstreamProtocol::Hysteria2),
-            }))
+            })))
         }
         "tuic" => {
             let (host, port) = endpoint(url)?;
@@ -358,7 +358,7 @@ fn transport(url: &Url, lookup: impl Fn(&str) -> Option<String>) -> Result<Trans
                     )));
                 }
             };
-            Ok(Transport::Quic(QuicUpstreamSpec {
+            Ok(Transport::Quic(Box::new(QuicUpstreamSpec {
                 protocol: QuicUpstreamProtocol::Tuic,
                 host: host.trim_matches(['[', ']']).to_owned(),
                 port,
@@ -371,7 +371,7 @@ fn transport(url: &Url, lookup: impl Fn(&str) -> Option<String>) -> Result<Trans
                 options: Default::default(),
                 udp_relay_mode,
                 tuning: quic_client::current_upstream_tuning(QuicUpstreamProtocol::Tuic),
-            }))
+            })))
         }
         _ => Err(BifrostError::Config(
             "Unknown encrypted proxy protocol".into(),
