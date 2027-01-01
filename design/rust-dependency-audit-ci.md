@@ -104,28 +104,10 @@ highlight = "all"
 
 ### GitHub Actions job
 
-`.github/workflows/ci.yml:81` 的 `dependency-audit`：
+[`dependency-audit`](../.github/workflows/ci.yml) 与 Clippy、单元测试并行。审计使用固定版本的 cargo-deny、cargo-udeps 和独立的 nightly 工具链，实际版本以工作流为准。
 
-```yaml
-dependency-audit:
-  name: Rust Dependency Audit
-  runs-on: ubuntu-latest
-  steps:
-    - uses: actions/checkout@v4
-    - uses: dtolnay/rust-toolchain@stable
-    - uses: dtolnay/rust-toolchain@nightly
-    - uses: Swatinem/rust-cache@v2
-    - name: Install dependency audit tools
-      run: |
-        cargo install --locked cargo-deny --version 0.19.6
-        cargo install --locked cargo-udeps --version 0.1.61
-    - name: Rust dependency audit
-      shell: bash
-      run: bash scripts/ci/rust-dependency-audit.sh
-```
-
-- 版本锁死避免上游语义静默变化。
-- 与 clippy/test job 并行；rust-cache 复用 stable + nightly 的 `~/.cargo` / target 缓存。
+- 审计任务设置 `CARGO_UDEPS_JOBS=1` 和 `CARGO_PROFILE_DEV_DEBUG=0`，避免同时编译大型 crate 的库和测试目标，降低峰值内存。此设置不改变其他构建任务或本地默认值。
+- 依赖相关变更仍执行完整的 `cargo udeps --workspace --all-targets --all-features --locked` 和 `cargo deny check bans`。无依赖相关变更时沿用工作流的路径分类。
 
 ### `scripts/ci/local-ci.sh` 集成
 
