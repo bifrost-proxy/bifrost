@@ -16,31 +16,34 @@ pub fn handle_agent_command(
     action: crate::cli::AgentCommands,
 ) -> Result<()> {
     match action {
-        AgentCommands::Run {
-            message,
-            runner,
-            cwd,
-            model,
-            effort,
-            session,
-            new,
-            output_dir,
-            json,
-        } => handle_agent_run(
-            host,
-            port,
-            AgentRunOptions {
-                message: &message,
+        AgentCommands::Run(args) => {
+            let crate::cli::AgentRunCliArgs {
+                message,
                 runner,
                 cwd,
                 model,
                 effort,
                 session,
-                new_conversation: new,
+                new,
                 output_dir,
-                raw_json: json,
-            },
-        ),
+                json,
+            } = *args;
+            handle_agent_run(
+                host,
+                port,
+                AgentRunOptions {
+                    message: &message,
+                    runner,
+                    cwd,
+                    model,
+                    effort,
+                    session,
+                    new_conversation: new,
+                    output_dir,
+                    raw_json: json,
+                },
+            )
+        }
         AgentCommands::Guide {
             message,
             session,
@@ -54,31 +57,8 @@ pub fn handle_agent_command(
                 handle_agent_guide(host, port, &session, &message, json)
             }
         }
-        AgentCommands::Spawn {
-            prompt,
-            name,
-            runner,
-            model,
-            effort,
-            cwd,
-            worktree,
-            branch,
-            device,
-            provider,
-            parent_session,
-            receive_id_type,
-            receive_id,
-            reply_to,
-            reply_in_thread,
-            thread_id,
-            silent,
-            no_notify,
-            timeout_secs,
-            json,
-        } => super::agent_manager::handle_agent_spawn(
-            host,
-            port,
-            super::agent_manager::SpawnCommandArgs {
+        AgentCommands::Spawn(args) => {
+            let crate::cli::AgentSpawnCliArgs {
                 prompt,
                 name,
                 runner,
@@ -98,9 +78,35 @@ pub fn handle_agent_command(
                 silent,
                 no_notify,
                 timeout_secs,
-                raw_json: json,
-            },
-        ),
+                json,
+            } = *args;
+            super::agent_manager::handle_agent_spawn(
+                host,
+                port,
+                super::agent_manager::SpawnCommandArgs {
+                    prompt,
+                    name,
+                    runner,
+                    model,
+                    effort,
+                    cwd,
+                    worktree,
+                    branch,
+                    device,
+                    provider,
+                    parent_session,
+                    receive_id_type,
+                    receive_id,
+                    reply_to,
+                    reply_in_thread,
+                    thread_id,
+                    silent,
+                    no_notify,
+                    timeout_secs,
+                    raw_json: json,
+                },
+            )
+        }
         AgentCommands::List {
             provider,
             parent_session,
@@ -149,16 +155,17 @@ pub fn handle_agent_command(
             limit,
             json,
         } => super::agent_manager::handle_agent_logs(host, port, &task_id, limit, json),
-        AgentCommands::Send {
-            task_id,
-            message,
-            mode,
-            queue,
-            model,
-            effort,
-            timeout_secs,
-            json,
-        } => {
+        AgentCommands::Send(args) => {
+            let crate::cli::AgentSendCliArgs {
+                task_id,
+                message,
+                mode,
+                queue,
+                model,
+                effort,
+                timeout_secs,
+                json,
+            } = *args;
             let effective_mode = if queue { "queue" } else { mode.as_str() };
             super::agent_manager::handle_agent_send(
                 host,
@@ -302,27 +309,30 @@ pub fn handle_agent_command(
             }
             None => super::agent_manager::handle_agent_sessions(host, port, adapter, limit, json),
         },
-        AgentCommands::Adopt {
-            external_session_id,
-            adapter,
-            runner,
-            cwd,
-            name,
-            provider,
-            parent_session,
-            json,
-        } => super::agent_manager::handle_agent_adopt(
-            host,
-            port,
-            &external_session_id,
-            &adapter,
-            runner,
-            cwd,
-            name,
-            provider,
-            parent_session,
-            json,
-        ),
+        AgentCommands::Adopt(args) => {
+            let crate::cli::AgentAdoptCliArgs {
+                external_session_id,
+                adapter,
+                runner,
+                cwd,
+                name,
+                provider,
+                parent_session,
+                json,
+            } = *args;
+            super::agent_manager::handle_agent_adopt(
+                host,
+                port,
+                &external_session_id,
+                &adapter,
+                runner,
+                cwd,
+                name,
+                provider,
+                parent_session,
+                json,
+            )
+        }
         AgentCommands::Devices { json } => {
             super::agent_manager::handle_agent_devices(host, port, json)
         }
@@ -335,6 +345,24 @@ pub fn handle_agent_command(
         AgentCommands::Followups { action } => {
             super::agent_manager::handle_agent_followups(host, port, action)
         }
+        AgentCommands::Mailbox { action } => {
+            super::agent_mailbox::handle_agent_mailbox(host, port, *action)
+        }
+        AgentCommands::Report(args) => super::agent_mailbox::handle_agent_report(
+            host,
+            port,
+            super::agent_mailbox::AgentReportArgs {
+                message: args.message,
+                kind: args.kind,
+                topic: args.topic,
+                silent: args.silent,
+                dedupe_key: args.dedupe_key,
+                task: args.task,
+                parent_session: args.parent_session,
+                provider: args.provider,
+                raw_json: args.json,
+            },
+        ),
         AgentCommands::Skills { action } => {
             let code = super::ops::handle_agent_skills(port, action);
             if code != 0 {

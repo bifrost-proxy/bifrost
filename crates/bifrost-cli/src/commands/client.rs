@@ -550,14 +550,14 @@ pub(crate) fn validate_client_command(command: &Commands) -> Result<()> {
         | Commands::Im { .. }
         | Commands::Agent {
             action:
-                crate::cli::AgentCommands::Run { .. }
+                crate::cli::AgentCommands::Run(_)
                 | crate::cli::AgentCommands::Guide { .. }
-                | crate::cli::AgentCommands::Spawn { .. }
+                | crate::cli::AgentCommands::Spawn(_)
                 | crate::cli::AgentCommands::List { .. }
                 | crate::cli::AgentCommands::Status { .. }
                 | crate::cli::AgentCommands::Result { .. }
                 | crate::cli::AgentCommands::Logs { .. }
-                | crate::cli::AgentCommands::Send { .. }
+                | crate::cli::AgentCommands::Send(_)
                 | crate::cli::AgentCommands::Stop { .. }
                 | crate::cli::AgentCommands::Retry { .. }
                 | crate::cli::AgentCommands::Archive { .. }
@@ -566,11 +566,13 @@ pub(crate) fn validate_client_command(command: &Commands) -> Result<()> {
                 | crate::cli::AgentCommands::Ask { .. }
                 | crate::cli::AgentCommands::Answer { .. }
                 | crate::cli::AgentCommands::Sessions { .. }
-                | crate::cli::AgentCommands::Adopt { .. }
+                | crate::cli::AgentCommands::Adopt(_)
                 | crate::cli::AgentCommands::Devices { .. }
                 | crate::cli::AgentCommands::Workspaces { .. }
                 | crate::cli::AgentCommands::Schedule { .. }
                 | crate::cli::AgentCommands::Followups { .. }
+                | crate::cli::AgentCommands::Mailbox { .. }
+                | crate::cli::AgentCommands::Report(_)
                 | crate::cli::AgentCommands::Skills { .. },
         }
         | Commands::Ca {

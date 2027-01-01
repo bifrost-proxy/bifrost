@@ -1022,49 +1022,175 @@ previous runtime settings."
     },
 }
 
+#[derive(clap::Args, Clone, Debug)]
+pub struct AgentRunCliArgs {
+    #[arg(help = "Message to send to the agent")]
+    pub message: String,
+    #[arg(long, help = "Runner ID to use (interactive selection if omitted)")]
+    pub runner: Option<String>,
+    #[arg(
+        long,
+        alias = "work-dir",
+        value_hint = ValueHint::DirPath,
+        help = "Working directory for the runner"
+    )]
+    pub cwd: Option<PathBuf>,
+    #[arg(
+        long,
+        help = "Model override (supported across Codex, Claude Code, and Traex)"
+    )]
+    pub model: Option<String>,
+    #[arg(
+        long,
+        alias = "reasoning-effort",
+        help = "Reasoning/thinking effort level (e.g. low, medium, high, xhigh)"
+    )]
+    pub effort: Option<String>,
+    #[arg(long, help = "Session key for conversation continuity")]
+    pub session: Option<String>,
+    #[arg(
+        long,
+        conflicts_with = "session",
+        help = "Force a new conversation (do not reuse existing session)"
+    )]
+    pub new: bool,
+    #[arg(
+        long,
+        value_hint = ValueHint::DirPath,
+        help = "Directory to save generated images (default: current directory)"
+    )]
+    pub output_dir: Option<PathBuf>,
+    #[arg(long, help = "Output raw JSON instead of formatted Markdown")]
+    pub json: bool,
+}
+
+#[derive(clap::Args, Clone, Debug)]
+pub struct AgentSpawnCliArgs {
+    #[arg(help = "Prompt/task instructions for the worker")]
+    pub prompt: String,
+    #[arg(long, help = "Short human-readable task name")]
+    pub name: Option<String>,
+    #[arg(
+        long,
+        help = "Runner ID to execute the worker (e.g. Codex, Traex, Claude-Code)"
+    )]
+    pub runner: Option<String>,
+    #[arg(
+        long,
+        help = "Model override for the worker (supported across Codex, Claude Code, and Traex)"
+    )]
+    pub model: Option<String>,
+    #[arg(
+        long,
+        alias = "reasoning-effort",
+        help = "Reasoning/thinking effort level (e.g. low, medium, high, xhigh)"
+    )]
+    pub effort: Option<String>,
+    #[arg(
+        long,
+        alias = "work-dir",
+        value_hint = ValueHint::DirPath,
+        help = "Target working directory for the worker"
+    )]
+    pub cwd: Option<PathBuf>,
+    #[arg(long, help = "Create an isolated git worktree for this worker")]
+    pub worktree: bool,
+    #[arg(long, help = "Custom git branch name when --worktree is enabled")]
+    pub branch: Option<String>,
+    #[arg(
+        long,
+        help = "Paired remote device ID or name prefix to execute on via Remote Invoke"
+    )]
+    pub device: Option<String>,
+    #[arg(long, help = "Owning IM provider ID")]
+    pub provider: Option<String>,
+    #[arg(long, help = "Parent Manager session key for callback notifications")]
+    pub parent_session: Option<String>,
+    #[arg(
+        long,
+        help = "IM receive_id_type for worker progress card (e.g. chat_id, open_id)"
+    )]
+    pub receive_id_type: Option<String>,
+    #[arg(long, help = "IM receive_id for worker progress card")]
+    pub receive_id: Option<String>,
+    #[arg(long, help = "IM message ID to reply to")]
+    pub reply_to: Option<String>,
+    #[arg(
+        long,
+        help = "Reply inside a Feishu thread (creates a new thread when replying to a group main-chat message)"
+    )]
+    pub reply_in_thread: bool,
+    #[arg(long, help = "IM thread ID to bind worker progress card to")]
+    pub thread_id: Option<String>,
+    #[arg(long, help = "Do not post a Feishu/IM progress card for this worker")]
+    pub silent: bool,
+    #[arg(
+        long,
+        help = "Do not wake Manager with an async callback when worker finishes"
+    )]
+    pub no_notify: bool,
+    #[arg(long, help = "Worker execution timeout in seconds")]
+    pub timeout_secs: Option<u64>,
+    #[arg(long, help = "Output raw JSON")]
+    pub json: bool,
+}
+
+#[derive(clap::Args, Clone, Debug)]
+pub struct AgentSendCliArgs {
+    #[arg(help = "Managed worker task ID")]
+    pub task_id: String,
+    #[arg(help = "Follow-up instruction or reply")]
+    pub message: String,
+    #[arg(
+        long,
+        default_value = "steer",
+        value_parser = ["steer", "queue"],
+        help = "Delivery mode when the worker is currently running: 'steer' (default live mid-turn guidance) or 'queue' (run after current turn finishes)"
+    )]
+    pub mode: String,
+    #[arg(
+        long,
+        help = "Shorthand for --mode queue (enqueue message to run after current turn finishes)"
+    )]
+    pub queue: bool,
+    #[arg(long, help = "Optional model override for this and subsequent turns")]
+    pub model: Option<String>,
+    #[arg(
+        long,
+        alias = "reasoning-effort",
+        help = "Optional reasoning/thinking effort override (e.g. low, medium, high, xhigh)"
+    )]
+    pub effort: Option<String>,
+    #[arg(long, help = "Turn timeout in seconds")]
+    pub timeout_secs: Option<u64>,
+    #[arg(long, help = "Output raw JSON")]
+    pub json: bool,
+}
+
+#[derive(clap::Args, Clone, Debug)]
+pub struct AgentAdoptCliArgs {
+    #[arg(help = "External CLI session/thread ID")]
+    pub external_session_id: String,
+    #[arg(long, help = "CLI adapter (codex, traex, claude-code)")]
+    pub adapter: String,
+    #[arg(long, help = "Runner ID override")]
+    pub runner: Option<String>,
+    #[arg(long, value_hint = ValueHint::DirPath, help = "Working directory for future turns")]
+    pub cwd: Option<PathBuf>,
+    #[arg(long, help = "Display name for the adopted worker")]
+    pub name: Option<String>,
+    #[arg(long, help = "Owning IM provider ID")]
+    pub provider: Option<String>,
+    #[arg(long, help = "Parent Manager session key")]
+    pub parent_session: Option<String>,
+    #[arg(long, help = "Output raw JSON")]
+    pub json: bool,
+}
+
 #[derive(Subcommand, Clone)]
 pub enum AgentCommands {
     #[command(about = "Run an agent with a message and get the response")]
-    Run {
-        #[arg(help = "Message to send to the agent")]
-        message: String,
-        #[arg(long, help = "Runner ID to use (interactive selection if omitted)")]
-        runner: Option<String>,
-        #[arg(
-            long,
-            alias = "work-dir",
-            value_hint = ValueHint::DirPath,
-            help = "Working directory for the runner"
-        )]
-        cwd: Option<PathBuf>,
-        #[arg(
-            long,
-            help = "Model override (supported across Codex, Claude Code, and Traex)"
-        )]
-        model: Option<String>,
-        #[arg(
-            long,
-            alias = "reasoning-effort",
-            help = "Reasoning/thinking effort level (e.g. low, medium, high, xhigh)"
-        )]
-        effort: Option<String>,
-        #[arg(long, help = "Session key for conversation continuity")]
-        session: Option<String>,
-        #[arg(
-            long,
-            conflicts_with = "session",
-            help = "Force a new conversation (do not reuse existing session)"
-        )]
-        new: bool,
-        #[arg(
-            long,
-            value_hint = ValueHint::DirPath,
-            help = "Directory to save generated images (default: current directory)"
-        )]
-        output_dir: Option<PathBuf>,
-        #[arg(long, help = "Output raw JSON instead of formatted Markdown")]
-        json: bool,
-    },
+    Run(Box<AgentRunCliArgs>),
     #[command(about = "Guide an active Codex or Traex runner turn (or managed worker task)")]
     Guide {
         #[arg(help = "Guidance message to append to the active turn")]
@@ -1087,75 +1213,7 @@ pub enum AgentCommands {
         json: bool,
     },
     #[command(about = "Asynchronously spawn a managed background worker agent")]
-    Spawn {
-        #[arg(help = "Prompt/task instructions for the worker")]
-        prompt: String,
-        #[arg(long, help = "Short human-readable task name")]
-        name: Option<String>,
-        #[arg(
-            long,
-            help = "Runner ID to execute the worker (e.g. Codex, Traex, Claude-Code)"
-        )]
-        runner: Option<String>,
-        #[arg(
-            long,
-            help = "Model override for the worker (supported across Codex, Claude Code, and Traex)"
-        )]
-        model: Option<String>,
-        #[arg(
-            long,
-            alias = "reasoning-effort",
-            help = "Reasoning/thinking effort level (e.g. low, medium, high, xhigh)"
-        )]
-        effort: Option<String>,
-        #[arg(
-            long,
-            alias = "work-dir",
-            value_hint = ValueHint::DirPath,
-            help = "Target working directory for the worker"
-        )]
-        cwd: Option<PathBuf>,
-        #[arg(long, help = "Create an isolated git worktree for this worker")]
-        worktree: bool,
-        #[arg(long, help = "Custom git branch name when --worktree is enabled")]
-        branch: Option<String>,
-        #[arg(
-            long,
-            help = "Paired remote device ID or name prefix to execute on via Remote Invoke"
-        )]
-        device: Option<String>,
-        #[arg(long, help = "Owning IM provider ID")]
-        provider: Option<String>,
-        #[arg(long, help = "Parent Manager session key for callback notifications")]
-        parent_session: Option<String>,
-        #[arg(
-            long,
-            help = "IM receive_id_type for worker progress card (e.g. chat_id, open_id)"
-        )]
-        receive_id_type: Option<String>,
-        #[arg(long, help = "IM receive_id for worker progress card")]
-        receive_id: Option<String>,
-        #[arg(long, help = "IM message ID to reply to")]
-        reply_to: Option<String>,
-        #[arg(
-            long,
-            help = "Reply inside a Feishu thread (creates a new thread when replying to a group main-chat message)"
-        )]
-        reply_in_thread: bool,
-        #[arg(long, help = "IM thread ID to bind worker progress card to")]
-        thread_id: Option<String>,
-        #[arg(long, help = "Do not post a Feishu/IM progress card for this worker")]
-        silent: bool,
-        #[arg(
-            long,
-            help = "Do not wake Manager with an async callback when worker finishes"
-        )]
-        no_notify: bool,
-        #[arg(long, help = "Worker execution timeout in seconds")]
-        timeout_secs: Option<u64>,
-        #[arg(long, help = "Output raw JSON")]
-        json: bool,
-    },
+    Spawn(Box<AgentSpawnCliArgs>),
     #[command(
         about = "List managed worker tasks (compact view by default; omits prompt/summary unless --full)"
     )]
@@ -1246,36 +1304,7 @@ pub enum AgentCommands {
     #[command(
         about = "Send a message to a managed worker (default: live steer when running, or pass --mode queue)"
     )]
-    Send {
-        #[arg(help = "Managed worker task ID")]
-        task_id: String,
-        #[arg(help = "Follow-up instruction or reply")]
-        message: String,
-        #[arg(
-            long,
-            default_value = "steer",
-            value_parser = ["steer", "queue"],
-            help = "Delivery mode when the worker is currently running: 'steer' (default live mid-turn guidance) or 'queue' (run after current turn finishes)"
-        )]
-        mode: String,
-        #[arg(
-            long,
-            help = "Shorthand for --mode queue (enqueue message to run after current turn finishes)"
-        )]
-        queue: bool,
-        #[arg(long, help = "Optional model override for this and subsequent turns")]
-        model: Option<String>,
-        #[arg(
-            long,
-            alias = "reasoning-effort",
-            help = "Optional reasoning/thinking effort override (e.g. low, medium, high, xhigh)"
-        )]
-        effort: Option<String>,
-        #[arg(long, help = "Turn timeout in seconds")]
-        timeout_secs: Option<u64>,
-        #[arg(long, help = "Output raw JSON")]
-        json: bool,
-    },
+    Send(Box<AgentSendCliArgs>),
     #[command(about = "Stop a running managed worker task")]
     Stop {
         #[arg(help = "Managed worker task ID")]
@@ -1402,24 +1431,7 @@ pub enum AgentCommands {
         json: bool,
     },
     #[command(about = "Adopt an existing local external CLI session as a managed worker task")]
-    Adopt {
-        #[arg(help = "External CLI session/thread ID")]
-        external_session_id: String,
-        #[arg(long, help = "CLI adapter (codex, traex, claude-code)")]
-        adapter: String,
-        #[arg(long, help = "Runner ID override")]
-        runner: Option<String>,
-        #[arg(long, value_hint = ValueHint::DirPath, help = "Working directory for future turns")]
-        cwd: Option<PathBuf>,
-        #[arg(long, help = "Display name for the adopted worker")]
-        name: Option<String>,
-        #[arg(long, help = "Owning IM provider ID")]
-        provider: Option<String>,
-        #[arg(long, help = "Parent Manager session key")]
-        parent_session: Option<String>,
-        #[arg(long, help = "Output raw JSON")]
-        json: bool,
-    },
+    Adopt(Box<AgentAdoptCliArgs>),
     #[command(about = "List local and paired Remote Invoke devices available to Agent Manager")]
     Devices {
         #[arg(long, help = "Output raw JSON")]
@@ -1442,6 +1454,15 @@ pub enum AgentCommands {
         #[command(subcommand)]
         action: AgentFollowupsCommands,
     },
+    #[command(about = "Send, list, read, and acknowledge Workspace Mailbox messages")]
+    Mailbox {
+        #[command(subcommand)]
+        action: Box<AgentMailboxCommands>,
+    },
+    #[command(
+        about = "Report an important milestone or risk from a managed Worker to its parent Manager"
+    )]
+    Report(Box<AgentReportCliArgs>),
     #[command(
         about = "Manage server-side Agent Skills (list, get, add, update, delete, validate, test)"
     )]
@@ -1485,6 +1506,144 @@ pub enum AgentSessionsCommands {
             help = "Calling Manager session key for same-workspace and Owner permission validation"
         )]
         requester_session: Option<String>,
+        #[arg(long, help = "Output raw JSON")]
+        json: bool,
+    },
+}
+
+#[derive(clap::Args, Clone, Debug)]
+pub struct AgentReportCliArgs {
+    #[arg(help = "Concise report message for the parent Manager")]
+    pub message: String,
+    #[arg(
+        long,
+        default_value = "progress",
+        value_parser = ["progress", "alert"],
+        help = "Report kind: progress | alert"
+    )]
+    pub kind: String,
+    #[arg(long, help = "Optional short topic/title")]
+    pub topic: Option<String>,
+    #[arg(
+        long,
+        help = "Deliver silently to inbox without immediately waking the parent Manager"
+    )]
+    pub silent: bool,
+    #[arg(long = "dedupe-key", help = "Optional idempotency / deduplication key")]
+    pub dedupe_key: Option<String>,
+    #[arg(
+        long,
+        alias = "task-id",
+        help = "Worker task ID (defaults to BIFROST_MANAGER_TASK_ID env var)"
+    )]
+    pub task: Option<String>,
+    #[arg(
+        long = "parent-session",
+        help = "Parent Manager session key (defaults to BIFROST_PARENT_SESSION env var)"
+    )]
+    pub parent_session: Option<String>,
+    #[arg(
+        long,
+        help = "Owning IM provider ID (defaults to BIFROST_MANAGER_PROVIDER env var)"
+    )]
+    pub provider: Option<String>,
+    #[arg(long, help = "Output raw JSON")]
+    pub json: bool,
+}
+
+#[derive(clap::Args, Clone, Debug)]
+pub struct AgentMailboxSendArgs {
+    #[arg(long, help = "Target Manager session key")]
+    pub to: String,
+    #[arg(
+        long,
+        default_value = "note",
+        value_parser = ["progress", "alert", "handoff", "note"],
+        help = "Message kind: progress | alert | handoff | note"
+    )]
+    pub kind: String,
+    #[arg(long, help = "Optional short topic/title")]
+    pub topic: Option<String>,
+    #[arg(
+        long,
+        value_parser = ["inbox", "notify"],
+        help = "Delivery mode: inbox (default, silent) | notify (wake peer)"
+    )]
+    pub mode: Option<String>,
+    #[arg(long, help = "Shorthand for --mode notify (wake target Manager once)")]
+    pub notify: bool,
+    #[arg(long = "dedupe-key", help = "Optional idempotency / deduplication key")]
+    pub dedupe_key: Option<String>,
+    #[arg(
+        long = "from-session",
+        alias = "from",
+        help = "Sender Manager session key (defaults to BIFROST_MANAGER_SESSION env var)"
+    )]
+    pub from_session: Option<String>,
+    #[arg(
+        long,
+        help = "Optional IM provider ID (defaults to BIFROST_MANAGER_PROVIDER env var)"
+    )]
+    pub provider: Option<String>,
+    #[arg(help = "Mailbox message body (max 16 KiB)")]
+    pub message: String,
+    #[arg(long, help = "Output raw JSON")]
+    pub json: bool,
+}
+
+#[derive(Subcommand, Clone, Debug)]
+pub enum AgentMailboxCommands {
+    #[command(about = "Send a Workspace Mailbox message to a peer Manager session")]
+    Send(Box<AgentMailboxSendArgs>),
+    #[command(about = "List Workspace Mailbox messages for a Manager session")]
+    List {
+        #[arg(
+            long,
+            alias = "session-key",
+            help = "Manager session key (defaults to BIFROST_MANAGER_SESSION env var)"
+        )]
+        session: Option<String>,
+        #[arg(
+            long,
+            default_value = "unread",
+            value_parser = ["unread", "read", "acked", "all"],
+            help = "Filter by status: unread | read | acked | all"
+        )]
+        status: String,
+        #[arg(
+            long,
+            default_value_t = 20,
+            help = "Maximum messages to return (1..=100)"
+        )]
+        limit: usize,
+        #[arg(long, help = "Output raw JSON")]
+        json: bool,
+    },
+    #[command(about = "Read a full Workspace Mailbox message and mark it read")]
+    Read {
+        #[arg(help = "Mailbox message ID (e.g. mail_abc123def456)")]
+        mail_id: String,
+        #[arg(
+            long,
+            alias = "session-key",
+            help = "Manager session key for ownership check (defaults to BIFROST_MANAGER_SESSION)"
+        )]
+        session: Option<String>,
+        #[arg(long = "no-mark-read", help = "Do not transition unread mail to read")]
+        no_mark_read: bool,
+        #[arg(long, help = "Output raw JSON")]
+        json: bool,
+    },
+    #[command(about = "Acknowledge one or more Workspace Mailbox messages")]
+    Ack {
+        #[arg(required = true, num_args = 1.., help = "One or more mailbox message IDs")]
+        mail_ids: Vec<String>,
+        #[arg(
+            long,
+            alias = "session-key",
+            help = "Manager session key for ownership check (defaults to BIFROST_MANAGER_SESSION)"
+        )]
+        session: Option<String>,
         #[arg(long, help = "Output raw JSON")]
         json: bool,
     },

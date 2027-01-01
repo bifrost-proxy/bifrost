@@ -2,6 +2,7 @@ mod account;
 mod admin;
 pub mod agent;
 pub mod agent_cli_http;
+mod agent_mailbox;
 mod agent_manager;
 mod agent_peer_sessions;
 pub(crate) mod agent_schedule;
