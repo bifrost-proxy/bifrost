@@ -6,8 +6,12 @@ use super::callbacks::{
     MailboxCallbackNotice,
 };
 use crate::im_gateway::{mail_delivery::Lease, MailboxReadOutcome};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::task::JoinSet;
+
+const MAX_ACTIVE_SESSIONS: usize = 4;
 
 pub(super) fn wake(service: &SharedImGatewayService) {
     service.mail_wake.notify_one();
@@ -18,6 +22,8 @@ pub(in crate::handlers::im_gateway) fn start(service: &SharedImGatewayService) {
     let wake = service.mail_wake.clone();
     tokio::spawn(async move {
         let mut next_cleanup = 0;
+        let mut running = JoinSet::new();
+        let mut sessions = HashMap::new();
         loop {
             let Some(s) = weak.upgrade() else { break };
             let now = now_ms();
@@ -27,16 +33,37 @@ pub(in crate::handlers::im_gateway) fn start(service: &SharedImGatewayService) {
                 }
                 next_cleanup = now + 60_000;
             }
-            match s.manager_store.claim_mail(now) {
-                Ok(Some(lease)) => {
-                    process(&s, lease).await;
-                    continue;
+            while running.len() < MAX_ACTIVE_SESSIONS {
+                let busy: Vec<_> = sessions.values().map(String::as_str).collect();
+                match s.manager_store.claim_available_mail(now, &busy) {
+                    Ok(Some(lease)) => {
+                        let service = s.clone();
+                        let session = lease.session.clone();
+                        let task = running.spawn(async move { process(&service, lease).await });
+                        sessions.insert(task.id(), session);
+                    }
+                    Err(e) => {
+                        tracing::warn!(error=%e,"mailbox claim failed");
+                        break;
+                    }
+                    Ok(None) => break,
                 }
-                Err(e) => tracing::warn!(error=%e,"mailbox claim failed"),
-                Ok(None) => {}
             }
             drop(s);
-            tokio::select! {_=wake.notified()=>{},_=tokio::time::sleep(Duration::from_secs(2))=>{}}
+            tokio::select! {
+                Some(result) = running.join_next_with_id(), if !running.is_empty() => {
+                    let id = match result {
+                        Ok((id, ())) => id,
+                        Err(err) => {
+                            tracing::warn!(error = %err, "mailbox dispatch task stopped");
+                            err.id()
+                        }
+                    };
+                    sessions.remove(&id);
+                }
+                _ = wake.notified() => {},
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {},
+            }
         }
     });
 }
@@ -80,10 +107,16 @@ pub(super) async fn process(service: &SharedImGatewayService, lease: Lease) {
     tokio::pin!(work);
     let outcome = loop {
         tokio::select! {
-        result=&mut work=>break result,
-        _=tokio::time::sleep(Duration::from_secs(10))=>{
-        if !service.manager_store.renew_mail(&lease,now_ms(),false){return;}
-        }
+            result = &mut work => break result,
+            _ = tokio::time::sleep(Duration::from_secs(10)) => {
+                if !service.manager_store.renew_mail(&lease, now_ms(), false) {
+                    // Stop only the callback model. The dispatch owns its Manager
+                    // session and may already be serving a queued foreground turn.
+                    lease.cancelled.notify_one();
+                    work.await;
+                    return;
+                }
+            }
         }
     };
     let state = match outcome {
@@ -107,3 +140,7 @@ pub(super) async fn process(service: &SharedImGatewayService, lease: Lease) {
         _ => tracing::warn!(mail_id=%lease.id,"mailbox receipt expired or unavailable"),
     }
 }
+
+#[cfg(test)]
+#[path = "mail_replay_tests.rs"]
+mod tests;
