@@ -1245,3 +1245,54 @@ fn devtools_bridge_post_bypasses_browser_write_guard_while_other_api_writes_rema
     let blocked = AdminRouter::check_browser_write_guard(&other_req, &state, "/api/rules");
     assert_eq!(blocked.map(|r| r.status()), Some(StatusCode::FORBIDDEN));
 }
+
+#[tokio::test]
+async fn mailbox_admin_router_needs_authority_even_on_loopback() {
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    let (state, d) = new_state_remote_enabled();
+    state.set_im_gateway_service(std::sync::Arc::new(crate::ImGatewayService::new(d.path())));
+    let (jwt, _) = crate::admin_auth::issue_admin_jwt(&state, "admin").unwrap();
+    let sock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = sock.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        while let Ok((stream, peer)) = sock.accept().await {
+            let s = state.clone();
+            tokio::spawn(async move {
+                let handle = service_fn(move |req| {
+                    let s = s.clone();
+                    async move {
+                        Ok::<_, hyper::Error>(AdminRouter::handle(req, s, None, Some(peer)).await)
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), handle)
+                    .await;
+            });
+        }
+    });
+    let url = format!(
+        "http://{addr}{ADMIN_PATH_PREFIX}/api/im-gateway/manager/mailbox?session_key=fs:owner"
+    );
+    let c = reqwest::Client::builder().no_proxy().build().unwrap();
+    assert_eq!(
+        c.get(&url).send().await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        c.get(&url).bearer_auth(&jwt).send().await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        c.get(&url)
+            .bearer_auth(&jwt)
+            .header("x-bifrost-mailbox-capability", "expired")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    server.abort();
+}

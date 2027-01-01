@@ -59,15 +59,64 @@ fn parse_ureq_response(
     }
 }
 
+fn manager_request(agent: &ureq::Agent, method: &str, url: &str) -> ureq::Request {
+    const HEADER: &str = "x-bifrost-mailbox-capability";
+    let Some((authority, path)) = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+        .and_then(|u| u.split_once('/'))
+    else {
+        return super::client::authenticated_request(agent, method, url);
+    };
+    if !path.starts_with("_bifrost/api/im-gateway/manager/mailbox") {
+        return super::client::authenticated_request(agent, method, url);
+    }
+    let local = authority
+        .rsplit_once(':')
+        .filter(|(host, _)| {
+            url.starts_with("http://") && matches!(*host, "127.0.0.1" | "localhost" | "[::1]")
+        })
+        .and_then(|(_, port)| port.parse::<u16>().ok());
+    let scoped = [
+        "BIFROST_MANAGER_TASK_ID",
+        "BIFROST_MANAGER_SESSION",
+        "BIFROST_WORKER_RELAY",
+        "BIFROST_MAILBOX_CAPABILITY",
+    ]
+    .iter()
+    .any(|name| std::env::var_os(name).is_some());
+    if scoped {
+        let token = local
+            .and_then(|_| std::env::var("BIFROST_MAILBOX_CAPABILITY").ok())
+            .unwrap_or_else(|| "unavailable".into());
+        return agent.request(method, url).set(HEADER, &token);
+    }
+    if let Some(token) = local.and_then(|port| {
+        std::fs::read_to_string(
+            bifrost_storage::data_dir()
+                .join("admin")
+                .join(format!("mailbox-{port}.key")),
+        )
+        .ok()
+    }) {
+        return agent.request(method, url).set(HEADER, token.trim());
+    }
+    super::client::authenticated_request(agent, method, url)
+}
+
 pub(crate) fn http_get_json(url: &str, context: &str) -> Result<Value> {
-    let agent = bifrost_core::direct_ureq_agent();
-    let res = super::client::authenticated_request(&agent, "GET", url).call();
+    let agent = bifrost_core::direct_ureq_agent_builder()
+        .redirects(0)
+        .build();
+    let res = manager_request(&agent, "GET", url).call();
     parse_ureq_response(res, context)
 }
 
 pub(crate) fn http_post_json(url: &str, body: &Value, context: &str) -> Result<Value> {
-    let agent = bifrost_core::direct_ureq_agent();
-    let res = super::client::authenticated_request(&agent, "POST", url).send_json(body);
+    let agent = bifrost_core::direct_ureq_agent_builder()
+        .redirects(0)
+        .build();
+    let res = manager_request(&agent, "POST", url).send_json(body);
     parse_ureq_response(res, context)
 }
 
@@ -1284,6 +1333,41 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::thread;
+
+    #[test]
+    fn mailbox_cli_credentials_are_scoped_to_local_authority() {
+        let marker = "BIFROST_MAILBOX_CREDENTIAL_TEST";
+        if std::env::var_os(marker).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("mailbox_cli_credentials_are_scoped_to_local_authority")
+                .env(marker, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        std::env::set_var("BIFROST_DATA_DIR", root.path());
+        std::fs::create_dir(root.path().join("admin")).unwrap();
+        std::fs::write(root.path().join("admin/mailbox-32123.key"), "synthetic").unwrap();
+        let agent = bifrost_core::direct_ureq_agent();
+        let get = |host: &str| {
+            manager_request(
+                &agent,
+                "GET",
+                &format!("http://{host}:32123/_bifrost/api/im-gateway/manager/mailbox"),
+            )
+            .header("x-bifrost-mailbox-capability")
+            .map(str::to_string)
+        };
+        assert_eq!(get("127.0.0.1").as_deref(), Some("synthetic"));
+        assert_eq!(get("example.invalid"), None);
+        std::env::set_var("BIFROST_MANAGER_SESSION", "fs:owner");
+        assert_eq!(get("127.0.0.1").as_deref(), Some("unavailable"));
+        std::env::set_var("BIFROST_MAILBOX_CAPABILITY", "scoped");
+        assert_eq!(get("127.0.0.1").as_deref(), Some("scoped"));
+        assert_eq!(get("example.invalid").as_deref(), Some("unavailable"));
+    }
 
     fn spawn_mock_manager_http_server(
         responses: Vec<(u16, String)>,

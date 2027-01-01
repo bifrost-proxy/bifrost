@@ -554,6 +554,7 @@ pub struct ImGatewayService {
     pub owner_grant_store: Arc<crate::im_gateway::ImOwnerGrantStore>,
     pub owner_approval_coordinator: Arc<crate::im_gateway::OwnerApprovalCoordinator>,
     pub manager_store: Arc<crate::im_gateway::ImManagerStore>,
+    pub(super) mail_wake: Arc<tokio::sync::Notify>,
     pub manager_callbacks: Arc<manager::ManagerCallbackDispatcher>,
     pub active_manager_workers: Arc<manager::ActiveManagerWorkers>,
     pub connection_manager: Arc<ImConnectionManager>,
@@ -649,6 +650,7 @@ impl ImGatewayService {
             owner_grant_store,
             owner_approval_coordinator,
             manager_store,
+            mail_wake: Arc::new(tokio::sync::Notify::new()),
             manager_callbacks: Arc::new(manager::ManagerCallbackDispatcher::new()),
             active_manager_workers: Arc::new(manager::ActiveManagerWorkers::new()),
             connection_manager,
@@ -913,6 +915,7 @@ impl ImGatewayService {
     /// schedules, executes due tasks, persists run history, and recomputes the
     /// next run timestamp after each fire.
     pub fn start_scheduler(self: &Arc<Self>) {
+        manager::mail_replay::start(self);
         let service = self.clone();
         tokio::spawn(async move {
             loop {

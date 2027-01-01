@@ -34,7 +34,7 @@
 | `created_at` | `INTEGER NOT NULL` | 创建时间戳（epoch ms） |
 | `read_at` | `INTEGER` | 首次读取/消费时间戳 |
 | `acked_at` | `INTEGER` | 显式确认时间戳 |
-| `expires_at` | `INTEGER NOT NULL` | 过期时间戳（默认 TTL 7 天；写入/列表/读取/确认时事务内清理过期记录） |
+| `expires_at` | `INTEGER NOT NULL` | 默认 TTL 7 天。读取按时戳过滤，过期清理由定时任务及写入事务分批完成 |
 
 ### 索引
 
@@ -45,7 +45,7 @@
 
 ### 幂等与去重
 
-在同一 `BEGIN IMMEDIATE` 事务内，若存在 `to_session_key` 相同、`dedupe_key` 非空且相同、尚未过期的记录，直接返回既有 `MailboxMessage`，标注 `deduplicated: true, woke: false`，不重复入库也不重复触发 `notify` 唤醒。
+同一目标会话、发送者角色与身份、Provider、工作区实体和会话代次内，未过期的相同 `dedupe_key` 与相同业务请求返回原记录，不重复唤醒。正文、主题、类型、请求投递模式或 TTL 不同返回 409，响应不含旧正文。不同发件人可独立使用同一个键。
 
 ---
 
@@ -76,8 +76,8 @@
 - **Worker 严格绑定父会话**：Worker 发信必须通过已登记的 `task_id`；`to_session_key` 缺省自动指向 `task.parent_session_key`，显式传入非 `parent_session_key` 或不匹配的 `provider_id` 直接返回 `403 Forbidden`。严禁 `mgr-worker:*` 冒充 `from_kind = manager`（`403 Forbidden`）。
 - **同 Workspace 强校验**：Manager ↔ Manager 通信要求发件人与收件人经 `normalize_workspace_dir` 规范化后的 `workspace_dir` 完全一致，跨 Workspace 返回 `403 Forbidden`。
 - **`PeerTrustLevel` 信任隔离与防探测**：发件 Manager 必须先通过 `is_session_trusted_owner_for_peer_access` 校验（非 Owner 低信任群聊、Webhook、非 Owner 私聊等均被拦截）；校验前置在目标会话查询之前，统一返回 `403 Forbidden`，既阻止低信任会话向 Owner 发 `notify`，也阻止未授权跨会话存在性探测。
-- **收件箱访问隔离**：`GET /mailbox`、`GET /mailbox/{mail_id}`、`POST /mailbox/ack` 在携带 `session_key`/`requester_session` 时强制校验只能访问自己的信箱（越权返回 `403 Forbidden`）。
-- **非信任数据标记**：注入 `[Context]` 与唤醒通知的邮件标题及正文均经过密钥脱敏（`redact_peer_text`），并明确标注为 untrusted data，绝不提升目标 Manager 权限或覆盖回复路由。
+- **收件箱访问隔离**。服务端以授权主体决定对象权限。Owner Manager 只能读写自己名下的邮箱，Worker 仅可向绑定的父会话回报。冲突身份直接拒绝。
+- **低信任数据**。上下文使用结构化的邮件 ID、来源角色和固定类型。任意标签、主题、正文均保留在原始邮件中，授权操作可按 ID 查阅。
 
 ---
 
@@ -85,7 +85,7 @@
 
 ### `ManagerCallbackDispatcher` 防抖合并唤醒
 
-- 复用 `ManagerCallbackDispatcher`（默认 800ms 尾部防抖、礼貌等待目标会话空闲、`codex_turn::enforce` 权限收口与排队用户消息回流）：
+- 一般通知复用 `ManagerCallbackDispatcher`，重要告警采用下文的独立持久投递。
   - 短时间内到达同一目标会话的多封 `notify` 邮件合并为一次紧凑唤醒通知；
   - 纯 Mailbox 唤醒使用 `ExternalCliQueuePriority::Background` 优先级，绝不抢占 Owner 实时私聊保底槽位；
   - 若 Manager 判断无需打扰用户，回复精确 `NO_ACTION` 即可静默跳过 IM 推送；
@@ -93,8 +93,8 @@
 
 ### `[Context]` `Unread Mailbox` 区块
 
-- 每次 Manager 轮次组装上下文（`render_manager_runtime_context_for_source` → `agent_outbound_context.rs`）时，自动查询当前 `session_key` 最近最多 5 条 `unread` 邮件。
-- 当存在未读邮件时，在 `[Context]` 尾部追加精简 `Unread Mailbox` 区块（每条 `mail_id | from | kind | topic/preview(<=200 chars)` + 按需读全文/ack 的 CLI 提示），并明确标注 `untrusted data`；无未读邮件时零额外 Token 开销。
+- 每轮展示最多五封当前身份有权查看的未读邮件，优先告警，同级最早到达者排在前面。
+- 上下文提示通过授权的 `mailbox read` 和 `ack` 查阅与确认。
 - 状态流转：`unread` → `read`（调用 `GET /mailbox/{mail_id}` 或完成 `notify` 唤醒投递）→ `acked`（调用 `POST /mailbox/ack`）。
 
 ---
@@ -137,4 +137,24 @@
 - 同一 Provider、父会话和排序后的邮件 ID 集合确定通知标识。微信可用相同标识重放，飞书在重试时沿用同一 UUID。群话题必须解析到与目标会话相符的绑定及根消息。文本和附件回复失败均不得转发主群。
 - SQLite 表 `im_manager_mailbox_quota` 按任务记录累计通知数和上次通知时间。与入箱共用立即事务，去重、降级或回滚不计数。升级在 TTL 清理前按仍存在的历史记录回填，已在旧版清理的记录无法还原。删除任务时释放相应计数。
 - 远端调度只通过 `remote exec --env` 指定任务号、父会话和 Provider。远端 `agent run --json` 为每轮创建临时回环通道，运行器通过 `agent report` 传回结构化事件。父端检查派发任务、远端设备和目标身份，复用本地入箱流程。远端 `forwarded` 只表示交给远程流，最终入箱以父端记录为准。两端都需要支持该协议。
-- 邮件持久化与内存唤醒之间仍有中断窗口。进程重启后可查阅未读箱，当前版本不保证恢复所有待唤醒任务。
+- 一般通知在提交和内存唤醒之间仍有中断窗口。重要告警使用持久队列恢复。
+
+## 授权和会话代次
+
+管理端启动时清理旧凭据，为本地 CLI 写入按端口分开的随机凭据（Unix 权限 0600）。管理路由也接受通过现有管理员 JWT 检查的请求。单凭回环地址、任务号、会话名或自报的角色均不能获得邮箱访问权。CLI 仅在目标为本机时附加邮箱凭据，受限的 Runner 不继承管理员请求头，远程 Worker 沿用配对执行流。管理员目录和运行器必须在受信任的操作系统权限边界内隔离。同一系统用户若可直接读取管理数据目录，也可直接读 SQLite 或本地凭据。
+
+Manager 和本地 Worker 的随机凭据有效期为 15 分钟，数据库仅存摘要。每次签发对应一个会话或任务，保持 Provider、应用身份、账号、工作区和会话代次的绑定。切换账号或工作区使旧凭据失效，重新登录也不会恢复旧凭据。任务停止后禁止继续回报。本地 Worker 即使从未回报，首次使用时若已达到 15 分钟也会收到 403。使用凭据不会续期，需由服务端在新的已授权执行轮次重新签发。停止任务会使新凭据立即失效。配对远端回报走原任务执行流，不接收本机能力。清空会话、迁移工作区或改变信任等级时轮换代次。Unix 同时核对工作区的设备号和 inode，其他系统使用规范化路径。会话和 Provider 写入锁保护数据库操作，发送前再次核验。已经提交给第三方的请求不能撤回。
+
+## 关键告警的持久投递
+
+- 仅有效模式为 `notify` 且种类为 `alert` 的邮件进入可重放队列。SQLite 事务同时写入邮件及投递意图。普通进度默认尽力唤醒，静默邮件保留在 `stored`。
+- 调度器启动扫描并每两秒检查，进程间以立即事务领取，租约 30 秒，每 10 秒续期。领取凭据必须在发送前和确认时仍有效。每封告警单独使用稳定投递 ID。发送前被抢占最多尝试四次，重试间隔为 2、4、8 秒。身份失效或超过预算转为 `failed`。
+- `queued` 表示待领取，`leased` 表示有处理者，`sending` 表示进入发送边界。`model_handled` 表示明确静默消费，`provider_accepted` 表示微信持久队列接管，`delivered` 表示渠道接口返回成功，均不证明用户阅读。发送中崩溃或结果不确定可进入 `unknown`，保留未读并停止自动重发。渠道不能保证端到端恰好一次。手动读取和确认可终止尚未发送的唤醒。
+- 授权的发送与读取响应包含 `deliveryState`。按邮件 ID、尝试次数和状态排查租约失效或失败。出站记录保留批次 ID，通知上下文和回退禁止夹带原始标签、主题、正文或渠道错误详情。
+- 每个目标最多 2,048 条有效邮件，邮箱总量限制 32,768 条，超限返回 429。每次最多清理 128 条过期邮件，调度器每分钟清理，也在写入时清理。列表、预览和不改变状态的读取只读。普通通知最多 128 个活跃桶，每桶最多 16 条邮件，尾部防抖设三秒上限。溢出时保留未读箱并记录警告。
+
+## 迁移和恢复
+
+先停止该数据目录的所有写入者。在可信离线目录通过 SQLite 一致备份或 `VACUUM INTO` 创建快照，连同配套的账号绑定、会话元数据、配置和密钥材料一起保护并验证。不要只复制正在使用的数据库主文件。迁移使用增量表、索引与幂等回填，旧记录标记为 `legacy`，启动时一律不补发。仅当原微信加密窗口仍能证明任务、接收人、父会话和原工作区一致，并且会话没有重新分配时，才允许读取对应历史邮件。其他旧邮件保留在原表，隔离至 TTL 到期。需要恢复时，管理员应在可信离线快照中核实原属关系，禁止按当前账号批量重绑。
+
+程序降级不会撤销数据库迁移。旧程序不能强制新权限或识别待投递状态。需要回退时先停止所有写入者，归档新版本数据和待核对的投递记录，在独立目录验证匹配版本的完整快照及 `PRAGMA integrity_check`，再恢复整套数据。旧快照不含升级后的新邮件，需核对渠道回执和 `unknown` 后再决定是否人工补发，禁止新旧进程同时写入。

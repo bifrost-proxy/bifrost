@@ -8,6 +8,8 @@ pub mod external_cli;
 pub mod feishu;
 pub mod feishu_group_permission;
 pub mod group_context;
+pub(crate) mod mail_authority;
+pub(crate) mod mail_delivery;
 pub mod manager_mailbox;
 pub mod manager_schedule_types;
 pub mod manager_store;

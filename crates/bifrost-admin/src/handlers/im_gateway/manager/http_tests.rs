@@ -98,9 +98,13 @@ pub(super) async fn spawn_fake_feishu_server() -> (
                             .unwrap_or_default();
                         let payload: Value =
                             serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+                        let reject_mail = path.ends_with("/im/v1/messages")
+                            && payload["receive_id"] == "ou_mailbox_reject";
                         captured.lock().push((path.clone(), payload));
 
-                        let body = if path.ends_with("/auth/v3/tenant_access_token/internal") {
+                        let body = if reject_mail {
+                            json!({"code":230001,"msg":"synthetic mailbox rejection"})
+                        } else if path.ends_with("/auth/v3/tenant_access_token/internal") {
                             json!({"code": 0, "tenant_access_token": "tok_test", "expire": 7200})
                         } else if path.ends_with("/im/v1/files") {
                             json!({"code":0,"data":{"file_key":"fake-upload"}})
@@ -6840,4 +6844,79 @@ print(json.dumps(dict(eventType='run_finished',response='guest complete')))
     assert_eq!(mails.len(), 1, "{:?}", task.summary);
     assert_eq!(mails[0].body, "fixture remote progress");
     assert_eq!(mails[0].from_id, id);
+}
+
+#[tokio::test]
+#[ignore = "manual loopback Manager foreground latency comparison"]
+async fn mailbox_policy_foreground_benchmark() {
+    let _guard = env_lock().lock().await;
+    let d = tempfile::tempdir().unwrap();
+    let (url, calls, feishu) = spawn_fake_feishu_server().await;
+    let service = Arc::new(ImGatewayService::new_with_agent_proxy_port(
+        d.path(),
+        Some(19900),
+    ));
+    let cfg = add_feishu_provider(&service, "fs-latency", &url, None, Some(4));
+    configure_mock_runner(
+        &service,
+        r#"import json,sys
+sys.stdin.buffer.read()
+print(json.dumps({"type":"assistant_final","content":"synthetic reply"}))
+"#,
+    );
+    let (addr, server) = spawn_im_gateway_server(service.clone()).await;
+    let ws =
+        crate::im_gateway::manager_workspace::ensure_manager_workspace(d.path(), &cfg).unwrap();
+    for i in 0..64 {
+        service
+            .manager_store
+            .send_mailbox_message(
+                crate::im_gateway::NewMailboxMessage {
+                    mail_id: None,
+                    workspace_dir: ws.display().to_string(),
+                    provider_id: cfg.id.clone(),
+                    to_session_key: "fs-latency:ou_owner".into(),
+                    from_kind: crate::im_gateway::MailboxSenderKind::Manager,
+                    from_id: "synthetic:peer".into(),
+                    from_label: None,
+                    kind: crate::im_gateway::MailboxMessageKind::Progress,
+                    topic: None,
+                    body: "x".repeat(512),
+                    delivery_mode: crate::im_gateway::MailboxDeliveryMode::Inbox,
+                    dedupe_key: None,
+                    hop_count: 0,
+                    ttl_ms: None,
+                },
+                now_ms() + i,
+                0,
+                20,
+            )
+            .unwrap();
+    }
+    let mut times = vec![];
+    let count = || {
+        calls
+            .lock()
+            .iter()
+            .filter(|(p, b)| p.ends_with("/im/v1/messages") && b["msg_type"] == "post")
+            .count()
+    };
+    for n in 0..21 {
+        let before = count();
+        let at = std::time::Instant::now();
+        let (st,_)=http_json(addr,"POST","/api/im-gateway/debug/mock-inbound",Some(json!({"providerId":"fs-latency","chatId":"oc_synthetic","chatType":"p2p","userId":"ou_owner","messageId":format!("om_{n}"),"eventId":format!("evt_{n}"),"text":format!("status {n}")}))).await;
+        assert_eq!(st, 200);
+        while count() == before {
+            assert!(at.elapsed() < Duration::from_secs(12));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        if n != 0 {
+            times.push(at.elapsed().as_millis());
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    times.sort();
+    println!("foreground n=20 p50_ms={} p95_ms={}", times[9], times[18]);
+    feishu.abort();
+    server.abort();
 }
