@@ -78,6 +78,8 @@ fn dedupe_compact_records_keep_latest(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data")]
 pub enum PushMessage {
+    #[serde(rename = "plugins_changed")]
+    PluginsChanged,
     #[serde(rename = "traffic_updates")]
     TrafficUpdates(TrafficUpdatesData),
 
@@ -1710,6 +1712,11 @@ impl PushManager {
         }
     }
 
+    pub fn broadcast_plugins_changed(&self) {
+        for client in self.clients.iter() {
+            client.value().send(PushMessage::PluginsChanged);
+        }
+    }
     pub fn broadcast_replay_request_updated(
         &self,
         action: &str,

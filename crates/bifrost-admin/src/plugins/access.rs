@@ -1,0 +1,320 @@
+use super::*;
+use manifest::Component;
+
+pub(super) fn initialize(dir: &Path) -> Result<String> {
+    let mut db = open(dir)?;
+    db.pragma_update(None, "journal_mode", "WAL")?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch("
+        CREATE TABLE IF NOT EXISTS definitions(plugin TEXT PRIMARY KEY,manifest TEXT,package TEXT,generation TEXT,enabled INTEGER,title TEXT);
+        CREATE TABLE IF NOT EXISTS instances(instance TEXT PRIMARY KEY,plugin TEXT,space TEXT,state TEXT,revision INTEGER);
+        CREATE TABLE IF NOT EXISTS mounts(mount TEXT PRIMARY KEY,instance TEXT,provider TEXT,member TEXT,permissions TEXT,UNIQUE(instance,provider,member));
+        CREATE TABLE IF NOT EXISTS credentials(hash TEXT PRIMARY KEY,actor TEXT,expires INTEGER);
+        CREATE TABLE IF NOT EXISTS receipts(instance TEXT,actor TEXT,key TEXT,fingerprint TEXT,receipt TEXT,PRIMARY KEY(instance,actor,key));
+        CREATE TABLE IF NOT EXISTS audit(at INTEGER,actor TEXT,verb TEXT,target TEXT,outcome TEXT);
+    ")?;
+    ensure(
+        !tx.query_row("SELECT EXISTS(SELECT 1 FROM credentials)", [], |r| {
+            r.get::<_, bool>(0)
+        })?,
+        "plugin center already initialized",
+    )?;
+    let key = issue(&tx, "owner", "", "", "", &[], i64::MAX)?;
+    tx.commit()?;
+    Ok(key)
+}
+
+pub(crate) fn credential<T>(req: &Request<T>) -> Option<String> {
+    req.headers()
+        .get("x-bifrost-plugin")?
+        .to_str()
+        .ok()
+        .filter(|s| s.len() == 64)
+        .map(str::to_owned)
+}
+fn hash(token: &str) -> String {
+    blake3::hash(token.as_bytes()).to_hex().to_string()
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Actor {
+    pub role: String,
+    provider: String,
+    member: String,
+    session: String,
+    mounts: Vec<String>,
+}
+impl Actor {
+    pub fn name(&self) -> String {
+        json!([
+            self.role,
+            self.provider,
+            self.member,
+            if self.role == "manager" {
+                hash(&self.session)
+            } else {
+                self.session.clone()
+            }
+        ])
+        .to_string()
+    }
+    pub fn owner(&self) -> Result<()> {
+        if self.role == "owner" {
+            Ok(())
+        } else {
+            Err(Error::Denied)
+        }
+    }
+    pub fn allowed(&self, db: &Connection, instance: &str) -> Result<Vec<String>> {
+        let grant: Option<(String, String)> = db
+            .query_row(
+                "SELECT mount,permissions FROM mounts WHERE instance=? AND provider=? AND member=?",
+                params![instance, self.provider, self.member],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let (_, names) = grant
+            .filter(|(m, _)| self.mounts.contains(m))
+            .ok_or(Error::Denied)?;
+        Ok(serde_json::from_str(&names)?)
+    }
+    pub fn permits(
+        &self,
+        db: &Connection,
+        instance: &str,
+        action: &manifest::Action,
+    ) -> Result<()> {
+        if self.role == "owner"
+            || ((self.role != "worker" || action.mode == Mode::Read)
+                && self.allowed(db, instance)?.contains(&action.permission))
+        {
+            Ok(())
+        } else {
+            Err(Error::Denied)
+        }
+    }
+}
+
+pub(super) fn issue(
+    db: &Connection,
+    role: &str,
+    provider: &str,
+    member: &str,
+    session: &str,
+    mounts: &[String],
+    expires: i64,
+) -> Result<String> {
+    let token = format!("{}{}", fresh(), fresh());
+    let actor = Actor {
+        role: role.into(),
+        provider: provider.into(),
+        member: member.into(),
+        session: session.into(),
+        mounts: mounts.into(),
+    };
+    db.execute("DELETE FROM credentials WHERE expires<=?", [now()])?;
+    db.execute(
+        "INSERT INTO credentials VALUES(?,?,?)",
+        params![hash(&token), encode(&actor)?, expires],
+    )?;
+    Ok(token)
+}
+pub(super) fn authenticate(db: &Connection, token: &str) -> Result<Actor> {
+    let text: String = db
+        .query_row(
+            "SELECT actor FROM credentials WHERE hash=? AND expires>?",
+            params![hash(token), now()],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or(Error::Denied)?;
+    Ok(serde_json::from_str(&text)?)
+}
+
+pub(super) fn instance(db: &Connection, name: &str) -> Result<(String, String, i64)> {
+    db.query_row(
+        "SELECT plugin,state,revision FROM instances WHERE instance=?",
+        [name],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+    .optional()?
+    .ok_or(Error::Denied)
+}
+
+pub(super) fn catalog(db: &Connection, actor: &Actor) -> Result<Value> {
+    let owner = actor.role == "owner";
+    let mut instances = rows(
+        db,
+        "SELECT instance,space,i.plugin,revision,title,enabled,generation
+        FROM instances i JOIN definitions d ON i.plugin=d.plugin
+        WHERE package IS NOT NULL ORDER BY instance",
+        |r| {
+            Ok(json!({
+                "id":r.get::<_,String>(0)?,"space":r.get::<_,String>(1)?,
+                "plugin":r.get::<_,String>(2)?,"revision":r.get::<_,i64>(3)?,
+                "title":r.get::<_,String>(4)?,"enabled":r.get::<_,bool>(5)?,
+                "generation":r.get::<_,String>(6)?
+            }))
+        },
+    )?;
+    if !owner {
+        instances.retain(|i| {
+            i["enabled"] == true
+                && i["id"]
+                    .as_str()
+                    .is_some_and(|id| actor.allowed(db, id).is_ok())
+        });
+    }
+    let mut catalog = json!({"role":actor.role,"instances":instances});
+    if owner {
+        catalog["plugins"] = json!(rows(
+            db,
+            "SELECT plugin,title,manifest,enabled FROM definitions
+             WHERE package IS NOT NULL ORDER BY plugin",
+            |r| {
+                let text: String = r.get(2)?;
+                let m: Value = serde_json::from_str(&text).unwrap_or_default();
+                Ok(json!({
+                    "id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,
+                    "version":m["version"],"permissions":m["permissions"],
+                    "mounts":m["mounts"],"enabled":r.get::<_,bool>(3)?
+                }))
+            }
+        )?);
+        catalog["mounts"] = json!(rows(
+            db,
+            "SELECT mount,instance,provider,member,permissions FROM mounts ORDER BY instance",
+            |r| Ok(json!({
+                "id":r.get::<_,String>(0)?,"instance":r.get::<_,String>(1)?,
+                "provider":r.get::<_,String>(2)?,"member":r.get::<_,String>(3)?,
+                "permissions":serde_json::from_str::<Value>(&r.get::<_,String>(4)?).unwrap_or_default()
+            }))
+        )?);
+    }
+    Ok(catalog)
+}
+pub(super) fn describe(db: &Connection, actor: &Actor, instance_id: &str) -> Result<Value> {
+    if actor.role != "owner" {
+        actor.allowed(db, instance_id)?;
+    }
+    let (plugin, _, revision) = instance(db, instance_id)?;
+    let p = package(db, &plugin)?;
+    let mut m = p.manifest;
+    if actor.role != "owner" {
+        m.actions
+            .retain(|a| actor.permits(db, instance_id, a).is_ok());
+        let allowed = |s: &String| m.actions.iter().any(|a| &a.id == s);
+        m.views.retain(|v| allowed(&v.query));
+        for v in &mut m.views {
+            v.actions.retain(allowed);
+            v.components
+                .retain(|c| !matches!(c,Component::Form{action,..} if !allowed(action)));
+        }
+    }
+    let react = if m.views.iter().any(|v| v.kind == manifest::ViewKind::React)
+        && !matches!(actor.role.as_str(), "worker" | "manager")
+    {
+        p.react
+    } else {
+        String::new()
+    };
+    Ok(
+        json!({"id":plugin,"title":m.title,"version":m.version,"actions":m.actions,"views":m.views,"react":react,"revision":revision}),
+    )
+}
+
+// The only automatic grants originate in a verified inbound private turn.
+// Never persist an unredacted secret on ManagerTask or in a prompt.
+pub(crate) struct Lease {
+    dir: std::path::PathBuf,
+    token: String,
+}
+impl Lease {
+    pub(crate) fn attach(
+        &self,
+        env: &mut std::collections::BTreeMap<String, String>,
+        port: Option<u16>,
+    ) {
+        env.insert("BIFROST_PLUGIN_AGENT_TOKEN".into(), self.token.clone());
+        if let Some(port) = port {
+            env.insert("BIFROST_PLUGIN_PORT".into(), port.to_string());
+        }
+    }
+}
+impl Drop for Lease {
+    fn drop(&mut self) {
+        if let Ok(db) = open(&self.dir) {
+            let _ = db.execute("DELETE FROM credentials WHERE hash=?", [hash(&self.token)]);
+        }
+    }
+}
+pub(crate) fn manager_lease(
+    dir: &Path,
+    provider: &str,
+    member: &str,
+    session: &str,
+) -> Option<Lease> {
+    if !dir.join("plugins.sqlite3").is_file() {
+        return None;
+    }
+    let db = open(dir).ok()?;
+    let mut stmt = db
+        .prepare("SELECT mount FROM mounts WHERE provider=? AND member=?")
+        .ok()?;
+    let mounts = stmt
+        .query_map([provider, member], |r| r.get::<_, String>(0))
+        .ok()?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .ok()?;
+    if mounts.is_empty() {
+        return None;
+    }
+    let token = issue(
+        &db,
+        "manager",
+        provider,
+        member,
+        session,
+        &mounts,
+        now() + 900,
+    )
+    .ok()?;
+    Some(Lease {
+        dir: dir.to_owned(),
+        token,
+    })
+}
+pub(crate) fn worker_lease(
+    dir: &Path,
+    parent: &str,
+    provider: &str,
+    session: &str,
+    task: &str,
+) -> Option<Lease> {
+    let db = open(dir).ok()?;
+    let actor = authenticate(&db, parent).ok()?;
+    if actor.role != "manager" || actor.provider != provider || actor.session != session {
+        return None;
+    }
+    let expiry: i64 = db
+        .query_row(
+            "SELECT expires FROM credentials WHERE hash=?",
+            [hash(parent)],
+            |r| r.get(0),
+        )
+        .ok()?;
+    let token = issue(
+        &db,
+        "worker",
+        provider,
+        &actor.member,
+        task,
+        &actor.mounts,
+        expiry,
+    )
+    .ok()?;
+    Some(Lease {
+        dir: dir.to_owned(),
+        token,
+    })
+}

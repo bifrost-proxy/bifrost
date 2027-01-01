@@ -27,6 +27,7 @@ pub mod mobile_availability;
 pub mod network;
 pub mod notification_db;
 pub mod openapi;
+pub mod plugins;
 mod port_rebind;
 pub mod push;
 mod query_service;

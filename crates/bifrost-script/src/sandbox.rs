@@ -291,7 +291,7 @@ fn is_private_netfetch_ip(ip: IpAddr) -> bool {
 pub struct Sandbox {
     pub(crate) client_app_lookup: Option<crate::ClientAppLookup>,
     runtime: Runtime,
-    context: Context,
+    pub(super) context: Context,
     config: SandboxConfig,
     interrupt_state: Arc<InterruptState>,
 }
@@ -338,7 +338,7 @@ impl Sandbox {
         self.interrupt_state = new_state;
     }
 
-    fn check_and_return_timeout_error<T>(&self) -> Option<Result<T>> {
+    pub(super) fn check_and_return_timeout_error<T>(&self) -> Option<Result<T>> {
         if self.interrupt_state.is_timed_out() {
             Some(Err(ScriptError::Timeout(self.config.timeout_ms)))
         } else {
@@ -1387,7 +1387,7 @@ impl Sandbox {
         Ok(DecodeOutput { data, code, msg })
     }
 
-    fn remove_dangerous_globals(&self, js_ctx: &Ctx) -> Result<()> {
+    pub(super) fn remove_dangerous_globals(&self, js_ctx: &Ctx) -> Result<()> {
         let globals = js_ctx.globals();
 
         let dangerous = ["eval", "Function"];

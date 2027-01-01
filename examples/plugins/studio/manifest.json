@@ -1,0 +1,66 @@
+{
+  "id": "studio",
+  "title": "Color studio · 调色室",
+  "version": "1.0.0",
+  "host": ">=0.0.243, <1",
+  "permissions": ["browse", "paint"],
+  "mounts": [["browse"], ["browse", "paint"]],
+  "data": {
+    "version": 1,
+    "fields": { "swatches": "array" },
+    "initial": { "swatches": [] }
+  },
+  "actions": [
+    {
+      "id": "palette",
+      "description": "Read the shared palette and usage counts",
+      "mode": "read",
+      "permission": "browse",
+      "input": {},
+      "example": {},
+      "output": {
+        "total": "integer",
+        "swatches": "array",
+        "names": "array",
+        "series": "array"
+      }
+    },
+    {
+      "id": "paint",
+      "description": "Add one swatch using a name and #RRGGBB color",
+      "mode": "write",
+      "permission": "paint",
+      "input": { "name": "string", "color": "string" },
+      "example": { "name": "Lagoon", "color": "#007D83" },
+      "output": { "total": "integer" }
+    }
+  ],
+  "views": [
+    {
+      "id": "desk",
+      "title": "Palette · 调色板",
+      "kind": "declarative",
+      "query": "palette",
+      "actions": ["paint"],
+      "components": [
+        { "type": "statistic", "label": "Swatches · 色样数", "field": "total" },
+        { "type": "form", "label": "Add swatch · 添加色样", "action": "paint" },
+        { "type": "chart", "label": "Mix · 配色比例", "field": "series" },
+        { "type": "list", "label": "Names · 色名", "field": "names" },
+        {
+          "type": "table",
+          "label": "Collection · 色样集",
+          "field": "swatches",
+          "columns": ["name", "color"]
+        }
+      ]
+    },
+    {
+      "id": "gallery",
+      "title": "Gallery · 画廊",
+      "kind": "react",
+      "query": "palette",
+      "actions": ["paint"]
+    }
+  ]
+}

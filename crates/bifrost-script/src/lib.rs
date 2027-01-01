@@ -2,6 +2,8 @@ mod builtins;
 mod engine;
 mod error;
 mod pac;
+mod plugin;
+pub use plugin::run_plugin;
 mod sandbox;
 mod types;
 

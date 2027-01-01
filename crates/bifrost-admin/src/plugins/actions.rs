@@ -1,0 +1,146 @@
+use super::*;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Call {
+    instance: String,
+    action: String,
+    input: Value,
+    key: Option<String>,
+    revision: Option<i64>,
+    generation: Option<String>,
+}
+fn generation(db: &Connection, plugin: &str) -> Result<String> {
+    Ok(db.query_row(
+        "SELECT generation FROM definitions WHERE plugin=? AND enabled=1",
+        [plugin],
+        |r| r.get(0),
+    )?)
+}
+
+impl Call {
+    fn replay(&self, db: &Connection, actor: &Actor, generation: &str) -> Result<Option<Value>> {
+        let Some(key) = &self.key else {
+            return Ok(None);
+        };
+        let found: Option<(String, String)> = db
+            .query_row(
+                "SELECT fingerprint,receipt FROM receipts WHERE instance=? AND actor=? AND key=?",
+                params![self.instance, actor.name(), key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((fingerprint, text)) = found {
+            if fingerprint != self.fingerprint(generation) {
+                return Err(Error::Conflict);
+            }
+            return Ok(Some(serde_json::from_str(&text)?));
+        }
+        Ok(None)
+    }
+    fn fingerprint(&self, generation: &str) -> String {
+        blake3::hash(
+            json!([self.action, self.input, self.revision, generation])
+                .to_string()
+                .as_bytes(),
+        )
+        .to_hex()
+        .to_string()
+    }
+}
+
+pub(super) fn run(db: &mut Connection, token: &str, call: Call) -> Result<(Value, bool)> {
+    ensure(
+        id(&call.instance) && id(&call.action) && call.input.to_string().len() <= 32 * 1024,
+        "invalid action request",
+    )?;
+    let actor = authenticate(db, token)?;
+    let result = execute(db, token, &call);
+    if result.is_err() {
+        audit(db, &actor, &call.action, &call.instance, "rejected")?;
+    }
+    result
+}
+fn execute(db: &mut Connection, token: &str, call: &Call) -> Result<(Value, bool)> {
+    let tx = db.transaction()?;
+    let actor = authenticate(&tx, token)?;
+    if actor.role != "owner" {
+        actor.allowed(&tx, &call.instance)?;
+    }
+    let (plugin, state, revision) = access::instance(&tx, &call.instance)?;
+    let p = package(&tx, &plugin)?;
+    let m = &p.manifest;
+    let action = m.action(&call.action)?;
+    actor.permits(&tx, &call.instance, action)?;
+    let write = action.mode == Mode::Write;
+    check(&action.input, &call.input)?;
+    ensure(
+        if write {
+            call.key.as_deref().is_some_and(id)
+        } else {
+            call.key.is_none()
+        },
+        "writes require an idempotency key, reads omit it",
+    )?;
+    let epoch = generation(&tx, &plugin)?;
+    if call.generation.as_ref().is_some_and(|g| g != &epoch) {
+        return Err(Error::Conflict);
+    }
+    if let Some(receipt) = call.replay(&tx, &actor, &epoch)? {
+        return Ok((receipt, false));
+    }
+    if call.revision.is_some_and(|v| v != revision) {
+        return Err(Error::Conflict);
+    }
+    tx.commit()?;
+
+    // Keep untrusted code outside SQLite transactions, including read locks.
+    let snapshot: Value = serde_json::from_str(&state)?;
+    let request = json!({"input":call.input,"state":snapshot,"revision":revision,"write":write,"action":call.action});
+    let result = bifrost_script::run_plugin(&p.script, &request)
+        .map_err(|_| Error::Invalid("plugin execution failed or timed out"))?;
+    check(&action.output, &result["output"])?;
+    check(&m.data.fields, &result["state"])?;
+    let next = encode(&result["state"])?;
+    ensure(
+        next.len() <= 128 * 1024 && result["output"].to_string().len() <= 64 * 1024,
+        "plugin quota exceeded",
+    )?;
+    ensure(
+        write || snapshot == result["state"],
+        "read attempted mutation",
+    )?;
+
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let actor = authenticate(&tx, token)?;
+    actor.permits(&tx, &call.instance, action)?;
+    if generation(&tx, &plugin)? != epoch {
+        return Err(Error::Conflict);
+    }
+    if let Some(receipt) = call.replay(&tx, &actor, &epoch)? {
+        return Ok((receipt, false));
+    }
+    let receipt = json!({"instance":call.instance,"action":call.action,"revision":revision+i64::from(write),"output":result["output"],"key":call.key});
+    if write {
+        if tx.execute(
+            "UPDATE instances SET state=?,revision=revision+1 WHERE instance=? AND revision=?",
+            params![next, call.instance, revision],
+        )? != 1
+        {
+            return Err(Error::Conflict);
+        }
+        tx.execute(
+            "INSERT INTO receipts VALUES(?,?,?,?,?)",
+            params![
+                call.instance,
+                actor.name(),
+                call.key,
+                call.fingerprint(&epoch),
+                encode(&receipt)?
+            ],
+        )?;
+    }
+    audit(&tx, &actor, &call.action, &call.instance, "ok")?;
+    tx.commit()?;
+    Ok((receipt, write))
+}

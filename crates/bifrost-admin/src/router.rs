@@ -327,6 +327,9 @@ impl AdminRouter {
             return crate::vpn_client::handle(req, peer_addr).await;
         }
 
+        if path == "/api/plugins" {
+            return Box::pin(crate::plugins::handle(req, push_manager)).await;
+        }
         if path == "/api/docs" {
             return swagger::serve_swagger_ui();
         }

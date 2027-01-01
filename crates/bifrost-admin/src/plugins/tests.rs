@@ -1,0 +1,266 @@
+use super::*;
+use tempfile::TempDir;
+
+fn install_studio() -> Value {
+    let manifest: Value = serde_json::from_str(include_str!(
+        "../../../../examples/plugins/studio/manifest.json"
+    ))
+    .unwrap();
+    json!({"op":"install","package":{"manifest":manifest,"script":include_str!("../../../../examples/plugins/studio/main.js"),"react":include_str!("../../../../examples/plugins/studio/view.js")}})
+}
+fn read(instance: &str) -> Value {
+    json!({"op":"run","instance":instance,"action":"palette","input":{}})
+}
+fn paint(key: &str) -> Value {
+    json!({"op":"run","instance":"a","action":"paint","key":key,"input":{"name":"Iris","color":"#7766CC"}})
+}
+fn mount(provider: &str) -> Value {
+    json!({"op":"mount","instance":"a","provider":provider,"member":"me","permissions":["browse","paint"]})
+}
+fn call(dir: &Path, token: &str, v: Value) -> Result<Value> {
+    let (out, _) = dispatch(&mut open(dir)?, token, serde_json::from_value(v)?)?;
+    Ok(out)
+}
+struct Lab {
+    dir: TempDir,
+    key: String,
+}
+impl Lab {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let key = initialize(dir.path()).unwrap();
+        let lab = Self { dir, key };
+        lab.ok(install_studio());
+        for i in ["a", "b"] {
+            lab.ok(json!({"op":"create","plugin":"studio","space":"demo","instance":i}));
+        }
+        lab
+    }
+    fn ok(&self, v: Value) -> Value {
+        call(self.dir.path(), &self.key, v).unwrap()
+    }
+    fn reject(&self, v: Value) {
+        assert!(call(self.dir.path(), &self.key, v).is_err())
+    }
+}
+#[test]
+fn plugins_upgrade_retains_data_and_rolls_back_failures() {
+    let lab = Lab::new();
+    assert!(initialize(lab.dir.path()).is_err());
+    lab.reject(install_studio());
+    lab.reject(json!({"op":"create","plugin":"studio","space":"demo","instance":"a"}));
+    lab.ok(paint("first"));
+    let member = lab.ok(mount("p"));
+    let token = member["token"].as_str().unwrap();
+    lab.ok(json!({"op":"disable","plugin":"studio"}));
+    lab.reject(read("a"));
+    lab.ok(json!({"op":"enable","plugin":"studio"}));
+    assert_eq!(lab.ok(read("a"))["revision"], 1);
+    let mut upgrade = install_studio();
+    upgrade["package"]["manifest"]["version"] = json!("1.1.0");
+    for (path, value) in [
+        ("/package/manifest/data/version", json!(2)),
+        ("/package/manifest/host", json!(">999.0.0")),
+        ("/package/manifest/actions/0/permission", json!("net")),
+        ("/package/manifest/actions/0/example", json!({"x":1})),
+        ("/package/manifest/views/0/query", json!("paint")),
+        (
+            "/package/manifest/views/0/components/0/field",
+            json!("missing"),
+        ),
+        ("/package/manifest/id", json!("../x")),
+        ("/package/react", json!("")),
+        ("/package/script", json!("{broken")),
+    ] {
+        let mut bad = upgrade.clone();
+        *bad.pointer_mut(path).unwrap() = value;
+        lab.reject(bad);
+        assert_eq!(
+            lab.ok(json!({"op":"describe","instance":"a"}))["version"],
+            "1.0.0"
+        );
+    }
+    lab.ok(upgrade.clone());
+    assert!(call(lab.dir.path(), token, read("a")).is_err());
+    lab.ok(json!({"op":"uninstall","plugin":"studio"}));
+    assert_eq!(lab.ok(json!({"op":"list"}))["instances"], json!([]));
+    lab.reject(read("a"));
+    lab.ok(upgrade);
+    assert_eq!(lab.ok(read("a"))["output"]["total"], 1);
+    assert_eq!(lab.ok(read("b"))["revision"], 0);
+}
+#[test]
+fn plugins_grants_are_bound_revocable_and_attenuated() {
+    let lab = Lab::new();
+    let dir = lab.dir.path();
+    assert!(access::manager_lease(dir, "x", "me", "session").is_none());
+    let grant = lab.ok(mount("x"));
+    let mut readonly = mount("y");
+    readonly["permissions"] = json!(["browse"]);
+    let viewer = lab.ok(readonly);
+    let viewer = viewer["token"].as_str().unwrap();
+    let desc = call(dir, viewer, json!({"op":"describe","instance":"a"})).unwrap();
+    assert_eq!(desc["actions"].as_array().unwrap().len(), 1);
+    assert_eq!(desc["views"][0]["actions"], json!([]));
+    assert_eq!(
+        call(dir, viewer, json!({"op":"list"})).unwrap()["instances"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let manager = access::manager_lease(dir, "x", "me", "session").unwrap();
+    let mut env = std::collections::BTreeMap::new();
+    manager.attach(&mut env, Some(10001));
+    let token = &env["BIFROST_PLUGIN_AGENT_TOKEN"];
+    assert!(access::worker_lease(dir, viewer, "x", "session", "task").is_none());
+    assert!(access::worker_lease(dir, token, "x", "wrong", "task").is_none());
+    assert!(access::worker_lease(dir, token, "z", "session", "task").is_none());
+    let worker = access::worker_lease(dir, token, "x", "session", "task").unwrap();
+    let mut env = std::collections::BTreeMap::new();
+    worker.attach(&mut env, None);
+    let child = &env["BIFROST_PLUGIN_AGENT_TOKEN"];
+    assert!(access::worker_lease(dir, child, "x", "task", "another").is_none());
+    call(dir, token, paint("first")).unwrap();
+    for t in [viewer, child] {
+        assert_eq!(call(dir, t, read("a")).unwrap()["output"]["total"], 1);
+        for op in [
+            read("b"),
+            paint("x"),
+            mount("z"),
+            json!({"op":"audit"}),
+            install_studio(),
+        ] {
+            assert!(matches!(call(dir, t, op), Err(Error::Denied)));
+        }
+    }
+    let mut spoof = read("a");
+    spoof["role"] = json!("owner");
+    lab.reject(spoof);
+    assert!(call(dir, "forged", read("a")).is_err());
+    lab.ok(json!({"op":"unmount","mount":grant["mount"]}));
+    lab.ok(mount("x"));
+    for t in [token, child] {
+        assert!(call(dir, t, read("a")).is_err());
+    }
+    drop(manager);
+    assert!(call(dir, token, json!({"op":"list"})).is_err());
+    assert!(lab
+        .ok(json!({"op":"audit"}))
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a["outcome"] == "rejected"));
+}
+
+#[test]
+fn plugins_concurrent_writes_and_receipts() {
+    let lab = Lab::new();
+    let race = |same: bool| {
+        std::thread::scope(|scope| {
+            let tasks: Vec<_> = (0..4)
+                .map(|i| {
+                    let mut v = paint(if same {
+                        "retry"
+                    } else {
+                        ["b", "c", "d", "e"][i]
+                    });
+                    v["revision"] = json!(if same { 0 } else { 1 });
+                    let lab = &lab;
+                    scope.spawn(move || call(lab.dir.path(), &lab.key, v))
+                })
+                .collect();
+            tasks
+                .into_iter()
+                .map(|task| task.join().unwrap())
+                .filter(Result::is_ok)
+                .count()
+        })
+    };
+    assert_eq!(race(true), 4);
+    assert_eq!(race(false), 1);
+    lab.reject(paint("retry"));
+    lab.reject(paint(""));
+    for (field, value) in [
+        ("input", json!({})),
+        ("generation", json!("stale")),
+        ("input", json!({"name":"X","color":"oops"})),
+    ] {
+        let mut v = paint("test");
+        v[field] = value;
+        lab.reject(v);
+    }
+    assert_eq!(lab.ok(read("a"))["revision"], 2);
+}
+#[test]
+fn plugins_read_and_output_contracts() {
+    let lab = Lab::new();
+    for (i, body) in [
+        "host.get().swatches.push(1);",
+        "return {};",
+        "while(true){}",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut package = install_studio();
+        package["package"]["manifest"]["version"] = json!(format!("2.{i}.0"));
+        package["package"]["script"] = json!(package["package"]["script"]
+            .as_str()
+            .unwrap()
+            .replace("const mix", &format!("{body} const mix")));
+        lab.ok(package);
+        lab.reject(read("a"));
+        assert_eq!(
+            access::instance(&open(lab.dir.path()).unwrap(), "a")
+                .unwrap()
+                .2,
+            i as i64
+        );
+        lab.ok(paint(&format!("other{i}")));
+    }
+}
+
+#[tokio::test]
+async fn plugins_http_limits_authorization_and_conflict() {
+    let lab = Lab::new();
+    let post = |token: &str, v: Value| {
+        let req = Request::post("/api/plugins")
+            .header("x-bifrost-plugin", token)
+            .body(http_body_util::Full::new(bytes::Bytes::from(v.to_string())))
+            .unwrap();
+        handle_at(req, None, lab.dir.path().into())
+    };
+    let key = &lab.key;
+    let first = post(key, paint("http")).await;
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(first.headers()["cache-control"], "no-store");
+    assert_eq!(post("", read("a")).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        post(&"0".repeat(64), read("a")).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post(key, json!({"op":"list","role":"owner"}))
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        post(key, json!("X".repeat(1024 * 1024))).await.status(),
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    let mut collision = paint("http");
+    collision["input"]["name"] = json!("different");
+    assert_eq!(post(key, collision).await.status(), StatusCode::CONFLICT);
+    let req = Request::get("/api/plugins")
+        .body(http_body_util::Empty::new())
+        .unwrap();
+    assert_eq!(
+        handle_at(req, None, lab.dir.path().into()).await.status(),
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+    let mut invalid_mount = mount("x");
+    invalid_mount["permissions"] = json!(["paint"]);
+    lab.reject(invalid_mount);
+}
