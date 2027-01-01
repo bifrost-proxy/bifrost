@@ -395,11 +395,12 @@ pub(super) fn dispatch(
 // Only leases containing the exact binding, membership epoch and instance
 // issued by the host may inherit role grants. New instances require a new turn.
 const GRANTS: &str =
-    "SELECT b.binding,m.epoch,i.instance,m.principal,COALESCE(o.permissions,r.permissions)
+    "SELECT b.binding,m.epoch,i.instance,m.principal,COALESCE(o.permissions,r.permissions),r.permissions,d.manifest
     FROM identity_bindings b JOIN identity_members m USING(space,subject)
     JOIN identity_roles r USING(space,role) JOIN instances i USING(space,plugin)
+    JOIN definitions d USING(plugin)
     LEFT JOIN identity_overrides o USING(space,subject,instance)
-    WHERE b.provider=?1 AND b.member=?2 AND COALESCE(o.permissions,r.permissions)<>'[]'";
+    WHERE d.enabled=1 AND b.provider=?1 AND b.member=?2 AND COALESCE(o.permissions,r.permissions)<>'[]'";
 
 fn lease_id(binding: &str, epoch: &str, instance: &str) -> String {
     format!("{binding}:{epoch}:{instance}")
@@ -424,16 +425,21 @@ pub(super) fn grant(
     instance: &str,
     ids: &[String],
 ) -> Result<(String, Vec<String>)> {
-    let (binding, epoch, principal, permissions): (String, String, String, String) = db
-        .query_row(
-            &format!("{GRANTS} AND i.instance=?3"),
-            (provider, member, instance),
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(3)?, r.get(4)?)),
-        )
-        .optional()?
-        .ok_or(Error::Denied)?;
+    let mut stmt = db.prepare_cached(&format!("{GRANTS} AND i.instance=?3"))?;
+    let mut rows = stmt.query((provider, member, instance))?;
+    let row = rows.next()?.ok_or(Error::Denied)?;
+    let binding: String = row.get(0)?;
+    let epoch: String = row.get(1)?;
     if !ids.contains(&binding) && !ids.contains(&lease_id(&binding, &epoch, instance)) {
         return Err(Error::Denied);
     }
-    Ok((principal, serde_json::from_str(&permissions)?))
+    // An upgrade may narrow the available combinations while retaining
+    // individual permission names. Both the role and exception must still fit.
+    let permissions: Vec<String> = serde_json::from_str(&row.get::<_, String>(4)?)?;
+    let role: Vec<String> = serde_json::from_str(&row.get::<_, String>(5)?)?;
+    let manifest: Manifest = serde_json::from_str(&row.get::<_, String>(6)?)?;
+    if !manifest.can_mount(&role) || !manifest.can_mount(&permissions) {
+        return Err(Error::Denied);
+    }
+    Ok((row.get(3)?, permissions))
 }

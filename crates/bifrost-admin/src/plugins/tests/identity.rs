@@ -377,3 +377,27 @@ fn legacy_session_receipts_survive_only_on_the_original_grant_path() {
         2
     );
 }
+
+#[test]
+fn narrowed_manifest_rechecks_both_role_and_exception() {
+    let lab = lab();
+    let dir = lab.dir.path();
+    let member = lab.ok(confirm(&lab.ok(bind("alex", "p"))));
+    lab.ok(policy("a", json!(["browse"])));
+    let db = open(dir).unwrap();
+    let actor = authenticate(&db, token(&member)).unwrap();
+    let mut m = package(&db, "studio").unwrap().manifest;
+    for mounts in [
+        vec![vec!["browse".to_string()]],
+        vec![vec!["browse".to_string(), "paint".to_string()]],
+    ] {
+        m.mounts = mounts;
+        db.execute(
+            "UPDATE definitions SET manifest=? WHERE plugin='studio'",
+            [encode(&m).unwrap()],
+        )
+        .unwrap();
+        assert!(matches!(actor.allowed(&db, "a"), Err(Error::Denied)));
+    }
+    assert!(actor.allowed(&db, "b").is_ok());
+}
