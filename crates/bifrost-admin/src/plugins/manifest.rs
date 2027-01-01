@@ -27,6 +27,8 @@ pub(super) struct Manifest {
     pub dependencies: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub migrations: Vec<lifecycle::Migration>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approvals: Vec<approval::Rule>,
     pub permissions: Vec<String>,
     pub mounts: Vec<Vec<String>>,
     pub actions: Vec<Action>,
@@ -178,6 +180,7 @@ impl Package {
         m.version()?;
         m.compatible()?;
         records::validate(m)?;
+        approval::validate(m)?;
         ensure(
             id(&m.id)
                 && !m.title.trim().is_empty()

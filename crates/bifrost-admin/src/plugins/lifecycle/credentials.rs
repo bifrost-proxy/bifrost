@@ -44,6 +44,7 @@ fn replace(dir: &Path, secret: &str, recover: bool) -> Result<Value> {
         )? > 0,
         "plugin center has no owner",
     )?;
+    approval::rotate_owner(&tx)?;
     let token = access::issue(&tx, "owner", "", "", "", &[], i64::MAX)?;
     let recovery = issue_recovery(&tx)?;
     audit(&tx, &authenticate(&tx, &token)?, verb, "owner", "ok")?;

@@ -277,5 +277,6 @@ mod lifecycle_tests;
 mod records;
 mod worker;
 
+mod approval;
 mod identity;
 mod policy;

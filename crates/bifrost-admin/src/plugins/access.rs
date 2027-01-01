@@ -246,6 +246,12 @@ pub(super) fn describe(db: &Connection, actor: &Actor, instance_id: &str) -> Res
     let (plugin, _, revision) = instance(db, instance_id)?;
     let p = package(db, &plugin)?;
     let mut m = p.manifest;
+    let approvals = approval::describe(db, actor, instance_id, &m)?;
+    m.actions.retain(|a| {
+        !m.approvals
+            .iter()
+            .any(|r| r.compensate.as_deref() == Some(&a.id))
+    });
     if actor.role != "owner" {
         m.actions
             .retain(|a| actor.permits(db, instance_id, a).is_ok());
@@ -266,7 +272,7 @@ pub(super) fn describe(db: &Connection, actor: &Actor, instance_id: &str) -> Res
         String::new()
     };
     Ok(
-        json!({"id":plugin,"title":m.title,"version":m.version,"member":context(db,actor,instance_id)?["member"],"actions":m.actions,"views":m.views,"react":react,"revision":revision,"record_access":record_access}),
+        json!({"id":plugin,"title":m.title,"version":m.version,"member":context(db,actor,instance_id)?["member"],"actions":m.actions,"approvals":approvals,"views":m.views,"react":react,"revision":revision,"record_access":record_access}),
     )
 }
 
@@ -364,5 +370,44 @@ pub(crate) fn worker_lease(
     Some(Lease {
         dir: dir.to_owned(),
         token,
+    })
+}
+
+// Preserve only the issuing binding. In particular, a Manager turn ending
+// does not transfer its token or turn ID into a business approval.
+pub(super) fn approval_witness(db: &Connection, actor: &Actor, instance: &str) -> Result<Actor> {
+    let mounts = match actor.role.as_str() {
+        "owner" => vec![],
+        "member" | "manager" | "space" => {
+            let mount: Option<String> = db
+                .query_row(
+                    "SELECT mount FROM mounts WHERE instance=? AND provider=? AND member=?",
+                    params![instance, actor.provider, actor.member],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let lease = if let Some(m) = mount.filter(|m| actor.mounts.contains(m)) {
+                m
+            } else {
+                space::leases(db, &actor.provider, &actor.member)?
+                    .into_iter()
+                    .find(|lease| {
+                        lease.ends_with(&format!(":{instance}"))
+                            && actor.mounts.iter().any(|id| {
+                                lease == id || lease.split(':').next() == Some(id.as_str())
+                            })
+                    })
+                    .ok_or(Error::Denied)?
+            };
+            vec![lease]
+        }
+        _ => return Err(Error::Denied),
+    };
+    Ok(Actor {
+        role: actor.role.clone(),
+        provider: actor.provider.clone(),
+        member: actor.member.clone(),
+        session: String::new(),
+        mounts,
     })
 }

@@ -167,6 +167,10 @@ pub(super) fn grants(
             .get(name)
             .is_some_and(|current| current.expands(previous))
     }) || new.permissions.iter().any(|p| !old.permissions.contains(p))
+        || old
+            .approvals
+            .iter()
+            .any(|rule| !new.approvals.contains(rule))
         || new.mounts.iter().any(|m| !old.can_mount(m))
         || new.actions.iter().any(|a| {
             !old.action(&a.id).is_ok_and(|o| {

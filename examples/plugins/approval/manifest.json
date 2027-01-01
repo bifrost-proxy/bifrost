@@ -1,0 +1,77 @@
+{
+  "id": "approval",
+  "title": "Redemption · 积分兑换",
+  "version": "1.0.0",
+  "host": ">=0.0.243, <1",
+  "permissions": ["browse", "redeem", "review", "manage"],
+  "mounts": [
+    ["browse"],
+    ["browse", "redeem"],
+    ["browse", "review", "manage"],
+    ["browse", "redeem", "review", "manage"]
+  ],
+  "data": { "version": 1, "fields": {}, "initial": {} },
+  "collections": {
+    "ledger": {
+      "fields": { "member": "string", "delta": "integer" },
+      "indexes": ["member"]
+    }
+  },
+  "approvals": [
+    {
+      "action": "debit",
+      "permission": "review",
+      "ttl": 600,
+      "compensate": "refund"
+    }
+  ],
+  "actions": [
+    {
+      "id": "summary",
+      "description": "My balance",
+      "permission": "browse",
+      "mode": "read",
+      "input": {},
+      "example": {},
+      "output": { "balance": "integer" }
+    },
+    {
+      "id": "debit",
+      "description": "Redeem my points",
+      "permission": "redeem",
+      "mode": "write",
+      "input": { "units": "integer" },
+      "example": { "units": 2 },
+      "output": { "balance": "integer" }
+    },
+    {
+      "id": "refund",
+      "description": "Append a refund",
+      "permission": "manage",
+      "mode": "write",
+      "input": { "units": "integer" },
+      "example": { "units": 2 },
+      "output": { "returned": "integer" }
+    }
+  ],
+  "views": [
+    {
+      "id": "account",
+      "title": "Account · 账户",
+      "kind": "declarative",
+      "query": "summary",
+      "actions": ["debit"],
+      "components": [
+        { "type": "statistic", "label": "Balance · 余额", "field": "balance" },
+        { "type": "form", "label": "Redeem · 兑换", "action": "debit" }
+      ]
+    },
+    {
+      "id": "quick",
+      "title": "Quick · 快捷兑换",
+      "kind": "react",
+      "query": "summary",
+      "actions": ["debit"]
+    }
+  ]
+}

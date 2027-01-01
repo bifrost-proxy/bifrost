@@ -1,6 +1,7 @@
 //! Capability-based local plugin service. Only the HTTP adapter accepts bytes.
 pub(crate) mod access;
 mod actions;
+mod approval;
 mod lifecycle;
 pub use lifecycle::{
     credentials::{bootstrap, rekey},
@@ -63,6 +64,7 @@ fn open(dir: &Path) -> Result<Connection> {
     lifecycle::schema(&db)?;
     jobs::schema(&db)?;
     space::schema(&db)?;
+    approval::schema(&db)?;
     Ok(db)
 }
 /// Local bootstrap only. Never expose the owner token via Admin or a file.
@@ -132,6 +134,7 @@ enum Op {
     List {},
     Skills(skills::Search),
     Space(space::Command),
+    Approval(approval::Command),
     Describe {
         instance: String,
     },
@@ -169,6 +172,9 @@ fn revoke(db: &Connection, plugin: &str) -> Result<()> {
 }
 
 fn dispatch(db: &mut Connection, token: &str, op: Op) -> Result<(Value, bool)> {
+    if let Op::Approval(command) = op {
+        return approval::dispatch(db, token, command);
+    }
     if let Op::Skills(search) = op {
         return skills::dispatch(db, token, &search);
     }

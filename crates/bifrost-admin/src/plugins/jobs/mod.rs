@@ -65,7 +65,7 @@ enum Kind {
 pub(super) struct Capability {
     id: String,
     kind: Kind,
-    action: String,
+    pub(super) action: String,
     resource: String,
 }
 impl Capability {
