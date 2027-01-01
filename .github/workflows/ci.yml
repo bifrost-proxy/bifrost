@@ -514,6 +514,8 @@ jobs:
         run: |
           cargo nextest run --workspace --all-features --no-fail-fast
           cargo test --workspace --all-features --doc
+      - name: Test the private time compatibility library
+        run: cargo test --manifest-path vendor/bifrost-chrono/Cargo.toml --locked --features serde --lib --test bifrost
       - name: Upgrade TLS trust regression
         shell: bash
         env:

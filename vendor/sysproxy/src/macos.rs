@@ -1,5 +1,5 @@
 use crate::{Error, Result, Sysproxy};
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{IpAddr, UdpSocket};
 use std::{process::Command, str::from_utf8};
 
 impl Sysproxy {
@@ -174,22 +174,21 @@ fn parse<'a>(target: &'a str, key: &'a str) -> &'a str {
 fn default_network_service() -> Result<String> {
     let socket = UdpSocket::bind("0.0.0.0:0")?;
     socket.connect("1.1.1.1:80")?;
-    let ip = socket.local_addr()?.ip();
-    let addr = SocketAddr::new(ip, 0);
+    get_service_by_device(interface_for_ip(socket.local_addr()?.ip())?)
+}
 
-    let interfaces = interfaces::Interface::get_all().or(Err(Error::NetworkInterface))?;
-    let interface = interfaces
-        .into_iter()
-        .find(|i| i.addresses.iter().find(|a| a.addr == Some(addr)).is_some())
-        .map(|i| i.name.to_owned());
+fn interface_for_ip(ip: IpAddr) -> Result<String> {
+    getifaddrs::getifaddrs()
+        .map_err(|_| Error::NetworkInterface)?
+        .find(|interface| interface.address.ip_addr() == Some(ip))
+        .map(|interface| interface.name)
+        .ok_or(Error::NetworkInterface)
+}
 
-    match interface {
-        Some(interface) => {
-            let service = get_service_by_device(interface)?;
-            Ok(service)
-        }
-        None => Err(Error::NetworkInterface),
-    }
+#[test]
+fn finds_loopback_without_touching_system_proxy() {
+    let ip = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+    assert_eq!(interface_for_ip(ip).unwrap(), "lo0");
 }
 
 fn default_network_service_by_ns() -> Result<String> {

@@ -37,8 +37,8 @@ dirs.workspace = true
 tracing = "0.1"
 ipnet.workspace = true
 uuid = { version = "1", features = ["v4"] }
-chrono = { version = "0.4", features = ["serde"] }
-chrono-tz.workspace = true
+chrono = { workspace = true, features = ["serde"] }
+jiff = { version = "1", default-features = false, features = ["std", "tzdb-bundle-always"] }
 cron.workspace = true
 parking_lot = "0.12"
 rust-embed = { version = "8", features = ["interpolate-folder-path"] }
@@ -61,7 +61,7 @@ futures-util = { version = "0.3", features = ["sink"] }
 sha1 = "0.10"
 sha2 = "0.10"
 blake3 = "1"
-rusqlite = { version = "0.33", features = ["bundled", "backup", "hooks"] }
+rusqlite = { workspace = true, features = ["hooks"] }
 postcard = { version = "1", default-features = false, features = ["alloc"] }
 lru.workspace = true
 flate2 = "1"

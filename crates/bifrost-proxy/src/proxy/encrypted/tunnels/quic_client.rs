@@ -579,10 +579,10 @@ async fn open_tcp_on_conn(
     if hy {
         // Zero padding length.
         frame.push(0);
-        // The gateway may need the ClientHello to choose a route before
-        // replying. Keep the target unchanged and never retry this write.
-        frame.extend_from_slice(prefix);
     }
+    // The gateway may need the ClientHello or initial request to choose a route
+    // before replying. Keep the target unchanged and never retry this write.
+    frame.extend_from_slice(prefix);
     timeout(CONNECT_TIMEOUT, send.write_all(&frame))
         .await
         .map_err(|_| BifrostError::Network("Timed out writing QUIC TCP connect header".into()))?
