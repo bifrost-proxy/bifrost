@@ -31,6 +31,12 @@ fn app_owned_upgrade_persists_cli_failure_before_touching_the_app() {
     std::env::set_var("BIFROST_INSTALL_DIR", &bin);
     std::env::set_var("BIFROST_DATA_DIR", &data);
 
+    // The CLI failure must be reached after successful package preflight.
+    let contents = temp.path().join(MACOS_APP_BUNDLE).join("Contents");
+    fs::create_dir_all(&contents).unwrap();
+    fs::write(contents.join("Info.plist"),
+        r#"<plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>0.0.156</string></dict></plist>"#).unwrap();
+
     let error = install_or_upgrade_app(AppInstallRequest {
         operation: AppOperation::Upgrade,
         package: Some(temp.path().join(MACOS_APP_BUNDLE)),
@@ -1010,7 +1016,9 @@ fn bundle_preflight_and_failed_shutdown_preserve_progress_and_old_bundle() {
     fs::write(bundle.join("old"), "old app").unwrap();
 
     let refused = record_failed_app_progress(
-        Err::<(), _>(BifrostError::Config("external MCP PID 12".into())),
+        Err::<(), _>(BifrostError::Config(
+            "unverified bundle process PID 12".into(),
+        )),
         "99.0.1",
         "cli",
     )

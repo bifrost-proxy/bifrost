@@ -11,7 +11,7 @@ use tokio::{
 /// session running from a disposable bundle. A refusal must not mutate the
 /// bundle or terminate the MCP session.
 #[tokio::test]
-async fn app_upgrade_refuses_external_bundle_mcp_without_terminating_it() {
+async fn invalid_package_preserves_external_bundle_mcp_then_valid_upgrade_releases_it() {
     let temp = tempfile::tempdir().unwrap();
     let app_dir = temp.path().join("Applications");
     let bundle = app_dir.join("Bifrost.app");
@@ -32,7 +32,7 @@ async fn app_upgrade_refuses_external_bundle_mcp_without_terminating_it() {
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    let pid = mcp.id().unwrap();
+
     let mut writer = mcp.stdin.take().unwrap();
     let mut reader = BufReader::new(mcp.stdout.take().unwrap());
     for id in [1, 2] {
@@ -80,8 +80,7 @@ async fn app_upgrade_refuses_external_bundle_mcp_without_terminating_it() {
             .unwrap();
             assert!(!output.status.success());
             let stderr = String::from_utf8_lossy(&output.stderr);
-            assert!(stderr.contains("bundle is still in use"), "{stderr}");
-            assert!(stderr.contains(&pid.to_string()), "{stderr}");
+            assert!(stderr.contains("failed to attach dmg"), "{stderr}");
             assert_eq!(
                 std::fs::read_to_string(&old_bundle_memento).unwrap(),
                 "old bundle"
@@ -89,14 +88,50 @@ async fn app_upgrade_refuses_external_bundle_mcp_without_terminating_it() {
             assert!(mcp.try_wait().unwrap().is_none());
         }
     }
-    mcp.kill().await.unwrap();
+    let package = package(temp.path(), &bundled_cli);
+    let mut second = server(&bundled_cli, &data_dir).await;
+    // Even another real MCP is not eligible at an unexpected bundle path.
+    let unrelated = bundled_cli.with_file_name("custom");
+    std::fs::copy(&bundled_cli, &unrelated).unwrap();
+    let mut custom = server(&unrelated, &data_dir).await;
+    let output = upgrade(&app_dir, &data_dir, &package, false).await;
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&format!("PID(s) [{}]", custom.id().unwrap())),
+        "{stderr}"
+    );
+    assert!(custom.try_wait().unwrap().is_none());
+    assert!(mcp.try_wait().unwrap().is_none());
+    assert!(second.try_wait().unwrap().is_none());
+    custom.kill().await.unwrap();
+    let mut standalone = server(
+        std::path::Path::new(env!("CARGO_BIN_EXE_bifrost")),
+        &data_dir,
+    )
+    .await;
+    let output = upgrade(&app_dir, &data_dir, &package, false).await;
+    assert!(output.status.success(), "{output:?}");
+    for child in [&mut mcp, &mut second] {
+        use std::os::unix::process::ExitStatusExt;
+        let status = timeout(Duration::from_secs(5), child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGTERM));
+    }
+    assert!(!old_bundle_memento.exists());
+    assert!(standalone.try_wait().unwrap().is_none());
+    let mut reconnected = server(&bundled_cli, &data_dir).await;
+    reconnected.kill().await.unwrap();
+    standalone.kill().await.unwrap();
 }
 
 /// An agent host may itself descend from Desktop. Verify the real process
-/// collector sees its MCP command line and refuses BEFORE attempting to stop
-/// the shell, not merely after the shell has already disappeared.
+/// collector sees its MCP command line. Failed package validation must
+/// preserve the live session. A desktop handoff then releases only the MCP.
 #[tokio::test]
-async fn app_upgrade_refuses_live_nested_mcp_before_shutdown() {
+async fn app_upgrade_releases_live_nested_mcp_only_after_validation() {
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
     let temp = tempfile::tempdir().unwrap();
@@ -272,11 +307,7 @@ async fn app_upgrade_refuses_live_nested_mcp_before_shutdown() {
     .unwrap();
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("bundle is still in use"), "{stderr}");
-    // The production collector must actually obtain argv, not simply fail
-    // closed for every descendant with unknown arguments: the ordinary
-    // shell-owned sibling is not an independent user.
-    assert!(stderr.contains(&format!("PID(s) [{mcp_pid}]")), "{stderr}");
+    assert!(stderr.contains("failed to attach dmg"), "{stderr}");
     assert!(
         !String::from_utf8_lossy(&output.stdout).contains("Requesting the running desktop shell")
     );
@@ -297,8 +328,24 @@ async fn app_upgrade_refuses_live_nested_mcp_before_shutdown() {
     );
     let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
     assert_eq!(reply["id"], 2);
-    // Closing the fixture's pipe lets MCP exit normally; the shell then
-    // reaps it. kill_on_drop is only a fallback for a failing test.
+    let package = package(temp.path(), &bundled_cli);
+    let new_shell = package.join("Contents/MacOS/bifrost-desktop");
+    std::fs::create_dir_all(new_shell.parent().unwrap()).unwrap();
+    std::fs::copy(&shell_bin, new_shell).unwrap();
+    let output = upgrade(&app_dir, &data_dir, &package, true).await;
+    assert!(output.status.success(), "{output:?}");
+    assert!(!old_memento.exists());
+    assert_eq!(
+        bifrost_core::upgrade_progress::read_progress(&data_dir).phase,
+        bifrost_core::upgrade_progress::UpgradePhase::Restarting
+    );
+    assert!(shell.try_wait().unwrap().is_none(), "agent host was killed");
+    line.clear();
+    timeout(Duration::from_secs(5), reader.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(line.trim(), "released");
     drop(writer);
     let status = timeout(Duration::from_secs(20), shell.wait())
         .await
@@ -310,4 +357,81 @@ async fn app_upgrade_refuses_live_nested_mcp_before_shutdown() {
         .and_then(Result::ok)
         .unwrap_or_default();
     assert!(status.success(), "nested fixture exit: {status}; {detail}");
+}
+
+use std::path::{Path, PathBuf};
+
+fn package(root: &Path, cli: &Path) -> PathBuf {
+    let package = root.join("package/Bifrost.app");
+    let new = package.join("Contents/Resources/resources/bin/bifrost");
+    std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+    std::fs::copy(cli, new).unwrap();
+    std::fs::write(package.join("Contents/Info.plist"),
+        r#"<plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>0.0.999</string></dict></plist>"#).unwrap();
+    package
+}
+
+async fn server(bin: &Path, data: &Path) -> tokio::process::Child {
+    let mut child = Command::new(bin)
+        .args(["mcp", "--mode", "repl"])
+        .env("BIFROST_DATA_DIR", data)
+        .env("BIFROST_DISABLE_TRAY", "1")
+        .env("BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n")
+        .await
+        .unwrap();
+    let mut line = String::new();
+    timeout(
+        Duration::from_secs(20),
+        BufReader::new(child.stdout.as_mut().unwrap()).read_line(&mut line),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let response: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(response["id"], 1);
+    child
+}
+
+async fn upgrade(
+    app_dir: &Path,
+    data: &Path,
+    package: &Path,
+    handoff: bool,
+) -> std::process::Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_bifrost"));
+    cmd.args([
+        "app",
+        "upgrade",
+        "--no-cli",
+        "--yes",
+        "--version",
+        "0.0.999",
+        "--app-dir",
+    ])
+    .arg(app_dir)
+    .arg("--package")
+    .arg(package)
+    .env("BIFROST_DATA_DIR", data)
+    .env("BIFROST_DISABLE_TRAY", "1")
+    .env("BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT", "1")
+    .env("BIFROST_APP_SKIP_RESTART", "1")
+    .kill_on_drop(true);
+    if handoff {
+        cmd.args(["--source", "desktop"])
+            .env("BIFROST_DESKTOP_UPGRADE_HANDOFF", "1");
+    }
+    timeout(Duration::from_secs(40), cmd.output())
+        .await
+        .unwrap()
+        .unwrap()
 }

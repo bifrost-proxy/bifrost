@@ -946,7 +946,7 @@ fn deferred_app_managed_cli_restart_rolls_back_on_desktop_failure_and_commits_on
 }
 
 #[test]
-fn external_mcp_is_not_desktop_shell_but_blocks_macos_bundle_replacement() {
+fn external_and_nested_mcp_require_individual_verification_even_without_shell() {
     let app = PathBuf::from("/Applications/Bifrost.app");
     let shell = app.join("Contents/MacOS/bifrost-desktop");
     let cli = app.join("Contents/Resources/resources/bin/bifrost");

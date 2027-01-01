@@ -27,6 +27,10 @@ use super::upgrade::{
 };
 #[cfg(test)]
 use super::upgrade_background::{PARENT_UPGRADE_LOCK_OWNER_PID_ENV, PARENT_UPGRADE_LOCK_TOKEN_ENV};
+#[cfg(target_os = "macos")]
+mod macos_bundle;
+#[cfg(target_os = "macos")]
+pub(crate) use macos_bundle::MacPackage;
 mod installer;
 use installer::*;
 pub(crate) use installer::{
@@ -450,6 +454,20 @@ fn install_or_upgrade_app(request: AppInstallRequest) -> Result<(), BifrostError
         }
     };
 
+    #[cfg(target_os = "macos")]
+    let prepared = record_failed_app_progress(
+        MacPackage::prepare(
+            &package_path,
+            &install_path,
+            &target_version,
+            &progress_source,
+        ),
+        &target_version,
+        &progress_source,
+    )?;
+    #[cfg(target_os = "macos")]
+    let package_path = prepared.bundle.clone();
+
     let deferred_cli_guard = DeferredCliRollbackGuard {
         deferred: if include_cli {
             upgrade_cli_before_desktop_install(&progress_source, &target_version).inspect_err(
@@ -616,6 +634,18 @@ fn install_or_upgrade_app(request: AppInstallRequest) -> Result<(), BifrostError
         return Ok(());
     }
 
+    #[cfg(target_os = "macos")]
+    if desktop_was_shut_down && !skip_restart {
+        record_failed_app_progress(
+            super::upgrade::verify_desktop_relaunch(
+                &install_path,
+                previous_runtime.as_ref(),
+                &target_version,
+            ),
+            &target_version,
+            &progress_source,
+        )?;
+    }
     write_app_progress(
         UpgradePhase::Completed,
         "Desktop app update complete",
@@ -1316,41 +1346,6 @@ fn release_asset_url(version: &str) -> Result<String, BifrostError> {
     ))
 }
 
-fn install_desktop_package(
-    package: &Path,
-    install_dir: &Path,
-    install_path: &Path,
-    target_version: &str,
-    progress_source: &str,
-) -> Result<(), BifrostError> {
-    fs::create_dir_all(install_dir)?;
-
-    if package.is_dir()
-        && package.file_name().and_then(|name| name.to_str()) == Some(MACOS_APP_BUNDLE)
-    {
-        copy_dir_replace(package, install_path, target_version, progress_source)?;
-        clear_macos_xattrs(install_path);
-        return Ok(());
-    }
-
-    let extension = package
-        .extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-
-    match extension.as_str() {
-        "dmg" => install_macos_dmg(package, install_path, target_version, progress_source),
-        "exe" => run_windows_installer(package, &["/S"], target_version, progress_source),
-        "msi" => run_windows_msi(package, install_dir, target_version, progress_source),
-        "zip" => install_windows_zip(package, install_path),
-        _ => Err(BifrostError::Config(format!(
-            "unsupported desktop package type: {}",
-            package.display()
-        ))),
-    }
-}
-
 fn copy_dir_replace(
     source: &Path,
     target: &Path,
@@ -1404,6 +1399,12 @@ fn copy_dir_replace(
         let _ = fs::remove_dir_all(&staging);
         copy_dir_recursive(source, &staging)?;
     }
+    #[cfg(target_os = "macos")]
+    reject_staged_bundle_if_occupied(
+        &staging,
+        macos_bundle::verify_bundle(&staging, target, target_version),
+    )?;
+    #[cfg(not(target_os = "macos"))]
     verify_installed_desktop_target_version(&staging, target_version).inspect_err(|_| {
         let _ = fs::remove_dir_all(&staging);
     })?;
@@ -1417,18 +1418,29 @@ fn copy_dir_replace(
             desktop_upgrade_handoff_managed(progress_source),
         ),
     )?;
-    if target.exists() {
-        fs::rename(target, &backup)?;
+    #[cfg(target_os = "macos")]
+    {
+        macos_bundle::publish(
+            &staging,
+            target,
+            desktop_upgrade_handoff_managed(progress_source),
+        )
     }
-    if let Err(error) = fs::rename(&staging, target) {
-        if backup.exists() {
-            let _ = fs::rename(&backup, target);
+    #[cfg(not(target_os = "macos"))]
+    {
+        if target.exists() {
+            fs::rename(target, &backup)?;
         }
-        let _ = fs::remove_dir_all(&staging);
-        return Err(BifrostError::Io(error));
+        if let Err(error) = fs::rename(&staging, target) {
+            if backup.exists() {
+                let _ = fs::rename(&backup, target);
+            }
+            let _ = fs::remove_dir_all(&staging);
+            return Err(BifrostError::Io(error));
+        }
+        let _ = fs::remove_dir_all(&backup);
+        Ok(())
     }
-    let _ = fs::remove_dir_all(&backup);
-    Ok(())
 }
 
 fn copy_dir_recursive(source: &Path, target: &Path) -> Result<(), BifrostError> {

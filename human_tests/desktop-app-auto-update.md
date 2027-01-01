@@ -831,21 +831,16 @@
 - ✅ PASS：`BIFROST_BIN="$PWD/target/debug/bifrost" bash e2e-tests/tests/test_desktop_app_update_cli.sh` 40/40 通过；使用隔离目录完成真实 POST → skill 文件落盘 → GET，刷新后的响应保持 `skills_installed=true`。
 - ✅ PASS：`pnpm --dir web run test:unit -- src/pages/Settings/tabs/ProxyTab.test.ts` 通过；`installed=true, skills_installed=true` 映射为 `Reinstall AI Skills`。
 
-### TC-DAU-20 独立 MCP 占用 Desktop bundle 与部分停机恢复
+### TC-DAU-20 macOS 升级时释放已确认的 MCP 会话
 
-操作步骤：
+在空闲 macOS VM 中创建临时 HOME、BIFROST_AGENT_HOME_DIR、BIFROST_DATA_DIR、BIFROST_INSTALL_DIR、BIFROST_APP_INSTALL_DIR。使用独立的旧 App、目标 App 和外部 CLI，绝不指向正式安装。导出 `BIFROST_DISABLE_TRAY=1` 和 `BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT=1`。Core 使用动态端口、`--skip-cert-check --no-system-proxy --no-intercept --no-tray`。
 
-1. 在独立 macOS 测试 VM / 隔离 GUI 会话运行 `cargo test -p bifrost-cli --test macos_upgrade_bundle_user -- --nocapture`。用例在临时 bundle 中启动真实 MCP，以另一 CLI 调用 `app upgrade --no-cli`，对同一 MCP 会话前后执行 ping。 同时覆盖 MCP 由临时 Desktop shell 派生的场景，验证真实父 PID、可执行路径和 argv；同一 shell 的普通子进程不在阻塞 PID 列表，且拒绝发生在停机请求前。
-2. 使用 TC-DAU-18 的临时 app fixture，启动旧壳和非默认端口、禁用系统代理的测试 Core。另从独立父进程启动 bundle 中的 MCP。分别尝试普通 CLI upgrade 和 app upgrade；记录旧 Core 端口、PID、owner、proxy intent 及 Admin 健康状态。
-3. 关闭测试 MCP 后重试；确认正常升级。另在 fixture 的 shutdown 请求处理中模拟 Core 已结束、shell 还在，以及 shell 已结束但有迟到的 bundle 使用者两种异常。
-4. 对照日志确认后者恢复请求指向旧 bundle；前者不启动第二个壳，未恢复的 Core 必须报告 recovery not verified。检查原 data-dir、端口、owner 及代理意图，不能只检查 `open` 返回码。
-
-预期结果：
-
-- 存活的外部 MCP 不是 Desktop shell，升级在关闭旧壳/替换过程中明确报告 bundle 占用 PID，不停止外部 MCP，不改变其注册配置或临时旧 bundle。
-- shell 已消失的部分失败尝试重新启动旧 Desktop；shell 未退出但 Core 不健康时不重复启动，通过原端口的实际 Admin 健康/归属确认是否恢复。若未恢复，命令仍失败并报告实际未验证的状态。
-- 仍引用旧 bundle 的外部会话须退出后重试升级；未来生成的 MCP 注册应迁移至经验证的稳定独立 CLI 或版本化 helper，避免活动会话反复阻止升级。不自动修改用户已有注册。
-- 本轮待独立 macOS 验证；不能对正式安装或生产服务执行此故障注入。
+1. 在隔离工作区运行 `cargo test -p bifrost-cli --test macos_upgrade_bundle_user -- --nocapture`。确认错误 DMG 保持旧包和会话 ping，未知路径的 MCP 拦截替换。有效包应释放两个独立 MCP，支持重新 ping。桌面壳派生的 MCP 也应退出，宿主仍可响应，WebView 交接停在 restarting。运行 `cargo test -p bifrost-cli --lib -- commands::app:: commands::upgrade::`，检查 PID 复用、部分停机、迟到占用交换回滚、原运行时恢复及避免重复启动壳。
+2. 用临时包内 CLI 对 Codex 执行 `install-mcp --agent codex --json` 的 dry-run 和正式注册。预览不写文件，缺少可信独立 CLI 时，包外版本化 helper 可启动 MCP 并响应 ping。安装相同的独立 CLI 后重新注册，确认优先选中独立 CLI。
+3. 在 VM 中保持两个旧包内的 `bifrost mcp --mode repl` 及一个包外 MCP 的 stdin 打开，逐个 ping。按每轮还原旧包的方式测试 `app upgrade --no-cli`、`upgrade`、`update`。用本地目标包与版本覆盖，错误版本必须失败且会话仍可 ping。成功后旧 MCP 收到 SIGTERM，包外会话保持，客户端在旧连接退出时按原路径立即重连可用。
+4. 通过测试专用 ditto 包装器将复制暂停，补启动一个包内 MCP 后继续。确认新到的旧包 MCP 也被释放。改为继承忽略 SIGTERM 的 MCP，确认等待至少 2 秒后只强制终止该实例。改为陌生可执行路径时必须失败且保留所有会话和旧包。
+5. 参照 `e2e-tests/tests/test_upgrade_admin_api_restart_e2e.sh` 使用本地版本化 CLI 归档、旧 App 和目标 App。POST `/_bifrost/api/system/upgrade`，记录 202 和初始 phase，再轮询进度直至 completed，检查目标版本、原端口新 PID、App 版本、原路径重连和包外 ping。另用支持内部 shutdown 的原生测试壳启动 Desktop 托管的真实 Core，运行 `app upgrade --no-cli`，通过 LaunchServices 打开换入的新壳后核实原端口 Admin、desktop 归属、新 PID 和系统代理关闭状态。
+6. 仅清理本次创建的进程、挂载和临时目录。核对原有服务 PID，不更改真实 Agent 配置。
 
 ## 清理步骤
 
