@@ -133,5 +133,53 @@ def records():
     print("Ledger bytes", size, "records", len(ids), "single redemption confirmed")
 
 
+def committed_cursor():
+    # Use real actions for deletion and paging, without touching SQLite directly.
+    studio = Path(__file__).resolve().parents[2] / "examples/plugins/studio"
+    base = json.loads((studio / "manifest.json").read_text())
+    manifest = {
+        k: base[k]
+        for k in ("title", "version", "host", "permissions", "mounts", "data", "collections")
+    }
+    actions = [a for a in base["actions"] if a["id"] in ("paint", "history")]
+    for action in actions:
+        action["output"] = {"page": "object"}
+    manifest.update(id="pages", views=[], actions=actions)
+    script = """({
+      paint({name,color},{db}) {
+        const row = {name,color,kind:"paint",units:1};
+        if (name === "seed") db.insert("ledger","old",row);
+        if (name === "delete") db.remove("ledger","old");
+        if (name === "append") {
+          db.batch(["one","drop","two","three"].map(id=>({
+            op:"insert", collection:"ledger", id, data:row
+          })));
+          db.remove("ledger","drop");
+          db.update("ledger","two",{...row,units:2});
+        }
+        return {page:db.query("ledger",{limit:1})};
+      },
+      history(options,{db}) {return {page:db.query("ledger",options)}}
+    })"""
+    api({"op": "install", "package": {"manifest": manifest, "script": script}})
+    cli("create", "pages", "paging", "--space", "blue")
+    for step in ("seed", "delete", "append"):
+        request = invoke("paint", {"color": "#112233", "name": step}, step)
+        request["instance"] = "paging"
+        receipt = api(request)
+    assert mcp(request) == receipt
+    page = receipt["output"]["page"]
+    assert [row["id"] for row in page["rows"]] == ["one"]
+    for call, expected in ((mcp, "two"), (api, "three")):
+        assert page["next"] is not None
+        query = invoke("history", {"after": page["next"], "limit": 1})
+        page = call({**query, "instance": "paging"})["output"]["page"]
+        assert [row["id"] for row in page["rows"]] == [expected]
+        assert page["rows"][0]["data"]["units"] == (2 if expected == "two" else 1)
+    assert page["next"] is None
+    print("Committed write cursor across Admin and MCP: one, two, three")
+
+
 if __name__ == "__main__":
     records()
+    committed_cursor()

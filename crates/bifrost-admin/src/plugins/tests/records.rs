@@ -256,3 +256,114 @@ fn expired_callback_discards_staged_records_and_action_timeout_rolls_back() {
             .unwrap());
     }
 }
+
+#[test]
+fn write_page_survives_deleted_high_water_and_staged_changes() {
+    let lab = probe(
+        r#"
+        const row={kind:"paint",name,color,units:1};
+        if(db.get("ledger","first")){
+            db.insert("ledger","fourth",row);
+            return {total:db.aggregate("ledger")};
+        }
+        db.batch(["first","discard","second","third"].map(id=>({
+            op:"insert",collection:"ledger",id,data:row
+        })));
+        db.remove("ledger","discard");
+        db.update("ledger","second",{...row,units:2});
+        const first=db.query("ledger",{where:{kind:"paint"},limit:1});
+        if(first.rows[0].id!=="first")throw Error();
+        return {total:first.next};
+        "#,
+        false,
+    );
+    let db = open(lab.dir.path()).unwrap();
+    db.execute_batch(
+        "INSERT INTO record_rows(instance,collection,id,doc,seq)
+        VALUES('a','ledger','deleted','{}',100);
+        DELETE FROM record_rows WHERE id='deleted';",
+    )
+    .unwrap();
+    let receipt = lab.ok(paint("page"));
+    assert_eq!(lab.ok(paint("page")), receipt);
+    let cursor = receipt["output"]["total"].as_i64().unwrap();
+    let second = lab.ok(history("a", cursor, 1));
+    assert_eq!(second["output"]["rows"][0]["id"], "second");
+    assert_eq!(second["output"]["rows"][0]["data"]["units"], 2);
+    let cursor = second["output"]["next"].as_i64().unwrap();
+    let third = lab.ok(history("a", cursor, 1));
+    assert_eq!(third["output"]["rows"][0]["id"], "third");
+    assert_eq!(third["output"]["next"], 0);
+    // A removed staged insert leaves the logical sequence ahead of SQLite.
+    assert_eq!(lab.ok(paint("later"))["output"]["total"], 4);
+    let rest = lab.ok(history("a", cursor, 10));
+    let rows = rest["output"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["id"], "third");
+    assert_eq!(rows[1]["id"], "fourth");
+}
+
+#[test]
+fn staged_cursor_is_independent_of_an_interleaved_instance_commit() {
+    let lab = Lab::new();
+    let mut db = open(lab.dir.path()).unwrap();
+    let actor = authenticate(&db, &lab.key).unwrap();
+    let session = crate::plugins::records::Session::new(&db, "a").unwrap();
+    let tx = session.db.unchecked_transaction().unwrap();
+    let p = package(&tx, "studio").unwrap();
+    let store = session.bind(&p.manifest.collections, true, &actor).unwrap();
+    let proposal = bifrost_script::run_plugin_with_db(
+        r#"{write(_,h){
+          for (const id of ["a","b","c"]) h.db.insert("ledger",id,{kind:"paint",name:id,color:"blue",units:1});
+          return h.db.query("ledger",{limit:1,descending:true});
+        }}"#,
+        &json!({"action":"write","write":true,"state":{"swatches":[]}}),
+        store,
+    ).unwrap();
+    session.finish().unwrap();
+    tx.commit().unwrap();
+    assert_eq!(proposal["output"]["rows"][0]["id"], "c");
+    let next = proposal["output"]["next"].as_i64().unwrap();
+    let mut other = paint("interleave");
+    other["instance"] = json!("b");
+    lab.ok(other);
+    let commit = db.transaction().unwrap();
+    session.apply(&commit).unwrap();
+    commit.commit().unwrap();
+    let reader = crate::plugins::records::Session::new(&db, "a").unwrap();
+    let store = reader.bind(&p.manifest.collections, false, &actor).unwrap();
+    let rest = bifrost_script::run_plugin_with_db(
+        r#"{read({after},h){return h.db.query("ledger",{after,descending:true});}}"#,
+        &json!({"action":"read","input":{"after":next},"write":false,"state":{"swatches":[]}}),
+        store,
+    )
+    .unwrap();
+    reader.finish().unwrap();
+    let ids: Vec<_> = rest["output"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["b", "a"]);
+}
+
+#[test]
+fn upgrading_legacy_rows_keeps_committed_cursors() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE record_rows(instance TEXT, collection TEXT, id TEXT, doc TEXT,
+          seq INTEGER PRIMARY KEY AUTOINCREMENT, UNIQUE(instance,collection,id));
+         INSERT INTO record_rows VALUES('a','ledger','old','{}',90);",
+    )
+    .unwrap();
+    for _ in 0..2 {
+        crate::plugins::records::schema(&db).unwrap();
+        let cursor: i64 = db
+            .query_row("SELECT COALESCE(page_seq,seq) FROM record_rows", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(cursor, 90);
+    }
+}

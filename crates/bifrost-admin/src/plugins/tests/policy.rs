@@ -113,6 +113,7 @@ fn policy_same_subject_shares_rows_and_receipts_but_cross_subject_does_not() {
 fn policy_filtered_cursors_indexes_and_aggregates_include_only_visible_staged_rows() {
     let lab = setup(probe(
         r#"
+        if(id==="continue") return {entry:db.query(c,{after:Number(note),limit:1})};
         if (db.get(c,"entry-0")!==null || db.get(c,"entry-2")!==null) throw Error();
         db.batch([{op:"update",collection:c,id:"entry-1",data:{note:"edited"}},
                   {op:"update",collection:c,id:"entry-3",data:{note:"again"}}]);
@@ -155,6 +156,13 @@ fn policy_filtered_cursors_indexes_and_aggregates_include_only_visible_staged_ro
     assert_eq!(out["page"]["rows"][0]["id"], "entry-1");
     assert_eq!(out["next"]["rows"][0]["id"], "entry-3");
     assert!(!out.to_string().contains("review"));
+    let mut resume = annotate("continue", "resume");
+    resume["input"]["note"] = json!(out["page"]["next"].to_string());
+    let resumed = call(lab.dir.path(), &a, resume.clone()).unwrap();
+    assert_eq!(resumed["output"]["entry"], out["next"]);
+    let other_page = call(lab.dir.path(), &other, resume).unwrap();
+    assert_eq!(other_page["output"]["entry"]["rows"][0]["id"], "entry-2");
+    assert!(!other_page.to_string().contains("review"));
     assert_eq!(lab.ok(summary())["output"]["rows"][1]["review"], 99);
 }
 

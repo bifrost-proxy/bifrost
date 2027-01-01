@@ -87,13 +87,31 @@ pub(super) fn schema(db: &Connection) -> Result<()> {
         "
         CREATE TABLE IF NOT EXISTS record_rows(
           instance TEXT NOT NULL, collection TEXT NOT NULL, id TEXT NOT NULL, doc TEXT NOT NULL,
-          seq INTEGER PRIMARY KEY AUTOINCREMENT, UNIQUE(instance,collection,id));
-        CREATE INDEX IF NOT EXISTS record_pages ON record_rows(instance,collection,seq);
+          seq INTEGER PRIMARY KEY AUTOINCREMENT, page_seq INTEGER, UNIQUE(instance,collection,id));
+        CREATE TABLE IF NOT EXISTS record_clocks(instance TEXT PRIMARY KEY, high INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS record_index(
           instance TEXT NOT NULL, collection TEXT NOT NULL, field TEXT NOT NULL,
           value TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(instance,collection,field,value,id));
         CREATE INDEX IF NOT EXISTS record_lookup ON record_index(instance,collection,id);
     ",
+    )?;
+    // Old rows and restored snapshots keep their original physical order. A
+    // concurrent opener may finish the migration while we wait for the lock.
+    let migrated = || {
+        db.prepare("SELECT 1 FROM pragma_table_info('record_rows') WHERE name='page_seq'")?
+            .exists([])
+    };
+    if !migrated()? {
+        let tx =
+            rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
+        if !migrated()? {
+            tx.execute_batch("ALTER TABLE record_rows ADD COLUMN page_seq INTEGER")?;
+        }
+        tx.commit()?;
+    }
+    db.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS record_page_order
+         ON record_rows(instance,collection,COALESCE(page_seq,seq))",
     )?;
     Ok(())
 }
@@ -359,7 +377,7 @@ impl Session {
         Ok(self
             .db
             .query_row(
-                "SELECT seq,doc FROM record_rows WHERE instance=? AND collection=? AND id=?",
+                "SELECT COALESCE(page_seq,seq),doc FROM record_rows WHERE instance=? AND collection=? AND id=?",
                 params![self.instance, name, key],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -406,14 +424,18 @@ impl Session {
         } else {
             None
         };
+        // Freeze the cursor before JS can return it. The SQLite rowid may
+        // advance independently (another instance commits), or lag behind
+        // (a staged insert is removed). Never reuse either high-water mark.
         // Replacing a tombstone must keep the position that the final upsert
         // will retain, even if remove and insert occur in different batches.
         self.db.execute(
             "INSERT INTO changes VALUES(?,?,?,COALESCE(?,
-                MAX((SELECT COALESCE(MAX(seq),0) FROM record_rows),
+                MAX(COALESCE((SELECT seq FROM sqlite_sequence WHERE name='record_rows'),0),
+                    COALESCE((SELECT high FROM record_clocks WHERE instance=?5),0),
                     (SELECT COALESCE(MAX(seq),0) FROM changes))+1))
              ON CONFLICT(collection,id) DO UPDATE SET doc=excluded.doc",
-            params![name, key, doc, old.map(|pair| pair.0)],
+            params![name, key, doc, old.map(|pair| pair.0), self.instance],
         )?;
         Ok(())
     }
@@ -429,7 +451,7 @@ impl Session {
     ) -> Result<(String, Vec<Sql>)> {
         let mut args = vec![self.instance.clone().into(), name.into()];
         let mut main = String::from(
-            "SELECT seq,id,doc FROM record_rows r WHERE instance=?1 AND collection=?2
+            "SELECT COALESCE(page_seq,seq) AS seq,id,doc FROM record_rows r WHERE instance=?1 AND collection=?2
             AND NOT EXISTS(SELECT 1 FROM changes c WHERE c.collection=?2 AND c.id=r.id)",
         );
         let mut temp =
@@ -544,9 +566,12 @@ impl Session {
     pub fn apply(&self, tx: &Connection) -> Result<()> {
         let mut stmt = self
             .db
-            .prepare("SELECT collection,id,doc FROM changes ORDER BY seq")?;
+            .prepare("SELECT collection,id,doc,seq FROM changes ORDER BY seq")?;
         let mut list = stmt.query([])?;
+        let mut high = None;
         while let Some(row) = list.next()? {
+            let seq: i64 = row.get(3)?;
+            high = Some(seq);
             let name: String = row.get(0)?;
             let key: String = row.get(1)?;
             let doc: Option<String> = row.get(2)?;
@@ -556,9 +581,9 @@ impl Session {
             )?;
             if let Some(text) = doc {
                 tx.execute(
-                    "INSERT INTO record_rows(instance,collection,id,doc) VALUES(?,?,?,?)
+                    "INSERT INTO record_rows(instance,collection,id,doc,page_seq) VALUES(?,?,?,?,?)
                     ON CONFLICT(instance,collection,id) DO UPDATE SET doc=excluded.doc",
-                    params![self.instance, name, key, text],
+                    params![self.instance, name, key, text, seq],
                 )?;
             } else {
                 tx.execute(
@@ -566,6 +591,13 @@ impl Session {
                     params![self.instance, name, key],
                 )?;
             }
+        }
+        if let Some(high) = high {
+            tx.execute(
+                "INSERT INTO record_clocks(instance,high) VALUES(?,?)
+                 ON CONFLICT(instance) DO UPDATE SET high=MAX(high,excluded.high)",
+                params![self.instance, high],
+            )?;
         }
         let mut stmt = self
             .db
