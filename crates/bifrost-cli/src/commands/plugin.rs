@@ -64,7 +64,7 @@ enum Command {
         #[arg(long, default_value_t = 0)]
         offset: usize,
     },
-    /// Discover actions, schemas, permissions, examples and views
+    /// Discover your instance member ID, actions, schemas, permissions, examples and views
     Describe {
         instance: String,
     },

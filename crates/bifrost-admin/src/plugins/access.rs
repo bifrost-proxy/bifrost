@@ -252,7 +252,7 @@ pub(super) fn describe(db: &Connection, actor: &Actor, instance_id: &str) -> Res
         String::new()
     };
     Ok(
-        json!({"id":plugin,"title":m.title,"version":m.version,"actions":m.actions,"views":m.views,"react":react,"revision":revision}),
+        json!({"id":plugin,"title":m.title,"version":m.version,"member":context(db, actor, instance_id)?["member"],"actions":m.actions,"views":m.views,"react":react,"revision":revision}),
     )
 }
 

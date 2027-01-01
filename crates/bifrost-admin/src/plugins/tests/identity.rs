@@ -401,3 +401,27 @@ fn narrowed_manifest_rechecks_both_role_and_exception() {
     }
     assert!(actor.allowed(&db, "b").is_ok());
 }
+
+#[test]
+fn described_member_matches_runtime_across_providers_and_is_instance_local() {
+    let lab = lab();
+    let dir = lab.dir.path();
+    let first = lab.ok(confirm(&lab.ok(bind("alex", "p"))));
+    let other = lab.ok(confirm(&lab.ok(bind("alex", "q"))));
+    let describe = |grant: &Value, instance: &str| {
+        call(
+            dir,
+            token(grant),
+            json!({"op":"describe","instance":instance}),
+        )
+        .unwrap()
+    };
+    let db = open(dir).unwrap();
+    let actor = authenticate(&db, token(&first)).unwrap();
+    let person = access::context(&db, &actor, "a").unwrap();
+    assert_eq!(person["member"].as_str().unwrap().len(), 64);
+    assert_eq!(describe(&first, "a")["member"], person["member"]);
+    assert_eq!(describe(&other, "a")["member"], person["member"]);
+    assert_ne!(describe(&first, "b")["member"], person["member"]);
+    assert_ne!(person["member"], token(&first));
+}

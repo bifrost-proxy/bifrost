@@ -45,7 +45,11 @@ test("both plugin views share revisions and revoke the sandbox", async ({
     expect(payload.instance).toBe("lab");
     if (payload.op === "describe")
       return route.fulfill({
-        json: { ...manifest, react: example("view.js") },
+        json: {
+          ...manifest,
+          member: "b".repeat(64),
+          react: example("view.js"),
+        },
       });
     expect(payload.generation).toBe("g1");
     if (payload.action === "paint") {
@@ -105,11 +109,19 @@ test("both plugin views share revisions and revoke the sandbox", async ({
   await expect(
     frame.getByRole("button", { name: "Redeem 1 credit" }),
   ).toBeDisabled();
+  await page.getByRole("button", { name: "My access" }).click();
+  const access = page.getByRole("dialog", { name: "My access" });
+  await expect(access.getByText("b".repeat(64))).toBeVisible();
+  await expect(
+    access.getByText("paint", { exact: true }).first(),
+  ).toBeVisible();
+  await expect(access).not.toContainText("a".repeat(64));
   active = false;
   await page.evaluate(() =>
     window.dispatchEvent(new Event("bifrost-plugins-changed")),
   );
   await expect(page.locator("iframe[title*='Gallery']")).toHaveCount(0);
+  await expect(access).toHaveCount(0);
   await expect(page.getByText(/access revoked/)).toBeVisible();
 });
 

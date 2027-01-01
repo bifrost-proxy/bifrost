@@ -7,6 +7,7 @@ use std::{
     cell::Cell,
     collections::BTreeMap,
     rc::Rc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -126,6 +127,7 @@ struct Aggregate {
 
 pub(super) struct Session {
     pub db: Connection,
+    deadline: Arc<Mutex<Option<Instant>>>,
     instance: String,
     failed: Cell<bool>,
     remaining: Cell<usize>,
@@ -134,15 +136,28 @@ pub(super) struct Session {
 impl Session {
     pub fn new(db: &Connection, instance: &str) -> Result<Rc<Self>> {
         let path = db.path().ok_or(Error::Invalid("missing plugin database"))?;
-        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         db.busy_timeout(Duration::from_millis(100))?;
         db.execute_batch("
             PRAGMA temp_store=MEMORY;
             CREATE TEMP TABLE changes(collection TEXT,id TEXT,doc TEXT,seq INTEGER,PRIMARY KEY(collection,id));
             CREATE TEMP TABLE entries(collection TEXT,field TEXT,value TEXT,id TEXT);
         ")?;
+        // rusqlite requires an exclusive connection to register a hook. Install
+        // once, before sharing the session, and arm it only for the JS callback.
+        let deadline = Arc::new(Mutex::new(None));
+        let timer = Arc::clone(&deadline);
+        db.progress_handler(
+            1000,
+            Some(move || {
+                timer
+                    .lock()
+                    .map_or(true, |end| end.is_some_and(|t| Instant::now() >= t))
+            }),
+        )?;
         Ok(Rc::new(Self {
             db,
+            deadline,
             instance: instance.to_owned(),
             failed: Cell::new(false),
             remaining: Cell::new(128),
@@ -156,9 +171,8 @@ impl Session {
     ) -> impl Fn(String) -> String + 'static {
         let session = Rc::clone(self);
         let definitions = collections.clone();
-        let deadline = Instant::now() + Duration::from_millis(250);
-        self.db
-            .progress_handler(1000, Some(move || Instant::now() >= deadline));
+        *self.deadline.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(Instant::now() + Duration::from_millis(250));
         move |text| {
             if !session.failed.get() {
                 if let Ok(value) = session.request(&definitions, write, &text) {
@@ -170,7 +184,10 @@ impl Session {
         }
     }
     pub fn finish(&self) -> Result<()> {
-        self.db.progress_handler(0, None::<fn() -> bool>);
+        *self
+            .deadline
+            .lock()
+            .map_err(|_| Error::Invalid("record timer failed"))? = None;
         ensure(!self.failed.get(), "record operation rejected")
     }
     fn charge(&self, n: usize) -> Result<()> {
@@ -471,4 +488,29 @@ impl Session {
         }
         Ok(())
     }
+}
+
+#[test]
+fn progress_interrupt_is_confined_to_the_active_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Connection::open(dir.path().join("deadline.sqlite3")).unwrap();
+    let session = Session::new(&db, "one").unwrap();
+    let other = Session::new(&db, "two").unwrap();
+    let sum = |db: &Connection| {
+        db.query_row(
+            "WITH RECURSIVE numbers(n) AS (
+                VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n<1000
+            ) SELECT sum(n) FROM numbers",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+    };
+    *session.deadline.lock().unwrap() = Some(Instant::now());
+    assert_eq!(
+        sum(&session.db).unwrap_err().sqlite_error_code(),
+        Some(rusqlite::ErrorCode::OperationInterrupted)
+    );
+    assert_eq!(sum(&other.db).unwrap(), 500500);
+    session.finish().unwrap();
+    assert_eq!(sum(&session.db).unwrap(), 500500);
 }

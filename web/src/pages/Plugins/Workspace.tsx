@@ -12,6 +12,7 @@ import {
   type Receipt,
 } from "./model";
 import Declarative from "./Declarative";
+import MemberAccess from "./MemberAccess";
 import SkillGuides from "./SkillGuides";
 import Sandbox from "./Sandbox";
 
@@ -51,6 +52,7 @@ export default function Workspace({ api, item, refresh }: Props) {
           {item.space} / {item.id}
         </Tag>
         <Tag>v{item.revision}</Tag>
+        <MemberAccess detail={detail} />
         <SkillGuides api={api} instance={item.id} />
       </Space>
       {selected ? (

@@ -36,6 +36,7 @@ export interface Action {
   id: string;
   description: string;
   mode: "read" | "write";
+  permission?: string;
   input: Record<string, string>;
   example: Fields;
 }
@@ -55,6 +56,7 @@ export interface View {
   components: Component[];
 }
 export interface Detail {
+  member?: string;
   title: string;
   actions: Action[];
   views: View[];
