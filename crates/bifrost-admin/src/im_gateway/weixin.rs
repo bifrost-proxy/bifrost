@@ -1,4 +1,6 @@
 mod delivery;
+mod table;
+mod text;
 use super::delivery::Intent;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
@@ -1323,30 +1325,6 @@ impl WeixinProvider {
             .collect()
     }
 
-    /// Weixin's native text bubble collapses a single LF as inline whitespace,
-    /// while an empty line is rendered as a visible paragraph break. Promote
-    /// single line breaks without expanding existing paragraph spacing.
-    fn render_text_for_weixin(text: &str) -> String {
-        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-        let mut rendered = String::with_capacity(normalized.len());
-        let mut chars = normalized.chars().peekable();
-        while let Some(ch) = chars.next() {
-            if ch != '\n' {
-                rendered.push(ch);
-                continue;
-            }
-            let mut newline_count = 1;
-            while chars.peek() == Some(&'\n') {
-                chars.next();
-                newline_count += 1;
-            }
-            for _ in 0..newline_count.max(2) {
-                rendered.push('\n');
-            }
-        }
-        rendered
-    }
-
     pub async fn send_text_with_client_id(
         &self,
         config: &ImProviderConfig,
@@ -1467,6 +1445,15 @@ impl WeixinProvider {
                 pending.file_name
             )));
         }
+        self.upload_media_bytes(config, target, pending).await
+    }
+
+    async fn upload_media_bytes(
+        &self,
+        config: &ImProviderConfig,
+        target: &ImTarget,
+        pending: PendingOutboundMedia,
+    ) -> Result<UploadedOutboundMedia> {
         let base_url = Self::base_url(config);
         let bot_token = Self::bot_token(config)?;
         let mut aes_key = [0u8; 16];
@@ -2156,7 +2143,7 @@ impl ImProvider for WeixinProvider {
                         delivered_as: Some("text".into()),
                         max_bytes: None,
                         reason: Some(
-                            "Weixin renders rich post messages as readable plain text".to_string(),
+                            "Weixin delivers posts as text with partial client-side Markdown support".to_string(),
                         ),
                     },
                 ),
@@ -2166,7 +2153,7 @@ impl ImProvider for WeixinProvider {
                         support: ImSendSupportLevel::Degraded,
                         delivered_as: Some("text".into()),
                         max_bytes: None,
-                        reason: Some("Weixin renders Markdown as readable plain text".to_string()),
+                        reason: Some("Weixin delivers Markdown in text messages; rendering depends on the client".to_string()),
                     },
                 ),
                 ("image".into(), native(Some(10 * 1024 * 1024))),

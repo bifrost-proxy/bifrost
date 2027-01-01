@@ -7,6 +7,7 @@ enum Failure {
     Limited,
     Expired,
     Oversize,
+    Rejected,
     Temporary,
 }
 
@@ -30,7 +31,9 @@ impl Failure {
             || description.contains("too large")
         {
             Some(Self::Oversize)
-        } else if !(200..300).contains(&status) || error.is_some() || !response.is_object() {
+        } else if (200..300).contains(&status) && error.is_some() {
+            Some(Self::Rejected)
+        } else if !(200..300).contains(&status) || !response.is_object() {
             Some(Self::Temporary)
         } else {
             None
@@ -42,7 +45,7 @@ impl Failure {
             Self::Limited => "rate limited",
             Self::Expired => "context invalid or expired",
             Self::Oversize => "message too long",
-            Self::Temporary => "temporary provider failure",
+            Self::Temporary | Self::Rejected => "temporary provider failure",
         }
     }
 }
@@ -190,7 +193,10 @@ impl WeixinProvider {
                 created_at: 0,
                 updated_at: 0,
             };
-            match self.deliver_text(config, &target, job, true).await {
+            match self
+                .deliver_text(config, &target, job, true, table::Plan::default())
+                .await
+            {
                 Ok(_) => info!(provider_id=%config.id, "deferred IM delivery confirmed"),
                 Err(error) => warn!(provider_id=%config.id,%error,"IM catch-up incomplete"),
             }
@@ -384,7 +390,7 @@ impl WeixinProvider {
             ));
         }
         Self::bot_token(config)?;
-        let text = Self::render_text_for_weixin(text);
+        let (text, tables) = Self::render_with_tables(text);
         if text.trim().is_empty() {
             return Err(BifrostError::Config("empty text fallback".into()));
         }
@@ -416,7 +422,15 @@ impl WeixinProvider {
                 }
             };
         }
-        self.deliver_text(config, target, Pending::new(&id, text, intent), false)
+        let plan = if matches!(
+            intent,
+            Intent::Final | Intent::WorkerResult | Intent::Proactive | Intent::Scheduled
+        ) {
+            table::Plan::prepare(&id, &text, tables).await
+        } else {
+            table::Plan::default()
+        };
+        self.deliver_text(config, target, Pending::new(&id, text, intent), false, plan)
             .await
     }
 
@@ -435,7 +449,8 @@ impl WeixinProvider {
         let text = updates.iter().map(|update| update.text.as_str()).collect();
         let mut job = Pending::new(id, text, Intent::Decision);
         job.updates = updates;
-        self.deliver_text(config, target, job, false).await
+        self.deliver_text(config, target, job, false, table::Plan::default())
+            .await
     }
 
     async fn deliver_text(
@@ -444,12 +459,15 @@ impl WeixinProvider {
         target: &ImTarget,
         mut job: Pending,
         replay: bool,
+        mut plan: table::Plan,
     ) -> Result<SendResult> {
         let budget = Self::budget();
         let user = &target.receive_id;
         let intent = if replay { Intent::CatchUp } else { job.intent };
         let mut first = None;
         let mut split_total = 0;
+        let mut chunks_left: usize = 0;
+        let mut continuing = false;
         loop {
             // A nested Result lets a deferred attempt commit the encrypted job without
             // ever exposing a successful SendResult to the caller.
@@ -476,9 +494,7 @@ impl WeixinProvider {
                     .iter()
                     .position(|p| p.ids.contains(&job.ids[0]))
                 {
-                    if state.pending[index].lease_until > now
-                        || (!replay && split_total == 0 && first.is_none())
-                    {
+                    if state.pending[index].lease_until > now || (!replay && !continuing) {
                         return Ok(Err(BifrostError::DeliveryDeferred(
                             "already pending".into(),
                         )));
@@ -495,15 +511,29 @@ impl WeixinProvider {
                 if !replay && job.ids.len() == 1 && !job.attempted {
                     state.promote_proactive(&mut job, now)?;
                 }
-                let attempt = if split_total > 0
+                // A concurrent send may have consumed the attachment reserve after
+                // a prefix was delivered. Leave the remaining table as text.
+                if plan.images.contains_key(&job.parts[0].0)
+                    && state.reason(budget, now, Intent::Attachment).is_some()
+                {
+                    plan.images.remove(&job.parts[0].0);
+                }
+                let attempt = if chunks_left > 0
                     && matches!(intent, Intent::Decision | Intent::LiveDecision)
                 {
                     Intent::DecisionPart
                 } else {
                     intent
                 };
+                let use_images =
+                    !job.attempted && job.ids.len() == 1 && plan.fits(state, budget, now);
                 let result = match state.reserve(budget, now, attempt) {
                     Ok(permit) => {
+                        // Only persist the split after acquiring the first permit.
+                        // Unattempted catch-up jobs must retain the entire text.
+                        if use_images {
+                            job.parts = std::mem::take(&mut plan.parts);
+                        }
                         job.attempted = true;
                         job.lease_until = now + 60_000;
                         Ok(Some(permit))
@@ -522,15 +552,14 @@ impl WeixinProvider {
             } else {
                 None
             };
+            let image = match plan.images.remove(id) {
+                Some(bytes) => self.table_item(config, target, bytes).await,
+                None => None,
+            };
+            let sending_image = image.is_some();
+            let item = image.unwrap_or_else(|| json!({"type":1,"text_item":{"text":text}}));
             let response = self
-                .post_item(
-                    config,
-                    target,
-                    &permit,
-                    id,
-                    json!({"type":1,"text_item":{"text":text}}),
-                    run_id.as_deref(),
-                )
+                .post_item(config, target, &permit, id, item, run_id.as_deref())
                 .await;
             let result = self.window(config, user, true, |state| {
                 state.pending.retain(|p| p.ids != job.ids);
@@ -539,6 +568,7 @@ impl WeixinProvider {
                 match response {
                     Ok(receipt) => {
                         let (_, sent) = job.parts.pop_front().unwrap();
+                        chunks_left = chunks_left.saturating_sub(1);
                         if !job.parts.is_empty() && !job.updates.is_empty() {
                             let payload = sent
                                 .split_once("\n\n")
@@ -559,19 +589,24 @@ impl WeixinProvider {
                             return Ok(Ok(true));
                         }
                     }
+                    // Only a definite rejection permits an immediate text fallback.
+                    // An ambiguous send stays queued with its original wire ID.
+                    Err(Failure::Rejected | Failure::Oversize) if sending_image => {
+                        job.parts[0].0.push_str("-text");
+                    }
                     Err(Failure::Oversize) => {
                         let chunks = Self::split_text_messages_for_retry(&job.parts[0].1);
-                        if chunks.len() <= 1 || job.parts.len() > 1 {
+                        if chunks.len() <= 1 || chunks_left > 0 {
                             if job.intent != Intent::Proactive {
                                 state.pending.push(job.clone());
                                 return Ok(Err(BifrostError::DeliveryDeferred(
                                     "message too long".into(),
                                 )));
                             }
-                            let detail = if split_total > 0 {
+                            let detail = if chunks_left > 0 {
                                 format!(
                                     "fallback chunk {}/{} failed: ",
-                                    split_total - job.parts.len() + 1,
+                                    split_total - chunks_left + 1,
                                     split_total
                                 )
                             } else {
@@ -582,12 +617,13 @@ impl WeixinProvider {
                             ))));
                         }
                         split_total = chunks.len();
-                        let base_id = job.parts[0].0.clone();
-                        job.parts = chunks
-                            .into_iter()
-                            .enumerate()
-                            .map(|(i, text)| (format!("{}-part-{}", base_id, i + 1), text))
-                            .collect();
+                        chunks_left = split_total;
+                        let (base_id, _) = job.parts.pop_front().unwrap();
+                        // Replace only the rejected part, preserving the unsent suffix.
+                        for (i, text) in chunks.into_iter().enumerate().rev() {
+                            job.parts
+                                .push_front((format!("{}-part-{}", base_id, i + 1), text));
+                        }
                     }
                     Err(failure) => {
                         Self::record_failure(state, &permit, &failure);
@@ -600,6 +636,7 @@ impl WeixinProvider {
             if result {
                 return Ok(first.unwrap());
             }
+            continuing = true;
         }
     }
 }

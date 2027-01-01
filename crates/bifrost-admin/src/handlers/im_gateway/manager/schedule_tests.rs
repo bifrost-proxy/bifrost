@@ -117,7 +117,9 @@ async fn spawn_fake_feishu() -> (
                         let json_body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
                         recorded.lock().push((path.clone(), json_body));
 
-                        let payload = if path.contains("tenant_access_token") {
+                        let payload = if path == "/ilink/bot/sendmessage" {
+                            json!({"ret": 0, "message_id": "wx-test-digest"})
+                        } else if path.contains("tenant_access_token") {
                             json!({
                                 "code": 0,
                                 "tenant_access_token": "t-fake-token",
@@ -2680,4 +2682,119 @@ for line in sys.stdin:
         .iter()
         .any(|(path, _)| path.contains("push_follow_up")));
     server.abort();
+}
+
+#[tokio::test]
+async fn schedule_reply_agent_digest_posts_body_once_without_execution_metadata() {
+    let _guard = env_lock().lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let _data_dir = crate::test_env::BifrostDataDirGuard::set(temp.path());
+    let _loopback = ScopedEnvVar::set("BIFROST_E2E_ALLOW_FEISHU_LOOPBACK_BASE_URL", "1");
+    let (url, calls, server) = spawn_fake_feishu().await;
+    let service = ImGatewayService::new(temp.path());
+    service
+        .provider_store
+        .add(make_feishu_provider(
+            "digest",
+            &url,
+            ImProviderAgentMode::Direct,
+        ))
+        .unwrap();
+
+    let mut schedule = ImSchedule {
+        id: "private-run-id".into(),
+        name: "Morning".into(),
+        enabled: true,
+        idempotency_key: None,
+        message_channel: Some(ImMessageChannelBinding {
+            provider_id: "digest".into(),
+            target_id: "ou_owner_sched".into(),
+            target_mode: MessageTargetMode::SourceUser,
+        }),
+        trigger: ScheduleTrigger::Interval { every_ms: 60_000 },
+        task_type: ScheduleTaskType::Agent,
+        script: Default::default(),
+        agent: Some(Default::default()),
+        manager: None,
+        timeout_ms: 10_000,
+        max_output_bytes: 4096,
+        concurrency_policy: Default::default(),
+        misfire_policy: None,
+        misfire_grace_ms: None,
+        max_runs: None,
+        expires_at: None,
+        max_consecutive_failures: None,
+        retry: Default::default(),
+        next_run_at: None,
+        last_run_at: None,
+        last_run_id: None,
+        last_run_status: None,
+        run_count: 0,
+        consecutive_failures: 0,
+        auto_paused_reason: None,
+        created_at: 0,
+        updated_at: 0,
+    };
+    let mut run = super::super::schedules::failed_schedule_run(
+        uuid_short(),
+        crate::im_gateway::types::TriggerSource::Schedule,
+        &schedule.id,
+        Some("digest".into()),
+        None,
+        String::new(),
+    );
+    run.status = crate::im_gateway::types::TaskRunStatus::Success;
+    run.error = None;
+    run.task_type = Some(ScheduleTaskType::Agent);
+    run.agent_final_response =
+        Some("## Morning digest\n\n**Headlines**\n[来源](https://example.org/news)".into());
+    service.run_store.add(run.clone()).unwrap();
+    super::super::schedules::send_schedule_run_notification(&service, &schedule, &mut run).await;
+    assert_eq!(run.delivery_status.as_deref(), Some("delivered"));
+
+    let _wx_loopback = ScopedEnvVar::set("BIFROST_E2E_ALLOW_WEIXIN_LOOPBACK_BASE_URL", "1");
+    let mut wx = make_feishu_provider(
+        "wx-digest",
+        url.trim_end_matches("/open-apis"),
+        ImProviderAgentMode::Direct,
+    );
+    wx.provider_type = ImProviderType::Weixin;
+    wx.app_id = Some("bot@im.bot".into());
+    service.provider_store.add(wx.clone()).unwrap();
+    service
+        .connection_manager
+        .weixin_provider()
+        .store_context_for_test(&wx, "ou_owner_sched", "test-context")
+        .unwrap();
+    schedule.message_channel.as_mut().unwrap().provider_id = wx.id.clone();
+    run.run_id = uuid_short();
+    run.provider_id = Some(wx.id);
+    run.delivery_status = None;
+    service.run_store.add(run.clone()).unwrap();
+    super::super::schedules::send_schedule_run_notification(&service, &schedule, &mut run).await;
+    server.abort();
+    assert_eq!(run.delivery_status.as_deref(), Some("delivered"));
+    let requests = calls.lock();
+    let mut sent = requests
+        .iter()
+        .filter(|(path, _)| path.contains("/im/v1/messages"));
+    let (_, msg) = sent.next().unwrap();
+    assert!(sent.next().is_none());
+    assert_eq!(msg["msg_type"], "post");
+    let content = msg["content"].as_str().unwrap();
+    assert!(content.contains("Headlines"));
+    assert!(!content.contains("private-run-id"));
+    assert!(!content.contains("Duration"));
+    assert!(!content.contains("```text"));
+    let mut wx_messages = requests
+        .iter()
+        .filter(|(path, _)| path == "/ilink/bot/sendmessage");
+    let (_, wx_msg) = wx_messages
+        .next()
+        .expect("expected one Weixin sendmessage request");
+    assert!(wx_messages.next().is_none());
+    assert_eq!(
+        wx_msg["msg"]["item_list"][0]["text_item"]["text"],
+        "## Morning digest\n\n**Headlines**\n\n[来源](https://example.org/news)"
+    );
 }
