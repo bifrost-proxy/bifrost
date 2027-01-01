@@ -4,8 +4,6 @@ use rcgen::{
     CertificateParams, DnType, ExtendedKeyUsagePurpose, Issuer, KeyPair, KeyUsagePurpose, SanType,
     SerialNumber, PKCS_ECDSA_P256_SHA256,
 };
-use rustls::crypto::ring::sign::any_supported_type;
-use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::sign::CertifiedKey;
 use std::sync::Arc;
@@ -14,10 +12,7 @@ use time::{Duration, OffsetDateTime};
 const LEAF_SERIAL_LEN: usize = 20;
 
 fn generate_leaf_serial_number() -> Result<SerialNumber> {
-    let secure_random = match CryptoProvider::get_default() {
-        Some(provider) => provider.secure_random,
-        None => rustls::crypto::ring::default_provider().secure_random,
-    };
+    let secure_random = crate::crypto_provider().secure_random;
 
     loop {
         let mut serial = [0u8; LEAF_SERIAL_LEN];
@@ -68,7 +63,10 @@ impl DynamicCertGenerator {
                     let pkcs8_der = key_pair.serialize_der();
                     let key_der: PrivateKeyDer<'static> =
                         PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8_der.clone()));
-                    match any_supported_type(&key_der) {
+                    match crate::crypto_provider()
+                        .key_provider
+                        .load_private_key(key_der)
+                    {
                         Ok(signing_key) => (Some(pkcs8_der), Some(signing_key)),
                         Err(_) => (None, None),
                     }
@@ -155,7 +153,9 @@ impl DynamicCertGenerator {
                 .map_err(|e| BifrostError::Tls(format!("Failed to generate key pair: {e}")))?;
             let key_der: PrivateKeyDer<'static> =
                 PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
-            let signing_key = any_supported_type(&key_der)
+            let signing_key = crate::crypto_provider()
+                .key_provider
+                .load_private_key(key_der)
                 .map_err(|e| BifrostError::Tls(format!("Failed to create signing key: {e}")))?;
             (key_pair, signing_key)
         };

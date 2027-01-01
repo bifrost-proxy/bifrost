@@ -170,7 +170,7 @@ mod tests {
     async fn tuic_ticket_is_reused_only_after_a_verified_first_connection() {
         crate::ensure_crypto_provider();
         let leaf = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let mut tls = rustls::ServerConfig::builder()
+        let mut tls = bifrost_tls::server_config_builder()
             .with_no_client_auth()
             .with_single_cert(
                 vec![leaf.cert.der().clone()],
@@ -259,7 +259,7 @@ mod tests {
     async fn hysteria2_zero_rtt_resumes_after_verified_auth_and_handles_rejection() {
         crate::ensure_crypto_provider();
         let leaf = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let mut tls = rustls::ServerConfig::builder()
+        let mut tls = bifrost_tls::server_config_builder()
             .with_no_client_auth()
             .with_single_cert(
                 vec![leaf.cert.der().clone()],

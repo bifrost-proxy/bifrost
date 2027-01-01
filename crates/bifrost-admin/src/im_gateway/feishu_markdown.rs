@@ -531,7 +531,7 @@ async fn upload_remote_image_with_policy(
     let mut hasher = Sha1::new();
     hasher.update(source.as_bytes());
     hasher.update(&bytes);
-    let digest = format!("{:x}", hasher.finalize());
+    let digest = hex::encode(hasher.finalize());
     let cache_key = format!("{}:remote:{digest}", provider.id);
     if let Some(image_key) = cached_image_key(&cache_key) {
         return Ok(image_key);

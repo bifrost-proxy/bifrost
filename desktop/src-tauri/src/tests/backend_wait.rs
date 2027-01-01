@@ -1,17 +1,21 @@
 use super::*;
 
+fn short_lived_child() -> std::process::Child {
+    Command::new(std::env::current_exe().expect("current test executable"))
+        .args(["--list", "--format", "terse"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn short-lived child")
+}
+
 #[test]
 fn wait_for_backend_reports_child_exit_without_waiting_for_timeout() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("reserve port");
     let port = listener.local_addr().expect("reserved addr").port();
     drop(listener);
 
-    let mut child = Command::new(std::env::current_exe().expect("current test executable"))
-        .args(["--list", "--format", "terse"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .expect("spawn short-lived child");
+    let mut child = short_lived_child();
     let temp_dir = tempfile::tempdir().expect("temp dir");
     let started_at = Instant::now();
     let error = wait_for_backend(&mut child, temp_dir.path(), port, Duration::from_secs(5))
@@ -77,13 +81,6 @@ fn wait_for_backend_accepts_health_from_matching_runtime_child() {
 
 #[test]
 fn poll_managed_backend_exit_reports_exited_child() {
-    let child = Command::new("sh")
-        .arg("-c")
-        .arg("exit 0")
-        .spawn()
-        .expect("spawn test child");
-    let _ = child.wait_with_output();
-
     let state = BackendState {
         binary_path: PathBuf::new(),
         data_dir: PathBuf::new(),
@@ -92,13 +89,7 @@ fn poll_managed_backend_exit_reports_exited_child() {
         launcher_only: false,
         expected_port: Mutex::new(0),
         port: Mutex::new(0),
-        child: Mutex::new(Some(
-            Command::new("sh")
-                .arg("-c")
-                .arg("exit 0")
-                .spawn()
-                .expect("spawn managed child"),
-        )),
+        child: Mutex::new(Some(short_lived_child())),
         shutdown_started: AtomicBool::new(false),
         force_exit: AtomicBool::new(false),
         backend_recovery_in_progress: AtomicBool::new(false),

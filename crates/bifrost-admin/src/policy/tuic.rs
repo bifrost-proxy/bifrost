@@ -240,7 +240,7 @@ impl TuicRuleFeed {
         };
         self.center
             .record_fetch(self.protocol, &self.user, &role, view.revision);
-        let tag = format!("\"{:x}\"", Sha256::digest(&body));
+        let tag = format!("\"{}\"", hex::encode(Sha256::digest(&body)));
         res.headers_mut()
             .insert(header::ETAG, tag.parse().expect("hex digest"));
         if req

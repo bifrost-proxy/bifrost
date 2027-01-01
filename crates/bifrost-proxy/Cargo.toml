@@ -11,6 +11,7 @@ default = ["http3"]
 http3 = ["hickory-resolver/quic-ring", "hickory-resolver/h3-ring"]
 
 [dependencies]
+hex = "0.4"
 bifrost-core = { path = "../bifrost-core" }
 bifrost-admin = { path = "../bifrost-admin" }
 bifrost-storage = { path = "../bifrost-storage" }
@@ -29,22 +30,22 @@ bytes = "1"
 tracing.workspace = true
 futures-util = { version = "0.3", features = ["io"] }
 pin-project-lite = "0.2"
-sha1 = "0.10"
-sha2 = "0.10"
+sha1 = "0.11"
+sha2 = "0.11"
 x509-parser = "0.18"
 netstat2 = "0.11"
-tokio-tungstenite = "0.26"
+tokio-tungstenite = "0.30"
 subtle = "2.6"
 shadowsocks = { version = "1.25", default-features = false, features = ["aead-cipher", "aead-cipher-extra", "aead-cipher-2022", "security-replay-attack-detect"] }
-base64 = "0.22"
+base64 = "0.23"
 h2 = "0.4"
 flate2 = "1"
-brotli = "7"
-zstd = "0.13"
+brotli = "9"
+zstd = "0.14"
 thiserror = "2"
 tempfile.workspace = true
-rand = "0.8"
-blake2 = "0.10"
+rand.workspace = true
+blake2 = "0.11"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 url = "2"
@@ -60,26 +61,27 @@ hickory-resolver = { version = "0.26.3", features = ["tls-ring", "https-ring", "
 lazy_static = "1"
 memchr = "2"
 ipnet.workspace = true
-socket2 = "0.5"
+socket2 = "0.6"
 
 quinn-proto = { version = "0.11", default-features = false }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
-h3 = "0.0.8"
-h3-quinn = "0.0.10"
+h3 = "0.0.9"
+h3-quinn = "0.0.12"
 boringtun = { version = "0.7.1", default-features = false }
 netstack-smoltcp = "0.2.5"
-parking_lot = "0.12"
-etherparse = "0.16"
+parking_lot = "0.13"
+etherparse = "0.21"
 ureq.workspace = true
+zeroize = "1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nix = { version = "0.30", default-features = false, features = ["socket"] }
+nix = { version = "0.32", default-features = false, features = ["socket"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { version = "0.58", features = [
+windows = { version = "0.101", features = [
   "Win32_System_Threading",
   "Win32_Foundation",
 ] }
@@ -89,4 +91,4 @@ rcgen.workspace = true
 bifrost-admin = { path = "../bifrost-admin", features = ["test-support"] }
 tokio = { version = "1", features = ["test-util"] }
 wiremock = "0.6"
-mockall = "0.13"
+mockall = "0.15"

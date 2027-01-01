@@ -398,7 +398,6 @@ impl MockH2TlsServer {
         use hyper::service::service_fn;
         use hyper::{Request, Response, StatusCode};
         use hyper_util::rt::{TokioExecutor, TokioIo};
-        use tokio_rustls::rustls;
         use tokio_rustls::rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
         use tokio_rustls::TlsAcceptor;
 
@@ -416,7 +415,7 @@ impl MockH2TlsServer {
         let certs = vec![cert.der().clone()];
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der));
 
-        let mut server_config = rustls::ServerConfig::builder()
+        let mut server_config = bifrost_tls::server_config_builder()
             .with_no_client_auth()
             .with_single_cert(certs, key)
             .unwrap();

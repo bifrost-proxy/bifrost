@@ -597,12 +597,14 @@ pub(super) fn build_client_config(spec: &QuicUpstreamSpec) -> Result<quinn::Clie
 
     let mut tls = if let Some(ech) = &spec.ech {
         rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_ech(ech.mode())
         .map_err(|e| BifrostError::Tls(e.to_string()))?
     } else {
-        rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+        rustls::ClientConfig::builder_with_provider(bifrost_tls::crypto_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("TLS 1.3 supported")
     }
     .with_root_certificates(roots)
     .with_no_client_auth();
@@ -1422,7 +1424,7 @@ mod tests {
     async fn port_hopping_fails_over_from_blackholed_port_to_healthy_port_under_two_seconds() {
         crate::ensure_crypto_provider();
         let leaf = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let mut tls = rustls::ServerConfig::builder()
+        let mut tls = bifrost_tls::server_config_builder()
             .with_no_client_auth()
             .with_single_cert(
                 vec![leaf.cert.der().clone()],
@@ -1514,7 +1516,7 @@ mod tests {
     async fn hy2_fast_open_lazy_response_handles_padding_varint_and_rejection() {
         crate::ensure_crypto_provider();
         let leaf = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let mut tls = rustls::ServerConfig::builder()
+        let mut tls = bifrost_tls::server_config_builder()
             .with_no_client_auth()
             .with_single_cert(
                 vec![leaf.cert.der().clone()],
@@ -1632,7 +1634,7 @@ mod tests {
     async fn hy2_fast_open_parser_rejects_malformed_truncated_and_oversized_responses() {
         crate::ensure_crypto_provider();
         let leaf = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let mut tls = rustls::ServerConfig::builder()
+        let mut tls = bifrost_tls::server_config_builder()
             .with_no_client_auth()
             .with_single_cert(
                 vec![leaf.cert.der().clone()],
@@ -1757,7 +1759,7 @@ mod tests {
     async fn background_dial_supports_make_before_break_replacement_and_error_handling() {
         crate::ensure_crypto_provider();
         let leaf = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let mut tls = rustls::ServerConfig::builder()
+        let mut tls = bifrost_tls::server_config_builder()
             .with_no_client_auth()
             .with_single_cert(
                 vec![leaf.cert.der().clone()],

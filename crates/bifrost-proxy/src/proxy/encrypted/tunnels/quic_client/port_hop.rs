@@ -5,7 +5,6 @@
 //! exponential quarantine when a port exhibits a UDP blackhole or sustained severe
 //! packet loss, allowing `< 2 s` failover to healthy ports.
 
-use rand::Rng;
 use std::{
     collections::HashMap,
     time::{Duration, Instant},
@@ -77,7 +76,7 @@ impl PortHopState {
     pub(super) fn new(base_port: u16, port_hopping: Option<&str>) -> Self {
         let plan = PortPlan::from_spec(base_port, port_hopping);
         let cursor = if plan.len() > 1 {
-            rand::thread_rng().gen_range(0..plan.len())
+            rand::random_range(0..plan.len())
         } else {
             0
         };

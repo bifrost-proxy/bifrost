@@ -1,5 +1,5 @@
 use chrono::Utc;
-use rand::Rng;
+use rand::RngExt;
 use regex::{Captures, Regex};
 use std::collections::HashMap;
 
@@ -226,7 +226,7 @@ impl TemplateEngine {
 
         match lname.as_str() {
             "now" => Utc::now().timestamp_millis().to_string(),
-            "random" => rand::thread_rng().gen::<f64>().to_string(),
+            "random" => rand::rng().random::<f64>().to_string(),
             "randomuuid" => uuid::Uuid::new_v4().to_string(),
             "id" | "reqid" => ctx.req_id.clone(),
             "version" => VERSION.to_string(),
@@ -284,11 +284,11 @@ impl TemplateEngine {
                 (second, first)
             };
             let range = max - min + 1;
-            let result = min + (rand::thread_rng().gen::<i64>().abs() % range);
+            let result = min + (rand::rng().random::<i64>().abs() % range);
             result.to_string()
         } else {
             let max = first;
-            (rand::thread_rng().gen::<i64>().abs() % (max + 1)).to_string()
+            (rand::rng().random::<i64>().abs() % (max + 1)).to_string()
         }
     }
 

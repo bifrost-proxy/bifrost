@@ -549,7 +549,7 @@ mod tests {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert.cert.der().clone()).unwrap();
         let client = tokio_rustls::TlsConnector::from(Arc::new(
-            rustls::ClientConfig::builder()
+            bifrost_tls::client_config_builder()
                 .with_root_certificates(roots)
                 .with_no_client_auth(),
         ));

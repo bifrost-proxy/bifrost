@@ -253,11 +253,8 @@ fn owner_only_review_local_storage_tools_and_result_events() {
     let latest = lab.ok(json!({"op":"run","instance":"a","action":"latest","input":{}}));
     assert_eq!(latest["output"]["last"]["payload"]["job"], *id);
     assert_eq!(
-        latest["output"]["last"]["payload"]["result"]["sha256"]
-            .as_str()
-            .unwrap()
-            .len(),
-        64
+        latest["output"]["last"]["payload"]["result"]["sha256"],
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
     lab.ok(subscribe("studio.reminder"));
     let due = now() + 120;

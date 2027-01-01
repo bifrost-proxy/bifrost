@@ -232,12 +232,12 @@ impl Client {
         }
         let cfg = if let Some(ech) = &self.ech {
             rustls::ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
+                rustls::crypto::aws_lc_rs::default_provider(),
             ))
             .with_ech(ech.mode())
             .map_err(io::Error::other)?
         } else {
-            rustls::ClientConfig::builder()
+            bifrost_tls::client_config_builder()
         }
         .with_root_certificates(roots)
         .with_no_client_auth();

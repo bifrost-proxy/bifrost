@@ -14,5 +14,5 @@ serde_json.workspace = true
 parking_lot.workspace = true
 tracing.workspace = true
 futures = "0.3"
-sysinfo = { version = "0.31", default-features = false, features = ["system"] }
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 tokio.workspace = true

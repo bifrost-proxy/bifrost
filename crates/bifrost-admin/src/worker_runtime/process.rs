@@ -60,8 +60,8 @@ const WORKER_ENV_ALLOWLIST: &[&str] = &[
     "BIFROST_AGENT_HOME_DIR",
 ];
 
-static WORKER_PROCESS_SYSTEM: Lazy<parking_lot::Mutex<System>> =
-    Lazy::new(|| parking_lot::Mutex::new(System::new()));
+static WORKER_PROCESS_SYSTEM: Lazy<parking_lot::Mutex<Option<System>>> =
+    Lazy::new(|| parking_lot::Mutex::new(System::new().ok()));
 
 #[derive(Debug, Clone)]
 pub struct WorkerSpawnSpec {
@@ -1068,8 +1068,9 @@ struct WorkerProcessMetrics {
 
 fn process_metrics(pid: u32) -> Option<WorkerProcessMetrics> {
     let pid_value = Pid::from_u32(pid);
-    let mut system = WORKER_PROCESS_SYSTEM.lock();
-    system.refresh_processes(ProcessesToUpdate::Some(&[pid_value]));
+    let mut guard = WORKER_PROCESS_SYSTEM.lock();
+    let system = guard.as_mut()?;
+    system.refresh_processes(ProcessesToUpdate::Some(&[pid_value]), true);
     let process = system.process(pid_value)?;
     Some(WorkerProcessMetrics {
         rss_bytes: process.memory(),

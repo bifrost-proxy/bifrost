@@ -125,12 +125,12 @@ fn resolve_live_parent_pid_with(
 
 pub(crate) fn collect_current_ancestry_snapshot() -> Option<(u32, HashMap<u32, ProcessNode>)> {
     let self_pid = sysinfo::get_current_pid().ok()?;
-    let mut system = System::new();
-    let refresh_kind = ProcessRefreshKind::new()
+    let mut system = System::new().ok()?;
+    let refresh_kind = ProcessRefreshKind::nothing()
         .with_exe(UpdateKind::Always)
         .with_cmd(UpdateKind::Always)
         .with_environ(UpdateKind::Always);
-    system.refresh_processes_specifics(ProcessesToUpdate::All, refresh_kind);
+    system.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh_kind);
 
     let mut nodes = HashMap::new();
     let mut visited = HashSet::new();
@@ -1110,8 +1110,12 @@ mod tests {
             Some(100)
         );
 
-        let mut system = System::new();
-        system.refresh_processes_specifics(ProcessesToUpdate::All, ProcessRefreshKind::new());
+        let mut system = System::new().unwrap();
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing(),
+        );
         let current_pid = std::process::id();
         assert!(lookup_process_start_time_ms(&system, current_pid).is_some());
     }

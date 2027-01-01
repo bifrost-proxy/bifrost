@@ -183,7 +183,9 @@ fn resolve_shell(shell: Option<CliProxyShellArg>) -> bifrost_core::Result<CliPro
 }
 
 fn detect_parent_process_shell() -> bifrost_core::Result<Option<CliProxyShell>> {
-    let system = sysinfo::System::new_all();
+    let system = sysinfo::System::new_all().map_err(|e| {
+        bifrost_core::BifrostError::Config(format!("Cannot inspect parent process: {e}"))
+    })?;
     let mut pid = sysinfo::get_current_pid()
         .ok()
         .and_then(|pid| system.process(pid))

@@ -138,11 +138,21 @@ mod tests {
                 .await;
         });
         let resp = tokio::task::spawn_blocking(move || {
-            ureq::get(&format!("http://{addr}/_bifrost/api/config/vpn/tunnel")).call()
+            bifrost_core::direct_ureq_agent()
+                .get(&format!("http://{addr}/_bifrost/api/config/vpn/tunnel"))
+                .call()
         })
         .await
         .unwrap();
-        assert!(matches!(resp, Err(ureq::Error::Status(409, _))));
-        let _ = server.await;
+        assert!(matches!(
+            resp,
+            Err(bifrost_core::admin_http::Error::Status(409, _))
+        ));
+        // ureq 3 retains the connection until the response body is released.
+        drop(resp);
+        tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await
+            .expect("tunnel test connection should close")
+            .expect("tunnel test server");
     }
 }

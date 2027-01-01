@@ -6,9 +6,9 @@ license-file.workspace = true
 description = "Mobile device trust helpers for Bifrost"
 
 [dependencies]
-base64 = "0.22"
+base64 = "0.23"
 serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
-sha2 = "0.10"
+sha2 = "0.11"
 thiserror.workspace = true
 uuid.workspace = true

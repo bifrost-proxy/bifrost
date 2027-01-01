@@ -812,14 +812,21 @@ mod tests {
 
         let (listener, _) = bind_listener().await;
         let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut reader = BufReader::new(&mut stream);
-            let _ = super::super::read_limited_async_line(&mut reader, BROKER_MAX_FRAME_BYTES)
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read_half, mut write_half) = stream.into_split();
+            let mut reader = BufReader::new(read_half);
+            let start = super::super::read_limited_async_line(&mut reader, BROKER_MAX_FRAME_BYTES)
                 .await
+                .unwrap()
                 .unwrap();
-            drop(reader);
-            write_response(
-                &mut stream,
+            assert!(matches!(
+                serde_json::from_str::<BrokerRequest>(&start).unwrap(),
+                BrokerRequest::Start { .. }
+            ));
+            // Reject immediately, but drain the racing StdinClose just as the broker does.
+            write_terminal_response(
+                &mut reader,
+                &mut write_half,
                 &BrokerResponse::Error {
                     error: "rejected".to_string(),
                 },

@@ -260,7 +260,9 @@ class SchedulingTests(unittest.TestCase):
         for job in ("clippy", "test", "coverage", "dependency-audit"):
             self.assertIn("classify", dependencies(job))
             self.assertIn("needs.classify.outputs.rust_changed == 'true'", JOBS[job])
-        self.assertIn('CARGO_UDEPS_JOBS: "2"', JOBS["dependency-audit"])
+        self.assertIn('CARGO_UDEPS_JOBS: "1"', JOBS["dependency-audit"])
+        self.assertIn('CARGO_PROFILE_DEV_DEBUG: "0"', JOBS["dependency-audit"])
+        self.assertIn("bash scripts/ci/rust-dependency-audit.sh", JOBS["dependency-audit"])
         self.assertIn("needs.classify.outputs.deps_changed == 'true'", JOBS["dependency-audit"])
         self.assertIn("taiki-e/install-action@nextest", JOBS["coverage"])
         self.assertIn("--skip-layer-reports", JOBS["coverage"])

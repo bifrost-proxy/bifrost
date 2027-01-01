@@ -1,4 +1,5 @@
 pub mod access_control;
+pub mod admin_http;
 pub mod bifrost_file;
 mod cli_proxy_env;
 pub mod dns_endpoint;

@@ -4,7 +4,7 @@ use quinn::{
     udp::{RecvMeta, Transmit},
     AsyncUdpSocket, UdpPoller,
 };
-use rand::{Rng, RngCore};
+use rand::{Rng, RngExt};
 use std::{
     fmt, io,
     net::SocketAddr,
@@ -104,7 +104,7 @@ impl HysteriaOptions {
             remote,
             inner,
             start: Instant::now(),
-            offset: rand::thread_rng().gen_range(0..self.ports.len().max(1)),
+            offset: rand::rng().random_range(0..self.ports.len().max(1)),
             scratch: Mutex::new(vec![0; 65536]),
         })
     }
@@ -158,7 +158,7 @@ impl AsyncUdpSocket for Socket {
         let mut packet;
         let contents = if let Some(key) = &self.options.key {
             packet = vec![0; 8 + t.contents.len()];
-            rand::thread_rng().fill_bytes(&mut packet[..8]);
+            rand::rng().fill_bytes(&mut packet[..8]);
             packet[8..].copy_from_slice(t.contents);
             mask(key, &mut packet);
             &packet[..]

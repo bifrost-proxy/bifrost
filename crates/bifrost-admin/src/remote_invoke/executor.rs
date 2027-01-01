@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use bifrost_command::{
     CanonicalQueryCommand, SearchArgs, TrafficGetArgs, TrafficListArgs, TrafficListDirection,
 };
-use bifrost_core::{direct_reqwest_client_builder, BifrostError, Result};
+use bifrost_core::{BifrostError, Result};
 use bifrost_storage::{RemoteShellSet, RemoteShellStore};
 use futures_util::StreamExt;
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
@@ -333,8 +333,7 @@ where
 impl RemoteInvokeExecutor {
     pub fn new(admin_host: &str, admin_port: u16) -> Self {
         // This executor only constructs plain HTTP Admin URLs.
-        let http = direct_reqwest_client_builder()
-            .tls_built_in_native_certs(false)
+        let http = bifrost_core::http_client::webpki_client_builder()
             .connect_timeout(std::time::Duration::from_secs(5))
             .timeout(std::time::Duration::from_secs(REQUEST_TIMEOUT_SECS))
             .build()

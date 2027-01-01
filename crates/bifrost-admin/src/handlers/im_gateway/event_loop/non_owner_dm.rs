@@ -283,7 +283,7 @@ async fn handle_create_group_dm(
                 "{}:non_owner_dm:{}",
                 ctx.provider.id, source_message_id
             ));
-            let uuid = format!("bifrost-dm-{}", &format!("{digest:x}")[..32]);
+            let uuid = format!("bifrost-dm-{}", &hex::encode(digest)[..32]);
             let mut create_req = FeishuCreateChatRequest::private_group(
                 planned_name,
                 owner_open_id,

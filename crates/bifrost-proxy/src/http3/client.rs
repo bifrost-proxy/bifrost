@@ -91,12 +91,12 @@ impl Http3Client {
         ensure_crypto_provider();
 
         let mut crypto = if unsafe_ssl {
-            tokio_rustls::rustls::ClientConfig::builder()
+            bifrost_tls::client_config_builder()
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(NoVerifier))
                 .with_no_client_auth()
         } else {
-            tokio_rustls::rustls::ClientConfig::builder()
+            bifrost_tls::client_config_builder()
                 .with_root_certificates(crate::upstream_roots::upstream_roots())
                 .with_no_client_auth()
         };
@@ -454,7 +454,7 @@ mod tests {
         let addr = server.local_addr().unwrap();
 
         // Trust only the ephemeral local CA for this client. No global trust changes.
-        let mut client_tls = tokio_rustls::rustls::ClientConfig::builder()
+        let mut client_tls = bifrost_tls::client_config_builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
         client_tls.alpn_protocols = vec![b"h3".to_vec()];

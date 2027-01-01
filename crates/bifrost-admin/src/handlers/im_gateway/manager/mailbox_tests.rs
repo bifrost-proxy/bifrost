@@ -839,6 +839,9 @@ async fn mailbox_notify_debounces_coalesces_sets_hop_env_and_honors_no_action() 
     use crate::im_gateway::owner_auth::{classify_action, ActionClassificationInput, RiskTier};
 
     let dir = tempfile::tempdir().unwrap();
+    // Mailbox visibility consults session epochs in the process-wide agent home.
+    // Keep previous test runs and real sessions out of this provider's workspace.
+    let _data_dir = crate::test_env::BifrostDataDirGuard::set(dir.path());
     let ws = dir.path().join("ws-cb");
     std::fs::create_dir_all(&ws).unwrap();
     let env_capture_path = dir.path().join("captured_env.json");

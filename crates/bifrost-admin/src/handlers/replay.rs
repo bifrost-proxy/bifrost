@@ -382,7 +382,7 @@ async fn execute_replay_unified(
     let unsafe_ssl = state.runtime_config.read().await.unsafe_ssl;
     let mut client_builder = bifrost_core::outbound_reqwest_client_builder();
     if unsafe_ssl {
-        client_builder = client_builder.danger_accept_invalid_certs(true);
+        client_builder = client_builder.tls_danger_accept_invalid_certs(true);
     }
     let client = client_builder.build().unwrap_or_default();
 
@@ -2074,10 +2074,10 @@ fn validate_upstream_handshake(resp: &HttpResponse, ws_key: &str) -> Result<(), 
 
 fn get_ws_tls_client_config(unsafe_ssl: bool) -> rustls::ClientConfig {
     bifrost_tls::init_crypto_provider();
-    use rustls::{ClientConfig, RootCertStore};
+    use rustls::RootCertStore;
 
     if unsafe_ssl {
-        ClientConfig::builder()
+        bifrost_tls::client_config_builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoCertificateVerification {}))
             .with_no_client_auth()
@@ -2087,7 +2087,7 @@ fn get_ws_tls_client_config(unsafe_ssl: bool) -> rustls::ClientConfig {
             let _ = root_store.add(rustls::pki_types::CertificateDer::from(cert_der.clone()));
         }
 
-        ClientConfig::builder()
+        bifrost_tls::client_config_builder()
             .with_root_certificates(root_store)
             .with_no_client_auth()
     }

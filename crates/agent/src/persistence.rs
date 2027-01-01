@@ -1481,7 +1481,7 @@ pub fn canonical_conversation_path(data_dir: &Path, session_key: &str) -> PathBu
     data_dir
         .join("sessions")
         .join("by-key")
-        .join(format!("session-{digest:x}.jsonl"))
+        .join(format!("session-{}.jsonl", hex::encode(digest)))
 }
 
 fn validate_conversation_file_session_key(path: &Path) -> Result<String, String> {

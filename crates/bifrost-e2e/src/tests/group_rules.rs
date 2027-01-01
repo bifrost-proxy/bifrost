@@ -1933,7 +1933,7 @@ async fn wait_for_rule_state(
 
 fn build_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
-        .danger_accept_invalid_certs(true)
+        .tls_danger_accept_invalid_certs(true)
         .no_proxy()
         .build()
         .map_err(|e| format!("Failed to create client: {}", e))

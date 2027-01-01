@@ -936,3 +936,18 @@ async fn start_upgrade_bypasses_fresh_up_to_date_version_cache_while_check_versi
     let progress = bifrost_core::upgrade_progress::read_progress(dir.path());
     assert_eq!(progress.target_version.as_deref(), Some("999.0.1"));
 }
+
+#[tokio::test]
+async fn memory_diagnostics_refreshes_the_current_process() {
+    use http_body_util::BodyExt;
+    let state = Arc::new(crate::state::AdminState::new(0));
+    let response = super::get_memory_diagnostics(state).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let info: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let process = &info["process"];
+    assert_eq!(process["pid"], std::process::id());
+    assert!(process["cpu_usage_percent"].as_f64().unwrap().is_finite());
+    assert!(process["rss_kib"].as_u64().unwrap() > 0);
+    assert!(process["system_total_kib"].as_u64().unwrap() >= process["rss_kib"].as_u64().unwrap());
+}

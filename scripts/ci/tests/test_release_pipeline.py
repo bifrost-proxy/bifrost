@@ -203,8 +203,8 @@ class Assets(unittest.TestCase):
         self.assertIn('strip = "symbols"', desktop_toml)
         self.assertIn('lto = "off"', desktop_toml)
         self.assertIn("[profile.release.package.bifrost-desktop]", desktop_toml)
-        self.assertIn('reqwest = { version = "0.12", default-features = false', desktop_toml)
-        self.assertIn('"rustls-tls"', desktop_toml)
+        self.assertIn('reqwest = { version = "0.13", default-features = false', desktop_toml)
+        self.assertIn('"rustls"', desktop_toml)
 
         # 2) Windows desktop bundle builds MSI only (skipping unused NSIS makensis).
         self.assertIn(

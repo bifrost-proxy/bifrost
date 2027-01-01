@@ -72,7 +72,7 @@ mod tests {
         crate::ensure_crypto_provider();
         let leaf = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let pin: [u8; 32] = Sha256::digest(leaf.signing_key.subject_public_key_info()).into();
-        let mut config = rustls::ServerConfig::builder()
+        let mut config = bifrost_tls::server_config_builder()
             .with_no_client_auth()
             .with_single_cert(
                 vec![leaf.cert.der().clone()],

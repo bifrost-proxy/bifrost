@@ -3077,8 +3077,8 @@ pub fn run_daemon(
     }
 
     let automatic_recovery = automatic_proxy_recovery_launch();
-    use nix::unistd::{chdir, dup2, fork, setsid, ForkResult};
-    use std::os::unix::io::AsRawFd;
+    use nix::unistd::{chdir, dup2_stderr, dup2_stdout, fork, setsid, ForkResult};
+
     use std::os::unix::net::UnixStream;
 
     use crate::process::get_pid_file;
@@ -3190,8 +3190,8 @@ pub fn run_daemon(
                     ))
                 })?;
 
-            let _ = dup2(log_file.as_raw_fd(), 1);
-            let _ = dup2(err_file.as_raw_fd(), 2);
+            let _ = dup2_stdout(&log_file);
+            let _ = dup2_stderr(&err_file);
 
             if let Err(e) =
                 bifrost_core::reinit_logging_for_daemon(&log_dir, log_retention_days, log_level)
@@ -3214,7 +3214,7 @@ pub fn run_daemon(
                     .append(true)
                     .open(err_log_dir.join("bifrost.err"))
                 {
-                    let _ = dup2(err_file.as_raw_fd(), 2);
+                    let _ = dup2_stderr(&err_file);
                 }
             });
 

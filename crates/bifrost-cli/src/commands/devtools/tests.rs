@@ -1083,6 +1083,11 @@ fn client_api_error_classification_and_url_helpers() {
     let server = rt.block_on(async {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
+            .and(path("/_bifrost/api/e404"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(json!({"error": "unknown tab"})))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
             .and(path("/_bifrost/api/e504"))
             .respond_with(
                 ResponseTemplate::new(504).set_body_json(json!({"error": "gateway timed out"})),
@@ -1134,6 +1139,10 @@ fn client_api_error_classification_and_url_helpers() {
 
     let mut client = DevtoolsApiClient::with_base_url(server.uri(), Duration::from_secs(2));
     client.bearer_token_override = Some("secret".to_string());
+
+    let e404 = client.get_json("/e404").unwrap_err();
+    assert_eq!(e404.payload.code, "NOT_FOUND");
+    assert_eq!(e404.payload.message, "unknown tab");
 
     let e504 = client.get_json("/e504").unwrap_err();
     assert_eq!(e504.exit_code, EXIT_TIMEOUT);

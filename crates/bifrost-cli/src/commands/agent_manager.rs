@@ -33,14 +33,17 @@ pub(crate) fn manager_url(host: &str, port: u16, path: &str) -> String {
 }
 
 fn parse_ureq_response(
-    result: std::result::Result<ureq::Response, ureq::Error>,
+    result: std::result::Result<
+        bifrost_core::admin_http::Response,
+        bifrost_core::admin_http::Error,
+    >,
     context: &str,
 ) -> Result<Value> {
     match result {
         Ok(resp) => resp
             .into_json()
             .map_err(|e| BifrostError::Parse(format!("{context}: parse response JSON: {e}"))),
-        Err(ureq::Error::Status(code, resp)) => {
+        Err(bifrost_core::admin_http::Error::Status(code, resp)) => {
             let body = resp.into_string().unwrap_or_default();
             let detail = serde_json::from_str::<Value>(&body)
                 .ok()
@@ -59,7 +62,11 @@ fn parse_ureq_response(
     }
 }
 
-fn manager_request(agent: &ureq::Agent, method: &str, url: &str) -> ureq::Request {
+fn manager_request(
+    agent: &bifrost_core::admin_http::Agent,
+    method: &str,
+    url: &str,
+) -> bifrost_core::admin_http::Request {
     const HEADER: &str = "x-bifrost-mailbox-capability";
     let Some((authority, path)) = url
         .strip_prefix("http://")

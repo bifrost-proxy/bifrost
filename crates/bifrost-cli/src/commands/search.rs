@@ -20,14 +20,14 @@ use ratatui::{
 };
 use serde::Deserialize;
 
-fn direct_agent(timeout: Duration) -> ureq::Agent {
+fn direct_agent(timeout: Duration) -> bifrost_core::admin_http::Agent {
     bifrost_core::direct_ureq_agent_builder()
         .redirects(0)
         .timeout(timeout)
         .build()
 }
 
-fn network_request_error(url: &str, e: &ureq::Error) -> String {
+fn network_request_error(url: &str, e: &bifrost_core::admin_http::Error) -> String {
     let detail = e.to_string();
     let lower = detail.to_lowercase();
     if lower.contains("connection refused") || lower.contains("connect error") {

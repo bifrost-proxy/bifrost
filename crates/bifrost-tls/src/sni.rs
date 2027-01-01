@@ -60,7 +60,7 @@ impl SniResolver {
         let cert_key = self.resolve(server_name)?;
 
         crate::init_crypto_provider();
-        let mut config = ServerConfig::builder()
+        let mut config = crate::server_config_builder()
             .with_no_client_auth()
             .with_cert_resolver(Arc::new(SingleCertResolver {
                 cert_key: cert_key.clone(),
@@ -117,7 +117,7 @@ impl ResolvesServerCert for SingleCertResolver {
 
 pub fn build_sni_server_config(resolver: Arc<SniResolver>) -> Arc<ServerConfig> {
     crate::init_crypto_provider();
-    let config = ServerConfig::builder()
+    let config = crate::server_config_builder()
         .with_no_client_auth()
         .with_cert_resolver(resolver);
 
@@ -130,7 +130,7 @@ mod tests {
     use crate::ca::generate_root_ca;
 
     fn setup_crypto_provider() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::init_crypto_provider();
     }
 
     fn create_test_resolver() -> SniResolver {

@@ -28,7 +28,7 @@ struct PinnedVerifier {
 impl super::TlsConfig {
     pub fn build_pinned_client_config(pin: ProxyPin) -> Arc<ClientConfig> {
         crate::init_crypto_provider();
-        let builder = ClientConfig::builder();
+        let builder = crate::client_config_builder();
         let algorithms = builder.crypto_provider().signature_verification_algorithms;
         Arc::new(
             builder
@@ -111,7 +111,7 @@ mod tests {
         let cert = key.cert.der();
         let verifier = PinnedVerifier {
             pin: ProxyPin::Leaf(Sha256::digest(cert.as_ref()).into()),
-            algorithms: rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            algorithms: crate::crypto_provider().signature_verification_algorithms,
         };
         let verify = |host: &'static str, epoch| {
             verifier.verify_server_cert(

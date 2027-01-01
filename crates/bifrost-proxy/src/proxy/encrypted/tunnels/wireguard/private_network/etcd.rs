@@ -67,29 +67,58 @@ impl TlsEtcdTransport {
         {
             return Err(FenceError::InvalidMetadata);
         }
+        // ureq owns the DER for its connector. Validate the configuration
+        // eagerly as before, before any request can enter the transport.
+        let convert = |chain: &[CertificateDer<'_>]| {
+            chain
+                .iter()
+                .map(|c| ureq::tls::Certificate::from_der(c.as_ref()).to_owned())
+                .collect::<Vec<_>>()
+        };
+        let root_certs = ureq::tls::RootCerts::new_with_certs(&convert(&ca));
+        let kind = match &key {
+            PrivateKeyDer::Pkcs1(_) => "RSA PRIVATE KEY",
+            PrivateKeyDer::Pkcs8(_) => "PRIVATE KEY",
+            PrivateKeyDer::Sec1(_) => "EC PRIVATE KEY",
+            _ => return Err(FenceError::InvalidMetadata),
+        };
+        // ureq exposes the PEM parser but not its DER key-kind enum.
+        let mut pem = zeroize::Zeroizing::new(String::with_capacity(
+            key.secret_der().len().div_ceil(3) * 4 + 80,
+        ));
+        pem.push_str(&format!("-----BEGIN {kind}-----\n"));
+        STANDARD.encode_string(key.secret_der(), &mut pem);
+        pem.push_str(&format!("\n-----END {kind}-----\n"));
+        let private_key = ureq::tls::PrivateKey::from_pem(pem.as_bytes())
+            .map_err(|_| FenceError::InvalidMetadata)?;
+        let client = ureq::tls::ClientCert::new_with_certs(&convert(&cert), private_key);
         let mut roots = RootCertStore::empty();
         for item in ca {
             roots.add(item).map_err(|_| FenceError::InvalidMetadata)?;
         }
-        let tls =
-            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()
-                .map_err(|_| FenceError::InvalidMetadata)?
-                .with_root_certificates(roots)
-                .with_client_auth_cert(cert, key)
-                .map_err(|_| FenceError::InvalidMetadata)?;
-        let agent = ureq::AgentBuilder::new()
-            .tls_config(Arc::new(tls))
-            .redirects(0)
-            .try_proxy_from_env(false)
+        ClientConfig::builder_with_provider(bifrost_tls::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|_| FenceError::InvalidMetadata)?
+            .with_root_certificates(roots)
+            .with_client_auth_cert(cert, key)
+            .map_err(|_| FenceError::InvalidMetadata)?;
+        let tls = ureq::tls::TlsConfig::builder()
+            .root_certs(root_certs)
+            .client_cert(Some(client))
+            .build();
+        let agent = ureq::Agent::config_builder()
+            .tls_config(tls)
+            .max_redirects(0)
+            .proxy(None)
             // No pooled connections (POSTs are never safe for transport
             // retries after an unknown result; avoid stale-pool retries).
             .max_idle_connections(0)
-            .timeout_connect(deadline)
-            .timeout_read(deadline)
-            .timeout_write(deadline)
-            .timeout(deadline)
-            .build();
+            .timeout_connect(Some(deadline))
+            .timeout_per_read(Some(deadline))
+            .timeout_per_write(Some(deadline))
+            .timeout_global(Some(deadline))
+            .build()
+            .into();
         Ok(Self {
             origin: url.as_str().trim_end_matches('/').to_string(),
             agent,
@@ -122,9 +151,8 @@ impl EtcdTransport for TlsEtcdTransport {
         };
         let response = self
             .agent
-            .post(&format!("{}{}", self.origin, path))
-            .set("Authorization", &token)
-            .set("Content-Type", "application/json")
+            .post(format!("{}{}", self.origin, path))
+            .header("Authorization", &token)
             .send_json(body)
             .map_err(|_| FenceError::Unavailable)?;
         // Never follow redirects or accept an unexpected API response.
@@ -133,6 +161,7 @@ impl EtcdTransport for TlsEtcdTransport {
         }
         let mut bytes = Vec::new();
         response
+            .into_body()
             .into_reader()
             .take(MAX_RESPONSE_BYTES as u64 + 1)
             .read_to_end(&mut bytes)

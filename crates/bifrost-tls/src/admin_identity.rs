@@ -105,7 +105,7 @@ pub fn admin_server_config(name: &str, chain: &[u8], key: &[u8]) -> Result<Serve
     }
     let key = PrivateKeyDer::from_pem_slice(key).map_err(|_| invalid("invalid private key"))?;
     crate::init_crypto_provider();
-    let mut config = ServerConfig::builder()
+    let mut config = crate::server_config_builder()
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(|_| invalid("invalid or mismatched server key"))?;

@@ -170,7 +170,7 @@ pub(crate) async fn associate(
             message=flow.rx.recv()=>{
                 let Some(data)=message else{return Ok(())};
                 let len=data.len();
-                timeout(Duration::from_secs(10),framed.send(data.into())).await??;
+                timeout(Duration::from_secs(10),framed.send(bytes::Bytes::from(data))).await??;
                 flow.sent(len);
             }
             _=tokio::time::sleep(Duration::from_secs(60))=>return Ok(()),

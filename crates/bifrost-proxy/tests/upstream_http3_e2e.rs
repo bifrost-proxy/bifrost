@@ -873,7 +873,7 @@ async fn streaming_egress(intercepted: bool, sample_bytes: usize, check: Respons
                 assert!(response.starts_with("HTTP/1.1 200"), "{response}");
                 let mut roots = tokio_rustls::rustls::RootCertStore::empty();
                 roots.add(ca.certificate_der().unwrap()).unwrap();
-                let config = tokio_rustls::rustls::ClientConfig::builder()
+                let config = bifrost_tls::client_config_builder()
                     .with_root_certificates(roots)
                     .with_no_client_auth();
                 let tls = tokio_rustls::TlsConnector::from(Arc::new(config))

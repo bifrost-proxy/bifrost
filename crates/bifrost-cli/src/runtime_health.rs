@@ -124,7 +124,7 @@ pub fn spawn_scheduler_heartbeat_task(
 
 fn run_health_lane(listener: TcpListener, shared: Arc<RuntimeHealthShared>, data_dir: PathBuf) {
     let pid = Pid::from_u32(std::process::id());
-    let mut system = System::new();
+    let mut system = System::new().ok();
     let mut controller = ResourcePressureController::default();
     let mut snapshot = RuntimeHealthSnapshot {
         pid: std::process::id(),
@@ -135,13 +135,15 @@ fn run_health_lane(listener: TcpListener, shared: Arc<RuntimeHealthShared>, data
 
     while !shared.stop.load(Ordering::Acquire) {
         if last_sample.elapsed() >= RESOURCE_SAMPLE_INTERVAL {
-            system.refresh_processes(ProcessesToUpdate::Some(&[pid]));
+            if let Some(system) = &mut system {
+                system.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
+            }
             snapshot.scheduler_heartbeat_age_ms =
                 epoch_ms().saturating_sub(shared.scheduler_heartbeat_at_ms.load(Ordering::Acquire));
             snapshot.active_connections = shared.active_connections.load(Ordering::Acquire);
             snapshot.queue_depth = shared.queue_depth.load(Ordering::Acquire);
             snapshot.queue_capacity = shared.queue_capacity.load(Ordering::Acquire);
-            if let Some(process) = system.process(pid) {
+            if let Some(process) = system.as_ref().and_then(|s| s.process(pid)) {
                 snapshot.rss_bytes = process.memory();
                 snapshot.cpu_percent = process.cpu_usage();
             }

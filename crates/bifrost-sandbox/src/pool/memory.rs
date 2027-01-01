@@ -179,10 +179,12 @@ impl Budget {
             ));
         }
         if !ledger.monitoring {
+            // Do not admit a worker unless its memory monitor can start.
+            let sys = System::new().map_err(io::Error::other)?;
             let budget = self.clone();
             std::thread::Builder::new()
                 .name("sandbox-memory".into())
-                .spawn(move || budget.monitor())?;
+                .spawn(move || budget.monitor(sys))?;
             ledger.monitoring = true;
         }
         ledger.next += 1;
@@ -201,7 +203,7 @@ impl Budget {
         })
     }
 
-    fn monitor(&self) {
+    fn monitor(&self, mut sys: System) {
         loop {
             let pids: Vec<_> = {
                 let mut ledger = self.ledger.lock();
@@ -212,12 +214,10 @@ impl Budget {
                 }
                 ledger.entries.values().filter_map(|e| e.pid).collect()
             };
-            let mut sys = System::new();
-            sys.refresh_memory_specifics(MemoryRefreshKind::new().with_ram());
+            sys.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
             let mut total = sys.total_memory();
-            // On macOS sysinfo 0.31 subtracts compressor pages from the
-            // free + inactive count, which can stay at zero long after a
-            // build. used_memory already counts compressed pages once.
+            // On macOS available_memory includes active pages. Keep the
+            // budget based on headroom after used (including compressed) RAM.
             #[cfg(target_os = "macos")]
             let mut free = total.saturating_sub(sys.used_memory());
             #[cfg(not(target_os = "macos"))]
@@ -234,7 +234,8 @@ impl Budget {
             if !pids.is_empty() {
                 sys.refresh_processes_specifics(
                     ProcessesToUpdate::Some(&pids),
-                    ProcessRefreshKind::new().with_memory(),
+                    true,
+                    ProcessRefreshKind::nothing().with_memory(),
                 );
             }
             let mut ledger = self.ledger.lock();

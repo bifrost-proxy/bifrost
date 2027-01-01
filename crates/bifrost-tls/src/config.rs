@@ -10,7 +10,7 @@ pub struct TlsConfig;
 impl TlsConfig {
     pub fn build_server_config(cert_key: &CertifiedKey) -> Result<Arc<ServerConfig>> {
         crate::init_crypto_provider();
-        let config = ServerConfig::builder()
+        let config = crate::server_config_builder()
             .with_no_client_auth()
             .with_cert_resolver(Arc::new(SingleCertResolver {
                 cert_key: cert_key.clone(),
@@ -31,11 +31,14 @@ impl TlsConfig {
         }
 
         crate::init_crypto_provider();
-        let client_verifier = WebPkiClientVerifier::builder(Arc::new(root_store))
-            .build()
-            .map_err(|e| BifrostError::Tls(format!("Failed to build client verifier: {e}")))?;
+        let client_verifier = WebPkiClientVerifier::builder_with_provider(
+            Arc::new(root_store),
+            crate::crypto_provider(),
+        )
+        .build()
+        .map_err(|e| BifrostError::Tls(format!("Failed to build client verifier: {e}")))?;
 
-        let config = ServerConfig::builder()
+        let config = crate::server_config_builder()
             .with_client_cert_verifier(client_verifier)
             .with_cert_resolver(Arc::new(SingleCertResolver {
                 cert_key: cert_key.clone(),
@@ -48,7 +51,7 @@ impl TlsConfig {
         let root_store = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
         crate::init_crypto_provider();
-        let config = ClientConfig::builder()
+        let config = crate::client_config_builder()
             .with_root_certificates(root_store)
             .with_no_client_auth();
 
@@ -68,7 +71,7 @@ impl TlsConfig {
         }
 
         crate::init_crypto_provider();
-        let config = ClientConfig::builder()
+        let config = crate::client_config_builder()
             .with_root_certificates(root_store)
             .with_no_client_auth();
 
@@ -77,7 +80,7 @@ impl TlsConfig {
 
     pub fn build_client_config_dangerous() -> Result<Arc<ClientConfig>> {
         crate::init_crypto_provider();
-        let config = ClientConfig::builder()
+        let config = crate::client_config_builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoVerifier))
             .with_no_client_auth();
@@ -153,7 +156,7 @@ mod tests {
     use crate::dynamic::DynamicCertGenerator;
 
     fn setup_crypto_provider() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::init_crypto_provider();
     }
 
     fn create_test_cert_key() -> CertifiedKey {

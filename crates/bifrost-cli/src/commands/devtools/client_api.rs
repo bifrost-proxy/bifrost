@@ -153,14 +153,19 @@ impl DevtoolsApiClient {
             .or_else(admin_client::active_token)
     }
 
-    fn build_agent(&self, read_timeout: Duration) -> ureq::Agent {
+    fn build_agent(&self, read_timeout: Duration) -> bifrost_core::admin_http::Agent {
         direct_ureq_agent_builder()
             .timeout_connect(Duration::from_secs(5))
             .timeout_read(read_timeout)
             .build()
     }
 
-    fn request(&self, agent: &ureq::Agent, method: &str, api_path: &str) -> ureq::Request {
+    fn request(
+        &self,
+        agent: &bifrost_core::admin_http::Agent,
+        method: &str,
+        api_path: &str,
+    ) -> bifrost_core::admin_http::Request {
         let url = self.url(api_path);
         if self.base_url_override.is_some() {
             let req = agent.request(method, &url);
@@ -228,11 +233,11 @@ impl DevtoolsApiClient {
                 let text = resp.into_string().unwrap_or_default();
                 serde_json::from_str(&text).map_err(|e| (500, format!("invalid json: {e}")))
             }
-            Err(ureq::Error::Status(status, resp)) => {
+            Err(bifrost_core::admin_http::Error::Status(status, resp)) => {
                 let text = resp.into_string().unwrap_or_default();
                 Err((status, extract_error_message(&text).unwrap_or(text)))
             }
-            Err(ureq::Error::Transport(err)) => Err((0, err.to_string())),
+            Err(bifrost_core::admin_http::Error::Transport(err)) => Err((0, err.to_string())),
         }
     }
 }
@@ -247,7 +252,7 @@ fn extract_error_message(body: &str) -> Option<String> {
 }
 
 fn parse_ureq_json(
-    resp: Result<ureq::Response, ureq::Error>,
+    resp: Result<bifrost_core::admin_http::Response, bifrost_core::admin_http::Error>,
     api_path: &str,
 ) -> DevtoolsResult<Value> {
     match resp {
@@ -259,26 +264,26 @@ fn parse_ureq_json(
                 DevtoolsCliError::new("PARSE_ERROR", format!("invalid JSON from {api_path}: {e}"))
             })
         }
-        Err(ureq::Error::Status(504, resp)) => {
+        Err(bifrost_core::admin_http::Error::Status(504, resp)) => {
             let body = resp.into_string().unwrap_or_default();
             let msg = extract_error_message(&body)
                 .unwrap_or_else(|| format!("request timed out ({api_path})"));
             Err(DevtoolsCliError::timeout(msg))
         }
-        Err(ureq::Error::Status(404, resp)) => {
+        Err(bifrost_core::admin_http::Error::Status(404, resp)) => {
             let body = resp.into_string().unwrap_or_default();
             let msg = extract_error_message(&body)
                 .unwrap_or_else(|| format!("resource not found ({api_path})"));
             Err(DevtoolsCliError::new("NOT_FOUND", msg))
         }
-        Err(ureq::Error::Status(401 | 403, resp)) => {
+        Err(bifrost_core::admin_http::Error::Status(401 | 403, resp)) => {
             let body = resp.into_string().unwrap_or_default();
             let msg = extract_error_message(&body)
                 .unwrap_or_else(|| format!("unauthorized ({api_path})"));
             Err(DevtoolsCliError::new("UNAUTHORIZED", msg)
                 .with_hint("Run `bifrost login` or check Admin API credentials"))
         }
-        Err(ureq::Error::Status(status, resp)) => {
+        Err(bifrost_core::admin_http::Error::Status(status, resp)) => {
             let body = resp.into_string().unwrap_or_default();
             let msg = extract_error_message(&body)
                 .unwrap_or_else(|| format!("HTTP {status} from {api_path}: {body}"));
@@ -294,7 +299,7 @@ fn parse_ureq_json(
             let retryable = code == "BRIDGE_DISCONNECTED" || status >= 500;
             Err(DevtoolsCliError::new(code, msg).retryable(retryable))
         }
-        Err(ureq::Error::Transport(err)) => {
+        Err(bifrost_core::admin_http::Error::Transport(err)) => {
             let detail = err.to_string();
             if detail.to_ascii_lowercase().contains("timed out") {
                 return Err(DevtoolsCliError::timeout(format!(
