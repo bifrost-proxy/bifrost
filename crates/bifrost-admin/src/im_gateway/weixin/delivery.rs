@@ -425,8 +425,12 @@ impl WeixinProvider {
         let plan = if matches!(
             intent,
             Intent::Final | Intent::WorkerResult | Intent::Proactive | Intent::Scheduled
-        ) {
-            table::Plan::prepare(&id, &text, tables).await
+        ) && !tables.is_empty()
+        {
+            let attempts = self.window(config, &target.receive_id, false, |state| {
+                Ok(table::Plan::available(state, Self::budget(), now_ms()))
+            })?;
+            table::Plan::prepare(&id, &text, tables, attempts).await
         } else {
             table::Plan::default()
         };
@@ -597,7 +601,13 @@ impl WeixinProvider {
                     Err(Failure::Oversize) => {
                         let chunks = Self::split_text_messages_for_retry(&job.parts[0].1);
                         if chunks.len() <= 1 || chunks_left > 0 {
-                            if job.intent != Intent::Proactive {
+                            // A table may already have confirmed pages. Keep its
+                            // rejected part and suffix even for explicit sends.
+                            let table_part = job.parts[0]
+                                .0
+                                .strip_prefix(&job.ids[0])
+                                .is_some_and(|suffix| suffix.starts_with("-table-"));
+                            if job.intent != Intent::Proactive || table_part {
                                 state.pending.push(job.clone());
                                 return Ok(Err(BifrostError::DeliveryDeferred(
                                     "message too long".into(),

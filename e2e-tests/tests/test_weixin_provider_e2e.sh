@@ -239,7 +239,7 @@ export https_proxy="$HTTPS_PROXY"
 export all_proxy="$ALL_PROXY"
 export no_proxy="$NO_PROXY"
 unset BIFROST_WEIXIN_PROGRESS
-BIFROST_WEIXIN_SEND_LIMIT=18 BIFROST_E2E_ALLOW_WEIXIN_LOOPBACK_BASE_URL=1 \
+BIFROST_WEIXIN_SEND_LIMIT=22 BIFROST_E2E_ALLOW_WEIXIN_LOOPBACK_BASE_URL=1 \
 BIFROST_DATA_DIR="$TEST_DIR" "$BIFROST_BIN" start \
   --host 127.0.0.1 \
   -p "$BIFROST_PORT" \
@@ -707,7 +707,7 @@ menu = "| 日期 | 早餐 | 午餐 |\n| :--- | :---: | ---: |\n| 周一 | **豆�
 card = {"header":{"title":{"content":"Choice"}}, "elements":[{"actions":[
     {"text":{"content":"Approve"},"value":{"token":"PRIVATE_ACTION"}}]}]}
 initial = caps()
-assert initial["policy"]["limit"] == 18
+assert initial["policy"]["limit"] == 22
 assert initial["attempts"] == 4 and initial["pending"] == 0, initial
 assert not initial["native_tools"] and initial["reserved_tool_finishes"] == 0, initial
 assert initial["active_tasks"] == 0, initial
@@ -735,9 +735,35 @@ assert start["run_id"] == end["run_id"] and "wt_cli" in start["run_id"]
 assert start["item_list"][0]["tool_call_start_item"]["tool_call_id"] == "t1"
 assert end["item_list"][0]["tool_call_result_item"]["status"] == "failed"
 assert send("--progress","success",*ids,success=False)["status"] == "failed"
-remaining = 16 - caps()["attempts"]
-assert remaining == 2
 wide = "Team | Mon | Tue | Wed | Thu | Fri\n--- | ---: | ---: | ---: | ---: | ---:\nWest | 10 | 12 | 14 | 16 | 18"
+# Padded export over 32 KiB. Check the actual uploaded images, independent
+# of the receiver's Markdown support or the presence of Chinese fonts.
+import base64
+import struct
+report = root / "paged.md"
+rows = "".join(f"\nR{i:02} | 10 | 12 | 14 | 16 | 18" + " " * 530 for i in range(61))
+report.write_text("Before\n" + wide + rows + "\nAfter")
+assert report.stat().st_size > 32768
+assert 20 - caps()["attempts"] == 6
+send("--text-file", str(report))
+batch = messages()[-4:]
+assert len({m["client_id"] for m in batch}) == 4
+parts = [m["item_list"][0] for m in batch]
+assert [item["type"] for item in parts] == [1, 2, 2, 1]
+assert [parts[i]["text_item"]["text"] for i in (0, 3)] == ["Before", "After"]
+records = [json.loads(line) for line in pathlib.Path(log).read_text().splitlines()]
+uploads = [r["body"] for r in records if r["path"].endswith("/getuploadurl")][-2:]
+blobs = [base64.b64decode(r["body_base64"]) for r in records if r.get("kind") == "cdn_upload"][-2:]
+heights = []
+for upload, blob in zip(uploads, blobs):
+    png = subprocess.check_output(["openssl", "enc", "-aes-128-ecb", "-d", "-K", upload["aeskey"], "-nosalt"], input=blob)
+    assert png.startswith(b"\x89PNG\r\n\x1a\n") and len(png) <= 10 * 1024**2
+    width, height = struct.unpack(">II", png[16:24])
+    assert width % 3 == height % 3 == 0 and width > 900 and width * height <= 16 * 1024**2
+    heights.append(height)
+# Two repeated headers, 62 complete body rows and two page footers.
+assert sum(heights) == 3 * (64 * 54 + 2 * 38), heights
+assert 20 - caps()["attempts"] == 2
 send("--text", wide)
 assert messages()[-1]["item_list"][0]["type"] == 2
 # Only one proactive attempt remains. Keep the full report as a single text item.
@@ -745,7 +771,7 @@ send("--text", "Budget\n" + wide)
 assert messages()[-1]["item_list"][0]["text_item"]["text"] == "Budget\n\n" + wide
 r = send("--text","pending one","--post","pending two",success=False)
 assert r["status"] == "deferred" and all(v["status"]=="deferred" for v in r["receipts"]),r
-assert len(messages())==16 and caps()["pending"]==2
+assert len(messages())==20 and caps()["pending"]==2
 PY
 
 echo "[weixin-provider] PASS"
