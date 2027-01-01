@@ -9,6 +9,7 @@ pub(super) const PAD: u32 = 10;
 // Fit roughly 26 full-size characters across a phone. Preserve at least
 // four per long column before starting another group with the same key.
 pub(super) const PREVIEW: u32 = 26 * EM;
+pub(super) const REPORT_INSET: u32 = 40;
 const MAX_PIXELS: u32 = 16 * 1024 * 1024;
 const MAX_GLYPHS: usize = 128 * 1024;
 
@@ -68,7 +69,12 @@ pub(super) fn wrap(letters: Vec<Letter>, width: u32) -> Vec<Line> {
 }
 
 impl Row {
-    fn new(row: &[String], columns: &[Column], remaining: &mut usize) -> Option<Self> {
+    fn new(
+        row: &[String],
+        columns: &[Column],
+        remaining: &mut usize,
+        padding: u32,
+    ) -> Option<Self> {
         let mut cells = Vec::new();
         let mut height = 0;
         for col in columns {
@@ -76,14 +82,14 @@ impl Row {
             *remaining = remaining.checked_sub(cell.chars().count())?;
             let letters = cell.chars().map(Letter::new).collect::<Option<Vec<_>>>()?;
             let lines = wrap(letters, col.width - 2 * PAD);
-            height = height.max(lines.len() as u32 * LINE + 16);
+            height = height.max(lines.len() as u32 * LINE + padding);
             cells.push(lines);
         }
         Some(Self { cells, height })
     }
 }
 
-fn groups(table: &Table, limit: usize) -> Option<Vec<Vec<Column>>> {
+fn groups(table: &Table, limit: usize, available: u32) -> Option<Vec<Vec<Column>>> {
     let mut widths = vec![EM; table.align.len()];
     for row in &table.rows {
         for (cell, width) in row.iter().zip(&mut widths) {
@@ -105,7 +111,7 @@ fn groups(table: &Table, limit: usize) -> Option<Vec<Vec<Column>>> {
             return None;
         }
         let mut columns = Vec::new();
-        let mut free = PREVIEW;
+        let mut free = available;
         for index in std::iter::once(0).chain(next..widths.len()) {
             let width = widths[index].min(4 * EM) + 2 * PAD;
             if width > free {
@@ -150,17 +156,24 @@ pub(super) fn paginate(table: &Table, limit: usize) -> Option<Vec<Page>> {
 pub(super) fn paginate_with_banner(table: &Table, limit: usize, banner: u32) -> Option<Vec<Page>> {
     let mut pages = Vec::new();
     let mut remaining = MAX_GLYPHS;
-    for mut columns in groups(table, limit)? {
+    let (available, padding) = if banner > 0 {
+        (PREVIEW - REPORT_INSET * 2, 26)
+    } else {
+        (PREVIEW, 16)
+    };
+    for mut columns in groups(table, limit, available)? {
         if banner > 0 {
-            let extra = PREVIEW - columns.iter().map(|c| c.width).sum::<u32>();
+            let extra = available - columns.iter().map(|c| c.width).sum::<u32>();
             let count = columns.len() as u32;
             for (i, col) in columns.iter_mut().enumerate() {
                 col.width += extra / count + u32::from((i as u32) < extra % count);
             }
         }
         let width: u32 = columns.iter().map(|c| c.width).sum();
-        let max_height = (MAX_PIXELS / (SCALE * SCALE * width) - LINE).checked_sub(banner)?;
-        let header = Arc::new(Row::new(&table.rows[0], &columns, &mut remaining)?);
+        let canvas_width = if banner > 0 { PREVIEW } else { width };
+        let max_height =
+            (MAX_PIXELS / (SCALE * SCALE * canvas_width) - LINE).checked_sub(banner)?;
+        let header = Arc::new(Row::new(&table.rows[0], &columns, &mut remaining, padding)?);
         let start = |first| Page {
             columns: columns.clone(),
             header: header.clone(),
@@ -171,7 +184,7 @@ pub(super) fn paginate_with_banner(table: &Table, limit: usize, banner: u32) -> 
         };
         let mut page = start(1);
         for (i, row) in table.rows.iter().enumerate().skip(1) {
-            let row = Row::new(row, &columns, &mut remaining)?;
+            let row = Row::new(row, &columns, &mut remaining, padding)?;
             if !page.rows.is_empty() && page.height + row.height > max_height.min(width * 6) {
                 pages.push(page);
                 if pages.len() >= limit {

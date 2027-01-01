@@ -1,6 +1,6 @@
 //! Bounded, offline table rasterization. Missing glyphs fall back to Markdown.
 use super::{
-    layout::{Page, EM, LINE, PAD, SCALE},
+    layout::{Column, Line, Page, EM, LINE, PAD, SCALE},
     Alignment,
 };
 use ab_glyph::{point, Font, FontArc, GlyphId, PxScale};
@@ -121,13 +121,35 @@ pub(super) fn render(page: &Page, number: usize, total: usize) -> Option<Vec<u8>
     encode(&image)
 }
 
-pub(super) fn paint(
+pub(super) fn paint_cell(
     image: &mut RgbImage,
-    page: &Page,
-    mut y: u32,
-    number: usize,
-    total: usize,
-) -> Option<()> {
+    cell: &[Line],
+    col: &Column,
+    x: u32,
+    center: u32,
+    color: [u8; 3],
+    weight: f32,
+) {
+    let w = col.width;
+    let mut baseline = center + 29 - cell.len() as u32 * LINE / 2;
+    for (letters, used) in cell {
+        let mut pos = x as f32
+            + match col.align {
+                Alignment::Left => PAD as f32,
+                Alignment::Center => (w as f32 - used) / 2.,
+                Alignment::Right => (w - PAD) as f32 - used,
+            };
+        for letter in letters {
+            letter.draw(image, pos, baseline, color);
+
+            letter.draw(image, pos + weight, baseline, color);
+            pos += letter.advance;
+        }
+        baseline += LINE;
+    }
+}
+
+fn paint(image: &mut RgbImage, page: &Page, mut y: u32, number: usize, total: usize) -> Option<()> {
     for (i, row) in std::iter::once(page.header.as_ref())
         .chain(&page.rows)
         .enumerate()
@@ -147,22 +169,15 @@ pub(super) fn paint(
         let mut x = 0;
         for (cell, col) in row.cells.iter().zip(&page.columns) {
             let w = col.width;
-            let mut baseline = y + (h - cell.len() as u32 * LINE) / 2 + 29;
-            for (letters, used) in cell {
-                let mut pos = x as f32
-                    + match col.align {
-                        Alignment::Left => PAD as f32,
-                        Alignment::Center => (w as f32 - used) / 2.,
-                        Alignment::Right => (w - PAD) as f32 - used,
-                    };
-                for letter in letters {
-                    letter.draw(image, pos, baseline, color);
-                    let weight = if i == 0 { 1.0 } else { 0.55 };
-                    letter.draw(image, pos + weight, baseline, color);
-                    pos += letter.advance;
-                }
-                baseline += LINE;
-            }
+            paint_cell(
+                image,
+                cell,
+                col,
+                x,
+                y + h / 2,
+                color,
+                if i == 0 { 1.0 } else { 0.55 },
+            );
             x += w;
             if x < page.width {
                 let rule = Rgb(if i == 0 { [55, 94, 109] } else { RULE });

@@ -1,18 +1,50 @@
 //! Compose a measured report header with the same paginated table used by Weixin.
 use super::{
-    layout::{paginate_with_banner, wrap, Line, LINE, PREVIEW, SCALE},
-    raster::{encode, fill, paint, Letter},
+    layout::{paginate_with_banner, wrap, Line, Page, LINE, PREVIEW, REPORT_INSET, SCALE},
+    raster::{encode, paint_cell, Letter},
     Alignment, Table,
 };
 use crate::im_gateway::view_preview::{Chart, Component, Report};
 use image::{Rgb, RgbImage};
 
-const INK: [u8; 3] = [18, 57, 74];
-const TEAL: [u8; 3] = [9, 124, 116];
-const MUTED: [u8; 3] = [71, 99, 111];
-const PAPER: [u8; 3] = [255, 255, 255];
-const MARGIN: u32 = 32;
+type Color = [u8; 3];
+const INK: Color = [29, 46, 76];
+const BLUE: Color = [65, 101, 230];
+const MINT: Color = [12, 135, 117];
+const MUTED: Color = [84, 103, 133];
+const MIST: Color = [242, 246, 253];
+const PAPER: Color = [255; 3];
+const MARGIN: u32 = 48;
 const INNER: u32 = PREVIEW - 2 * MARGIN;
+
+fn blend(base: Color, ink: Color, opacity: f32) -> Color {
+    std::array::from_fn(|i| {
+        (base[i] as f32 + (ink[i] as f32 - base[i] as f32) * opacity).round() as u8
+    })
+}
+
+// Horizontal runs keep the cost proportional to the card area even on long pages.
+fn rounded(img: &mut RgbImage, rect: [u32; 4], radius: u32, color: Color) {
+    let [x, y, w, h] = rect.map(|n| n * SCALE);
+    let r = (radius * SCALE).min(h / 2).min(w / 2);
+    let stride = img.width() as usize;
+    let bytes: &mut [u8] = img.as_mut();
+    let pixels = bytes.as_chunks_mut::<3>().0;
+    for row in 0..h {
+        let d = r.saturating_sub(row.min(h - 1 - row));
+        let cut = r - (r * r - d * d).isqrt();
+        let offset = (row + y) as usize * stride + x as usize;
+        pixels[offset + cut as usize..offset + (w - cut) as usize].fill(color);
+    }
+}
+
+fn accent(value: &str) -> Color {
+    match value.chars().next() {
+        Some('+') => MINT,
+        Some('−' | '-') => [170, 80, 64],
+        _ => BLUE,
+    }
+}
 
 struct Text {
     x: u32,
@@ -25,7 +57,7 @@ struct Text {
 #[derive(Default)]
 struct Banner {
     text: Vec<Text>,
-    metric_band: Option<(u32, u32)>,
+    panels: Vec<([u32; 4], Color)>,
     chart_top: Option<u32>,
     table_top: u32,
     height: u32,
@@ -60,35 +92,40 @@ impl Banner {
 
     fn measure(report: &Report, table_height: u32) -> Option<Self> {
         let mut b = Self::default();
-        let brand = if letters("演示数据", 22).is_some() {
+        let brand = if letters("演示数据", 21).is_some() {
             "BIFROST    /    演示数据"
         } else {
             "BIFROST    /    DEMO"
         };
-        let mut y = b.paragraph(brand, MARGIN, 22, INNER, 22, TEAL)?;
-        y = b.paragraph(&report.summary.title, MARGIN, y + 8, INNER, 44, INK)?;
-        y = b.paragraph(&report.summary.body, MARGIN, y + 4, INNER, 27, MUTED)? + 18;
+        let mut y = b.paragraph(brand, MARGIN + 48, 32, INNER - 48, 21, BLUE)?;
+        y = b.paragraph(&report.summary.title, MARGIN, y + 14, INNER, 45, INK)?;
+        y = b.paragraph(&report.summary.body, MARGIN, y + 8, INNER, 26, MUTED)? + 16;
         for part in &report.components {
+            let top = y;
             match part {
                 Component::Table(_) => {
-                    b.table_top = y;
-                    y += table_height;
+                    b.table_top = y + 8;
+                    y += table_height + 16;
+                    b.panels.push(([20, top, PREVIEW - 40, y - top], PAPER));
                 }
                 Component::Metrics { items } => {
-                    let top = y;
-                    let width = INNER / items.len() as u32;
-                    let mut bottom = top;
+                    let count = items.len() as u32;
+                    let width = (PREVIEW - 40 + 12) / count;
                     for (i, m) in items.iter().enumerate() {
-                        let x = MARGIN + width * i as u32;
-                        let next = b.paragraph(&m.label, x, top + 16, width - 8, 24, MUTED)?;
-                        bottom =
-                            bottom.max(b.paragraph(&m.value, x, next + 2, width - 8, 39, TEAL)?);
+                        let x = 20 + width * i as u32 + 24;
+                        let next = b.paragraph(&m.label, x, top + 20, width - 60, 24, MUTED)?;
+                        y = y.max(
+                            b.paragraph(&m.value, x, next + 4, width - 60, 40, accent(&m.value))?
+                                + 14,
+                        );
                     }
-                    y = bottom + 12;
-                    b.metric_band = Some((top, y - top));
+                    for i in 0..count {
+                        b.panels
+                            .push(([20 + width * i, top, width - 12, y - top], PAPER));
+                    }
                 }
                 Component::Chart(c) => {
-                    y = b.paragraph(&c.title, MARGIN, y + 20, INNER, 28, INK)?;
+                    y = b.paragraph(&c.title, MARGIN, y + 24, INNER, 28, INK)?;
                     b.chart_top = Some(y + 48);
                     let pts = points(c, y + 48);
                     let ticks = c.ticks();
@@ -98,7 +135,7 @@ impl Banner {
                         0
                     };
                     if c.values.iter().any(|v| *v < 0) {
-                        b.paragraph("0", 10, ordinate(c, y + 48, 0) - 14, 30, 22, MUTED)?;
+                        b.paragraph("0", 31, ordinate(c, y + 48, 0) - 14, 30, 22, MUTED)?;
                     }
                     for (i, (x, py)) in pts.iter().copied().enumerate() {
                         if ticks[i].is_empty() {
@@ -136,8 +173,10 @@ impl Banner {
                         } else {
                             280
                         };
+                    b.panels.push(([20, top, PREVIEW - 40, y - top], PAPER));
                 }
             }
+            y += 16;
         }
         if !report.choices.is_empty() {
             let labels = report
@@ -146,15 +185,14 @@ impl Banner {
                 .map(|c| c.label)
                 .collect::<Vec<_>>()
                 .join("   /   ");
-            y = b.paragraph(
-                &format!("模拟回复    {labels}"),
-                MARGIN,
-                y + 20,
-                INNER,
-                28,
-                INK,
-            )? + 12;
+            let top = y;
+            y = b.paragraph("模拟回复", MARGIN, y + 20, INNER, 23, MUTED)?;
+            y = b.paragraph(&labels, MARGIN, y + 4, INNER, 29, BLUE)? + 16;
+            b.panels
+                .push(([20, top, PREVIEW - 40, y - top], [228, 237, 255]));
+            y += 16;
         }
+        y += 8;
         if y - table_height > 2000 {
             return None;
         }
@@ -163,9 +201,16 @@ impl Banner {
     }
 
     fn draw(&self, img: &mut RgbImage, report: &Report) {
-        fill(img, 0, 6, TEAL);
-        if let Some((top, h)) = self.metric_band {
-            fill(img, top, h, [232, 246, 242]);
+        for (rect, color) in &self.panels {
+            rounded(img, *rect, 24, *color);
+        }
+        for (i, h) in [14, 26, 20].into_iter().enumerate() {
+            rounded(
+                img,
+                [MARGIN + i as u32 * 12, 56 - h, 8, h],
+                4,
+                [BLUE, BLUE, [76, 192, 170]][i],
+            );
         }
         if let (Some(chart), Some(top)) = (
             report.components.iter().find_map(|part| {
@@ -183,7 +228,7 @@ impl Banner {
             let mut x = t.x as f32;
             for g in &t.line.0 {
                 g.draw(img, x, t.y, t.color);
-                g.draw(img, x + if t.size > 30 { 1.3 } else { 0.45 }, t.y, t.color);
+                g.draw(img, x + if t.size > 30 { 1.05 } else { 0.25 }, t.y, t.color);
                 x += g.advance;
             }
         }
@@ -202,7 +247,7 @@ fn points(c: &Chart, top: u32) -> Vec<(u32, u32)> {
         .enumerate()
         .map(|(i, v)| {
             (
-                64 + (PREVIEW - 128) * i as u32 / (c.values.len() - 1) as u32,
+                88 + (PREVIEW - 176) * i as u32 / (c.values.len() - 1) as u32,
                 ordinate(c, top, *v),
             )
         })
@@ -211,55 +256,103 @@ fn points(c: &Chart, top: u32) -> Vec<(u32, u32)> {
 
 fn plot(img: &mut RgbImage, c: &Chart, top: u32) {
     let pts = points(c, top);
-    let pixel = |img: &mut RgbImage, x, y, color| img.put_pixel(x, y, Rgb(color));
-    for i in 0..=4 {
-        for x in MARGIN * SCALE..(PREVIEW - MARGIN) * SCALE {
-            for d in 0..SCALE {
-                pixel(img, x, (top + 40 * i) * SCALE + d, [223, 235, 234]);
-            }
-        }
-    }
     let signed = c.values.iter().any(|v| *v < 0);
-    if signed {
-        let zero = ordinate(c, top, 0) * SCALE;
-        for x in MARGIN * SCALE..(PREVIEW - MARGIN) * SCALE {
-            for d in 0..2 * SCALE {
-                pixel(img, x, zero + d, MUTED);
-            }
-        }
+    for i in 0..=4 {
+        rounded(img, [MARGIN, top + 40 * i, INNER, 1], 0, [234, 239, 248]);
     }
+    if signed {
+        rounded(
+            img,
+            [MARGIN, ordinate(c, top, 0), INNER, 2],
+            0,
+            [145, 161, 188],
+        );
+    }
+    // Coverage across the edge of a straight segment. Do not spline or smooth
+    // the actual series: every vertex is the supplied sample at its own x.
+    let scale = SCALE as f32;
+    let bottom = (top + 160) * SCALE;
     for pair in pts.windows(2) {
         let (x0, y0) = pair[0];
         let (x1, y1) = pair[1];
-        let dx = (x1 - x0) * SCALE;
-        for d in 0..dx {
-            let y = (y0 * (dx - d) + y1 * d) * SCALE / dx;
+        let slope = (y1 as f32 - y0 as f32) / (x1 - x0) as f32;
+        let normal = 1.0_f32.hypot(slope);
+        let radius = 2.0 * scale;
+        let reach = (radius * normal).ceil() + 1.;
+        for x in x0 * SCALE..x1 * SCALE {
+            let y = y0 as f32 * scale + (x - x0 * SCALE) as f32 * slope;
             if !signed {
-                for h in y..(top + 160) * SCALE {
-                    pixel(img, x0 * SCALE + d, h, [222, 244, 238]);
+                for h in y.ceil() as u32..bottom {
+                    let opacity = 0.16 * (bottom - h) as f32 / (160. * scale);
+                    let px = img.get_pixel_mut(x, h);
+                    px.0 = blend(px.0, BLUE, opacity);
                 }
             }
-            for h in y - 3 * SCALE..y + 3 * SCALE {
-                pixel(img, x0 * SCALE + d, h, TEAL);
+            for h in (y - reach) as u32..=(y + reach) as u32 {
+                let opacity = (radius + 0.5 - (h as f32 - y).abs() / normal).clamp(0., 1.);
+                let px = img.get_pixel_mut(x, h);
+                px.0 = blend(px.0, BLUE, opacity);
             }
         }
     }
     for (x, y) in pts {
-        let r = 9 * SCALE;
+        let r = 8 * SCALE;
         for dx in 0..=2 * r {
             for dy in 0..=2 * r {
-                let d = dx.abs_diff(r).pow(2) + dy.abs_diff(r).pow(2);
-                if d <= r * r {
-                    pixel(
-                        img,
-                        x * SCALE + dx - r,
-                        y * SCALE + dy - r,
-                        if d < 16 * SCALE * SCALE { PAPER } else { TEAL },
-                    );
-                }
+                let d = (dx.abs_diff(r) as f32).hypot(dy.abs_diff(r) as f32);
+                let p = img.get_pixel_mut(x * SCALE + dx - r, y * SCALE + dy - r);
+                p.0 = blend(p.0, PAPER, (7. * scale + 0.5 - d).clamp(0., 1.));
+                p.0 = blend(p.0, BLUE, (4.5 * scale + 0.5 - d).clamp(0., 1.));
             }
         }
     }
+}
+
+fn table_card(
+    img: &mut RgbImage,
+    page: &Page,
+    mut y: u32,
+    number: usize,
+    total: usize,
+) -> Option<()> {
+    for (i, row) in std::iter::once(page.header.as_ref())
+        .chain(&page.rows)
+        .enumerate()
+    {
+        if i == 0 {
+            rounded(
+                img,
+                [REPORT_INSET - 10, y + 4, page.width + 20, row.height - 8],
+                14,
+                [242, 246, 254],
+            );
+        } else if i > 1 {
+            rounded(img, [MARGIN, y, INNER, 1], 0, [230, 236, 246]);
+        }
+        let mut x = REPORT_INSET;
+        for (cell, col) in row.cells.iter().zip(&page.columns) {
+            paint_cell(
+                img,
+                cell,
+                col,
+                x,
+                y + row.height / 2,
+                if i == 0 { MUTED } else { INK },
+                if i == 0 { 0.4 } else { 0.2 },
+            );
+            x += col.width;
+        }
+        y += row.height;
+    }
+    if total > 1 {
+        let label = format!("{number}  /  {total}");
+        let mut x = MARGIN as f32;
+        for letter in letters(&label, 22)? {
+            letter.draw(img, x, y + 32, MUTED);
+            x += letter.advance;
+        }
+    }
+    Some(())
 }
 
 pub(in crate::im_gateway) fn render_report(
@@ -294,11 +387,11 @@ pub(in crate::im_gateway) fn render_report(
         let h = banner.height
             + pages.get(index).map_or(0, |p| p.height)
             + if pages.len() > 1 { LINE } else { 0 };
-        let mut img = RgbImage::from_pixel(PREVIEW * SCALE, h * SCALE, Rgb(PAPER));
+        let mut img = RgbImage::from_pixel(PREVIEW * SCALE, h * SCALE, Rgb(MIST));
         let page_layout = Banner::measure(report, h - banner.height)?;
         page_layout.draw(&mut img, report);
         if let Some(page) = pages.get(index) {
-            paint(
+            table_card(
                 &mut img,
                 page,
                 page_layout.table_top,
@@ -314,4 +407,38 @@ pub(in crate::im_gateway) fn render_report(
         images.push(png);
     }
     Some(images)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn view_preview_plot_hits_exact_vertices_and_does_not_fill_signed_area() {
+        let mut trend = Chart {
+            title: "Net".into(),
+            labels: vec!["A".into(), "B".into(), "C".into()],
+            values: vec![-999999, 0, 999999],
+        };
+        assert_eq!(points(&trend, 20), [(88, 180), (364, 100), (640, 20)]);
+        let render = |chart: &Chart| {
+            let mut img = RgbImage::from_pixel(PREVIEW * SCALE, 210 * SCALE, Rgb(PAPER));
+            plot(&mut img, chart, 20);
+            img
+        };
+        let img = render(&trend);
+        for (x, y) in points(&trend, 20) {
+            assert_eq!(img.get_pixel(x * SCALE, y * SCALE).0, BLUE);
+        }
+        assert_eq!(img.get_pixel(250 * SCALE, 100 * SCALE).0, [145, 161, 188]);
+        assert_eq!(img.get_pixel(450 * SCALE, 110 * SCALE).0, PAPER);
+        trend.values = vec![0, 999999, 0];
+        let img = render(&trend);
+        let tone = |y| img.get_pixel(364 * SCALE, y * SCALE).0[0];
+        assert!(tone(50) < tone(150) && tone(150) < 255);
+        trend.values = (0..12)
+            .map(|i| if i % 2 == 0 { 999999 } else { -999999 })
+            .collect();
+        render(&trend);
+    }
 }
