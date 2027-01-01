@@ -142,14 +142,27 @@ pub(crate) fn build_spawn_payload(args: &SpawnCommandArgs) -> Value {
 }
 
 pub(crate) fn handle_agent_spawn(host: &str, port: u16, args: SpawnCommandArgs) -> Result<()> {
-    let payload = build_spawn_payload(&args);
+    let mut payload = build_spawn_payload(&args);
     let url = manager_url(host, port, "/tasks/spawn");
     let value = if let Some(token) = std::env::var("BIFROST_PLUGIN_AGENT_TOKEN")
         .ok()
-        .filter(|_| host == "127.0.0.1" && !super::client::is_active())
+        .filter(|_| host == "127.0.0.1" && args.device.is_none() && !super::client::is_active())
     {
+        // These are routing hints only. The server independently checks both
+        // against the issuing Manager's credential before delegating.
+        for (field, variable) in [
+            ("providerId", "BIFROST_MANAGER_PROVIDER"),
+            ("parentSessionKey", "BIFROST_MANAGER_SESSION"),
+        ] {
+            if payload.get(field).is_none() {
+                if let Ok(value) = std::env::var(variable) {
+                    payload[field] = json!(value);
+                }
+            }
+        }
         let agent = bifrost_core::direct_ureq_agent_builder()
             .redirects(0)
+            .timeout(std::time::Duration::from_secs(30))
             .build();
         parse_ureq_response(
             agent

@@ -36,7 +36,7 @@ mod codex_turn;
 pub(crate) mod devices;
 pub(crate) mod followups;
 #[cfg(test)]
-mod http_tests;
+pub(crate) mod http_tests;
 pub(crate) mod mailbox;
 pub(crate) mod peer_sessions;
 pub(crate) mod progress_card;

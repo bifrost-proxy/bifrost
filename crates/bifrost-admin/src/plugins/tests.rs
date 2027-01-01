@@ -70,6 +70,7 @@ fn plugins_upgrade_retains_data_and_rolls_back_failures() {
         ),
         ("/package/manifest/id", json!("../x")),
         ("/package/react", json!("")),
+        ("/package/react", json!("Bifrost.mount((")),
         ("/package/script", json!("{broken")),
     ] {
         let mut bad = upgrade.clone();
@@ -264,3 +265,5 @@ async fn plugins_http_limits_authorization_and_conflict() {
     invalid_mount["permissions"] = json!(["paint"]);
     lab.reject(invalid_mount);
 }
+
+mod worker;

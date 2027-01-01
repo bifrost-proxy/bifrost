@@ -30,7 +30,21 @@ fn plugin_cli_and_agent_stdio_send_only_the_authorized_contract() {
         assert!(output.status.success(), "plugin {}", args[0]);
         serde_json::from_slice::<Value>(&output.stdout).unwrap()
     };
-    assert_eq!(command(&["help"])["name"], "plugin");
+    let help = command(&["help"]);
+    assert_eq!(help["name"], "plugin");
+    assert!(help["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["name"] == "install" && c["usage"].as_str().unwrap().contains("DIRECTORY")));
+    let init = command(&["init"]);
+    assert_eq!(init["token"].as_str().unwrap().len(), 64);
+    let missing = cli()
+        .args(["plugin", "install"])
+        .arg(temp.path())
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
     let fixture = std::thread::spawn(move || {
         for socket in listener.incoming() {
             let mut socket = socket.unwrap();
@@ -42,7 +56,8 @@ fn plugin_cli_and_agent_stdio_send_only_the_authorized_contract() {
                     break;
                 }
             }
-            assert!(headers.starts_with("POST /_bifrost/api/plugins "));
+            let spawn = headers.starts_with("POST /_bifrost/api/im-gateway/manager/tasks/spawn ");
+            assert!(spawn || headers.starts_with("POST /_bifrost/api/plugins "));
             let lower = headers.to_lowercase();
             assert!(lower.contains(&format!("x-bifrost-plugin: {}", "a".repeat(64))));
             let len = lower
@@ -54,6 +69,11 @@ fn plugin_cli_and_agent_stdio_send_only_the_authorized_contract() {
             let mut body = vec![0; len];
             reader.read_exact(&mut body).unwrap();
             let body: Value = serde_json::from_slice(&body).unwrap();
+            if spawn {
+                assert_eq!(body["providerId"], "managed");
+                assert_eq!(body["parentSessionKey"], "managed:me");
+                assert!(!body.to_string().contains(&"a".repeat(64)));
+            }
             let response = body.to_string();
             write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",response.len()).unwrap();
             if body["op"] == "audit" {
@@ -61,6 +81,13 @@ fn plugin_cli_and_agent_stdio_send_only_the_authorized_contract() {
             }
         }
     });
+    let spawn = cli()
+        .env("BIFROST_MANAGER_SESSION", "managed:me")
+        .env("BIFROST_MANAGER_PROVIDER", "managed")
+        .args(["agent", "spawn", "Read palette", "--json"])
+        .output()
+        .unwrap();
+    assert!(spawn.status.success());
     let package = command(&[
         "install",
         concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/plugins/studio"),

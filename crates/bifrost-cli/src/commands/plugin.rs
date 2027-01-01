@@ -150,7 +150,13 @@ pub fn handle(args: PluginArgs, port: u16) -> Result<()> {
     }
     let body = match args.command {
         Command::Help => {
-            println!("{}", schema());
+            let mut help = schema();
+            let cli = PluginArgs::augment_args(clap::Command::new("plugin"));
+            help["commands"] = json!(cli.get_subcommands().cloned().map(|mut cmd| {
+                json!({"name":cmd.get_name(), "description": cmd.get_about().map(ToString::to_string),
+                    "usage": cmd.render_usage().to_string()})
+            }).collect::<Vec<_>>());
+            println!("{help}");
             return Ok(());
         }
         Command::Init => {

@@ -26,6 +26,30 @@ const ENTRY: &str = r#"
         })
         "#;
 
+fn plugin_sandbox() -> Result<Sandbox> {
+    Sandbox::new(SandboxConfig {
+        timeout_ms: 250,
+        max_memory: 16 * 1024 * 1024,
+        ..Default::default()
+    })
+}
+
+/// Parse the browser bundle before replacing an installed package. Declaring
+/// without evaluating keeps React and browser-only code out of the server.
+pub fn validate_plugin_view(source: &str) -> Result<()> {
+    let invalid = || ScriptError::ExecutionFailed("invalid view.js".into());
+    if source.len() > MAX_BYTES * 2 {
+        return Err(invalid());
+    }
+    let sandbox = plugin_sandbox()?;
+    let result = sandbox.context.with(|ctx| {
+        rquickjs::Module::declare(ctx, "view.js", source)
+            .map(|_| ())
+            .map_err(|_| invalid())
+    });
+    sandbox.check_and_return_timeout_error().unwrap_or(result)
+}
+
 /// The script evaluates to a map of synchronous actions. A null action probes
 /// exports during install. JS can propose a new snapshot but cannot commit it.
 pub fn run_plugin(source: &str, request: &Value) -> Result<Value> {
@@ -34,11 +58,7 @@ pub fn run_plugin(source: &str, request: &Value) -> Result<Value> {
     if source.len() > MAX_BYTES || args.len() > MAX_BYTES {
         return Err(invalid());
     }
-    let sandbox = Sandbox::new(SandboxConfig {
-        timeout_ms: 250,
-        max_memory: 16 * 1024 * 1024,
-        ..Default::default()
-    })?;
+    let sandbox = plugin_sandbox()?;
     let result = sandbox.context.with(|ctx| {
         sandbox.remove_dangerous_globals(&ctx)?;
         let failed =
@@ -60,6 +80,13 @@ pub fn run_plugin(source: &str, request: &Value) -> Result<Value> {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn plugin_view_is_compiled_without_evaluation() {
+        validate_plugin_view("throw Error('must not run');").unwrap();
+        assert!(validate_plugin_view("Bifrost.mount((").is_err());
+        assert!(validate_plugin_view(&" ".repeat(MAX_BYTES * 2 + 1)).is_err());
+    }
+
     #[test]
     fn plugin_is_bounded_and_fresh() {
         let req = json!({"action":"go","state":{},"input":{}});

@@ -186,6 +186,10 @@ impl Package {
             "invalid manifest or package size",
         )?;
         check(&m.data.fields, &m.data.initial)?;
+        if !self.react.is_empty() {
+            bifrost_script::validate_plugin_view(&self.react)
+                .map_err(|_| Error::Invalid("invalid view.js"))?;
+        }
         let exported = bifrost_script::run_plugin(&self.script, &json!({}))
             .map_err(|_| Error::Invalid("invalid main.js"))?;
         for a in &m.actions {

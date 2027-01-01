@@ -25,11 +25,11 @@ use crate::im_gateway::types::{
 use super::super::*;
 use super::*;
 
-fn env_lock() -> &'static tokio::sync::Mutex<()> {
+pub(crate) fn env_lock() -> &'static tokio::sync::Mutex<()> {
     super::super::tests::IM_GATEWAY_TEST_ENV_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
-async fn spawn_im_gateway_server(
+pub(crate) async fn spawn_im_gateway_server(
     service: SharedImGatewayService,
 ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -185,7 +185,7 @@ fn write_fake_remote_script(
     }
 }
 
-fn configure_mock_runner(service: &ImGatewayService, script: &str) {
+pub(crate) fn configure_mock_runner(service: &ImGatewayService, script: &str) {
     let mut cfg = ExternalCliGatewayConfig {
         version: 1,
         default_runner_id: "mock-mgr".to_string(),
@@ -223,7 +223,7 @@ fn configure_mock_runner(service: &ImGatewayService, script: &str) {
         .expect("enable agent config");
 }
 
-pub(super) fn add_feishu_provider(
+pub(crate) fn add_feishu_provider(
     service: &ImGatewayService,
     id: &str,
     feishu_base_url: &str,

@@ -44,7 +44,7 @@ plugin audit
 {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"plugin","arguments":{"op":"run","instance":"lab","action":"palette","input":{}}}}
 ```
 
-MCP 只开放 list、describe、run。没有成员或受托凭据时不注册。主动私聊的 Manager 会话按宿主入站身份匹配挂载，最长授权 15 分钟。使用已有 `bifrost agent spawn` 派发给同 Provider 和父会话的本地 Worker 时，只传递原挂载下的只读能力，限首次执行，最迟在原到期时间失效。授予新权限需重新获取授权。群聊、被动跟进、回调、远程 Worker、重试与 Webhook 不自动授权。Runner 必须转发宿主提供的环境变量。不要把管理 token 放在服务进程、全局 shell 配置或 Runner 配置中。
+MCP 只开放 list、describe、run。未配置插件凭据时不注册。使用单独的成员凭据，切勿给 MCP 配置管理凭据。主动私聊的 Manager 会话按宿主入站身份匹配挂载，最长授权 15 分钟。使用已有 `bifrost agent spawn` 派发给同 Provider 和父会话的本地 Worker 时，只传递原挂载下的只读能力，限首次执行，结束后撤销，最迟在原到期时间失效。已授权的本地派发默认携带当前 Provider 和会话，显式指定的值仍由服务端与签发凭据比对。授予新权限需重新获取授权。群聊、被动跟进、回调、远程 Worker、重试与 Webhook 不自动授权。Runner 必须转发宿主提供的环境变量。不要把管理 token 放在服务进程、全局 shell 配置或 Runner 配置中。
 
 [check.sh](studio/check.sh) 是现有 Manager 调度的外部预检脚本。它不属于安装内容。先由管理员将单独 browse 凭据放在工作区外的私有文件，配置运行环境的 `STUDIO_READER_FILE`、`STUDIO_INSTANCE`、`BIFROST_PLUGIN_PORT` 和可选 `BIFROST_BIN`。先手工执行 `sh examples/plugins/studio/check.sh`，空实例返回 NO_ACTION，有数据时只返回计数。需要定时时再通过现有 `agent schedule preview` 的 `--check-script-file` 核对脚本、目标与投递策略。无须新建系统服务。预检不应含管理密钥、原始记录或可执行的模型指令。
 
@@ -61,10 +61,10 @@ MCP 只开放 list、describe、run。没有成员或受托凭据时不注册。
 
 声明式 components 可以混排 form（action）、statistic（field）、table（field 和 columns）、list（field）和 chart（field 指向 `[{label,value}]`）。表单按动作的输入 schema 生成，初值取 example。数组展示最多前 200 项，长列表建议在动作中分页。
 
-[view.js](studio/view.js) 使用沙箱内提供的 React 19 和 `Bifrost.mount(Component)`。组件 props 为 data（查询结果）、actions（有权限的动作名）、view、theme、locale、sdk。调用 `await sdk.run(name, input)` 得到回执。宿主提交后重新查询并更新 props。可使用 JSX 开发，用自选构建器输出普通 IIFE 脚本，指定经典 JSX 转换并引用全局 React。不能使用外部 CDN、动态 import、父页面 DOM、宿主路由或管理密钥。消息只接受当前独立端口和白名单内动作，单个请求不超过 32768 个字符，每次只允许一个在途请求，两次请求至少间隔 150 ms。
+[view.js](studio/view.js) 使用沙箱内提供的 React 19 和 `Bifrost.mount(Component)`。组件 props 为 data（查询结果）、actions（有权限的动作名）、view、theme、locale、sdk。调用 `await sdk.run(name, input)` 得到回执。宿主提交后重新查询并更新 props。可使用 JSX 开发，用自选构建器输出普通 IIFE 脚本，指定经典 JSX 转换并引用全局 React。安装时 QuickJS 仅编译检查视图脚本。请使用兼容的普通 JavaScript，并在浏览器中测试挂载和渲染。不能使用外部 CDN、动态 import、父页面 DOM、宿主路由或管理密钥。消息只接受当前独立端口和白名单内动作，单个请求不超过 32768 个字符，每次只允许一个在途请求，两次请求至少间隔 150 ms。
 
 ## 升级、恢复与边界
 
-更改版本后再次 install。定义替换与撤销旧授权在同一 SQLite 事务中完成。版本未增加、宿主不兼容、导出缺失、视图引用失效、数据版本或字段变化都会拒绝升级并保留旧版。停用使用 `plugin disable studio`，恢复使用 `plugin enable studio`。卸载使用 `plugin uninstall studio`，保留数据与历史，再装相同或更高兼容版本后重新挂载。对已经通过校验但业务行为错误的版本，应用修复后的更高版本。尚无在线数据迁移、自动业务回滚、远程市场、凭据找回或清除数据命令。
+更改版本后再次 install。定义替换与撤销旧授权在同一 SQLite 事务中完成。版本未增加、宿主不兼容、导出缺失、视图脚本语法错误、视图引用失效、数据版本或字段变化都会拒绝升级并保留旧版。停用使用 `plugin disable studio`，恢复使用 `plugin enable studio`。卸载使用 `plugin uninstall studio`，保留数据与历史，再装相同或更高兼容版本后重新挂载。对已经通过校验但业务行为错误的版本，应用修复后的更高版本。尚无在线数据迁移、自动业务回滚、远程市场、凭据找回或清除数据命令。
 
 仅安装已审查的本地包。iframe 使用不透明源、受限 CSP 和独立消息端口。隔离限制对管理台的访问，无法保证恶意页面不会滥用它被授予的显示数据、动作或浏览器资源。不要把含敏感数据的插件交给不受信任的视图。具有同用户任意文件或进程权限的程序需要另行使用操作系统级隔离。业务数据、回执和审计存储在数据目录的 plugins.sqlite3。备份时应包括 WAL，或在停服后复制。审计和回执未自动清理，需监控磁盘使用。
