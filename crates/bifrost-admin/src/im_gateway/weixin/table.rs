@@ -1,5 +1,6 @@
 //! A table is an optional presentation of a queued text part. The durable
 //! queue only needs Markdown and stable IDs, never media keys or PNG bytes.
+mod layout;
 mod raster;
 use super::*;
 use crate::im_gateway::delivery::{Budget, Window};
@@ -19,40 +20,85 @@ struct Table {
     align: Vec<Alignment>,
 }
 
-fn cells(line: &str) -> Vec<String> {
+// Bound the actual work, including sparse rows which expand during padding.
+const MAX_SOURCE: usize = 1024 * 1024;
+const MAX_PLAN_BYTES: usize = 24 * 1024 * 1024;
+const MAX_CELLS: usize = 64 * 1024;
+
+fn raw_cells(line: &str) -> impl Iterator<Item = &str> {
     let line = line.trim();
-    let mut chars = line.strip_prefix('|').unwrap_or(line).chars().peekable();
-    let mut result = Vec::new();
-    let mut cell = String::new();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' if matches!(chars.peek(), Some('|' | '\\')) => cell.push(chars.next().unwrap()),
-            '|' => {
-                result.push(cell.trim().to_owned());
-                cell.clear();
-                if chars.peek().is_none() {
-                    return result;
+    let mut escaped = false;
+    line.strip_prefix('|')
+        .unwrap_or(line)
+        .split_terminator(move |c| {
+            let separator = c == '|' && !escaped;
+            escaped = c == '\\' && !escaped;
+            separator
+        })
+}
+
+fn cells(line: &str, count: usize) -> Vec<String> {
+    raw_cells(line)
+        .take(count + 1)
+        .map(|raw| {
+            let mut chars = raw.trim().chars().peekable();
+            let mut cell = String::new();
+            while let Some(c) = chars.next() {
+                match c {
+                    '\\' if matches!(chars.peek(), Some('|' | '\\')) => {
+                        cell.push(chars.next().unwrap())
+                    }
+                    _ => cell.push(c),
                 }
             }
-            _ => cell.push(c),
-        }
+            cell
+        })
+        .collect()
+}
+
+impl layout::Page {
+    // Preserve the original Markdown (including escapes and emphasis). A
+    // rejected/replayed page only owns its rows and its slice of the columns.
+    fn markdown(&self, source: &str, count: usize) -> String {
+        let mut lines = source.lines();
+        let heading = lines.by_ref().take(2).collect::<Vec<_>>();
+        let body = lines.skip(self.first - 1).take(self.rows.len());
+        heading
+            .into_iter()
+            .chain(body)
+            .map(|line| {
+                if self.columns.len() == count {
+                    return line.to_owned();
+                }
+                let cells = raw_cells(line).collect::<Vec<_>>();
+                let mut out = String::from("|");
+                for col in &self.columns {
+                    out.push_str(cells.get(col.index).copied().unwrap_or(""));
+                    out.push('|');
+                }
+                out
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
     }
-    result.push(cell.trim().to_owned());
-    result
 }
 
 impl Table {
     fn wide(markdown: &str) -> Option<Self> {
         let mut lines = markdown.lines();
-        let header = cells(lines.next()?);
-        let separators = cells(lines.next()?);
-        let count = header.len();
-        if count > 10 || count != separators.len() || lines.clone().count() > 60 {
+        let first = lines.next()?;
+        let count = raw_cells(first).count();
+        if count == 0 || count.checked_mul(lines.clone().count())? > MAX_CELLS {
+            return None;
+        }
+        let header = cells(first, count);
+        let separators = cells(lines.next()?, count);
+        if count != separators.len() {
             return None;
         }
         let mut rows = vec![header];
         for line in lines {
-            let mut row = cells(line);
+            let mut row = cells(line, count);
             if row.len() > count {
                 return None;
             }
@@ -109,18 +155,14 @@ pub(super) struct Plan {
 }
 
 impl Plan {
-    pub async fn prepare(id: &str, text: &str, spans: Vec<Range<usize>>) -> Self {
-        if spans.is_empty() || spans.len() > 8 || text.len() > 32 * 1024 {
+    pub async fn prepare(id: &str, text: &str, spans: Vec<Range<usize>>, attempts: usize) -> Self {
+        if spans.is_empty()
+            || attempts < 2
+            || spans.iter().map(Range::len).sum::<usize>() > MAX_SOURCE
+        {
             return Self::default();
         }
-        let tables: Vec<_> = spans
-            .into_iter()
-            .filter_map(|range| Table::wide(&text[range.clone()]).map(|table| (range, table)))
-            .collect();
-        if tables.is_empty() || tables.len() > 3 {
-            return Self::default();
-        }
-        // Avoid tying up an IM worker or allocating many canvases concurrently.
+        // Bound parsing and layout too, including when the caller is cancelled.
         static RENDER: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
         let Ok(Ok(slot)) = tokio::time::timeout(Duration::from_secs(2), RENDER.acquire()).await
         else {
@@ -130,26 +172,46 @@ impl Plan {
         let id = id.to_owned();
         tokio::task::spawn_blocking(move || {
             let _slot = slot;
-            let mut plan = Self::default();
-            let mut start = 0;
-            let mut total = 0;
-            for (range, table) in tables {
-                let Some(png) = raster::render(&table) else {
-                    continue;
-                };
-                total += png.len();
-                if total > MAX_OUTBOUND_IMAGE_BYTES {
-                    return Self::default();
-                }
-                plan.push(&id, &text[start..range.start], None);
-                plan.push(&id, &text[range.clone()], Some(png));
-                start = range.end;
-            }
-            plan.push(&id, &text[start..], None);
-            plan
+            Self::build(&id, &text, spans, attempts)
         })
         .await
+        .ok()
+        .flatten()
         .unwrap_or_default()
+    }
+
+    fn build(id: &str, text: &str, spans: Vec<Range<usize>>, mut attempts: usize) -> Option<Self> {
+        let mut plan = Self::default();
+        let mut start = 0;
+        let mut available = MAX_PLAN_BYTES;
+        for range in spans {
+            let source = &text[range.clone()];
+            let Some(table) = Table::wide(source) else {
+                continue;
+            };
+            let prefix = text[start..range.start].trim_matches('\n');
+            attempts = attempts.checked_sub(usize::from(!prefix.is_empty()))?;
+            // Each image needs a separate wire ID and one possible text retry.
+            let pages = layout::paginate(&table, attempts / 2)?;
+            attempts -= pages.len() * 2;
+            plan.push(id, prefix, None);
+            for (index, page) in pages.iter().enumerate() {
+                let png = raster::render(page, index + 1, pages.len())?;
+                if png.len() > MAX_OUTBOUND_IMAGE_BYTES {
+                    return None;
+                }
+                available = available.checked_sub(png.len())?;
+                let body = page.markdown(source, table.align.len());
+                plan.push(id, &body, Some(png));
+            }
+            start = range.end;
+        }
+        if plan.images.is_empty() || (attempts == 0 && !text[start..].trim_matches('\n').is_empty())
+        {
+            return None;
+        }
+        plan.push(id, &text[start..], None);
+        Some(plan)
     }
 
     fn push(&mut self, id: &str, body: &str, png: Option<Vec<u8>>) {
@@ -164,15 +226,19 @@ impl Plan {
         self.parts.push_back((wire_id, body.to_owned()));
     }
 
-    // Keep the regular final reserve, plus one text fallback per image.
-    pub fn fits(&self, window: &Window, mut budget: Budget, now: u64) -> bool {
-        if self.images.is_empty() {
-            return false;
+    // Recheck under the delivery lock after rendering. Another task may
+    // have reserved a tool finish or sent a message in the meantime.
+    pub fn available(window: &Window, budget: Budget, now: u64) -> usize {
+        if window.reason(budget, now, Intent::Attachment).is_some() {
+            return 0;
         }
-        budget.limit = budget
-            .limit
-            .saturating_sub((self.parts.len() + self.images.len() - 1) as u32);
-        window.reason(budget, now, Intent::Attachment).is_none()
+        let paired = window.tools.values().filter(|tool| tool.live(now)).count();
+        (budget.limit - window.used - budget.final_reserve) as usize - paired
+    }
+
+    pub fn fits(&self, window: &Window, budget: Budget, now: u64) -> bool {
+        !self.images.is_empty()
+            && self.parts.len() + self.images.len() <= Self::available(window, budget, now)
     }
 }
 
@@ -218,6 +284,6 @@ mod tests {
         let long = "项目 | 备注\n---|---\n配送 | 这是超过手机短单元格宽度的说明文字";
         assert!(Table::wide(long).is_some());
         assert!(Table::wide("a|b|c|d|e\n-|-|-|-|-\na|b|c|d|e").is_some());
-        assert!(Table::wide(&format!("{}\n{}", "x|".repeat(12), "-|".repeat(12))).is_none());
+        assert!(Table::wide(&format!("{}\n{}", "x|".repeat(12), "-|".repeat(12))).is_some());
     }
 }
