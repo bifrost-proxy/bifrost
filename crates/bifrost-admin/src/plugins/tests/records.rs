@@ -367,3 +367,36 @@ fn upgrading_legacy_rows_keeps_committed_cursors() {
         assert_eq!(cursor, 90);
     }
 }
+
+#[test]
+fn require_explicit_scope_for_external_packages_but_read_legacy_rows() {
+    let lab = Lab::new();
+    let mut pkg = install_studio()["package"].take();
+    pkg["manifest"]["collections"]["ledger"]
+        .as_object_mut()
+        .unwrap()
+        .remove("shared");
+    let mut check = vec![pkg.clone()];
+    for flag in [json!(null), json!(false), json!("all")] {
+        let mut bad = pkg.clone();
+        bad["manifest"]["collections"]["ledger"]["shared"] = flag;
+        check.push(bad);
+    }
+    let mut both = super::install_studio()["package"].take();
+    both["manifest"]["collections"]["ledger"]["policy"] = json!({"owner":"name","rules":[]});
+    check.push(both);
+    for invalid in check {
+        assert!(verify_package(invalid.clone(), None, 0).is_err());
+        let mut install = json!({"op":"install","package":invalid});
+        install["package"]["manifest"]["id"] = json!("fresh");
+        lab.reject(install);
+    }
+    lab.ok(paint("initial"));
+    let db = open(lab.dir.path()).unwrap();
+    db.execute(
+        "UPDATE definitions SET package=?,manifest=? WHERE plugin='studio'",
+        params![encode(&pkg).unwrap(), encode(&pkg["manifest"]).unwrap()],
+    )
+    .unwrap();
+    assert_eq!(lab.ok(read("a"))["output"]["balance"], 1);
+}

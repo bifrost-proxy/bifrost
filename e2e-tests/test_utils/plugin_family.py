@@ -54,7 +54,9 @@ def denied(body, token):
 
 
 def exercise():
+    from plugin_browser import sessions
     parent, alternate, reviewer, child, sibling = setup()
+    sessions(parent, child)
     describe = dict(op="describe", instance="home")
     member = api(describe, child)["member"]
     report = dict(op="view", instance="home", view="report")

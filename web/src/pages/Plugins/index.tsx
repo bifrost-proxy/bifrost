@@ -25,6 +25,7 @@ import { useI18n } from "../../i18n";
 import ToolboxBreadcrumb from "../../components/ToolboxBreadcrumb";
 import type { Catalog } from "./model";
 import { connect } from "./connect";
+import { openBusiness } from "../../business/api";
 import { appPath } from "./routes";
 import Workspace from "./Workspace";
 import Management from "./Management";
@@ -92,6 +93,8 @@ function Center({ secret, lock }: { secret: string; lock: () => void }) {
   const zh = locale === "zh-CN";
   const { instance } = useParams();
   const api = useMemo(() => connect(secret), [secret]);
+  const [opening, setOpening] = useState("");
+  const [notice, setNotice] = useState("");
   const [store, setStore] = useState<Catalog>();
   const [error, setError] = useState("");
   const [manage, setManage] = useState(false);
@@ -146,6 +149,7 @@ function Center({ secret, lock }: { secret: string; lock: () => void }) {
           </Button>
         </Space>
       </div>
+      {notice && <Alert type="warning" title={notice} />}
       {error ? (
         <Alert type="error" title={error} />
       ) : !store ? (
@@ -183,9 +187,28 @@ function Center({ secret, lock }: { secret: string; lock: () => void }) {
               </div>
               {i.enabled ? (
                 <Space wrap>
-                  <a href={"/_bifrost" + appPath(i)}>
+                  <Button
+                    type="link"
+                    disabled={Boolean(opening)}
+                    loading={opening === i.id}
+                    onClick={async () => {
+                      setOpening(i.id);
+                      setNotice("");
+                      try {
+                        await openBusiness(i.plugin, i.id, secret);
+                        location.assign("/_bifrost" + appPath(i));
+                      } catch {
+                        setNotice(
+                          zh
+                            ? "请使用已授权的成员身份进入应用"
+                            : "Sign in with a member credential first",
+                        );
+                        setOpening("");
+                      }
+                    }}
+                  >
                     {zh ? "打开应用" : "Open app"} <ArrowRightOutlined />
-                  </a>
+                  </Button>
                   <Typography.Text
                     copyable={{
                       text: new URL(

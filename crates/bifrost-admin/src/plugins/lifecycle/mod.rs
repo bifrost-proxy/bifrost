@@ -283,6 +283,9 @@ fn execute(db: &mut Connection, token: &str, op: &Op, verb: &'static str) -> Res
         }
         _ => unreachable!(),
     };
+    if update.restore.is_none() {
+        records::require_scopes(&update.package.manifest)?;
+    }
     update.package.validate()?;
     let plugin = &update.package.manifest.id;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;

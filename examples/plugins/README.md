@@ -38,7 +38,7 @@ plugin run lab palette | jq '.output'
 | --- | --- | --- |
 | [结构化集合](records.md) | 管理员执行 `plugin records lab`。用 paint 写入，history 分页，redeem 兑换 | 仅限当前实例的已声明集合，等值索引和受限聚合。128 KiB 仍是快照上限。历史全部保留，palette 只展示最近 50 个色样及它们的分布 |
 | [包内 Skills](identity.md) | `plugin skills lab` 发现，`plugin skills lab --path skills/SKILL.md` 加载 | 只有拥有所需动作权限的成员可见。文档为不可信文本，不授予执行权限 |
-| [Space 成员](identity.md) | 下方用两个 Provider 绑定同一成员，另见 [notebook](notebook/) 的本人记录示例 | 确认前由管理员核实真实身份。相同昵称不会自动合并。未声明策略的集合仍共享。需要宿主隔离时配置集合 policy |
+| [Space 成员](identity.md) | 下方用两个 Provider 绑定同一成员，另见 [notebook](notebook/) 的本人记录示例 | 确认前由管理员核实真实身份。相同昵称不会自动合并。成员数据请用 policy，公开给同实例成员的集合须显式 shared:true |
 | [事件订阅](async.md) | 预览并授权 swatchEvent，订阅 swatch.added，运行 announce，查看 palette | 按实例、精确主题和授权代次投递。未订阅的历史事件不补发 |
 | [异步能力](async.md) | 通过 jobs show 查看回执中 jobs 数组对应的任务。[async-lab](async-lab/) 覆盖其余能力 | 显式授权和逐项审批。存储为私有虚拟文件，通知留在本地，AI 使用配置的端点。外部请求结果不明时不自动重发 |
 | [生命周期](lifecycle/README.md) | `plugin backup studio`，生成 2.0.0 目录，审查摘要后安装，再 `plugin rollback studio 1.0.0` | 离线签名分发，迁移限逐版添加或重命名状态字段。备份同库，回滚不恢复撤销的授权。代次变化后重配能力和订阅 |

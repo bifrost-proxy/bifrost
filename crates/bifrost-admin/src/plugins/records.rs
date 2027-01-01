@@ -25,9 +25,33 @@ pub(super) struct Collection {
         deserialize_with = "required_policy"
     )]
     policy: Option<Policy>,
+    #[serde(
+        default,
+        skip_serializing_if = "std::ops::Not::not",
+        deserialize_with = "shared_only"
+    )]
+    shared: bool,
 }
 
-// Only an absent policy opts into legacy sharing. Explicit null is invalid.
+fn shared_only<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
+    if !bool::deserialize(d)? {
+        return Err(serde::de::Error::custom("shared must be true"));
+    }
+    Ok(true)
+}
+
+// Old definitions and trusted local snapshots can still be decoded. This
+// distinction comes from the host operation, never a package version flag.
+pub(super) fn require_scopes(m: &Manifest) -> Result<()> {
+    ensure(
+        m.collections
+            .values()
+            .all(|c| c.shared != c.policy.is_some()),
+        "each collection needs either a policy with explicit scopes or shared:true",
+    )
+}
+
+// Explicit null is invalid.
 fn required_policy<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> std::result::Result<Option<Policy>, D::Error> {
@@ -67,6 +91,7 @@ pub(super) fn validate(m: &Manifest) -> Result<()> {
             && m.collections.iter().all(|(name, c)| {
                 id(name)
                     && !c.fields.is_empty()
+                    && !(c.shared && c.policy.is_some())
                     && c.policy.as_ref().is_none_or(|policy| policy.valid(c, m))
                     && manifest::unique(c.fields.keys().map(String::as_str))
                     && c.indexes.len() <= 8

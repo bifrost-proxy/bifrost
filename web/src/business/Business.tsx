@@ -3,10 +3,12 @@ import { ConfigProvider, theme } from "antd";
 import type { Api, Detail, Instance } from "../pages/Plugins/model";
 import { useApprovals } from "../pages/Plugins/Approvals";
 import { Content } from "../pages/Plugins/Content";
+import Devices from "./Devices";
 import { appPath } from "../pages/Plugins/routes";
 
 type Props = {
   api: Api;
+  session: string;
   item: Instance;
   view?: string;
   refresh: () => void;
@@ -35,6 +37,7 @@ export default function Business(props: Props) {
   );
 }
 function Screen({
+  session,
   api,
   item,
   view,
@@ -75,7 +78,8 @@ function Screen({
       <header>
         <strong>{item.title}</strong>
         {panel}
-        <button onClick={lock}>锁定</button>
+        <Devices item={item} session={session} />
+        <button onClick={lock}>退出</button>
       </header>
       {detail && detail.views.length > 1 && (
         <nav aria-label="应用视图">

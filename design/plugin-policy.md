@@ -2,7 +2,7 @@
 
 ## 目标和接口
 
-宿主在 QuickJS 的记录接口上执行授权。CLI、Web、MCP、Manager 和后台动作经过同一个动作执行器。策略与 fields、indexes 一起声明，见[清单与示例](../examples/plugins/policy/README.md)。未声明策略的集合保留旧版共享和整行替换语义。显式 null、无效字段类型、未知权限、重复字段及未知范围均拒绝安装。空规则只允许中心管理员。
+宿主在 QuickJS 的记录接口上执行授权。CLI、Web、MCP、Manager 和后台动作经过同一个动作执行器。策略与 fields、indexes 一起声明，见[清单与示例](../examples/plugins/policy/README.md)。新装及升级须配置 policy 或明确声明 `"shared":true`，仅已安装的旧库和受信快照可读取未声明策略的共享集合。显式 null、无效字段类型、未知权限、重复字段及未知范围均拒绝安装。空规则只允许中心管理员。
 
 策略以实例为边界。归属字段是 string，保存由 access::context 派生的 member。两个经确认的 Provider 指向同一个空间主体时，实例内的 member 相同。来源账号、会话、角色名及动作输入都不能充当当前主体。成员删除再建后不能取回原主体的记录。管理者可代指定成员写入，目标标识须来自可信业务流程。宿主检查其格式与代写权限，传入的标识本身不证明收件人仍在空间内。
 

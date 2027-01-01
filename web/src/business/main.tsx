@@ -10,7 +10,7 @@ import {
 import { createRoot } from "react-dom/client";
 import { appPath, selectApp } from "../pages/Plugins/routes";
 import type { Catalog } from "../pages/Plugins/model";
-import { connect, login, needsLogin } from "./api";
+import { connect, login, needsLogin, appRequest } from "./api";
 import "./style.css";
 
 const Business = lazy(() => import("./Business"));
@@ -26,20 +26,58 @@ function App() {
   const [error, fail] = useState("");
   const [busy, setBusy] = useState(false);
   useEffect(() => {
-    if (member) return;
     setState("loading");
+    let alive = true;
     needsLogin()
-      .then((auth) => setState(auth ? "auth" : "member"))
-      .catch(() => fail("无法连接，请刷新重试"));
-  }, [member]);
+      .then(async (auth) => {
+        if (!alive) return;
+        if (auth) {
+          setState("auth");
+          return;
+        }
+        const result = await appRequest<{ id: string }>(brand, {
+          command: "resume",
+        }).catch(() => null);
+        if (!alive) return;
+        if (result) setMember(result.id);
+        else setState("member");
+      })
+      .catch(() => {
+        if (alive) fail("无法连接，请刷新重试");
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
   if (!parse()) return <p>应用路径无效</p>;
   if (member)
     return (
       <Session
         member={member}
-        lock={() => {
-          document.title = brand;
-          setMember("");
+        lock={async () => {
+          if (busy) return;
+          setBusy(true);
+          try {
+            await appRequest(brand, { command: "logout" }, member);
+            document.title = brand;
+            setState("member");
+            setMember("");
+            fail("");
+          } catch {
+            // A newer login may already have replaced this tab's session.
+            const active = await appRequest<{ id: string }>(brand, {
+              command: "resume",
+            }).catch(() => null);
+            if (active?.id === member) window.alert("退出未完成，请重试");
+            else {
+              document.title = brand;
+              setState("member");
+              setMember("");
+              fail("此页登录已失效。请从插件中心重新打开。");
+            }
+          } finally {
+            setBusy(false);
+          }
         }}
       />
     );
@@ -65,7 +103,17 @@ function App() {
                     String(f.get("password")),
                   );
                   setState("member");
-                } else setMember(String(f.get("member")).trim());
+                } else {
+                  const code = String(f.get("member"))
+                    .replace(/[\s-]/g, "")
+                    .toLowerCase();
+                  const data = await appRequest<{ id: string }>(brand, {
+                    command: "claim",
+                    code,
+                    instance: parse()?.[2],
+                  });
+                  setMember(data.id);
+                }
               } catch (e) {
                 fail(String(e));
               } finally {
@@ -91,14 +139,15 @@ function App() {
               </>
             ) : (
               <label>
-                成员凭据
+                一次性邀请码
                 <input
                   name="member"
                   id="token"
                   required
                   type="password"
                   autoComplete="off"
-                  pattern="[a-f0-9]{64}"
+                  placeholder="输入家长提供的邀请码"
+                  maxLength={32}
                 />
               </label>
             )}
@@ -107,13 +156,30 @@ function App() {
             </button>
           </form>
         )}
+        {state === "member" && (
+          <p className="appHint">
+            已有成员身份？从
+            <a
+              href="/_bifrost/plugins"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              插件中心
+            </a>
+            打开应用后，
+            <button type="button" onClick={() => location.reload()}>
+              回到此页继续
+            </button>
+            。
+          </p>
+        )}
         {error && <p role="alert">{error}</p>}
       </section>
     </main>
   );
 }
 function Session({ member, lock }: { member: string; lock: () => void }) {
-  const api = useMemo(() => connect(member), [member]);
+  const api = useMemo(() => connect(brand, member), [member]);
   const [catalog, set] = useState<Catalog>();
   const [error, fail] = useState("");
   const [route, routeTo] = useState(parse);
@@ -171,6 +237,7 @@ function Session({ member, lock }: { member: string; lock: () => void }) {
       <Suspense fallback={<p>正在打开应用…</p>}>
         <Business
           key={JSON.stringify([item.id, item.generation, item.accessVersion])}
+          session={member}
           item={item}
           api={api}
           view={view}
@@ -199,7 +266,7 @@ function Session({ member, lock }: { member: string; lock: () => void }) {
           <p>正在验证…</p>
         )}
         <button className="quiet" onClick={lock}>
-          切换身份
+          退出应用
         </button>
       </section>
     </main>

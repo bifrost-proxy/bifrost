@@ -317,6 +317,10 @@ fn policy_upgrade_and_rollback_check_relaxation_and_revoke_grants() {
         .as_object_mut()
         .unwrap()
         .remove("policy");
+    share["confirm_permissions"] = json!(true);
+    lab.reject(share.clone()); // even confirmation cannot replace the scope
+    share["package"]["manifest"]["collections"]["ledger"]["shared"] = json!(true);
+    share["confirm_permissions"] = json!(false);
     lab.reject(share.clone());
     share["confirm_permissions"] = json!(true);
     assert_eq!(lab.ok(share)["grants_revoked"], true);

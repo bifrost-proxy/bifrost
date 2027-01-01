@@ -119,3 +119,96 @@ body {
     padding-inline: 4px;
   }
 }
+.launch .appHint {
+  font-size: 14px;
+  color: var(--muted);
+  margin: 16px 0 0;
+}
+.launch .appHint button,
+.launch .appHint a {
+  display: inline;
+  color: var(--primary);
+  background: none;
+  width: auto;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  text-decoration: underline;
+}
+.appDevices {
+  width: min(440px, calc(100vw - 28px));
+  max-height: 84dvh;
+  box-sizing: border-box;
+  color: var(--ink);
+  background: var(--paper);
+  border: none;
+  border-radius: 18px;
+  padding: 18px;
+}
+.appDevices::backdrop {
+  background: #14274266;
+}
+.appDevices div {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding-block: 8px;
+  border-bottom: 1px solid var(--line);
+}
+.appDevices h2,
+.appDevices h3 {
+  font-size: 18px;
+  margin: 0;
+}
+.appDevices h3 {
+  margin-top: 20px;
+  font-size: 16px;
+}
+.appDevices p,
+.appDevices small {
+  display: block;
+  font-size: 14px;
+  color: var(--muted);
+}
+.appDevices button {
+  white-space: nowrap;
+  border: 0;
+  background: var(--bg);
+  border-radius: 9px;
+  font: inherit;
+  color: var(--primary);
+  font-size: 14px;
+  cursor: pointer;
+  padding: 11px;
+}
+.appDevices section {
+  padding: 12px;
+  background: var(--bg);
+  border-radius: 12px;
+  margin-top: 8px;
+}
+.appDevices output {
+  display: block;
+  user-select: all;
+  font: 600 18px/1.7 monospace;
+  margin-top: 6px;
+}
+
+@media (max-width: 420px) {
+  .business header {
+    flex-wrap: wrap;
+    gap: 2px 12px;
+  }
+  .business header strong {
+    flex-basis: 100%;
+    line-height: 1.4;
+    margin-bottom: 4px;
+  }
+  .business header > button:last-child {
+    margin-left: auto;
+  }
+  .business nav {
+    margin-top: 4px;
+  }
+}

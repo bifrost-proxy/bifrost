@@ -290,3 +290,129 @@ fn plugin_reply_binding_and_stale_results_fail_closed() {
         assert!(call(dir.path(), &token, json!({"op":"list"})).is_err());
     }
 }
+
+#[derive(Clone, Default)]
+struct AppClient {
+    cookie: String,
+    sid: String,
+}
+impl AppClient {
+    fn app(&mut self, lab: &Lab, key: Option<&str>, request: Value) -> Result<Value> {
+        let req = Request::builder()
+            .uri("/_bifrost/api/plugins/app")
+            .header("origin", "https://example.test")
+            .header("host", "example.test")
+            .header("cookie", &self.cookie)
+            .header("x-bifrost-app-session", &self.sid)
+            .header("x-bifrost-csrf", "test")
+            .header("content-type", "application/json")
+            .body(())
+            .unwrap();
+        let (value, _, cookie) = access::app::run(
+            &mut open(lab.dir.path())?,
+            access::app::Browser::read(&req)?,
+            key,
+            &serde_json::to_vec(&json!({"plugin":"family","request":request}))?,
+        )?;
+        if let Some(header) = cookie {
+            let set = header.to_str().unwrap();
+            assert!(set.contains("HttpOnly; SameSite=Strict; Secure"));
+            self.cookie = set.split(';').next().unwrap().into();
+            self.sid = value["id"].as_str().unwrap_or("").into();
+        }
+        Ok(value)
+    }
+}
+#[test]
+fn browser_app_login_replaces_and_revokes_only_the_bound_browser() {
+    let lab = family();
+    let bound=lab.ok(json!({"op":"space","command":"bind","space":"demo","subject":"alex","provider":"site","member":"parent"}));
+    let claim = lab.ok(json!({"op":"space","command":"confirm","challenge":bound["challenge"]}));
+    let key = claim["token"].as_str();
+    let mut a = AppClient::default();
+    let mut b = a.clone();
+    let login = json!({"command":"login","instance":"home"});
+    assert!(a.app(&lab, Some(&lab.key), login.clone()).is_err());
+    a.app(&lab, key, login.clone()).unwrap();
+    let mut old = a.clone();
+    a.app(&lab, key, login.clone()).unwrap();
+    let resume = json!({"command":"resume"});
+    assert!(old.app(&lab, None, resume.clone()).is_err());
+    b.app(&lab, key, login).unwrap();
+    let devices = json!({"command":"devices","instance":"home"});
+    assert_eq!(
+        a.app(&lab, None, devices.clone()).unwrap()["devices"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    old.cookie = a.cookie.clone();
+    assert!(old.app(&lab, None, devices).is_err());
+    a.app(
+        &lab,
+        None,
+        json!({"command":"revoke","instance":"home","id":b.sid}),
+    )
+    .unwrap();
+    assert!(b.app(&lab, None, resume.clone()).is_err());
+    let mut different = a.clone();
+    different.cookie.push_str("; bifrost_admin_session=changed");
+    assert!(different.app(&lab, None, resume.clone()).is_err());
+    lab.ok(json!({"op":"space","command":"unbind","binding":claim["binding"]}));
+    assert!(a.app(&lab, None, resume).is_err());
+}
+#[test]
+fn browser_app_invite_requires_live_distinct_scoped_members() {
+    let lab = family();
+    let call = |v| lab.ok(v);
+    call(
+        json!({"op":"space","command":"role","space":"demo","role":"child","plugin":"family","permissions":["browse","redeem"]}),
+    );
+    call(json!({"op":"space","command":"assign","space":"demo","role":"child","subject":"casey"}));
+    call(json!({"op":"create","space":"demo","instance":"other","plugin":"family"}));
+    let b = call(
+        json!({"op":"space","command":"bind","space":"demo","subject":"alex","provider":"site","member":"parent"}),
+    );
+    let key = call(json!({"op":"space","command":"confirm","challenge":b["challenge"]}));
+    let mut p = AppClient::default();
+    p.app(
+        &lab,
+        key["token"].as_str(),
+        json!({"command":"login","instance":"home"}),
+    )
+    .unwrap();
+    let invite = json!({"command":"invite","instance":"home","subject":"casey"});
+    let issue = |p: &mut AppClient| json!({"command":"claim","code":p.app(&lab,None,invite.clone()).unwrap()["code"]});
+    let expired = issue(&mut p);
+    let db = open(lab.dir.path()).unwrap();
+    db.execute("UPDATE app_invites SET expires=0", []).unwrap();
+    let mut child = AppClient::default();
+    assert!(child.app(&lab, None, expired).is_err());
+    let first = issue(&mut p);
+    let current = issue(&mut p);
+    assert!(child.app(&lab, None, first).is_err());
+    child.app(&lab, None, current.clone()).unwrap();
+    assert!(child.app(&lab, None, current).is_err());
+    let invoke = |v| json!({"command":"invoke","operation":v});
+    let list = child.app(&lab, None, invoke(json!({"op":"list"}))).unwrap();
+    assert_eq!(list["instances"].as_array().unwrap().len(), 1);
+    assert!(child
+        .app(
+            &lab,
+            None,
+            invoke(json!({"op":"describe","instance":"other"}))
+        )
+        .is_err());
+    assert!(child
+        .app(&lab, None, invoke(json!({"op":"audit"})))
+        .is_err());
+    assert!(child.app(&lab, None, invite.clone()).is_err());
+    assert!(p.app(&lab, None, invite).is_err());
+    call(
+        json!({"op":"space","command":"override","space":"demo","subject":"alex","instance":"home","permissions":["browse"]}),
+    );
+    assert!(child.app(&lab, None, json!({"command":"resume"})).is_err());
+    assert!(p.app(&lab, None, json!({"command":"resume"})).is_err());
+    child.app(&lab, None, json!({"command":"logout"})).unwrap();
+}

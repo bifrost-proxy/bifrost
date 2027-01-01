@@ -1,3 +1,4 @@
+pub(super) mod app;
 pub(super) mod reply;
 use super::*;
 use manifest::Component;
@@ -170,7 +171,9 @@ pub(super) fn authenticate_hash(db: &Connection, digest: &str) -> Result<Actor> 
         )
         .optional()?
         .ok_or(Error::Denied)?;
-    Ok(serde_json::from_str(&text)?)
+    let actor = serde_json::from_str(&text)?;
+    app::recheck(db, digest, &actor)?;
+    Ok(actor)
 }
 
 pub(super) fn instance(db: &Connection, name: &str) -> Result<(String, String, i64)> {

@@ -206,6 +206,7 @@
   ],
   "collections": {
     "ledger": {
+      "shared": true,
       "fields": {
         "kind": "string",
         "name": "string",

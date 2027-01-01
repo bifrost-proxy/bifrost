@@ -22,6 +22,7 @@ pub fn verify_package(
 
 fn verify(value: Value, examples: Option<Value>, mount: usize) -> Result<Value> {
     let package: Package = serde_json::from_value(value)?;
+    records::require_scopes(&package.manifest)?;
     package.validate()?;
     let plugin = package.manifest.id.clone();
     let Some(cases) = examples else {

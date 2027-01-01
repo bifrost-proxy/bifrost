@@ -69,6 +69,7 @@ fn open(dir: &Path) -> Result<Connection> {
     jobs::schema(&db)?;
     space::schema(&db)?;
     approval::schema(&db)?;
+    access::app::schema(&db)?;
     Ok(db)
 }
 /// Local bootstrap only. Never expose the owner token via Admin or a file.
@@ -468,7 +469,16 @@ where
     if req.method() != hyper::Method::POST {
         return crate::handlers::method_not_allowed();
     }
-    let Some(token) = access::credential(&req) else {
+    let browser = if req.uri().path().ends_with("/plugins/app") {
+        let Ok(browser) = access::app::Browser::read(&req) else {
+            return error_response(StatusCode::FORBIDDEN, "invalid app origin");
+        };
+        Some(browser)
+    } else {
+        None
+    };
+    let token = access::credential(&req);
+    if token.is_none() && browser.is_none() {
         return error_response(StatusCode::FORBIDDEN, "missing plugin token");
     };
     let Ok(Ok(body)) = tokio::time::timeout(
@@ -486,18 +496,28 @@ where
     let result = tokio::task::spawn_blocking(move || {
         let _slot = slot;
         let mut db = open(&dir)?;
+        if let Some(browser) = browser {
+            return access::app::run(&mut db, browser, token.as_deref(), &data);
+        }
         let op = serde_json::from_slice(&data)?;
-        dispatch(&mut db, &token, op)
+        let (v, changed) = dispatch(&mut db, token.as_deref().ok_or(Error::Denied)?, op)?;
+        Ok((v, changed, None))
     })
     .await;
     let mut resp = match result {
-        Ok(Ok((v, changed))) => {
+        Ok(Ok((v, changed, cookie))) => {
             if changed {
                 if let Some(manager) = push {
                     manager.broadcast_plugins_changed()
                 }
             }
-            json_response(&v)
+            let mut response = json_response(&v);
+            if let Some(header) = cookie {
+                response
+                    .headers_mut()
+                    .insert(hyper::header::SET_COOKIE, header);
+            }
+            response
         }
         Ok(Err(e)) => {
             let status = match e {

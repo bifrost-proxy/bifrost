@@ -10,6 +10,7 @@
 {
   "collections": {
     "ledger": {
+      "shared": true,
       "fields": { "kind": "string", "name": "string", "color": "string", "units": "integer" },
       "indexes": ["kind", "color"]
     }
@@ -17,7 +18,7 @@
 }
 ```
 
-管理员可在管理抽屉的“数据集合”页查看字段和索引，也可执行 `bifrost plugin records lab` 或提交 `{"op":"records","instance":"lab"}`。此接口仅返回集合结构。业务记录只能通过插件动作访问，宿主限定实例。未设 policy 的集合在实例内共享。需要宿主强制行和字段授权时，参见[积分记录示例](policy/README.md)。旧快照仍共享，避免存入敏感数据。
+管理员可在管理抽屉的“数据集合”页查看字段和索引，也可执行 `bifrost plugin records lab` 或提交 `{"op":"records","instance":"lab"}`。此接口仅返回集合结构。业务记录只能通过插件动作访问，宿主限定实例。新包的集合必须显式声明 policy 或 shared:true。后者在实例内共享。需要宿主强制行和字段授权时，参见[积分记录示例](policy/README.md)。旧快照仍共享，避免存入敏感数据。
 
 ## 读写示例
 
