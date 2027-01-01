@@ -2156,7 +2156,7 @@ impl ImProvider for WeixinProvider {
                         delivered_as: Some("text".into()),
                         max_bytes: None,
                         reason: Some(
-                            "Weixin renders rich post messages as readable plain text".to_string(),
+                            "Weixin delivers posts as text with partial client-side Markdown support".to_string(),
                         ),
                     },
                 ),
@@ -2166,7 +2166,7 @@ impl ImProvider for WeixinProvider {
                         support: ImSendSupportLevel::Degraded,
                         delivered_as: Some("text".into()),
                         max_bytes: None,
-                        reason: Some("Weixin renders Markdown as readable plain text".to_string()),
+                        reason: Some("Weixin delivers Markdown in text messages; rendering depends on the client".to_string()),
                     },
                 ),
                 ("image".into(), native(Some(10 * 1024 * 1024))),

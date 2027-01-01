@@ -1319,16 +1319,8 @@ pub(super) async fn send_schedule_bubble(
     let (Some(provider), Some(target)) = (provider, target) else {
         return "failed";
     };
-    let rendered;
-    let text = if matches!(
-        provider.provider_type,
-        ImProviderType::Weixin | ImProviderType::WeChat
-    ) {
-        rendered = schedule_reply::weixin_text(text);
-        rendered.as_str()
-    } else {
-        text
-    };
+    // iLink transports Markdown in a text item. A fenced wrapper forces the
+    // entire digest into a code view and prevents normal paragraph wrapping.
     let client = service.provider_client(&provider);
     let send_result = match (provider.provider_type, client.feishu()) {
         (ImProviderType::Feishu, Some(feishu)) => {

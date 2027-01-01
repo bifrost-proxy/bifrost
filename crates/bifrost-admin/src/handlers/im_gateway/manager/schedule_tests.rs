@@ -2746,7 +2746,8 @@ async fn schedule_reply_agent_digest_posts_body_once_without_execution_metadata(
     run.status = crate::im_gateway::types::TaskRunStatus::Success;
     run.error = None;
     run.task_type = Some(ScheduleTaskType::Agent);
-    run.agent_final_response = Some("## Morning digest\n\n**Headlines**".into());
+    run.agent_final_response =
+        Some("## Morning digest\n\n**Headlines**\n[来源](https://example.org/news)".into());
     service.run_store.add(run.clone()).unwrap();
     super::super::schedules::send_schedule_run_notification(&service, &schedule, &mut run).await;
     assert_eq!(run.delivery_status.as_deref(), Some("delivered"));
@@ -2794,6 +2795,6 @@ async fn schedule_reply_agent_digest_posts_body_once_without_execution_metadata(
     assert!(wx_messages.next().is_none());
     assert_eq!(
         wx_msg["msg"]["item_list"][0]["text_item"]["text"],
-        "【Morning digest】\n\nHeadlines"
+        "## Morning digest\n\n**Headlines**\n\n[来源](https://example.org/news)"
     );
 }
