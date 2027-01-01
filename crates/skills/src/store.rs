@@ -148,7 +148,7 @@ impl SkillStore {
         fs::create_dir_all(&draft_dir)?;
 
         // Update SKILL.md frontmatter with manifest fields to ensure consistency.
-        let skill_md = Self::update_frontmatter(&draft.skill_md, &draft.manifest);
+        let skill_md = Self::update_frontmatter(&draft.skill_md, &draft.manifest)?;
         fs::write(draft_dir.join(SKILL_MD), &skill_md)?;
 
         for (relative, bytes) in draft.assets {
@@ -196,13 +196,8 @@ impl SkillStore {
 
     /// Update SKILL.md frontmatter with values from manifest.
     /// This ensures the SKILL.md remains the single source of truth.
-    fn update_frontmatter(skill_md: &str, manifest: &SkillManifest) -> String {
-        // Parse existing frontmatter
-        let (_fm, body) = if let Some((existing, body)) = Self::split_frontmatter(skill_md) {
-            (existing, body)
-        } else {
-            (SkillFrontmatter::default(), skill_md)
-        };
+    fn update_frontmatter(skill_md: &str, manifest: &SkillManifest) -> Result<String> {
+        let (_, body) = split_frontmatter::<SkillFrontmatter>(skill_md);
 
         // Merge manifest fields (manifest takes precedence)
         let merged = SkillFrontmatter {
@@ -212,33 +207,11 @@ impl SkillStore {
             slash_command: manifest.slash_command.clone(),
         };
 
-        // Reconstruct SKILL.md
-        let mut output = String::from("---\n");
-        // Use serde_yaml to serialize
-        if let Ok(yaml) = serde_yaml::to_string(&merged) {
-            // serde_yaml adds a leading "---\n" we need to strip
-            let yaml = yaml.strip_prefix("---\n").unwrap_or(&yaml);
-            output.push_str(yaml);
+        let mut yaml = serde_saphyr::to_string(&merged).map_err(io::Error::other)?;
+        if !yaml.ends_with('\n') {
+            yaml.push('\n');
         }
-        output.push_str("---\n");
-        output.push_str(body);
-        output
-    }
-
-    /// Split SKILL.md into frontmatter and body.
-    fn split_frontmatter(content: &str) -> Option<(SkillFrontmatter, &str)> {
-        let trimmed = content.trim_start();
-        if !trimmed.starts_with("---") {
-            return None;
-        }
-        let after_first = trimmed[3..].trim_start_matches(['\r', '\n']);
-        let end_pos = after_first.find("\n---")?;
-        let yaml_str = &after_first[..end_pos];
-        let body_start = end_pos + 4;
-        let body = after_first[body_start..].trim_start_matches(['\r', '\n']);
-        serde_yaml::from_str::<SkillFrontmatter>(yaml_str)
-            .ok()
-            .map(|fm| (fm, body))
+        Ok(format!("---\n{yaml}---\n{body}"))
     }
 
     pub fn delete(&self, scope: SkillScope, name: &str) -> Result<()> {
@@ -479,23 +452,37 @@ fn manifest_from_skill_md(dir: &Path, scope: &SkillScope) -> Result<SkillManifes
     })
 }
 
-/// Parse YAML frontmatter from a SKILL.md file.
-/// Frontmatter is delimited by `---` lines at the start of the file.
-fn parse_frontmatter(content: &str) -> Option<SkillFrontmatter> {
+/// Decode just the fields required by the caller. Missing or invalid metadata
+/// leaves the entire Markdown document intact.
+pub fn split_frontmatter<T: serde::de::DeserializeOwned>(content: &str) -> (Option<T>, &str) {
     let trimmed = content.trim_start();
-    if !trimmed.starts_with("---") {
-        return None;
+    let Some((delimiter, rest)) = trimmed.split_once('\n') else {
+        return (None, content);
+    };
+    if delimiter.trim_end() != "---" {
+        return (None, content);
     }
-    let after_first = trimmed[3..].trim_start_matches(['\r', '\n']);
-    let end_pos = after_first.find("\n---")?;
-    let yaml_str = &after_first[..end_pos];
-    match serde_yaml::from_str::<SkillFrontmatter>(yaml_str) {
-        Ok(fm) => Some(fm),
-        Err(e) => {
-            warn!(error = %e, "failed to parse SKILL.md frontmatter");
-            None
+    let mut end = 0;
+    for line in rest.split_inclusive('\n') {
+        if line.trim_end() == "---" {
+            return match serde_saphyr::from_str(&rest[..end]) {
+                Ok(fields) => (
+                    Some(fields),
+                    rest[end + line.len()..].trim_start_matches(['\r', '\n']),
+                ),
+                Err(_) => {
+                    warn!("failed to parse SKILL.md frontmatter");
+                    (None, content)
+                }
+            };
         }
+        end += line.len();
     }
+    (None, content)
+}
+
+fn parse_frontmatter(content: &str) -> Option<SkillFrontmatter> {
+    split_frontmatter(content).0
 }
 
 /// Collapse all whitespace (newlines, tabs, runs of spaces) into a single space.
@@ -763,13 +750,13 @@ mod tests {
     #[test]
     fn update_frontmatter_preserves_body_and_sets_fields() {
         let manifest = SkillManifest::minimal_inline("front", "front desc", SkillScope::Repo);
-        let out = SkillStore::update_frontmatter("# Body only, no frontmatter", &manifest);
+        let out = SkillStore::update_frontmatter("# Body only, no frontmatter", &manifest).unwrap();
         assert!(out.starts_with("---\n"));
         assert!(out.contains("name: front"));
         assert!(out.contains("# Body only, no frontmatter"));
 
         let with_fm = "---\nname: old\nversion: 9.9.9\n---\n# Existing";
-        let out2 = SkillStore::update_frontmatter(with_fm, &manifest);
+        let out2 = SkillStore::update_frontmatter(with_fm, &manifest).unwrap();
         assert!(out2.contains("name: front"));
         assert!(out2.contains("# Existing"));
     }
@@ -780,6 +767,32 @@ mod tests {
         assert!(parse_frontmatter("---\nname: ok\n---\nbody").is_some());
         // Invalid YAML inside frontmatter -> None (warning logged).
         assert!(parse_frontmatter("---\n: : bad yaml :\n---\nbody").is_none());
+    }
+
+    #[test]
+    fn frontmatter_handles_yaml_scalars_and_preserves_markdown() {
+        let doc = "---\r\nname: 'demo: #1'\r\ndescription: >-\r\n  first\r\n  ---\r\n  last\r\nmetadata:\r\n  tags: [a, b]\r\n---\r\n# Body\r\n";
+        let (fields, body) = split_frontmatter::<SkillFrontmatter>(doc);
+        let fields = fields.unwrap();
+        assert_eq!(fields.name.as_deref(), Some("demo: #1"));
+        assert_eq!(fields.description.as_deref(), Some("first --- last"));
+        assert_eq!(body, "# Body\r\n");
+        for invalid in [
+            "---draft\n---\n",
+            "---\nname: test\n---suffix\n",
+            "---",
+            "---\nname: [broken\n---\n# body",
+        ] {
+            let (fields, body) = split_frontmatter::<SkillFrontmatter>(invalid);
+            assert!(fields.is_none());
+            assert_eq!(body, invalid);
+        }
+        let manifest =
+            SkillManifest::minimal_inline("demo", "多行: #1\nnext\n\n", SkillScope::Repo);
+        let saved = SkillStore::update_frontmatter(doc, &manifest).unwrap();
+        let (fields, saved_body) = split_frontmatter::<SkillFrontmatter>(&saved);
+        assert_eq!(saved_body, body);
+        assert_eq!(fields.unwrap().description, Some(manifest.description));
     }
 
     #[test]

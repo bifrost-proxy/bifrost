@@ -191,6 +191,21 @@ dependency-audit:
 - 2026-06-19：`jsonwebtoken` 升级到 10.4 + `aws_lc_rs` provider、`tar 0.4.46`、`openssl 0.10.80`、`tauri 2.11.1+`、desktop `rand 0.7.3` 通过 Tauri 升级消除。
 - 未能安全关闭：`glib 0.18.5`（GTK/Tauri Linux stack）、`fxhash 0.2.1`（`bm25`）、`paste 1.0.15`（ASR/tokenizers/netstat2）、`proc-macro-error2 2.0.1`（`local-ip-address`）、桌面 `rand 0.7.3`（`tauri-utils/phf_codegen 0.8`）、桌面 `unic-*`（Tauri Linux stack）。
 
+### 2027-01-01 双锁文件升级
+
+- 根工作区与桌面端分别定向更新网络、JSON、证书根和撤回版本。根工作区同步升级 Zstd 组件，桌面端通过单实例插件更新 D-Bus 依赖。复核步骤见 [TC-RDA-14](../human_tests/rust-dependency-audit-ci.md)。
+- Admin 继承工作区的 `rusqlite 0.41.1`，保留 `bundled` 和 `backup`。启用 `fallible_uint` 以保留 IM 等模块的 `u64` 读写和越界错误。内置 SQLite 由 `libsqlite3-sys 0.39.1` 提供。两份锁文件统一到 `lru 0.18.5`。
+- Tauri 2.12.7 与 CLI 托盘均解析到 Tao 0.37.3。单独升级 CLI 到 Tao 0.38 会与旧版菜单库引入的 GTK 0.18 产生原生链接冲突。两份依赖图仍需要 [glib 回移补丁](../vendor/glib/BIFROST.md)。
+- 本轮未新增审计忽略项。依赖维护边界和复核步骤见下节与 [TC-RDA-15](../human_tests/rust-dependency-audit-ci.md#tc-rda-15-自维护依赖与兼容性)。
+
+### 停止维护的依赖
+
+- 九个 crate 直接使用时间处理，涉及 UTC、本地时钟、跨平台转换、日期运算、格式化和 Serde 历史数据。保留同一套类型，统一指向私有包 [bifrost-chrono](../vendor/bifrost-chrono/BIFROST.md)。由项目负责回移和测试。独立测试锁文件不参与产品构建，Linux CI 单独运行该库测试。注册表扫描不能替代对上游公告的跟踪。
+- 只有 IM 定时任务直接使用 chrono-tz。升级到 cron 0.18，预览与执行共享计算逻辑。Jiff 内置 IANA 数据，更新依赖时需一起复核 jiff-tzdb，验证夏令时重复与缺失的本地时间。
+- Agent 和 Skills 仅需读写 SKILL.md 元数据。在 skills 内共用分隔符和正文保留逻辑。使用 serde-saphyr 处理 YAML 引号、嵌套、多行字段与序列化，移除 serde_yaml 和 unsafe-libyaml。
+- macOS 系统代理只需按来源地址查接口。复用 getifaddrs 移除 interfaces 和 pin-utils 依赖链。升级 fontdue，统一到一份 ttf-parser 0.25.1。
+- 根锁文件仍提示 paste（Linux netstat2 网络统计）、proc-macro-error（GTK3 宏）和 ttf-parser（字体栈）。桌面锁文件仍提示 proc-macro-error、zbus_names、zvariant、zvariant_derive（Linux 单实例插件的 D-Bus 栈）和 chrono（serde_with 可选功能，当前所有目标平台均未启用）。后续跟随上游升级，保留告警。
+
 ## Review / Fix / Test 闭环
 
 ### 第 1 轮
