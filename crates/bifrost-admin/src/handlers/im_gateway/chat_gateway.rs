@@ -486,6 +486,20 @@ pub(super) async fn handle_chat_gateway(
                     request,
                     &effective.settings,
                 );
+                // Resolve the runner settings first. A partial adapterConfig would
+                // otherwise replace the runner executable and environment.
+                if let Some(identity) = request.params.get("remoteMailbox") {
+                    let Some(values) = super::manager::mailbox::runner_identity(
+                        request.session_key.as_deref(),
+                        identity,
+                    ) else {
+                        return error_response(
+                            StatusCode::BAD_REQUEST,
+                            "Invalid remote worker identity",
+                        );
+                    };
+                    request.adapter_config.env.extend(values);
+                }
                 if let Err(error) =
                     crate::im_gateway::external_cli::validate_supported_adapter(&request.adapter)
                 {

@@ -497,8 +497,11 @@ impl ManagerCallbackDispatcher {
                 (route, notices, mailbox_notices, preempt_retries, baseline)
             };
 
-            let (route, notices, mailbox_notices, preempt_retries, first_dispatch_baseline) =
+            let (route, notices, mut mailbox_notices, preempt_retries, first_dispatch_baseline) =
                 drained;
+            // Drop stale entries individually so one expired mail cannot starve its peers.
+            mailbox_notices
+                .retain(|m| current_mail(&service, &key.provider_id, &key.parent_session_key, m));
             let outcome = dispatch_manager_callback_turn_with_mailbox(
                 &service,
                 &key,
@@ -509,14 +512,58 @@ impl ManagerCallbackDispatcher {
             )
             .await;
 
+            let outcome = if outcome == CallbackTurnOutcome::Preempted
+                && preempt_retries >= MAX_PREEMPT_RETRIES
+                && !mailbox_notices.is_empty()
+            {
+                if let Some(provider) = service.provider_store.get(&key.provider_id) {
+                    // Compact worker updates were handed to the channel before the model turn.
+                    let workers = if service
+                        .provider_client(&provider)
+                        .channel_capabilities(&provider)
+                        .compact()
+                    {
+                        &[][..]
+                    } else {
+                        &notices[..]
+                    };
+                    deliver_batch_fallback(
+                        &service,
+                        &provider,
+                        &route,
+                        &key.parent_session_key,
+                        workers,
+                        &mailbox_notices,
+                    )
+                    .await
+                } else {
+                    CallbackTurnOutcome::Rejected
+                }
+            } else {
+                outcome
+            };
             match outcome {
-                CallbackTurnOutcome::Completed => {
-                    if !mailbox_notices.is_empty() {
+                CallbackTurnOutcome::Completed
+                | CallbackTurnOutcome::Deferred
+                | CallbackTurnOutcome::Silent
+                | CallbackTurnOutcome::Retryable
+                | CallbackTurnOutcome::Rejected => {
+                    if !mailbox_notices.is_empty()
+                        && matches!(
+                            outcome,
+                            CallbackTurnOutcome::Completed
+                                | CallbackTurnOutcome::Deferred
+                                | CallbackTurnOutcome::Silent
+                        )
+                    {
                         let mail_ids: Vec<String> =
                             mailbox_notices.iter().map(|m| m.mail_id.clone()).collect();
-                        let _ = service
+                        if let Err(error) = service
                             .manager_store
-                            .mark_mailbox_messages_read(&mail_ids, now_ms());
+                            .mark_mailbox_messages_read(&mail_ids, now_ms())
+                        {
+                            warn!(%error, count=mail_ids.len(), "failed to persist mailbox receipt");
+                        }
                     }
                     let mut guard = self.buckets.lock().await;
                     if let Some(bucket) = guard.get_mut(&key) {
@@ -656,6 +703,11 @@ fn is_manager_session_busy(service: &SharedImGatewayService, session_key: &str) 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CallbackTurnOutcome {
     Completed,
+    // Durable channel queue receipt, distinct from successful wire delivery.
+    Deferred,
+    Silent,
+    Retryable,
+    Rejected,
     Preempted,
 }
 
@@ -956,6 +1008,105 @@ pub(super) async fn dispatch_manager_callback_turn(
         .await
 }
 
+fn current_mail(
+    service: &ImGatewayService,
+    provider: &str,
+    session: &str,
+    notice: &MailboxCallbackNotice,
+) -> bool {
+    matches!(service.manager_store.read_mailbox_message(&notice.mail_id,Some(session),false,now_ms()),
+        Ok(crate::im_gateway::MailboxReadOutcome::Found(mail)) if mail.provider_id == provider
+            && mail.status == crate::im_gateway::MailboxStatus::Unread
+            && mail.from_kind == notice.from_kind && mail.from_id == notice.from_id
+            && mail.body == notice.body && super::mailbox::visible(service,&mail))
+}
+
+fn valid_batch(
+    service: &ImGatewayService,
+    provider: &ImProviderConfig,
+    session: &str,
+    route: &CallbackRoute,
+    mails: &[MailboxCallbackNotice],
+) -> bool {
+    if mails.is_empty() {
+        return true;
+    }
+    let Some((lock, current)) = service.provider_store.mailbox_snapshot(&provider.id) else {
+        return false;
+    };
+    let user = route
+        .im_receive_id
+        .as_deref()
+        .or(provider.owner_open_id.as_deref())
+        .unwrap_or_default();
+    if user.trim().is_empty()
+        || provider.provider_type != current.provider_type
+        || (provider.provider_type == crate::im_gateway::types::ImProviderType::Weixin
+            && crate::im_gateway::weixin::WeixinProvider::binding(&current, user)
+                != crate::im_gateway::weixin::WeixinProvider::binding(provider, user))
+    {
+        return false;
+    }
+    drop(lock);
+    if session.contains(":thread:")
+        && super::mailbox::thread_route(service, &provider.id, session).as_ref() != Some(route)
+    {
+        return false;
+    }
+    mails.iter().all(|m| {
+        current_mail(service, &provider.id, session, m)
+            && (m.from_kind != crate::im_gateway::MailboxSenderKind::Worker
+                || service.manager_store.worker_mail_allowed(
+                    provider,
+                    session,
+                    &m.from_id,
+                    Some(user),
+                ))
+    })
+}
+
+fn batch_fallback(workers: &[WorkerCallbackNotice], mails: &[MailboxCallbackNotice]) -> String {
+    let mut parts = Vec::new();
+    if !workers.is_empty() {
+        parts.push(format_fallback_user_notice(workers));
+    }
+    if !mails.is_empty() {
+        parts.push(format_mailbox_fallback_notice(mails));
+    }
+    parts.join("\n\n")
+}
+
+async fn deliver_batch_fallback(
+    service: &SharedImGatewayService,
+    provider: &ImProviderConfig,
+    route: &CallbackRoute,
+    session: &str,
+    workers: &[WorkerCallbackNotice],
+    mails: &[MailboxCallbackNotice],
+) -> CallbackTurnOutcome {
+    deliver_callback_parts(
+        service,
+        provider,
+        route,
+        session,
+        workers,
+        &batch_fallback(workers, mails),
+        false,
+        &[],
+        false,
+        mails,
+    )
+    .await
+}
+
+fn mail_delivery_id(provider: &str, session: &str, mails: &[MailboxCallbackNotice]) -> String {
+    let mut ids: Vec<_> = mails.iter().map(|m| m.mail_id.as_str()).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let key = serde_json::json!([provider, session, ids]).to_string();
+    format!("mailbox-{}", blake3::hash(key.as_bytes()))
+}
+
 pub(super) async fn dispatch_manager_callback_turn_with_mailbox(
     service: &SharedImGatewayService,
     key: &CallbackBucketKey,
@@ -972,8 +1123,21 @@ pub(super) async fn dispatch_manager_callback_turn_with_mailbox(
             provider_id = %key.provider_id,
             "skipping manager callback because provider was not found"
         );
-        return CallbackTurnOutcome::Completed;
+        return if mailbox_notices.is_empty() {
+            CallbackTurnOutcome::Completed
+        } else {
+            CallbackTurnOutcome::Rejected
+        };
     };
+    if !valid_batch(
+        service,
+        &provider,
+        &key.parent_session_key,
+        route,
+        mailbox_notices,
+    ) {
+        return CallbackTurnOutcome::Rejected;
+    }
     let mut active_notices = notices;
     if service
         .provider_client(&provider)
@@ -1071,6 +1235,7 @@ pub(super) async fn dispatch_manager_callback_turn_with_mailbox(
                 false,
                 &updates,
                 false,
+                &[],
             )
             .await;
         }
@@ -1094,22 +1259,15 @@ pub(super) async fn dispatch_manager_callback_turn_with_mailbox(
             runner_id = %effective.runner_id,
             "runner disabled during manager callback; delivering direct fallback notice"
         );
-        let fallback = if is_mailbox_only {
-            format_mailbox_fallback_notice(mailbox_notices)
-        } else {
-            format_fallback_user_notice(active_notices)
-        };
-        deliver_manager_callback_to_im(
+        return deliver_batch_fallback(
             service,
             &provider,
             route,
             &key.parent_session_key,
             active_notices,
-            &fallback,
-            false,
+            mailbox_notices,
         )
         .await;
-        return CallbackTurnOutcome::Completed;
     }
 
     let codex = managed_instructions::enabled_for_settings(&effective.settings);
@@ -1154,22 +1312,15 @@ pub(super) async fn dispatch_manager_callback_turn_with_mailbox(
                 session_key = %key.parent_session_key,
                 "manager session remained busy; delivering direct fallback notice without interrupting active turn"
             );
-            let fallback = if is_mailbox_only {
-                format_mailbox_fallback_notice(mailbox_notices)
-            } else {
-                format_fallback_user_notice(active_notices)
-            };
-            deliver_manager_callback_to_im(
+            return deliver_batch_fallback(
                 service,
                 &provider,
                 route,
                 &key.parent_session_key,
                 active_notices,
-                &fallback,
-                false,
+                mailbox_notices,
             )
             .await;
-            return CallbackTurnOutcome::Completed;
         }
         tokio::time::sleep(Duration::from_millis(CALLBACK_BUSY_POLL_INTERVAL_MS)).await;
     };
@@ -1333,7 +1484,7 @@ pub(super) async fn dispatch_manager_callback_turn_with_mailbox(
             crate::im_gateway::MANAGER_PROVIDER_ENV.to_string(),
             provider.id.clone(),
         );
-        let _mailbox_hop_guard = if is_callback_turn && !mailbox_notices.is_empty() {
+        let mailbox_hop_guard = if is_callback_turn && !mailbox_notices.is_empty() {
             let next_hop = mailbox_notices
                 .iter()
                 .map(|m| m.hop_count)
@@ -1366,6 +1517,18 @@ pub(super) async fn dispatch_manager_callback_turn_with_mailbox(
         let handler = enforcement
             .as_ref()
             .and_then(|guard| guard.app_server_approval_handler.clone());
+        if is_callback_turn
+            && !valid_batch(
+                service,
+                &provider,
+                &key.parent_session_key,
+                &current_route,
+                mailbox_notices,
+            )
+        {
+            outcome = CallbackTurnOutcome::Rejected;
+            break;
+        }
         let result = if is_callback_turn {
             match tokio::time::timeout(
                 callback_timeout_duration(),
@@ -1385,18 +1548,33 @@ pub(super) async fn dispatch_manager_callback_turn_with_mailbox(
                 .await
         };
 
+        drop(mailbox_hop_guard);
         drop(enforcement);
+        if is_callback_turn
+            && !valid_batch(
+                service,
+                &provider,
+                &key.parent_session_key,
+                &current_route,
+                mailbox_notices,
+            )
+        {
+            outcome = CallbackTurnOutcome::Rejected;
+            break;
+        }
         if let Ok(ref run_result) = result {
             if is_callback_turn && matches!(run_result.status, ExternalCliRunStatus::Stopped) {
-                if turn_baseline.as_ref().is_some_and(|baseline| {
-                    has_proactive_outbound_since(
-                        service,
-                        &provider,
-                        &current_route,
-                        &key.parent_session_key,
-                        baseline,
-                    )
-                }) {
+                if mailbox_notices.is_empty()
+                    && turn_baseline.as_ref().is_some_and(|baseline| {
+                        has_proactive_outbound_since(
+                            service,
+                            &provider,
+                            &current_route,
+                            &key.parent_session_key,
+                            baseline,
+                        )
+                    })
+                {
                     info!(
                         provider_id = %provider.id,
                         session_key = %key.parent_session_key,
@@ -1427,24 +1605,8 @@ pub(super) async fn dispatch_manager_callback_turn_with_mailbox(
                     } else {
                         "empty final reply"
                     };
-                    if is_mailbox_only {
-                        if run_failed {
-                            turn_baseline
-                                .as_ref()
-                                .filter(|baseline| {
-                                    !has_proactive_outbound_since(
-                                        service,
-                                        &provider,
-                                        &current_route,
-                                        &key.parent_session_key,
-                                        baseline,
-                                    )
-                                })
-                                .map(|_| format_mailbox_fallback_notice(mailbox_notices))
-                                .unwrap_or_default()
-                        } else {
-                            String::new()
-                        }
+                    if !mailbox_notices.is_empty() {
+                        batch_fallback(active_notices, mailbox_notices)
                     } else {
                         turn_baseline
                             .as_ref()
@@ -1499,20 +1661,8 @@ pub(super) async fn dispatch_manager_callback_turn_with_mailbox(
                     "manager callback runner execution failed"
                 );
                 if is_callback_turn {
-                    if is_mailbox_only {
-                        turn_baseline
-                            .as_ref()
-                            .filter(|baseline| {
-                                !has_proactive_outbound_since(
-                                    service,
-                                    &provider,
-                                    &current_route,
-                                    &key.parent_session_key,
-                                    baseline,
-                                )
-                            })
-                            .map(|_| format_mailbox_fallback_notice(mailbox_notices))
-                            .unwrap_or_default()
+                    if !mailbox_notices.is_empty() {
+                        batch_fallback(active_notices, mailbox_notices)
                     } else {
                         turn_baseline
                             .as_ref()
@@ -1535,11 +1685,31 @@ pub(super) async fn dispatch_manager_callback_turn_with_mailbox(
             }
         };
 
-        let suppress_silent_mailbox = is_callback_turn
-            && is_mailbox_only
-            && crate::im_gateway::is_no_action_response(&reply_text);
-        if !reply_text.trim().is_empty() && !suppress_silent_mailbox {
-            deliver_callback_parts(
+        let turn_mail = if is_callback_turn {
+            mailbox_notices
+        } else {
+            &[]
+        };
+        if !turn_mail.is_empty() && reply_text.trim().eq_ignore_ascii_case("NO_ACTION") {
+            if !active_notices.is_empty() {
+                // A mixed turn still owes the worker result to the same bound thread.
+                deliver_callback_parts(
+                    service,
+                    &provider,
+                    &current_route,
+                    &key.parent_session_key,
+                    active_notices,
+                    &format_fallback_user_notice(active_notices),
+                    false,
+                    &[],
+                    false,
+                    turn_mail,
+                )
+                .await;
+            }
+            outcome = CallbackTurnOutcome::Silent;
+        } else if !reply_text.trim().is_empty() {
+            let receipt = deliver_callback_parts(
                 service,
                 &provider,
                 &current_route,
@@ -1553,8 +1723,12 @@ pub(super) async fn dispatch_manager_callback_turn_with_mailbox(
                 true,
                 &[],
                 codex,
+                turn_mail,
             )
             .await;
+            if is_callback_turn {
+                outcome = receipt;
+            }
         }
 
         if codex {
@@ -1867,6 +2041,7 @@ pub(in crate::handlers::im_gateway) async fn deliver_manager_callback_to_im(
         consume_pending,
         &[],
         false,
+        &[],
     )
     .await;
 }
@@ -1882,7 +2057,11 @@ async fn deliver_callback_parts(
     consume_pending: bool,
     updates: &[WorkerUpdate],
     explicit_only: bool,
-) {
+    mails: &[MailboxCallbackNotice],
+) -> CallbackTurnOutcome {
+    if !valid_batch(service, provider, parent_session_key, route, mails) {
+        return CallbackTurnOutcome::Rejected;
+    }
     let Some(receive_id) = route
         .im_receive_id
         .as_deref()
@@ -1896,7 +2075,7 @@ async fn deliver_callback_parts(
                 .filter(|v| !v.is_empty())
         })
     else {
-        return;
+        return CallbackTurnOutcome::Rejected;
     };
     let receive_id_type = route
         .im_receive_id_type
@@ -1926,21 +2105,49 @@ async fn deliver_callback_parts(
             let file_name = callback_markdown_attachment_name(notices);
             let guide_message = callback_markdown_guide_message(notices, &file_name);
             let reply_target = route.thread_reply_target();
-            match feishu
-                .send_post_markdown_or_file(
-                    provider,
-                    &target,
-                    text,
-                    crate::im_gateway::feishu::FeishuMarkdownOverflowOptions {
-                        file_name: &file_name,
-                        guide_message: &guide_message,
-                        reply_to_message_id: reply_target,
-                        reply_in_thread: reply_target.is_some(),
-                        fallback_reply_to_root_id: None,
-                    },
-                )
-                .await
-            {
+            let delivery = if mails.is_empty() {
+                feishu
+                    .send_post_markdown_or_file(
+                        provider,
+                        &target,
+                        text,
+                        crate::im_gateway::feishu::FeishuMarkdownOverflowOptions {
+                            file_name: &file_name,
+                            guide_message: &guide_message,
+                            reply_to_message_id: reply_target,
+                            reply_in_thread: reply_target.is_some(),
+                            fallback_reply_to_root_id: None,
+                        },
+                    )
+                    .await
+            } else {
+                let id = mail_delivery_id(&provider.id, parent_session_key, mails);
+                let uuid = &id["mailbox-".len()..][..32];
+                let mut result = feishu
+                    .send_mailbox_markdown(provider, &target, text, reply_target, &file_name, uuid)
+                    .await;
+                for delay in [150, 450] {
+                    if !matches!(result, Err(bifrost_core::BifrostError::Network(_))) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    if !valid_batch(service, provider, parent_session_key, route, mails) {
+                        return CallbackTurnOutcome::Rejected;
+                    }
+                    result = feishu
+                        .send_mailbox_markdown(
+                            provider,
+                            &target,
+                            text,
+                            reply_target,
+                            &file_name,
+                            uuid,
+                        )
+                        .await;
+                }
+                result
+            };
+            match delivery {
                 Ok(delivery) => {
                     if let (Some(root_msg_id), Some(tid)) =
                         (reply_target, delivery.primary_thread_id())
@@ -1981,22 +2188,28 @@ async fn deliver_callback_parts(
             }
         }
         _ => match async {
-            let id = format!("callback-{}", {
-                let mut hash = blake3::Hasher::new();
-                hash.update(text.as_bytes());
-                for notice in notices {
-                    if let Ok(Some(task)) = service.manager_store.get_task(&notice.task_id) {
-                        hash.update(task.latest_run_id.as_deref().unwrap_or_default().as_bytes());
-                        hash.update(
-                            &task
-                                .pending_question
-                                .map_or(task.created_at, |q| q.created_at)
-                                .to_be_bytes(),
-                        );
+            let id = if !mails.is_empty() {
+                mail_delivery_id(&provider.id, parent_session_key, mails)
+            } else {
+                format!("callback-{}", {
+                    let mut hash = blake3::Hasher::new();
+                    hash.update(text.as_bytes());
+                    for notice in notices {
+                        if let Ok(Some(task)) = service.manager_store.get_task(&notice.task_id) {
+                            hash.update(
+                                task.latest_run_id.as_deref().unwrap_or_default().as_bytes(),
+                            );
+                            hash.update(
+                                &task
+                                    .pending_question
+                                    .map_or(task.created_at, |q| q.created_at)
+                                    .to_be_bytes(),
+                            );
+                        }
                     }
-                }
-                hash.finalize().to_hex()
-            });
+                    hash.finalize().to_hex()
+                })
+            };
             if let Some(wx) = client
                 .weixin()
                 .filter(|_| updates.iter().any(|u| u.question.is_some()))
@@ -2125,6 +2338,15 @@ async fn deliver_callback_parts(
         event_id: None,
         reaction_added: None,
     });
+    if mails.is_empty() {
+        return CallbackTurnOutcome::Completed;
+    }
+    match status {
+        MessageStatus::Success => CallbackTurnOutcome::Completed,
+        MessageStatus::Deferred if client.weixin().is_some() => CallbackTurnOutcome::Deferred,
+        MessageStatus::Failed => CallbackTurnOutcome::Retryable,
+        _ => CallbackTurnOutcome::Rejected,
+    }
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -3229,5 +3451,111 @@ mod tests {
         let wx_ev = build_synthetic_callback_event(&wx, &wx_route, "wx-cb:wx_user_b", "done");
         assert_eq!(wx_ev.source.chat_type.as_deref(), Some("p2p"));
         assert_eq!(wx_ev.source.user_id.as_deref(), Some("wx_user_b"));
+    }
+}
+
+#[cfg(test)]
+mod mailbox_batch_tests {
+    use super::*;
+    use crate::im_gateway::{MailboxMessageKind, MailboxSenderKind};
+
+    fn mail(id: &str) -> MailboxCallbackNotice {
+        MailboxCallbackNotice {
+            mail_id: id.into(),
+            from_kind: MailboxSenderKind::Manager,
+            from_id: "peer".into(),
+            from_label: None,
+            kind: MailboxMessageKind::Note,
+            topic: None,
+            body: "same message".into(),
+            hop_count: 0,
+        }
+    }
+
+    #[test]
+    fn mailbox_batch_id_distinguishes_equal_text_and_retries() {
+        let one = mail("one");
+        let two = mail("two");
+        let id = |m: &[MailboxCallbackNotice]| mail_delivery_id("wx", "wx:owner", m);
+        assert_ne!(
+            id(std::slice::from_ref(&one)),
+            id(std::slice::from_ref(&two))
+        );
+        let first = id(&[one.clone(), two.clone()]);
+        assert_eq!(first, id(&[two.clone(), one.clone()]));
+        assert_ne!(first, mail_delivery_id("wx", "other", &[two, one]));
+    }
+
+    #[test]
+    fn mailbox_mixed_fallback_contains_both_sources() {
+        let worker = WorkerCallbackNotice {
+            task_id: "wt_result".into(),
+            name: "builder".into(),
+            status: ManagerTaskStatus::Completed,
+            summary: Some("build finished".into()),
+            error: None,
+            pending_question: None,
+            runner_id: "mock".into(),
+            work_dir: ".".into(),
+            worktree_branch: None,
+            device_name: None,
+            result_id: None,
+            progress_card_message_id: None,
+        };
+        let text = batch_fallback(&[worker], &[mail("first")]);
+        assert!(text.contains("wt_result") && text.contains("same message"));
+    }
+    #[tokio::test]
+    async fn mailbox_weixin_replays_pending_once_and_preserves_distinct_equal_messages() {
+        use crate::im_gateway::{
+            delivery::Intent,
+            weixin::{weixin_tests::delivery_mock, WeixinProvider},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, requests) = delivery_mock().await;
+        let target = ImTarget {
+            id: "test".into(),
+            provider_id: cfg.id.clone(),
+            display_name: "test".into(),
+            receive_id_type: "open_id".into(),
+            receive_id: "user@im.wechat".into(),
+            default_msg_type: "text".into(),
+            enabled: true,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let id = |n| mail_delivery_id(&cfg.id, "wx:owner", &[mail(n)]);
+        let first = id("first");
+        let second = id("second");
+        let wx = WeixinProvider::new_with_data_dir(dir.path());
+        let err = wx
+            .text_intent(&cfg, &target, "same", Some(&first), Intent::WorkerResult)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            bifrost_core::BifrostError::DeliveryDeferred(_)
+        ));
+        assert!(requests.lock().is_empty());
+        drop(wx);
+        let wx = WeixinProvider::new_with_data_dir(dir.path());
+        let inbound = |mid: &str| {
+            serde_json::json!({"message_type":1,"message_id":mid,
+            "from_user_id":target.receive_id,"context_token":"mock-context","text":"hello"})
+        };
+        let mut other = cfg.clone();
+        other.app_id = Some("account-b".into());
+        wx.accept_inbound(&other, &mut inbound("B")).await.unwrap();
+        assert!(requests.lock().is_empty());
+        wx.accept_inbound(&cfg, &mut inbound("A")).await.unwrap();
+        assert_eq!(requests.lock().len(), 1);
+        for logical in [&first, &second, &second] {
+            wx.text_intent(&cfg, &target, "same", Some(logical), Intent::WorkerResult)
+                .await
+                .unwrap();
+        }
+        let sent = requests.lock();
+        assert_eq!(sent.len(), 2);
+        assert_ne!(sent[0]["msg"]["client_id"], sent[1]["msg"]["client_id"]);
     }
 }

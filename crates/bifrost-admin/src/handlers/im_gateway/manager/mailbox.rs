@@ -19,7 +19,7 @@ use crate::im_gateway::peer_registry::{
     is_excluded_peer_session_key, is_session_trusted_owner_for_peer_access, normalize_workspace_dir,
 };
 use crate::im_gateway::session_state::load_latest_session_state;
-use crate::im_gateway::types::ImProviderType;
+use crate::im_gateway::types::{ImProviderConfig, ImProviderType};
 
 use super::super::*;
 use super::callbacks::{CallbackRoute, MailboxCallbackNotice};
@@ -115,11 +115,100 @@ pub(super) async fn handle_manager_mailbox(
     error_response(StatusCode::NOT_FOUND, "Mailbox endpoint not found")
 }
 
+pub(super) fn thread_route(
+    service: &ImGatewayService,
+    provider_id: &str,
+    session: &str,
+) -> Option<CallbackRoute> {
+    let tail = session.strip_prefix(&format!("im:{provider_id}:group:"))?;
+    let (chat, thread) = tail.split_once(":thread:")?;
+    if chat.is_empty() || thread.is_empty() {
+        return None;
+    }
+    let store = &service.group_context_store;
+    let binding = if let Some(root) = thread.strip_prefix("root:") {
+        store.feishu_thread_binding_by_root_message(provider_id, chat, root)
+    } else {
+        store.feishu_thread_binding(provider_id, chat, thread)
+    }
+    .ok()??;
+    if binding.derived_session_key != session
+        || binding.root_message_id.trim().is_empty()
+        || binding.feishu_thread_id.trim().is_empty()
+    {
+        return None;
+    }
+    Some(CallbackRoute {
+        im_receive_id_type: Some("chat_id".into()),
+        im_receive_id: Some(chat.to_owned()),
+        im_reply_to_message_id: Some(binding.root_message_id),
+        im_reply_in_thread: true,
+        im_thread_id: Some(binding.feishu_thread_id),
+    })
+}
+
+pub(super) fn visible(
+    service: &ImGatewayService,
+    mail: &crate::im_gateway::MailboxMessage,
+) -> bool {
+    if mail.from_kind != MailboxSenderKind::Worker {
+        return true;
+    }
+    service
+        .provider_store
+        .mailbox_snapshot(&mail.provider_id)
+        .is_some_and(|(_lock, cfg)| {
+            service.manager_store.worker_mail_allowed(
+                &cfg,
+                &mail.to_session_key,
+                &mail.from_id,
+                None,
+            )
+        })
+}
+
+pub(super) fn unread_context(
+    dir: &std::path::Path,
+    store: &crate::im_gateway::ImManagerStore,
+    provider: &ImProviderConfig,
+    session: &str,
+    receiver: Option<&str>,
+    cli: &str,
+) -> Option<String> {
+    let mut mails = store
+        .list_mailbox_messages(
+            session,
+            Some(MailboxStatus::Unread),
+            crate::im_gateway::MAX_UNREAD_MAILBOX_CONTEXT_ITEMS,
+            now_ms(),
+        )
+        .ok()?;
+    mails.retain(|mail| mail.provider_id == provider.id);
+    if provider.provider_type == ImProviderType::Weixin && !mails.is_empty() {
+        let (_lock, cfg) =
+            crate::im_gateway::ImProviderStore::new(dir).mailbox_snapshot(&provider.id)?;
+        let user = receiver.or(provider.owner_open_id.as_deref())?;
+        if crate::im_gateway::weixin::WeixinProvider::binding(provider, user)
+            != crate::im_gateway::weixin::WeixinProvider::binding(&cfg, user)
+        {
+            return None;
+        }
+        mails.retain(|mail| {
+            mail.from_kind != MailboxSenderKind::Worker
+                || store.worker_mail_allowed(&cfg, session, &mail.from_id, Some(user))
+        });
+    }
+    crate::im_gateway::render_unread_mailbox_summary_block(&mails, cli, session)
+}
+
 fn resolve_callback_route_for_session(
     service: &ImGatewayService,
     provider_id: &str,
     session_key: &str,
 ) -> CallbackRoute {
+    if session_key.contains(":thread:") {
+        return thread_route(service, provider_id, session_key).unwrap_or_default();
+    }
     if let Ok(Some(binding)) = service.group_context_store.binding_by_session(session_key) {
         let thread_id = session_key
             .split_once(":thread:")
@@ -201,6 +290,78 @@ async fn handle_send_mailbox(
         Err(resp) => return resp,
     };
 
+    send_mailbox(service, payload).await
+}
+
+pub(in crate::handlers::im_gateway) fn runner_identity(
+    session: Option<&str>,
+    identity: &serde_json::Value,
+) -> Option<Vec<(String, String)>> {
+    use crate::im_gateway::{
+        MANAGER_PARENT_SESSION_ENV, MANAGER_PROVIDER_ENV, MANAGER_TASK_ID_ENV,
+    };
+    let task = identity["task"].as_str()?;
+    let parent = identity["parent"].as_str()?;
+    let provider = identity["provider"].as_str()?;
+    let relay = identity["relay"].as_str()?;
+    let (port, nonce) = relay.split_once(':')?;
+    if [task, parent, provider]
+        .iter()
+        .any(|s| s.trim().is_empty() || s.len() > 1024 || s.chars().any(char::is_control))
+        || port.parse::<u16>().ok()? == 0
+        || uuid::Uuid::parse_str(nonce).is_err()
+        || session? != format!("{WORKER_SESSION_KEY_PREFIX}{provider}:{task}")
+    {
+        return None;
+    }
+    Some(
+        [
+            (MANAGER_TASK_ID_ENV, task),
+            (MANAGER_PARENT_SESSION_ENV, parent),
+            (MANAGER_PROVIDER_ENV, provider),
+            ("BIFROST_WORKER_RELAY", relay),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect(),
+    )
+}
+
+pub(super) async fn remote_report(
+    service: &SharedImGatewayService,
+    task: &super::ManagerTask,
+    frame: &str,
+) -> bool {
+    let Ok(payload) = serde_json::from_str::<SendMailboxRequest>(frame) else {
+        return false;
+    };
+    if payload.from_kind.as_deref() != Some("worker")
+        || payload.from_task_id.as_deref() != Some(&task.task_id)
+        || payload.provider_id.as_deref() != Some(&task.provider_id)
+        || payload.to_session_key.as_deref() != Some(&task.parent_session_key)
+        || payload.from_id.is_some()
+        || payload.from_label.is_some()
+        || !service
+            .manager_store
+            .get_task(&task.task_id)
+            .ok()
+            .flatten()
+            .is_some_and(|current| {
+                current.status.is_active()
+                    && current.device_selector.is_some()
+                    && current.worker_session_key == task.worker_session_key
+                    && current.device_selector == task.device_selector
+            })
+    {
+        return false;
+    }
+    send_mailbox(service, payload).await.status().is_success()
+}
+
+async fn send_mailbox(
+    service: &SharedImGatewayService,
+    payload: SendMailboxRequest,
+) -> Response<BoxBody> {
     let body = payload.body.trim();
     if body.is_empty() {
         return error_response(StatusCode::BAD_REQUEST, "Mailbox message body is required");
@@ -526,6 +687,33 @@ async fn handle_send_mailbox(
         .filter(|v| *v > 0)
         .map(|s| s.min(30 * 24 * 60 * 60).saturating_mul(1_000));
 
+    let callback_route = if to_session_key.contains(":thread:") {
+        let Some(route) = thread_route(service, &provider_id, &to_session_key) else {
+            return error_response(
+                StatusCode::FORBIDDEN,
+                "Missing or mismatched thread binding",
+            );
+        };
+        route
+    } else {
+        callback_route
+    };
+    let snapshot = if from_kind == MailboxSenderKind::Worker {
+        let Some((lock, cfg)) = service.provider_store.mailbox_snapshot(&provider_id) else {
+            return error_response(StatusCode::FORBIDDEN, "Worker provider unavailable");
+        };
+        if !service.manager_store.worker_mail_allowed(
+            &cfg,
+            &to_session_key,
+            &from_id,
+            callback_route.im_receive_id.as_deref(),
+        ) {
+            return error_response(StatusCode::FORBIDDEN, "Worker account binding mismatch");
+        }
+        Some(lock)
+    } else {
+        None
+    };
     let outcome = match service.manager_store.send_mailbox_message(
         NewMailboxMessage {
             mail_id: None,
@@ -551,6 +739,10 @@ async fn handle_send_mailbox(
         Err(error) => return error_response(StatusCode::BAD_REQUEST, &error),
     };
 
+    drop(snapshot);
+    if outcome.deduplicated && !visible(service, &outcome.message) {
+        return error_response(StatusCode::FORBIDDEN, "Mailbox account mismatch");
+    }
     let mut woke = false;
     if outcome.should_notify && service.provider_store.get(&provider_id).is_some() {
         let notice = MailboxCallbackNotice::from_message(&outcome.message);
@@ -650,7 +842,7 @@ fn handle_list_mailbox(
         Ok(messages) => json_response(&serde_json::json!({
             "sessionKey": session_key,
             "status": raw_status.to_ascii_lowercase(),
-            "messages": messages,
+            "messages": messages.into_iter().filter(|m| visible(service,m)).collect::<Vec<_>>(),
         })),
         Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &error),
     }
@@ -685,10 +877,19 @@ fn handle_read_mailbox(
         .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0" | "no"))
         .unwrap_or(true);
 
-    match service
-        .manager_store
-        .read_mailbox_message(mail_id, expected_session, mark_read, now_ms())
-    {
+    // Hold the same provider generation through the read/status transaction.
+    let snapshot = service.provider_store.mailbox_accounts();
+    let accounts = snapshot
+        .as_ref()
+        .map(|(_, p)| p.as_slice())
+        .unwrap_or_default();
+    match service.manager_store.read_mailbox_message_for(
+        mail_id,
+        expected_session,
+        mark_read,
+        now_ms(),
+        Some(accounts),
+    ) {
         Ok(MailboxReadOutcome::Found(message)) => json_response(&serde_json::json!({
             "message": message,
         })),
@@ -733,10 +934,18 @@ async fn handle_ack_mailbox(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    match service
-        .manager_store
-        .ack_mailbox_messages(&ids, expected_session, now_ms())
-    {
+    // Hold the same provider generation through the read/status transaction.
+    let snapshot = service.provider_store.mailbox_accounts();
+    let accounts = snapshot
+        .as_ref()
+        .map(|(_, p)| p.as_slice())
+        .unwrap_or_default();
+    match service.manager_store.ack_mailbox_messages_for(
+        &ids,
+        expected_session,
+        now_ms(),
+        Some(accounts),
+    ) {
         Ok(MailboxAckOutcome::Acked {
             messages,
             not_found_ids,

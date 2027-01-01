@@ -27,6 +27,7 @@
 | [im-channel-delivery-policy.md](./im-channel-delivery-policy.md) | IM 分层投递 | 3 | CLI 格式与逐项回执、微信静默进度与发送预算、文字决策、结果恢复和飞书回归（隔离 mock） |
 | [codex-managed-prompts.md](./codex-managed-prompts.md) | Codex 管家与 Worker 分层 | 4 | 真实 app-server 线程指令、目录隔离、首轮、续接、回调身份与按轮读取 |
 | [im-agent-manager.md](./im-agent-manager.md) | IM Gateway Agent Manager 模式 | 9 | Provider 级独立开关（默认 manager）、多 Provider 隔离工作区、异步 Worker 派发、飞书进度卡冻结与底部滚动（含双锚点与话题路由保留）、话题 Priority Worker Context、防递归与并发上限、Choice Card 决策转发、Git Worktree 隔离与回收、本机 CLI 会话接管、跨设备 Remote Invoke 调度及 WebUI 联调 |
+| [im-manager-mailbox.md](./im-manager-mailbox.md) | Manager Mailbox | 7 | 账号轮换、通知确认、远端回报、话题、限流与回调生命周期 |
 | [im-agent-manager-schedules.md](./im-agent-manager-schedules.md) | Agent Manager 定时唤醒任务 | 7 | Once/Cron/Interval 触发器、Preview/幂等创建、原生飞书 post 气泡交付、NO_ACTION 静默与一次性自动停用、后台 Worker 防越权、最小间隔与连续失败自动熔断/恢复、WebUI 亮暗双主题与 CLI 运维闭环 |
 | [ci-e2e-runner.md](./ci-e2e-runner.md) | CI E2E Runner 并发稳定性 | 1 | 支持的 Runner、配置与会话回归；已移除退役浏览器 Runner 的场景。 |
 | [tls-interception-priority.md](./tls-interception-priority.md) | TLS 解包优先级 | 5 | `Rules > Domain > App > Client IP > Global` 决策顺序、同层 Passthrough 优先、Domain Passthrough 覆盖 App Force Intercept、真实 HTTPS CONNECT 不解包且不注入 Badge、Settings 浅色/暗色主题提示，以及 `*Browser*` 按应用名强制解包 HTTPS |
