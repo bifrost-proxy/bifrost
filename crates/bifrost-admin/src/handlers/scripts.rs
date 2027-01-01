@@ -119,7 +119,14 @@ impl ScriptManager {
             let mut result = if let Some((content, name)) = Self::inline_script(script_name, ctx) {
                 let mut result = self
                     .engine
-                    .test_script(ScriptType::Request, content, Some(request), None, ctx)
+                    .execute_inline_rule(
+                        ScriptType::Request,
+                        content,
+                        Some(request),
+                        None,
+                        ctx,
+                        None,
+                    )
                     .await;
                 result.script_name = format!("{{{name}}}");
                 Self::apply_request_test_result(request, &result);
@@ -150,13 +157,13 @@ impl ScriptManager {
             let mut result = if let Some((content, name)) = Self::inline_script(script_name, ctx) {
                 let mut result = self
                     .engine
-                    .test_script_with_config(
+                    .execute_inline_rule(
                         ScriptType::Request,
                         content,
                         Some(request),
                         None,
                         ctx,
-                        cfg,
+                        Some(cfg),
                     )
                     .await;
                 result.script_name = format!("{{{name}}}");
@@ -187,7 +194,14 @@ impl ScriptManager {
             let mut result = if let Some((content, name)) = Self::inline_script(script_name, ctx) {
                 let mut result = self
                     .engine
-                    .test_script(ScriptType::Response, content, None, Some(response), ctx)
+                    .execute_inline_rule(
+                        ScriptType::Response,
+                        content,
+                        None,
+                        Some(response),
+                        ctx,
+                        None,
+                    )
                     .await;
                 result.script_name = format!("{{{name}}}");
                 Self::apply_response_test_result(response, &result);
@@ -218,13 +232,13 @@ impl ScriptManager {
             let mut result = if let Some((content, name)) = Self::inline_script(script_name, ctx) {
                 let mut result = self
                     .engine
-                    .test_script_with_config(
+                    .execute_inline_rule(
                         ScriptType::Response,
                         content,
                         None,
                         Some(response),
                         ctx,
-                        cfg,
+                        Some(cfg),
                     )
                     .await;
                 result.script_name = format!("{{{name}}}");

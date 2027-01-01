@@ -2,6 +2,8 @@ mod builtins;
 mod engine;
 mod error;
 mod pac;
+mod process;
+pub use process::run_script_worker;
 mod sandbox;
 mod types;
 

@@ -16,6 +16,7 @@ path = "src/main.rs"
 test = false
 
 [dependencies]
+bifrost-sandbox = { path = "../bifrost-sandbox" }
 bifrost-vpn = { path = "../bifrost-vpn" }
 bifrost-admin = { path = "../bifrost-admin" }
 bifrost-command = { path = "../bifrost-command" }

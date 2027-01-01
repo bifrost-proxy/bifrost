@@ -1,5 +1,8 @@
 pub mod docs;
+mod process;
 mod proxy_bridge;
+use bifrost_sandbox::pool::{self, Workload};
+pub use process::run_repl_worker;
 mod rewrite;
 #[cfg(test)]
 mod tests;
@@ -213,6 +216,7 @@ struct ReplEvalRequest {
     reply: oneshot::Sender<Result<ReplEvalOutcome>>,
 }
 
+#[derive(Serialize, Deserialize)]
 struct ReplEvalOutcome {
     value: Value,
     logs: Vec<String>,
@@ -223,6 +227,8 @@ struct ReplEvalOutcome {
 }
 
 struct ReplSessionHandle {
+    // Dropping the manager's handle also cancels an active isolated turn.
+    _lifetime: Arc<()>,
     tx: mpsc::Sender<ReplEvalRequest>,
     last_used: Instant,
     eval_count: u64,
@@ -305,11 +311,17 @@ impl ReplManager {
             }
         }
 
-        let tx =
-            spawn_repl_session_thread(session_id.to_string(), self.services.clone(), tokio_handle)?;
+        let lifetime = Arc::new(());
+        let tx = spawn_repl_session_thread(
+            session_id.to_string(),
+            self.services.clone(),
+            tokio_handle,
+            Arc::downgrade(&lifetime),
+        )?;
         sessions.insert(
             session_id.to_string(),
             ReplSessionHandle {
+                _lifetime: lifetime,
                 tx: tx.clone(),
                 last_used: now,
                 eval_count: 0,
@@ -502,6 +514,7 @@ fn spawn_repl_session_thread(
     session_id: String,
     services: Arc<ReplHostServices>,
     tokio_handle: TokioHandle,
+    lifetime: std::sync::Weak<()>,
 ) -> Result<mpsc::Sender<ReplEvalRequest>> {
     let (tx, rx) = mpsc::channel::<ReplEvalRequest>(16);
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
@@ -510,7 +523,11 @@ fn spawn_repl_session_thread(
     std::thread::Builder::new()
         .name(thread_name)
         .spawn(move || {
-            run_repl_worker_loop(session_id, services, tokio_handle, rx, ready_tx);
+            if pool::isolated(Workload::Repl) {
+                process::session_loop(session_id, services, tokio_handle, rx, ready_tx, lifetime);
+            } else {
+                run_repl_worker_loop(session_id, services, tokio_handle, rx, ready_tx);
+            }
         })
         .map_err(|e| {
             AutomationError::ComputerUse(format!("failed to spawn repl worker thread: {e}"))
@@ -531,12 +548,18 @@ struct ReplWorkerRuntime {
     idle_notify: Arc<Notify>,
 }
 
+enum BindingHost {
+    Local(Arc<ReplHostServices>),
+    Parent(pool::Host),
+}
+
 async fn init_repl_runtime(
     session_id: &str,
-    services: &Arc<ReplHostServices>,
+    bindings: BindingHost,
+    abort: &AbortSwitch,
     tokio_handle: &TokioHandle,
 ) -> Result<ReplWorkerRuntime> {
-    let interrupt = Arc::new(InterruptControl::new(services.abort_switch.clone()));
+    let interrupt = Arc::new(InterruptControl::new(abort.clone()));
     let interrupt_cb = interrupt.clone();
     let context =
         bifrost_sandbox::async_session(MEMORY_LIMIT_BYTES, MAX_STACK_SIZE_BYTES, move || {
@@ -554,7 +577,7 @@ async fn init_repl_runtime(
                 &ctx,
                 session_id.to_string(),
                 eval_state.clone(),
-                services.clone(),
+                bindings,
                 tokio_handle.clone(),
                 interrupt.clone(),
                 in_flight_async.clone(),
@@ -597,7 +620,14 @@ fn run_repl_worker_loop(
         services
             .computer
             .clear_session_screenshot_frame(&session_id);
-        let worker = match init_repl_runtime(&session_id, &services, &tokio_handle).await {
+        let worker = match init_repl_runtime(
+            &session_id,
+            BindingHost::Local(services.clone()),
+            &services.abort_switch,
+            &tokio_handle,
+        )
+        .await
+        {
             Ok(parts) => parts,
             Err(e) => {
                 let _ = ready_tx.send(Err(e));
@@ -668,7 +698,7 @@ fn install_host_bindings<'js>(
     ctx: &Ctx<'js>,
     session_id: String,
     eval_state: Rc<RefCell<EvalContextState>>,
-    services: Arc<ReplHostServices>,
+    bindings: BindingHost,
     tokio_handle: TokioHandle,
     interrupt: Arc<InterruptControl>,
     in_flight_async: Arc<AtomicUsize>,
@@ -676,6 +706,213 @@ fn install_host_bindings<'js>(
 ) -> Result<()> {
     let globals = ctx.globals();
 
+    match bindings {
+        BindingHost::Parent(host) => process::install(
+            ctx,
+            host,
+            eval_state.clone(),
+            in_flight_async.clone(),
+            idle_notify.clone(),
+        )
+        .map_err(|e| AutomationError::ComputerUse(format!("bind sandbox bridge: {e}")))?,
+        BindingHost::Local(services) => install_local_bindings(
+            ctx,
+            session_id,
+            eval_state.clone(),
+            services,
+            tokio_handle.clone(),
+            interrupt.clone(),
+            in_flight_async.clone(),
+            idle_notify.clone(),
+        )?,
+    }
+    // __bifrost_sleep(ms) - synchronous (backward compatible)
+    {
+        let st = eval_state.clone();
+        let intr = interrupt.clone();
+        let func = Function::new(ctx.clone(), move |ms: f64| -> String {
+            let requested = if ms.is_finite() && ms > 0.0 {
+                (ms as u64).min(MAX_TIMEOUT_MS)
+            } else {
+                0
+            };
+            let target_end = now_epoch_ms().saturating_add(requested);
+            let deadline = st.borrow().deadline_epoch_ms;
+            loop {
+                if intr.abort_switch.is_aborted() {
+                    intr.aborted.store(true, Ordering::SeqCst);
+                    return host_err_json("aborted", "automation aborted during sleep");
+                }
+                let now = now_epoch_ms();
+                if deadline > 0 && now >= deadline {
+                    intr.timed_out.store(true, Ordering::SeqCst);
+                    return host_err_json("timeout", "repl execution timed out during sleep");
+                }
+                if now >= target_end {
+                    return "null".to_string();
+                }
+                let mut wait = target_end.saturating_sub(now).min(SLEEP_SLICE_MS);
+                if deadline > 0 {
+                    wait = wait.min(deadline.saturating_sub(now).max(1));
+                }
+                std::thread::sleep(Duration::from_millis(wait));
+            }
+        })
+        .map_err(|e| AutomationError::ComputerUse(format!("bind __bifrost_sleep: {e}")))?;
+        globals
+            .set("__bifrost_sleep", func)
+            .map_err(|e| AutomationError::ComputerUse(format!("set __bifrost_sleep: {e}")))?;
+    }
+
+    // __bifrost_sleep_async(ms) -> Promise<Option<String>>
+    {
+        let st = eval_state.clone();
+        let handle = tokio_handle.clone();
+        let intr = interrupt.clone();
+        let in_flight = in_flight_async.clone();
+        let idle = idle_notify.clone();
+        let func = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, ms: f64| -> js::Result<Promise<'js>> {
+                if let Some(err_json) = check_interrupt_host_error(&intr) {
+                    return Promise::wrap_future(&ctx, async move { Some(err_json) });
+                }
+                let requested = if ms.is_finite() && ms > 0.0 {
+                    (ms as u64).min(MAX_TIMEOUT_MS)
+                } else {
+                    0
+                };
+                if requested == 0 {
+                    return Promise::wrap_future(&ctx, async move { Some("null".to_string()) });
+                }
+                let (deadline_ms, eval_cancel) = {
+                    let s = st.borrow();
+                    (s.deadline_epoch_ms, s.eval_cancel.clone())
+                };
+                let guard = InFlightGuard::enter(&in_flight, &idle);
+                let intr = intr.clone();
+                let (tx, rx) = oneshot::channel::<Option<String>>();
+
+                handle.spawn(async move {
+                    let out = tokio::select! {
+                        biased;
+                        _ = eval_cancel.notified() => None,
+                        _ = wait_for_abort(&intr) => {
+                            Some(host_err_json("aborted", "automation aborted during sleep"))
+                        }
+                        _ = wait_for_deadline(deadline_ms, &intr) => {
+                            Some(host_err_json("timeout", "repl execution timed out during sleep"))
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(requested)) => {
+                            Some("null".to_string())
+                        }
+                    };
+                    let _ = tx.send(out);
+                });
+
+                Promise::wrap_future(&ctx, async move {
+                    let _guard = guard;
+                    rx.await.ok().flatten()
+                })
+            },
+        )
+        .map_err(|e| AutomationError::ComputerUse(format!("bind __bifrost_sleep_async: {e}")))?;
+        globals
+            .set("__bifrost_sleep_async", func)
+            .map_err(|e| AutomationError::ComputerUse(format!("set __bifrost_sleep_async: {e}")))?;
+    }
+
+    // __bifrost_log(level, msg)
+    {
+        let st = eval_state.clone();
+        let func = Function::new(ctx.clone(), move |level: String, msg: String| {
+            let mut state = st.borrow_mut();
+            if state.logs.len() >= MAX_LOGS_PER_EVAL {
+                state.dropped_logs = state.dropped_logs.saturating_add(1);
+                return;
+            }
+            let truncated = truncate_chars(&msg, MAX_LOG_LINE_CHARS);
+            let formatted = match level.as_str() {
+                "warn" => format!("[warn] {truncated}"),
+                "error" => format!("[error] {truncated}"),
+                _ => truncated,
+            };
+            state.logs.push(formatted);
+        })
+        .map_err(|e| AutomationError::ComputerUse(format!("bind __bifrost_log: {e}")))?;
+        globals
+            .set("__bifrost_log", func)
+            .map_err(|e| AutomationError::ComputerUse(format!("set __bifrost_log: {e}")))?;
+    }
+
+    // __bifrost_emit_image(mime, b64)
+    {
+        let st = eval_state.clone();
+        let func = Function::new(ctx.clone(), move |mime: String, b64: String| -> bool {
+            let mut state = st.borrow_mut();
+            if b64.trim().is_empty() {
+                return false;
+            }
+            if state.images.len() >= MAX_IMAGES_PER_EVAL {
+                state.dropped_images = state.dropped_images.saturating_add(1);
+                return false;
+            }
+            let mime_type = if mime.trim().is_empty() {
+                "image/png".to_string()
+            } else {
+                mime.trim().to_string()
+            };
+            state.images.push(ReplImage {
+                mime_type,
+                data_base64: b64,
+            });
+            true
+        })
+        .map_err(|e| AutomationError::ComputerUse(format!("bind __bifrost_emit_image: {e}")))?;
+        globals
+            .set("__bifrost_emit_image", func)
+            .map_err(|e| AutomationError::ComputerUse(format!("set __bifrost_emit_image: {e}")))?;
+    }
+
+    // __bifrost_help(topic)
+    {
+        let st = eval_state;
+        let func = Function::new(ctx.clone(), move |topic: String| -> String {
+            let state = st.borrow();
+            render_repl_docs(
+                Some(topic.as_str()),
+                state.computer_scope,
+                state.browser_scope,
+            )
+        })
+        .map_err(|e| AutomationError::ComputerUse(format!("bind __bifrost_help: {e}")))?;
+        globals
+            .set("__bifrost_help", func)
+            .map_err(|e| AutomationError::ComputerUse(format!("set __bifrost_help: {e}")))?;
+    }
+
+    ctx.eval::<(), _>(docs::BOOTSTRAP_JS).map_err(|e| {
+        let detail = extract_js_exception(ctx)
+            .map(|f| f.message)
+            .unwrap_or_else(|| e.to_string());
+        AutomationError::ComputerUse(format!("repl bootstrap failed: {detail}"))
+    })?;
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn install_local_bindings<'js>(
+    ctx: &Ctx<'js>,
+    session_id: String,
+    eval_state: Rc<RefCell<EvalContextState>>,
+    services: Arc<ReplHostServices>,
+    tokio_handle: TokioHandle,
+    interrupt: Arc<InterruptControl>,
+    in_flight_async: Arc<AtomicUsize>,
+    idle_notify: Arc<Notify>,
+) -> Result<()> {
+    let globals = ctx.globals();
     // __bifrost_computer(op, argsJson) - synchronous (backward compatible)
     {
         let st = eval_state.clone();
@@ -957,154 +1194,6 @@ fn install_host_bindings<'js>(
         })?;
     }
 
-    // __bifrost_sleep(ms) - synchronous (backward compatible)
-    {
-        let st = eval_state.clone();
-        let intr = interrupt.clone();
-        let func = Function::new(ctx.clone(), move |ms: f64| -> String {
-            let requested = if ms.is_finite() && ms > 0.0 {
-                (ms as u64).min(MAX_TIMEOUT_MS)
-            } else {
-                0
-            };
-            let target_end = now_epoch_ms().saturating_add(requested);
-            let deadline = st.borrow().deadline_epoch_ms;
-            loop {
-                if intr.abort_switch.is_aborted() {
-                    intr.aborted.store(true, Ordering::SeqCst);
-                    return host_err_json("aborted", "automation aborted during sleep");
-                }
-                let now = now_epoch_ms();
-                if deadline > 0 && now >= deadline {
-                    intr.timed_out.store(true, Ordering::SeqCst);
-                    return host_err_json("timeout", "repl execution timed out during sleep");
-                }
-                if now >= target_end {
-                    return "null".to_string();
-                }
-                let mut wait = target_end.saturating_sub(now).min(SLEEP_SLICE_MS);
-                if deadline > 0 {
-                    wait = wait.min(deadline.saturating_sub(now).max(1));
-                }
-                std::thread::sleep(Duration::from_millis(wait));
-            }
-        })
-        .map_err(|e| AutomationError::ComputerUse(format!("bind __bifrost_sleep: {e}")))?;
-        globals
-            .set("__bifrost_sleep", func)
-            .map_err(|e| AutomationError::ComputerUse(format!("set __bifrost_sleep: {e}")))?;
-    }
-
-    // __bifrost_sleep_async(ms) -> Promise<Option<String>>
-    {
-        let st = eval_state.clone();
-        let handle = tokio_handle.clone();
-        let intr = interrupt.clone();
-        let in_flight = in_flight_async.clone();
-        let idle = idle_notify.clone();
-        let func = Function::new(
-            ctx.clone(),
-            move |ctx: Ctx<'js>, ms: f64| -> js::Result<Promise<'js>> {
-                if let Some(err_json) = check_interrupt_host_error(&intr) {
-                    return Promise::wrap_future(&ctx, async move { Some(err_json) });
-                }
-                let requested = if ms.is_finite() && ms > 0.0 {
-                    (ms as u64).min(MAX_TIMEOUT_MS)
-                } else {
-                    0
-                };
-                if requested == 0 {
-                    return Promise::wrap_future(&ctx, async move { Some("null".to_string()) });
-                }
-                let (deadline_ms, eval_cancel) = {
-                    let s = st.borrow();
-                    (s.deadline_epoch_ms, s.eval_cancel.clone())
-                };
-                let guard = InFlightGuard::enter(&in_flight, &idle);
-                let intr = intr.clone();
-                let (tx, rx) = oneshot::channel::<Option<String>>();
-
-                handle.spawn(async move {
-                    let out = tokio::select! {
-                        biased;
-                        _ = eval_cancel.notified() => None,
-                        _ = wait_for_abort(&intr) => {
-                            Some(host_err_json("aborted", "automation aborted during sleep"))
-                        }
-                        _ = wait_for_deadline(deadline_ms, &intr) => {
-                            Some(host_err_json("timeout", "repl execution timed out during sleep"))
-                        }
-                        _ = tokio::time::sleep(Duration::from_millis(requested)) => {
-                            Some("null".to_string())
-                        }
-                    };
-                    let _ = tx.send(out);
-                });
-
-                Promise::wrap_future(&ctx, async move {
-                    let _guard = guard;
-                    rx.await.ok().flatten()
-                })
-            },
-        )
-        .map_err(|e| AutomationError::ComputerUse(format!("bind __bifrost_sleep_async: {e}")))?;
-        globals
-            .set("__bifrost_sleep_async", func)
-            .map_err(|e| AutomationError::ComputerUse(format!("set __bifrost_sleep_async: {e}")))?;
-    }
-
-    // __bifrost_log(level, msg)
-    {
-        let st = eval_state.clone();
-        let func = Function::new(ctx.clone(), move |level: String, msg: String| {
-            let mut state = st.borrow_mut();
-            if state.logs.len() >= MAX_LOGS_PER_EVAL {
-                state.dropped_logs = state.dropped_logs.saturating_add(1);
-                return;
-            }
-            let truncated = truncate_chars(&msg, MAX_LOG_LINE_CHARS);
-            let formatted = match level.as_str() {
-                "warn" => format!("[warn] {truncated}"),
-                "error" => format!("[error] {truncated}"),
-                _ => truncated,
-            };
-            state.logs.push(formatted);
-        })
-        .map_err(|e| AutomationError::ComputerUse(format!("bind __bifrost_log: {e}")))?;
-        globals
-            .set("__bifrost_log", func)
-            .map_err(|e| AutomationError::ComputerUse(format!("set __bifrost_log: {e}")))?;
-    }
-
-    // __bifrost_emit_image(mime, b64)
-    {
-        let st = eval_state.clone();
-        let func = Function::new(ctx.clone(), move |mime: String, b64: String| -> bool {
-            let mut state = st.borrow_mut();
-            if b64.trim().is_empty() {
-                return false;
-            }
-            if state.images.len() >= MAX_IMAGES_PER_EVAL {
-                state.dropped_images = state.dropped_images.saturating_add(1);
-                return false;
-            }
-            let mime_type = if mime.trim().is_empty() {
-                "image/png".to_string()
-            } else {
-                mime.trim().to_string()
-            };
-            state.images.push(ReplImage {
-                mime_type,
-                data_base64: b64,
-            });
-            true
-        })
-        .map_err(|e| AutomationError::ComputerUse(format!("bind __bifrost_emit_image: {e}")))?;
-        globals
-            .set("__bifrost_emit_image", func)
-            .map_err(|e| AutomationError::ComputerUse(format!("set __bifrost_emit_image: {e}")))?;
-    }
-
     // __bifrost_proxy_api(surface, op, argsJson) - synchronous bridge to local Bifrost Admin API
     {
         let st = eval_state.clone();
@@ -1274,30 +1363,6 @@ fn install_host_bindings<'js>(
                 AutomationError::ComputerUse(format!("set __bifrost_proxy_api_async: {e}"))
             })?;
     }
-
-    // __bifrost_help(topic)
-    {
-        let st = eval_state;
-        let func = Function::new(ctx.clone(), move |topic: String| -> String {
-            let state = st.borrow();
-            render_repl_docs(
-                Some(topic.as_str()),
-                state.computer_scope,
-                state.browser_scope,
-            )
-        })
-        .map_err(|e| AutomationError::ComputerUse(format!("bind __bifrost_help: {e}")))?;
-        globals
-            .set("__bifrost_help", func)
-            .map_err(|e| AutomationError::ComputerUse(format!("set __bifrost_help: {e}")))?;
-    }
-
-    ctx.eval::<(), _>(docs::BOOTSTRAP_JS).map_err(|e| {
-        let detail = extract_js_exception(ctx)
-            .map(|f| f.message)
-            .unwrap_or_else(|| e.to_string());
-        AutomationError::ComputerUse(format!("repl bootstrap failed: {detail}"))
-    })?;
 
     Ok(())
 }
