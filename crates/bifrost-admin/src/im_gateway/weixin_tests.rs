@@ -3725,3 +3725,6 @@ async fn delivery_policy_revises_only_unconfirmed_worker_fragments() {
         "queued result"
     );
 }
+
+#[path = "weixin/table_tests.rs"]
+mod table_tests;

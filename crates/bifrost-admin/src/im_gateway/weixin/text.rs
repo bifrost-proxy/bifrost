@@ -4,6 +4,11 @@ impl WeixinProvider {
     /// Weixin normally needs a blank line for a visible paragraph break, but
     /// inserting one between Markdown table rows terminates the table.
     pub(super) fn render_text_for_weixin(text: &str) -> String {
+        Self::render_with_tables(text).0
+    }
+
+    pub(super) fn render_with_tables(text: &str) -> (String, Vec<std::ops::Range<usize>>) {
+        let mut tables: Vec<std::ops::Range<usize>> = Vec::new();
         let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
         let mut lines = normalized.split('\n').peekable();
         let mut rendered = String::with_capacity(normalized.len());
@@ -28,7 +33,13 @@ impl WeixinProvider {
                     let count = if continuation { 1 } else { breaks.max(2) };
                     rendered.extend(std::iter::repeat_n('\n', count));
                 }
+                let start = rendered.len();
                 rendered.push_str(line);
+                if continuation {
+                    tables.last_mut().unwrap().end = rendered.len();
+                } else if in_table {
+                    tables.push(start..rendered.len());
+                }
                 breaks = 0;
             }
             if lines.peek().is_some() {
@@ -38,7 +49,7 @@ impl WeixinProvider {
         if breaks > 0 {
             rendered.extend(std::iter::repeat_n('\n', breaks.max(2)));
         }
-        rendered
+        (rendered, tables)
     }
 }
 

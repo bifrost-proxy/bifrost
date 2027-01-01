@@ -1,4 +1,5 @@
 mod delivery;
+mod table;
 mod text;
 use super::delivery::Intent;
 use std::collections::{BTreeMap, HashMap};
@@ -1444,6 +1445,15 @@ impl WeixinProvider {
                 pending.file_name
             )));
         }
+        self.upload_media_bytes(config, target, pending).await
+    }
+
+    async fn upload_media_bytes(
+        &self,
+        config: &ImProviderConfig,
+        target: &ImTarget,
+        pending: PendingOutboundMedia,
+    ) -> Result<UploadedOutboundMedia> {
         let base_url = Self::base_url(config);
         let bot_token = Self::bot_token(config)?;
         let mut aes_key = [0u8; 16];

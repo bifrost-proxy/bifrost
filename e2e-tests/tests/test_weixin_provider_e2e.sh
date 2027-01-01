@@ -737,8 +737,12 @@ assert end["item_list"][0]["tool_call_result_item"]["status"] == "failed"
 assert send("--progress","success",*ids,success=False)["status"] == "failed"
 remaining = 16 - caps()["attempts"]
 assert remaining == 2
-for i in range(remaining):
-    send("--text",f"mock item {i}")
+wide = "Team | Mon | Tue | Wed | Thu | Fri\n--- | ---: | ---: | ---: | ---: | ---:\nWest | 10 | 12 | 14 | 16 | 18"
+send("--text", wide)
+assert messages()[-1]["item_list"][0]["type"] == 2
+# Only one proactive attempt remains. Keep the full report as a single text item.
+send("--text", "Budget\n" + wide)
+assert messages()[-1]["item_list"][0]["text_item"]["text"] == "Budget\n\n" + wide
 r = send("--text","pending one","--post","pending two",success=False)
 assert r["status"] == "deferred" and all(v["status"]=="deferred" for v in r["receipts"]),r
 assert len(messages())==16 and caps()["pending"]==2
