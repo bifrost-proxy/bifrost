@@ -216,7 +216,7 @@ def start(stack, server, mode, budget=512, slots=4):
     ).resolve()
     rules = tmp / "rules.txt"
     template = Path("e2e-tests/rules/sandbox/worker_budget.txt").read_text()
-    rules.write_text(template.replace("__ECHO_PORT__", str(server.server_port)))
+    rules.write_text(template.replace("127.0.0.1:3000", f"127.0.0.1:{server.server_port}"))
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]

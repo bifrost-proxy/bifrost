@@ -1,8 +1,8 @@
 # Compare plain forwarding with an inline header rewrite. Hold four
 # requests briefly to verify the shared worker memory admission limit.
-plain.local http://127.0.0.1:__ECHO_PORT__
-rule.local http://127.0.0.1:__ECHO_PORT__ reqScript://{fast}
-hold.local http://127.0.0.1:__ECHO_PORT__ reqScript://{hold}
+plain.local http://127.0.0.1:3000
+rule.local http://127.0.0.1:3000 reqScript://{fast}
+hold.local http://127.0.0.1:3000 reqScript://{hold}
 
 ``` fast
 request.headers['x-sandbox'] = 'applied';
