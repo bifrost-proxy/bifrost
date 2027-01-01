@@ -34,6 +34,10 @@ type Output = {
   reply?: string;
   display?: boolean;
   image_status?: string;
+  total_pages?: number | null;
+  first_page?: number;
+  next_page?: number | null;
+  page_message?: string;
   web: {
     tree?: Tree;
     summary: { title: string; body: string };
@@ -73,6 +77,7 @@ function ChannelOutput({
   const { locale } = useI18n();
   const zh = locale === "zh-CN";
   const { web, images, ticks } = output;
+  const first = output.first_page ?? 1;
   const decision = web.choices.length ? reviewMessage(state) : undefined;
   const reply = decision ? "只读预览 · " + decision : output.reply;
   const text = decision
@@ -117,6 +122,7 @@ function ChannelOutput({
   if (channel === "weixin" && images.length > 0)
     return (
       <>
+        {output.page_message && <Copy value={output.page_message} />}
         {reply && <Copy value={reply} />}
         {images.map((png, i) => {
           const url = "data:image/png;base64," + png;
@@ -125,15 +131,15 @@ function ChannelOutput({
               <img
                 className={styles.png}
                 src={url}
-                alt={web.summary.title + " · " + (i + 1)}
+                alt={web.summary.title + " · " + (i + first)}
               />
               <Button
                 type="link"
                 href={url}
-                download={"preview-" + (i + 1) + ".png"}
+                download={"preview-" + (i + first) + ".png"}
                 icon={<DownloadOutlined />}
               >
-                PNG · {i + 1} / {images.length}
+                PNG · {i + first} / {output.total_pages ?? images.length}
               </Button>
             </div>
           );
@@ -171,7 +177,7 @@ export default function ViewPreview() {
   const { token } = theme.useToken();
   const [scene, setScene] = useState<Scene>("month");
   const [source, setSource] = useState(format(month));
-  const [request, setRequest] = useState({ source });
+  const [request, setRequest] = useState({ source, starts: [1] });
   const [channel, setChannel] = useState<Channel>("web");
   const [output, setOutput] = useState<Output>();
   const [error, setError] = useState("");
@@ -195,7 +201,9 @@ export default function ViewPreview() {
       };
   useEffect(() => {
     const controller = new AbortController();
-    post<Output>("/im-gateway/view-preview", request.source, {
+    const first = request.starts.at(-1) ?? 1;
+    const suffix = first === 1 ? "" : "?from_page=" + first;
+    post<Output>("/im-gateway/view-preview" + suffix, request.source, {
       signal: controller.signal,
       transformRequest: (data) => data,
     })
@@ -212,10 +220,10 @@ export default function ViewPreview() {
       });
     return () => controller.abort();
   }, [request]);
-  function apply(next: string) {
+  function apply(next: string, starts = [1]) {
     setOutput(undefined);
     setError("");
-    setRequest({ source: next });
+    setRequest({ source: next, starts });
   }
   function select(next: Scene) {
     setScene(next);
@@ -400,6 +408,52 @@ export default function ViewPreview() {
                     : "Card 2.0 simulation · No callbacks"}
                 </span>
               )}
+              {channel === "weixin" &&
+                (output.next_page ||
+                  request.starts.length > 1 ||
+                  output.image_status === "busy") && (
+                  <div className={styles.buttons}>
+                    {request.starts.length > 1 && (
+                      <Button
+                        disabled={dirty}
+                        onClick={() =>
+                          apply(request.source, request.starts.slice(0, -1))
+                        }
+                      >
+                        {zh ? "上一批" : "Previous batch"}
+                      </Button>
+                    )}
+                    {output.next_page && (
+                      <Button
+                        type="primary"
+                        disabled={dirty}
+                        onClick={() =>
+                          apply(request.source, [
+                            ...request.starts,
+                            output.next_page!,
+                          ])
+                        }
+                      >
+                        {zh ? "下一批" : "Next batch"}
+                      </Button>
+                    )}
+                    {output.image_status === "busy" && (
+                      <Button
+                        disabled={dirty}
+                        onClick={() => apply(request.source, request.starts)}
+                      >
+                        {zh ? "重新获取" : "Retry batch"}
+                      </Button>
+                    )}
+                    {dirty && (
+                      <small>
+                        {zh
+                          ? "数据有改动，请重新渲染。"
+                          : "Render your changes first."}
+                      </small>
+                    )}
+                  </div>
+                )}
               <ChannelOutput
                 commit={(tree) => {
                   if (dirty) {

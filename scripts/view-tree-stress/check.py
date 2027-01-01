@@ -90,7 +90,7 @@ def export(dest, name, spec, result, count):
 
 def samples(client, dest):
     data = {}
-    for name, count, limit in [("single", 1, 1), ("all", 3, None)]:
+    for name, count, limit in [("single", 1, 1), ("all", 3, None), ("nested", 1, None)]:
         spec = inputs(name)
         result = client.post(spec, limit)
         data[name] = export(dest, name, spec, result, count)
@@ -98,6 +98,44 @@ def samples(client, dest):
         assert client.post(normalized, limit) == result
         print(name, data[name], flush=True)
     return data
+
+
+def collect(client, spec, limit=3):
+    first = 1
+    result = None
+    while first:
+        r = client.request(ENDPOINT + f"?pages={limit}&from_page={first}", encoded(spec))
+        assert r["first_page"] == first and 0 < len(r["images"]) <= limit
+        assert sum(map(len, pages(r))) <= 12 * 1024**2
+        if result is None:
+            result = dict(r, images=[])
+        for k in ("total_pages", "text", "reply", "web"):
+            assert r[k] == result[k]
+        result["images"].extend(r["images"])
+        first = r["next_page"]
+        if first:
+            assert first == len(result["images"]) + 1 and first <= r["total_pages"]
+            assert r["image_status"] == "partial" and r["page_message"]
+        else:
+            assert r["image_status"] == "rendered"
+    assert len(result["images"]) == result["total_pages"]
+    return result
+
+
+def long_table():
+    spec = tree(dict(type="Text", style="heading", text="各站点记录"),
+                dict(type="Table", columns=["序号", "站点", "数量"],
+                     rows=[[f"R{i:03}", "南岸观测点", str(i + 10)] for i in range(120)]))
+    spec["view"]["title"] = "周日 · 观测日志"
+    return spec
+
+
+def wide_table():
+    spec = tree(dict(type="Table", columns=["站点", "天气记录", "工作记录", "观察记录", "备注说明", "复核记录"],
+                     rows=[[f"R{i:02}"] + [(str(i + 1) + "号" + x + "东部森林观测站沿湖步道叶片采样区。" * 16)[:256]
+                                           for x in "甲乙丙丁戊"] for i in range(3)]))
+    spec["view"]["title"] = "极宽表 · 三行六列"
+    return spec
 
 
 def limits(client):
@@ -111,16 +149,25 @@ def limits(client):
     expected = client.post(spec)
     assert len(expected["images"]) == 3
     assert all(expected["text"].count(n["title"]) == 1 for n in plots)
-    for pages_requested, status in [(0, "disabled"), (1, "page_limit"), (2, "page_limit")]:
-        r = client.post(spec, pages_requested)
-        assert r["image_status"] == status and not r["images"]
-        for k in ("web", "text", "reply"):
-            assert r[k] == expected[k]
+    disabled = client.post(spec, 0)
+    assert not disabled["images"] and disabled["image_status"] == "disabled"
+    assert disabled["text"] == expected["text"]
+    for size in (1, 2):
+        assert collect(client, spec, size)["images"] == expected["images"]
     extra = copy.deepcopy(spec)
     extra["view"]["children"].append(dict(type="Picture", asset="lake", alt="额外图片"))
-    over = client.post(extra)
-    assert not over["images"] and over["image_status"] == "page_limit"
-    assert "额外图片" in over["text"] and over["reply"] == expected["reply"]
+    counts = {}
+    for name, case in [("extra", extra), ("long", long_table()), ("wide", wide_table())]:
+        joined = collect(client, case)
+        counts[name] = joined["total_pages"]
+        assert counts[name] > 3, (name, counts)
+        assert collect(client, case, 1)["images"] == joined["images"]
+        assert joined["text"] == client.post(case, 0)["text"]
+        if name == "extra":
+            assert "额外图片" in joined["text"] and joined["reply"] == expected["reply"]
+        print(name, counts[name], "pages", flush=True)
+    for query in ("?from_page=0", "?from_page=4", "?from_page=129", "?pages=2&pages=3"):
+        client.request(ENDPOINT + query, encoded(spec), 400)
 
     def text(s):
         return dict(type="Text", style="body", text=s)
@@ -149,8 +196,8 @@ def limits(client):
     with ThreadPoolExecutor(max_workers=2) as pool:
         one, three = pool.map(client.post, [small, spec])
     assert one == a and three == expected
-    return dict(pages_0="disabled", pages_1_2="page_limit", pages_default=3,
-                extra_picture="page_limit", invalid_pages=400, depth_9=400,
+    return dict(pages_0="disabled", pages_1_2="partial", pages_default=3,
+                resumed=counts, invalid_pages=400, depth_9=400,
                 fields_128="interaction_only", nodes_129=400, oversized=413,
                 switched=sorted(SWITCH), concurrent_equal=2, recovery=True)
 
@@ -200,11 +247,11 @@ def verify_order(client, source, edit):
     A missing, repeated, clipped-away or reordered label changes either the
     number of bands or which scanlines differ when probing a particular bit.
     """
-    original = pages(client.post(source))
+    original = pages(collect(client, source))
     assert original
 
     def locations(spec):
-        changed = pages(client.post(spec))
+        changed = pages(collect(client, spec))
         assert len(original) == len(changed)
         return [(i, lo, hi) for i, (a, b) in enumerate(zip(original, changed), 1)
                 for lo, hi in bands(a, b)]
@@ -263,20 +310,41 @@ def verify_pixels(client):
         return markers
 
     def edit_rows(spec, select):
-        rows = spec["view"]["children"][0]["rows"]
+        rows = spec["view"]["children"][-1]["rows"]
         for i, row in enumerate(rows):
             if select(i):
-                row[1] = "80"
+                row[1] = "东岸观测点"
         return [r[0] for r in rows]
 
     evidence = verify_order(client, inputs("all"), edit_nodes)
     print("Ordered visible labels", len(evidence), flush=True)
-    grid = dict(type="Table", columns=["编号", "数量"],
-                rows=[[f"R{i:02}", "10"] for i in range(45)])
-    before = tree(grid)
-    rows = [r[0] for r in grid["rows"]]
+    before = long_table()
+    rows = [r[0] for r in before["view"]["children"][-1]["rows"]]
     positions = verify_order(client, before, edit_rows)
-    assert {p["page"] for p in positions} == {1, 2}
+    assert {p["page"] for p in positions} == {1, 2, 3, 4}
+    headers = copy.deepcopy(before)
+    headers["view"]["children"][-1]["columns"][0] = "编号"
+    header_pages = pages(collect(client, headers))
+    original = pages(collect(client, before))
+    assert len(header_pages) == len(original) == 4
+    for i, (a, b) in enumerate(zip(original, header_pages), 1):
+        header = bands(a, b)
+        first = next(p for p in positions if p["page"] == i)
+        assert len(header) == 1 and header[0][1] < first["rows"][0]
+
+    # Probe a distinct, equal-width edit at both ends of every long cell.
+    wide = wide_table()
+    wide_images = pages(collect(client, wide))
+    for col in range(1, 6):
+        edited = copy.deepcopy(wide)
+        for row in edited["view"]["children"][0]["rows"]:
+            row[col] = row[col][0] + "段" + row[col][2:-1] + "终"
+        changed = pages(collect(client, edited))
+        assert len(changed) == len(wide_images)
+        hits = [(i, a, b) for i, pair in enumerate(zip(wide_images, changed), 1)
+                if pair[0] != pair[1] for a, b in bands(*pair)]
+        assert len(hits) == 6, (col, hits)
+        print("Wide column", col, "first/last lines", hits, flush=True)
     text = client.post(before, 0)["text"]
     assert all(text.count(key) == 1 for key in rows)
     assert [text.index(key) for key in rows] == sorted(text.index(key) for key in rows)

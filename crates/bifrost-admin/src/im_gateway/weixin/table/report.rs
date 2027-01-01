@@ -310,6 +310,7 @@ fn table_card(
     mut y: u32,
     number: usize,
     total: usize,
+    top_aligned: bool,
 ) -> Option<()> {
     for (i, row) in std::iter::once(page.header.as_ref())
         .chain(&page.rows)
@@ -332,7 +333,11 @@ fn table_card(
                 cell,
                 col,
                 x,
-                y + row.height / 2,
+                if top_aligned {
+                    y + 13 + cell.len() as u32 * LINE / 2
+                } else {
+                    y + row.height / 2
+                },
                 if i == 0 { MUTED } else { INK },
                 if i == 0 { 0.4 } else { 0.2 },
             );
@@ -393,6 +398,7 @@ pub(in crate::im_gateway) fn render_report(
                 page_layout.table_top,
                 index + 1,
                 pages.len(),
+                false,
             )?;
         }
         let png = encode(&img)?;

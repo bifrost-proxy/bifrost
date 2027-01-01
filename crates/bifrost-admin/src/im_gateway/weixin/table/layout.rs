@@ -89,7 +89,7 @@ impl Row {
     }
 }
 
-fn groups(table: &Table, limit: usize, available: u32) -> Option<Vec<Vec<Column>>> {
+fn groups(table: &Table, limit: usize, available: u32, minimum: u32) -> Option<Vec<Vec<Column>>> {
     let mut widths = vec![EM; table.align.len()];
     for row in &table.rows {
         for (cell, width) in row.iter().zip(&mut widths) {
@@ -113,7 +113,7 @@ fn groups(table: &Table, limit: usize, available: u32) -> Option<Vec<Vec<Column>
         let mut columns = Vec::new();
         let mut free = available;
         for index in std::iter::once(0).chain(next..widths.len()) {
-            let width = widths[index].min(4 * EM) + 2 * PAD;
+            let width = widths[index].min(minimum) + 2 * PAD;
             if width > free {
                 break;
             }
@@ -149,6 +149,37 @@ fn groups(table: &Table, limit: usize, available: u32) -> Option<Vec<Vec<Column>
     }
 }
 
+// Measure only. Tree pagination must account for preceding blocks and repeat
+// the header at the actual break, not an estimated fixed banner offset.
+pub(super) fn tree_tables(table: &Table) -> Option<Vec<Page>> {
+    let available = PREVIEW - 2 * REPORT_INSET;
+    let mut remaining = MAX_GLYPHS;
+    let mut result = Vec::new();
+    // Reserve seven full-width characters for wide narrative cells. The
+    // key column is retained in every horizontal group.
+    for mut columns in groups(table, table.align.len(), available, 7 * EM)? {
+        let extra = available - columns.iter().map(|c| c.width).sum::<u32>();
+        let count = columns.len() as u32;
+        for (i, col) in columns.iter_mut().enumerate() {
+            col.width += extra / count + u32::from((i as u32) < extra % count);
+        }
+        let header = Arc::new(Row::new(&table.rows[0], &columns, &mut remaining, 26)?);
+        let mut rows = Vec::new();
+        for row in &table.rows[1..] {
+            rows.push(Row::new(row, &columns, &mut remaining, 26)?);
+        }
+        result.push(Page {
+            columns,
+            height: header.height,
+            header,
+            rows,
+            first: 1,
+            width: available,
+        });
+    }
+    Some(result)
+}
+
 pub(super) fn paginate(table: &Table, limit: usize) -> Option<Vec<Page>> {
     paginate_with_banner(table, limit, 0)
 }
@@ -161,7 +192,7 @@ pub(super) fn paginate_with_banner(table: &Table, limit: usize, banner: u32) -> 
     } else {
         (PREVIEW, 16)
     };
-    for mut columns in groups(table, limit, available)? {
+    for mut columns in groups(table, limit, available, 4 * EM)? {
         if banner > 0 {
             let extra = available - columns.iter().map(|c| c.width).sum::<u32>();
             let count = columns.len() as u32;

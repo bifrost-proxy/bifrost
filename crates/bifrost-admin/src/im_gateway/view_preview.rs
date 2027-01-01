@@ -271,18 +271,34 @@ fn native_limit(caps: &ImChannelCapabilities, kind: &str, limit: u64) -> Option<
         .then(|| part.max_bytes.unwrap_or(limit).min(limit) as usize)
 }
 
+pub(crate) const MAX_TREE_PAGES: usize = 128;
+
+#[cfg(test)]
 pub(crate) fn preview(
     spec: ViewSpec,
     feishu: &ImChannelCapabilities,
     weixin: &ImChannelCapabilities,
     pages: usize,
 ) -> Result<Value, &'static str> {
+    preview_batch(spec, feishu, weixin, 1, pages)
+}
+
+pub(crate) fn preview_batch(
+    spec: ViewSpec,
+    feishu: &ImChannelCapabilities,
+    weixin: &ImChannelCapabilities,
+    first: usize,
+    pages: usize,
+) -> Result<Value, &'static str> {
     if let View::Tree(ref tree) = spec.view {
         if spec.version != 1 {
             return Err("Expected ViewSpec version 1");
         }
-        return tree.preview(feishu, weixin, pages);
+        return tree.preview(feishu, weixin, first, pages);
     }
+    if first != 1 {
+        return Err("Only a Tree can resume");
+    };
     let report = spec.resolve()?;
     let lines = report.lines();
     let text = format!("演示 · {}\n{}", report.summary.title, lines.join("\n\n"));

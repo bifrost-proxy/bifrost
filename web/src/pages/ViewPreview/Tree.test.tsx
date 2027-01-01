@@ -5,6 +5,51 @@ import { imageNotice } from "./imageStatus";
 import { plotOptions, TreeView, type Tree } from "./Tree";
 
 describe("host tree", () => {
+  it("keeps short rows and ordered list children without duplicating labels", () => {
+    const tree: Tree = {
+      title: "Weekend",
+      children: [
+        {
+          type: "Group",
+          layout: "section",
+          title: "Route",
+          active: 0,
+          children: [
+            {
+              type: "Group",
+              layout: "row",
+              title: "",
+              active: 0,
+              children: [
+                { type: "Text", style: "body", text: "Lake" },
+                { type: "Text", style: "body", text: "Park" },
+              ],
+            },
+            {
+              type: "Group",
+              layout: "list",
+              title: "Steps",
+              active: 0,
+              children: [
+                { type: "Text", style: "body", text: "East" },
+                { type: "Text", style: "body", text: "2. West" },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    const html = renderToStaticMarkup(
+      <TreeView tree={tree} zh commit={() => {}} />,
+    );
+    expect(html).toContain('data-layout="row"');
+    expect(html.indexOf("Lake")).toBeLessThan(html.indexOf("Park"));
+    expect(html).toContain("East");
+    expect(html).toMatch(/>1(?:<!-- -->)?\.<\/b>/);
+    expect(html).not.toContain(">2.</b>");
+    expect(html).toContain("2. West");
+    expect(imageNotice("plan_limit", true)).toContain("排版安全上限");
+  });
   it("reports why no partial PNG was returned", () => {
     expect(imageNotice("page_limit", true)).toContain("页数上限");
     expect(imageNotice("busy", false)).toContain("busy");

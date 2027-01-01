@@ -14,7 +14,7 @@ curl -fsS "$api/im-gateway/view-preview" -H 'Content-Type: application/json' \
   --data-binary @web/src/pages/ViewPreview/fixtures/month.json | jq -r .text
 ```
 
-将最后的 `.text` 换为 `.feishu` 可查看卡片 JSON，`.images[]` 逐页输出裸 PNG 的 Base64。`?pages=0` 禁用图片，1–3 设置预览页数上限。响应还有已解析的 `web` 和供坐标轴使用的 `ticks`。
+将最后的 `.text` 换为 `.feishu` 可查看卡片 JSON，`.images[]` 逐页输出裸 PNG 的 Base64。`?pages=0` 禁用图片，1–3 设置每次返回的图片数量上限。响应还有已解析的 `web` 和供坐标轴使用的 `ticks`。
 
 - 顶层仅允许 `version: 1` 与 `view`。Report 要求 `summary`（标题 1–40 字符，正文 1–240）和有序 `components`（可以为空）。各类型最多一次，按输入顺序显示。Metrics 支持 1–3 个字符串键值对，每项至多 12 字符。Chart 接收 2–12 对标签（至多 32 字符）和 ±999999 内整数。Table 接收 1–6 列、0–120 行，行宽须一致，列名至多 24 字符，单元格至多 256 字符。
 - Review 仅接受 `{"version":1,"view":{"type":"Review","ref":"A12"}}`。宿主填充示例申请及 `A12.approve` 和 `A12.reject` 引用。选择家长或孩子模拟角色。首次打开审批起五分钟内仅家长可决定一次，切通道或重新渲染不会重新授权。重开演示或重新载入页面创建独立实例。状态只在当前页面，不能用于真实授权或扣款。
@@ -24,7 +24,7 @@ curl -fsS "$api/im-gateway/view-preview" -H 'Content-Type: application/json' \
 
 匿名配置只用于读取已有 Provider 的 `channel_capabilities`。飞书要求 native_card 原生能力，输出 [Card JSON 2.0](#飞书组件映射与边界)。网页根据同一份可复制 JSON 模拟布局和翻页，图表按 VChart 字段取值，用已有 ECharts 绘制。未连接飞书平台。微信要求原生图片能力，展示真实 PNG、可复制文字和模拟回复。CLI 面板展示完整纯文字，命令行通过上面的 HTTP 调用取值。没有新增 CLI 子命令。
 
-Rust 复用微信表格的 ab_glyph、image、字体查找、换行、分列和分页。三倍采样，每页宽 2184 像素，最多 16 Mi 像素。表格分页时保留表头及页面其他组件。带负值的图标注零线，关闭面积填充。Web 和 PNG 共用两行刻度，密集时抽样，完整标签保留在文字中。最多两个并发绘图，单图上限取通道限制与 10 MiB 的较小值，总计至多 12 MiB。缺字、超限、忙碌时整组退回文字，不展示半张报表。报告采用雾蓝底和圆角白卡。表格为内缩的无竖线布局，仍按整张画布计算像素预算。折线按真实坐标线性插值，用像素覆盖率消除锯齿，只有非负数列填渐变。原有聊天 Markdown 表格仍用旧布局。中文出图需系统有受支持的中文字体，例如 Linux 的 Noto Sans CJK。
+Rust 复用微信表格的 ab_glyph、image、字体查找、换行、分列和分页。三倍采样，每页宽 2184 像素，最多 16 Mi 像素。表格分页时保留表头及页面其他组件。带负值的图标注零线，关闭面积填充。Web 和 PNG 共用两行刻度，密集时抽样，完整标签保留在文字中。最多两个并发绘图，单图上限取通道限制与 10 MiB 的较小值，总计至多 12 MiB。旧格式 Report、Review 在缺字、超限、忙碌时整组退回文字。Tree 支持按批续取。报告采用雾蓝底和圆角白卡。表格为内缩的无竖线布局，仍按整张画布计算像素预算。折线按真实坐标线性插值，用像素覆盖率消除锯齿，只有非负数列填渐变。原有聊天 Markdown 表格仍用旧布局。中文出图需系统有受支持的中文字体，例如 Linux 的 Noto Sans CJK。
 
 ## 飞书组件映射与边界
 
@@ -103,11 +103,11 @@ node convert.mjs < review.openui
 | Plot | line、area、bar、horizontalBar、radar、pie、radial、singleStackedBar、scatter。最多 4 个 series、12 个标签，散点每组最多 24 对坐标，整数绝对值不超过 999999。折线和面积图缺值断开，正负柱分开堆叠。比例图一组非负且总量为正，雷达图至少三项非负值。PNG 图例保留完整数据 |
 | Question | label、kind、options、disabled、current、required、min_length 和滑块 range。当前值必须符合选项和范围。微信只读提示排除禁用选项，不绘制可点击控件。无业务动作、权限、外链或交易参数 |
 
-微信的 `reply` 优先提供自然语言问题和当前状态，纯问答没有 PNG。混合树只画展示节点，`text` 保留完整上下文。回复处理、身份、确认和幂等仍归宿主，未接真实回调。飞书沿用已有分栏、普通文本、折线、表格与 A12 映射，无法表达完整组合时返回空卡和说明。预览服务保持 64 KiB 输入、并发二、最多 3 页和 12 MiB 总 PNG 预算。
+微信的 `reply` 优先提供自然语言问题和当前状态，纯问答没有 PNG。混合树只画展示节点，`text` 保留完整上下文。回复处理、身份、确认和幂等仍归宿主，未接真实回调。飞书沿用已有分栏、普通文本、折线、表格与 A12 映射，无法表达完整组合时返回空卡和说明。预览服务保持 64 KiB 输入、并发二、每批最多 3 页和 12 MiB 总 PNG 预算。
 
 ### 多层树的显示与诊断
 
-`Group` 是数据与阅读顺序容器。Web 中 card 有边框，row 可水平换行，tabs、accordion、carousel 用本地选择器切换一个 active 分支。stack、list、steps、section、dialog、gallery、form 按纵向内容流显示，表单字段可交互。宿主没有通用弹窗层、轮播动画或栅格布局。PNG 对三种切换容器只遍历当前项，其余容器按输入次序单列展开，标题和子内容可跨页。所有分支都计入深度和数量并接受校验。隐藏正文和问题不会进入当前文字或图片，切换提示可列出选项名。`web.tree` 仍含所有分支，隐藏状态不能用来授权或隔离敏感数据。
+`Group` 是数据与阅读顺序容器。Web 中 card 有边框，row 可水平换行，tabs、accordion、carousel 用本地选择器切换一个 active 分支。stack、list、steps、section、dialog、gallery、form 按纵向内容流显示，表单字段可交互。宿主没有通用弹窗层、轮播动画或栅格布局。PNG 对三种切换容器只遍历当前项。row 中相邻两段短文字能完整排下时并排，长文、表格、图片和图表单列换行。card 保留同页背景，section 标题有独立层次，list 与 steps 对多项文本编号。其余容器按输入次序展开。所有分支都计入深度和数量并接受校验。隐藏正文和问题不会进入当前文字或图片，切换提示可列出选项名。`web.tree` 仍含所有分支，隐藏状态不能用来授权或隔离敏感数据。
 
 Tree 的 `image_status` 说明图片结果。HTTP 200 表示校验和预览成功。调用方应结合状态决定如何展示结果。
 
@@ -115,8 +115,17 @@ Tree 的 `image_status` 说明图片结果。HTTP 200 表示校验和预览成�
 | --- | --- |
 | rendered / interaction_only | 已出图 / 纯问答，直接展示文字 |
 | disabled / unsupported / busy | 显式关闭 / 缺通道图片能力 / 两个绘图许可都在使用 |
-| page_limit / component_too_tall | 整组超过本次页数预算 / 单组件放不进空白页 |
+| partial | 本批已出图，仍有后续页。batch_limit 为 page_limit 或 total_bytes |
+| plan_limit / component_too_tall | 超出整树排版保护上限 / 单组件放不进空白页 |
 | table_limit / missing_glyph | 表格测量或分页失败（可含缺字） / 字形不可用 |
 | image_bytes / total_bytes / encode_error | 单页字节超限 / 合计字节超限 / 编码失败 |
 
-逻辑页宽 728、高度上限 2460，三倍绘制，单页最多 2184 × 7380。页数为 0 至 3，默认 3。按块顺次装入，图和图片不拆，长文分块，表格按其自身预算分组分页。页面会为页脚和大组件预留空间，未进行全局最紧凑排版。溢出时不会交付前几张造成缺项的图。详见[单页和完整树压力回归](../scripts/view-tree-stress/README.md)。
+### 续取同一输入
+
+`POST /_bifrost/api/im-gateway/view-preview?pages=3&from_page=1`。不传参数时从第 1 页取最多 3 张。既有 Report 和 Review 沿用原有行为。只有 Tree 支持续取。响应仍含 web、images、text 和 reply。另有 first_page、total_pages、next_page、page_message。请求页数为 0 时不绘图。非法参数或正常绘图时越界的起始页返回 400。
+
+1. 检查 image_status。partial 表示本批有效，按 next_page 继续。rendered 且 next_page 为空表示本次已到末页。page_message 是可选只读说明，当前无实际回复处理。
+2. 续取时提交同一份树和相同字体环境。示例中第 4 页起的请求是 `?from_page=4`。无需保存内容、授权令牌或上游 AST。输入或字体变化时从第一页重新开始。工具箱切换批次只保留页码历史，已编辑未应用的输入禁止翻页。
+3. busy 可重试同一批。缺字、单件本身无法排入完整一页或超出绝对限制时返回明确状态和完整当前文字。每次校验全部节点并测量，再按当前批次逐页绘制，不构建整树大位图。
+
+每张逻辑页宽 728、最高 2460，三倍绘制，最多 2184 × 7380。请求仍限 64 KiB、128 节点、8 层深、并发绘制 2。测量限 4096 个块和 128 个逻辑页。每批最多 3 张、单张不超过 10 MiB 与通道限制的较小值、合计不超过 12 MiB。按实测高度推进，标题尽量保留到首个正文块，图例与图形不拆。表头随页重复，宽表按列分组并重复首列键，过高单元格在行间拆分。顺序排版不承诺最少页数或整棵树无条件单图。详见[压力回归](../scripts/view-tree-stress/README.md)。

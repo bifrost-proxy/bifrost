@@ -266,3 +266,75 @@
 .field figure {
   margin: 0;
 }
+
+.groupItem {
+  min-width: 0;
+  max-width: 100%;
+}
+.groupItem:has(> .ordinal) {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 10px;
+}
+.ordinal {
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+.field[data-layout="section"] {
+  padding-inline-start: 10px;
+  border-inline-start: 3px solid #73c9b8;
+}
+.field[data-layout="card"] {
+  border-inline-start: 3px solid #a6c0f8;
+}
+.field[data-layout="card"] .field[data-layout="card"] {
+  padding: 7px;
+}
+.field[data-layout="section"] .field[data-layout="section"] {
+  padding-inline-start: 5px;
+}
+.groupTitle {
+  flex-basis: 100%;
+  font-size: 1.08em;
+}
+.field[data-layout="row"] > .groupItem {
+  flex: 1 1 max-content;
+}
+.field[data-layout="row"] > .groupItem:has(.chartTree, table, .field, figure) {
+  flex-basis: 300px;
+}
+.field[data-layout="row"] > .groupItem:has(> span) {
+  padding: 8px;
+  background: var(--wash);
+  border-radius: 9px;
+}
+.field button {
+  max-width: 100%;
+  white-space: normal;
+  height: auto;
+  min-height: 32px;
+}
+.field pre {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.field[data-layout="section"] > .groupTitle {
+  color: #168975;
+}
+.field[data-layout="card"] > .groupTitle {
+  padding-inline-start: 9px;
+  border-inline-start: 3px solid var(--accent);
+}
+@container (max-width: 420px) {
+  .field[data-layout="card"] {
+    padding: 10px;
+  }
+  .field[data-layout="row"] {
+    gap: 6px;
+  }
+  .field[data-layout="row"] > .groupItem:has(> span) {
+    padding: 6px;
+    font-size: 13px;
+  }
+}

@@ -390,7 +390,9 @@ function RenderNode({
       const tabs = ["tabs", "accordion", "carousel"].includes(node.layout);
       return (
         <div className={styles.field} data-layout={node.layout}>
-          {node.title && <strong>{node.title}</strong>}
+          {node.title && (
+            <strong className={styles.groupTitle}>{node.title}</strong>
+          )}
           {tabs && (
             <Space wrap>
               {node.children.map((c, i) => (
@@ -406,16 +408,23 @@ function RenderNode({
           )}
           {node.children.map((c, i) =>
             tabs && i !== node.active ? null : (
-              <RenderNode
-                key={i}
-                node={c}
-                change={(v) =>
-                  change({
-                    ...node,
-                    children: node.children.map((x, k) => (i === k ? v : x)),
-                  })
-                }
-              />
+              <div key={i} className={styles.groupItem}>
+                {["steps", "list"].includes(node.layout) &&
+                  node.children.length > 1 &&
+                  c.type === "Text" &&
+                  !c.text.startsWith(String(i + 1) + ". ") && (
+                    <b className={styles.ordinal}>{i + 1}.</b>
+                  )}
+                <RenderNode
+                  node={c}
+                  change={(v) =>
+                    change({
+                      ...node,
+                      children: node.children.map((x, k) => (i === k ? v : x)),
+                    })
+                  }
+                />
+              </div>
             ),
           )}
         </div>

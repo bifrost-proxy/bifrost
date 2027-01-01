@@ -1,4 +1,8 @@
 const reasons = {
+  plan_limit: [
+    "内容过长，超过排版安全上限。",
+    "Content exceeds the layout planning limit.",
+  ],
   page_limit: [
     "超出本次页数上限，未输出部分图片。",
     "Page limit exceeded. No partial images were returned.",

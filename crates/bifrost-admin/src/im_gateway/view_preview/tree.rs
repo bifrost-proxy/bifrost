@@ -461,6 +461,7 @@ impl Tree {
         &self,
         feishu: &ImChannelCapabilities,
         weixin: &ImChannelCapabilities,
+        first: usize,
         pages: usize,
     ) -> Check<Value> {
         let mut plan = self.plan()?;
@@ -472,16 +473,38 @@ impl Tree {
         } else if pages == 0 {
             Err("disabled")
         } else if let Some(n) = native_limit(weixin, "image", 10 * 1024 * 1024) {
-            render_tree(self, pages.min(3), n)
+            render_tree(self, first, pages.min(3), n)
         } else {
             Err("unsupported")
         };
-        let image_status = result.as_ref().err().copied().unwrap_or("rendered");
-        let images = result
-            .unwrap_or_default()
+        let (image_status, total, next, limit, images) = match result {
+            Ok(b) => (
+                if b.next.is_some() {
+                    "partial"
+                } else {
+                    "rendered"
+                },
+                Some(b.total),
+                b.next,
+                b.limit,
+                b.images,
+            ),
+            Err("invalid_page") => return Err("Requested page exceeds the measured tree"),
+            Err(reason) => (reason, None, None, None, vec![]),
+        };
+        let images = images
             .into_iter()
             .map(|v| STANDARD.encode(v))
             .collect::<Vec<_>>();
+        let page_message = total.filter(|n| *n > 1).map(|n| {
+            let end = first + images.len() - 1;
+            let range = if end == first {
+                first.to_string()
+            } else {
+                format!("{first} 至 {end}")
+            };
+            format!("共 {n} 页，本次为第 {range} 页。想看哪一页？可直接回复页码。当前为只读预览。")
+        });
         if !plan.prompts.is_empty() {
             plan.prompts
                 .push("当前为只读预览，回复不会提交或执行操作。".into())
@@ -493,7 +516,7 @@ impl Tree {
             .collect::<Vec<_>>()
             .join("\n\n");
         Ok(
-            json!({"web":{"summary":{"title":self.title,"body":""},"components":[],"choices":[],"tree":self},"text":text,"reply":reply,"display":plan.display,"image_status":image_status,"images":images,"feishu":card,"feishu_warnings":warnings}),
+            json!({"web":{"summary":{"title":self.title,"body":""},"components":[],"choices":[],"tree":self},"text":text,"reply":reply,"display":plan.display,"image_status":image_status,"first_page":first,"total_pages":total,"next_page":next,"batch_limit":limit,"page_message":page_message,"images":images,"feishu":card,"feishu_warnings":warnings}),
         )
     }
 }
@@ -584,7 +607,7 @@ mod tests {
             }
             let v = tree(json!([p]));
             v.plan().unwrap();
-            let png = render_tree(&v, 1, 10 * 1024 * 1024).expect(kind);
+            let png = render_tree(&v, 1, 1, 10 * 1024 * 1024).expect(kind).images;
             assert_eq!(png.len(), 1);
             assert_eq!(&png[0][..4], b"\x89PNG");
             assert!(hashes.insert(png[0].clone()));
@@ -593,8 +616,8 @@ mod tests {
             json!([{"type":"Group","layout":"tabs","title":"A","children":[{"type":"Text","style":"markdown","text":"**A**\nB"},{"type":"Text","style":"code","text":"C"}]},{"type":"Rule"},{"type":"Picture","asset":"dawn","alt":"Landscape"},{"type":"Metrics","items":[{"label":"X","value":"+2"}]},{"type":"Table","columns":["Code"],"rows":[["abc"]]}]),
         );
         assert!(v.plan().unwrap().display);
-        assert!(render_tree(&v, 0, 1000).unwrap_err() == "page_limit");
-        assert!(render_tree(&v, 2, 1).unwrap_err() == "image_bytes");
+        assert!(render_tree(&v, 1, 0, 1000).unwrap_err() == "disabled");
+        assert!(render_tree(&v, 1, 2, 1).unwrap_err() == "image_bytes");
         assert!(v.card(24000).is_none());
     }
 
@@ -664,8 +687,9 @@ mod tests {
         }
         let photo = json!({"type":"Picture","alt":"lake","asset":"lake"});
         let too_many = run(json!(vec![photo; 25]), 3);
-        assert_eq!(too_many["image_status"], "page_limit");
-        assert_eq!(too_many["images"], json!([]));
+        assert_eq!(too_many["image_status"], "partial");
+        assert_eq!(too_many["images"].as_array().unwrap().len(), 3);
+        assert_eq!(too_many["next_page"], 4);
         assert_eq!(
             too_many["text"].as_str().unwrap().matches("lake").count(),
             25
@@ -684,10 +708,11 @@ mod tests {
         let rows = vec![vec!["sample", "1"]; 45];
         let grid = json!({"type":"Table","columns":["Name","Amount"],"rows":rows});
         let one = run(json!([grid]), 1);
-        assert!(one["images"].as_array().unwrap().is_empty());
+        assert_eq!(one["images"].as_array().unwrap().len(), 1);
         assert!(one["reply"].as_str().unwrap().contains("45"));
         let three = run(json!([grid]), 3);
-        assert_eq!(one["image_status"], "table_limit");
+        assert_eq!(one["image_status"], "partial");
+        assert_eq!(one["next_page"], 2);
         assert_eq!(three["image_status"], "rendered");
         assert_eq!(three["images"].as_array().unwrap().len(), 2);
         let t = tree(
@@ -705,9 +730,46 @@ mod tests {
         for asset in ["dawn", "lake", "sunset"] {
             all.push(json!({"type":"Picture","asset":asset,"alt":"sample"}))
         }
-        let all = tree(json!(all));
+        let mut all = tree(json!(all));
         all.plan().unwrap();
-        let pages = render_tree(&all, 3, 10 * 1024 * 1024).unwrap();
-        assert_eq!(pages.len(), 2);
+        let pages = render_tree(&all, 1, 3, 10 * 1024 * 1024).unwrap().images;
+        // Actual image heights now fit these three pictures without the old
+        // fixed 480px reservation. One more image must still break the page.
+        assert_eq!(pages.len(), 1);
+        all.children.push(Node::Picture {
+            asset: Asset::Lake,
+            alt: "another".into(),
+        });
+        let first = render_tree(&all, 1, 1, 10 * 1024 * 1024).unwrap();
+        assert_eq!(
+            (first.total, first.next, first.images.len()),
+            (2, Some(2), 1)
+        );
+        let second = render_tree(&all, 2, 3, 10 * 1024 * 1024).unwrap();
+        assert_eq!(second.next, None);
+        let both = render_tree(&all, 1, 3, 10 * 1024 * 1024).unwrap();
+        assert_eq!(both.images, [first.images, second.images].concat());
+        assert_eq!(
+            render_tree(&all, 3, 3, 10 * 1024 * 1024).unwrap_err(),
+            "invalid_page"
+        );
+    }
+
+    #[test]
+    fn view_preview_tree_keeps_nested_layout_order_and_uses_actual_rows() {
+        let label = |v: &str| json!({"type":"Text","style":"body","text":v});
+        let row = json!({"type":"Group","layout":"row","children":[label("North"),label("South"),label("East"),label(&"very long ".repeat(10))]});
+        let list =
+            json!({"type":"Group","layout":"list","children":[label("First"),label("2. Second")]});
+        let output = run(
+            json!([{"type":"Group","layout":"section","title":"Area","children":[{"type":"Group","layout":"card","children":[row,list]}]}]),
+            1,
+        );
+        assert_eq!(output["image_status"], "rendered");
+        assert!(output["text"].as_str().unwrap().contains("North\n\nSouth"));
+        let plan = tree(
+            json!([{"type":"Text","style":"body","text":"a\n".repeat(2047)},{"type":"Text","style":"body","text":"a\n".repeat(2047)},{"type":"Text","style":"body","text":"a\n".repeat(2047)}]),
+        );
+        assert_eq!(render_tree(&plan, 1, 1, 200).unwrap_err(), "plan_limit");
     }
 }

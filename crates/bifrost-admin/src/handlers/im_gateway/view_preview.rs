@@ -1,8 +1,30 @@
 use super::*;
-use crate::im_gateway::view_preview::{preview, ViewSpec};
+use crate::im_gateway::view_preview::{preview_batch, ViewSpec, MAX_TREE_PAGES};
 use tokio::sync::Semaphore;
 
 static RENDERS: Semaphore = Semaphore::const_new(2);
+
+fn window(query: Option<&str>) -> Option<(usize, usize)> {
+    let mut pages = None;
+    let mut first = None;
+    if let Some(raw) = query {
+        for p in raw.split('&') {
+            let (key, val) = p.split_once('=')?;
+            let n = val.parse::<usize>().ok()?;
+            if val != n.to_string() {
+                return None;
+            }
+            match key {
+                "pages" if n <= 3 && pages.is_none() => pages = Some(n),
+                "from_page" if (1..=MAX_TREE_PAGES).contains(&n) && first.is_none() => {
+                    first = Some(n)
+                }
+                _ => return None,
+            }
+        }
+    }
+    Some((first.unwrap_or(1), pages.unwrap_or(3)))
+}
 
 pub(super) async fn handle(
     req: Request<Incoming>,
@@ -11,12 +33,11 @@ pub(super) async fn handle(
     if req.method() != Method::POST {
         return method_not_allowed();
     }
-    let pages = match req.uri().query() {
-        None | Some("pages=3") => 3,
-        Some("pages=2") => 2,
-        Some("pages=1") => 1,
-        Some("pages=0") => 0,
-        _ => return error_response(StatusCode::BAD_REQUEST, "Expected pages=0 through 3"),
+    let Some((first, pages)) = window(req.uri().query()) else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "Expected pages=0..3 and optional from_page=1..128",
+        );
     };
     let Ok(body) = http_body_util::Limited::new(req.into_body(), 64 * 1024)
         .collect()
@@ -53,7 +74,8 @@ pub(super) async fn handle(
     let rendered = tokio::task::spawn_blocking(move || {
         let busy = pages > 0 && permit.is_none();
         let _guard = permit;
-        let mut output = preview(spec, &feishu, &weixin, if busy { 0 } else { pages })?;
+        let mut output =
+            preview_batch(spec, &feishu, &weixin, first, if busy { 0 } else { pages })?;
         if busy && output["image_status"] == "disabled" {
             output["image_status"] = "busy".into();
         }
@@ -73,6 +95,24 @@ mod tests {
     use crate::handlers::im_gateway::owner_approval_tests::start_im_gateway_test_server;
     use serde_json::Value;
 
+    #[test]
+    fn view_preview_window_is_strict() {
+        assert_eq!(window(None), Some((1, 3)));
+        assert_eq!(window(Some("from_page=4&pages=2")), Some((4, 2)));
+        assert_eq!(window(Some("pages=1&from_page=128")), Some((128, 1)));
+        for bad in [
+            "",
+            "pages=1&pages=2",
+            "from_page=0",
+            "from_page=129",
+            "pages=+1",
+            "pages=01",
+            "cursor=1",
+            "from_page=2&from_page=2",
+        ] {
+            assert_eq!(window(Some(bad)), None);
+        }
+    }
     #[tokio::test]
     async fn view_preview_offline_http_negotiation_and_input_limits() {
         let temp = tempfile::tempdir().unwrap();
