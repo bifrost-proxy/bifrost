@@ -74,4 +74,19 @@ for decision in cancel reject; do
     reject child approval execute home "$ticket"
 done
 balance 100
+# Replacing the synthetic owner's authority invalidates both sides of
+# outstanding approvals, even when the new owner has identical permissions.
+owner_ticket="$(plugin approval request home debit --input "$input" --key by-owner | jq -er .id)"
+reject plugin approval approve home "$owner_ticket"
+adult approval approve home "$owner_ticket" | jq -e '.status=="approved"'
+child_ticket="$(child approval request home debit --input "$input" --key by-child | jq -er .id)"
+plugin approval approve home "$child_ticket" | jq -e '.status=="approved"'
+replacement="$(plugin credential rotate | jq -er .token)"
+reject plugin approval list home
+export BIFROST_PLUGIN_TOKEN="$replacement"
+reject plugin approval execute home "$owner_ticket"
+reject child approval execute home "$child_ticket"
+plugin approval list home | jq -e 'length>=2 and all(.[:2][]; .status=="stale")'
+plugin approval list home --before "$child_ticket" | jq -e --arg id "$owner_ticket" '.[0].id==$id'
+balance 100
 echo "Plugin approval OK"
