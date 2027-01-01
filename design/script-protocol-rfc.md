@@ -89,10 +89,10 @@ pub struct SandboxConfig {
 
 `ScriptEngine`（`crates/bifrost-script/src/engine.rs:34`）：
 
-- 每次 execute 都在专用 tokio blocking 线程 + 新 `rquickjs::Runtime` 中运行，避免脚本间状态污染。
+- 普通脚本在阻塞线程中通过 [QuickJS 沙箱](quickjs-sandbox.md) 创建独立实例，流式脚本在单条响应内复用实例。
 - `SandboxConfig` 由 `ScriptEngineConfig`（`get_sandbox_config` 的值）实时映射，改配置无需重启 Bifrost。
 - 提供 `execute_request_script[_with_config]`、`execute_response_script[_with_config]`、`execute_parser_script`、`test_script` 等 API；proxy 层调用带 `_with_sandbox` 版本以传入 admin 覆盖的运行时配置。
-- 中断机制：`InterruptState` 记录起始时间，命中超时后 `rquickjs::Runtime::set_interrupt_handler` 立即中止 JS 循环并抛 `ScriptError::Timeout`。
+- 中断机制：`bifrost_sandbox::Sandbox::with` 重置执行预算，QuickJS 在轮询中断处理器时检测超时，请求、响应和解码脚本将中断映射为 `ScriptError::Timeout`。
 
 ### 协议解析与加载
 

@@ -1,0 +1,13 @@
+[package]
+name = "bifrost-sandbox"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license-file.workspace = true
+description = "Resource-limited QuickJS contexts for Bifrost"
+
+[dependencies]
+rquickjs = { version = "0.15", features = ["futures"] }
+
+[dev-dependencies]
+tokio.workspace = true

@@ -1,17 +1,14 @@
 use crate::error::{Result, ScriptError};
 use crate::types::*;
 use base64::Engine as _;
-use rquickjs::function::Rest;
-use rquickjs::{Array, Context, Ctx, Function, Object, Runtime, Value};
+use bifrost_sandbox::js::{self, Array, Ctx, Function, Object, Rest, Value};
 use serde_json::Value as JsonValue;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::net::{IpAddr, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::Instant;
+use std::time::Duration;
 use tracing::{debug, error, info, warn};
 
 const DEFAULT_NETWORK_TIMEOUT_MS: u64 = 5_000;
@@ -22,11 +19,11 @@ const MAX_STREAM_OUTPUTS_PER_CALLBACK: usize = 1024;
 const MAX_STREAM_OUTPUT_BYTES_PER_CALLBACK: usize = 16 * 1024 * 1024;
 const MAX_RETAINED_SCRIPT_LOG_ENTRIES: usize = 1024;
 
-fn quick_js_error(error: rquickjs::Error) -> ScriptError {
+fn quick_js_error(error: js::Error) -> ScriptError {
     ScriptError::QuickJsError(error.to_string())
 }
 
-fn stream_js_error(error: rquickjs::Error) -> ScriptError {
+fn stream_js_error(error: js::Error) -> ScriptError {
     ScriptError::ExecutionFailed(error.to_string())
 }
 
@@ -180,36 +177,6 @@ impl Default for SandboxConfig {
     }
 }
 
-struct InterruptState {
-    start_time: Instant,
-    timeout_ms: u64,
-    timed_out: AtomicBool,
-}
-
-impl InterruptState {
-    fn new(timeout_ms: u64) -> Self {
-        Self {
-            start_time: Instant::now(),
-            timeout_ms,
-            timed_out: AtomicBool::new(false),
-        }
-    }
-
-    fn check_timeout(&self) -> bool {
-        let elapsed = self.start_time.elapsed().as_millis() as u64;
-        if elapsed > self.timeout_ms {
-            self.timed_out.store(true, Ordering::SeqCst);
-            true
-        } else {
-            false
-        }
-    }
-
-    fn is_timed_out(&self) -> bool {
-        self.timed_out.load(Ordering::SeqCst)
-    }
-}
-
 fn validate_net_fetch_target(
     url: &reqwest::Url,
     allow_private_network: bool,
@@ -290,29 +257,21 @@ fn is_private_netfetch_ip(ip: IpAddr) -> bool {
 
 pub struct Sandbox {
     pub(crate) client_app_lookup: Option<crate::ClientAppLookup>,
-    runtime: Runtime,
-    context: Context,
+    context: bifrost_sandbox::Sandbox,
     config: SandboxConfig,
-    interrupt_state: Arc<InterruptState>,
 }
 
 impl Sandbox {
     pub fn new(config: SandboxConfig) -> Result<Self> {
-        let runtime = Runtime::new().map_err(quick_js_error)?;
-        runtime.set_memory_limit(config.max_memory);
+        let context = bifrost_sandbox::Sandbox::new(
+            config.max_memory,
+            Duration::from_millis(config.timeout_ms),
+        )
+        .map_err(quick_js_error)?;
 
         if let Some(ref root) = config.file_root {
             std::fs::create_dir_all(root)?;
         }
-
-        let interrupt_state = Arc::new(InterruptState::new(config.timeout_ms));
-        let interrupt_state_clone = interrupt_state.clone();
-
-        runtime.set_interrupt_handler(Some(Box::new(move || {
-            interrupt_state_clone.check_timeout()
-        })));
-
-        let context = Context::full(&runtime).map_err(quick_js_error)?;
 
         debug!(
             target: "bifrost::script",
@@ -323,23 +282,13 @@ impl Sandbox {
 
         Ok(Self {
             client_app_lookup: None,
-            runtime,
             context,
             config,
-            interrupt_state,
         })
     }
 
-    fn reset_interrupt_state(&mut self) {
-        let new_state = Arc::new(InterruptState::new(self.config.timeout_ms));
-        let state_clone = new_state.clone();
-        self.runtime
-            .set_interrupt_handler(Some(Box::new(move || state_clone.check_timeout())));
-        self.interrupt_state = new_state;
-    }
-
     fn check_and_return_timeout_error<T>(&self) -> Option<Result<T>> {
-        if self.interrupt_state.is_timed_out() {
+        if self.context.interrupted() {
             Some(Err(ScriptError::Timeout(self.config.timeout_ms)))
         } else {
             None
@@ -352,8 +301,6 @@ impl Sandbox {
         request: &RequestData,
         ctx: &ScriptContext,
     ) -> Result<(RequestModifications, Vec<ScriptLogEntry>)> {
-        self.reset_interrupt_state();
-
         let logs = Rc::new(RefCell::new(Vec::new()));
         let modifications = Rc::new(RefCell::new(RequestModifications::default()));
         let request_headers = Rc::new(RefCell::new(request.headers.clone()));
@@ -377,7 +324,6 @@ impl Sandbox {
             )?;
             self.setup_file_object(&js_ctx)?;
             self.setup_net_object(&js_ctx)?;
-            self.remove_dangerous_globals(&js_ctx)?;
 
             if let Err(e) = js_ctx.eval::<(), _>(script) {
                 let exc = js_ctx.catch();
@@ -487,8 +433,6 @@ impl Sandbox {
         response: &ResponseData,
         ctx: &ScriptContext,
     ) -> Result<(ResponseModifications, Vec<ScriptLogEntry>)> {
-        self.reset_interrupt_state();
-
         let logs = Rc::new(RefCell::new(Vec::new()));
         let modifications = Rc::new(RefCell::new(ResponseModifications::default()));
         let response_headers = Rc::new(RefCell::new(response.headers.clone()));
@@ -514,7 +458,6 @@ impl Sandbox {
             )?;
             self.setup_file_object(&js_ctx)?;
             self.setup_net_object(&js_ctx)?;
-            self.remove_dangerous_globals(&js_ctx)?;
 
             if let Err(e) = js_ctx.eval::<(), _>(script) {
                 let exc = js_ctx.catch();
@@ -629,7 +572,6 @@ impl Sandbox {
         response: &ResponseData,
         ctx: &ScriptContext,
     ) -> Result<(StreamScriptMode, StreamScriptStep)> {
-        self.reset_interrupt_state();
         let logs = Rc::new(RefCell::new(Vec::new()));
         self.context.with(|js_ctx| {
             self.setup_log_object(
@@ -653,7 +595,6 @@ impl Sandbox {
                 .globals()
                 .set("stream", stream)
                 .map_err(quick_js_error)?;
-            self.remove_dangerous_globals(&js_ctx)?;
             js_ctx
                 .eval::<(), _>(script)
                 .map_err(|e| ScriptError::ExecutionFailed(e.to_string()))?;
@@ -692,7 +633,6 @@ impl Sandbox {
         phase: &str,
         event: Option<&StreamScriptEvent>,
     ) -> Result<StreamScriptStep> {
-        self.reset_interrupt_state();
         self.context.with(|js_ctx| {
             let globals = js_ctx.globals();
             let ctx_obj: Object = globals.get("ctx").map_err(quick_js_error)?;
@@ -742,8 +682,6 @@ impl Sandbox {
         response_body_bytes: &[u8],
         ctx: &ScriptContext,
     ) -> Result<(DecodeOutput, Vec<ScriptLogEntry>)> {
-        self.reset_interrupt_state();
-
         // 为避免把大体积二进制直接塞进 JS（尤其是 hex），这里对展示型字段做截断。
         const MAX_HEX_BYTES: usize = 256 * 1024;
 
@@ -784,7 +722,6 @@ impl Sandbox {
 
             self.setup_file_object(&js_ctx)?;
             self.setup_net_object(&js_ctx)?;
-            self.remove_dangerous_globals(&js_ctx)?;
 
             let out_val = match js_ctx.eval::<Value, _>(script) {
                 Ok(v) => v,
@@ -965,7 +902,7 @@ impl Sandbox {
         }
         ctx_obj.set("values", values_obj).map_err(quick_js_error)?;
 
-        let rules_array = rquickjs::Array::new(js_ctx.clone()).map_err(quick_js_error)?;
+        let rules_array = js::Array::new(js_ctx.clone()).map_err(quick_js_error)?;
         for (i, rule) in script_ctx.matched_rules.iter().enumerate() {
             let rule_obj = Object::new(js_ctx.clone()).map_err(quick_js_error)?;
             rule_obj
@@ -990,7 +927,7 @@ impl Sandbox {
     }
 
     fn setup_client_app<'js>(&self, req: &Object<'js>, request: &RequestData) -> Result<()> {
-        use rquickjs::object::Accessor;
+        use bifrost_sandbox::js::Accessor;
         let Some(lookup) = self
             .client_app_lookup
             .clone()
@@ -1002,7 +939,7 @@ impl Sandbox {
         };
         // Keep the normal enumerable, writable property. Don't infer intent
         // from source text: even a computed name or destructuring is a read.
-        use rquickjs::{function::This, object::Property};
+        use bifrost_sandbox::js::{Property, This};
         let value = std::cell::OnceCell::new();
         req.prop(
             "clientApp",
@@ -1387,17 +1324,6 @@ impl Sandbox {
         Ok(DecodeOutput { data, code, msg })
     }
 
-    fn remove_dangerous_globals(&self, js_ctx: &Ctx) -> Result<()> {
-        let globals = js_ctx.globals();
-
-        let dangerous = ["eval", "Function"];
-        for name in dangerous {
-            let _ = globals.remove(name);
-        }
-
-        Ok(())
-    }
-
     fn setup_file_object(&self, js_ctx: &Ctx) -> Result<()> {
         let file_obj = Object::new(js_ctx.clone()).map_err(quick_js_error)?;
 
@@ -1408,25 +1334,20 @@ impl Sandbox {
         let file_allowed_dirs = self.config.file_allowed_dirs.clone();
         let max_file_bytes = self.config.max_file_bytes;
 
-        let read_text = Function::new(
-            js_ctx.clone(),
-            move |path: String| -> rquickjs::Result<String> {
-                let full =
-                    resolve_file_path(file_root.as_deref(), &file_allowed_dirs, &path, false)
-                        .map_err(|e| js_err("file", "readText", e))?;
-                let metadata =
-                    std::fs::metadata(&full).map_err(|e| js_err("file", "readText", e))?;
-                let size = metadata.len() as usize;
-                if size > max_file_bytes {
-                    return Err(rquickjs::Error::new_from_js_message(
-                        "file",
-                        "readText",
-                        format!("文件过大: {} bytes (limit {})", size, max_file_bytes),
-                    ));
-                }
-                std::fs::read_to_string(&full).map_err(|e| js_err("file", "readText", e))
-            },
-        );
+        let read_text = Function::new(js_ctx.clone(), move |path: String| -> js::Result<String> {
+            let full = resolve_file_path(file_root.as_deref(), &file_allowed_dirs, &path, false)
+                .map_err(|e| js_err("file", "readText", e))?;
+            let metadata = std::fs::metadata(&full).map_err(|e| js_err("file", "readText", e))?;
+            let size = metadata.len() as usize;
+            if size > max_file_bytes {
+                return Err(js::Error::new_from_js_message(
+                    "file",
+                    "readText",
+                    format!("文件过大: {} bytes (limit {})", size, max_file_bytes),
+                ));
+            }
+            std::fs::read_to_string(&full).map_err(|e| js_err("file", "readText", e))
+        });
         file_obj
             .set("readText", read_text)
             .map_err(quick_js_error)?;
@@ -1435,9 +1356,9 @@ impl Sandbox {
         let file_allowed_dirs = self.config.file_allowed_dirs.clone();
         let write_text = Function::new(
             js_ctx.clone(),
-            move |path: String, content: String| -> rquickjs::Result<bool> {
+            move |path: String, content: String| -> js::Result<bool> {
                 if content.len() > max_file_bytes {
-                    return Err(rquickjs::Error::new_from_js_message(
+                    return Err(js::Error::new_from_js_message(
                         "file",
                         "writeText",
                         format!(
@@ -1464,11 +1385,11 @@ impl Sandbox {
         let file_allowed_dirs = self.config.file_allowed_dirs.clone();
         let append_text = Function::new(
             js_ctx.clone(),
-            move |path: String, content: String| -> rquickjs::Result<bool> {
+            move |path: String, content: String| -> js::Result<bool> {
                 use std::io::Write;
 
                 if content.len() > max_file_bytes {
-                    return Err(rquickjs::Error::new_from_js_message(
+                    return Err(js::Error::new_from_js_message(
                         "file",
                         "appendText",
                         format!(
@@ -1500,40 +1421,32 @@ impl Sandbox {
 
         let file_root = self.config.file_root.clone();
         let file_allowed_dirs = self.config.file_allowed_dirs.clone();
-        let exists = Function::new(
-            js_ctx.clone(),
-            move |path: String| -> rquickjs::Result<bool> {
-                let full =
-                    resolve_file_path(file_root.as_deref(), &file_allowed_dirs, &path, false)
-                        .map_err(|e| js_err("file", "exists", e))?;
-                Ok(full.exists())
-            },
-        );
+        let exists = Function::new(js_ctx.clone(), move |path: String| -> js::Result<bool> {
+            let full = resolve_file_path(file_root.as_deref(), &file_allowed_dirs, &path, false)
+                .map_err(|e| js_err("file", "exists", e))?;
+            Ok(full.exists())
+        });
         file_obj.set("exists", exists).map_err(quick_js_error)?;
 
         let file_root = self.config.file_root.clone();
         let file_allowed_dirs = self.config.file_allowed_dirs.clone();
-        let remove = Function::new(
-            js_ctx.clone(),
-            move |path: String| -> rquickjs::Result<bool> {
-                let full =
-                    resolve_file_path(file_root.as_deref(), &file_allowed_dirs, &path, false)
-                        .map_err(|e| js_err("file", "remove", e))?;
-                if full.is_dir() {
-                    std::fs::remove_dir_all(&full).map_err(|e| js_err("file", "remove", e))?;
-                } else if full.exists() {
-                    std::fs::remove_file(&full).map_err(|e| js_err("file", "remove", e))?;
-                }
-                Ok(true)
-            },
-        );
+        let remove = Function::new(js_ctx.clone(), move |path: String| -> js::Result<bool> {
+            let full = resolve_file_path(file_root.as_deref(), &file_allowed_dirs, &path, false)
+                .map_err(|e| js_err("file", "remove", e))?;
+            if full.is_dir() {
+                std::fs::remove_dir_all(&full).map_err(|e| js_err("file", "remove", e))?;
+            } else if full.exists() {
+                std::fs::remove_file(&full).map_err(|e| js_err("file", "remove", e))?;
+            }
+            Ok(true)
+        });
         file_obj.set("remove", remove).map_err(quick_js_error)?;
 
         let file_root = self.config.file_root.clone();
         let file_allowed_dirs = self.config.file_allowed_dirs.clone();
         let list_dir = Function::new(
             js_ctx.clone(),
-            move |path: Option<String>| -> rquickjs::Result<Vec<String>> {
+            move |path: Option<String>| -> js::Result<Vec<String>> {
                 let rel = path.unwrap_or_else(|| ".".to_string());
                 let full = resolve_file_path(file_root.as_deref(), &file_allowed_dirs, &rel, false)
                     .map_err(|e| js_err("file", "listDir", e))?;
@@ -1573,9 +1486,9 @@ impl Sandbox {
         // JS 侧可用 JSON.parse(...) 获取结构化结果。
         let fetch = Function::new(
             js_ctx.clone(),
-            move |url: String, options_json: Option<String>| -> rquickjs::Result<String> {
+            move |url: String, options_json: Option<String>| -> js::Result<String> {
                 if !allow_network {
-                    return Err(rquickjs::Error::new_from_js_message(
+                    return Err(js::Error::new_from_js_message(
                         "net",
                         "fetch",
                         "net API 未启用",
@@ -1585,7 +1498,7 @@ impl Sandbox {
                 let parsed = reqwest::Url::parse(&url).map_err(|e| js_err("net", "fetch", e))?;
                 let scheme = parsed.scheme();
                 if scheme != "http" && scheme != "https" {
-                    return Err(rquickjs::Error::new_from_js_message(
+                    return Err(js::Error::new_from_js_message(
                         "net",
                         "fetch",
                         format!("仅允许 http/https，当前为: {}", scheme),
@@ -1638,7 +1551,7 @@ impl Sandbox {
                     .or_else(|| body.as_ref().map(|b| b.len()));
                 if let Some(len) = body_len {
                     if len > max_req {
-                        return Err(rquickjs::Error::new_from_js_message(
+                        return Err(js::Error::new_from_js_message(
                             "net",
                             "fetch",
                             format!("请求体过大: {} bytes (limit {})", len, max_req),
@@ -1646,9 +1559,8 @@ impl Sandbox {
                     }
                 }
 
-                validate_net_fetch_target(&parsed, allow_private_network).map_err(|message| {
-                    rquickjs::Error::new_from_js_message("net", "fetch", message)
-                })?;
+                validate_net_fetch_target(&parsed, allow_private_network)
+                    .map_err(|message| js::Error::new_from_js_message("net", "fetch", message))?;
 
                 let m = reqwest::Method::from_bytes(method.as_bytes())
                     .map_err(|e| js_err("net", "fetch", e))?;
@@ -1681,7 +1593,7 @@ impl Sandbox {
                 std::io::Read::read_to_end(&mut limited, &mut buf)
                     .map_err(|e| js_err("net", "fetch", e))?;
                 if buf.len() >= max_resp {
-                    return Err(rquickjs::Error::new_from_js_message(
+                    return Err(js::Error::new_from_js_message(
                         "net",
                         "fetch",
                         format!("响应体过大，已达到限制: {} bytes", max_resp),
@@ -1713,8 +1625,8 @@ impl Sandbox {
     }
 }
 
-fn js_err<E: std::fmt::Display>(from: &'static str, to: &'static str, e: E) -> rquickjs::Error {
-    rquickjs::Error::new_from_js_message(from, to, e.to_string())
+fn js_err<E: std::fmt::Display>(from: &'static str, to: &'static str, e: E) -> js::Error {
+    js::Error::new_from_js_message(from, to, e.to_string())
 }
 
 fn resolve_file_path(
@@ -1814,8 +1726,8 @@ mod tests {
 
     #[test]
     fn quick_js_setup_error_preserves_the_runtime_diagnostic() {
-        let runtime = Runtime::new().unwrap();
-        let context = Context::full(&runtime).unwrap();
+        let sandbox = Sandbox::new(SandboxConfig::default()).unwrap();
+        let context = sandbox.context;
         context.with(|ctx| {
             let frozen: Object = ctx.eval("Object.freeze({ status: 200 })").unwrap();
             let err = frozen.set("status", 201).unwrap_err();
@@ -2370,7 +2282,8 @@ mod tests {
     // ----- request script mutations -----
     #[test]
     fn client_app_lookup_is_lazy_even_for_dynamic_scripts() {
-        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
         let count = Arc::new(AtomicUsize::new(0));
         let reads = count.clone();
         let mut sb = Sandbox::new(SandboxConfig::default()).unwrap();

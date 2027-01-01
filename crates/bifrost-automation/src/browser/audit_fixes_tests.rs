@@ -1,6 +1,5 @@
 use std::sync::atomic::Ordering;
 
-use rquickjs::{Context as QjsContext, Runtime as QjsRuntime};
 use serde_json::{json, Value};
 use tempfile::tempdir;
 use tokio::sync::Mutex;
@@ -751,8 +750,8 @@ async fn bug06_downloads_persists_configured_dir_and_surfaces_extension_fallback
 
 #[test]
 fn bug07_and_bug05_dom_js_pierces_shadow_dom_and_same_origin_iframes_and_dispatches_drag() {
-    let rt = QjsRuntime::new().unwrap();
-    let ctx = QjsContext::full(&rt).unwrap();
+    let ctx =
+        bifrost_sandbox::Sandbox::new(32 * 1024 * 1024, std::time::Duration::from_secs(5)).unwrap();
 
     let script = format!(
         r#"
