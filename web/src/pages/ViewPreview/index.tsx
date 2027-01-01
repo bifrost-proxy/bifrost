@@ -18,17 +18,22 @@ import {
   ReloadOutlined,
 } from "@ant-design/icons";
 import { Block, type Component, useAccent } from "./Block";
-import { FeishuCard, type Card, reviewCard } from "./FeishuCard";
+import { FeishuCard, type Card, reviewCard, reviewMessage } from "./FeishuCard";
 import { getApiErrorPayload, post } from "../../api/client";
 import { useI18n } from "../../i18n";
 import { createDemo, type Role, type Result } from "./demo";
+import { TreeView, type Tree } from "./Tree";
+import trees from "./fixtures/trees.json";
 import month from "./fixtures/month.json";
 import review from "./fixtures/review.json";
 import energy from "./fixtures/energy.json";
 import styles from "./index.module.css";
 
 type Output = {
+  reply?: string;
+  display?: boolean;
   web: {
+    tree?: Tree;
     summary: { title: string; body: string };
     components: Component[];
     choices: { action: string; label: string }[];
@@ -39,7 +44,7 @@ type Output = {
   images: string[];
   text: string;
 };
-const samples = { month, review, energy };
+const samples = { month, review, energy, ...trees };
 type Scene = keyof typeof samples;
 type Channel = "web" | "feishu" | "weixin" | "text";
 const format = (data: unknown) => JSON.stringify(data, null, 2);
@@ -56,16 +61,31 @@ function ChannelOutput({
   output,
   channel,
   state,
+  commit,
 }: {
+  commit: (t: Tree) => void;
   output: Output;
   channel: Channel;
   state?: Result;
 }) {
   const { locale } = useI18n();
   const zh = locale === "zh-CN";
-  const { web, images, text, ticks } = output;
+  const { web, images, ticks } = output;
+  const decision = web.choices.length ? reviewMessage(state) : undefined;
+  const reply = decision ? "只读预览 · " + decision : output.reply;
+  const text = decision
+    ? [web.summary.title, web.summary.body, reply].join("\n\n")
+    : output.text;
   const feishu =
     channel === "feishu" && output.feishu && reviewCard(output.feishu, state);
+  if (web.tree) {
+    if (channel === "web")
+      return <TreeView tree={web.tree} commit={commit} zh={zh} />;
+    if (channel === "weixin" && !images.length && !output.display)
+      return <Copy value={text} />;
+    if (channel === "feishu" && !feishu)
+      return <Alert type="info" title={output.feishu_warnings.join(" ")} />;
+  }
   if (channel === "web")
     return (
       <>
@@ -95,6 +115,7 @@ function ChannelOutput({
   if (channel === "weixin" && images.length > 0)
     return (
       <>
+        {reply && <Copy value={reply} />}
         {images.map((png, i) => {
           const url = "data:image/png;base64," + png;
           return (
@@ -115,10 +136,16 @@ function ChannelOutput({
             </div>
           );
         })}
-        {web.choices.map((c) => (
-          <Copy key={c.action} value={c.label} />
-        ))}
-        <Copy value={text} />
+        {!reply &&
+          web.choices.map((c) => <Copy key={c.action} value={c.label} />)}
+        {web.tree || reply ? (
+          <details>
+            <summary>{zh ? "完整文字" : "Full text"}</summary>
+            <Copy value={text} />
+          </details>
+        ) : (
+          <Copy value={text} />
+        )}
       </>
     );
   return (
@@ -241,10 +268,14 @@ export default function ViewPreview() {
         <Segmented<Scene>
           value={scene}
           onChange={select}
+          style={{ maxWidth: "100%", overflowX: "auto" }}
           options={[
             { value: "month", label: zh ? "积分月报" : "Points" },
             { value: "review", label: zh ? "家庭审批" : "Review" },
             { value: "energy", label: zh ? "社区光伏" : "Solar" },
+            { value: "display", label: zh ? "展示" : "Display" },
+            { value: "interaction", label: zh ? "问答" : "Fields" },
+            { value: "mixed", label: zh ? "混合" : "Mixed" },
           ]}
         />
         <span className={styles.muted}>
@@ -273,7 +304,7 @@ export default function ViewPreview() {
               </Button>
             </div>
           </div>
-          {output && !output.web.choices.length && (
+          {output && !output.web.tree && !output.web.choices.length && (
             <div className={styles.tools}>
               {parts.map(({ type }, i) => (
                 <span key={type}>
@@ -334,9 +365,13 @@ export default function ViewPreview() {
               ? zh
                 ? "有未渲染的修改"
                 : "Unapplied changes"
-              : zh
-                ? "调整 components 顺序或增删组件，按 ⌘ / Ctrl + Enter 渲染。"
-                : "Edit or reorder components. Render with ⌘ / Ctrl + Enter."}
+              : output?.web.tree
+                ? zh
+                  ? "编辑 children 内容和顺序，重新渲染后同步各端。"
+                  : "Edit and reorder children, then render all channels."
+                : zh
+                  ? "调整 components 顺序或增删组件，按 ⌘ / Ctrl + Enter 渲染。"
+                  : "Edit or reorder components. Render with ⌘ / Ctrl + Enter."}
           </span>
         </section>
         <section className={styles.preview}>
@@ -357,7 +392,7 @@ export default function ViewPreview() {
             <Spin />
           ) : (
             <>
-              {channel === "feishu" && (
+              {channel === "feishu" && output.feishu && (
                 <span className={styles.muted}>
                   {zh
                     ? "卡片 2.0 模拟预览 · 未连接回调"
@@ -365,6 +400,22 @@ export default function ViewPreview() {
                 </span>
               )}
               <ChannelOutput
+                commit={(tree) => {
+                  if (dirty) {
+                    setError(
+                      zh
+                        ? "请先渲染编辑器中的修改。"
+                        : "Render editor changes first.",
+                    );
+                    return;
+                  }
+                  const value = format({
+                    version: 1,
+                    view: { type: "Tree", ...tree },
+                  });
+                  setSource(value);
+                  apply(value);
+                }}
                 output={output}
                 channel={channel}
                 state={demo?.decision ?? result}

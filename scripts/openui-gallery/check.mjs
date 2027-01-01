@@ -1,3 +1,4 @@
+import { hostExamples, toOfficial } from "./tree.mjs";
 import { audit } from "./gaps.mjs";
 import assert from "node:assert/strict";
 import { libraries, registry, save } from "./registry.mjs";
@@ -9,6 +10,14 @@ for (const [mode, lib] of Object.entries(libraries)) {
   const schema = lib.toJSONSchema();
   const p = createParser(schema, lib.root);
   const cases = examples(mode);
+  for (const [id, input] of Object.entries(hostExamples))
+    cases.push({
+      id,
+      group: "同源验证",
+      title: input.view.title,
+      response: toOfficial(mode, input.view),
+      hint: "由 Host Tree 生成。交互在 Web 本地进行，其他端显示初始状态。",
+    });
   samples[mode] = cases;
   assert.equal(new Set(cases.map((c) => c.id)).size, cases.length);
   for (const sample of cases) {

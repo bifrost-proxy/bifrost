@@ -15,6 +15,7 @@ function browser(cmd, ...args) {
 const js = (expr) => browser("eval", expr).result;
 const read = (name) => JSON.parse(readFileSync(out + name + ".json"));
 const r = read("registry");
+const coverage = read("tree-coverage");
 const at = new URL(js("location.href"));
 assert.equal(at.hostname, "127.0.0.1");
 assert.equal(at.protocol, "http:");
@@ -107,13 +108,25 @@ try {
         row.images.every((w) => w > 0),
         row.id,
       );
-      assert.equal(row.cardVersion, sample.scene ? "2.0" : null, row.id);
-      const n =
-        sample.scene === "long"
-          ? 3
-          : !sample.scene || sample.scene === "overflow"
-            ? 0
-            : 1;
+      const record = coverage[mode + "/" + sample.id];
+      assert.equal(row.cardVersion, record.feishu ? "2.0" : null, row.id);
+      if (record.reply) assert.ok(row.reply?.includes("只读预览"), row.id);
+      const n = record.pages ?? 0;
+      if (
+        row.id.endsWith("Chart") ||
+        row.id === "display" ||
+        row.id === "mixed"
+      )
+        assert.equal(n, 1, row.id);
+      if (row.id === "long") assert.equal(n, 3);
+      if (row.id === "overflow") {
+        assert.equal(n, 0);
+        assert.equal(record.status, "text only");
+      }
+      if (row.id === "Form" || row.id === "interaction") {
+        assert.equal(n, 0);
+        assert.ok(record.reply);
+      }
       assert.deepEqual(row.pngs, Array(n).fill(2184), row.id);
       const block = {
         LineChart: "chart",
@@ -122,7 +135,10 @@ try {
         EntityList: "column_set",
       }[row.id];
       if (block) assert.deepEqual(row.tags, ["div", block]);
-      if (["Card", "CardHeader", "TextContent"].includes(row.id))
+      if (
+        ["Card", "CardHeader", "TextContent"].includes(row.id) &&
+        row.cardVersion
+      )
         assert.deepEqual(row.tags, ["div"]);
     }
     const actions = checkJS("interact.js");

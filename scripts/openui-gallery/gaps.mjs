@@ -108,9 +108,6 @@ export function audit(name) {
   const [, feishuReference, sharedData, loss] = matches[0];
   return {
     feishuReference,
-    sharedData,
-    loss,
-    feishu: sharedData ? "partial" : "none",
-    weixin: sharedData ? "partial" : "none",
+    legacyReportAndReview: { sharedData, loss },
   };
 }

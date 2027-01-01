@@ -1,7 +1,13 @@
 // @vitest-environment node
 import { describe, expect, it } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
-import { FeishuCard, reviewCard, trendData, type Card } from "./FeishuCard";
+import {
+  FeishuCard,
+  reviewCard,
+  reviewMessage,
+  trendData,
+  type Card,
+} from "./FeishuCard";
 
 describe("Card JSON 2.0 projection", () => {
   it("uses signed VChart fields and fits three long category labels", () => {
@@ -68,6 +74,9 @@ describe("Card JSON 2.0 projection", () => {
     expect(JSON.stringify(reviewCard(card, "expired"))).toContain("已过期");
     expect(JSON.stringify(reviewCard(card, "rejected"))).toContain("已拒绝");
     expect(reviewCard(card, "forbidden")).toBe(card);
+    expect(reviewMessage("approved")).toContain("等待本人确认");
+    expect(reviewMessage("expired")).toContain("过期");
+    expect(reviewMessage("forbidden")).toBeUndefined();
     expect(JSON.stringify(card)).toContain("pending");
   });
 });

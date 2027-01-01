@@ -4,9 +4,9 @@ import { build } from "esbuild";
 import { readFileSync, writeFileSync } from "node:fs";
 import { out } from "./registry.mjs";
 import { r, samples } from "./check.mjs";
-import { snapshots } from "./scenes.mjs";
-const artifacts = await snapshots(process.argv[2]);
-assert.deepEqual(approval(artifacts.review.web), approvalFixture);
+import { exportTrees } from "./export.mjs";
+const artifacts = await exportTrees(process.argv[2]);
+assert.deepEqual(approval(artifacts["chat/review"].web), approvalFixture);
 const schemas = Object.fromEntries(
   ["general", "chat"].map((k) => [
     k,

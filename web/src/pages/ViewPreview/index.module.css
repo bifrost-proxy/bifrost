@@ -242,3 +242,27 @@
   border: 1px solid var(--border);
   border-radius: 6px;
 }
+.field,
+.chartTree {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.field[data-layout="card"],
+.chartTree {
+  border: 1px solid var(--border);
+  padding: 14px;
+  border-radius: 14px;
+}
+.field[data-layout="row"] {
+  flex-direction: row;
+  flex-wrap: wrap;
+}
+.chartTree {
+  font-variant-numeric: tabular-nums;
+}
+.field figure {
+  margin: 0;
+}

@@ -52,17 +52,20 @@ export type Card = {
   body: { elements: Element[] };
 };
 
+export function reviewMessage(status?: Result) {
+  return status === "approved"
+    ? "已同意，等待本人确认。未扣分。"
+    : status === "rejected"
+      ? "已拒绝，未扣分。"
+      : status === "expired"
+        ? "演示已过期。"
+        : undefined;
+}
+
 // Project the local decision into the displayed JSON. No callbacks, mutation
 // of the API response or user-supplied Markdown.
 export function reviewCard(card: Card, status?: Result): Card {
-  const message =
-    status === "approved"
-      ? "已同意，等待本人确认。未扣分。"
-      : status === "rejected"
-        ? "已拒绝，未扣分。"
-        : status === "expired"
-          ? "演示已过期。"
-          : undefined;
+  const message = reviewMessage(status);
   if (!message) return card;
   return {
     ...card,

@@ -1,5 +1,6 @@
 //! Versioned data-only views. Neither a sender nor a tool executor.
 mod feishu_card;
+pub(super) mod tree;
 
 use super::{weixin::table::render_report, ImChannelCapabilities, ImSendSupportLevel};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -16,6 +17,7 @@ pub(crate) struct ViewSpec {
 #[derive(Deserialize)]
 #[serde(tag = "type", deny_unknown_fields)]
 enum View {
+    Tree(tree::Tree),
     Report {
         summary: Summary,
         components: Vec<Component>,
@@ -33,7 +35,7 @@ pub(super) struct Summary {
     pub body: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Metric {
     pub label: String,
@@ -76,7 +78,7 @@ impl Chart {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Grid {
     pub columns: Vec<String>,
@@ -123,6 +125,7 @@ impl ViewSpec {
             return Err("Expected ViewSpec version 1");
         }
         match self.view {
+            View::Tree(_) => Err("Expected legacy report"),
             View::Review { reference } => {
                 if reference != "A12" {
                     return Err("Unknown demo review");
@@ -274,6 +277,12 @@ pub(crate) fn preview(
     weixin: &ImChannelCapabilities,
     pages: usize,
 ) -> Result<Value, &'static str> {
+    if let View::Tree(ref tree) = spec.view {
+        if spec.version != 1 {
+            return Err("Expected ViewSpec version 1");
+        }
+        return tree.preview(feishu, weixin, pages);
+    }
     let report = spec.resolve()?;
     let lines = report.lines();
     let text = format!("演示 · {}\n{}", report.summary.title, lines.join("\n\n"));
@@ -287,12 +296,23 @@ pub(crate) fn preview(
         .into_iter()
         .map(|png| STANDARD.encode(png))
         .collect::<Vec<_>>();
+    let reply = if !report.choices.is_empty() {
+        "小满想用 2 分兑换一套积木。你同意吗？请回复同意或拒绝。当前为只读预览，不会执行审批或扣分。"
+    } else if report
+        .components
+        .iter()
+        .any(|c| matches!(c,Component::Table(g) if g.rows.len()>5))
+    {
+        "想看哪几行？可以直接回复范围，例如前五行。当前为只读预览，未连接回复处理。"
+    } else {
+        ""
+    };
     let ticks = report.components.iter().find_map(|p| match p {
         Component::Chart(c) => Some(c.ticks()),
         _ => None,
     });
     Ok(
-        json!({"ticks":ticks,"web":report,"text":text,"feishu":feishu,"feishu_warnings":warnings,"images":images}),
+        json!({"ticks":ticks,"reply":reply,"web":report,"text":text,"feishu":feishu,"feishu_warnings":warnings,"images":images}),
     )
 }
 
@@ -350,7 +370,7 @@ mod tests {
         }
     }
 
-    fn caps(limit: u64) -> ImChannelCapabilities {
+    pub(super) fn caps(limit: u64) -> ImChannelCapabilities {
         ImChannelCapabilities {
             send: ImSendCapabilities {
                 provider_id: "offline".into(),

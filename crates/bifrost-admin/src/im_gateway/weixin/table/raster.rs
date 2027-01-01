@@ -53,6 +53,7 @@ fn font_for(ch: char) -> Option<(&'static FontArc, GlyphId)> {
         .or_else(|| cjk().as_ref().and_then(find))
 }
 
+#[derive(Clone)]
 pub(super) struct Letter {
     font: &'static FontArc,
     id: GlyphId,

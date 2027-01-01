@@ -52,7 +52,7 @@ export const singles = {
     scenes.energy.view.components[1],
   ),
 };
-export async function snapshots(port) {
+export async function snapshots(port, inputs = { ...scenes, ...singles }) {
   if (!/^[1-9]\d{3,4}$/.test(port))
     throw Error("Pass isolated loopback preview port");
   const url = "http://127.0.0.1:" + port + "/_bifrost/api";
@@ -72,15 +72,23 @@ export async function snapshots(port) {
   }
   headers["X-Bifrost-CSRF"] = (await request("/security/csrf")).csrf_token;
   const result = {};
-  for (const [name, input] of Object.entries({ ...scenes, ...singles })) {
-    const { feishu, feishu_warnings, images, text, web } = await request(
-      "/im-gateway/view-preview",
-      input,
-    );
-    if (feishu.schema !== "2.0" || !Array.isArray(images))
+  for (const [name, input] of Object.entries(inputs)) {
+    const { feishu, feishu_warnings, images, text, web, reply, display } =
+      await request("/im-gateway/view-preview", input);
+    if ((feishu && feishu.schema !== "2.0") || !Array.isArray(images))
       throw Error("Invalid snapshot " + name);
-    if (name !== "overflow" && !images.length) throw Error("No PNG: " + name);
-    result[name] = { input, feishu, feishu_warnings, images, text, web };
+    if (!web.tree && name !== "overflow" && !images.length)
+      throw Error("No PNG: " + name);
+    result[name] = {
+      input,
+      feishu,
+      feishu_warnings,
+      images,
+      text,
+      web,
+      reply,
+      display,
+    };
   }
   return result;
 }

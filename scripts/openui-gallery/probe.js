@@ -15,6 +15,7 @@
     const pngs = [...document.querySelectorAll(".pane:nth-child(3) img")];
     await Promise.all(pngs.map((i) => i.decode()));
     results.push({
+      reply: q(".pane:nth-child(3)").textContent.slice(0, 80),
       cardVersion: feishu?.schema ?? null,
       tags: feishu?.body.elements.map((e) => e.tag) ?? [],
       pngs: pngs.map((i) => i.naturalWidth),

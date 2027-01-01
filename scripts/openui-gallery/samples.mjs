@@ -62,7 +62,7 @@ const { review, buttons } = approval({
   choices: [{ label: "同意 A12" }, { label: "拒绝 A12" }],
 });
 export const approvalFixture = { review, buttons };
-const photos = ["#6085ec", "#32af9a", "#e5a352"].map(
+export const photos = ["#6085ec", "#32af9a", "#e5a352"].map(
   (color, i) =>
     "data:image/svg+xml;base64," +
     Buffer.from(

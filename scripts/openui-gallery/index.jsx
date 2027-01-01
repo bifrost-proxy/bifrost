@@ -10,7 +10,7 @@ import "./style.css";
 import { r, samples, schemas, artifacts } from "gallery-data";
 
 const modes = { chat: openuiChatLibrary, general: openuiLibrary };
-const channels = ["官方 Web", "飞书 2.0", "微信 PNG"];
+const channels = ["官方 Web", "飞书 2.0", "微信"];
 const json = (v) => JSON.stringify(v, null, 2);
 const picture = (data) => "data:image/png;base64," + data;
 const groups = [...new Set(samples.chat.map((s) => s.group))];
@@ -116,6 +116,8 @@ function Capture({ data, feishu }) {
         未生成替代内容
       </p>
     );
+  if (feishu && !data.feishu)
+    return <p className="blank">当前组合无飞书映射</p>;
   if (feishu)
     return (
       <>
@@ -130,14 +132,26 @@ function Capture({ data, feishu }) {
     );
   return (
     <>
-      <p className="level">Rust 离屏输出 · {data.images.length} 页</p>
+      {data.reply && (
+        <>
+          <p className="level">自然语言 · 只读预览</p>
+          <p style={{ whiteSpace: "pre-wrap" }}>{data.reply}</p>
+        </>
+      )}
+      {data.images.length > 0 && (
+        <p className="level">Rust 离屏输出 · {data.images.length} 页</p>
+      )}
       {data.images.map((im, i) => (
         <img alt={"高清原图 " + (i + 1)} key={i} src={picture(im)} />
       ))}
-      {!data.images.length && (
+      {!data.images.length && data.display !== false && (
         <p className="blank">超过绘图预算 · 仅有原始文字</p>
       )}
-      <Code title="微信指令 / CLI 文字" text={data.text} />
+      <Code
+        title="完整上下文 / CLI 文字"
+        expanded={!data.images.length && data.display !== false}
+        text={data.text}
+      />
     </>
   );
 }
@@ -284,20 +298,23 @@ function Gallery() {
         {current && (
           <div className="audit">
             <b>{current.name}</b> ·{" "}
-            {current.audit.sharedData
-              ? "局部数据对照 " + current.audit.sharedData
-              : "无现有映射"}{" "}
-            · 飞书文档相关项 {current.audit.feishuReference ?? "—"}
-            （未验证等价）
+            {data?.images.length
+              ? "原生 Rust PNG"
+              : data?.display === false && data.reply
+                ? "微信使用自然语言"
+                : data
+                  ? "仅文字"
+                  : "无独立画面"}
+            · {data?.feishu ? "已生成飞书 JSON" : "暂无飞书原生映射"}　
+            {data?.web.tree ? "宿主组件树 · 交互状态为初始快照" : "固定示例"}
             <br />
-            {current.audit.loss}
             {current.schemaDiff && " 两库直接 schema 不同。"}
             {!current.chat && " 仅通用。"}
             {!current.general && " 仅 Chat。"}
             <Code
               title="注册约束与两库 schema"
               text={json({
-                registration: current,
+                registration: { ...current, audit: undefined },
                 chat: schemas.chat[current.name],
                 general: schemas.general[current.name],
               })}

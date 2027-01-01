@@ -90,3 +90,17 @@ node convert.mjs < review.openui
 ## 官方组件库对照
 
 [独立离线目录与复测方法](../scripts/openui-gallery/README.md)覆盖 react-ui 0.20.8 的 Chat 和通用库。用真实 Renderer、同源预览 API 的 Card JSON 2.0 和 Rust PNG 逐项对照。没有客户端画面时只展示 JSON。仅限固定数据的开发工具，不接入产品运行时。插件中心入口与视图预览入口并存，插件未自动获得预览、分发或交易权限。
+
+## 宿主组件树与回复
+
+同一 POST 支持 `{"version":1,"view":{"type":"Tree","title":"周报","children":[{"type":"Text","style":"body","text":"本周已读三本书"}]}}`。完整示例见[展示、问答和混合](../web/src/pages/ViewPreview/fixtures/trees.json)。输入只携带数据。Rust 先按枚举和字段边界校验，再将同一实例交给离屏绘图、文本和已有飞书映射。响应 `web.tree` 加上 `type: "Tree"` 即为规范化 view。宿主 Web 用 React、Ant Design 和 ECharts 呈现。调整本地选项后点击「更新本地预览」，同一份 JSON 随新请求同步。原 Report 和 Review 输入继续可用。
+
+| 节点 | 数据与边界 |
+| --- | --- |
+| Group | layout、title、active 和有序 children。最多 8 层、128 个节点。卡片、行、列表、步骤、分区、画廊和弹窗按内容流展示，标签、折叠和轮播取当前项。隐藏子树同样校验 |
+| Text、Rule、Picture | 文本最多 4096 字，常用标题、提示、代码、粗体及段落。图片仅 dawn、lake、sunset 三个宿主素材，不接收 URL、文件或上传凭证 |
+| Metrics、Table | 最多三项指标，表格 1–6 列、最多 120 行。空表明确标识。复用现有测量、中文换行和分页，超预算保留全文 |
+| Plot | line、area、bar、horizontalBar、radar、pie、radial、singleStackedBar、scatter。最多 4 个 series、12 个标签，散点每组最多 24 对坐标，整数绝对值不超过 999999。折线和面积图缺值断开，正负柱分开堆叠。比例图一组非负且总量为正，雷达图至少三项非负值。PNG 图例保留完整数据 |
+| Question | label、kind、options、disabled、current、required、min_length 和滑块 range。当前值必须符合选项和范围。微信只读提示排除禁用选项，不绘制可点击控件。无业务动作、权限、外链或交易参数 |
+
+微信的 `reply` 优先提供自然语言问题和当前状态，纯问答没有 PNG。混合树只画展示节点，`text` 保留完整上下文。回复处理、身份、确认和幂等仍归宿主，未接真实回调。飞书沿用已有分栏、普通文本、折线、表格与 A12 映射，无法表达完整组合时返回空卡和说明。预览服务保持 64 KiB 输入、并发二、最多 3 页和 12 MiB 总 PNG 预算。

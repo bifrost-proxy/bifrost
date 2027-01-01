@@ -1,4 +1,5 @@
 //! Compose a measured report header with the same paginated table used by Weixin.
+pub(in crate::im_gateway) mod tree;
 use super::{
     layout::{paginate_with_banner, wrap, Line, Page, LINE, PREVIEW, REPORT_INSET, SCALE},
     raster::{encode, paint_cell, Letter},
@@ -178,20 +179,7 @@ impl Banner {
             }
             y += 16;
         }
-        if !report.choices.is_empty() {
-            let labels = report
-                .choices
-                .iter()
-                .map(|c| c.label)
-                .collect::<Vec<_>>()
-                .join("   /   ");
-            let top = y;
-            y = b.paragraph("模拟回复", MARGIN, y + 20, INNER, 23, MUTED)?;
-            y = b.paragraph(&labels, MARGIN, y + 4, INNER, 29, BLUE)? + 16;
-            b.panels
-                .push(([20, top, PREVIEW - 40, y - top], [228, 237, 255]));
-            y += 16;
-        }
+        // Approval prompts are text, so a local decision cannot leave a stale request on the image.
         y += 8;
         if y - table_height > 2000 {
             return None;
@@ -201,6 +189,9 @@ impl Banner {
     }
 
     fn draw(&self, img: &mut RgbImage, report: &Report) {
+        self.draw_layers(img, Some(report));
+    }
+    fn draw_layers(&self, img: &mut RgbImage, report: Option<&Report>) {
         for (rect, color) in &self.panels {
             rounded(img, *rect, 24, *color);
         }
@@ -212,6 +203,19 @@ impl Banner {
                 [BLUE, BLUE, [76, 192, 170]][i],
             );
         }
+        if let Some(r) = report {
+            self.draw_plot(img, r)
+        }
+        for t in &self.text {
+            let mut x = t.x as f32;
+            for g in &t.line.0 {
+                g.draw(img, x, t.y, t.color);
+                g.draw(img, x + if t.size > 30 { 1.05 } else { 0.25 }, t.y, t.color);
+                x += g.advance;
+            }
+        }
+    }
+    fn draw_plot(&self, img: &mut RgbImage, report: &Report) {
         if let (Some(chart), Some(top)) = (
             report.components.iter().find_map(|part| {
                 if let Component::Chart(c) = part {
@@ -223,14 +227,6 @@ impl Banner {
             self.chart_top,
         ) {
             plot(img, chart, top);
-        }
-        for t in &self.text {
-            let mut x = t.x as f32;
-            for g in &t.line.0 {
-                g.draw(img, x, t.y, t.color);
-                g.draw(img, x + if t.size > 30 { 1.05 } else { 0.25 }, t.y, t.color);
-                x += g.advance;
-            }
         }
     }
 }
