@@ -2752,7 +2752,11 @@ async fn schedule_reply_agent_digest_posts_body_once_without_execution_metadata(
     assert_eq!(run.delivery_status.as_deref(), Some("delivered"));
 
     let _wx_loopback = ScopedEnvVar::set("BIFROST_E2E_ALLOW_WEIXIN_LOOPBACK_BASE_URL", "1");
-    let mut wx = make_feishu_provider("wx-digest", &url, ImProviderAgentMode::Direct);
+    let mut wx = make_feishu_provider(
+        "wx-digest",
+        url.trim_end_matches("/open-apis"),
+        ImProviderAgentMode::Direct,
+    );
     wx.provider_type = ImProviderType::Weixin;
     wx.app_id = Some("bot@im.bot".into());
     service.provider_store.add(wx.clone()).unwrap();
@@ -2784,7 +2788,9 @@ async fn schedule_reply_agent_digest_posts_body_once_without_execution_metadata(
     let mut wx_messages = requests
         .iter()
         .filter(|(path, _)| path == "/ilink/bot/sendmessage");
-    let (_, wx_msg) = wx_messages.next().unwrap();
+    let (_, wx_msg) = wx_messages
+        .next()
+        .expect("expected one Weixin sendmessage request");
     assert!(wx_messages.next().is_none());
     assert_eq!(
         wx_msg["msg"]["item_list"][0]["text_item"]["text"],
