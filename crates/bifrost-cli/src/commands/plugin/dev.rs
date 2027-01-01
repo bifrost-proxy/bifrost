@@ -7,11 +7,20 @@ const GUIDE: &str = include_str!("plugin-dev.md");
 pub(super) enum Dev {
     /// Print the offline authoring contract and test workflow.
     Guide,
+    /// Inspect components and their limits for web, wechat, feishu, svg or text.
+    Components {
+        name: Option<String>,
+        #[arg(long)]
+        channel: Option<String>,
+    },
     /// Scaffold a personal collection with two interchangeable interfaces.
     New {
         directory: PathBuf,
         #[arg(long)]
         id: String,
+        /// Choose a local starter from a short reading log or notes request.
+        #[arg(long)]
+        request: Option<String>,
     },
     /// Validate schemas, exports and sandboxed source.
     Check { directory: PathBuf },
@@ -26,7 +35,18 @@ impl Dev {
     pub(super) fn run(self) -> Result<()> {
         let output = match self {
             Self::Guide => json!({"guide":GUIDE}),
-            Self::New { directory, id } => create(&directory, &id)?,
+            Self::Components { name, channel } => {
+                bifrost_admin::plugins::components(name.as_deref(), channel.as_deref())
+                    .map_err(BifrostError::Config)?
+            }
+            Self::New {
+                directory,
+                id,
+                request,
+            } => match request {
+                Some(text) => from_request(&directory, &id, &text)?,
+                None => create(&directory, &id)?,
+            },
             Self::Check { directory } => verify(directory, None)?,
             Self::Test { directory, mount } => verify(directory, Some(mount))?,
         };
@@ -104,6 +124,49 @@ Bifrost.mount(Notes);
         {"action":"add","input":{"text":"Read"},"expect":{"saved":true}},
         {"action":"list","input":{},"expect":{"rows":[{"text":"Read"}]}}
     ]);
+    write_starter(dir, id, manifest, main, react, tests)
+}
+
+fn from_request(dir: &Path, id: &str, text: &str) -> Result<Value> {
+    let text = text.trim().to_lowercase();
+    let matches = |keys: &[&str]| keys.iter().any(|key| text.contains(key));
+    let reading = matches(&["阅读", "读书", "reading"]);
+    let notes = matches(&["笔记", "notes"]);
+    if text.len() > 1024 || reading == notes {
+        return Err(BifrostError::Config(
+            "Choose one starter: reading log or notes. Use dev guide to customize it.".into(),
+        ));
+    }
+    if notes {
+        return create(dir, id);
+    }
+    macro_rules! source {
+        ($file:literal) => {
+            include_str!(concat!("../../../../../examples/plugins/reading/", $file))
+        };
+    }
+    let parse =
+        |s: &str| serde_json::from_str::<Value>(s).map_err(|e| BifrostError::Parse(e.to_string()));
+    let mut manifest = parse(source!("manifest.json"))?;
+    manifest["id"] = json!(id);
+    write_starter(
+        dir,
+        id,
+        manifest,
+        source!("main.js"),
+        source!("view.js"),
+        parse(source!("tests.json"))?,
+    )
+}
+
+fn write_starter(
+    dir: &Path,
+    id: &str,
+    manifest: Value,
+    main: &str,
+    react: &str,
+    tests: Value,
+) -> Result<Value> {
     let package = json!({"manifest":manifest,"script":main,"react":react});
     bifrost_admin::plugins::verify_package(package, None, 0).map_err(BifrostError::Config)?;
     if !dir.exists() {
@@ -137,6 +200,7 @@ mod tests {
         Dev::New {
             directory: directory.clone(),
             id: "daily".into(),
+            request: None,
         }
         .run()
         .unwrap();
@@ -187,5 +251,49 @@ mod tests {
         assert_eq!(verify(dir.clone(), Some(0)).unwrap()["case"], 1);
         fs::write(dir.join("tests.json"), "bad").unwrap();
         assert!(verify(dir, Some(0)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod starter_tests {
+    use super::*;
+    #[test]
+    fn request_produces_private_paired_starter_and_correctable_tests() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("journal");
+        for bad in ["unknown", "reading notes", &"a".repeat(1025)] {
+            assert!(from_request(&dir, "book", bad).is_err());
+        }
+        from_request(&dir, "book", "记录我的阅读分钟数").unwrap();
+        let ok = verify(dir.clone(), Some(0)).unwrap();
+        assert_eq!(
+            ok["reports"][0]["analysis"]["components"],
+            json!(["Metrics", "Table"])
+        );
+        assert!(verify(dir.clone(), Some(1)).is_err());
+        let path = dir.join("tests.json");
+        let original = fs::read_to_string(&path).unwrap();
+        fs::write(&path, original.replace("15\"", "16\"")).unwrap();
+        assert_eq!(verify(dir.clone(), Some(0)).unwrap()["case"], 3);
+        fs::write(path, original).unwrap();
+        assert_eq!(verify(dir, Some(0)).unwrap()["passed"], 3);
+        from_request(&root.path().join("notes"), "memo", "笔记").unwrap();
+        Dev::Components {
+            name: Some("Table".into()),
+            channel: Some("feishu".into()),
+        }
+        .run()
+        .unwrap();
+    }
+    #[tokio::test]
+    async fn public_component_mcp_cannot_dispatch_an_action() {
+        let get = super::super::mcp;
+        let v = get(json!({"op":"components","channel":"text","name":"Question"}))
+            .await
+            .unwrap();
+        assert_eq!(v["components"][0]["support"], json!({"text":"native"}));
+        assert!(get(json!({"op":"components","action":"write"}))
+            .await
+            .is_err());
     }
 }
