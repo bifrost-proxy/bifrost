@@ -310,6 +310,9 @@ test("a failed QR request leaves one saved connection and deletion targets its e
   ];
   const endpoint = "/_bifrost/api/im-gateway/providers";
   const savedPath = endpoint + "/" + encodeURIComponent(id);
+  await page.route("**/_bifrost/api/security/csrf", (route) =>
+    route.fulfill({ json: { csrf_token: "fixture" } }),
+  );
   await page.route("**/_bifrost/api/im-gateway/providers**", async (route) => {
     const request = route.request();
     const path = new URL(request.url()).pathname;

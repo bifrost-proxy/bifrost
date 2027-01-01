@@ -545,7 +545,7 @@ test("toolbox routes have one return link and an explicit scroll container", asy
   await page.setViewportSize({ width: 1180, height: 540 });
   await page.goto("/_bifrost/toolbox");
   const cards = page.locator('[data-testid^="toolbox-card-"]');
-  await expect(cards).toHaveCount(9);
+  await expect(cards).toHaveCount(10);
   const pageScroll = new Set(["vpn-client", "automation", "remote-invoke"]);
   for (const card of await cards.all()) {
     const id = (await card.getAttribute("data-testid"))!.slice(
@@ -555,7 +555,14 @@ test("toolbox routes have one return link and an explicit scroll container", asy
     const breadcrumb = page.getByTestId("toolbox-breadcrumb");
     await expect(breadcrumb).toHaveCount(1);
     await expect(breadcrumb.getByRole("link")).toHaveCount(1);
-    if (id === "ai") {
+    if (id === "plugins") {
+      const login = page.locator("#token");
+      await expect(login).toBeVisible();
+      await expect(login.locator("xpath=ancestor::main[1]")).toHaveCSS(
+        "overflow-y",
+        "auto",
+      );
+    } else if (id === "ai") {
       await expect(page.getByTestId("ai-module-hub")).toHaveCSS(
         "overflow-y",
         "auto",
