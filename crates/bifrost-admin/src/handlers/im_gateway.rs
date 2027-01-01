@@ -60,6 +60,7 @@ pub(crate) mod schedules;
 mod service;
 mod thread_auto_follow;
 mod utils;
+mod view_preview;
 
 #[cfg(test)]
 mod tests;
@@ -244,6 +245,9 @@ pub async fn handle_im_gateway(
     // worker-thread stack is comparatively limited. These handlers contain
     // large request/stream state machines; boxing at this admin-only boundary
     // also prevents one growing branch from inflating every other route.
+    if sub == "/view-preview" {
+        return Box::pin(view_preview::handle(req, &service)).await;
+    }
     if let Some(rest) = sub.strip_prefix("/attachments") {
         return Box::pin(utils::handle_attachment(req, rest)).await;
     }

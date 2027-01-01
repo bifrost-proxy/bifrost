@@ -1,0 +1,150 @@
+use super::*;
+use crate::im_gateway::view_preview::{preview, ViewSpec};
+use tokio::sync::Semaphore;
+
+static RENDERS: Semaphore = Semaphore::const_new(2);
+
+pub(super) async fn handle(
+    req: Request<Incoming>,
+    service: &ImGatewayService,
+) -> Response<BoxBody> {
+    if req.method() != Method::POST {
+        return method_not_allowed();
+    }
+    let pages = match req.uri().query() {
+        None | Some("pages=3") => 3,
+        Some("pages=2") => 2,
+        Some("pages=1") => 1,
+        Some("pages=0") => 0,
+        _ => return error_response(StatusCode::BAD_REQUEST, "Expected pages=0 through 3"),
+    };
+    let Ok(body) = http_body_util::Limited::new(req.into_body(), 64 * 1024)
+        .collect()
+        .await
+    else {
+        return error_response(StatusCode::PAYLOAD_TOO_LARGE, "ViewSpec exceeds 64 KiB");
+    };
+    let spec = match serde_json::from_slice::<ViewSpec>(&body.to_bytes()) {
+        Ok(spec) => spec,
+        Err(e) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                &format!(
+                    "Invalid ViewSpec at line {}, column {}",
+                    e.line(),
+                    e.column()
+                ),
+            )
+        }
+    };
+    // Only query provider capabilities. No configured account, target, or send path.
+    let caps = |provider_type: ImProviderType| {
+        let config: ImProviderConfig = serde_json::from_value(serde_json::json!({
+            "id":"preview","display_name":"preview","provider_type":provider_type
+        }))
+        .expect("valid anonymous preview config");
+        service
+            .provider_client(&config)
+            .channel_capabilities(&config)
+    };
+    let feishu = caps(ImProviderType::Feishu);
+    let weixin = caps(ImProviderType::Weixin);
+    let permit = RENDERS.try_acquire().ok();
+    let rendered = tokio::task::spawn_blocking(move || {
+        let pages = if permit.is_some() { pages } else { 0 };
+        let _guard = permit;
+        preview(spec, &feishu, &weixin, pages)
+    })
+    .await;
+    match rendered {
+        Ok(Ok(output)) => json_response(&output),
+        Ok(Err(error)) => error_response(StatusCode::BAD_REQUEST, error),
+        Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "View rendering failed"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::handlers::im_gateway::owner_approval_tests::start_im_gateway_test_server;
+    use serde_json::Value;
+
+    #[tokio::test]
+    async fn view_preview_offline_http_negotiation_and_input_limits() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = Arc::new(ImGatewayService::new(temp.path()));
+        let base = start_im_gateway_test_server(service).await;
+        let url = format!("{base}/_bifrost/api/im-gateway/view-preview");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        assert_eq!(
+            client.get(&url).send().await.unwrap().status(),
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+        for (query, body, status) in [
+            ("?pages=4", "{}", 400),
+            ("", "{", 400),
+            ("", &"x".repeat(65537), 413),
+            (
+                "",
+                r#"{"version":1,"view":{"type":"Review","ref":"X"}}"#,
+                400,
+            ),
+        ] {
+            assert_eq!(
+                client
+                    .post(format!("{url}{query}"))
+                    .body(body.to_owned())
+                    .send()
+                    .await
+                    .unwrap()
+                    .status()
+                    .as_u16(),
+                status
+            );
+        }
+        let month = include_str!("../../../../../web/src/pages/ViewPreview/fixtures/month.json");
+        let review = include_str!("../../../../../web/src/pages/ViewPreview/fixtures/review.json");
+        let energy = include_str!("../../../../../web/src/pages/ViewPreview/fixtures/energy.json");
+        for (body, query) in [
+            (month, "?pages=0"),
+            (review, "?pages=1"),
+            (energy, "?pages=2"),
+            (month, ""),
+        ] {
+            let result = client
+                .post(format!("{url}{query}"))
+                .body(body)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap();
+            assert_eq!(result["feishu"]["schema"], "2.0");
+            assert!(result["text"]
+                .as_str()
+                .unwrap()
+                .contains(result["web"]["summary"]["title"].as_str().unwrap()));
+            if query == "?pages=0" {
+                assert_eq!(result["images"], serde_json::json!([]));
+            }
+            if body == review {
+                assert_eq!(result["web"]["choices"][0]["action"], "A12.approve");
+                assert_eq!(result["feishu"]["body"]["elements"][3]["disabled"], true);
+                assert!(result["text"].as_str().unwrap().contains("拒绝 A12"));
+            } else {
+                assert_eq!(
+                    result["web"]["components"],
+                    serde_json::from_str::<Value>(body).unwrap()["view"]["components"]
+                );
+            }
+            if body == energy {
+                assert_eq!(result["ticks"][0], "早晨通勤\n充电时段");
+                let text = result["text"].as_str().unwrap();
+                assert!(text.find("主要用电设备").unwrap() < text.find("早晨通勤").unwrap());
+            }
+        }
+    }
+}

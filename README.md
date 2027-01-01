@@ -23,6 +23,8 @@ Bifrost 是一个用 Rust 编写的高性能，AI 友好的代理服务器，灵
 
 飞书机器人支持读取富文本、卡片、合并转发和引用附件。各消息类型可读字段及平台限制见[飞书消息类型兼容矩阵](design/feishu-message-read.md)。
 
+工具箱中的[跨通道视图预览](design/ui-preview.md)可把同一份 ViewSpec JSON 渲染为网页、飞书卡片、微信高清 PNG 和纯文字。支持编辑、调序和本地审批演示，无需配置 IM 账号或安装 OpenUI。
+
 ## 快速开始
 
 安装 CLI；在 macOS 和 Windows 上同时自动安装桌面 App：

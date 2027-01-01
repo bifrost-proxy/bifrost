@@ -32,6 +32,7 @@ pub mod session_state;
 pub mod target_store;
 pub mod task_executor;
 pub mod types;
+pub(crate) mod view_preview;
 pub mod weixin;
 mod weixin_context_store;
 pub mod weixin_progress;

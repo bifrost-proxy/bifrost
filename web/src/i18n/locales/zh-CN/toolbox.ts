@@ -25,6 +25,8 @@ const zhCN: Record<keyof typeof en, string> = {
   "tool.remoteInvoke.description": "管理设备配对、远程 Shell 策略与文件访问授权。",
   "tool.automation.title": "桌面与浏览器自动化",
   "tool.automation.description": "配置 Computer Use 与 Browser Use 的权限、连接及安全策略。",
+  "tool.viewPreview.title": "跨通道视图预览",
+  "tool.viewPreview.description": "用同一份 JSON 预览网页、飞书卡片、微信图片和命令行文本。",
   "tool.ai.title": "Agent 管家 & IM",
   "tool.ai.description": "统一编排 Agent Manager、飞书/微信 IM 通道与外部 Runner。",
 };

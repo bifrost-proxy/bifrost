@@ -1,5 +1,5 @@
 mod delivery;
-mod table;
+pub(super) mod table;
 mod text;
 use super::delivery::Intent;
 use std::collections::{BTreeMap, HashMap};

@@ -22,6 +22,7 @@ import TrafficDetailPage from "./pages/TrafficDetailPage";
 import Replay from "./pages/Replay";
 import Activity from "./pages/Activity";
 import Observe from "./pages/Observe";
+import ViewPreview from "./pages/ViewPreview";
 import Toolbox from "./pages/Toolbox";
 import VpnClient from "./pages/VpnClient";
 import PolicyCenter from "./pages/Policy";
@@ -357,6 +358,14 @@ function AppRoutes() {
           <Route path="rules" element={<Rules />} />
           <Route path="observe" element={<Observe />} />
           <Route path="toolbox" element={<Toolbox />} />
+          <Route
+            path="view-preview"
+            element={
+              <ToolboxToolLayout titleKey="toolbox.tool.viewPreview.title" scroll="page">
+                <ViewPreview />
+              </ToolboxToolLayout>
+            }
+          />
           <Route
             path="replay"
             element={

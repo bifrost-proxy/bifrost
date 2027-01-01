@@ -63,8 +63,12 @@ pub(super) struct Letter {
 
 impl Letter {
     pub fn new(ch: char) -> Option<Self> {
+        Self::sized(ch, EM)
+    }
+
+    pub(super) fn sized(ch: char, size: u32) -> Option<Self> {
         let (font, id) = font_for(ch)?;
-        let factor = EM as f32 / font.units_per_em()?;
+        let factor = size as f32 / font.units_per_em()?;
         Some(Self {
             font,
             id,
@@ -74,7 +78,7 @@ impl Letter {
         })
     }
 
-    fn draw(&self, image: &mut RgbImage, x: f32, y: u32, color: [u8; 3]) {
+    pub(super) fn draw(&self, image: &mut RgbImage, x: f32, y: u32, color: [u8; 3]) {
         let glyph = self
             .id
             .with_scale_and_position(self.scale, point(x * SCALE as f32, (y * SCALE) as f32));
@@ -95,7 +99,7 @@ impl Letter {
 
 const RULE: [u8; 3] = [210, 225, 228];
 
-fn fill(image: &mut RgbImage, y: u32, height: u32, color: [u8; 3]) {
+pub(super) fn fill(image: &mut RgbImage, y: u32, height: u32, color: [u8; 3]) {
     let width = image.width() as usize;
     let from = (y * SCALE) as usize * width;
     let count = (height * SCALE) as usize * width;
@@ -113,7 +117,17 @@ fn fill(image: &mut RgbImage, y: u32, height: u32, color: [u8; 3]) {
 pub(super) fn render(page: &Page, number: usize, total: usize) -> Option<Vec<u8>> {
     let height = page.height + if total > 1 { LINE } else { 0 };
     let mut image = RgbImage::new(page.width * SCALE, height * SCALE);
-    let mut y = 0;
+    paint(&mut image, page, 0, number, total)?;
+    encode(&image)
+}
+
+pub(super) fn paint(
+    image: &mut RgbImage,
+    page: &Page,
+    mut y: u32,
+    number: usize,
+    total: usize,
+) -> Option<()> {
     for (i, row) in std::iter::once(page.header.as_ref())
         .chain(&page.rows)
         .enumerate()
@@ -129,7 +143,7 @@ pub(super) fn render(page: &Page, number: usize, total: usize) -> Option<Vec<u8>
             [13, 36, 50]
         };
         let h = row.height;
-        fill(&mut image, y, h, bg);
+        fill(image, y, h, bg);
         let mut x = 0;
         for (cell, col) in row.cells.iter().zip(&page.columns) {
             let w = col.width;
@@ -142,9 +156,9 @@ pub(super) fn render(page: &Page, number: usize, total: usize) -> Option<Vec<u8>
                         Alignment::Right => (w - PAD) as f32 - used,
                     };
                 for letter in letters {
-                    letter.draw(&mut image, pos, baseline, color);
+                    letter.draw(image, pos, baseline, color);
                     let weight = if i == 0 { 1.0 } else { 0.55 };
-                    letter.draw(&mut image, pos + weight, baseline, color);
+                    letter.draw(image, pos + weight, baseline, color);
                     pos += letter.advance;
                 }
                 baseline += LINE;
@@ -160,22 +174,21 @@ pub(super) fn render(page: &Page, number: usize, total: usize) -> Option<Vec<u8>
             }
         }
         y += h;
-        fill(
-            &mut image,
-            y - 1,
-            1,
-            if i == 0 { [26, 162, 148] } else { RULE },
-        );
+        fill(image, y - 1, 1, if i == 0 { [26, 162, 148] } else { RULE });
     }
     if total > 1 {
-        fill(&mut image, y, LINE, [237, 245, 246]);
+        fill(image, y, LINE, [237, 245, 246]);
         let mut x = PAD as f32;
         for ch in format!("{number}/{total}").chars() {
             let letter = Letter::new(ch)?;
-            letter.draw(&mut image, x, y + 29, [33, 76, 86]);
+            letter.draw(image, x, y + 29, [33, 76, 86]);
             x += letter.advance;
         }
     }
+    Some(())
+}
+
+pub(super) fn encode(image: &RgbImage) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     PngEncoder::new_with_quality(&mut bytes, CompressionType::Level(1), FilterType::NoFilter)
         .write_image(

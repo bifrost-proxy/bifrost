@@ -8,7 +8,7 @@ pub(super) const LINE: u32 = 38;
 pub(super) const PAD: u32 = 10;
 // Fit roughly 26 full-size characters across a phone. Preserve at least
 // four per long column before starting another group with the same key.
-const PREVIEW: u32 = 26 * EM;
+pub(super) const PREVIEW: u32 = 26 * EM;
 const MAX_PIXELS: u32 = 16 * 1024 * 1024;
 const MAX_GLYPHS: usize = 128 * 1024;
 
@@ -35,7 +35,7 @@ pub(super) struct Page {
     pub height: u32,
 }
 
-fn wrap(letters: Vec<Letter>, width: u32) -> Vec<Line> {
+pub(super) fn wrap(letters: Vec<Letter>, width: u32) -> Vec<Line> {
     let mut lines = vec![];
     let mut line: Vec<Letter> = Vec::new();
     let mut used = 0.0;
@@ -144,11 +144,22 @@ fn groups(table: &Table, limit: usize) -> Option<Vec<Vec<Column>>> {
 }
 
 pub(super) fn paginate(table: &Table, limit: usize) -> Option<Vec<Page>> {
+    paginate_with_banner(table, limit, 0)
+}
+
+pub(super) fn paginate_with_banner(table: &Table, limit: usize, banner: u32) -> Option<Vec<Page>> {
     let mut pages = Vec::new();
     let mut remaining = MAX_GLYPHS;
-    for columns in groups(table, limit)? {
+    for mut columns in groups(table, limit)? {
+        if banner > 0 {
+            let extra = PREVIEW - columns.iter().map(|c| c.width).sum::<u32>();
+            let count = columns.len() as u32;
+            for (i, col) in columns.iter_mut().enumerate() {
+                col.width += extra / count + u32::from((i as u32) < extra % count);
+            }
+        }
         let width: u32 = columns.iter().map(|c| c.width).sum();
-        let max_height = MAX_PIXELS / (SCALE * SCALE * width) - LINE;
+        let max_height = (MAX_PIXELS / (SCALE * SCALE * width) - LINE).checked_sub(banner)?;
         let header = Arc::new(Row::new(&table.rows[0], &columns, &mut remaining)?);
         let start = |first| Page {
             columns: columns.clone(),

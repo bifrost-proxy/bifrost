@@ -11,6 +11,7 @@ export type ToolboxToolId =
   | "policy"
   | "remote-invoke"
   | "automation"
+  | "view-preview"
   | "ai";
 
 export interface ToolboxToolItem {
@@ -41,6 +42,7 @@ export const TOOLBOX_ROUTE_PREFIXES = [
   "/remote-invoke",
   "/automation",
   "/ai",
+  "/view-preview",
 ] as const;
 
 export function isToolboxRoute(pathname: string): boolean {
@@ -134,6 +136,14 @@ export const TOOLBOX_GROUPS: ToolboxGroup[] = [
         tag: "AI",
         accent: "teal",
         subTags: ["Manager", "IM", "Agents"],
+      },
+      {
+        id: "view-preview",
+        to: "/view-preview",
+        titleKey: "toolbox.tool.viewPreview.title",
+        descriptionKey: "toolbox.tool.viewPreview.description",
+        tag: "JSON",
+        accent: "blue",
       },
     ],
   },

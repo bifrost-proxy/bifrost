@@ -50,6 +50,13 @@ async function mockRedesignApis(page: Page, options?: { syncEnabled?: boolean })
       await fulfillJson(route, { items: [], total: 0 });
       return;
     }
+    if (apiPath === "/im-gateway/view-preview") {
+      await fulfillJson(route, {
+        web: { summary: { title: "Preview", body: "Sample" }, components: [], choices: [] },
+        images: [], feishu: null, ticks: null, text: "Sample",
+      });
+      return;
+    }
     if (apiPath === "/system/overview") {
       await fulfillJson(route, {
         server: { port: 9900, host: "127.0.0.1", version: "0.0.216", os: "macos", uptime_secs: 3600 },
@@ -467,7 +474,7 @@ test("6-tab sidebar, Toolbox hub with ion hover, Observe views, and slim 5-tab S
   await expect(notifyBtn).toBeVisible();
   await expect(notifyBtn).toContainText("3");
 
-  // Toolbox groups and 9 cards
+  // Toolbox groups and 10 cards
   await expect(page.getByTestId("toolbox-group-proxy-debug")).toBeVisible();
   await expect(page.getByTestId("toolbox-group-remote-ai")).toBeVisible();
   for (const id of [
@@ -480,6 +487,7 @@ test("6-tab sidebar, Toolbox hub with ion hover, Observe views, and slim 5-tab S
     "remote-invoke",
     "automation",
     "ai",
+    "view-preview",
   ]) {
     await expect(page.getByTestId(`toolbox-card-${id}`)).toBeVisible();
   }
@@ -544,8 +552,8 @@ test("toolbox routes have one return link and an explicit scroll container", asy
   await page.setViewportSize({ width: 1180, height: 540 });
   await page.goto("/_bifrost/toolbox");
   const cards = page.locator('[data-testid^="toolbox-card-"]');
-  await expect(cards).toHaveCount(9);
-  const pageScroll = new Set(["vpn-client", "automation", "remote-invoke"]);
+  await expect(cards).toHaveCount(10);
+  const pageScroll = new Set(["vpn-client", "automation", "remote-invoke", "view-preview"]);
   for (const card of await cards.all()) {
     const id = (await card.getAttribute("data-testid"))!.slice(
       "toolbox-card-".length,
