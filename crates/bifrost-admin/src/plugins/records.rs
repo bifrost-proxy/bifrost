@@ -1,7 +1,9 @@
 //! Instance-bound collections. Scripts never receive a SQL string or connection.
 //! The action snapshot is read-only; staged rows live only in SQLite TEMP.
+mod policy;
 use super::*;
 use manifest::{Kind, Schema};
+use policy::{Access, Policy};
 use rusqlite::{params_from_iter, types::Value as Sql, OpenFlags};
 use std::{
     cell::Cell,
@@ -17,8 +19,47 @@ pub(super) struct Collection {
     fields: Schema,
     #[serde(default)]
     indexes: Vec<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "required_policy"
+    )]
+    policy: Option<Policy>,
+}
+
+// Only an absent policy opts into legacy sharing. Explicit null is invalid.
+fn required_policy<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<Policy>, D::Error> {
+    Policy::deserialize(d).map(Some)
+}
+
+struct Bound {
+    def: Collection,
+    access: Option<Access>,
+}
+type Definitions = BTreeMap<String, Bound>;
+
+impl Bound {
+    fn project(&self, text: &str) -> Result<Value> {
+        let row = serde_json::from_str(text)?;
+        Ok(match &self.access {
+            Some(access) => access.project(row),
+            None => row,
+        })
+    }
 }
 type Collections = BTreeMap<String, Collection>;
+
+/// Describe only effective fields, never the complete policy or the member ID.
+pub(super) fn describe(
+    db: &Connection,
+    actor: &Actor,
+    instance: &str,
+    m: &Manifest,
+) -> Result<Value> {
+    Ok(json!(Access::bind(db, instance, actor, &m.collections)?))
+}
 
 pub(super) fn validate(m: &Manifest) -> Result<()> {
     ensure(
@@ -26,6 +67,7 @@ pub(super) fn validate(m: &Manifest) -> Result<()> {
             && m.collections.iter().all(|(name, c)| {
                 id(name)
                     && !c.fields.is_empty()
+                    && c.policy.as_ref().is_none_or(|policy| policy.valid(c, m))
                     && manifest::unique(c.fields.keys().map(String::as_str))
                     && c.indexes.len() <= 8
                     && manifest::unique(c.indexes.iter().map(String::as_str))
@@ -36,7 +78,7 @@ pub(super) fn validate(m: &Manifest) -> Result<()> {
                         )
                     })
             }),
-        "invalid collection schema or indexes",
+        "invalid collection schema, indexes or policy",
     )
 }
 
@@ -168,12 +210,31 @@ impl Session {
         self: &Rc<Self>,
         collections: &Collections,
         write: bool,
-    ) -> impl Fn(String) -> String + 'static {
+        actor: &Actor,
+    ) -> Result<impl Fn(String) -> String + 'static> {
         let session = Rc::clone(self);
-        let definitions = collections.clone();
-        *self.deadline.lock().unwrap_or_else(|e| e.into_inner()) =
+        let mut grants = Access::bind(&self.db, &self.instance, actor, collections)?;
+        let mut definitions = Definitions::new();
+        for (name, def) in collections {
+            let access = if def.protected() {
+                Some(grants.remove(name).ok_or(Error::Denied)?)
+            } else {
+                None
+            };
+            definitions.insert(
+                name.clone(),
+                Bound {
+                    def: def.clone(),
+                    access,
+                },
+            );
+        }
+        *self
+            .deadline
+            .lock()
+            .map_err(|_| Error::Invalid("record timer failed"))? =
             Some(Instant::now() + Duration::from_millis(250));
-        move |text| {
+        Ok(move |text: String| {
             if !session.failed.get() {
                 if let Ok(value) = session.request(&definitions, write, &text) {
                     return value;
@@ -181,7 +242,7 @@ impl Session {
                 session.failed.set(true);
             }
             String::new()
-        }
+        })
     }
     pub fn finish(&self) -> Result<()> {
         *self
@@ -199,7 +260,7 @@ impl Session {
         );
         Ok(())
     }
-    fn request(&self, defs: &Collections, write: bool, text: &str) -> Result<String> {
+    fn request(&self, defs: &Definitions, write: bool, text: &str) -> Result<String> {
         ensure(text.len() <= 256 * 1024, "record request too large")?;
         self.charge(text.len())?;
         let req: Request = serde_json::from_str(text)?;
@@ -218,13 +279,15 @@ impl Session {
                 collection,
                 id: key,
             } => {
-                ensure(
-                    defs.contains_key(&collection) && id(&key),
-                    "invalid record key",
-                )?;
-                self.get(&collection, &key)?
-                    .map(|(_, s)| s)
-                    .unwrap_or_else(|| "null".to_owned())
+                ensure(id(&key), "invalid record key")?;
+                let bound = defs
+                    .get(&collection)
+                    .ok_or(Error::Invalid("unknown collection"))?;
+                match self.get(&collection, &key)? {
+                    Some((_, text)) if bound.access.is_some() => encode(&bound.project(&text)?)?,
+                    Some((_, text)) => text,
+                    None => "null".to_owned(),
+                }
             }
             Request::Query {
                 collection,
@@ -302,7 +365,7 @@ impl Session {
             )
             .optional()?)
     }
-    fn change(&self, defs: &Collections, delta: Mutation) -> Result<()> {
+    fn change(&self, defs: &Definitions, delta: Mutation) -> Result<()> {
         let Mutation {
             op,
             collection: name,
@@ -310,7 +373,7 @@ impl Session {
             data,
         } = delta;
         ensure(id(&key), "invalid record key")?;
-        let def = defs
+        let bound = defs
             .get(&name)
             .ok_or(Error::Invalid("unknown collection"))?;
         let old = self.get(&name, &key)?;
@@ -318,6 +381,11 @@ impl Session {
             old.is_none() == (op == Change::Insert) && data.is_none() == (op == Change::Remove),
             "record conflict",
         )?;
+        let def = &bound.def;
+        let data = match &bound.access {
+            Some(access) => access.mutate(old.as_ref().map(|(_, text)| text.as_str()), data)?,
+            None => data,
+        };
         self.db.execute(
             "DELETE FROM entries WHERE collection=? AND id=?",
             params![name, key],
@@ -354,9 +422,10 @@ impl Session {
     // same index lookup with separately bound field names and JSON scalars.
     fn visible(
         &self,
-        def: &Collection,
+        bound: &Bound,
         name: String,
         conditions: BTreeMap<String, Value>,
+        operand: Option<&String>,
     ) -> Result<(String, Vec<Sql>)> {
         let mut args = vec![self.instance.clone().into(), name.into()];
         let mut main = String::from(
@@ -365,9 +434,14 @@ impl Session {
         );
         let mut temp =
             String::from("SELECT seq,id,doc FROM changes WHERE collection=?2 AND doc IS NOT NULL");
+        if let Some(access) = &bound.access {
+            let predicate = access.predicate(conditions.keys().chain(operand), &mut args)?;
+            main.push_str(&predicate);
+            temp.push_str(&predicate);
+        }
         for (field, val) in conditions {
             ensure(
-                def.indexes.contains(&field),
+                bound.def.indexes.contains(&field),
                 "condition needs a declared index",
             )?;
             let a = args.len() + 1;
@@ -380,29 +454,38 @@ impl Session {
         Ok((format!("({main} UNION ALL {temp})"), args))
     }
 
-    fn query(&self, defs: &Collections, name: String, page: Page) -> Result<String> {
-        let def = defs
+    fn query(&self, defs: &Definitions, name: String, page: Page) -> Result<String> {
+        let bound = defs
             .get(&name)
             .ok_or(Error::Invalid("unknown collection"))?;
         let limit = page.limit.unwrap_or(20);
-        let after = page
-            .after
-            .unwrap_or(if page.descending { i64::MAX } else { 0 });
+        let protected = bound.access.is_some();
+        let after = page.after.unwrap_or(if !protected && page.descending {
+            i64::MAX
+        } else {
+            0
+        });
         ensure(
             (1..=100).contains(&limit) && after >= 0,
             "invalid record page",
         )?;
-        let (from, mut args) = self.visible(def, name, page.conditions)?;
-        args.push(after.into());
-        args.push(i64::from(limit + 1).into());
-        let order = if page.descending {
-            "seq<? ORDER BY seq DESC"
+        let (from, mut args) = self.visible(bound, name, page.conditions, None)?;
+        // A global SQLite sequence leaks the number of unrelated records. For
+        // protected collections the cursor counts only visible, matching rows.
+        let order = if page.descending { "DESC" } else { "ASC" };
+        let clause = if protected {
+            args.push(i64::from(limit + 1).into());
+            args.push(after.into());
+            format!("ORDER BY seq {order} LIMIT ? OFFSET ?")
         } else {
-            "seq>? ORDER BY seq"
+            args.push(after.into());
+            args.push(i64::from(limit + 1).into());
+            let cmp = if page.descending { "<" } else { ">" };
+            format!("WHERE seq{cmp}? ORDER BY seq {order} LIMIT ?")
         };
-        let mut stmt = self.db.prepare(&format!(
-            "SELECT seq,id,doc FROM {from} WHERE {order} LIMIT ?"
-        ))?;
+        let mut stmt = self
+            .db
+            .prepare(&format!("SELECT seq,id,doc FROM {from} {clause}"))?;
         let mut list = stmt.query(params_from_iter(args))?;
         let mut page = Vec::new();
         let mut cursor = None;
@@ -410,28 +493,42 @@ impl Session {
         let mut bytes = 0;
         while let Some(row) = list.next()? {
             let text: String = row.get(2)?;
-            bytes += text.len() + 128;
+            let data = bound.project(&text)?;
+            if data.is_null() {
+                return Err(Error::Denied);
+            }
+            bytes += if protected {
+                encode(&data)?.len()
+            } else {
+                text.len()
+            } + 128;
             if page.len() == limit as usize || bytes > 56 * 1024 {
-                cursor = Some(seq);
+                cursor = Some(if protected {
+                    after + page.len() as i64
+                } else {
+                    seq
+                });
                 break;
             }
             seq = row.get(0)?;
-            page.push(
-                json!({"id":row.get::<_,String>(1)?,"data":serde_json::from_str::<Value>(&text)?}),
-            );
+            page.push(json!({"id":row.get::<_,String>(1)?,"data":data}));
         }
         encode(&json!({"rows":page,"next":cursor}))
     }
-    fn aggregate(&self, defs: &Collections, name: String, options: Aggregate) -> Result<String> {
-        let def = defs
+    fn aggregate(&self, defs: &Definitions, name: String, options: Aggregate) -> Result<String> {
+        let bound = defs
             .get(&name)
             .ok_or(Error::Invalid("unknown collection"))?;
-        let (from, mut args) = self.visible(def, name, options.conditions)?;
+        let (from, mut args) =
+            self.visible(bound, name, options.conditions, options.field.as_ref())?;
         let op = options.op.as_deref().unwrap_or("count");
         let expression = match (op, options.field) {
             ("count", None) => "count(*)".to_owned(),
             ("sum" | "min" | "max" | "avg", Some(field))
-                if matches!(def.fields.get(&field), Some(Kind::Integer | Kind::Number)) =>
+                if matches!(
+                    bound.def.fields.get(&field),
+                    Some(Kind::Integer | Kind::Number)
+                ) =>
             {
                 args.push(format!("$.\"{field}\"").into());
                 format!("{op}(json_extract(doc,?{}))", args.len())

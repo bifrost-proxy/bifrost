@@ -112,15 +112,21 @@ fn transform(m: &Manifest, mut version: u32, mut state: Value) -> Result<String>
 }
 
 pub(super) fn migrate(db: &Connection, old: &Manifest, new: &Manifest) -> Result<()> {
-    let prev = json!(old);
-    let next = json!(new);
-    if let Some(collections) = prev["collections"].as_object() {
-        ensure(
-            collections
-                .iter()
-                .all(|(k, v)| next["collections"][k] == *v),
-            "existing collection schema cannot change",
-        )?;
+    for (name, previous) in &old.collections {
+        let current = new
+            .collections
+            .get(name)
+            .filter(|c| c.compatible(previous))
+            .ok_or(Error::Invalid("existing collection schema cannot change"))?;
+        if current.changes_owner(previous) {
+            let populated: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM record_rows JOIN instances USING(instance)
+                 WHERE plugin=? AND collection=?)",
+                params![old.id, name],
+                |row| row.get(0),
+            )?;
+            ensure(!populated, "cannot reinterpret ownership of existing rows")?;
+        }
     }
     if old.data.version == new.data.version {
         return ensure(
@@ -156,7 +162,11 @@ pub(super) fn grants(
 ) -> Result<bool> {
     let prev = json!(old);
     let next = json!(new);
-    let expanded = new.permissions.iter().any(|p| !old.permissions.contains(p))
+    let expanded = old.collections.iter().any(|(name, previous)| {
+        new.collections
+            .get(name)
+            .is_some_and(|current| current.expands(previous))
+    }) || new.permissions.iter().any(|p| !old.permissions.contains(p))
         || new.mounts.iter().any(|m| !old.can_mount(m))
         || new.actions.iter().any(|a| {
             !old.action(&a.id).is_ok_and(|o| {

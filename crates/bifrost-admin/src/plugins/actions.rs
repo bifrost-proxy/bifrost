@@ -19,7 +19,13 @@ pub(super) fn generation(db: &Connection, plugin: &str) -> Result<String> {
 }
 
 impl Call {
-    fn replay(&self, db: &Connection, actor: &Actor, generation: &str) -> Result<Option<Value>> {
+    fn replay(
+        &self,
+        db: &Connection,
+        actor: &Actor,
+        generation: &str,
+        authorization: Option<&str>,
+    ) -> Result<Option<Value>> {
         let Some(key) = &self.key else {
             return Ok(None);
         };
@@ -35,21 +41,22 @@ impl Call {
             )
             .optional()?;
         if let Some((fingerprint, text)) = found {
-            if fingerprint != self.fingerprint(generation) {
+            if fingerprint != self.fingerprint(generation, authorization) {
                 return Err(Error::Conflict);
             }
             return Ok(Some(serde_json::from_str(&text)?));
         }
         Ok(None)
     }
-    fn fingerprint(&self, generation: &str) -> String {
-        blake3::hash(
-            json!([self.action, self.input, self.revision, generation])
-                .to_string()
-                .as_bytes(),
-        )
-        .to_hex()
-        .to_string()
+    fn fingerprint(&self, generation: &str, authorization: Option<&str>) -> String {
+        let mut value = json!([self.action, self.input, self.revision, generation]);
+        // Keep v1/v2 fingerprints byte-identical for shared collections.
+        if let (Some(grant), Some(parts)) = (authorization, value.as_array_mut()) {
+            parts.push(json!(grant));
+        }
+        blake3::hash(value.to_string().as_bytes())
+            .to_hex()
+            .to_string()
     }
 }
 
@@ -91,7 +98,13 @@ fn execute(db: &mut Connection, auth: jobs::Auth<'_>, call: &Call) -> Result<(Va
     if call.generation.as_ref().is_some_and(|g| g != &epoch) {
         return Err(Error::Conflict);
     }
-    if let Some(receipt) = call.replay(&tx, &actor, &epoch)? {
+    let authorization = m
+        .collections
+        .values()
+        .any(records::Collection::protected)
+        .then(|| access::authorization(&tx, &actor, &call.instance))
+        .transpose()?;
+    if let Some(receipt) = call.replay(&tx, &actor, &epoch, authorization.as_deref())? {
         return Ok((receipt, false));
     }
     if call.revision.is_some_and(|v| v != revision) {
@@ -100,7 +113,7 @@ fn execute(db: &mut Connection, auth: jobs::Auth<'_>, call: &Call) -> Result<(Va
     let context = access::context(&tx, &actor, &call.instance)?;
     // WAL read snapshot and private temporary tables only. JS cannot acquire
     // a writer lock on the main database.
-    let store = session.bind(&m.collections, write);
+    let store = session.bind(&m.collections, write, &actor)?;
     let snapshot: Value = serde_json::from_str(&state)?;
     let request = json!({"context":context,"input":call.input,"event":auth.event(),"state":snapshot,"revision":revision,"write":write,"action":call.action});
     let result = bifrost_script::run_plugin_with_db(&p.script, &request, store)
@@ -128,7 +141,12 @@ fn execute(db: &mut Connection, auth: jobs::Auth<'_>, call: &Call) -> Result<(Va
     if generation(&tx, &plugin)? != epoch {
         return Err(Error::Conflict);
     }
-    if let Some(receipt) = call.replay(&tx, &actor, &epoch)? {
+    if let Some(expected) = &authorization {
+        if &access::authorization(&tx, &actor, &call.instance)? != expected {
+            return Err(Error::Denied);
+        }
+    }
+    if let Some(receipt) = call.replay(&tx, &actor, &epoch, authorization.as_deref())? {
         return Ok((receipt, false));
     }
     let mut receipt = json!({"instance":call.instance,"action":call.action,"revision":revision+i64::from(write),"output":result["output"],"key":call.key});
@@ -159,7 +177,7 @@ fn execute(db: &mut Connection, auth: jobs::Auth<'_>, call: &Call) -> Result<(Va
                 call.instance,
                 access::principal(&tx, &actor, &call.instance)?,
                 call.key,
-                call.fingerprint(&epoch),
+                call.fingerprint(&epoch, authorization.as_deref()),
                 encode(&receipt)?
             ],
         )?;

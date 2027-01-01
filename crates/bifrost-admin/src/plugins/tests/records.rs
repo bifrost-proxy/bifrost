@@ -217,7 +217,10 @@ fn expired_callback_discards_staged_records_and_action_timeout_rolls_back() {
     {
         let session = crate::plugins::records::Session::new(&db, "a").unwrap();
         let tx = session.db.unchecked_transaction().unwrap();
-        let perform = session.bind(&plugin.manifest.collections, true);
+        let actor = authenticate(&tx, &lab.key).unwrap();
+        let perform = session
+            .bind(&plugin.manifest.collections, true, &actor)
+            .unwrap();
         let request = json!({"action":"write","write":true,"state":{"swatches":[]}});
         let result = bifrost_script::run_plugin_with_db(
             r#"{write(_, h){h.db.insert("ledger","late",{kind:"paint",color:"red",units:1,name:"late"});return {total:1}}}"#,

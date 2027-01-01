@@ -114,6 +114,19 @@ pub(super) fn principal(db: &Connection, actor: &Actor, instance: &str) -> Resul
     Ok(actor.grant(db, instance)?.0)
 }
 
+/// Bind sensitive results to the authenticated subject and its effective grant.
+/// Provider, session and permission order do not change a space member's rights.
+pub(super) fn authorization(db: &Connection, actor: &Actor, instance: &str) -> Result<String> {
+    let owner = actor.role == "owner";
+    let (subject, mut permissions) = if owner {
+        (actor.name(), vec![])
+    } else {
+        actor.grant(db, instance)?
+    };
+    permissions.sort_unstable();
+    Ok(hash(&encode(&(instance, subject, owner, permissions))?))
+}
+
 pub(super) fn context(db: &Connection, actor: &Actor, instance: &str) -> Result<Value> {
     let identity = principal(db, actor, instance)?;
     Ok(json!({"member":hash(&json!([instance,identity]).to_string())}))
@@ -244,6 +257,7 @@ pub(super) fn describe(db: &Connection, actor: &Actor, instance_id: &str) -> Res
                 .retain(|c| !matches!(c,Component::Form{action,..} if !allowed(action)));
         }
     }
+    let record_access = records::describe(db, actor, instance_id, &m)?;
     let react = if m.views.iter().any(|v| v.kind == manifest::ViewKind::React)
         && !matches!(actor.role.as_str(), "worker" | "manager")
     {
@@ -252,7 +266,7 @@ pub(super) fn describe(db: &Connection, actor: &Actor, instance_id: &str) -> Res
         String::new()
     };
     Ok(
-        json!({"id":plugin,"title":m.title,"version":m.version,"member":context(db, actor, instance_id)?["member"],"actions":m.actions,"views":m.views,"react":react,"revision":revision}),
+        json!({"id":plugin,"title":m.title,"version":m.version,"member":context(db,actor,instance_id)?["member"],"actions":m.actions,"views":m.views,"react":react,"revision":revision,"record_access":record_access}),
     )
 }
 
