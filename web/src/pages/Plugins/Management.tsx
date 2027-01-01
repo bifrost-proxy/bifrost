@@ -18,6 +18,8 @@ import { useI18n } from "../../i18n";
 import type { Api, Catalog, Fields } from "./model";
 import Lifecycle, { InstallReview } from "./Lifecycle";
 import { preview, type Candidate } from "./release";
+import SpacePanel from "./SpacePanel";
+import { packageFiles } from "./identity";
 import styles from "./index.module.css";
 
 type Audit = {
@@ -38,6 +40,7 @@ export default function Management({
 }) {
   const { locale } = useI18n();
   const zh = locale === "zh-CN";
+  const folder = useRef<HTMLInputElement>(null);
   const picker = useRef<HTMLInputElement>(null);
   const [candidate, setCandidate] = useState<Candidate>();
   const [form] = Form.useForm();
@@ -64,18 +67,7 @@ export default function Management({
   }
   async function install(files: File[]) {
     try {
-      if (files.reduce((n, f) => n + f.size, 0) > 1024 * 1024)
-        throw Error("Max 1 MiB");
-      const read = (name: string) => files.find((f) => f.name === name)?.text();
-      const manifest = JSON.parse((await read("manifest.json")) ?? "");
-      const selection: Candidate = {
-        op: "install",
-        package: {
-          manifest,
-          script: await read("main.js"),
-          react: await read("view.js"),
-        },
-      };
+      const selection: Candidate = { op: "install", package: await packageFiles(files) };
       preview(selection);
       setCandidate(selection);
     } catch (e) {
@@ -102,6 +94,20 @@ export default function Management({
             e.target.value = "";
           }}
         />
+        <input
+          type="file"
+          multiple
+          hidden
+          ref={folder}
+          {...{ webkitdirectory: "" }}
+          onChange={(e) => {
+            void install(Array.from(e.target.files ?? []));
+            e.target.value = "";
+          }}
+        />
+        <Button loading={busy} onClick={() => folder.current?.click()}>
+          {zh ? "安装目录（含 Skills）" : "Install folder with skills"}
+        </Button>
         <Button
           type="primary"
           loading={busy}
@@ -204,6 +210,18 @@ export default function Management({
             ),
           },
           {
+            key: "space",
+            label: zh ? "空间权限与身份" : "Space access and identities",
+            children: (
+              <SpacePanel
+                api={api}
+                store={store}
+                refresh={refresh}
+                showToken={setToken}
+              />
+            ),
+          },
+          {
             key: "mount",
             label: zh ? "成员与挂载" : "Members and mounts",
             children: (
@@ -275,6 +293,7 @@ export default function Management({
         ]}
       />
       <Modal
+        destroyOnHidden
         open={!!token}
         onCancel={() => setToken("")}
         footer={null}

@@ -9,6 +9,7 @@ export interface Instance {
   space: string;
   revision: number;
   generation: string;
+  accessVersion?: string;
   enabled: boolean;
 }
 export interface Definition {

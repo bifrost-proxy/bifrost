@@ -151,7 +151,9 @@ function Center({ secret, lock }: { secret: string; lock: () => void }) {
       ) : instance ? (
         item ? (
           <Workspace
-            key={item.id + ":" + item.generation}
+            key={
+              item.id + ":" + item.generation + ":" + (item.accessVersion ?? "")
+            }
             item={item}
             api={api}
             refresh={refresh}
