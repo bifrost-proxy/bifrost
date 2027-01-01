@@ -1,7 +1,7 @@
 use super::*;
 use manifest::Component;
 
-pub(super) fn initialize(dir: &Path) -> Result<String> {
+pub(super) fn initialize(dir: &Path) -> Result<(String, String)> {
     let mut db = open(dir)?;
     db.pragma_update(None, "journal_mode", "WAL")?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -20,8 +20,9 @@ pub(super) fn initialize(dir: &Path) -> Result<String> {
         "plugin center already initialized",
     )?;
     let key = issue(&tx, "owner", "", "", "", &[], i64::MAX)?;
+    let recovery = lifecycle::credentials::issue_recovery(&tx)?;
     tx.commit()?;
-    Ok(key)
+    Ok((key, recovery))
 }
 
 pub(crate) fn credential<T>(req: &Request<T>) -> Option<String> {

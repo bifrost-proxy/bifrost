@@ -1,6 +1,11 @@
 //! Capability-based local plugin service. Only the HTTP adapter accepts bytes.
 pub(crate) mod access;
 mod actions;
+mod lifecycle;
+pub use lifecycle::{
+    credentials::{bootstrap, rekey},
+    distribution,
+};
 mod manifest;
 mod records;
 #[cfg(test)]
@@ -51,11 +56,14 @@ fn open(dir: &Path) -> Result<Connection> {
     let db = Connection::open(dir.join("plugins.sqlite3"))?;
     db.busy_timeout(std::time::Duration::from_secs(2))?;
     records::schema(&db)?;
+    lifecycle::schema(&db)?;
     Ok(db)
 }
 /// Local bootstrap only. Never expose the owner token via Admin or a file.
 pub fn initialize(dir: &Path) -> std::result::Result<String, String> {
-    access::initialize(dir).map_err(|e| e.to_string())
+    access::initialize(dir)
+        .map(|(key, _)| key)
+        .map_err(|e| e.to_string())
 }
 
 #[derive(Debug, Deserialize)]
@@ -63,6 +71,34 @@ pub fn initialize(dir: &Path) -> std::result::Result<String, String> {
 enum Op {
     Install {
         package: Box<Package>,
+        #[serde(default)]
+        confirm_permissions: bool,
+        replace_digest: Option<String>,
+    },
+    Release {
+        artifact: Box<distribution::Artifact>,
+        publisher: String,
+        #[serde(default)]
+        confirm_permissions: bool,
+        replace_digest: Option<String>,
+    },
+    Backup {
+        plugin: String,
+    },
+    History {
+        plugin: String,
+    },
+    Rollback {
+        plugin: String,
+        version: String,
+        #[serde(default)]
+        confirm_permissions: bool,
+    },
+    Restore {
+        plugin: String,
+        backup: String,
+        #[serde(default)]
+        confirm_permissions: bool,
     },
     Enable {
         plugin: String,
@@ -113,34 +149,6 @@ fn package(db: &Connection, plugin: &str) -> Result<Package> {
     p.manifest.compatible()?;
     Ok(p)
 }
-fn install(db: &Connection, p: &Package) -> Result<()> {
-    let m = &p.manifest;
-    let old: Option<(String, bool)> = db
-        .query_row(
-            "SELECT manifest,package IS NOT NULL FROM definitions WHERE plugin=?",
-            [&m.id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    if let Some((text, installed)) = old {
-        let previous: Manifest = serde_json::from_str(&text)?;
-        let order = m.version()?.cmp_precedence(&previous.version()?);
-        ensure(
-            order.is_gt() || (!installed && order.is_eq()),
-            "version must increase",
-        )?;
-        ensure(
-            m.data.version == previous.data.version && m.data.fields == previous.data.fields,
-            "data migration required",
-        )?;
-        revoke(db, &m.id)?;
-    }
-    db.execute(
-        "INSERT OR REPLACE INTO definitions VALUES(?,?,?,?,1,?)",
-        params![m.id, encode(m)?, encode(p)?, fresh(), m.title],
-    )?;
-    Ok(())
-}
 fn revoke(db: &Connection, plugin: &str) -> Result<()> {
     db.execute(
         "DELETE FROM mounts WHERE instance IN (SELECT instance FROM instances WHERE plugin=?)",
@@ -153,9 +161,16 @@ fn dispatch(db: &mut Connection, token: &str, op: Op) -> Result<(Value, bool)> {
     if let Op::Run { call } = op {
         return actions::run(db, token, call);
     }
-    if let Op::Install { ref package } = op {
-        authenticate(db, token)?.owner()?;
-        package.validate()?;
+    if matches!(
+        op,
+        Op::Install { .. }
+            | Op::Release { .. }
+            | Op::Backup { .. }
+            | Op::History { .. }
+            | Op::Rollback { .. }
+            | Op::Restore { .. }
+    ) {
+        return lifecycle::run(db, token, &op);
     }
     let read = matches!(
         op,
@@ -174,13 +189,12 @@ fn dispatch(db: &mut Connection, token: &str, op: Op) -> Result<(Value, bool)> {
     }
     let mut result = json!({"ok":true});
     let (verb, target) = match &op {
-        Op::Install { package: p } => {
-            install(&tx, p)?;
-            ("install", &p.manifest.id)
-        }
         Op::Enable { plugin } | Op::Disable { plugin } | Op::Uninstall { plugin } => {
             let remove = matches!(op, Op::Uninstall { .. });
             let enabled = matches!(op, Op::Enable { .. });
+            if remove {
+                lifecycle::uninstall(&tx, plugin)?;
+            }
             if tx.execute(
                 "UPDATE definitions SET enabled=?, generation=?,
                 package=CASE WHEN ? THEN NULL ELSE package END
@@ -190,6 +204,7 @@ fn dispatch(db: &mut Connection, token: &str, op: Op) -> Result<(Value, bool)> {
             {
                 return Err(Error::Conflict);
             }
+            lifecycle::dependencies(&tx, None)?;
             if remove {
                 revoke(&tx, plugin)?;
             }
@@ -281,6 +296,16 @@ fn dispatch(db: &mut Connection, token: &str, op: Op) -> Result<(Value, bool)> {
         }
         _ => unreachable!(),
     };
+    finish(tx, &actor, verb, target, result)
+}
+
+fn finish(
+    tx: rusqlite::Transaction<'_>,
+    actor: &Actor,
+    verb: &str,
+    target: &str,
+    result: Value,
+) -> Result<(Value, bool)> {
     // Reject excess entries in the same transaction, so a successful create
     // can always be discovered and managed without truncated ACLs.
     ensure(
@@ -298,7 +323,7 @@ fn dispatch(db: &mut Connection, token: &str, op: Op) -> Result<(Value, bool)> {
         AND NOT EXISTS(SELECT 1 FROM mounts WHERE mount=json_extract(actor,'$.mounts[0]'))",
         [],
     )?;
-    audit(&tx, &actor, verb, target, "ok")?;
+    audit(&tx, actor, verb, target, "ok")?;
     tx.commit()?;
     Ok((result, true))
 }

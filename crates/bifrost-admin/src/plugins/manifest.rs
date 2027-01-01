@@ -21,6 +21,10 @@ pub(super) struct Manifest {
     pub data: Data,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub collections: BTreeMap<String, records::Collection>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub dependencies: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub migrations: Vec<lifecycle::Migration>,
     pub permissions: Vec<String>,
     pub mounts: Vec<Vec<String>>,
     pub actions: Vec<Action>,
@@ -166,6 +170,7 @@ impl Manifest {
 impl Package {
     pub fn validate(&self) -> Result<()> {
         let m = &self.manifest;
+        lifecycle::validate(m)?;
         m.version()?;
         m.compatible()?;
         records::validate(m)?;

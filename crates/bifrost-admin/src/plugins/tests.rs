@@ -82,11 +82,15 @@ fn plugins_upgrade_retains_data_and_rolls_back_failures() {
         );
     }
     lab.ok(upgrade.clone());
-    assert!(call(lab.dir.path(), token, read("a")).is_err());
+    assert_eq!(
+        call(lab.dir.path(), token, read("a")).unwrap()["output"]["total"],
+        1
+    );
     lab.ok(json!({"op":"uninstall","plugin":"studio"}));
     assert_eq!(lab.ok(json!({"op":"list"}))["instances"], json!([]));
     lab.reject(read("a"));
     lab.ok(upgrade);
+    assert!(call(lab.dir.path(), token, read("a")).is_err());
     assert_eq!(lab.ok(read("a"))["output"]["total"], 1);
     assert_eq!(lab.ok(read("b"))["revision"], 0);
 }
@@ -210,6 +214,8 @@ fn plugins_read_and_output_contracts() {
             .as_str()
             .unwrap()
             .replace("const mix", &format!("{body} const mix")));
+        package["replace_digest"] =
+            lab.ok(json!({"op":"history","plugin":"studio"}))["digest"].clone();
         lab.ok(package);
         lab.reject(read("a"));
         assert_eq!(
@@ -266,5 +272,6 @@ async fn plugins_http_limits_authorization_and_conflict() {
     lab.reject(invalid_mount);
 }
 
+mod lifecycle_tests;
 mod records;
 mod worker;
