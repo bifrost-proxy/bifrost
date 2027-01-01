@@ -475,6 +475,15 @@ impl AdminRouter {
             let path_suffix = path.strip_prefix("/api/bifrost-file").unwrap_or("");
             handle_bifrost_file(req, path_suffix, state.clone()).await
         } else if path.starts_with("/api/im-gateway") {
+            let mut req = req;
+            if path.starts_with("/api/im-gateway/manager/mailbox")
+                && !req.headers().contains_key("x-bifrost-mailbox-capability")
+                && extract_bearer_token(&req)
+                    .is_some_and(|t| validate_admin_jwt(&state, &t).is_ok())
+            {
+                req.extensions_mut()
+                    .insert(crate::im_gateway::mail_authority::Principal::Admin);
+            }
             handle_im_gateway(req, state.im_gateway_service(), path).await
         } else if path.starts_with("/api/remote-invoke") {
             handle_remote_invoke(req, state.remote_invoke_worker(), path).await

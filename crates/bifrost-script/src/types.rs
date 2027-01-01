@@ -106,7 +106,7 @@ pub struct MatchedRuleInfo {
     pub value: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScriptContext {
     pub request_id: String,
     pub script_name: String,
@@ -115,7 +115,7 @@ pub struct ScriptContext {
     pub matched_rules: Vec<MatchedRuleInfo>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RequestData {
     pub url: String,
     pub method: String,
@@ -128,7 +128,7 @@ pub struct RequestData {
     pub body: Option<String>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ResponseData {
     pub status: u16,
     pub status_text: String,
@@ -137,14 +137,14 @@ pub struct ResponseData {
     pub request: RequestData,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RequestModifications {
     pub method: Option<String>,
     pub headers: Option<HashMap<String, String>>,
     pub body: Option<String>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ResponseModifications {
     pub status: Option<u16>,
     pub status_text: Option<String>,

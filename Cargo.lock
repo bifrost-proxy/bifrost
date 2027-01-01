@@ -629,6 +629,7 @@ dependencies = [
  "bifrost-device",
  "bifrost-power",
  "bifrost-proxy",
+ "bifrost-sandbox",
  "bifrost-script",
  "bifrost-storage",
  "bifrost-sync",
@@ -875,8 +876,14 @@ dependencies = [
 name = "bifrost-sandbox"
 version = "0.0.243"
 dependencies = [
+ "futures",
+ "parking_lot",
  "rquickjs",
+ "serde",
+ "serde_json",
+ "sysinfo",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

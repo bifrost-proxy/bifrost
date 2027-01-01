@@ -1,6 +1,7 @@
 use crate::error::{Result, ScriptError};
-use crate::sandbox::Sandbox;
+use crate::process::Runner;
 use crate::types::*;
+use bifrost_sandbox::pool::Workload;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::Read;
@@ -224,16 +225,15 @@ impl ScriptEngine {
             .name(format!("bifrost-stream-{script_name}"))
             .spawn(move || {
                 let _worker_permit = worker_permit;
-                let mut sandbox = match Sandbox::new(sandbox_config) {
+                let mut sandbox = match Runner::new(sandbox_config, Workload::Stream, lookup) {
                     Ok(sandbox) => sandbox,
                     Err(error) => {
                         let _ = init_tx.send(Err(error));
                         return;
                     }
                 };
-                sandbox.client_app_lookup = lookup;
                 let (mode, initial_step) =
-                    match sandbox.initialize_response_stream_script(&script, &response, &ctx) {
+                    match sandbox.initialize_response_stream_script(script, response, ctx) {
                         Ok(initialized) => initialized,
                         Err(error) => {
                             let _ = init_tx.send(Err(error));
@@ -899,9 +899,8 @@ impl ScriptEngine {
 
         let lookup = crate::CLIENT_APP_LOOKUP.try_with(Clone::clone).ok();
         let result = tokio::task::spawn_blocking(move || {
-            let mut sandbox = Sandbox::new(sandbox_config)?;
-            sandbox.client_app_lookup = lookup;
-            sandbox.execute_request_script(&script, &request_clone, &ctx_clone)
+            let mut sandbox = Runner::new(sandbox_config, Workload::Rule, lookup)?;
+            sandbox.execute_request_script(script, request_clone, ctx_clone)
         })
         .await;
 
@@ -1041,9 +1040,8 @@ impl ScriptEngine {
 
         let lookup = crate::CLIENT_APP_LOOKUP.try_with(Clone::clone).ok();
         let result = tokio::task::spawn_blocking(move || {
-            let mut sandbox = Sandbox::new(sandbox_config)?;
-            sandbox.client_app_lookup = lookup;
-            sandbox.execute_response_script(&script, &response_clone, &ctx_clone)
+            let mut sandbox = Runner::new(sandbox_config, Workload::Rule, lookup)?;
+            sandbox.execute_response_script(script, response_clone, ctx_clone)
         })
         .await;
 
@@ -1205,16 +1203,15 @@ impl ScriptEngine {
 
         let lookup = crate::CLIENT_APP_LOOKUP.try_with(Clone::clone).ok();
         let result = tokio::task::spawn_blocking(move || {
-            let mut sandbox = Sandbox::new(sandbox_config)?;
-            sandbox.client_app_lookup = lookup;
+            let mut sandbox = Runner::new(sandbox_config, Workload::Decode, lookup)?;
             sandbox.execute_decode_script(
-                &script,
+                script,
                 &phase,
-                &request_clone,
+                request_clone,
                 &req_bytes,
-                &response_clone,
+                response_clone,
                 &res_bytes,
-                &ctx_clone,
+                ctx_clone,
             )
         })
         .await;
@@ -1303,16 +1300,15 @@ impl ScriptEngine {
 
         let lookup = crate::CLIENT_APP_LOOKUP.try_with(Clone::clone).ok();
         let result = tokio::task::spawn_blocking(move || {
-            let mut sandbox = Sandbox::new(sandbox_config)?;
-            sandbox.client_app_lookup = lookup;
+            let mut sandbox = Runner::new(sandbox_config, Workload::Parser, lookup)?;
             sandbox.execute_decode_script(
-                &script,
+                script,
                 &phase,
-                &request_clone,
+                request_clone,
                 &req_bytes,
-                &response_clone,
+                response_clone,
                 &res_bytes,
-                &ctx_clone,
+                ctx_clone,
             )
         })
         .await;
@@ -1368,6 +1364,56 @@ impl ScriptEngine {
         ctx: &ScriptContext,
         sandbox_config: crate::sandbox::SandboxConfig,
     ) -> ScriptExecutionResult {
+        self.execute_content(
+            script_type,
+            content,
+            request,
+            response,
+            ctx,
+            sandbox_config,
+            Workload::Preview,
+        )
+        .await
+    }
+
+    pub async fn execute_inline_rule(
+        &self,
+        script_type: ScriptType,
+        content: &str,
+        request: Option<&RequestData>,
+        response: Option<&ResponseData>,
+        ctx: &ScriptContext,
+        config: Option<&UnifiedConfig>,
+    ) -> ScriptExecutionResult {
+        let sandbox = config
+            .map(|cfg| self.sandbox_config_from_unified(cfg))
+            .unwrap_or_else(|| self.default_sandbox_config());
+        self.execute_content(
+            script_type,
+            content,
+            request,
+            response,
+            ctx,
+            sandbox,
+            match script_type {
+                ScriptType::Request | ScriptType::Response => Workload::Rule,
+                ScriptType::Decode | ScriptType::Parser => Workload::Decode,
+            },
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_content(
+        &self,
+        script_type: ScriptType,
+        content: &str,
+        request: Option<&RequestData>,
+        response: Option<&ResponseData>,
+        ctx: &ScriptContext,
+        sandbox_config: crate::sandbox::SandboxConfig,
+        work: Workload,
+    ) -> ScriptExecutionResult {
         let start = Instant::now();
 
         match script_type {
@@ -1376,10 +1422,11 @@ impl ScriptEngine {
                 let ctx_clone = ctx.clone();
                 let request_clone = request.cloned().unwrap_or_default();
 
+                let lookup = crate::CLIENT_APP_LOOKUP.try_with(Clone::clone).ok();
                 let result = tokio::task::spawn_blocking(move || {
-                    let mut sandbox = Sandbox::new(sandbox_config)?;
+                    let mut sandbox = Runner::new(sandbox_config, work, lookup)?;
 
-                    sandbox.execute_request_script(&content_owned, &request_clone, &ctx_clone)
+                    sandbox.execute_request_script(content_owned, request_clone, ctx_clone)
                 })
                 .await;
 
@@ -1438,10 +1485,11 @@ impl ScriptEngine {
                 let ctx_clone = ctx.clone();
                 let response_clone = response.cloned().unwrap_or_default();
 
+                let lookup = crate::CLIENT_APP_LOOKUP.try_with(Clone::clone).ok();
                 let result = tokio::task::spawn_blocking(move || {
-                    let mut sandbox = Sandbox::new(sandbox_config)?;
+                    let mut sandbox = Runner::new(sandbox_config, work, lookup)?;
 
-                    sandbox.execute_response_script(&content_owned, &response_clone, &ctx_clone)
+                    sandbox.execute_response_script(content_owned, response_clone, ctx_clone)
                 })
                 .await;
 
@@ -1512,17 +1560,18 @@ impl ScriptEngine {
                 let req_bytes = request_clone.body.clone().unwrap_or_default().into_bytes();
                 let res_bytes = response_clone.body.clone().unwrap_or_default().into_bytes();
 
+                let lookup = crate::CLIENT_APP_LOOKUP.try_with(Clone::clone).ok();
                 let result = tokio::task::spawn_blocking(move || {
-                    let mut sandbox = Sandbox::new(sandbox_config)?;
+                    let mut sandbox = Runner::new(sandbox_config, work, lookup)?;
 
                     sandbox.execute_decode_script(
-                        &content_owned,
+                        content_owned,
                         phase,
-                        &request_clone,
+                        request_clone,
                         &req_bytes,
-                        &response_clone,
+                        response_clone,
                         &res_bytes,
-                        &ctx_clone,
+                        ctx_clone,
                     )
                 })
                 .await;

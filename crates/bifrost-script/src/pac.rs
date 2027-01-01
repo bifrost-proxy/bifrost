@@ -8,7 +8,7 @@ use crate::{Result, ScriptError};
 const DEFAULT_TIMEOUT_MS: u64 = 50;
 const DEFAULT_MAX_MEMORY: usize = 4 * 1024 * 1024;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum PacDecision {
     Direct,
     Proxy {
@@ -17,7 +17,7 @@ pub enum PacDecision {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum PacProxyScheme {
     Http,
     Https,
@@ -35,7 +35,7 @@ impl PacProxyScheme {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PacEngineConfig {
     pub timeout_ms: u64,
     pub max_memory: usize,
@@ -66,6 +66,18 @@ impl PacEngine {
             ));
         }
 
+        if bifrost_sandbox::pool::isolated(bifrost_sandbox::pool::Workload::Pac) {
+            return crate::process::pac(&self.config, script, url, host);
+        }
+        self.evaluate_local(script, url, host)
+    }
+
+    pub(crate) fn evaluate_local(
+        &self,
+        script: &str,
+        url: &str,
+        host: &str,
+    ) -> Result<PacDecision> {
         let context = bifrost_sandbox::Sandbox::new(
             self.config.max_memory,
             Duration::from_millis(self.config.timeout_ms),

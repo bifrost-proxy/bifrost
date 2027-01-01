@@ -1090,6 +1090,9 @@ impl AdminState {
         &self,
         service: crate::handlers::im_gateway::SharedImGatewayService,
     ) {
+        if let Err(e) = service.manager_store.begin_mail_epoch(Some(self.port())) {
+            tracing::error!(error=%e,"mailbox admin credential setup failed");
+        }
         *self.im_gateway_service.write() = Some(service);
     }
 

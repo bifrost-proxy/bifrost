@@ -265,7 +265,11 @@ impl ImManagerStore {
             .map(serde_json::to_string)
             .transpose()
             .map_err(|error| format!("serialize pending_question: {error}"))?;
-        let connection = self.connection.lock();
+        let scope = super::provider_store::ImProviderStore::new(self.mail_root())
+            .get(&task.provider_id)
+            .and_then(|p| super::mail_authority::scope(self, &p, &task.parent_session_key));
+        let mut db = self.connection.lock();
+        let connection = db.transaction().map_err(|e| e.to_string())?;
         connection
             .execute(
                 "INSERT INTO im_manager_tasks (
@@ -333,6 +337,15 @@ impl ImManagerStore {
                 ],
             )
             .map_err(|error| format!("insert manager task '{}': {error}", task.task_id))?;
+        if let Some(b) = scope {
+            connection
+                .execute(
+                    "INSERT INTO im_mail_task_scope(task_id,binding) VALUES(?1,?2)",
+                    params![task.task_id, b],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        connection.commit().map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -1400,6 +1413,11 @@ fn init_schema(connection: &Connection) -> Result<(), String> {
                 END;",
         )
         .map_err(|error| format!("initialize im_manager schema: {error}"))?;
+    let migration = connection
+        .unchecked_transaction()
+        .map_err(|e| e.to_string())?;
+    super::mail_delivery::init(&migration)?;
+    migration.commit().map_err(|e| e.to_string())?;
     // Idempotent additive migrations for existing im_manager.db instances.
     let _ = connection.execute("ALTER TABLE im_manager_tasks ADD COLUMN model TEXT", []);
     let _ = connection.execute(

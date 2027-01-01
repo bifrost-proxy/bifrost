@@ -348,6 +348,28 @@ fn effective_log_outputs(cli: &Cli) -> Vec<LogOutput> {
 }
 
 pub fn run_cli_main() {
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new(bifrost_sandbox::pool::WORKER_ARG))
+    {
+        init_crypto_provider();
+        let result = match std::env::args_os()
+            .nth(2)
+            .and_then(|v| v.into_string().ok())
+            .as_deref()
+        {
+            Some("script") => bifrost_script::run_script_worker(),
+            Some("repl") => bifrost_automation::repl::run_repl_worker(),
+            _ => Err(std::io::Error::other("invalid sandbox worker")),
+        };
+        if result.is_err() {
+            std::process::exit(1);
+        }
+        return;
+    }
+    if let Err(e) = bifrost_sandbox::pool::configure_current() {
+        eprintln!("Invalid sandbox configuration: {e}");
+        std::process::exit(2);
+    }
     run_cli_main_with_parser(Cli::parse);
 }
 

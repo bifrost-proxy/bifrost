@@ -1,6 +1,9 @@
-//! In-process QuickJS isolation. Each instance owns a fresh runtime and heap.
+//! QuickJS execution in supervised workers or on a trusted in-process path. Each instance owns a fresh runtime and heap.
 //! Host bindings and their permissions belong to the caller. Interrupts are
 //! cooperative and cannot preempt a blocking native callback.
+
+pub mod pool;
+mod wire;
 
 use std::cell::Cell;
 use std::rc::Rc;

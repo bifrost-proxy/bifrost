@@ -2204,6 +2204,17 @@ pub(super) async fn run_external_cli_agent_chat(
                             crate::im_gateway::MANAGER_PROVIDER_ENV.to_string(),
                             ctx.provider.id.clone(),
                         );
+                        if let Some(cap) = mctx.manager_store.mail_grant(
+                            ctx.provider,
+                            &input.session_key,
+                            None,
+                            crate::handlers::im_gateway::now_ms(),
+                        ) {
+                            request
+                                .adapter_config
+                                .env
+                                .insert(crate::im_gateway::mail_authority::CAP_ENV.into(), cap);
+                        }
                         let mut allowed = vec![ws_path.display().to_string()];
                         if let Some(target_dir) = default_target_work_dir.as_ref() {
                             if target_dir.exists() {

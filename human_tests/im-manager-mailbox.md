@@ -24,3 +24,11 @@ BIFROST_MAILBOX_TEST_CLI="$PWD/target/debug/bifrost" cargo test --locked -p bifr
 ```
 
 核对错任务回报被拒绝，父端收到一封正确任务的邮件，远端邮箱为空。
+
+### 授权、迁移和恢复回归
+
+1. 在回环网络内运行 `cargo test --locked -p bifrost-admin --lib mailbox -- --test-threads=1` 和 `cargo test --locked -p bifrost-cli --lib mailbox -- --test-threads=1`。使用独立的 HOME 和数据目录，检查未授权、冲突声明、跨租户、会话清空和凭据过期均拒绝。合法管理员 CLI 能列出收件箱，Worker 只能回报。
+2. 使用上面编译的二进制，设置 `BIFROST_MAILBOX_TEST_CLI` 后运行 `mailbox_policy_real_cli_credential_lifecycle` 的 ignored 测试。检查报告、列表、阅读与确认，再重新启动授权代次验证旧凭据失效。
+3. 复核 `mailbox_policy_migrate_243_crash_and_two_restarts`，检查回滚未完成事务后两次重启，旧已处理状态不变，来源不明的旧信不可见，新的告警只领取一次。核验离线快照完整性。不得使用线上数据。
+4. 分别在发送前和发送中断开进程，检查旧领取凭据无法补写，未到发送边界的任务可重试，结果未知的任务不再自动发出。原账号撤销后，旧唤醒不能向新账号发送。
+5. 在独占的临时环境执行 ignored 测试 `mailbox_policy_synthetic_load` 与 `mailbox_policy_foreground_benchmark`。记录对照版本、样本量、分位数、最老可见未读、文件增长和进程峰值。观察普通用户回合是否能及时收到模拟飞书回复。两组使用相同编译参数和完全隔离的数据库。

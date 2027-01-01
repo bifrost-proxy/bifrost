@@ -37,6 +37,7 @@ pub(crate) mod devices;
 pub(crate) mod followups;
 #[cfg(test)]
 pub(crate) mod http_tests;
+pub(crate) mod mail_replay;
 pub(crate) mod mailbox;
 pub(crate) mod peer_sessions;
 pub(crate) mod progress_card;
@@ -1626,6 +1627,19 @@ async fn execute_local_worker_task(
 
         let cli_prefix = resolve_manager_cli_prefix(&service.data_dir, service.proxy_port);
         let provider_config = service.provider_store.get(&task.provider_id);
+        if let Some(cap) = provider_config.as_ref().and_then(|cfg| {
+            service.manager_store.mail_grant(
+                cfg,
+                &task.parent_session_key,
+                Some(&task.task_id),
+                now_ms(),
+            )
+        }) {
+            request
+                .adapter_config
+                .env
+                .insert(crate::im_gateway::mail_authority::CAP_ENV.into(), cap);
+        }
         let compact = provider_config.as_ref().is_some_and(|cfg| {
             service
                 .provider_client(cfg)
