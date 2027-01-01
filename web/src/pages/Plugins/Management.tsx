@@ -16,6 +16,8 @@ import {
 } from "antd";
 import { useI18n } from "../../i18n";
 import type { Api, Catalog, Fields } from "./model";
+import Lifecycle, { InstallReview } from "./Lifecycle";
+import { preview, type Candidate } from "./release";
 import styles from "./index.module.css";
 
 type Audit = {
@@ -37,6 +39,7 @@ export default function Management({
   const { locale } = useI18n();
   const zh = locale === "zh-CN";
   const picker = useRef<HTMLInputElement>(null);
+  const [candidate, setCandidate] = useState<Candidate>();
   const [form] = Form.useForm();
   const instance = Form.useWatch("instance", form);
   const [error, setError] = useState("");
@@ -65,14 +68,16 @@ export default function Management({
         throw Error("Max 1 MiB");
       const read = (name: string) => files.find((f) => f.name === name)?.text();
       const manifest = JSON.parse((await read("manifest.json")) ?? "");
-      await apply({
+      const selection: Candidate = {
         op: "install",
         package: {
           manifest,
           script: await read("main.js"),
           react: await read("view.js"),
         },
-      });
+      };
+      preview(selection);
+      setCandidate(selection);
     } catch (e) {
       setError(String(e));
     }
@@ -81,10 +86,10 @@ export default function Management({
     items.filter((i) => i.enabled).map((i) => ({ value: i.id, label: i.id }));
   return (
     <Space orientation="vertical" style={{ width: "100%" }} size="middle">
-      <Typography.Text type="secondary">
+      <Typography.Text>
         {zh
-          ? "选择 manifest.json、main.js 和可选的 view.js。仅安装可信本地包，升级后需重新授权。"
-          : "Select manifest.json, main.js and optional view.js. Use trusted packages only. Regrant access after upgrades."}
+          ? "选择 manifest.json、main.js 和可选的 view.js。仅安装可信本地包，兼容升级保留合法授权。"
+          : "Select manifest.json, main.js and optional view.js. Use trusted packages only. Compatible upgrades keep valid grants."}
       </Typography.Text>
       <Space wrap>
         <input
@@ -114,6 +119,15 @@ export default function Management({
           {zh ? "操作历史" : "Audit log"}
         </Button>
       </Space>
+      {candidate && (
+        <InstallReview
+          api={api}
+          candidate={candidate}
+          refresh={refresh}
+          close={() => setCandidate(undefined)}
+        />
+      )}
+      <Lifecycle api={api} store={store} refresh={refresh} />
       {error && <Alert type="error" title={error} />}
       {store.plugins?.map((p) => (
         <Card size="small" key={p.id}>
@@ -136,8 +150,8 @@ export default function Management({
               <Popconfirm
                 title={
                   zh
-                    ? "移除代码和授权，保留实例数据？"
-                    : "Remove code and grants, keeping data?"
+                    ? "卸载并撤销授权，保留实例数据和备份？"
+                    : "Uninstall and revoke grants, keeping data and backups?"
                 }
                 onConfirm={() => apply({ op: "uninstall", plugin: p.id })}
               >
