@@ -1,11 +1,11 @@
 {
-  "version": "0.0.242",
-  "tag": "v0.0.242",
-  "baseUrl": "https://github.com/bifrost-proxy/bifrost/releases/download/v0.0.242/",
+  "version": "0.0.243",
+  "tag": "v0.0.243",
+  "baseUrl": "https://github.com/bifrost-proxy/bifrost/releases/download/v0.0.243/",
   "assets": {
-    "mac-arm": "bifrost-desktop-v0.0.242-aarch64-apple-darwin.dmg",
-    "mac-intel": "bifrost-desktop-v0.0.242-x86_64-apple-darwin.dmg",
-    "win-x64": "bifrost-desktop-v0.0.242-x86_64-pc-windows-msvc.msi",
-    "win-arm": "bifrost-desktop-v0.0.242-aarch64-pc-windows-msvc.msi"
+    "mac-arm": "bifrost-desktop-v0.0.243-aarch64-apple-darwin.dmg",
+    "mac-intel": "bifrost-desktop-v0.0.243-x86_64-apple-darwin.dmg",
+    "win-x64": "bifrost-desktop-v0.0.243-x86_64-pc-windows-msvc.msi",
+    "win-arm": "bifrost-desktop-v0.0.243-aarch64-pc-windows-msvc.msi"
   }
 }
