@@ -75,19 +75,27 @@ mod tests {
     }
 
     #[test]
-    fn fallback_and_failure_do_not_leak_execution_transcript() {
+    fn empty_success_uses_preview_or_completion_notice() {
         assert_eq!(
             agent_body("简报", TaskRunStatus::Success, Some(" "), Some("正文"), 100),
             "正文"
         );
         assert!(agent_body("简报", TaskRunStatus::Success, None, None, 100).contains("未返回正文"));
-        let error = agent_body(
-            "简报",
-            TaskRunStatus::Failed,
-            Some("internal"),
-            Some("trace"),
-            100,
-        );
-        assert_eq!(error, "定时任务「简报」执行失败，请查看运行记录。");
+    }
+
+    #[test]
+    fn non_success_notices_never_include_partial_output_or_trace() {
+        for (status, expected) in [
+            (TaskRunStatus::Failed, "执行失败，请查看运行记录"),
+            (TaskRunStatus::Timeout, "执行超时，请查看运行记录"),
+            (TaskRunStatus::Cancelled, "已取消"),
+            (TaskRunStatus::Rejected, "未能启动，请查看运行记录"),
+            (TaskRunStatus::Running, "正在执行"),
+        ] {
+            assert_eq!(
+                agent_body("简报", status, Some("internal"), Some("trace"), 100),
+                format!("定时任务「简报」{expected}。")
+            );
+        }
     }
 }
