@@ -1,0 +1,200 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Link, useParams } from "react-router-dom";
+import {
+  Alert,
+  Button,
+  Card,
+  Drawer,
+  Empty,
+  Form,
+  Input,
+  Space,
+  Spin,
+  Tag,
+  Typography,
+  theme,
+} from "antd";
+import {
+  AppstoreOutlined,
+  ArrowRightOutlined,
+  LockOutlined,
+  SettingOutlined,
+} from "@ant-design/icons";
+import { useI18n } from "../../i18n";
+import ToolboxBreadcrumb from "../../components/ToolboxBreadcrumb";
+import { connect, type Catalog } from "./model";
+import Workspace from "./Workspace";
+import Management from "./Management";
+import styles from "./index.module.css";
+
+export default function Plugins() {
+  const { t, locale } = useI18n();
+  const zh = locale === "zh-CN";
+  const { token } = theme.useToken();
+  const [secret, setSecret] = useState("");
+  const { instance } = useParams();
+  const title = t("toolbox.tool.plugins.title");
+  return (
+    <div className={styles.page}>
+      <ToolboxBreadcrumb
+        title={instance ?? title}
+        parentCrumb={instance ? { label: title, to: "/plugins" } : undefined}
+      />
+      <main
+        className={styles.content}
+        style={{ background: token.colorBgLayout }}
+      >
+        <div className={styles.body}>
+          {!secret ? (
+            <Card className={styles.unlock}>
+              <AppstoreOutlined
+                style={{ fontSize: 30, color: token.colorPrimary }}
+              />
+              <Typography.Title level={3}>{title}</Typography.Title>
+              <Typography.Paragraph type="secondary">
+                {zh
+                  ? "输入成员或管理凭据。首次使用请在本机执行 bifrost plugin init 并保管输出。凭据仅在当前页面内存中使用。"
+                  : "Enter your member or owner token. Run bifrost plugin init locally once and save its output. This page keeps the token in memory only."}
+              </Typography.Paragraph>
+              <Form
+                onFinish={(v) => setSecret(v.token.trim())}
+                layout="vertical"
+              >
+                <Form.Item
+                  name="token"
+                  label={zh ? "插件凭据" : "Plugin token"}
+                  rules={[{ required: true, pattern: /^[a-f0-9]{64}$/ }]}
+                >
+                  <Input.Password
+                    autoComplete="off"
+                    prefix={<LockOutlined />}
+                  />
+                </Form.Item>
+                <Button type="primary" htmlType="submit">
+                  {zh ? "进入插件中心" : "Open plugins"}
+                </Button>
+              </Form>
+            </Card>
+          ) : (
+            <Center secret={secret} lock={() => setSecret("")} />
+          )}
+        </div>
+      </main>
+    </div>
+  );
+}
+function Center({ secret, lock }: { secret: string; lock: () => void }) {
+  const { locale, t } = useI18n();
+  const zh = locale === "zh-CN";
+  const { instance } = useParams();
+  const api = useMemo(() => connect(secret), [secret]);
+  const [store, setStore] = useState<Catalog>();
+  const [error, setError] = useState("");
+  const [manage, setManage] = useState(false);
+  const seq = useRef(0);
+  const refresh = useCallback(() => {
+    const n = ++seq.current;
+    api<Catalog>({ op: "list" })
+      .then((next) => {
+        if (n === seq.current) {
+          setStore(next);
+          setError("");
+        }
+      })
+      .catch((e) => {
+        if (n === seq.current) {
+          setError(String(e));
+          setStore(undefined);
+        }
+      });
+  }, [api]);
+  useEffect(() => {
+    refresh();
+    const timer = window.setInterval(refresh, 5000);
+    window.addEventListener("bifrost-plugins-changed", refresh);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("bifrost-plugins-changed", refresh);
+    };
+  }, [refresh]);
+  const item = store?.instances.find((i) => i.id === instance && i.enabled);
+  return (
+    <>
+      <div className={styles.heading}>
+        <Space wrap>
+          <AppstoreOutlined />
+          <Typography.Title style={{ margin: 0 }} level={4}>
+            {t("toolbox.tool.plugins.title")}
+          </Typography.Title>
+          {store && <Tag>{store.role}</Tag>}
+        </Space>
+        <Space wrap>
+          {store?.role === "owner" && (
+            <Button icon={<SettingOutlined />} onClick={() => setManage(true)}>
+              {zh ? "管理" : "Manage"}
+            </Button>
+          )}
+          <Button icon={<LockOutlined />} onClick={lock}>
+            {zh ? "锁定" : "Lock"}
+          </Button>
+        </Space>
+      </div>
+      {error ? (
+        <Alert type="error" title={error} />
+      ) : !store ? (
+        <Spin />
+      ) : instance ? (
+        item ? (
+          <Workspace
+            key={item.id + ":" + item.generation}
+            item={item}
+            api={api}
+            refresh={refresh}
+          />
+        ) : (
+          <Empty
+            description={
+              zh
+                ? "实例不可用或授权已撤销"
+                : "Instance unavailable or access revoked"
+            }
+          >
+            <Link to="/plugins">{zh ? "返回" : "Back"}</Link>
+          </Empty>
+        )
+      ) : store.instances.length ? (
+        <div className={styles.grid}>
+          {store.instances.map((i) => (
+            <Card key={i.id} title={i.title} extra={<Tag>{i.space}</Tag>}>
+              <div className={styles.line}>
+                <Typography.Text strong>{i.id}</Typography.Text>
+                <Typography.Text type="secondary">
+                  v{i.revision}
+                </Typography.Text>
+              </div>
+              {i.enabled ? (
+                <Link to={"/plugins/" + i.id}>
+                  {zh ? "打开实例" : "Open instance"} <ArrowRightOutlined />
+                </Link>
+              ) : (
+                <Tag>{zh ? "已停用" : "Disabled"}</Tag>
+              )}
+            </Card>
+          ))}
+        </div>
+      ) : (
+        <Empty description={zh ? "暂无可用实例" : "No instances available"} />
+      )}
+      {store?.role === "owner" && (
+        <Drawer
+          open={manage}
+          destroyOnHidden
+          onClose={() => setManage(false)}
+          title={t("toolbox.tool.plugins.title")}
+        >
+          <Management api={api} store={store} refresh={refresh} />
+        </Drawer>
+      )}
+    </>
+  );
+}

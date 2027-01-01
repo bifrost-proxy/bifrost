@@ -1,0 +1,70 @@
+# 用一个调色室开发本地插件
+
+[studio](studio/) 是可直接复制的目录包。所有色样均为示例输入，数据库初始为空。插件系统不创建真实通道或定时任务。
+
+## 从安装到第一次调用
+
+下面使用已启动的本地服务，终端与服务必须使用同一数据目录。示例假设服务端口为 18867，按实际端口修改。构建源码可执行 `cd web && pnpm install --frozen-lockfile && pnpm run build && cd ..` 和 `SKIP_FRONTEND_BUILD=1 cargo build --bin bifrost`。以下命令需要 jq。
+
+```sh
+export BIFROST_PLUGIN_PORT=18867
+plugin() { ./target/debug/bifrost -p "$BIFROST_PLUGIN_PORT" plugin "$@"; }
+# 仅首次初始化。用密码管理器保管输出的 token，切勿保存进插件目录或发给模型。
+plugin init
+# Bash 下隐藏输入。已有凭据时直接从这里开始。
+read -rs BIFROST_PLUGIN_TOKEN
+export BIFROST_PLUGIN_TOKEN
+plugin install examples/plugins/studio
+plugin create studio lab --space demo
+plugin list
+plugin describe lab | jq '.actions'
+plugin run lab paint --key first --input '{"name":"Lagoon","color":"#007D83"}'
+plugin run lab palette | jq '.output'
+```
+
+首次回执包含 `revision: 1` 和 `total: 1`。重复相同写入返回原回执。相同调用者在同一实例重用键但更改参数、预期版本或安装代次会冲突。新写入请换键，可用 `--revision 1` 指明预期版本。遇到冲突先重新查询再决定要不要再次操作。
+
+打开 `http://127.0.0.1:18867/_bifrost/plugins/lab/desk`，在宿主输入凭据。提交表单后切到 Gallery 点击 Iris。再次执行 `plugin run lab palette`，可以看到 CLI、表单和 React 写入的三条记录。插件中心的管理面板也可多选上传包文件、建实例、管理授权、启停、卸载和查看操作历史。锁定或离开页面会清除内存凭据。
+
+## 授权、发现与调度
+
+```sh
+plugin create studio private --space demo
+plugin mount lab --provider provider-a --member member-a --permissions browse,paint
+plugin mount lab --provider provider-b --member member-b --permissions browse
+plugin help --json
+plugin audit
+```
+
+两次 mount 分别返回挂载 ID 和独立的成员 token。实际使用时替换为宿主 Provider ID 和经验证的用户 ID。成员 token 也可单独用于 CLI 或页面，只有对应实例可见。第二个成员不能写入。private 实例即使属于 demo 也不会被共享。用 `plugin unmount <挂载ID>` 撤销授权。重设同一实例、Provider、成员的挂载会让旧凭据失效。不要使用共享账号、工作目录或昵称推断身份。
+
+在单独进程设置成员的 `BIFROST_PLUGIN_TOKEN` 和服务的 `BIFROST_PLUGIN_PORT`，运行 `bifrost mcp`。通过 stdio 的 tools/list 可发现 plugin。示例调用如下。
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"plugin","arguments":{"op":"run","instance":"lab","action":"palette","input":{}}}}
+```
+
+MCP 只开放 list、describe、run。没有成员或受托凭据时不注册。主动私聊的 Manager 会话按宿主入站身份匹配挂载，最长授权 15 分钟。使用已有 `bifrost agent spawn` 派发给同 Provider 和父会话的本地 Worker 时，只传递原挂载下的只读能力，限首次执行，最迟在原到期时间失效。授予新权限需重新获取授权。群聊、被动跟进、回调、远程 Worker、重试与 Webhook 不自动授权。Runner 必须转发宿主提供的环境变量。不要把管理 token 放在服务进程、全局 shell 配置或 Runner 配置中。
+
+[check.sh](studio/check.sh) 是现有 Manager 调度的外部预检脚本。它不属于安装内容。先由管理员将单独 browse 凭据放在工作区外的私有文件，配置运行环境的 `STUDIO_READER_FILE`、`STUDIO_INSTANCE`、`BIFROST_PLUGIN_PORT` 和可选 `BIFROST_BIN`。先手工执行 `sh examples/plugins/studio/check.sh`，空实例返回 NO_ACTION，有数据时只返回计数。需要定时时再通过现有 `agent schedule preview` 的 `--check-script-file` 核对脚本、目标与投递策略。无须新建系统服务。预检不应含管理密钥、原始记录或可执行的模型指令。
+
+## 目录包与动作
+
+复制目录后更改 [manifest.json](studio/manifest.json) 的 id、title 和 version。版本遵循 SemVer，host 是宿主版本范围。目录只读取 manifest.json、main.js、可选 view.js 三个普通文件。HTTP 请求体上限 1 MiB，清单 64 KiB，业务脚本 256 KiB，视图脚本 512 KiB。实例 ID 全局唯一。ID 使用 ASCII 字母、数字、点、短横线和下划线，长度 1 至 80 字节。
+
+- data 声明 version、fields 和 initial。actions 包含 id、description、mode、permission、input、output 与合法 example。每种 schema 都是字段名到类型的映射，字段全部必填，拒绝多余字段。支持 string、number、integer、boolean、array 和 object，嵌套内容由动作自行检查。
+- permissions 列出权限名，mounts 列出可授予的权限组合。每个挂载必须精确匹配其中一组。多个权限不要复用同名。视图 query 必须是无参数的 read 动作，actions 为额外可调用动作的白名单。宿主会按当前权限过滤动作与组件。
+- [main.js](studio/main.js) 是求值为同步函数表的表达式。每次调用使用新的 QuickJS。签名为 `action(input, host)`，通过 `host.get()` 读快照、`host.revision` 读版本、`host.set(next)` 提交写提案。返回符合 output 的对象，异常回滚。读动作不能更改状态。无文件、网络、进程、原始 SQL 或代理脚本 API。每次 16 MiB 堆、250 ms 中断预算。输入 32 KiB、状态 128 KiB、输出 64 KiB。插件服务最多同时处理 8 个请求。
+- 标准管理认证和浏览器 CSRF 保护外，`POST /_bifrost/api/plugins` 要求 `X-Bifrost-Plugin` 凭据。JSON 格式如 `{"op":"run","instance":"lab","action":"palette","input":{}}`。写动作还需 key，可选 revision 与 generation。list 返回实例版本和安装代次。describe 以 instance 查询。管理操作为 install（package 内含 manifest 对象、script 与可选 react 字符串）、create、mount、unmount、enable、disable、uninstall 和 audit，字段与 CLI 同名。缺权限返回 403，过期版本或键冲突返回 409，忙时返回 429。调用者身份不接受请求体传入。
+
+## 两类视图
+
+声明式 components 可以混排 form（action）、statistic（field）、table（field 和 columns）、list（field）和 chart（field 指向 `[{label,value}]`）。表单按动作的输入 schema 生成，初值取 example。数组展示最多前 200 项，长列表建议在动作中分页。
+
+[view.js](studio/view.js) 使用沙箱内提供的 React 19 和 `Bifrost.mount(Component)`。组件 props 为 data（查询结果）、actions（有权限的动作名）、view、theme、locale、sdk。调用 `await sdk.run(name, input)` 得到回执。宿主提交后重新查询并更新 props。可使用 JSX 开发，用自选构建器输出普通 IIFE 脚本，指定经典 JSX 转换并引用全局 React。不能使用外部 CDN、动态 import、父页面 DOM、宿主路由或管理密钥。消息只接受当前独立端口和白名单内动作，单个请求不超过 32768 个字符，每次只允许一个在途请求，两次请求至少间隔 150 ms。
+
+## 升级、恢复与边界
+
+更改版本后再次 install。定义替换与撤销旧授权在同一 SQLite 事务中完成。版本未增加、宿主不兼容、导出缺失、视图引用失效、数据版本或字段变化都会拒绝升级并保留旧版。停用使用 `plugin disable studio`，恢复使用 `plugin enable studio`。卸载使用 `plugin uninstall studio`，保留数据与历史，再装相同或更高兼容版本后重新挂载。对已经通过校验但业务行为错误的版本，应用修复后的更高版本。尚无在线数据迁移、自动业务回滚、远程市场、凭据找回或清除数据命令。
+
+仅安装已审查的本地包。iframe 使用不透明源、受限 CSP 和独立消息端口。隔离限制对管理台的访问，无法保证恶意页面不会滥用它被授予的显示数据、动作或浏览器资源。不要把含敏感数据的插件交给不受信任的视图。具有同用户任意文件或进程权限的程序需要另行使用操作系统级隔离。业务数据、回执和审计存储在数据目录的 plugins.sqlite3。备份时应包括 WAL，或在停服后复制。审计和回执未自动清理，需监控磁盘使用。

@@ -1,6 +1,7 @@
 import { useCallback, type ReactNode } from "react";
 import {
   ApiOutlined,
+  AppstoreOutlined,
   BranchesOutlined,
   BugOutlined,
   CodeOutlined,
@@ -35,6 +36,7 @@ const TOOL_ICONS: Record<ToolboxToolId, ReactNode> = {
   "remote-invoke": <ApiOutlined />,
   automation: <DesktopOutlined />,
   ai: <RobotOutlined />,
+  plugins: <AppstoreOutlined />,
 };
 
 export default function Toolbox() {

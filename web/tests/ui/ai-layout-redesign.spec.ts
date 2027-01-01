@@ -133,7 +133,7 @@ test.beforeEach(async ({ page }) => {
   await routeAiHubApis(page, []);
 });
 
-test("AI home presents four stable module cards with operational summaries", async ({
+test("AI home presents operational summaries and the plugin center", async ({
   page,
 }) => {
   await openPage(page, "ai");
@@ -153,6 +153,7 @@ test("AI home presents four stable module cards with operational summaries", asy
   await expect(page.getByText("New Chat", { exact: true })).toHaveCount(0);
   await expect(page.getByText("Threads", { exact: true })).toHaveCount(0);
 
+  await expect(page.getByTestId("ai-module-card-plugins")).toHaveAttribute("href", /\/plugins$/);
   const first = await page.getByTestId("ai-module-card-channels").boundingBox();
   const second = await page.getByTestId("ai-module-card-agents").boundingBox();
   const third = await page.getByTestId("ai-module-card-manager").boundingBox();

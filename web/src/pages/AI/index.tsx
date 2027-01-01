@@ -1,4 +1,5 @@
 import {
+  AppstoreOutlined,
   ArrowRightOutlined,
   ClusterOutlined,
   FieldTimeOutlined,
@@ -374,6 +375,14 @@ function AIHubPage() {
                   value: activeRunnerText,
                 },
               ]}
+            />
+            <ModuleCard
+              to="/plugins"
+              testId="ai-module-card-plugins"
+              icon={<AppstoreOutlined />}
+              title={t("toolbox.tool.plugins.title")}
+              description={t("toolbox.tool.plugins.description")}
+              metrics={[]}
             />
           </div>
         </div>
