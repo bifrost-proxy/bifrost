@@ -67,7 +67,10 @@ export default function Management({
   }
   async function install(files: File[]) {
     try {
-      const selection: Candidate = { op: "install", package: await packageFiles(files) };
+      const selection: Candidate = {
+        op: "install",
+        package: await packageFiles(files),
+      };
       preview(selection);
       setCandidate(selection);
     } catch (e) {

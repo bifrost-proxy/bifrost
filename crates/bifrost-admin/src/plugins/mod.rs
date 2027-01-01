@@ -6,9 +6,9 @@ pub use lifecycle::{
     credentials::{bootstrap, rekey},
     distribution,
 };
+mod jobs;
 mod manifest;
 mod records;
-mod jobs;
 pub use jobs::start_worker;
 mod skills;
 mod space;

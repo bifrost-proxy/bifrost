@@ -1,6 +1,6 @@
-mod lifecycle;
-mod jobs;
 mod identity;
+mod jobs;
+mod lifecycle;
 use bifrost_core::{BifrostError, Result};
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};

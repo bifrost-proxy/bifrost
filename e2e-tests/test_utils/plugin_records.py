@@ -1,13 +1,13 @@
 """Run against the test_plugin_center.sh service only, using its temporary owner."""
+
 import concurrent.futures
 import json
 import os
-from pathlib import Path
 import sqlite3
 import subprocess
 import urllib.error
 import urllib.request
-
+from pathlib import Path
 
 BIN = os.environ["BIFROST_BIN"]
 PORT = os.environ["BIFROST_PLUGIN_PORT"]
@@ -21,14 +21,19 @@ def cli(*commands, token=OWNER):
     result = subprocess.run(
         [BIN, "-p", PORT, "plugin", *commands, "--json"],
         env=dict(os.environ, BIFROST_PLUGIN_TOKEN=token),
-        capture_output=True, timeout=25, check=True,
+        capture_output=True,
+        timeout=25,
+        check=True,
     )
     return json.loads(result.stdout)
 
 
 def api(body, token=OWNER, status=200):
-    request = urllib.request.Request(URL, data=json.dumps(body).encode(),
-        headers={"X-Bifrost-Plugin": token, "Content-Type": "application/json"})
+    request = urllib.request.Request(
+        URL,
+        data=json.dumps(body).encode(),
+        headers={"X-Bifrost-Plugin": token, "Content-Type": "application/json"},
+    )
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
         with opener.open(request, timeout=15) as response:
@@ -48,11 +53,20 @@ def invoke(action, params, key=None):
 
 
 def mcp(body, token=OWNER):
-    call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": {"name": "plugin", "arguments": body}}
-    response = subprocess.run([BIN, "mcp"], env=dict(os.environ, BIFROST_PLUGIN_TOKEN=token),
-                              capture_output=True, input=json.dumps(call).encode() + b"\n",
-                              check=True, timeout=20)
+    call = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "plugin", "arguments": body},
+    }
+    response = subprocess.run(
+        [BIN, "mcp"],
+        env=dict(os.environ, BIFROST_PLUGIN_TOKEN=token),
+        capture_output=True,
+        input=json.dumps(call).encode() + b"\n",
+        check=True,
+        timeout=20,
+    )
     result = json.loads(response.stdout)["result"]
     assert not result.get("isError")
     return json.loads(result["content"][0]["text"])
@@ -67,10 +81,24 @@ def records():
         assert receipt["output"]["balance"] == 1 + 48 * (i + 1)
         assert api(body) == receipt
     assert mcp(body) == receipt
-    assert cli("run", "first", "supply", "--input", json.dumps(body["input"]),
-               "--key", body["key"]) == receipt
-    with sqlite3.connect((DATA / "plugins.sqlite3").as_uri() + "?mode=ro", uri=True) as db:
-        size = db.execute("SELECT sum(length(doc)) FROM record_rows WHERE instance='first'").fetchone()[0]
+    assert (
+        cli(
+            "run",
+            "first",
+            "supply",
+            "--input",
+            json.dumps(body["input"]),
+            "--key",
+            body["key"],
+        )
+        == receipt
+    )
+    with sqlite3.connect(
+        (DATA / "plugins.sqlite3").as_uri() + "?mode=ro", uri=True
+    ) as db:
+        size = db.execute(
+            "SELECT sum(length(doc)) FROM record_rows WHERE instance='first'"
+        ).fetchone()[0]
         assert size > 128 * 1024
     cursor = 0
     ids = set()
@@ -96,7 +124,12 @@ def records():
         results = list(pool.map(spend, range(6)))
     assert sum(bool(r) for r in results) == 1
     assert api(invoke("palette", {}))["output"]["balance"] == 0
-    assert cli("run", "second", "history", "--input", '{"after":0,"limit":10}')["output"]["rows"] == []
+    assert (
+        cli("run", "second", "history", "--input", '{"after":0,"limit":10}')["output"][
+            "rows"
+        ]
+        == []
+    )
     print("Ledger bytes", size, "records", len(ids), "single redemption confirmed")
 
 

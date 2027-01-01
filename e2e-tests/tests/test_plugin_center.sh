@@ -22,10 +22,13 @@ port="$(allocate_free_port)"
 export BIFROST_PLUGIN_PORT="$port"
 plugin() { "$BIN" -p "$port" plugin "$@" --json; }
 owner="$(plugin init | jq -er .token)"
-"$BIN" start -p "$port" --skip-cert-check --no-system-proxy --access-mode local_only >"$BIFROST_DATA_DIR/service.log" 2>&1 &
-pid=$!
 url="http://127.0.0.1:$port/_bifrost/api"
-wait_for_http_ready "$url/proxy/address"
+start_service() {
+    BIFROST_PLUGIN_TOKEN="" "$BIN" start -p "$port" --skip-cert-check --no-system-proxy --access-mode local_only >"$BIFROST_DATA_DIR/service.log" 2>&1 &
+    pid=$!
+    wait_for_http_ready "$url/proxy/address"
+}
+start_service
 status="$(curl --noproxy '*' -sS -o /dev/null -w '%{http_code}' -X POST "$url/plugins" -d '{"op":"list","role":"owner"}')"
 [[ "$status" == 403 ]]
 export BIFROST_PLUGIN_TOKEN="$owner"
@@ -64,4 +67,12 @@ plugin run first palette | jq -e '.output.total==1'
 plugin run second palette | jq -e '.output.total==0'
 plugin audit | jq -e 'any(.[]; .outcome=="rejected")'
 python3 "$ROOT/e2e-tests/test_utils/plugin_records.py"
+cd "$ROOT"
+python3 -B e2e-tests/test_utils/plugin_joint.py before
+kill -INT "$pid"
+wait "$pid" || true
+unset pid
+python3 -B e2e-tests/test_utils/plugin_joint.py stopped
+start_service
+python3 -B e2e-tests/test_utils/plugin_joint.py after
 echo "Plugin center E2E passed"
