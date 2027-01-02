@@ -1,7 +1,7 @@
 use super::*;
 use tempfile::TempDir;
 
-fn install_studio() -> Value {
+pub(super) fn install_studio() -> Value {
     let manifest: Value = serde_json::from_str(include_str!(
         "../../../../examples/plugins/studio/manifest.json"
     ))
@@ -14,7 +14,7 @@ fn read(instance: &str) -> Value {
 fn paint(key: &str) -> Value {
     json!({"op":"run","instance":"a","action":"paint","key":key,"input":{"name":"Iris","color":"#7766CC"}})
 }
-fn mount(provider: &str) -> Value {
+pub(super) fn mount(provider: &str) -> Value {
     json!({"op":"mount","instance":"a","provider":provider,"member":"me","permissions":["browse","paint"]})
 }
 fn call(dir: &Path, token: &str, v: Value) -> Result<Value> {
@@ -201,7 +201,7 @@ fn plugins_concurrent_writes_and_receipts() {
 fn plugins_read_and_output_contracts() {
     let lab = Lab::new();
     for (i, body) in [
-        "host.get().swatches.push(1);",
+        "host.get().description = 'changed';",
         "return {};",
         "while(true){}",
     ]
@@ -236,9 +236,41 @@ async fn plugins_http_limits_authorization_and_conflict() {
             .header("x-bifrost-plugin", token)
             .body(http_body_util::Full::new(bytes::Bytes::from(v.to_string())))
             .unwrap();
-        handle_at(req, None, lab.dir.path().into())
+        handle_at(req, None, lab.dir.path().into(), "csrf-token", None)
     };
     let key = &lab.key;
+    let member = lab.ok(mount("agent-test"))["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let delegated = |role: &str, token: &str, v: Value| {
+        let req = Request::post("/api/plugins")
+            .header("x-bifrost-plugin", token)
+            .header("x-bifrost-delegated", role)
+            .body(http_body_util::Full::new(bytes::Bytes::from(v.to_string())))
+            .unwrap();
+        handle_at(req, None, lab.dir.path().into(), "csrf-token", None)
+    };
+    for role in ["agent", "member", "owner", "unknown"] {
+        assert_eq!(
+            delegated(role, key, paint("http")).await.status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    assert_eq!(
+        delegated("member", &member, read("a")).await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        delegated("agent", &member, paint("http")).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        delegated("member", &member, json!({"op":"disable","plugin":"studio"}))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
     let first = post(key, paint("http")).await;
     assert_eq!(first.status(), StatusCode::OK);
     assert_eq!(first.headers()["cache-control"], "no-store");
@@ -264,9 +296,54 @@ async fn plugins_http_limits_authorization_and_conflict() {
         .body(http_body_util::Empty::new())
         .unwrap();
     assert_eq!(
-        handle_at(req, None, lab.dir.path().into()).await.status(),
+        handle_at(req, None, lab.dir.path().into(), "csrf-token", None)
+            .await
+            .status(),
         StatusCode::METHOD_NOT_ALLOWED
     );
+    let bad_app = Request::post("/_bifrost/api/plugins/app")
+        .header("origin", "https://example.test")
+        .header("host", "example.test")
+        .header("x-bifrost-csrf", "1")
+        .header("content-type", "application/json")
+        .body(http_body_util::Full::new(bytes::Bytes::from("{}")))
+        .unwrap();
+    assert_eq!(
+        handle_at(bad_app, None, lab.dir.path().into(), "csrf-token", None)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    // Repeated failed claims via HTTP app handler return 429 Too Many Requests.
+    for idx in 0..6 {
+        let req = Request::post("/_bifrost/api/plugins/app")
+            .header("origin", "https://ratelimit.test")
+            .header("host", "ratelimit.test")
+            .header("x-bifrost-csrf", "csrf-token")
+            .header("content-type", "application/json")
+            .body(http_body_util::Full::new(bytes::Bytes::from(
+                json!({"plugin":"studio","request":{"command":"claim","code":"0".repeat(24)}})
+                    .to_string(),
+            )))
+            .unwrap();
+        let expected = if idx < 5 {
+            StatusCode::FORBIDDEN
+        } else {
+            StatusCode::TOO_MANY_REQUESTS
+        };
+        assert_eq!(
+            handle_at(
+                req,
+                None,
+                lab.dir.path().into(),
+                "csrf-token",
+                Some("198.51.100.77"),
+            )
+            .await
+            .status(),
+            expected
+        );
+    }
     let mut invalid_mount = mount("x");
     invalid_mount["permissions"] = json!(["paint"]);
     lab.reject(invalid_mount);
@@ -280,5 +357,54 @@ mod worker;
 mod approval;
 mod delegation;
 mod family;
+pub(crate) use family::{channel_family, selected_report};
 mod identity;
 mod policy;
+
+#[test]
+fn reading_private_manager_report_is_bound_to_one_reader_and_current_mount() {
+    use access::channel::{parse, Outcome, Turn};
+    let lab = Lab::new();
+    let manifest: Value = serde_json::from_str(include_str!(
+        "../../../../examples/plugins/reading/manifest.json"
+    ))
+    .unwrap();
+    lab.ok(json!({"op":"install","package":{"manifest":manifest,
+        "script":include_str!("../../../../examples/plugins/reading/main.js"),
+        "react":include_str!("../../../../examples/plugins/reading/view.js")}}));
+    lab.ok(json!({"op":"create","space":"demo","plugin":"reading","instance":"desk"}));
+    let mount=lab.ok(json!({"op":"mount","instance":"desk","provider":"wx","member":"reader","permissions":["browse","log"]}));
+    let dir = lab.dir.path();
+    call(dir,mount["token"].as_str().unwrap(),json!({"op":"run","instance":"desk","action":"record","input":{"book":"North Star","minutes":15},"key":"sample"})).unwrap();
+    let query = |user: &str, text: &str| {
+        Turn {
+            dir: dir.to_owned(),
+            provider: "wx".into(),
+            member: user.into(),
+            session: "private".into(),
+            chat: "reader".into(),
+            event: "msg".into(),
+            card: None,
+        }
+        .run(parse(dir, text).unwrap())
+    };
+    assert!(parse(dir, "阅读记录 ../desk 报表").is_none());
+    assert!(matches!(
+        query("other", "阅读记录 报表"),
+        Outcome::Message(_)
+    ));
+    for cmd in ["阅读记录 报表", "阅读记录 desk 报表"] {
+        let Outcome::Report(lease, id) = query("reader", cmd) else {
+            panic!("reading report not selected")
+        };
+        let tree = lease
+            .render_reply("wx", "reader", "private", &id, Some)
+            .unwrap();
+        assert!(tree.to_string().contains("North Star"));
+    }
+    lab.ok(json!({"op":"unmount","mount":mount["mount"]}));
+    assert!(matches!(
+        query("reader", "阅读记录 报表"),
+        Outcome::Message(_)
+    ));
+}

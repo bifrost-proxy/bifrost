@@ -1,5 +1,7 @@
 # IM Gateway Agent Manager 模式设计方案
 
+> 联网 Manager 的默认权限、迁移与命令限制见 [Manager 权限隔离](./manager-security.md)。本人管理授权按具体通道、绑定账号与私聊会话生效，使用[公共操作矩阵](./cli-operation-matrix.md)。旧的通用 Runner、调度与派发流程仅适用于独立可信运维场景。
+
 ## 背景
 
 Bifrost 现有 IM Gateway 将每条 IM 会话 1:1 透传给单个 External Runner（Codex / Traex / Claude Code），并绑定到固定项目目录 `cwd`。在这种 Direct 模式下，IM 通道本质上是一个串行透传管道：

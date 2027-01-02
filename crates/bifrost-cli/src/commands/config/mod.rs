@@ -1,8 +1,8 @@
 pub(crate) mod client;
 mod display;
-mod keys;
+pub(crate) mod keys;
 pub(crate) mod runtime;
-mod vpn_tuning;
+pub(crate) mod vpn_tuning;
 
 use std::io::Write;
 use std::path::PathBuf;

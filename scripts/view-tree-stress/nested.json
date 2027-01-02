@@ -1,0 +1,127 @@
+{
+  "version": 1,
+  "view": {
+    "type": "Tree",
+    "title": "森林自然营 · 周六",
+    "children": [
+      {
+        "type": "Group",
+        "layout": "section",
+        "title": "上午 · 探索林间",
+        "children": [
+          {
+            "type": "Group",
+            "layout": "card",
+            "title": "集合安排",
+            "children": [
+              {
+                "type": "Group",
+                "layout": "row",
+                "children": [
+                  {
+                    "type": "Text",
+                    "style": "strong",
+                    "text": "09:10 · 东门集合"
+                  },
+                  {
+                    "type": "Text",
+                    "style": "body",
+                    "text": "09:30 · 步行出发"
+                  }
+                ]
+              },
+              {
+                "type": "Group",
+                "layout": "row",
+                "children": [
+                  { "type": "Text", "style": "tag", "text": "观察卡 · 12 份" },
+                  { "type": "Text", "style": "tag", "text": "放大镜 · 6 套" }
+                ]
+              },
+              {
+                "type": "Group",
+                "layout": "list",
+                "children": [
+                  {
+                    "type": "Text",
+                    "style": "body",
+                    "text": "先按颜色给叶片分类。"
+                  },
+                  {
+                    "type": "Text",
+                    "style": "body",
+                    "text": "观察叶脉，画出最特别的一片。"
+                  },
+                  { "type": "Text", "style": "body", "text": "记录林下气温。" }
+                ]
+              }
+            ]
+          },
+          {
+            "type": "Group",
+            "layout": "card",
+            "title": "天气与补给",
+            "children": [
+              {
+                "type": "Group",
+                "layout": "row",
+                "children": [
+                  { "type": "Text", "style": "info", "text": "多云 · 21°C" },
+                  {
+                    "type": "Text",
+                    "style": "body",
+                    "text": "中途在林间驿站补给饮用水，午餐后沿北坡返回东门。"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "type": "Group",
+        "layout": "section",
+        "title": "下午 · 自然笔记",
+        "children": [
+          {
+            "type": "Group",
+            "layout": "tabs",
+            "children": [
+              {
+                "type": "Group",
+                "layout": "card",
+                "title": "绘画组",
+                "children": [
+                  {
+                    "type": "Text",
+                    "style": "body",
+                    "text": "每人制作一张植物明信片。"
+                  }
+                ]
+              },
+              {
+                "type": "Group",
+                "layout": "card",
+                "title": "摄影组",
+                "children": [
+                  {
+                    "type": "Text",
+                    "style": "body",
+                    "text": "选择三个角度观察树冠。"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "type": "Question",
+            "kind": "radio",
+            "label": "想带哪种画具？",
+            "options": ["彩铅", "水彩"],
+            "current": ["彩铅"]
+          }
+        ]
+      }
+    ]
+  }
+}

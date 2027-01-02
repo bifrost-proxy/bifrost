@@ -5,7 +5,15 @@ import { RecordsPolicy, type Policy } from "./RecordsPolicy";
 it("distinguishes shared data, default deny, and scoped field grants", () => {
   const view = (policy?: Policy, zh = false) =>
     renderToStaticMarkup(<RecordsPolicy zh={zh} policy={policy} />);
-  expect(view()).toContain("Shared collection");
+  expect(view()).toContain("Invalid collection scope");
+  expect(renderToStaticMarkup(<RecordsPolicy zh={false} shared />)).toContain(
+    "Shared collection",
+  );
+  expect(
+    renderToStaticMarkup(
+      <RecordsPolicy zh shared policy={{ owner: "member", rules: [] }} />,
+    ),
+  ).toContain("集合授权声明无效");
   expect(view({ owner: "member", rules: [] })).toContain("Center owner only");
   const rules: Policy["rules"] = [
     {

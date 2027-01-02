@@ -1,0 +1,15 @@
+{
+  "id": "monthly",
+  "title": "积分月报 · 演示数据",
+  "version": "1.0.0",
+  "host": ">=0.0.243, <1",
+  "permissions": ["read"],
+  "mounts": [["read"]],
+  "data": {"version":1,"fields":{},"initial":{}},
+  "actions": [
+    {"id":"summary","description":"读取独立合成月报","mode":"read","permission":"read","input":{},"example":{},"output":{"tree":"object"}}
+  ],
+  "views": [
+    {"id":"report","title":"演示月报","kind":"tree","query":"summary","actions":[]}
+  ]
+}

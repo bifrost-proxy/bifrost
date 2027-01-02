@@ -1,0 +1,62 @@
+[
+  {
+    "action": "summary",
+    "input": {},
+    "expect": {
+      "tree": {
+        "title": "阅读记录",
+        "children": [
+          {
+            "type": "Metrics",
+            "items": [
+              {
+                "label": "累计分钟",
+                "value": "0"
+              }
+            ]
+          },
+          {
+            "type": "Table",
+            "columns": ["最近阅读", "分钟"],
+            "rows": []
+          }
+        ]
+      }
+    }
+  },
+  {
+    "action": "record",
+    "input": {
+      "book": "North Star",
+      "minutes": 15
+    },
+    "expect": {
+      "saved": true
+    }
+  },
+  {
+    "action": "summary",
+    "input": {},
+    "expect": {
+      "tree": {
+        "title": "阅读记录",
+        "children": [
+          {
+            "type": "Metrics",
+            "items": [
+              {
+                "label": "累计分钟",
+                "value": "15"
+              }
+            ]
+          },
+          {
+            "type": "Table",
+            "columns": ["最近阅读", "分钟"],
+            "rows": [["North Star", "15"]]
+          }
+        ]
+      }
+    }
+  }
+]

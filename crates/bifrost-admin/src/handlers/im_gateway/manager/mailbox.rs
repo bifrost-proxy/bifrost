@@ -86,7 +86,15 @@ fn denied() -> Response<BoxBody> {
     error_response(StatusCode::FORBIDDEN, "Mailbox authorization required")
 }
 fn caller(req: &Request<Incoming>, service: &ImGatewayService) -> Option<Principal> {
+    use bifrost_command::operation::{authorize, Caller, Operation, DELEGATED_HEADER};
+    let delegated = req.headers().get(DELEGATED_HEADER);
+    if delegated.is_some_and(|v| v != "mailbox") {
+        return None;
+    }
     let Some(value) = req.headers().get("x-bifrost-mailbox-capability") else {
+        if delegated.is_some() {
+            return None;
+        }
         return req.extensions().get::<Principal>().cloned();
     };
     let providers = service.provider_store.list();
@@ -94,6 +102,12 @@ fn caller(req: &Request<Incoming>, service: &ImGatewayService) -> Option<Princip
         service
             .manager_store
             .mail_principal(value.to_str().ok()?, &providers, now_ms())?;
+    if delegated.is_some()
+        && (matches!(principal, Principal::Admin)
+            || authorize(Caller::Mailbox, Operation::Mailbox).is_err())
+    {
+        return None;
+    }
     if let Principal::Owner(session, provider, _) = &principal {
         let cfg = providers.iter().find(|c| &c.id == provider)?;
         let state = load_latest_session_state(session, None, None);

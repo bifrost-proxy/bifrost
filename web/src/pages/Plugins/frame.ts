@@ -45,6 +45,13 @@ Object.assign(window, {
   }),
 });
 port.onmessage = ({ data }) => {
+  if (typeof data.frameWidth === "number") {
+    document.documentElement.style.setProperty(
+      "--host-width",
+      data.frameWidth + "px",
+    );
+    return;
+  }
   if (data.id) {
     const task = pending.get(data.id);
     pending.delete(data.id);

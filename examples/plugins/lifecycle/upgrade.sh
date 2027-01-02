@@ -10,6 +10,4 @@ jq '.version = "2.0.0" | .data.version = 2 |
     .data.fields.label = "string" | .data.initial.label = "New palette" |
     .migrations = [{from:1,add:{label:"Imported palette"}}]' \
     "$source_dir/manifest.json" > "$dest/manifest.json"
-# Preserve the additional state field on subsequent writes.
-sed 's/host.set({ swatches })/host.set({ ...host.get(), swatches })/' \
-    "$source_dir/main.js" > "$dest/main.js"
+cp "$source_dir/main.js" "$dest/main.js"

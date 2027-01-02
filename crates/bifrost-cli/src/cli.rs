@@ -839,7 +839,7 @@ previous runtime settings."
         cwd: bool,
         #[arg(
             long,
-            help = "Also auto-detect local coding agents and register the Bifrost MCP server (default lean 8-tool `bifrost mcp`)"
+            help = "Also auto-detect local coding agents and register the Bifrost MCP server (scoped plugin bridge via `bifrost mcp`)"
         )]
         with_mcp: bool,
         #[arg(short = 'y', long, help = "Skip confirmation prompt")]
@@ -862,7 +862,7 @@ previous runtime settings."
     )]
     Repl(Box<crate::commands::remote_automation::LocalReplArgs>),
     #[command(
-        about = "Run a standard MCP stdio server for local & paired remote automation and remote file/exec/job (default lean 8-tool mode; supports list_devices + device routing)"
+        about = "Serve MCP over stdio (public components and authorized local plugin operations only)"
     )]
     Mcp(Box<crate::commands::remote_mcp::LocalMcpArgs>),
     #[command(about = "Search traffic records with advanced filtering, newest request time first")]

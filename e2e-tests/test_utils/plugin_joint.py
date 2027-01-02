@@ -82,7 +82,8 @@ def event():
     request = invoke("announce", {"name": "Opal", "color": "#20A07A"}, "event-once")
     result = api(request)
     assert len(result["jobs"]) == 1
-    assert mcp(request) == result
+    mcp(request, denied=True)
+    assert api(request) == result
     wait_for_total(before + 1)
     assert cli("jobs", "show", "first", result["jobs"][0])
     print("Atomic event outbox and replay passed")

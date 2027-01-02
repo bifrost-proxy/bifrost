@@ -85,7 +85,12 @@ fn run_upgrade_fixture() {
 
     // Same clap command and dispatch as the production executable; the harness
     // supplies only argv and the two isolated sources, not the upgrade result.
-    run_cli_main_with_parser(|| Cli::parse_from(["bifrost", "upgrade", "-y"]));
+    run_cli_main_with_parser(|| {
+        (
+            Cli::parse_from(["bifrost", "upgrade", "-y"]),
+            bifrost_command::operation::Operation::Upgrade,
+        )
+    });
 }
 
 struct Scenario {

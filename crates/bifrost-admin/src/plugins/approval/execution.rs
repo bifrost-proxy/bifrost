@@ -24,21 +24,15 @@ pub(in crate::plugins) struct Permit {
     undo: bool,
 }
 
-fn existing(db: &Connection, instance: &str, principal: &str, key: &str) -> Result<Option<Ticket>> {
-    let doc: Option<String> = db
-        .query_row(
-            "SELECT doc FROM approval_requests WHERE instance=? AND principal=? AND opkey=?",
-            params![instance, principal, key],
-            |r| r.get(0),
-        )
-        .optional()?;
+fn existing(db: &Store, instance: &str, principal: &str, key: &str) -> Result<Option<Ticket>> {
+    let doc: Option<String> = db.approval_by_key(instance, principal, key)?;
     Ok(doc.map(|text| serde_json::from_str(&text)).transpose()?)
 }
 
 // Check the same gate before JavaScript and under the final write lock. In
 // particular a queued job or a cached receipt cannot skip a new protection.
 pub(in crate::plugins) fn begin(
-    db: &Connection,
+    db: &Store,
     actor: &Actor,
     call: &Call,
     m: &Manifest,
@@ -81,7 +75,7 @@ pub(in crate::plugins) fn begin(
                 t.status = t.current(db, epoch, revision);
                 return Ok(Start::Cached(t.view(db, actor, m, epoch)?));
             }
-            if call.replay(db, actor, epoch, m)?.is_some() {
+            if call.replay(db, actor, epoch)?.is_some() {
                 return Err(Error::Conflict);
             }
             Ticket {
@@ -135,7 +129,7 @@ pub(in crate::plugins) fn begin(
             {
                 return Err(Error::Denied);
             }
-            if let Some(receipt) = call.replay(db, actor, epoch, m)? {
+            if let Some(receipt) = call.replay(db, actor, epoch)? {
                 if receipt["id"] == t.id {
                     return Ok(Start::Cached(receipt));
                 }
@@ -158,26 +152,14 @@ impl Permit {
     // job proposals. Global sequence numbers may change in other instances.
     pub(in crate::plugins) fn verify(
         &mut self,
-        db: &Connection,
+        db: &Store,
         result: &Value,
         gate: &Gate,
     ) -> Result<()> {
         let t = &mut self.ticket;
-        let mut stmt =
-            db.prepare("SELECT collection,id,doc FROM changes ORDER BY seq,collection,id")?;
-        let changes = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let changes = db.approvals()?.staged_documents()?;
         if self.undo {
-            let overwrites:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM changes c WHERE c.doc IS NULL
-                OR EXISTS(SELECT 1 FROM record_rows r WHERE r.instance=? AND r.collection=c.collection AND r.id=c.id))",
-                [&t.instance],|r|r.get(0))?;
+            let overwrites: bool = db.approvals()?.modifies_history(&t.instance)?;
             return ensure(
                 !changes.is_empty() && !overwrites && result["proposals"] == json!([]),
                 "compensation must append records without enqueuing jobs",
@@ -219,7 +201,7 @@ impl Permit {
     }
     pub(in crate::plugins) fn submit(
         &self,
-        db: &Connection,
+        db: &Store,
         actor: &Actor,
         m: &Manifest,
         request: bool,
@@ -231,15 +213,12 @@ impl Permit {
             if t.expires <= now() || !t.applicant.valid(db, &t.instance) {
                 return Err(Error::Conflict);
             }
-            db.execute(
-                "INSERT INTO approval_requests VALUES(?,?,?,?,?)",
-                params![
-                    t.id,
-                    t.instance,
-                    access::principal(db, actor, &t.instance)?,
-                    t.key,
-                    encode(t)?
-                ],
+            db.approvals()?.create_approval(
+                &t.id,
+                &t.instance,
+                &access::principal(db, actor, &t.instance)?,
+                &t.key,
+                &encode(t)?,
             )?;
             audit(db, actor, "approval", &t.id, "pending")?;
         } else {
@@ -252,7 +231,7 @@ impl Permit {
     }
     pub(in crate::plugins) fn complete(
         &mut self,
-        db: &Connection,
+        db: &Store,
         actor: &Actor,
         receipt: &mut Value,
     ) -> Result<()> {

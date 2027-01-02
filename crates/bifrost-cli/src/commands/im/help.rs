@@ -1,6 +1,6 @@
 use super::{print_im_help, print_im_send_help};
 
-pub(super) fn is_im_context_help_request(args: &[String]) -> bool {
+pub(crate) fn is_im_context_help_request(args: &[String]) -> bool {
     if args.first().is_some_and(|group| group == "send") {
         // The send parser consumes option values before checking the next token,
         // so content such as `--text -h` is not mistaken for a help request.

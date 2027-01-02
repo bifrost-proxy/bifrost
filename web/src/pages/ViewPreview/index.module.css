@@ -1,0 +1,340 @@
+.root {
+  max-width: 1180px;
+  margin: auto;
+  padding: 20px;
+  color: var(--ink);
+  font-size: 14px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  container-type: inline-size;
+}
+.bar,
+.buttons {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.buttons {
+  justify-content: flex-start;
+}
+.muted {
+  color: var(--muted);
+  font-size: 13px;
+}
+.layout {
+  display: grid;
+  grid-template-columns: minmax(295px, 2fr) minmax(0, 3fr);
+  gap: 20px;
+  margin-top: 16px;
+  align-items: start;
+}
+.editor,
+.preview,
+.actions {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 16px;
+}
+.editor {
+  position: sticky;
+  top: 12px;
+  gap: 10px;
+}
+.editor textarea {
+  height: clamp(350px, 62vh, 750px);
+  font:
+    13px/1.65 ui-monospace,
+    monospace;
+  padding: 14px;
+  tab-size: 2;
+  resize: vertical;
+}
+.preview {
+  padding: 20px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  gap: 20px;
+}
+.preview h2 {
+  margin: 0 0 6px;
+  font-size: 22px;
+}
+.metrics {
+  background: var(--wash);
+  display: flex;
+  justify-content: space-around;
+  border-radius: 6px;
+  padding: 16px 4px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.metrics div {
+  flex: 1;
+  text-align: center;
+  min-width: 0;
+  padding: 0 4px;
+}
+.metrics strong {
+  display: block;
+  font-size: clamp(18px, 3cqi, 28px);
+  line-height: 1.45;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+.scroll {
+  overflow-x: auto;
+  max-width: 100%;
+}
+.scroll table {
+  width: 100%;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+}
+.scroll td,
+.scroll th {
+  border-bottom: 1px solid var(--border);
+  padding: 9px 12px;
+  text-align: right;
+  min-width: 70px;
+}
+.scroll td:first-child,
+.scroll th:first-child {
+  text-align: left;
+}
+.scroll th {
+  background: var(--well);
+}
+.actions {
+  border-top: 1px solid var(--border);
+  padding-top: 16px;
+}
+.png {
+  width: 100%;
+  max-width: 460px;
+  display: block;
+  margin: auto;
+  border: 1px solid var(--border);
+}
+.copy,
+.card {
+  padding: 14px;
+  white-space: pre-wrap;
+  border-radius: 6px;
+}
+.copy {
+  background: var(--well);
+  font:
+    13px/1.7 ui-monospace,
+    monospace;
+  margin: 0 !important;
+  max-height: 440px;
+  overflow: auto;
+}
+.card {
+  border: 1px solid var(--border);
+  padding: 0 0 12px;
+  overflow: hidden;
+}
+.card h3 {
+  margin: 0;
+  padding: 14px;
+  background: var(--wash);
+  color: var(--accent);
+}
+.cardBody {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  padding: 12px 12px 0;
+}
+.columns {
+  display: flex;
+  gap: 8px;
+  font-variant-numeric: tabular-nums;
+}
+.columns > div {
+  display: grid;
+  align-content: start;
+  gap: 4px;
+  min-width: 0;
+}
+.columns button {
+  min-width: 0;
+  padding: 3px;
+}
+.frozen td:first-child,
+.frozen th:first-child {
+  position: sticky;
+  left: 0;
+  background: var(--surface);
+}
+.card .scroll th {
+  background: var(--well);
+  white-space: nowrap;
+}
+.card .scroll th:first-child {
+  background: var(--surface);
+  box-shadow: inset 0 0 0 80px var(--well);
+}
+.card .scroll td {
+  white-space: nowrap;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.card .scroll td:focus,
+.card .scroll td:hover {
+  white-space: normal;
+}
+.cardBody :global(.ant-pagination) {
+  margin-top: 8px;
+}
+
+.preview summary {
+  cursor: pointer;
+  color: var(--accent);
+  margin-bottom: 8px;
+}
+@container (max-width:730px) {
+  .layout {
+    display: flex;
+    flex-direction: column-reverse;
+    align-items: stretch;
+    gap: 14px;
+  }
+  .preview {
+    padding: 12px;
+    gap: 14px;
+  }
+  .editor {
+    position: static;
+  }
+  .editor textarea {
+    height: 255px;
+  }
+  .scroll th,
+  .scroll td {
+    padding: 8px 5px;
+  }
+}
+@media (max-width: 767px) {
+  .root {
+    padding: 12px;
+  }
+}
+.tools {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+.tools > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  background: var(--surface);
+  padding: 2px 4px 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+.field,
+.chartTree {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.field[data-layout="card"],
+.chartTree {
+  border: 1px solid var(--border);
+  padding: 14px;
+  border-radius: 14px;
+}
+.field[data-layout="row"] {
+  flex-direction: row;
+  flex-wrap: wrap;
+}
+.chartTree {
+  font-variant-numeric: tabular-nums;
+}
+.field figure {
+  margin: 0;
+}
+
+.groupItem {
+  min-width: 0;
+  max-width: 100%;
+}
+.groupItem:has(> .ordinal) {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 10px;
+}
+.ordinal {
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+.field[data-layout="section"] {
+  padding-inline-start: 10px;
+  border-inline-start: 3px solid #73c9b8;
+}
+.field[data-layout="card"] {
+  border-inline-start: 3px solid #a6c0f8;
+}
+.field[data-layout="card"] .field[data-layout="card"] {
+  padding: 7px;
+}
+.field[data-layout="section"] .field[data-layout="section"] {
+  padding-inline-start: 5px;
+}
+.groupTitle {
+  flex-basis: 100%;
+  font-size: 1.08em;
+}
+.field[data-layout="row"] > .groupItem {
+  flex: 1 1 max-content;
+}
+.field[data-layout="row"] > .groupItem:has(.chartTree, table, .field, figure) {
+  flex-basis: 300px;
+}
+.field[data-layout="row"] > .groupItem:has(> span) {
+  padding: 8px;
+  background: var(--wash);
+  border-radius: 9px;
+}
+.field button {
+  max-width: 100%;
+  white-space: normal;
+  height: auto;
+  min-height: 32px;
+}
+.field pre {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.field[data-layout="section"] > .groupTitle {
+  color: #168975;
+}
+.field[data-layout="card"] > .groupTitle {
+  padding-inline-start: 9px;
+  border-inline-start: 3px solid var(--accent);
+}
+@container (max-width: 420px) {
+  .field[data-layout="card"] {
+    padding: 10px;
+  }
+  .field[data-layout="row"] {
+    gap: 6px;
+  }
+  .field[data-layout="row"] > .groupItem:has(> span) {
+    padding: 6px;
+    font-size: 13px;
+  }
+}

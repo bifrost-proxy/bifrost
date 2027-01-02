@@ -1,6 +1,6 @@
 # 实例内的结构化集合
 
-[调色室](studio/) 使用 ledger 持久化色样和色点流水。旧版状态中的色样仍参与总数和展示，新写入存到集合。新增色样获得一个色点。CLI、声明式界面与 React 共用同一套动作。
+[调色室](studio/) 使用 ledger 持久化色样和色点流水。查询和写入都只使用该集合。新增色样获得一个色点。CLI、声明式界面与 React 共用同一套动作。
 
 ## 声明与访问
 
@@ -10,6 +10,7 @@
 {
   "collections": {
     "ledger": {
+      "shared": true,
       "fields": { "kind": "string", "name": "string", "color": "string", "units": "integer" },
       "indexes": ["kind", "color"]
     }
@@ -17,7 +18,7 @@
 }
 ```
 
-管理员可在管理抽屉的“数据集合”页查看字段和索引，也可执行 `bifrost plugin records lab` 或提交 `{"op":"records","instance":"lab"}`。此接口仅返回集合结构。业务记录只能通过插件动作访问，宿主限定实例。未设 policy 的集合在实例内共享。需要宿主强制行和字段授权时，参见[积分记录示例](policy/README.md)。旧快照仍共享，避免存入敏感数据。
+管理员可在管理抽屉的“数据集合”页查看字段和索引，也可执行 `bifrost plugin records lab` 或提交 `{"op":"records","instance":"lab"}`。此接口仅返回集合结构。业务记录只能通过插件动作访问，宿主限定实例。新包的集合必须显式声明 `policy` 或 `shared:true`。后者在实例内共享。需要宿主强制行和字段授权时，参见[积分记录示例](policy/README.md)；团队/角色维度共享行可在 `policy` 中声明已建立索引的 `scope_field` 字段并配合 `scope: "role"` 规则（满足 `own ⊆ role ⊆ all`）。旧版实例级 `data` 文档没有行级策略，Manifest 校验会拒绝在 `data.fields` 中声明敏感字段（如 `secret`/`password`/`token`/`credential`/`private`/`api_key`/`cookie` 等），禁止绕过 `collections` 将敏感数据写入 `data`。
 
 ## 读写示例
 
@@ -61,4 +62,4 @@ plugin run lab redeem --input '{"units":1}' --key spend-1
 plugin run lab palette
 ```
 
-history 返回流水条目。示例把最后一页的 next 映射成整数 0。palette 只展示最近 50 个色样和对应的颜色分布，总数与余额从全部流水和旧版色样计算。旧版色样不会补发色点。示例未实现账期封账、对账或业务级资金管理。
+history 返回流水条目。示例把最后一页的 next 映射成整数 0。palette 只展示最近 50 个色样和对应的颜色分布，总数与余额从全部流水计算。示例未实现账期封账、对账或业务级资金管理。

@@ -19,7 +19,8 @@ mod schedule;
 use chat_ops::{
     handle_im_chat, handle_im_history_messages, handle_im_pin, handle_im_provider_scopes,
 };
-use help::{is_im_context_help_request, print_im_context_help};
+pub(crate) use help::is_im_context_help_request;
+use help::print_im_context_help;
 use message_ops::{
     handle_im_edit, handle_im_forward, handle_im_media, handle_im_reaction, handle_im_read,
     handle_im_recall,

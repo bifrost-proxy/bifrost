@@ -167,6 +167,72 @@ pub(crate) fn is_local_admin<T>(req: &Request<T>, peer: Option<SocketAddr>) -> b
     peer.is_some_and(|p| p.ip().is_loopback()) && req.extensions().get::<AdminHttps>().is_none()
 }
 
+// Stronger than the normal LAN/CLI policy. Never infer local trust from
+// Origin or a bearer alone, or accept requests proxied by a web app.
+fn console_access<T>(req: &Request<T>, peer: Option<SocketAddr>, csrf: &str) -> bool {
+    let headers = req.headers();
+    let Some(host) = header_value(headers, "host") else {
+        return false;
+    };
+    is_local_admin(req, peer)
+        && crate::cors::is_allowed_host(&host)
+        && !headers.keys().any(|h| {
+            h == "forwarded"
+                || h.as_str().starts_with("x-forwarded-")
+                || h.as_str().starts_with("x-bifrost-plugin")
+                || h == "x-bifrost-mailbox-capability"
+                || h == "x-bifrost-app-session"
+                || h == "x-bifrost-remote-forward"
+                || h == bifrost_command::operation::DELEGATED_HEADER
+        })
+        && header_value(headers, "sec-fetch-site").is_none_or(|s| s == "same-origin")
+        && header_value(headers, "origin").is_none_or(|s| s == format!("http://{host}"))
+        && (req.method() == Method::GET
+            || (req.method() == Method::POST
+                && !csrf.is_empty()
+                && header_value(headers, CSRF_HEADER_NAME).as_deref() == Some(csrf)
+                && header_value(headers, "content-type")
+                    .is_some_and(|v| v.split(';').next() == Some("application/json"))))
+}
+
+// Delegation headers can only narrow access. A scoped credential must never
+// silently fall back to loopback administrator privileges on a different API.
+fn valid_transport<T>(req: &Request<T>, path: &str) -> bool {
+    use bifrost_command::operation::DELEGATED_HEADER;
+    let h = req.headers();
+    let mailbox = path == "/api/im-gateway/manager/mailbox"
+        || path.starts_with("/api/im-gateway/manager/mailbox/");
+    let plugin = path == "/api/plugins";
+    let app = path == "/api/plugins/app";
+    let key = "x-bifrost-mailbox-capability";
+    if [
+        key,
+        DELEGATED_HEADER,
+        "x-bifrost-plugin",
+        "x-bifrost-app-session",
+    ]
+    .iter()
+    .any(|name| h.get_all(*name).iter().count() > 1)
+        || h.contains_key(key) && !mailbox
+        || h.contains_key("x-bifrost-plugin") && !(plugin || app)
+        || h.contains_key("x-bifrost-app-session") && !app
+        || h.contains_key("x-bifrost-remote-forward")
+            && (mailbox
+                || plugin
+                || app
+                || path == "/api/security/csrf"
+                || path == "/api/im-gateway/manager/security")
+    {
+        return false;
+    }
+    match h.get(DELEGATED_HEADER).map(|v| v.as_bytes()) {
+        None => true,
+        Some(b"mailbox") => mailbox && h.contains_key(key),
+        Some(b"agent" | b"member") => plugin && h.contains_key("x-bifrost-plugin"),
+        _ => false,
+    }
+}
+
 pub struct AdminRouter;
 
 impl AdminRouter {
@@ -306,6 +372,10 @@ impl AdminRouter {
             return resp;
         }
 
+        if !valid_transport(&req, path) {
+            tracing::warn!("scoped Admin request denied");
+            return error_response(StatusCode::FORBIDDEN, "Invalid scoped transport");
+        }
         if !bifrost_core::heavy_tasks_allowed() && is_heavy_admin_request(path) {
             return error_response(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -327,8 +397,14 @@ impl AdminRouter {
             return crate::vpn_client::handle(req, peer_addr).await;
         }
 
-        if path == "/api/plugins" {
-            return Box::pin(crate::plugins::handle(req, push_manager)).await;
+        if matches!(path, "/api/plugins" | "/api/plugins/app") {
+            return Box::pin(crate::plugins::handle(
+                req,
+                push_manager,
+                state.csrf_token(),
+                peer_addr,
+            ))
+            .await;
         }
         if path == "/api/docs" {
             return swagger::serve_swagger_ui();
@@ -475,6 +551,16 @@ impl AdminRouter {
             let path_suffix = path.strip_prefix("/api/bifrost-file").unwrap_or("");
             handle_bifrost_file(req, path_suffix, state.clone()).await
         } else if path.starts_with("/api/im-gateway") {
+            if path == "/api/im-gateway/manager/security"
+                && !console_access(&req, peer_addr, state.csrf_token())
+            {
+                return error_response(StatusCode::FORBIDDEN, "Local Manager console required");
+            }
+            if path == "/api/im-gateway/manager/security" {
+                if let Some(service) = state.im_gateway_service() {
+                    crate::worker_runtime::im_broker::attach(&service);
+                }
+            }
             let mut req = req;
             if path.starts_with("/api/im-gateway/manager/mailbox")
                 && !req.headers().contains_key("x-bifrost-mailbox-capability")

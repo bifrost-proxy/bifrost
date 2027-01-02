@@ -1,0 +1,252 @@
+body {
+  margin: 0;
+  font:
+    14px/1.6 system-ui,
+    sans-serif;
+  background: var(--paper);
+  color: var(--ink);
+}
+:root {
+  --ink: #192e4a;
+  --muted: #536784;
+  --line: #dfe8f4;
+  --panel: white;
+  --paper: #f4f7fc;
+  --accent: #265cc6;
+  --tint: #e7efff;
+}
+:root[data-openui-theme="dark"] {
+  --ink: #ebf1ff;
+  --muted: #abc0de;
+  --line: #304060;
+  --panel: #152137;
+  --paper: #0c1627;
+  --accent: #a1c1ff;
+  --tint: #20375c;
+  color-scheme: dark;
+}
+.shell {
+  max-width: 1560px;
+  padding: 24px 3vw;
+  margin: auto;
+}
+.mast,
+.picker,
+.tools,
+.controls,
+.chips {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.mast,
+.tools,
+.picker {
+  justify-content: space-between;
+}
+.mast strong {
+  font-size: 21px;
+  letter-spacing: -0.5px;
+}
+.mast span,
+.eyebrow,
+.audit b {
+  color: var(--accent);
+}
+.mast small,
+.picker label,
+.intro p,
+.level,
+.blank,
+.tools,
+footer {
+  color: var(--muted);
+}
+.mast small {
+  display: block;
+}
+.controls button,
+.chips button,
+.small,
+.picker select {
+  font: inherit;
+  color: inherit;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  padding: 7px 12px;
+  cursor: pointer;
+}
+.controls button[aria-pressed="true"],
+.chips button[aria-pressed="true"] {
+  background: var(--tint);
+  color: var(--accent);
+  border-color: var(--accent);
+}
+.picker {
+  margin: 20px 0;
+  align-items: end;
+}
+.picker label {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+}
+.picker select {
+  display: block;
+  width: 100%;
+  color: var(--ink);
+  font-size: 15px;
+  height: 42px;
+  margin-top: 4px;
+}
+.intro h1 {
+  margin: 3px 0;
+  font-size: 26px;
+}
+.intro p,
+.level,
+.tools {
+  margin: 0 0 12px;
+}
+.eyebrow,
+.level,
+.tools,
+.chips button,
+footer {
+  font-size: 12px;
+}
+.chips button {
+  padding: 4px 9px;
+  overflow-wrap: anywhere;
+}
+.audit {
+  font-size: 13px;
+  padding: 10px 15px;
+  background: var(--tint);
+  border-radius: 12px;
+  margin: 12px 0;
+  overflow-wrap: anywhere;
+}
+.inspect {
+  margin: 10px 0 0;
+  font-size: 13px;
+}
+.inspect summary {
+  cursor: pointer;
+  color: var(--accent);
+}
+.inspect pre,
+.pane > pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--paper);
+  padding: 12px;
+  font-size: 12px;
+  max-height: 340px;
+  overflow: auto;
+}
+.panes {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+  align-items: start;
+}
+.pane {
+  min-width: 0;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  padding: 16px;
+}
+.pane > h2 {
+  font-size: 16px;
+  margin: 0 0 10px;
+}
+.pane > img {
+  width: 100%;
+  display: block;
+  border-radius: 10px;
+  margin: 8px auto;
+}
+#official {
+  max-width: 100%;
+  overflow: auto;
+  isolation: isolate;
+}
+.blank {
+  text-align: center;
+  background: var(--paper);
+  padding: 44px 10px;
+  border-radius: 14px;
+}
+.note {
+  color: var(--accent);
+}
+.segments {
+  display: none;
+}
+footer {
+  margin: 28px auto;
+}
+@media (max-width: 990px) {
+  .panes {
+    display: block;
+  }
+  .pane {
+    display: none;
+    padding: 10px;
+  }
+  .pane.active {
+    display: block;
+  }
+  .segments {
+    display: flex;
+    margin: 12px 0;
+  }
+  .segments button {
+    flex: 1;
+    padding: 9px 1px;
+    font-size: 13px;
+  }
+  .shell {
+    max-width: 600px;
+    padding: 14px 10px;
+  }
+  .mast strong {
+    font-size: 18px;
+  }
+  .picker {
+    margin: 12px 0;
+  }
+  .picker .controls {
+    display: flex;
+    width: 100%;
+    justify-content: space-between;
+  }
+  .picker select {
+    padding: 5px;
+    font-size: 16px;
+  }
+  .controls button {
+    padding: 6px 8px;
+  }
+  .intro h1 {
+    font-size: 21px;
+  }
+  .audit {
+    padding: 8px;
+  }
+  .chips {
+    gap: 4px;
+  }
+}
+.pane .inspect[open] pre {
+  max-height: 68vh;
+  line-height: 1.6;
+  tab-size: 2;
+}
+.pane .inspect[open] summary {
+  margin-bottom: 8px;
+}

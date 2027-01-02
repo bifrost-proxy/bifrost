@@ -376,6 +376,74 @@ impl WeixinProvider {
         }
     }
 
+    // Never queue private plugin data for a later session. An uncertain
+    // delivery is final for this selection. Only a definite image rejection
+    // can trigger a second (plain text) attempt.
+    pub(crate) async fn send_plugin_view(
+        &self,
+        config: &ImProviderConfig,
+        target: &ImTarget,
+        id: &str,
+        text: &str,
+        mut png: Option<Vec<u8>>,
+    ) -> (&'static str, Result<SendResult>) {
+        let mut retry = false;
+        loop {
+            let permit = self.window(config, &target.receive_id, true, |state| {
+                let budget = Self::budget();
+                let now = now_ms();
+                if state.reason(budget, now, Intent::Attachment).is_some() {
+                    png = None;
+                }
+                state.reserve(
+                    budget,
+                    now,
+                    if png.is_some() {
+                        Intent::Attachment
+                    } else {
+                        Intent::Final
+                    },
+                )
+            });
+            let permit = match permit {
+                Ok(p) => p,
+                Err(e) => return ("text", Err(e)),
+            };
+            let media = match png.take() {
+                Some(bytes) => self.table_item(config, target, bytes).await,
+                None => None,
+            };
+            let image = media.is_some();
+            let kind = if image { "image" } else { "text" };
+            let text = if text.len() > 4000 {
+                "报表超出消息长度，请在应用中查看。"
+            } else {
+                text
+            };
+            let item = media.unwrap_or_else(|| json!({"type":1,"text_item":{"text":text}}));
+            let run_id = self.active_channel_run_id(config, &target.receive_id);
+            let wire = if retry {
+                format!("{id}-text")
+            } else {
+                id.to_owned()
+            };
+            match self
+                .post_item(config, target, &permit, &wire, item, run_id.as_deref())
+                .await
+            {
+                Ok(receipt) => return (kind, Ok(receipt)),
+                Err(Failure::Rejected | Failure::Oversize) if image => retry = true,
+                Err(error) => {
+                    let _ = self.window(config, &target.receive_id, true, |s| {
+                        Self::record_failure(s, &permit, &error);
+                        Ok(())
+                    });
+                    return (kind, Err(BifrostError::Network(error.reason().into())));
+                }
+            }
+        }
+    }
+
     pub(crate) async fn text_intent(
         &self,
         config: &ImProviderConfig,

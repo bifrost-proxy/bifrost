@@ -139,6 +139,9 @@ pub(crate) fn handle_agent_mailbox(
             no_mark_read,
             json,
         } => {
+            if matches!(mail_id.trim(), "" | "." | "..") {
+                return Err(BifrostError::Config("invalid mailbox id".into()));
+            }
             let encoded_id = urlencoding::encode(mail_id.trim());
             let mut params = Vec::new();
             if let Some(sk) =

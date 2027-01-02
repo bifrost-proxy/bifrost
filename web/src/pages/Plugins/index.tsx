@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Link, useParams } from "react-router-dom";
 import {
   Alert,
   Button,
@@ -23,7 +22,10 @@ import {
 } from "@ant-design/icons";
 import { useI18n } from "../../i18n";
 import ToolboxBreadcrumb from "../../components/ToolboxBreadcrumb";
-import { connect, type Catalog } from "./model";
+import type { Catalog } from "./model";
+import { connect } from "./connect";
+import { openBusiness } from "../../business/api";
+import { appPath } from "./routes";
 import Workspace from "./Workspace";
 import Management from "./Management";
 import Collections from "./Collections";
@@ -34,14 +36,10 @@ export default function Plugins() {
   const zh = locale === "zh-CN";
   const { token } = theme.useToken();
   const [secret, setSecret] = useState("");
-  const { instance } = useParams();
   const title = t("toolbox.tool.plugins.title");
   return (
     <div className={styles.page}>
-      <ToolboxBreadcrumb
-        title={instance ?? title}
-        parentCrumb={instance ? { label: title, to: "/plugins" } : undefined}
-      />
+      <ToolboxBreadcrumb title={title} />
       <main
         className={styles.content}
         style={{ background: token.colorBgLayout }}
@@ -88,8 +86,10 @@ export default function Plugins() {
 function Center({ secret, lock }: { secret: string; lock: () => void }) {
   const { locale, t } = useI18n();
   const zh = locale === "zh-CN";
-  const { instance } = useParams();
+  const [instance, setInstance] = useState<string>();
   const api = useMemo(() => connect(secret), [secret]);
+  const [opening, setOpening] = useState("");
+  const [notice, setNotice] = useState("");
   const [store, setStore] = useState<Catalog>();
   const [error, setError] = useState("");
   const [manage, setManage] = useState(false);
@@ -124,6 +124,11 @@ function Center({ secret, lock }: { secret: string; lock: () => void }) {
     <>
       <div className={styles.heading}>
         <Space wrap>
+          {instance && (
+            <Button onClick={() => setInstance(undefined)}>
+              {zh ? "返回实例列表" : "Back to instances"}
+            </Button>
+          )}
           <AppstoreOutlined />
           <Typography.Title style={{ margin: 0 }} level={4}>
             {t("toolbox.tool.plugins.title")}
@@ -144,6 +149,7 @@ function Center({ secret, lock }: { secret: string; lock: () => void }) {
           </Button>
         </Space>
       </div>
+      {notice && <Alert type="warning" title={notice} />}
       {error ? (
         <Alert type="error" title={error} />
       ) : !store ? (
@@ -165,9 +171,7 @@ function Center({ secret, lock }: { secret: string; lock: () => void }) {
                 ? "实例不可用或授权已撤销"
                 : "Instance unavailable or access revoked"
             }
-          >
-            <Link to="/plugins">{zh ? "返回" : "Back"}</Link>
-          </Empty>
+          />
         )
       ) : store.instances.length ? (
         <div className={styles.grid}>
@@ -180,9 +184,43 @@ function Center({ secret, lock }: { secret: string; lock: () => void }) {
                 </Typography.Text>
               </div>
               {i.enabled ? (
-                <Link to={"/plugins/" + i.id}>
-                  {zh ? "打开实例" : "Open instance"} <ArrowRightOutlined />
-                </Link>
+                <Space wrap>
+                  <Button
+                    type="link"
+                    disabled={Boolean(opening)}
+                    loading={opening === i.id}
+                    onClick={async () => {
+                      setOpening(i.id);
+                      setNotice("");
+                      try {
+                        await openBusiness(i.plugin, i.id, secret);
+                        location.assign("/_bifrost" + appPath(i));
+                      } catch {
+                        setNotice(
+                          zh
+                            ? "请使用已授权的成员身份进入应用"
+                            : "Sign in with a member credential first",
+                        );
+                        setOpening("");
+                      }
+                    }}
+                  >
+                    {zh ? "打开应用" : "Open app"} <ArrowRightOutlined />
+                  </Button>
+                  <Typography.Text
+                    copyable={{
+                      text: new URL(
+                        "/_bifrost" + appPath(i),
+                        window.location.origin,
+                      ).href,
+                    }}
+                  >
+                    {zh ? "复制业务链接" : "Copy app URL"}
+                  </Typography.Text>
+                  <Button type="link" onClick={() => setInstance(i.id)}>
+                    {zh ? "打开实例" : "Open instance"}
+                  </Button>
+                </Space>
               ) : (
                 <Tag>{zh ? "已停用" : "Disabled"}</Tag>
               )}

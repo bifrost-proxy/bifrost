@@ -12,18 +12,26 @@ export type Policy = {
 };
 
 export function RecordsPolicy({
+  shared,
   policy,
   zh,
 }: {
+  shared?: true;
   policy?: Policy;
   zh: boolean;
 }) {
-  if (!policy)
+  if (shared === true && policy === undefined)
     return (
       <Tag>
         {zh
           ? "共享集合 · 按动作授权"
           : "Shared collection · Action permissions"}
+      </Tag>
+    );
+  if (!policy || shared !== undefined)
+    return (
+      <Tag color="error">
+        {zh ? "集合授权声明无效" : "Invalid collection scope"}
       </Tag>
     );
   const none = zh ? "无" : "None";

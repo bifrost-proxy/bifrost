@@ -1,4 +1,5 @@
 use super::*;
+use crate::im_gateway::manager_store::ImManagerStore;
 
 fn sample_new_mail(
     ws: &str,
@@ -40,7 +41,7 @@ fn mailbox_migrates_quota_before_purging_legacy_rows() {
     let store = ImManagerStore::new(dir.path());
     store.send_mailbox_message(make(), 1, 0, 1).unwrap();
     store
-        .connection
+        .fixture()
         .lock()
         .execute_batch(
             "DROP TRIGGER im_manager_mailbox_delete_quota; DROP TABLE im_manager_mailbox_quota;",
@@ -553,7 +554,7 @@ fn mailbox_policy_capacity_and_reclamation_are_bounded() {
             .unwrap_err(),
         "worker binding expired"
     );
-    s.connection.lock().execute_batch("WITH RECURSIVE ids(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM ids WHERE i<2048)
+    s.fixture().lock().execute_batch("WITH RECURSIVE ids(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM ids WHERE i<2048)
         INSERT INTO im_manager_mailbox(mail_id,workspace_dir,provider_id,to_session_key,from_kind,from_id,kind,body,delivery_mode,hop_count,status,created_at,expires_at)
         SELECT 'old_'||i,'/fixture','feishu-main','feishu-main:ou_owner','manager','peer','note','synthetic','inbox',0,'unread',1,200 FROM ids;").unwrap();
     assert_eq!(
@@ -596,7 +597,7 @@ fn mailbox_policy_commit_before_enqueue() {
         .unwrap();
     let s = ImManagerStore::new(d.path());
     let state: String = s
-        .connection
+        .fixture()
         .lock()
         .query_row(
             "SELECT state FROM im_manager_mail_outbox WHERE mail_id=?1",
@@ -627,7 +628,7 @@ fn mailbox_policy_alert_fairness_and_no_cleanup_on_read() {
         .unwrap();
     assert_eq!(rows.len(), 1);
     let total: i64 = s
-        .connection
+        .fixture()
         .lock()
         .query_row("SELECT count(*) FROM im_manager_mailbox", [], |r| r.get(0))
         .unwrap();

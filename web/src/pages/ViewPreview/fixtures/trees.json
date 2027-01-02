@@ -1,0 +1,91 @@
+{
+  "display": {
+    "version": 1,
+    "view": {
+      "type": "Tree",
+      "title": "小区能源看板",
+      "children": [
+        {
+          "type": "Text",
+          "style": "body",
+          "text": "今日净电量，负值为电网取电。"
+        },
+        {
+          "type": "Plot",
+          "kind": "bar",
+          "title": "分时净电量",
+          "labels": ["早晨通勤充电", "午间光照充足", "傍晚集中用水"],
+          "series": [{ "name": "净电量 kWh", "values": [-16, 24, -8] }]
+        },
+        {
+          "type": "Table",
+          "columns": ["设备", "用电量"],
+          "rows": [
+            ["充电桩", "16"],
+            ["热水器", "8"]
+          ]
+        }
+      ]
+    }
+  },
+  "interaction": {
+    "version": 1,
+    "view": {
+      "type": "Tree",
+      "title": "周末活动意向",
+      "children": [
+        {
+          "type": "Group",
+          "layout": "form",
+          "title": "告诉我们你的偏好",
+          "children": [
+            {
+              "type": "Question",
+              "label": "你想参加哪场活动？",
+              "kind": "radio",
+              "options": ["骑行", "读书", "游泳"],
+              "disabled": ["游泳"],
+              "current": ["读书"]
+            },
+            {
+              "type": "Question",
+              "kind": "input",
+              "label": "还有什么建议？",
+              "min_length": 2
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "mixed": {
+    "version": 1,
+    "view": {
+      "type": "Tree",
+      "title": "家庭阅读计划",
+      "children": [
+        {
+          "type": "Group",
+          "layout": "card",
+          "title": "本周进度",
+          "children": [
+            {
+              "type": "Plot",
+              "kind": "line",
+              "title": "阅读分钟数",
+              "labels": ["周一", "周二", "周三", "周四", "周五"],
+              "series": [{ "name": "分钟", "values": [12, 18, 10, 22, 25] }]
+            }
+          ]
+        },
+        {
+          "type": "Question",
+          "kind": "select",
+          "label": "下周想读哪一类书？",
+          "options": ["自然", "历史", "科幻"],
+          "current": ["自然"]
+        }
+      ]
+    }
+  }
+}

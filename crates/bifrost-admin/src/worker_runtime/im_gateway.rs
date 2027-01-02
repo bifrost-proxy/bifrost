@@ -777,6 +777,7 @@ fn spawn_spec(
 }
 
 pub fn run_im_gateway_worker_stdio(_admin_host: &str, admin_port: u16) -> Result<(), String> {
+    super::im_broker::take_inbox();
     std::env::set_var(IM_GATEWAY_WORKER_ENV, "1");
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -1640,6 +1641,7 @@ mod tests {
             admin_port: 9876,
         };
         let broker = super::super::im_broker::BrokerEndpoint {
+            inbox_key: "synthetic".into(),
             addr: "127.0.0.1:1234".to_string(),
             token: "token".to_string(),
         };

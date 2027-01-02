@@ -1,0 +1,7 @@
+{
+  "name": "bifrost-openui-preview",
+  "private": true,
+  "type": "module",
+  "scripts": { "test": "node --test" },
+  "dependencies": { "@openuidev/lang-core": "1.4.3", "zod": "4.6.7" }
+}

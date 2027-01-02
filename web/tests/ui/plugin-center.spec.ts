@@ -85,9 +85,11 @@ test("both plugin views share revisions and revoke the sandbox", async ({
       },
     });
   });
-  await page.goto("/_bifrost/plugins/lab/desk");
+  await page.goto("/_bifrost/plugins");
   await page.locator("#token").fill("a".repeat(64));
   await page.locator("button[type=submit]").click();
+  await page.getByRole("button", { name: /打开实例|Open instance/ }).click();
+  await expect(page).toHaveURL(/\/_bifrost\/plugins$/);
   await expect(page.getByLabel("name", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: /Add swatch/ }).click();
   await expect(page.locator(".ant-statistic-content")).toHaveText(["1", "1"]);
@@ -230,6 +232,18 @@ test("family requests leave both views through the trusted preview and disappear
         react: family("view.js"),
       });
     }
+    if (body.op === "view") {
+      expect(body.view).toBe("report");
+      return reply({
+        revision: 1,
+        output: {
+          tree: {
+            title: "My points",
+            children: [{ type: "Text", style: "body", text: "Balance 5" }],
+          },
+        },
+      });
+    }
     if (body.op === "run") {
       expect(body.action).toBe("summary");
       return reply({
@@ -257,9 +271,13 @@ test("family requests leave both views through the trusted preview and disappear
     expect(body.digest).toBe("quote");
     return reply({ id: "one", status: "pending", revision: 1 });
   });
-  await page.goto("/_bifrost/plugins/home/book");
+  await page.goto("/_bifrost/plugins");
   await page.locator("#token").fill("a".repeat(64));
   await page.locator("button[type=submit]").click();
+  await page.getByRole("button", { name: /打开实例|Open instance/ }).click();
+  await expect(page).toHaveURL(/\/_bifrost\/plugins$/);
+  await expect(page.getByText("Balance 5")).toBeVisible();
+  await page.getByRole("tab", { name: /Ledger/ }).click();
   const notes = page.getByLabel("note", { exact: true });
   await expect(notes).toHaveCount(2);
   await expect(notes.nth(0)).toHaveValue("Reading");
@@ -283,4 +301,81 @@ test("family requests leave both views through the trusted preview and disappear
   await expect(frame.getByRole("heading")).toHaveText("5");
   await expect(frame.getByRole("button")).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Approvals" })).toHaveCount(0);
+});
+
+test("the reading starter writes via the sandbox bridge and opens the matching Tree", async ({
+  page,
+}) => {
+  const source = (name: string) =>
+    readFileSync(
+      new URL("../../../examples/plugins/reading/" + name, import.meta.url),
+      "utf8",
+    );
+  const pkg = JSON.parse(source("manifest.json"));
+  const cases = JSON.parse(source("tests.json"));
+  let revision = 0;
+  await page.routeWebSocket("**/_bifrost/api/push**", () => {});
+  await page.route("**/_bifrost/api/security/csrf", (route) =>
+    route.fulfill({ json: { csrf_token: "fixture" } }),
+  );
+  await page.route("**/_bifrost/api/plugins", async (route) => {
+    const req = route.request().postDataJSON();
+    if (req.op === "list")
+      return route.fulfill({
+        json: {
+          role: "member",
+          instances: [
+            {
+              id: "desk",
+              space: "demo",
+              plugin: "reading",
+              title: pkg.title,
+              generation: "g1",
+              enabled: true,
+              revision,
+            },
+          ],
+        },
+      });
+    expect(req.instance).toBe("desk");
+    if (req.op === "describe")
+      return route.fulfill({ json: { ...pkg, react: source("view.js") } });
+    expect(req.generation).toBe("g1");
+    if (req.action === "record") {
+      expect(req.input).toEqual(cases[1].input);
+      expect(req.key).toMatch(/^[a-f0-9]{32}$/);
+      expect(req.revision).toBe(0);
+      revision++;
+      return route.fulfill({ json: { revision, output: cases[1].expect } });
+    }
+    if (req.op === "view") expect(req.view).toBe(pkg.views[0].pairedTree);
+    else expect(req.action).toBe("summary");
+    return route.fulfill({
+      json: { revision, output: cases[revision ? 2 : 0].expect },
+    });
+  });
+  await page.goto("/_bifrost/plugins");
+  await page.locator("#token").fill("a".repeat(64));
+  await page.locator("button[type=submit]").click();
+  await page.getByRole("button", { name: /打开实例|Open instance/ }).click();
+  await expect(page).toHaveURL(/\/_bifrost\/plugins$/);
+  const frame = page.frameLocator("iframe[title*='阅读手记']");
+  await frame.getByLabel("Book").fill("North Star");
+  await frame.getByRole("button", { name: "Log reading" }).click();
+  await expect(frame.getByText("North Star · 15 min")).toBeVisible();
+  await page.getByRole("tab", { name: /阅读报表/ }).click();
+  await expect(page.getByText("North Star", { exact: true })).toBeVisible();
+  expect(revision).toBe(1);
+});
+
+test("component guide exposes registry restrictions without requesting a plugin", async ({
+  page,
+}) => {
+  await page.goto("/_bifrost/view-preview");
+  await page.getByRole("button", { name: "Components", exact: true }).click();
+  const panel = page.getByRole("dialog", { name: /Components/ });
+  await expect(panel).toContainText("SVG <=3 columns");
+  await panel.locator(".ant-select").click();
+  await page.getByText("tree / Plot", { exact: true }).last().click();
+  await expect(panel).toContainText("SVG no axis titles");
 });

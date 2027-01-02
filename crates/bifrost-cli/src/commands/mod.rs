@@ -20,7 +20,7 @@ pub(crate) mod config;
 pub mod device;
 pub mod devtools;
 mod group;
-mod im;
+pub(crate) mod im;
 mod install_skill;
 pub mod keepawake;
 mod metrics;

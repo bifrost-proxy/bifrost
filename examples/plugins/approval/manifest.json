@@ -13,6 +13,7 @@
   "data": { "version": 1, "fields": {}, "initial": {} },
   "collections": {
     "ledger": {
+      "shared": true,
       "fields": { "member": "string", "delta": "integer" },
       "indexes": ["member"]
     }

@@ -1,4 +1,4 @@
-import { defineConfig } from 'vite';
+import { build, defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 import { buildSync } from 'esbuild';
 import { fileURLToPath } from 'node:url';
@@ -19,6 +19,33 @@ function pluginFrame() {
         format: 'iife', platform: 'browser', define: {'process.env.NODE_ENV': '"production"'},
       });
       return 'export default ' + JSON.stringify(bundle.outputFiles[0].text);
+    },
+  };
+}
+
+// A separate graph prevents application routes from importing the admin
+// bootstrap or preloading its vendor chunks. No plugin package enters either graph.
+function businessBuild(): Plugin {
+  return {
+    name: 'business-build', apply: 'build',
+    async closeBundle() {
+      await build({
+        configFile: false, publicDir: false, base: '/_bifrost/',
+        plugins: [react(), pluginFrame(), {
+          name: 'business-boundary',
+          moduleParsed({id}) {
+            if (id.includes('/node_modules/')) {
+              if (/monaco-editor|@tauri-apps/.test(id)) this.error('Admin dependency in app: ' + id);
+              return;
+            }
+            const file = id.split('/web/src/')[1];
+            if (file && !/^(business\/|pages\/(Plugins|ViewPreview)\/|services\/clientId.ts$)/.test(file)) {
+              this.error('Unexpected business dependency: ' + file);
+            }
+          },
+        }],
+        build: {emptyOutDir: false, assetsDir: 'app-assets', rollupOptions: {input: 'apps.html'}},
+      });
     },
   };
 }
@@ -55,7 +82,15 @@ export default defineConfig(({ mode }) => {
   const isDesktop = mode === 'desktop';
 
   return {
-    plugins: [react(), pluginFrame()],
+    plugins: [react(), pluginFrame(), !isDesktop && businessBuild(), !isDesktop && {
+      name: 'business-dev-entry',
+      configureServer(server) {
+        server.middlewares.use((req, _res, next) => {
+          if (req.url?.startsWith('/_bifrost/apps/')) req.url = '/_bifrost/apps.html';
+          next();
+        });
+      },
+    }],
     optimizeDeps: {
       include: ['monaco-editor'],
     },

@@ -12,13 +12,15 @@ const REPORT: &str = "| 门店 | 营业额（元） | 订单量 | 环比 | 当�
 const LUNCH: &str = "| 午餐示例 | 菜品 | 数量 | 单价 | 小计 | 点餐备注 |\n|:---|:---|---:|---:|---:|:---|\n| 招牌 | 片皮鸭 | 1 | 138 | 138 | 片皮配薄饼 |\n| 海鲜 | 黄花鱼 | 1 | 98 | 98 | 先确认按份还是按重量计价 |\n| 热菜 | 黑豆腐 | 1 | 48 | 48 | 少油 |\n| 蔬菜 | 时蔬 | 1 | 38 | 38 | 清炒 |\n| 主食 | 米饭茶位 | 5 | 8.2 | 41 | 按人数 |\n| 合计 | | | | 363 | 约363元 |";
 
 #[derive(Default)]
-struct Capture {
-    messages: Vec<Value>,
+pub(crate) struct Capture {
+    pub(crate) messages: Vec<Value>,
     uploads: usize,
     ciphertext: Vec<Vec<u8>>,
 }
 
-async fn table_mock(mode: &'static str) -> (ImProviderConfig, Arc<parking_lot::Mutex<Capture>>) {
+pub(crate) async fn table_mock(
+    mode: &'static str,
+) -> (ImProviderConfig, Arc<parking_lot::Mutex<Capture>>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut cfg = test_provider();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -72,6 +74,10 @@ async fn table_mock(mode: &'static str) -> (ImProviderConfig, Arc<parking_lot::M
                                         json!({"ret":1,"errmsg":"unsupported"})
                                     }
                                     "reject" if image => json!({"ret":1,"errmsg":"unsupported"}),
+                                    "unknown" if image => {
+                                        response = response.status(502);
+                                        json!({})
+                                    }
                                     "limit" if image => json!({"ret":429,"errmsg":"rate limited"}),
                                     _ => {
                                         json!({"ret":0,"message_id":format!("receipt-{}",capture.messages.len())})
@@ -96,14 +102,14 @@ async fn table_mock(mode: &'static str) -> (ImProviderConfig, Arc<parking_lot::M
     (cfg, capture)
 }
 
-fn ready(temp: &tempfile::TempDir, cfg: &ImProviderConfig) -> WeixinProvider {
+pub(crate) fn ready(temp: &tempfile::TempDir, cfg: &ImProviderConfig) -> WeixinProvider {
     let wx = WeixinProvider::new_with_data_dir(temp.path());
     wx.store_context_for_test(cfg, &test_target().receive_id, "table-context")
         .unwrap();
     wx
 }
 
-fn kinds(c: &Capture) -> Vec<u64> {
+pub(crate) fn kinds(c: &Capture) -> Vec<u64> {
     c.messages
         .iter()
         .map(|m| m["item_list"][0]["type"].as_u64().unwrap())
@@ -382,4 +388,72 @@ async fn weixin_table_column_groups_only_replay_unconfirmed_cells() {
             assert!(png.len() <= MAX_OUTBOUND_IMAGE_BYTES);
         }
     }
+}
+
+pub(crate) fn last_reply_only(wx: &WeixinProvider, config: &ImProviderConfig) {
+    wx.window(config, &test_target().receive_id, true, |s| {
+        s.used = WeixinProvider::budget().limit - 1;
+        Ok(())
+    })
+    .unwrap();
+}
+
+// Start at the delivery boundary so runners without CJK fonts still exercise
+// the real upload, rejection, final reserve and receipt paths.
+#[tokio::test]
+async fn plugin_reply_transport_retries_only_explicit_image_rejections() {
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbImage::new(4, 4)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let png = png.into_inner();
+    for mode in [
+        "ok", "reject", "oversize", "limit", "unknown", "budget", "upload",
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let (cfg, capture) = table_mock(mode).await;
+        let wx = ready(&temp, &cfg);
+        if mode == "budget" {
+            last_reply_only(&wx, &cfg);
+        }
+        let target = test_target();
+        let (kind, result) = wx
+            .send_plugin_view(&cfg, &target, "report", "Balance 14", Some(png.clone()))
+            .await;
+        let c = capture.lock();
+        if matches!(mode, "limit" | "unknown") {
+            assert_eq!(kind, "image");
+            assert!(result.is_err());
+            assert_eq!(kinds(&c), [2]);
+            continue;
+        }
+        let receipt = result.unwrap();
+        let retry = matches!(mode, "reject" | "oversize");
+        assert_eq!(
+            receipt.message_id.as_deref(),
+            Some(if retry { "receipt-2" } else { "receipt-1" })
+        );
+        if mode == "ok" {
+            assert_eq!(kind, "image");
+            assert_eq!(kinds(&c), [2]);
+            assert_eq!(decode_view(&c), png);
+        } else {
+            assert_eq!(kind, "text");
+            assert_eq!(kinds(&c), if retry { vec![2, 1] } else { vec![1] });
+            assert_eq!(c.uploads, usize::from(mode != "budget"));
+            let last = c.messages.last().unwrap();
+            assert_eq!(
+                last["client_id"],
+                if retry { "report-text" } else { "report" }
+            );
+            assert_eq!(last["item_list"][0]["text_item"]["text"], "Balance 14");
+        }
+    }
+}
+
+pub(crate) fn decode_view(c: &Capture) -> Vec<u8> {
+    let key = c.messages[0]["item_list"][0]["image_item"]["aeskey"]
+        .as_str()
+        .unwrap();
+    WeixinProvider::decrypt_aes_128_ecb(&c.ciphertext[0], key, "report").unwrap()
 }

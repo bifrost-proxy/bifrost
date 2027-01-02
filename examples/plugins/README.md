@@ -2,7 +2,13 @@
 
 [studio](studio/) 是可直接复制的目录包。所有色样均为示例输入，数据库初始为空。插件系统不创建真实通道或定时任务。
 
-[家庭积分](family/README.md)是进阶模板。复制 family 目录可试用本人记录与字段裁剪、独立审批和补偿、限期委托。两种视图使用同一个实例，支持用 CLI 和 MCP 接续操作。
+[家庭积分](family/README.md)是进阶模板。复制 family 目录可试用本人记录与字段裁剪、独立审批和补偿、限期委托。三种视图使用同一个实例，支持用 CLI 和 MCP 接续操作。
+
+## 让 Agent 从空目录试跑
+
+从一句需求生成个人阅读记录、检查配对、修复错误并导出验证报告，见[阅读记录](reading/README.md)。使用 `bifrost plugin dev components` 或 MCP plugin 的 components 按需查询[组件与五端限制](../../design/plugin-development.md)。
+
+运行 `bifrost plugin dev guide` 获取[离线开发指南](../../crates/bifrost-cli/src/commands/plugin/plugin-dev.md)。依次执行 `bifrost plugin dev new notes --id daily`、`bifrost plugin dev check notes` 和 `bifrost plugin dev test notes`。编辑目录中的 manifest、脚本、界面和 tests.json 后可重复试跑。测试使用全新的临时实例，不会安装到现有服务或授予生产权限。包经审查安装后在插件中心打开或复制业务链接。
 
 ## 从安装到第一次调用
 
@@ -26,7 +32,7 @@ plugin run lab palette | jq '.output'
 
 首次回执包含 `revision: 1` 和 `total: 1`。重复相同写入返回原回执。相同调用者在同一实例重用键但更改参数、预期版本或安装代次会冲突。新写入请换键，可用 `--revision 1` 指明预期版本。遇到冲突先重新查询再决定要不要再次操作。
 
-打开 `http://127.0.0.1:18867/_bifrost/plugins/lab/desk`，在宿主输入凭据。提交表单后切到 Gallery 点击 Iris。再次执行 `plugin run lab palette`，可以看到 CLI、表单和 React 写入的三条记录。插件中心的管理面板可选择完整目录或签名制品、建实例、管理授权、启停、卸载和查看操作历史。锁定或离开页面会清除内存凭据。
+打开 `http://127.0.0.1:18867/_bifrost/plugins`，在宿主输入凭据，选择 lab 的「打开实例」。提交表单后切到 Gallery 点击 Iris。再次执行 `plugin run lab palette`，可以看到 CLI、表单和 React 写入的三条记录。插件中心的管理面板可选择完整目录或签名制品、建实例、管理授权、启停、卸载和查看操作历史。锁定或离开页面会清除内存凭据。
 
 ## 从同一个 lab 继续实验
 
@@ -34,7 +40,7 @@ plugin run lab palette | jq '.output'
 | --- | --- | --- |
 | [结构化集合](records.md) | 管理员执行 `plugin records lab`。用 paint 写入，history 分页，redeem 兑换 | 仅限当前实例的已声明集合，等值索引和受限聚合。128 KiB 仍是快照上限。历史全部保留，palette 只展示最近 50 个色样及它们的分布 |
 | [包内 Skills](identity.md) | `plugin skills lab` 发现，`plugin skills lab --path skills/SKILL.md` 加载 | 只有拥有所需动作权限的成员可见。文档为不可信文本，不授予执行权限 |
-| [Space 成员](identity.md) | 下方用两个 Provider 绑定同一成员，另见 [notebook](notebook/) 的本人记录示例 | 确认前由管理员核实真实身份。相同昵称不会自动合并。未声明策略的集合仍共享。需要宿主隔离时配置集合 policy |
+| [Space 成员](identity.md) | 下方用两个 Provider 绑定同一成员，另见 [notebook](notebook/) 的本人记录示例 | 确认前由管理员核实真实身份。相同昵称不会自动合并。成员数据请用 policy，公开给同实例成员的集合须显式 shared:true |
 | [事件订阅](async.md) | 预览并授权 swatchEvent，订阅 swatch.added，运行 announce，查看 palette | 按实例、精确主题和授权代次投递。未订阅的历史事件不补发 |
 | [异步能力](async.md) | 通过 jobs show 查看回执中 jobs 数组对应的任务。[async-lab](async-lab/) 覆盖其余能力 | 显式授权和逐项审批。存储为私有虚拟文件，通知留在本地，AI 使用配置的端点。外部请求结果不明时不自动重发 |
 | [生命周期](lifecycle/README.md) | `plugin backup studio`，生成 2.0.0 目录，审查摘要后安装，再 `plugin rollback studio 1.0.0` | 离线签名分发，迁移限逐版添加或重命名状态字段。备份同库，回滚不恢复撤销的授权。代次变化后重配能力和订阅 |
@@ -72,7 +78,9 @@ plugin audit
 {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"plugin","arguments":{"op":"run","instance":"lab","action":"palette","input":{}}}}
 ```
 
-MCP 提供 list、describe、skills、run 和受权限约束的 approval。未配置插件凭据时不注册。使用单独的成员凭据，切勿给 MCP 配置管理凭据。主动私聊的 Manager 会话按宿主入站身份匹配挂载，最长授权 15 分钟。使用已有 `bifrost agent spawn` 派发给同 Provider 和父会话的本地 Worker 时，只传递原挂载下的只读能力，限首次执行，结束后撤销，最迟在原到期时间失效。已授权的本地派发默认携带当前 Provider 和会话，显式指定的值仍由服务端与签发凭据比对。授予新权限需重新获取授权。群聊、被动跟进、回调、远程 Worker、重试与 Webhook 不自动授权。Runner 必须转发宿主提供的环境变量。不要把管理 token 放在服务进程、全局 shell 配置或 Runner 配置中。
+MCP 提供 components、list、describe、view、skills、run 和受权限约束的 approval。未配置插件凭据时不注册。使用单独的成员凭据，切勿给 MCP 配置管理凭据。主动私聊的 Manager 会话按宿主入站身份匹配挂载，最长授权 15 分钟。使用已有 `bifrost agent spawn` 派发给同 Provider 和父会话的本地 Worker 时，只传递原挂载下的只读能力，限首次执行，结束后撤销，最迟在原到期时间失效。已授权的本地派发默认携带当前 Provider 和会话，显式指定的值仍由服务端与签发凭据比对。授予新权限需重新获取授权。群聊、被动跟进、回调、远程 Worker、重试与 Webhook 不自动授权。Runner 必须转发宿主提供的环境变量。不要把管理 token 放在服务进程、全局 shell 配置或 Runner 配置中。
+
+主动私聊的 Manager 给外部模型的租约仅供读取。家庭积分私聊申请和确认由[宿主](../../design/plugin-p0.md)按明确用户输入处理。
 
 [check.sh](studio/check.sh) 是现有 Manager 调度的外部预检脚本。它不属于安装内容。先由管理员将单独 browse 凭据放在工作区外的私有文件，配置运行环境的 `STUDIO_READER_FILE`、`STUDIO_INSTANCE`、`BIFROST_PLUGIN_PORT` 和可选 `BIFROST_BIN`。先手工执行 `sh examples/plugins/studio/check.sh`，空实例返回 NO_ACTION，有数据时只返回计数。需要定时时再通过现有 `agent schedule preview` 的 `--check-script-file` 核对脚本、目标与投递策略。无须新建系统服务。预检不应含管理密钥、原始记录或可执行的模型指令。
 
@@ -93,7 +101,7 @@ MCP 提供 list、describe、skills、run 和受权限约束的 approval。未�
 
 ## 升级、恢复与边界
 
-如果已有只含 JSON 色样的旧版 studio 1.0.0，不能用同版本原地替换。执行 `bash examples/plugins/lifecycle/upgrade.sh ./studio-v2-local` 生成 2.0.0，在 `plugin history studio` 核对摘要，审查新增动作和权限后再执行 `plugin install ./studio-v2-local --replace-digest <摘要> --confirm-permissions`。此路径会撤销旧授权，须重新配置。历史色样不补发色点。备份覆盖包、实例快照、集合及索引，虚拟文件、通知和任务不随快照回退。
+从本例 1.0.0 升级时，执行 `bash examples/plugins/lifecycle/upgrade.sh ./studio-v2-local` 生成 2.0.0，在 `plugin history studio` 核对摘要，审查快照新增字段后再执行 `plugin install ./studio-v2-local --replace-digest <摘要>`。色样和色点均从 ledger 读取。备份覆盖包、实例快照、集合及索引，虚拟文件、通知和任务不随快照回退。
 
 
 兼容升级保留合法授权和实例数据。未签名包更改内容时，先审查来源，再提供当前包摘要。扩权需重新确认并撤销原授权。升级、恢复及卸载前自动备份。执行 `plugin history studio` 查看版本和快照，`plugin backup studio` 手动备份。使用 `plugin disable studio` 停用，`plugin enable studio` 恢复。卸载使用 `plugin uninstall studio`，保留数据与历史，重装后重新授权。详见[签名分发、迁移、版本回滚与凭据恢复](lifecycle/README.md)。

@@ -37,6 +37,9 @@ pub(in super::super) async fn dispatch_manager_callback_turn_with_mailbox(
             CallbackTurnOutcome::Rejected
         };
     };
+    if super::super::security::restricted(&provider) {
+        return CallbackTurnOutcome::Rejected;
+    }
     if !valid_batch(
         service,
         &provider,

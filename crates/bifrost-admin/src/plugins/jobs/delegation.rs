@@ -2,49 +2,16 @@
 //! pre-bound completion callback. It cannot authenticate an API request.
 use super::*;
 
-pub(super) fn schema(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "
-        CREATE TABLE IF NOT EXISTS async_delegation_limits(
-          instance TEXT, capability TEXT, grant_id TEXT UNIQUE, seconds INTEGER NOT NULL,
-          PRIMARY KEY(instance,capability));
-        CREATE TABLE IF NOT EXISTS async_delegations(
-          job TEXT PRIMARY KEY, root TEXT NOT NULL, member TEXT NOT NULL,
-          expires INTEGER NOT NULL, scope TEXT NOT NULL, fingerprint TEXT NOT NULL,
-          revoked INTEGER NOT NULL DEFAULT 0);
-        CREATE INDEX IF NOT EXISTS async_delegation_root ON async_delegations(root);
-    ",
-    )?;
-    Ok(())
-}
-
-pub(super) fn configure(
-    db: &Connection,
-    i: &str,
-    cap: &str,
-    policy: Option<(&str, i64)>,
-) -> Result<()> {
-    db.execute(
-        "DELETE FROM async_delegation_limits WHERE instance=? AND capability=?",
-        params![i, cap],
-    )?;
+pub(super) fn configure(db: &Store, i: &str, cap: &str, policy: Option<(&str, i64)>) -> Result<()> {
+    db.jobs()?.clear_limit(i, cap)?;
     if let Some((grant, seconds)) = policy {
-        db.execute(
-            "INSERT INTO async_delegation_limits VALUES(?,?,?,?)",
-            params![i, cap, grant, seconds],
-        )?;
+        db.jobs()?.set_limit(i, cap, grant, seconds)?;
     }
     Ok(())
 }
 
-pub(super) fn limit(db: &Connection, grant: &str) -> Result<Option<i64>> {
-    Ok(db
-        .query_row(
-            "SELECT seconds FROM async_delegation_limits WHERE grant_id=?",
-            [grant],
-            |r| r.get(0),
-        )
-        .optional()?)
+pub(super) fn limit(db: &Store, grant: &str) -> Result<Option<i64>> {
+    db.jobs()?.delegation_seconds(grant)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -62,7 +29,7 @@ pub(super) struct Delegation {
 
 impl Delegation {
     pub(super) fn issue(
-        db: &Connection,
+        db: &Store,
         actor: &Actor,
         instance: &str,
         ticket: &Ticket,
@@ -96,7 +63,7 @@ impl Delegation {
     }
 
     // The id, route, generation, exact input, origin and deadline are inseparable.
-    // The SQLite store is host-private; the digest detects a swapped or stale ticket.
+    // The store is host-private; the digest detects a swapped or stale ticket.
     fn fingerprint(&self, id: &str, instance: &str, t: &Ticket) -> Result<String> {
         Ok(access::hash(&encode(&(
             id,
@@ -111,7 +78,7 @@ impl Delegation {
 
     pub(super) fn bind(
         mut self,
-        db: &Connection,
+        db: &Store,
         actor: &Actor,
         job: &str,
         instance: &str,
@@ -121,8 +88,14 @@ impl Delegation {
             self.root = job.to_owned();
         }
         let fingerprint = self.fingerprint(job, instance, t)?;
-        db.execute("INSERT INTO async_delegations(job,root,member,expires,scope,fingerprint) VALUES(?,?,?,?,?,?)",
-            params![job,self.root,self.member,self.expires,self.scope,fingerprint])?;
+        db.jobs()?.delegate(
+            job,
+            &self.root,
+            &self.member,
+            self.expires,
+            &self.scope,
+            &fingerprint,
+        )?;
         audit(
             db,
             actor,
@@ -132,25 +105,23 @@ impl Delegation {
         )
     }
 
-    pub(super) fn load(db: &Connection, j: &Job) -> Result<Self> {
+    pub(super) fn load(db: &Store, j: &Job) -> Result<Self> {
         let (d, fingerprint) = db
-            .query_row(
-                "SELECT root,member,expires,scope,fingerprint FROM async_delegations
-             WHERE job=? AND revoked=0 AND expires>?",
-                params![j.id, now()],
-                |r| {
-                    Ok((
+            .jobs()?
+            .live_delegation(&j.id, now())
+            .map(|row| {
+                row.map(|(root, member, expires, scope, fp)| {
+                    (
                         Self {
-                            root: r.get(0)?,
-                            member: r.get(1)?,
-                            expires: r.get(2)?,
-                            scope: r.get(3)?,
+                            root,
+                            member,
+                            expires,
+                            scope,
                         },
-                        r.get::<_, String>(4)?,
-                    ))
-                },
-            )
-            .optional()?
+                        fp,
+                    )
+                })
+            })?
             .ok_or(Error::Denied)?;
         if fingerprint != d.fingerprint(&j.id, &j.instance, &j.ticket)? {
             return Err(Error::Denied);
@@ -158,7 +129,7 @@ impl Delegation {
         Ok(d)
     }
 
-    pub(super) fn resolve(&self, db: &Connection, j: &Job) -> Result<Actor> {
+    pub(super) fn resolve(&self, db: &Store, j: &Job) -> Result<Actor> {
         let scope: Scope = serde_json::from_str(&self.scope)?;
         let mut actor = scope.source.resolve(db, &j.instance)?;
         if actor.role != "manager" || limit(db, &j.ticket.grant)?.is_none() {
@@ -173,75 +144,31 @@ impl Delegation {
     }
 }
 
-pub(super) fn metadata(r: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<Value> {
-    let Some(root) = r.get::<_, Option<String>>(offset)? else {
-        return Ok(Value::Null);
-    };
-    Ok(
-        json!({"root":root, "role":"manager","member":r.get::<_,String>(offset+1)?,
-        "expires":r.get::<_,i64>(offset+2)?, "revoked":r.get::<_,bool>(offset+3)?}),
-    )
-}
-
-pub(super) fn inspect(db: &Connection, job: &str) -> Result<Value> {
-    Ok(db
-        .query_row(
-            "SELECT root,member,expires,revoked FROM async_delegations WHERE job=?",
-            [job],
-            |r| metadata(r, 0),
-        )
-        .optional()?
-        .unwrap_or(Value::Null))
+pub(super) fn inspect(db: &Store, job: &str) -> Result<Value> {
+    Ok(db.jobs()?.delegation_info(job)?.unwrap_or(Value::Null))
 }
 
 // Pending approvals are never claimed. Release their queue slots on expiry.
-pub(super) fn expire_pending(db: &mut Connection) -> Result<bool> {
-    let job: Option<String> = db
-        .query_row(
-            "SELECT j.id FROM async_jobs j JOIN async_delegations d ON d.job=j.id
-        WHERE j.status='pending' AND d.expires<=? LIMIT 1",
-            [now()],
-            |r| r.get(0),
-        )
-        .optional()?;
+pub(super) fn expire_pending(db: &mut Store) -> Result<bool> {
+    let job: Option<String> = db.jobs()?.expired_job(now())?;
     let Some(job) = job else { return Ok(false) };
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let changed = tx.execute(
-        "UPDATE async_jobs SET status='failed',error='delegation expired'
-         WHERE id=? AND status='pending'",
-        [&job],
-    )?;
+    let tx = db.write()?;
+    let changed = tx.jobs()?.fail_expired(&job)?;
     if changed == 0 {
         return Ok(false);
     }
-    tx.execute(
-        "INSERT INTO audit VALUES(?,'plugin-worker','job.expired',?,'delegation expired')",
-        params![now(), job],
-    )?;
+    tx.jobs()?.record_expiry(now(), &job)?;
     tx.commit()?;
     Ok(true)
 }
 
-pub(super) fn revoke(db: &Connection, instance: &str, job: &str) -> Result<()> {
+pub(super) fn revoke(db: &Store, instance: &str, job: &str) -> Result<()> {
     let root: String = db
-        .query_row(
-            "SELECT root FROM async_delegations d JOIN async_jobs j ON j.id=d.job
-        WHERE j.instance=? AND d.job=? AND d.revoked=0",
-            params![instance, job],
-            |r| r.get(0),
-        )
-        .optional()?
+        .jobs()?
+        .delegation_root(instance, job)?
         .ok_or(Error::Denied)?;
-    let cancelled = db.execute(
-        "UPDATE async_jobs SET status='cancelled',lease=NULL,error='delegation revoked'
-         WHERE id IN (SELECT job FROM async_delegations WHERE root=?)
-           AND status IN ('pending','queued','running')",
-        [&root],
-    )?;
+    let cancelled = db.jobs()?.cancel_delegated(&root)?;
     ensure(cancelled > 0, "delegation is not active")?;
-    db.execute(
-        "UPDATE async_delegations SET revoked=1 WHERE root=?",
-        [&root],
-    )?;
+    db.jobs()?.revoke_root(&root)?;
     Ok(())
 }

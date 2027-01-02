@@ -1,0 +1,461 @@
+{
+  "version": 1,
+  "channels": ["web", "wechat", "feishu", "svg", "text"],
+  "status": {
+    "native": "direct expression",
+    "conditional": "depends on shape, fonts, budget or transport",
+    "fallback": "readable text instead of native output",
+    "unsupported": "use another view"
+  },
+  "limits": {
+    "tree": {
+      "title": 40,
+      "depth": 8,
+      "nodes": 128,
+      "hidden": "validated, inactive values omitted on export",
+      "text": "plain data only, no links, HTML, interpolations, controls or bidi overrides"
+    },
+    "web": "Tree controls are local. Writes require host authorization and a separate action.",
+    "wechat": "One complete page, glyph coverage, no prompts or switches, at most 10 MiB. Otherwise plain text.",
+    "feishu": "Complete flat report or one untitled card. At most one of each body, Metrics, Table and Plot. Max 24 KiB. Otherwise plain text.",
+    "svg": "Current branch, width >=260, at most 16 pages, no embedded interaction.",
+    "text": "Visible data and prompts only. Message budgets can require opening the app."
+  },
+  "components": [
+    {
+      "name": "Group",
+      "surface": "tree",
+      "params": {
+        "layout": "enum",
+        "title?": "string",
+        "children": "Node[]",
+        "active?": "index"
+      },
+      "support": {
+        "web": "native",
+        "wechat": "conditional",
+        "feishu": "conditional",
+        "svg": "conditional",
+        "text": "native"
+      },
+      "limits": "Nonempty children. Title <=64. Active defaults to 0. Switching groups expose only the selected values in reports.",
+      "example": {
+        "type": "Group",
+        "layout": "card",
+        "children": [
+          {
+            "type": "Text",
+            "style": "body",
+            "text": "Books"
+          }
+        ]
+      },
+      "values": {
+        "layout": [
+          "card",
+          "stack",
+          "row",
+          "list",
+          "steps",
+          "tabs",
+          "accordion",
+          "carousel",
+          "section",
+          "dialog",
+          "gallery",
+          "form"
+        ]
+      },
+      "svg": [
+        "card",
+        "stack",
+        "row",
+        "list",
+        "steps",
+        "tabs",
+        "accordion",
+        "carousel",
+        "section"
+      ],
+      "feishu": ["card"],
+      "wechatFallback": ["tabs", "accordion", "carousel"],
+      "limitsZh": "子节点不能为空。标题最多 64 字，active 从 0 开始。报表只展示选中分支的值。"
+    },
+    {
+      "name": "Text",
+      "surface": "tree",
+      "params": {
+        "text": "string",
+        "style": "enum"
+      },
+      "support": {
+        "web": "native",
+        "wechat": "conditional",
+        "feishu": "conditional",
+        "svg": "conditional",
+        "text": "native"
+      },
+      "limits": "1–4096 characters. Card title first <=40, single body <=240 before blocks.",
+      "example": {
+        "type": "Text",
+        "style": "body",
+        "text": "Books"
+      },
+      "values": {
+        "style": [
+          "title",
+          "heading",
+          "body",
+          "muted",
+          "strong",
+          "markdown",
+          "code",
+          "info",
+          "warning",
+          "success",
+          "error",
+          "tag",
+          "metric",
+          "strike"
+        ]
+      },
+      "svg": ["title", "heading", "body", "strong", "muted"],
+      "feishu": ["title", "body"],
+      "limitsZh": "1–4096 字符。卡片标题须位于首项且不超过 40 字。正文须在数据块之前，最多 240 字。"
+    },
+    {
+      "name": "Rule",
+      "surface": "tree",
+      "params": {},
+      "support": {
+        "web": "native",
+        "wechat": "conditional",
+        "feishu": "fallback",
+        "svg": "conditional",
+        "text": "unsupported"
+      },
+      "limits": "Decoration only, combine with content.",
+      "example": {
+        "type": "Rule"
+      },
+      "limitsZh": "仅作分隔，须配合其他内容。"
+    },
+    {
+      "name": "Picture",
+      "surface": "tree",
+      "params": {
+        "asset": "enum",
+        "alt": "string"
+      },
+      "support": {
+        "web": "native",
+        "wechat": "conditional",
+        "feishu": "fallback",
+        "svg": "unsupported",
+        "text": "fallback"
+      },
+      "limits": "Built-in assets only, alt 1–64. Text uses alt.",
+      "example": {
+        "type": "Picture",
+        "asset": "lake",
+        "alt": "Lake"
+      },
+      "values": {
+        "asset": ["dawn", "lake", "sunset"]
+      },
+      "limitsZh": "仅限内置图片，替代文字 1–64 字。"
+    },
+    {
+      "name": "Metrics",
+      "surface": "tree",
+      "params": {
+        "items": "{label:string,value:string}[]"
+      },
+      "support": {
+        "web": "native",
+        "wechat": "conditional",
+        "feishu": "conditional",
+        "svg": "conditional",
+        "text": "native"
+      },
+      "limits": "1–3 metrics, label and value 1–12.",
+      "example": {
+        "type": "Metrics",
+        "items": [
+          {
+            "label": "Pages",
+            "value": "12"
+          }
+        ]
+      },
+      "limitsZh": "1–3 项，每个名称和值均为 1–12 字。"
+    },
+    {
+      "name": "Table",
+      "surface": "tree",
+      "params": {
+        "columns": "string[]",
+        "rows": "string[][]"
+      },
+      "support": {
+        "web": "native",
+        "wechat": "conditional",
+        "feishu": "conditional",
+        "svg": "conditional",
+        "text": "native"
+      },
+      "limits": "1–6 columns <=32, <=120 rows, matching widths, cells <=256. SVG <=3 columns.",
+      "example": {
+        "type": "Table",
+        "columns": ["Book", "Time"],
+        "rows": [["Orbit", "15"]]
+      },
+      "limitsZh": "1–6 列，列名最多 32 字。最多 120 行，每行等宽，单元格最多 256 字。SVG 最多 3 列。"
+    },
+    {
+      "name": "Plot",
+      "surface": "tree",
+      "params": {
+        "kind": "enum",
+        "title": "string",
+        "labels?": "string[]",
+        "series": "{name,values?,points?}[]",
+        "variant?": "enum",
+        "x_label?": "string",
+        "y_label?": "string"
+      },
+      "support": {
+        "web": "native",
+        "wechat": "conditional",
+        "feishu": "conditional",
+        "svg": "conditional",
+        "text": "fallback"
+      },
+      "limits": "Title <=64, labels <=12 of <=32, axes <=32. 1–4 series, name <=48, absolute integer <=999999. Nullable values match labels. Scatter uses 1–24 points and no labels. Radar >=3 labels. Radar and slices nonnegative without gaps. Slices one nonzero series. Card and SVG require standard, one complete series >=2 points. SVG no axis titles, card distinct labels.",
+      "example": {
+        "type": "Plot",
+        "kind": "line",
+        "title": "Time",
+        "labels": ["A", "B"],
+        "series": [
+          {
+            "name": "Minutes",
+            "values": [-2, 3]
+          }
+        ]
+      },
+      "values": {
+        "kind": [
+          "line",
+          "area",
+          "bar",
+          "horizontalBar",
+          "radar",
+          "pie",
+          "radial",
+          "singleStackedBar",
+          "scatter"
+        ],
+        "variant": ["standard", "stacked", "step", "donut", "semiDonut"]
+      },
+      "variants": {
+        "stacked": ["bar", "horizontalBar"],
+        "step": ["line", "area"],
+        "donut": ["pie"],
+        "semiDonut": ["pie"]
+      },
+      "svg": ["line", "bar"],
+      "feishu": ["line"],
+      "limitsZh": "标题最多 64 字，至多 12 个标签、4 个系列。整数绝对值不超过 999999。散点使用 1–24 对坐标。雷达及占比图要求非负且无缺值。卡片及 SVG 仅支持单系列标准图，至少两个完整点，卡片标签不能重复，SVG 不能带轴标题。"
+    },
+    {
+      "name": "Question",
+      "surface": "tree",
+      "params": {
+        "kind": "enum",
+        "label": "string",
+        "options?": "string[]",
+        "disabled?": "string[]",
+        "current?": "string[]",
+        "required?": "boolean",
+        "multiple?": "boolean",
+        "min_length?": "integer",
+        "range?": "[low,high,step]"
+      },
+      "support": {
+        "web": "native",
+        "wechat": "fallback",
+        "feishu": "fallback",
+        "svg": "unsupported",
+        "text": "native"
+      },
+      "limits": "Local draft only. Label <=120, <=16 unique choices <=48, min_length and current text <=200. Slider requires divisible positive step. Messages are read-only prompts.",
+      "example": {
+        "type": "Question",
+        "kind": "input",
+        "label": "Title"
+      },
+      "values": {
+        "kind": [
+          "input",
+          "textArea",
+          "select",
+          "date",
+          "dateRange",
+          "slider",
+          "check",
+          "radio",
+          "switch",
+          "chips",
+          "options",
+          "button",
+          "followUp"
+        ]
+      },
+      "limitsZh": "仅本地草稿。标签最多 120 字，至多 16 个不同选项。当前文本最多 200 字，滑块步长为可整除区间的正数。消息只提供提示。"
+    },
+    {
+      "name": "form",
+      "surface": "declarative",
+      "params": {
+        "label": "string",
+        "action": "string"
+      },
+      "support": {
+        "web": "native",
+        "wechat": "unsupported",
+        "feishu": "unsupported",
+        "svg": "unsupported",
+        "text": "unsupported"
+      },
+      "limits": "Authorized action only. Tree also allows separate forms.",
+      "example": {
+        "type": "form",
+        "label": "Reading",
+        "action": "record"
+      },
+      "limitsZh": "只允许已授权动作。也可在 Tree 下另挂表单。"
+    },
+    {
+      "name": "table",
+      "surface": "declarative",
+      "params": {
+        "label": "string",
+        "field": "string",
+        "columns": "string[]"
+      },
+      "support": {
+        "web": "native",
+        "wechat": "unsupported",
+        "feishu": "unsupported",
+        "svg": "unsupported",
+        "text": "unsupported"
+      },
+      "limits": "Array, distinct columns, up to 200 entries, pages of 8.",
+      "example": {
+        "type": "table",
+        "label": "Reading",
+        "field": "rows",
+        "columns": ["book"]
+      },
+      "limitsZh": "数组字段，列名不重复，至多 200 条，每页 8 条。"
+    },
+    {
+      "name": "list",
+      "surface": "declarative",
+      "params": {
+        "label": "string",
+        "field": "string"
+      },
+      "support": {
+        "web": "native",
+        "wechat": "unsupported",
+        "feishu": "unsupported",
+        "svg": "unsupported",
+        "text": "unsupported"
+      },
+      "limits": "Array, up to 200 entries.",
+      "example": {
+        "type": "list",
+        "label": "Reading",
+        "field": "rows"
+      },
+      "limitsZh": "数组字段，至多 200 条。"
+    },
+    {
+      "name": "chart",
+      "surface": "declarative",
+      "params": {
+        "label": "string",
+        "field": "string"
+      },
+      "support": {
+        "web": "native",
+        "wechat": "unsupported",
+        "feishu": "unsupported",
+        "svg": "unsupported",
+        "text": "unsupported"
+      },
+      "limits": "Array of label/value shares, clamped to 0–100%, up to 200 entries.",
+      "example": {
+        "type": "chart",
+        "label": "Reading",
+        "field": "rows"
+      },
+      "limitsZh": "按 label 和 value 计算比例，限制在 0–100%，至多 200 条。"
+    },
+    {
+      "name": "statistic",
+      "surface": "declarative",
+      "params": {
+        "label": "string",
+        "field": "string"
+      },
+      "support": {
+        "web": "native",
+        "wechat": "unsupported",
+        "feishu": "unsupported",
+        "svg": "unsupported",
+        "text": "unsupported"
+      },
+      "limits": "String, integer or number.",
+      "example": {
+        "type": "statistic",
+        "label": "Reading",
+        "field": "rows"
+      },
+      "limitsZh": "字符串、整数或数字。"
+    },
+    {
+      "name": "react",
+      "surface": "react",
+      "params": {
+        "query": "read",
+        "actions": "string[]",
+        "pairedTree?": "view id"
+      },
+      "support": {
+        "web": "conditional",
+        "wechat": "unsupported",
+        "feishu": "unsupported",
+        "svg": "unsupported",
+        "text": "unsupported"
+      },
+      "limits": "Isolated Web SDK only. Other targets require an authorized paired Tree, never render HTML.",
+      "example": {
+        "kind": "react",
+        "query": "summary",
+        "actions": ["record"],
+        "pairedTree": "report"
+      },
+      "limitsZh": "隔离的 Web SDK。其他端请声明经授权的配套 Tree，不直接渲染 HTML。"
+    }
+  ],
+  "limitsZh": {
+    "web": "树内控件只改本地状态。写入须另经宿主授权。",
+    "wechat": "单页完整、字形齐全、无问答及切换提示，最多 10 MiB，否则转文字。",
+    "feishu": "平铺或单个无标题 card。正文、指标、表格、折线各至多一组，最多 24 KiB，否则转文字。",
+    "svg": "仅当前分支，宽度至少 260，至多 16 页，不包含交互。",
+    "text": "仅可见内容和提示，过长时须打开应用。"
+  }
+}

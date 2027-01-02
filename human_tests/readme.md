@@ -24,8 +24,10 @@
 | [tuic-rule-feed.md](./tuic-rule-feed.md) | TUIC 策略下发 | 2 | 隧道内订阅、客户端格式、热更新和鉴权回归 |
 | [remove-chatgpt-web-runner.md](./remove-chatgpt-web-runner.md) | ChatGPT Web Runner 退役 | 3 | 旧配置与 API/CLI 拒绝、数据保留、显式迁移、UI 入口消失及其他 Runner 回归。 |
 | [im-gateway-external-cli-chat-gateway.md](./im-gateway-external-cli-chat-gateway.md) | Agent Custom Runner / Chat Gateway | 75 | 支持的 Runner、配置与会话回归；已移除退役浏览器 Runner 的场景。 |
+| [ui-preview.md](./ui-preview.md) | 工具箱跨通道视图 | 13 | 组件树与自然语言、 编辑与排序、亮暗窄屏、受控审批、离线 API、飞书原生组件和高清图片分页 |
 | [im-channel-delivery-policy.md](./im-channel-delivery-policy.md) | IM 分层投递 | 3 | CLI 格式与逐项回执、微信静默进度与发送预算、文字决策、结果恢复和飞书回归（隔离 mock） |
 | [codex-managed-prompts.md](./codex-managed-prompts.md) | Codex 管家与 Worker 分层 | 4 | 真实 app-server 线程指令、目录隔离、首轮、续接、回调身份与按轮读取 |
+| [manager-security.md](./manager-security.md) | Manager 权限隔离 | 6 | 控制台、通道账号、真实沙箱、合成任务、本人私聊与委托隔离 |
 | [im-agent-manager.md](./im-agent-manager.md) | IM Gateway Agent Manager 模式 | 9 | Provider 级独立开关（默认 manager）、多 Provider 隔离工作区、异步 Worker 派发、飞书进度卡冻结与底部滚动（含双锚点与话题路由保留）、话题 Priority Worker Context、防递归与并发上限、Choice Card 决策转发、Git Worktree 隔离与回收、本机 CLI 会话接管、跨设备 Remote Invoke 调度及 WebUI 联调 |
 | [im-manager-mailbox.md](./im-manager-mailbox.md) | Manager Mailbox | 7 | 账号轮换、通知确认、远端回报、话题、限流与回调生命周期 |
 | [im-agent-manager-schedules.md](./im-agent-manager-schedules.md) | Agent Manager 定时唤醒任务 | 7 | Once/Cron/Interval 触发器、Preview/幂等创建、原生飞书 post 气泡交付、NO_ACTION 静默与一次性自动停用、后台 Worker 防越权、最小间隔与连续失败自动熔断/恢复、WebUI 亮暗双主题与 CLI 运维闭环 |
@@ -101,10 +103,13 @@
 | [plugin-async.md](./plugin-async.md) | 插件事件与异步任务 | 2 | 授权、订阅、幂等投递、双主题与撤权 |
 | [plugin-delegation.md](./plugin-delegation.md) | 插件跨会话委托 | 2 | 显式期限、逐次确认、单项撤销和审计 |
 | [plugin-center.md](./plugin-center.md) | 插件中心 | 3 | QuickJS、CLI 与 MCP、双视图、跨实例隔离、撤权及重装 |
+| [plugin-development.md](./plugin-development.md) | 插件开发与报表配对 | 3 | 需求生成、故障定位、成员隔离、Web 和通道能力 |
+| [plugin-business.md](./plugin-business.md) | 插件独立业务入口 | 4 | 动态 SVG、模拟私聊、空目录试跑、家庭积分、独立资源、深链接、双身份与撤权 |
 | [plugin-center-v2.md](./plugin-center-v2.md) | 插件中心联合验收 | 3 | 写动作跨请求续页、结构化流水、双视图、身份幂等、事件接管与迁移回滚 |
 | [plugin-family.md](./plugin-family.md) | 家庭账本联合验收 | 3 | 本人记录、双视图审批、补偿和撤权 |
 | [plugin-lifecycle.md](./plugin-lifecycle.md) | 插件生命周期 | 3 | 离线分发、双主题升级回滚、凭据轮换与恢复 |
 | [plugin-identity.md](./plugin-identity.md) | 插件身份与 Skills | 3 | 跨通道个人记录、技能筛选、绑定确认与撤权 |
+| [plugin-p0.md](./plugin-p0.md) | 应用授权与跨端确认 | 3 | 直链登录、撤销、集合范围、微信明确回复、飞书签名与重放 |
 | [plugin-policy.md](./plugin-policy.md) | 插件记录与字段授权 | 2 | 本人记录、跨通道备注、隐藏字段与明暗主题策略面板 |
 | [webui-scripts.md](./webui-scripts.md) | Web UI Scripts 页面 | 26 | 脚本创建（Req/Res/Dec/Parser）、顶部 + 创建菜单、... 更多操作菜单、真实 Import 文件选择器、编辑、保存、测试运行、日志查看、名称校验、树形目录、Parser/Decode 运行时上下文字段补全、亮暗主题下类型切换与声明重复加载诊断回归、桌面端编辑器快捷键回归、Undo 后保存清理黄点 |
 | [webui-values.md](./webui-values.md) | Web UI Values 页面 | 21 | Value 列表、创建/编辑/删除、编辑器、规则引用、导入导出、桌面端编辑器快捷键回归、Undo 后保存清理黄点、创建响应与 push 交错去重排序 |

@@ -42,4 +42,4 @@ plugin audit
 
 ## 管理凭据
 
-`plugin init` 一次性输出 token 和 recovery。分别安全保管，切勿发送给 Agent。使用有效管理 token 执行 `plugin credential rotate`，旧库也可借此首次获得恢复码。遗失 token 时在本机执行 `plugin credential recover`，按提示输入恢复码。两种操作均仅显示一次新 token 和新恢复码，旧值同时失效。更新当前终端凭据并重新登录 Web。若两者都遗失，没有免验证找回入口。测试完成后清理本次临时目录，正式签名私钥需独立安全备份。
+`plugin init` 一次性输出 token 和 recovery。分别安全保管，切勿发送给 Agent。使用有效管理 token 执行 `plugin credential rotate`。遗失 token 时在本机执行 `plugin credential recover`，按提示输入恢复码。两种操作均仅显示一次新 token 和新恢复码，旧值同时失效。更新当前终端凭据并重新登录 Web。若两者都遗失，没有免验证找回入口。测试完成后清理本次临时目录，正式签名私钥需独立安全备份。

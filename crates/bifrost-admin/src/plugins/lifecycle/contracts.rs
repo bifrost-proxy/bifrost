@@ -39,13 +39,10 @@ pub(in crate::plugins) fn validate(m: &Manifest) -> Result<()> {
 }
 
 // Validate the final graph, including reverse dependencies, before commit.
-pub(in crate::plugins) fn dependencies(db: &Connection, installing: Option<&str>) -> Result<()> {
-    let mut stmt = db.prepare(
-        "SELECT manifest FROM definitions WHERE (enabled=1 OR plugin=?) AND package IS NOT NULL",
-    )?;
+pub(in crate::plugins) fn dependencies(db: &Store, installing: Option<&str>) -> Result<()> {
     let mut active = BTreeMap::new();
-    for text in stmt.query_map([installing], |r| r.get::<_, String>(0))? {
-        let m: Manifest = serde_json::from_str(&text?)?;
+    for text in db.catalog()?.active_manifests(installing)? {
+        let m: Manifest = serde_json::from_str(&text)?;
         active.insert(m.id.clone(), m);
     }
     let mut ready = HashSet::new();
@@ -111,7 +108,7 @@ fn transform(m: &Manifest, mut version: u32, mut state: Value) -> Result<String>
     encode(&state)
 }
 
-pub(super) fn migrate(db: &Connection, old: &Manifest, new: &Manifest) -> Result<()> {
+pub(super) fn migrate(db: &Store, old: &Manifest, new: &Manifest) -> Result<()> {
     for (name, previous) in &old.collections {
         let current = new
             .collections
@@ -119,12 +116,7 @@ pub(super) fn migrate(db: &Connection, old: &Manifest, new: &Manifest) -> Result
             .filter(|c| c.compatible(previous))
             .ok_or(Error::Invalid("existing collection schema cannot change"))?;
         if current.changes_owner(previous) {
-            let populated: bool = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM record_rows JOIN instances USING(instance)
-                 WHERE plugin=? AND collection=?)",
-                params![old.id, name],
-                |row| row.get(0),
-            )?;
+            let populated: bool = db.catalog()?.populated(&old.id, name)?;
             ensure(!populated, "cannot reinterpret ownership of existing rows")?;
         }
     }
@@ -139,27 +131,16 @@ pub(super) fn migrate(db: &Connection, old: &Manifest, new: &Manifest) -> Result
         "cannot downgrade data schema",
     )?;
     transform(new, old.data.version, old.data.initial.clone())?;
-    let mut stmt =
-        db.prepare("SELECT instance,state FROM instances WHERE plugin=? ORDER BY instance")?;
-    let mut rows = stmt.query([&new.id])?;
-    while let Some(r) = rows.next()? {
-        let state: Value = serde_json::from_str(&r.get::<_, String>(1)?)?;
+    for (instance, stored) in db.catalog()?.instance_states(&new.id)? {
+        let state: Value = serde_json::from_str(&stored)?;
         check(&old.data.fields, &state)?;
         let text = transform(new, old.data.version, state)?;
-        db.execute(
-            "UPDATE instances SET state=?,revision=revision+1 WHERE instance=?",
-            params![text, r.get::<_, String>(0)?],
-        )?;
+        db.catalog()?.migrate_state(&text, &instance)?;
     }
     Ok(())
 }
 
-pub(super) fn grants(
-    db: &Connection,
-    old: &Manifest,
-    new: &Manifest,
-    confirm: bool,
-) -> Result<bool> {
+pub(super) fn grants(db: &Store, old: &Manifest, new: &Manifest, confirm: bool) -> Result<bool> {
     let prev = json!(old);
     let next = json!(new);
     let expanded = old.collections.iter().any(|(name, previous)| {
@@ -193,20 +174,16 @@ pub(super) fn grants(
         revoke(db, &new.id)?;
     } else {
         // Narrowed packages keep only combinations that are still declared.
-        let mut stmt = db.prepare(
-            "SELECT mount,permissions FROM mounts JOIN instances USING(instance) WHERE plugin=?",
-        )?;
-        let mut rows = stmt.query([&new.id])?;
         let mut invalid = Vec::new();
-        while let Some(r) = rows.next()? {
-            let grant: Vec<String> = serde_json::from_str(&r.get::<_, String>(1)?)?;
+        for (mount, permissions) in db.catalog()?.plugin_mounts(&new.id)? {
+            let grant: Vec<String> = serde_json::from_str(&permissions)?;
             if !new.can_mount(&grant) {
-                invalid.push(r.get::<_, String>(0)?);
+                invalid.push(mount);
             }
         }
         revoked = !invalid.is_empty();
         for mount in invalid {
-            db.execute("DELETE FROM mounts WHERE mount=?", [mount])?;
+            db.catalog()?.unmount(&mount)?;
         }
     }
     Ok(revoked)

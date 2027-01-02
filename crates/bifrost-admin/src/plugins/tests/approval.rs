@@ -125,13 +125,15 @@ fn child_preview_is_non_mutating_and_only_parent_can_compensate_once() {
     let db = open(dir).unwrap();
     for table in ["record_rows", "receipts"] {
         assert_eq!(
-            db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r
-                .get::<_, i64>(0))
+            db.fixture()
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r
+                    .get::<_, i64>(0))
                 .unwrap(),
             2
         );
     }
     let doc: String = db
+        .fixture()
         .query_row("SELECT doc FROM approval_requests", [], |r| r.get(0))
         .unwrap();
     assert!(!doc.contains(&a) && !doc.contains(p));
@@ -173,6 +175,7 @@ fn same_subject_on_two_providers_cannot_approve_even_after_manager_drop() {
     assert_eq!(lab.ok(list())[0]["status"], "stale");
     let doc: String = open(dir)
         .unwrap()
+        .fixture()
         .query_row(
             "SELECT doc FROM approval_requests ORDER BY rowid LIMIT 1",
             [],
@@ -200,6 +203,7 @@ fn cancelled_rejected_expired_and_changed_requests_never_post() {
             "expire" => {
                 open(lab.dir.path())
                     .unwrap()
+                    .fixture()
                     .execute(
                         "UPDATE approval_requests SET doc=json_set(doc,'$.expires',0) WHERE id=?",
                         [t["id"].as_str().unwrap()],
@@ -259,12 +263,14 @@ fn queued_effect_and_ledger_roll_back_together_and_cannot_be_undone() {
     let t = act(draft("one")).unwrap();
     lab.ok(select("approve", &t));
     let db = open(dir).unwrap();
-    db.execute_batch("CREATE TRIGGER fail_receipt BEFORE INSERT ON receipts BEGIN SELECT RAISE(ABORT,'fixture'); END;").unwrap();
+    db.fixture().execute_batch("CREATE TRIGGER fail_receipt BEFORE INSERT ON receipts BEGIN SELECT RAISE(ABORT,'fixture'); END;").unwrap();
     assert!(act(select("execute", &t)).is_err());
     assert_eq!(balance(&lab, &a), 100);
     assert_eq!(lab.ok(list())[0]["status"], "approved");
-    assert_eq!(db.query_row("SELECT (SELECT count(*) FROM async_jobs)+(SELECT count(*) FROM audit WHERE outcome='executed')",[],|r|r.get::<_,i64>(0)).unwrap(),0);
-    db.execute_batch("DROP TRIGGER fail_receipt").unwrap();
+    assert_eq!(db.fixture().query_row("SELECT (SELECT count(*) FROM async_jobs)+(SELECT count(*) FROM audit WHERE outcome='executed')",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+    db.fixture()
+        .execute_batch("DROP TRIGGER fail_receipt")
+        .unwrap();
     let out = act(select("execute", &t)).unwrap();
     assert_eq!(out["jobs"].as_array().unwrap().len(), 1);
     assert_eq!(act(select("execute", &t)).unwrap(), out);
@@ -318,6 +324,7 @@ fn racing_execution_and_compensation_write_once() {
     assert_eq!(
         open(dir)
             .unwrap()
+            .fixture()
             .query_row("SELECT count(*) FROM record_rows", [], |r| r
                 .get::<_, i64>(0))
             .unwrap(),

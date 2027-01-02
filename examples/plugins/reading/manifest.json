@@ -1,0 +1,80 @@
+{
+  "id": "reading",
+  "title": "阅读记录 · Reading log",
+  "version": "1.0.0",
+  "host": ">=0.0.243, <1",
+  "permissions": ["browse", "log"],
+  "mounts": [["browse", "log"], ["browse"]],
+  "app": {
+    "host_permissions": ["browse", "log"],
+    "invitee_mounts": [["browse"]]
+  },
+  "channel": {
+    "prefix": "阅读记录",
+    "multi_instance_hint": "请注明阅读实例，例如「阅读记录 books 报表」。",
+    "views": [
+      {
+        "keywords": ["报表"],
+        "view": "report"
+      }
+    ]
+  },
+  "data": { "version": 1, "fields": {}, "initial": {} },
+  "collections": {
+    "sessions": {
+      "fields": { "owner": "string", "book": "string", "minutes": "integer" },
+      "indexes": ["owner"],
+      "policy": {
+        "owner": "owner",
+        "rules": [
+          {
+            "permission": "browse",
+            "scope": "own",
+            "read": ["book", "minutes"]
+          },
+          { "permission": "log", "scope": "own", "write": ["book", "minutes"] }
+        ]
+      }
+    }
+  },
+  "actions": [
+    {
+      "id": "summary",
+      "mode": "read",
+      "permission": "browse",
+      "description": "My reading time and latest 20 sessions",
+      "input": {},
+      "example": {},
+      "output": { "tree": "object" }
+    },
+    {
+      "id": "record",
+      "mode": "write",
+      "permission": "log",
+      "description": "Record 1–1440 minutes for myself",
+      "input": { "book": "string", "minutes": "integer" },
+      "example": { "book": "North Star", "minutes": 15 },
+      "output": { "saved": "boolean" }
+    }
+  ],
+  "views": [
+    {
+      "id": "journal",
+      "title": "阅读手记",
+      "kind": "react",
+      "query": "summary",
+      "actions": ["record"],
+      "pairedTree": "report"
+    },
+    {
+      "id": "report",
+      "title": "阅读报表",
+      "kind": "tree",
+      "query": "summary",
+      "actions": ["record"],
+      "components": [
+        { "type": "form", "action": "record", "label": "记录阅读" }
+      ]
+    }
+  ]
+}

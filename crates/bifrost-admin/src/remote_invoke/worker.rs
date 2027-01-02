@@ -150,6 +150,30 @@ fn normalize_registration_session_token(token: Option<String>) -> Option<String>
         .filter(|value| !value.is_empty())
 }
 
+// A read-only grant is not authorization to proxy arbitrary HTTP requests
+// or export captured bodies/headers. No ambient loopback privilege here.
+fn query_scope_allows(command: &RemoteCommand, grant: GrantScope, files: FileAccessScope) -> bool {
+    use bifrost_command::operation::{query_operation, Operation};
+    if command.kind != CommandKind::QueryReadonly {
+        return true;
+    }
+    if let Some(query) = &command.query {
+        // Preserve explicit host execution + file read grants for data access.
+        // A basic pairing alone never grants content export.
+        return match query_operation(query) {
+            Operation::TrafficList | Operation::TrafficGet | Operation::Search => true,
+            Operation::TrafficContent => {
+                matches!(
+                    grant,
+                    GrantScope::RemoteShellExec | GrantScope::RemoteShellInteractive
+                ) && matches!(files, FileAccessScope::Read | FileAccessScope::ReadWrite)
+            }
+            _ => false,
+        };
+    }
+    command.command == "status"
+}
+
 fn log_call_open_execution(call_id: &str, grant_id: &str, command: &RemoteCommand) {
     worker_opened(
         call_id,
@@ -3457,6 +3481,19 @@ impl RemoteInvokeWorker {
             }
         }
 
+        if !query_scope_allows(&command, grant_scope, file_access) {
+            worker_policy_denied(&call_id, &grant_id, command_kind);
+            self.send_encrypted_call_exit(
+                &grant_crypto,
+                &call_id,
+                &caller_call_nonce,
+                -2,
+                Some("operation requires separate local authorization".into()),
+                0,
+            )
+            .await;
+            return;
+        }
         if let Some(reason) = resolve_shell_command_policy_for_grant(
             &mut command,
             &self.local_grants,
@@ -7069,6 +7106,38 @@ mod tests {
         assert_eq!(grant.interactive_allowed, Some(false));
         assert_eq!(grant.stdin_allowed, Some(true));
         assert_eq!(grant.shell_policy_set_version_snapshot, Some(3));
+    }
+
+    #[test]
+    fn query_permission_checks_actual_content_and_grant() {
+        use bifrost_command::CanonicalQueryCommand::*;
+        let mut cmd: RemoteCommand =
+            serde_json::from_value(serde_json::json!({"command":"status"})).unwrap();
+        let query = |cmd: &RemoteCommand| {
+            query_scope_allows(cmd, GrantScope::RemoteQuery, FileAccessScope::ReadWrite)
+        };
+        let elevated = |cmd: &RemoteCommand| {
+            query_scope_allows(cmd, GrantScope::RemoteShellExec, FileAccessScope::ReadWrite)
+        };
+        assert!(query(&cmd));
+        cmd.command = "admin.http".into();
+        assert!(!query(&cmd));
+        assert!(!elevated(&cmd));
+        cmd.query = Some(TrafficList(Default::default()));
+        assert!(query(&cmd));
+        cmd.query = Some(TrafficGet(bifrost_command::TrafficGetArgs {
+            request_headers: true,
+            ..Default::default()
+        }));
+        assert!(!query(&cmd));
+        assert!(elevated(&cmd));
+        assert!(!query_scope_allows(
+            &cmd,
+            GrantScope::RemoteShellExec,
+            FileAccessScope::None
+        ));
+        cmd.query = Some(TrafficClear(Default::default()));
+        assert!(!elevated(&cmd));
     }
 
     #[test]

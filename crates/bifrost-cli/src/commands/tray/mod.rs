@@ -50,6 +50,7 @@ pub fn run_if_tray_process() {
         return;
     }
 
+    crate::operation::guard_helper(bifrost_command::operation::Operation::Config);
     // Remaining args after the `__tray` token are the tray's own flags.
     let tray_args = cli::TrayArgs::parse_from_args(args);
 

@@ -19,10 +19,10 @@
   "data": {
     "version": 1,
     "fields": {
-      "swatches": "array"
+      "description": "string"
     },
     "initial": {
-      "swatches": []
+      "description": ""
     }
   },
   "actions": [
@@ -206,6 +206,7 @@
   ],
   "collections": {
     "ledger": {
+      "shared": true,
       "fields": {
         "kind": "string",
         "name": "string",

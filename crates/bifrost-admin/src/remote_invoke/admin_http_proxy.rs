@@ -87,6 +87,21 @@ pub fn validate_admin_http_path(raw: &str) -> Result<String> {
         ));
     }
     let path_only = trimmed.split('?').next().unwrap_or(trimmed);
+    let decoded =
+        urlencoding::decode(path_only).map_err(|_| BifrostError::Config("invalid path".into()))?;
+    if decoded.contains('%')
+        || decoded.split('/').any(|s| s == ".")
+        || [
+            "/_bifrost/api/plugins",
+            "/_bifrost/api/security",
+            "/_bifrost/api/auth",
+            "/_bifrost/api/im-gateway",
+        ]
+        .iter()
+        .any(|prefix| decoded.starts_with(prefix))
+    {
+        return Err(BifrostError::Config("local authorization required".into()));
+    }
     let has_traversal = path_only.contains('\\')
         || path_only.split('/').any(|seg| {
             if seg == ".." {
@@ -136,10 +151,20 @@ pub async fn execute_admin_http_proxy(
     let url = format!("http://{admin_host}:{admin_port}{path}");
     let mut builder = http
         .request(method, &url)
+        .header("x-bifrost-remote-forward", "1")
         .timeout(Duration::from_millis(timeout_ms));
 
     for (name, value) in &req.headers {
         let lower = name.trim().to_ascii_lowercase();
+        if lower.starts_with("x-bifrost-")
+            || lower.starts_with("x-forwarded-")
+            || matches!(
+                lower.as_str(),
+                "authorization" | "cookie" | "forwarded" | "proxy-authorization"
+            )
+        {
+            return Err(BifrostError::Config("credential forwarding denied".into()));
+        }
         if lower.is_empty() || SKIPPED_REQUEST_HEADERS.contains(&lower.as_str()) {
             continue;
         }
@@ -333,6 +358,16 @@ mod tests {
 
     #[test]
     fn validates_method_and_path_strictly() {
+        for path in [
+            "plugins/app",
+            "auth/session",
+            "security/csrf",
+            "im-gateway/manager/security",
+            "%69m-gateway/manager/security",
+            "x/./foo",
+        ] {
+            assert!(validate_admin_http_path(&format!("/_bifrost/api/{path}")).is_err());
+        }
         assert_eq!(
             validate_admin_http_method("get").unwrap(),
             reqwest::Method::GET

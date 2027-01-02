@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use bifrost_core::{BifrostError, Result};
-use clap::{error::ErrorKind, Parser};
+use clap::error::ErrorKind;
+#[cfg(test)]
+use clap::Parser;
 use serde::{Deserialize, Serialize};
 use url::Url;
 use uuid::Uuid;
@@ -322,10 +324,11 @@ fn credential_for(target: &ClientTarget, explicit_target: bool) -> Result<String
 }
 
 fn target_command(args: Vec<OsString>) -> Result<()> {
-    let cli = match ClientTargetCli::try_parse_from(
+    let cli = match crate::operation::parse::<ClientTargetCli>(
         std::iter::once(OsString::from("bifrost client target")).chain(args),
+        &["client", "target"],
     ) {
-        Ok(cli) => cli,
+        Ok((cli, _)) => cli,
         Err(error)
             if matches!(
                 error.kind(),
@@ -643,10 +646,11 @@ pub fn handle_client(invocation: ClientInvocation) -> Result<()> {
     }
 
     let business_args = std::iter::once(first).chain(args).collect::<Vec<_>>();
-    let parsed = match Cli::try_parse_from(
+    let parsed = match crate::operation::parse::<Cli>(
         std::iter::once(OsString::from("bifrost")).chain(business_args.iter().cloned()),
+        &[],
     ) {
-        Ok(cli) => cli,
+        Ok((cli, _)) => cli,
         Err(error)
             if matches!(
                 error.kind(),

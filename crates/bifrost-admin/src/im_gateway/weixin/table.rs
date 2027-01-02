@@ -2,8 +2,11 @@
 //! queue only needs Markdown and stable IDs, never media keys or PNG bytes.
 mod layout;
 mod raster;
+mod report;
 use super::*;
 use crate::im_gateway::delivery::{Budget, Window};
+pub(in crate::im_gateway) use report::render_report;
+pub(in crate::im_gateway) use report::tree::render_tree;
 use std::collections::VecDeque;
 use std::ops::Range;
 use unicode_width::UnicodeWidthStr;

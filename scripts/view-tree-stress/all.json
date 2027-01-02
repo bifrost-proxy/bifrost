@@ -1,0 +1,382 @@
+{
+  "version": 1,
+  "view": {
+    "type": "Tree",
+    "title": "青岚公园 · 夏日观察",
+    "children": [
+      {
+        "type": "Group",
+        "layout": "card",
+        "children": [
+          {
+            "type": "Text",
+            "style": "body",
+            "text": "本周末客流平稳，午后北岸较为凉爽。"
+          },
+          {
+            "type": "Metrics",
+            "items": [
+              {
+                "label": "周六客流",
+                "value": "780 人"
+              },
+              {
+                "label": "周日客流",
+                "value": "720 人"
+              },
+              {
+                "label": "两日合计",
+                "value": "1500 人"
+              }
+            ]
+          },
+          {
+            "type": "Group",
+            "layout": "stack",
+            "children": [
+              {
+                "type": "Group",
+                "layout": "section",
+                "children": [
+                  {
+                    "type": "Group",
+                    "layout": "list",
+                    "children": [
+                      {
+                        "type": "Group",
+                        "layout": "steps",
+                        "children": [
+                          {
+                            "type": "Group",
+                            "layout": "stack",
+                            "children": [
+                              {
+                                "type": "Group",
+                                "layout": "section",
+                                "children": [
+                                  {
+                                    "type": "Plot",
+                                    "kind": "line",
+                                    "title": "01  周六入园人数",
+                                    "series": [
+                                      {
+                                        "name": "人",
+                                        "values": [120, 180, 300, 180]
+                                      }
+                                    ],
+                                    "labels": ["上午", "中午", "下午", "傍晚"]
+                                  },
+                                  {
+                                    "type": "Plot",
+                                    "kind": "area",
+                                    "title": "02  周日入园人数",
+                                    "series": [
+                                      {
+                                        "name": "人",
+                                        "values": [100, 160, 280, 180]
+                                      }
+                                    ],
+                                    "labels": ["上午", "中午", "下午", "傍晚"]
+                                  },
+                                  {
+                                    "type": "Plot",
+                                    "kind": "bar",
+                                    "title": "03  两日客流差 · 周日减周六",
+                                    "series": [
+                                      {
+                                        "name": "人",
+                                        "values": [-20, -20, -20, 0]
+                                      }
+                                    ],
+                                    "labels": ["上午", "中午", "下午", "傍晚"]
+                                  },
+                                  {
+                                    "type": "Plot",
+                                    "kind": "horizontalBar",
+                                    "title": "04  周日入园分布",
+                                    "series": [
+                                      {
+                                        "name": "人",
+                                        "values": [320, 220, 180]
+                                      }
+                                    ],
+                                    "labels": ["南门", "西门", "北门"]
+                                  }
+                                ]
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "type": "Text",
+        "style": "heading",
+        "text": "出行与活动"
+      },
+      {
+        "type": "Group",
+        "layout": "tabs",
+        "children": [
+          {
+            "type": "Group",
+            "layout": "section",
+            "children": [
+              {
+                "type": "Plot",
+                "kind": "pie",
+                "title": "05  来园方式",
+                "series": [
+                  {
+                    "name": "人",
+                    "values": [480, 240]
+                  }
+                ],
+                "labels": ["步行", "公交"],
+                "variant": "donut"
+              }
+            ],
+            "title": ""
+          },
+          {
+            "type": "Group",
+            "layout": "section",
+            "children": [
+              {
+                "type": "Text",
+                "style": "body",
+                "text": "南门有公交站，西门有停车架。"
+              }
+            ],
+            "title": "公交站点"
+          }
+        ]
+      },
+      {
+        "type": "Group",
+        "layout": "accordion",
+        "children": [
+          {
+            "type": "Group",
+            "layout": "section",
+            "children": [
+              {
+                "type": "Plot",
+                "kind": "radial",
+                "title": "06  最喜欢的活动",
+                "series": [
+                  {
+                    "name": "人",
+                    "values": [480, 240]
+                  }
+                ],
+                "labels": ["散步", "观鸟"]
+              }
+            ],
+            "title": ""
+          },
+          {
+            "type": "Group",
+            "layout": "section",
+            "children": [
+              {
+                "type": "Text",
+                "style": "body",
+                "text": "观鸟活动每周日早上举行。"
+              }
+            ],
+            "title": "活动安排"
+          }
+        ]
+      },
+      {
+        "type": "Group",
+        "layout": "carousel",
+        "children": [
+          {
+            "type": "Group",
+            "layout": "section",
+            "children": [
+              {
+                "type": "Plot",
+                "kind": "radar",
+                "title": "07  体验评分 · 满分十分",
+                "series": [
+                  {
+                    "name": "分",
+                    "values": [8, 7, 9, 8]
+                  }
+                ],
+                "labels": ["绿化", "安静", "交通", "设施"]
+              }
+            ],
+            "title": ""
+          },
+          {
+            "type": "Group",
+            "layout": "section",
+            "children": [
+              {
+                "type": "Text",
+                "style": "body",
+                "text": "每名观察员独立给分。"
+              }
+            ],
+            "title": "评分说明"
+          }
+        ]
+      },
+      {
+        "type": "Plot",
+        "kind": "scatter",
+        "title": "08  不同时段温度与客流",
+        "x_label": "气温",
+        "y_label": "人数",
+        "series": [
+          {
+            "name": "周日",
+            "points": [
+              [24, 100],
+              [28, 160],
+              [31, 280],
+              [25, 180]
+            ]
+          }
+        ]
+      },
+      {
+        "type": "Group",
+        "layout": "gallery",
+        "children": [
+          {
+            "type": "Picture",
+            "asset": "dawn",
+            "alt": "东岸 · 清晨步道"
+          }
+        ]
+      },
+      {
+        "type": "Plot",
+        "kind": "singleStackedBar",
+        "title": "09  步道长度 · 公里",
+        "series": [
+          {
+            "name": "公里",
+            "values": [3, 2, 1]
+          }
+        ],
+        "labels": ["东岸", "西岸", "南岸"]
+      },
+      {
+        "type": "Rule"
+      },
+      {
+        "type": "Table",
+        "columns": ["站点", "饮水台", "长椅"],
+        "rows": [
+          ["南门", "2", "5"],
+          ["西门", "1", "4"],
+          ["北门", "1", "3"],
+          ["东岸", "3", "8"]
+        ]
+      },
+      {
+        "type": "Group",
+        "layout": "dialog",
+        "children": [
+          {
+            "type": "Group",
+            "layout": "row",
+            "children": [
+              {
+                "type": "Text",
+                "style": "muted",
+                "text": "周日记录"
+              }
+            ]
+          },
+          {
+            "type": "Text",
+            "style": "title",
+            "text": "下一站 · 东岸"
+          },
+          {
+            "type": "Text",
+            "style": "markdown",
+            "text": "**早上出发**，从南门沿水边走。"
+          },
+          {
+            "type": "Text",
+            "style": "tag",
+            "text": "亲子友好"
+          },
+          {
+            "type": "Text",
+            "style": "strong",
+            "text": "东岸步道"
+          },
+          {
+            "type": "Text",
+            "style": "strike",
+            "text": "原定 08:30"
+          },
+          {
+            "type": "Text",
+            "style": "metric",
+            "text": "改为 08:00"
+          },
+          {
+            "type": "Text",
+            "style": "code",
+            "text": "EAST / 06"
+          },
+          {
+            "type": "Text",
+            "style": "info",
+            "text": "饮水台在入口右侧。"
+          },
+          {
+            "type": "Text",
+            "style": "success",
+            "text": "观鸟台开放。"
+          },
+          {
+            "type": "Text",
+            "style": "warning",
+            "text": "午后可能有阵雨。"
+          },
+          {
+            "type": "Text",
+            "style": "error",
+            "text": "旧桥暂停通行。"
+          }
+        ]
+      },
+      {
+        "type": "Group",
+        "layout": "form",
+        "children": [
+          {
+            "type": "Question",
+            "kind": "radio",
+            "label": "你想从哪一站出发？",
+            "options": ["南门", "西门", "北门"],
+            "current": ["南门"]
+          },
+          {
+            "type": "Question",
+            "kind": "input",
+            "label": "还有什么想看的？"
+          }
+        ]
+      }
+    ]
+  }
+}

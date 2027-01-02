@@ -7,7 +7,12 @@ import styles from "./index.module.css";
 
 type Schema = Record<
   string,
-  { fields: Record<string, string>; indexes: string[]; policy?: Policy }
+  {
+    fields: Record<string, string>;
+    indexes: string[];
+    policy?: Policy;
+    shared?: true;
+  }
 >;
 
 export default function Collections({
@@ -70,7 +75,7 @@ export default function Collections({
       ) : (
         Object.entries(schemas).map(([name, def]) => (
           <Card key={name} title={name} size="small">
-            <RecordsPolicy policy={def.policy} zh={zh} />
+            <RecordsPolicy shared={def.shared} policy={def.policy} zh={zh} />
             {Object.entries(def.fields).map(([field, kind]) => (
               <div key={field} className={styles.line}>
                 <Typography.Text code>{field}</Typography.Text>

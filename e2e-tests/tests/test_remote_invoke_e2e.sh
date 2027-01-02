@@ -29,7 +29,7 @@ start_local_relay() {
     local relay_exec
     relay_exec="$(sync_server_exec "$SYNC_SERVER_DIR")"
     (cd "$SYNC_SERVER_DIR" && \
-        eval "$relay_exec" -p "$RELAY_PORT" -d "$relay_data_dir" --enable-remote-invoke \
+        eval "$relay_exec" -H 127.0.0.1 -p "$RELAY_PORT" -d "$relay_data_dir" --enable-remote-invoke \
     ) > "$RELAY_LOG" 2>&1 &
     RELAY_PID=$!
 
@@ -299,7 +299,7 @@ if [[ -z "$ADMIN_PORT" ]]; then
 fi
 ADMIN_PATH_PREFIX="${ADMIN_PATH_PREFIX:-/_bifrost}"
 export ADMIN_PATH_PREFIX
-ADMIN_HOST="${ADMIN_HOST:-0.0.0.0}"
+ADMIN_HOST="${ADMIN_HOST:-127.0.0.1}"
 export ADMIN_HOST
 export ADMIN_PORT
 export ADMIN_BASE_URL="${ADMIN_BASE_URL:-http://127.0.0.1:${ADMIN_PORT}${ADMIN_PATH_PREFIX}}"
@@ -414,6 +414,7 @@ remote_base_url = "$RELAY_URL"
 EOF
 
 log "Start bifrost client (admin+proxy) on port $ADMIN_PORT with relay=$RELAY_URL..."
+enable_traffic_content_fixture "$BIFROST_DATA_DIR"
 admin_start_bifrost
 
 CLIENT_ADMIN_URL="http://127.0.0.1:${ADMIN_PORT}${ADMIN_PATH_PREFIX}"

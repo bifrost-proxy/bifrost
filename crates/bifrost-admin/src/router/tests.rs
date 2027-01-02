@@ -1296,3 +1296,75 @@ async fn mailbox_admin_router_needs_authority_even_on_loopback() {
     );
     server.abort();
 }
+
+#[test]
+fn manager_console_checks_local_transport_origin_and_csrf_independently() {
+    let request = || {
+        Request::builder()
+            .method("POST")
+            .header("host", "127.0.0.1:8000")
+            .header("origin", "http://127.0.0.1:8000")
+            .header("content-type", "application/json")
+            .header(CSRF_HEADER_NAME, "synthetic")
+            .body(())
+            .unwrap()
+    };
+    let mut r = request();
+    assert!(console_access(&r, loopback_peer(), "synthetic"));
+    assert!(!console_access(&r, remote_peer(), "synthetic"));
+    assert!(!console_access(&r, None, "synthetic"));
+    assert!(!console_access(&r, loopback_peer(), "different"));
+    r.extensions_mut().insert(AdminHttps);
+    assert!(!console_access(&r, loopback_peer(), "synthetic"));
+    for (key, value) in [
+        ("host", "outside.invalid"),
+        ("origin", "null"),
+        ("origin", "http://localhost:9090"),
+        ("sec-fetch-site", "cross-site"),
+        ("content-type", "text/plain"),
+        ("x-forwarded-for", "127.0.0.1"),
+        ("x-bifrost-plugin", "secret"),
+        ("x-bifrost-mailbox-capability", "secret"),
+    ] {
+        let mut r = request();
+        r.headers_mut().insert(key, value.parse().unwrap());
+        assert!(!console_access(&r, loopback_peer(), "synthetic"), "{key}");
+    }
+}
+
+#[test]
+fn scoped_credentials_never_reach_other_admin_routes() {
+    let routes = [
+        ("agent", "x-bifrost-plugin", "/api/plugins"),
+        ("member", "x-bifrost-plugin", "/api/plugins"),
+        (
+            "mailbox",
+            "x-bifrost-mailbox-capability",
+            "/api/im-gateway/manager/mailbox/send",
+        ),
+    ];
+    for (kind, header, allowed) in routes {
+        let req = Request::builder()
+            .header("x-bifrost-delegated", kind)
+            .header(header, "synthetic")
+            .body(())
+            .unwrap();
+        assert!(valid_transport(&req, allowed));
+        for path in [
+            "/api/traffic",
+            "/api/plugins/app",
+            "/api/security/csrf",
+            "/api/im-gateway/manager/security",
+            "/api/im-gateway/manager/tasks/spawn",
+        ] {
+            assert!(!valid_transport(&req, path));
+        }
+    }
+    for tag in ["Owner", "unknown", "agent"] {
+        let req = Request::builder()
+            .header("x-bifrost-delegated", tag)
+            .body(())
+            .unwrap();
+        assert!(!valid_transport(&req, "/api/plugins"));
+    }
+}

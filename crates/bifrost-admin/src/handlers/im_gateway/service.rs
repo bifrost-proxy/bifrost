@@ -533,11 +533,13 @@ fn append_feishu_dry_run(path: &Path, row: &serde_json::Value) -> Result<(), Str
 // ---------------------------------------------------------------------------
 
 struct ProviderEventPipeline {
+    binding: security::Binding,
     sink: crate::im_gateway::provider::EventSink,
     task: tokio::task::JoinHandle<()>,
 }
 
 pub struct ImGatewayService {
+    pub(super) security: Arc<security::Console>,
     pub(super) data_dir: PathBuf,
     pub(super) proxy_port: Option<u16>,
     pub provider_store: Arc<ImProviderStore>,
@@ -632,6 +634,7 @@ impl ImGatewayService {
             }
         }
         Self {
+            security: Arc::default(),
             data_dir: data_dir.to_path_buf(),
             proxy_port,
             provider_store: Arc::new(ImProviderStore::new(data_dir)),
@@ -694,11 +697,13 @@ impl ImGatewayService {
         &self,
         provider: &ImProviderConfig,
     ) -> crate::im_gateway::provider::EventSink {
+        let binding = security::Binding::new(&self.data_dir, provider);
         let mut sinks = self.event_sinks.write();
-        if let Some(pipeline) = sinks
-            .get(&provider.id)
-            .filter(|pipeline| !pipeline.sink.is_closed() && !pipeline.task.is_finished())
-        {
+        if let Some(pipeline) = sinks.get(&provider.id).filter(|pipeline| {
+            pipeline.binding == binding
+                && !pipeline.sink.is_closed()
+                && !pipeline.task.is_finished()
+        }) {
             return pipeline.sink.clone();
         }
         if let Some(stale) = sinks.remove(&provider.id) {
@@ -736,7 +741,13 @@ impl ImGatewayService {
             service: None,
         };
         let owner_approval = Arc::clone(&self.owner_approval_coordinator);
+        let protected =
+            security::restricted(&provider).then(|| security::Inbox::new(self, binding.clone()));
         let task = tokio::spawn(async move {
+            if let Some(inbox) = protected {
+                inbox.run(rx, client, provider.id).await;
+                return;
+            }
             run_event_loop_with_options(
                 rx,
                 client,
@@ -768,6 +779,7 @@ impl ImGatewayService {
         sinks.insert(
             provider_id,
             ProviderEventPipeline {
+                binding,
                 sink: sink.clone(),
                 task,
             },
@@ -783,7 +795,7 @@ impl ImGatewayService {
         let Some(pipeline) = pipeline else {
             return;
         };
-        let ProviderEventPipeline { sink, task } = pipeline;
+        let ProviderEventPipeline { sink, task, .. } = pipeline;
         drop(sink);
         task.abort();
         let _ = task.await;

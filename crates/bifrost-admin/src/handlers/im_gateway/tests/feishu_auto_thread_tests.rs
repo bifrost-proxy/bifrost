@@ -1120,6 +1120,9 @@ async fn manager_failure_reply_creates_auto_thread_and_worker_spawn_hydrates_thr
     service.external_cli_config_store.save(cli).unwrap();
 
     let mut provider = test_provider();
+    // Use the detached simulation transport. Live injection and dispatch
+    // are separately asserted forbidden in security::tests::console_http_and_live_task_gate_reject_stale_or_indirect_calls.
+    provider.event_connection_enabled = false;
     provider.id = "feishu-mgr-fail-thr".to_string();
     provider.base_url = Some(base_url);
     provider.app_id = Some("cli_mgr_fail".to_string());

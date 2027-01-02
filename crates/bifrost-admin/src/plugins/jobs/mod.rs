@@ -21,34 +21,6 @@ pub(super) struct Management<T> {
     pub command: T,
 }
 
-pub(super) fn schema(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "
-      CREATE TABLE IF NOT EXISTS async_grants(
-        instance TEXT, capability TEXT, epoch TEXT, grant_id TEXT, target_epoch TEXT,
-        PRIMARY KEY(instance, capability));
-      CREATE TABLE IF NOT EXISTS async_subscriptions(
-        instance TEXT, topic TEXT, action TEXT, epoch TEXT, subscription TEXT,
-        PRIMARY KEY(instance,topic));
-      CREATE TABLE IF NOT EXISTS async_previews(
-        nonce TEXT PRIMARY KEY, instance TEXT, subject TEXT, expires INTEGER,
-        UNIQUE(instance,subject));
-      CREATE TABLE IF NOT EXISTS async_jobs(
-        id TEXT PRIMARY KEY, instance TEXT NOT NULL, capability TEXT, ticket TEXT NOT NULL,
-        created INTEGER, status TEXT, due INTEGER, ready INTEGER, attempts INTEGER DEFAULT 0,
-        lease TEXT, result TEXT, error TEXT);
-      CREATE INDEX IF NOT EXISTS async_jobs_due ON async_jobs(status,ready);
-      CREATE INDEX IF NOT EXISTS async_jobs_history ON async_jobs(instance,created);
-      CREATE INDEX IF NOT EXISTS async_jobs_active ON async_jobs(instance,status);
-      CREATE TABLE IF NOT EXISTS async_files(
-        instance TEXT, path TEXT, content TEXT, PRIMARY KEY(instance,path));
-      CREATE TABLE IF NOT EXISTS async_inbox(
-        id TEXT PRIMARY KEY, instance TEXT, message TEXT, created INTEGER);
-    ",
-    )?;
-    delegation::schema(db)
-}
-
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 enum Kind {
@@ -102,7 +74,7 @@ pub(super) fn validate(m: &Manifest) -> Result<()> {
     Ok(())
 }
 
-fn definition(db: &Connection, instance: &str) -> Result<(Manifest, String)> {
+fn definition(db: &Store, instance: &str) -> Result<(Manifest, String)> {
     let (plugin, _, _) = access::instance(db, instance)?;
     Ok((
         package(db, &plugin)?.manifest,
@@ -117,14 +89,14 @@ struct Route {
     subscription: String,
 }
 
-fn subscription(
-    db: &Connection,
-    instance: &str,
-    epoch: &str,
-    topic: &str,
-) -> Result<Option<Route>> {
-    Ok(db.query_row("SELECT action,subscription FROM async_subscriptions WHERE instance=? AND epoch=? AND topic=?",
-        params![instance,epoch,topic],|r|Ok(Route{topic:topic.into(),action:r.get(0)?,subscription:r.get(1)?})).optional()?)
+fn subscription(db: &Store, instance: &str, epoch: &str, topic: &str) -> Result<Option<Route>> {
+    db.jobs()?.subscription(instance, epoch, topic).map(|row| {
+        row.map(|(action, subscription)| Route {
+            topic: topic.into(),
+            action,
+            subscription,
+        })
+    })
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -155,7 +127,7 @@ pub(super) enum Auth<'a> {
 }
 
 impl Auth<'_> {
-    pub(super) fn check(self, db: &Connection) -> Result<Actor> {
+    pub(super) fn check(self, db: &Store) -> Result<Actor> {
         match self {
             Self::Token(t) => authenticate(db, t),
             Self::Job(j) => {
@@ -178,7 +150,7 @@ impl Auth<'_> {
         }
     }
 
-    pub(super) fn complete(self, db: &Connection, output: &Value) -> Result<()> {
+    pub(super) fn complete(self, db: &Store, output: &Value) -> Result<()> {
         if let Self::Job(j) = self {
             j.finish(db, output)?;
         }
@@ -186,34 +158,23 @@ impl Auth<'_> {
     }
 }
 
-fn grant(
-    db: &Connection,
-    instance: &str,
-    epoch: &str,
-    cap: &Capability,
-) -> Result<(String, String)> {
-    db.query_row("SELECT grant_id,target_epoch FROM async_grants WHERE instance=? AND capability=? AND epoch=?",
-        params![instance,cap.id,epoch], |r|Ok((r.get(0)?,r.get(1)?))).optional()?.ok_or(Error::Denied)
+fn grant(db: &Store, instance: &str, epoch: &str, cap: &Capability) -> Result<(String, String)> {
+    db.jobs()?
+        .capability_grant(instance, &cap.id, epoch)?
+        .ok_or(Error::Denied)
 }
 
 impl Job {
-    fn live(&self, db: &Connection) -> Result<bool> {
-        Ok(db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM async_jobs WHERE id=? AND status='running' AND lease=? AND ready>?)",
-            params![self.id, self.lease, now()],
-            |r| r.get(0),
-        )?)
+    fn live(&self, db: &Store) -> Result<bool> {
+        db.jobs()?.lease_valid(&self.id, &self.lease, now())
     }
 
-    fn authorize(&self, db: &Connection) -> Result<Actor> {
+    fn authorize(&self, db: &Store) -> Result<Actor> {
         let t = &self.ticket;
         let actor = if t.digest.is_empty() {
             Delegation::load(db, self)?.resolve(db, self)?
         } else {
-            if db
-                .prepare_cached("SELECT 1 FROM async_delegations WHERE job=?")?
-                .exists([&self.id])?
-            {
+            if db.jobs()?.has_delegation(&self.id)? {
                 return Err(Error::Denied);
             }
             access::authenticate_hash(db, &t.digest)?
@@ -249,14 +210,11 @@ impl Job {
         Ok(actor)
     }
 
-    fn finish(&self, db: &Connection, output: &Value) -> Result<()> {
+    fn finish(&self, db: &Store, output: &Value) -> Result<()> {
         let actor = Auth::Job(self).check(db)?;
         let result = encode(output)?;
         ensure(result.len() <= 16 * 1024, "job result too large")?;
-        db.execute(
-            "UPDATE async_jobs SET status='succeeded',result=?,error=NULL,lease=NULL WHERE id=?",
-            params![result, self.id],
-        )?;
+        db.jobs()?.complete_job(&result, &self.id)?;
         audit(db, &actor, "job.succeeded", &self.id, "ok")?;
         // Publish the result in the same transaction as the effect. Never deliver
         // a historical result to a later subscriber or a replacement subscription.
@@ -289,7 +247,7 @@ struct Proposal {
 }
 
 fn insert(
-    db: &Connection,
+    db: &Store,
     instance: &str,
     actor: &Actor,
     t: &Ticket,
@@ -301,16 +259,21 @@ fn insert(
     // A completion event wraps a plugin result in another JSON object.
     // Reject over-nested data here, before it can block the head of the queue.
     serde_json::from_str::<Ticket>(&ticket)?;
-    db.execute(
-        "INSERT INTO async_jobs(id,instance,capability,ticket,created,status,due,ready) VALUES(?,?,?,?,?,?,?,?)",
-        params![job,instance,t.cap.id,ticket,now(),status,due,due],
-    )?;
+    db.jobs()?.enqueue(database::Enqueue {
+        job: &job,
+        instance,
+        capability: &t.cap.id,
+        ticket: &ticket,
+        created: now(),
+        status,
+        due,
+    })?;
     audit(db, actor, "job.enqueue", &job, status)?;
     Ok(job)
 }
 
 pub(super) fn enqueue(
-    db: &Connection,
+    db: &Store,
     auth: Auth<'_>,
     instance: &str,
     epoch: &str,
@@ -409,10 +372,7 @@ pub(super) fn enqueue(
         }
         ids.push(job);
     }
-    let within_limits:bool=db.query_row(
-        "SELECT (SELECT count(*) FROM async_jobs WHERE instance=? AND created>?)<=60
-         AND (SELECT count(*) FROM async_jobs WHERE instance=? AND status IN ('queued','pending','running'))<=128",
-        params![instance,now()-60,instance],|r|r.get(0))?;
+    let within_limits: bool = db.jobs()?.check_quota(instance, now() - 60)?;
     ensure(within_limits, "job rate limit exceeded")?;
     Ok(ids)
 }
@@ -429,7 +389,7 @@ fn now() -> i64 {
     TEST_TIME.get().unwrap_or_else(super::now)
 }
 #[cfg(test)]
-pub(super) fn tick_at(db: &mut Connection, time: i64) -> Result<bool> {
+pub(super) fn tick_at(db: &mut Store, time: i64) -> Result<bool> {
     let old = TEST_TIME.replace(Some(time));
     let result = tick(db);
     TEST_TIME.set(old);
@@ -469,10 +429,6 @@ mod tests {
             insert(&db, "source", &actor, &ticket, "queued", now()),
             Err(Error::Json(_))
         ));
-        assert!(!db
-            .prepare("SELECT id FROM async_jobs")
-            .unwrap()
-            .exists([])
-            .unwrap());
+        assert!(db.queue_is_empty());
     }
 }

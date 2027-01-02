@@ -78,7 +78,7 @@ pub(super) async fn drain_queued(
         let Some(provider) = service
             .provider_store
             .get(provider_id)
-            .filter(|p| p.enabled)
+            .filter(|p| p.enabled && !super::super::security::restricted(p))
         else {
             break;
         };

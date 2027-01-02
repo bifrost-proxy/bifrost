@@ -125,7 +125,7 @@ pub(super) fn validate(p: &Package) -> Result<()> {
     Ok(())
 }
 
-fn search(db: &Connection, actor: &Actor, req: &Search) -> Result<Value> {
+fn search(db: &Store, actor: &Actor, req: &Search) -> Result<Value> {
     const PAGE: usize = 24;
     let query = req.query.as_deref().unwrap_or("");
     ensure(
@@ -140,13 +140,9 @@ fn search(db: &Connection, actor: &Actor, req: &Search) -> Result<Value> {
     let query = query.to_lowercase();
     let mut found = Vec::new();
     let mut skip = req.offset;
-    let mut stmt=db.prepare("SELECT i.instance,d.plugin FROM instances i JOIN definitions d USING(plugin)
-        WHERE enabled=1 AND package IS NOT NULL AND (?1 IS NULL OR i.instance=?1) ORDER BY d.plugin,i.instance")?;
-    let mut entries = stmt.query([&req.instance])?;
     let mut visible = false;
     let mut cached = None;
-    while let Some(row) = entries.next()? {
-        let instance: String = row.get(0)?;
+    for (instance, plugin) in db.catalog()?.skill_sources((req.instance).as_deref())? {
         let permissions = if actor.role == "owner" {
             Vec::new()
         } else {
@@ -157,14 +153,14 @@ fn search(db: &Connection, actor: &Actor, req: &Search) -> Result<Value> {
             }
         };
         visible = true;
-        let plugin: String = row.get(1)?;
+
         // Do not materialize scripts, views or instance state. Keep only one
         // authorized plugin's docs at a time, even when it has many instances.
         if cached
             .as_ref()
             .is_none_or(|(key, _, _): &(String, Manifest, BTreeMap<String, String>)| key != &plugin)
         {
-            let (manifest,files):(String,String)=db.query_row("SELECT manifest,coalesce(json_extract(package,'$.skills'),'{}') FROM definitions WHERE plugin=?",[&plugin],|r|Ok((r.get(0)?,r.get(1)?)))?;
+            let (manifest, files): (String, String) = db.catalog()?.skill_bundle(&plugin)?;
             let m: Manifest = serde_json::from_str(&manifest)?;
             m.compatible()?;
             cached = Some((plugin, m, serde_json::from_str(&files)?));
@@ -211,8 +207,8 @@ fn search(db: &Connection, actor: &Actor, req: &Search) -> Result<Value> {
     Ok(json!({"untrusted":true,"skills":found,"next":null}))
 }
 
-pub(super) fn dispatch(db: &mut Connection, token: &str, req: &Search) -> Result<(Value, bool)> {
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+pub(super) fn dispatch(db: &mut Store, token: &str, req: &Search) -> Result<(Value, bool)> {
+    let tx = db.write()?;
     let actor = authenticate(&tx, token)?;
     let result = search(&tx, &actor, req);
     let scope = req.instance.as_deref().filter(|s| id(s)).unwrap_or("*");

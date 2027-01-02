@@ -13,7 +13,10 @@ pub fn serve_static_file(path: &str, headers: &HeaderMap) -> Response<BoxBody> {
         return gzip_required_response();
     }
 
-    let file_path = if path.is_empty() || path == "/" {
+    let business = path.starts_with("/apps/") || path == "/apps";
+    let file_path = if business {
+        "apps.html"
+    } else if path.is_empty() || path == "/" {
         "index.html"
     } else {
         path.trim_start_matches('/')
@@ -29,10 +32,21 @@ pub fn serve_static_file(path: &str, headers: &HeaderMap) -> Response<BoxBody> {
                 .header("Content-Type", mime)
                 .header("Content-Encoding", "gzip")
                 .header("Vary", "Accept-Encoding")
-                .header("Cache-Control", "public, max-age=3600")
+                .header(
+                    "Cache-Control",
+                    if business {
+                        "no-store"
+                    } else {
+                        "public, max-age=3600"
+                    },
+                )
                 .body(full_body(content.data.to_vec()))
                 .unwrap()
         }
+        None if business || path.starts_with("/app-assets/") => Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .body(full_body("Business app unavailable"))
+            .unwrap(),
         None => match <Asset as Embed>::get("index.html") {
             Some(content) => Response::builder()
                 .status(StatusCode::OK)
@@ -143,6 +157,26 @@ mod tests {
         assert_eq!(response.headers().get("Vary").unwrap(), "Accept-Encoding");
         assert_eq!(response.headers().get("Content-Type").unwrap(), "text/html");
         assert!(!response_body(response).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn business_deep_links_never_fall_back_to_the_admin_entry() {
+        let admin = response_body(serve_static_file("/plugins", &gzip_headers())).await;
+        for path in ["/apps", "/apps/family", "/apps/family/home/report"] {
+            let response = serve_static_file(path, &gzip_headers());
+            if let Some(file) = <Asset as Embed>::get("apps.html") {
+                assert_eq!(response.headers()["Cache-Control"], "no-store");
+                assert_eq!(response_body(response).await, file.data.as_ref());
+                assert_ne!(admin, file.data.as_ref());
+            } else {
+                // Backend-only builds can intentionally omit the web assets.
+                assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            }
+        }
+        assert_eq!(
+            serve_static_file("/app-assets/missing.js", &gzip_headers()).status(),
+            StatusCode::NOT_FOUND
+        );
     }
 
     #[tokio::test]

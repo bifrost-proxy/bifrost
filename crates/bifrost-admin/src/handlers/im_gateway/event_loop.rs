@@ -974,6 +974,34 @@ pub(super) use message_context::resolve_p2p_quoted_message_and_tasks;
 pub(super) use message_context::{expand_inbound, prepare_p2p_dispatch};
 use message_context::{hydrate_feishu_thread_history, hydrate_quote};
 
+// A detached operator simulation may switch its own mode, but must
+// never become a live ingress. Reconnect after changing a live mode.
+fn same_pipeline(initial: &ImProviderConfig, current: &ImProviderConfig) -> bool {
+    initial.id == current.id
+        && initial.provider_type == current.provider_type
+        && initial.event_connection_enabled == current.event_connection_enabled
+        && (!initial.event_connection_enabled
+            || initial.is_manager_mode() == current.is_manager_mode())
+}
+
+#[test]
+fn detached_mode_switch_never_adopts_a_live_connection() {
+    let mut p = super::tests::test_provider();
+    let mut q = p.clone();
+    q.agent_config = Some(crate::im_gateway::types::ImProviderAgentConfig {
+        mode: Some(crate::im_gateway::types::ImProviderAgentMode::Direct),
+        ..Default::default()
+    });
+    assert!(!same_pipeline(&p, &q));
+    p.event_connection_enabled = false;
+    assert!(!same_pipeline(&p, &q));
+    assert!(!same_pipeline(&q, &p));
+    q.event_connection_enabled = false;
+    assert!(same_pipeline(&p, &q));
+    q.id.push('2');
+    assert!(!same_pipeline(&p, &q));
+}
+
 impl EventDedup {
     pub(super) fn new() -> Self {
         Self {
@@ -1212,7 +1240,10 @@ pub(super) async fn run_event_loop_with_options(
                 .get(&batch.key.provider_id)
                 .unwrap_or_else(|| provider.clone());
             let agent_config = agent_config_store.load();
-            if !latest_provider.enabled || !agent_config.enabled {
+            if !same_pipeline(&provider, &latest_provider)
+                || !latest_provider.enabled
+                || !agent_config.enabled
+            {
                 continue;
             }
             let external_cli_config = external_cli_config_store.load();
@@ -1371,11 +1402,12 @@ pub(super) async fn run_event_loop_with_options(
             }
         };
         let mut pending_completion = event_store.pending_completion(&event);
+        let initial_provider = &provider;
         let provider = provider_store
             .get(&event.provider_id)
             .unwrap_or_else(|| provider.clone());
 
-        if !provider.enabled {
+        if !same_pipeline(initial_provider, &provider) || !provider.enabled {
             info!(
                 provider_id = %event.provider_id,
                 event_id = %event.event_id,
@@ -2467,6 +2499,32 @@ pub(super) async fn run_event_loop_with_options(
         } else {
             ImEventRouter::match_routes(&event, &routes)
         };
+        if !is_group_event
+            && !is_doc_comment_event
+            && provider.is_manager_mode()
+            && inbound_dispatch.priority_worker_task_id.is_none()
+            && matched_worker_anchor.is_none()
+            && matches
+                .first()
+                .is_none_or(|m| matches!(m.route.action, ImRouteAction::AgentChat { .. }))
+            && agent_config_store.load().enabled
+        {
+            if let Some(context) = options.manager_context.as_ref() {
+                if plugin_reply::handle_private(
+                    &context.data_dir,
+                    &client,
+                    &provider,
+                    &event,
+                    &inbound_dispatch.session_key,
+                    &message_log_store,
+                )
+                .await
+                {
+                    pending_completion.complete();
+                    continue;
+                }
+            }
+        }
         if matches.is_empty() {
             // No route matched — try default agent chat if agent is enabled
             let agent_config = agent_config_store.load();

@@ -3,6 +3,7 @@ pub mod commands;
 pub mod config;
 mod entrypoint;
 pub mod help;
+mod operation;
 pub mod parsing;
 pub mod process;
 pub mod runtime_health;

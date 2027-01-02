@@ -23,6 +23,7 @@ import {
   message,
   theme,
 } from "antd";
+import ManagerSecurity from "./ManagerSecurity";
 import ManagerList from "./ManagerList";
 import styles from "./Manager.module.css";
 import {
@@ -422,6 +423,7 @@ export default function AgentManagerPanel() {
             <FolderOpenOutlined /> {t("imGateway.manager.workspacesTitle")}
           </Title>
           <div className={styles.actions}>
+            <ManagerSecurity workspaces={workspaces} preferred={providerFilter} />
             <Button
               size="small"
               icon={<LinkOutlined />}

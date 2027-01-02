@@ -490,6 +490,9 @@ fn build_accepted_card_callback_response(
     value: &SlashChoiceValue,
     is_select_static: bool,
 ) -> serde_json::Value {
+    if value.command.starts_with("/plugin_decide ") {
+        return build_card_toast_response("info", "已收到，等待权限校验");
+    }
     let (toast_type, toast_content) =
         toast_for_accepted_command(&value.command, value.label.as_deref());
     let mut response = build_card_toast_response(toast_type, &toast_content);
@@ -778,6 +781,26 @@ pub(crate) fn normalize_feishu_card_action_detailed(
     Ok(Some((normalized, response)))
 }
 
+pub(crate) fn plugin_decision(event: &ImEvent, secret: Option<&str>, now: u64) -> Option<String> {
+    let msg = event.message.as_ref()?;
+    let raw: SlashChoiceValue = serde_json::from_value(msg.raw_content.clone()?).ok()?;
+    validate_slash_choice_value(
+        &raw,
+        &event.provider_id,
+        event.source.user_id.as_deref()?,
+        event.source.chat_id.as_deref()?,
+        now,
+        secret,
+    )
+    .ok()?;
+    if msg.raw_type.as_deref() != Some("interactive_callback") || raw.command != msg.text {
+        return None;
+    }
+    raw.command
+        .strip_prefix("/plugin_decide ")
+        .map(str::to_owned)
+}
+
 fn validate_slash_choice_value(
     value: &SlashChoiceValue,
     provider_id: &str,
@@ -821,6 +844,17 @@ fn validate_slash_choice_value(
     }
     if value.expires_at_ms <= now_ms {
         return Err(CardActionReject::Expired);
+    }
+    // Never permit this verb through the public choice card builder.
+    if let Some(key) = value.command.strip_prefix("/plugin_decide ") {
+        if signing_secret.is_some_and(|s| !s.trim().is_empty())
+            && value.chat_type == "p2p"
+            && !value.chat_id.is_empty()
+            && crate::plugins::access::channel::code(key)
+        {
+            return Ok(());
+        }
+        return Err(CardActionReject::UnsupportedCommand);
     }
     if !is_allowed_choice_command(&value.command) {
         return Err(CardActionReject::UnsupportedCommand);

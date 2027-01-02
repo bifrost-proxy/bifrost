@@ -582,7 +582,7 @@ async fn mcp_hardening_image_budget_valid_json_truncation_repl_pdf_fallback_and_
     run_mcp_async_io_loop(
         tokio::io::BufReader::new(server_r),
         &mut server_out,
-        &exec,
+        Some(&exec),
         None,
         "full",
     )

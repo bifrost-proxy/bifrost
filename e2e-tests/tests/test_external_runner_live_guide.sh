@@ -200,7 +200,14 @@ if "$BIFROST_BIN" start --help | grep -q -- '--no-tray'; then
   START_ARGS+=(--no-tray)
 fi
 
-if ! BIFROST_EXTERNAL_CLI_WORKER=1 BIFROST_DATA_DIR="$TEST_DIR" "$BIFROST_BIN" start \
+# A delegated runner cannot start a service. The trusted fixture host
+# owns the daemon, and runner tests below still exercise real IPC.
+if BIFROST_EXTERNAL_CLI_WORKER=1 "$BIFROST_BIN" start "${START_ARGS[@]}" >"$TEST_DIR/denied.log" 2>&1 ||
+   ! grep -q 'system.restart: operation not authorized' "$TEST_DIR/denied.log"; then
+  echo "[external-runner-live-guide] expected worker start to be denied" >&2
+  exit 1
+fi
+if ! BIFROST_DATA_DIR="$TEST_DIR" "$BIFROST_BIN" start \
   "${START_ARGS[@]}" \
   >"$BIFROST_LOG" 2>&1; then
   echo "[external-runner-live-guide] detached daemon failed to start" >&2

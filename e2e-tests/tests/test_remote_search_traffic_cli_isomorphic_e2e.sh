@@ -134,7 +134,7 @@ start_relay() {
     relay_exec="$(sync_server_exec "$SYNC_SERVER_DIR")"
     (
         cd "$SYNC_SERVER_DIR"
-        eval "$relay_exec" -p "$RELAY_PORT" -d "$RELAY_DATA_DIR" --enable-remote-invoke
+        eval "$relay_exec" -H 127.0.0.1 -p "$RELAY_PORT" -d "$RELAY_DATA_DIR" --enable-remote-invoke
     ) >"$RELAY_LOG_FILE" 2>&1 &
     RELAY_PID=$!
 
@@ -159,7 +159,8 @@ start_relay() {
 
 start_target_bifrost() {
     header "Start target bifrost"
-    BIFROST_DATA_DIR="$TARGET_DATA_DIR" "$BIFROST_BIN" -p "$PROXY_PORT" start -y --access-mode allow_all --skip-cert-check --unsafe-ssl --no-system-proxy \
+    enable_traffic_content_fixture "$TARGET_DATA_DIR"
+    BIFROST_DATA_DIR="$TARGET_DATA_DIR" "$BIFROST_BIN" -H 127.0.0.1 -p "$PROXY_PORT" start -y --access-mode allow_all --skip-cert-check --unsafe-ssl --no-system-proxy \
         >"$TARGET_LOG_FILE" 2>&1 &
     TARGET_PID=$!
 

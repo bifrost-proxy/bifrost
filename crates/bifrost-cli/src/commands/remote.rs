@@ -1824,6 +1824,13 @@ async fn async_handle_remote_command(opts: RemoteOptions) -> bifrost_core::Resul
         Some(build_remote_command_checked(&opts.action)?)
     };
 
+    if let Some(query) = command.as_ref().and_then(|built| built.query.as_ref()) {
+        crate::operation::check(
+            crate::operation::caller(),
+            bifrost_command::operation::query_operation(query),
+        )
+        .map_err(BifrostError::Config)?;
+    }
     let grant = if !grant_session_needs_refresh(&conn) {
         local_grant_from_saved_session(&conn)
     } else {
