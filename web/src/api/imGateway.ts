@@ -11,6 +11,10 @@ export type ConnectionState =
   | "failed";
 
 export type ImProviderAgentMode = "manager" | "direct";
+export type ImProviderSecurityMode =
+  | "owner_manager"
+  | "workspace_scoped"
+  | "strict_application";
 export type ImProviderManagerSessionScope = "unified" | "per_conversation";
 export type NonOwnerDmPolicy = "deny" | "allow" | "create_group";
 export type GroupThreadAutoFollowPolicy = "mention_only" | "auto_selective";
@@ -40,6 +44,8 @@ export interface ImProviderConfig {
   event_types: string[];
   agent_config?: {
     mode?: ImProviderAgentMode;
+    security_mode?: ImProviderSecurityMode;
+    workspace_allowed_paths?: string[];
     manager_session_scope?: ImProviderManagerSessionScope;
     manager_workspace?: string;
     manager_max_concurrency?: number;
@@ -751,6 +757,35 @@ export function effectiveProviderMode(
   provider: Pick<ImProviderConfig, "agent_config"> | null | undefined,
 ): ImProviderAgentMode {
   return provider?.agent_config?.mode === "direct" ? "direct" : "manager";
+}
+
+export function effectiveSecurityMode(
+  provider: Pick<ImProviderConfig, "agent_config"> | null | undefined,
+): ImProviderSecurityMode {
+  const mode = provider?.agent_config?.security_mode;
+  if (mode === "strict_application" || mode === "workspace_scoped") {
+    return mode;
+  }
+  return "owner_manager";
+}
+
+export function effectiveWorkspaceAllowedPaths(
+  provider: Pick<ImProviderConfig, "agent_config"> | null | undefined,
+): string[] {
+  const raw = provider?.agent_config?.workspace_allowed_paths;
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim().replace(/[\\/]+$/, (m, offset, str) =>
+      offset === 0 && str.length === m.length ? m : "",
+    );
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    result.push(trimmed);
+  }
+  return result;
 }
 
 export function effectiveManagerSessionScope(

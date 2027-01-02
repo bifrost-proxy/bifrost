@@ -61,6 +61,7 @@ pub fn handle_im_command(host: &str, port: u16, args: &[String]) -> Result<()> {
         "schedule" => handle_im_schedule(host, port, &args[1..]),
         "owner-grants" => handle_im_owner_grants(host, port, &args[1..]),
         "owner-approval-hook" => handle_im_owner_approval_hook(),
+        "security" => super::agent_security::handle_im_security_command(host, port, &args[1..]),
         "history" => handle_im_history(host, port, &args[1..]),
         "messages" => handle_im_messages(host, port, &args[1..]),
         "help" | "--help" | "-h" => {
@@ -111,6 +112,7 @@ fn handle_im_provider(host: &str, port: u16, args: &[String]) -> Result<()> {
             let name = args.get(1).ok_or_else(|| {
                 bifrost_core::BifrostError::Config("provider name required".to_string())
             })?;
+            let raw_json = args[2..].iter().any(|a| a == "--json");
             let mut add_args = parse_provider_add_args(name, &args[2..])?;
             if add_args.should_use_feishu_setup() {
                 return handle_feishu_provider_setup(host, port, &add_args);
@@ -126,34 +128,76 @@ fn handle_im_provider(host: &str, port: u16, args: &[String]) -> Result<()> {
             let body = add_args.into_create_body();
             let url = api_url(host, port, "/providers");
             let resp = http_post(&url, &body)?;
-            println!(
-                "{} Provider '{}' created.",
-                "✓".bright_green(),
-                resp["id"].as_str().unwrap_or(name)
-            );
+            if raw_json {
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            } else {
+                println!(
+                    "{} Provider '{}' created.",
+                    "✓".bright_green(),
+                    resp["id"].as_str().unwrap_or(name)
+                );
+            }
             Ok(())
         }
         Some("update") => {
             let name = args.get(1).ok_or_else(|| {
                 bifrost_core::BifrostError::Config("provider name required".to_string())
             })?;
+            let raw_json = args[2..].iter().any(|a| a == "--json");
             let body = parse_provider_update_args(&args[2..])?;
             let url = provider_url(host, port, name, "");
             let resp = http_patch(&url, &body)?;
-            println!(
-                "{} Provider '{}' updated.",
-                "✓".bright_green(),
-                resp["id"].as_str().unwrap_or(name)
-            );
+            if raw_json {
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            } else {
+                println!(
+                    "{} Provider '{}' updated.",
+                    "✓".bright_green(),
+                    resp["id"].as_str().unwrap_or(name)
+                );
+            }
+            Ok(())
+        }
+        Some("enable") => {
+            let name = args.get(1).ok_or_else(|| {
+                bifrost_core::BifrostError::Config("provider name required".to_string())
+            })?;
+            let raw_json = args[2..].iter().any(|a| a == "--json");
+            let url = provider_url(host, port, name, "");
+            let resp = http_patch(&url, &json!({ "enabled": true }))?;
+            if raw_json {
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            } else {
+                println!("{} Provider '{}' enabled.", "✓".bright_green(), name);
+            }
+            Ok(())
+        }
+        Some("disable") => {
+            let name = args.get(1).ok_or_else(|| {
+                bifrost_core::BifrostError::Config("provider name required".to_string())
+            })?;
+            let raw_json = args[2..].iter().any(|a| a == "--json");
+            let url = provider_url(host, port, name, "");
+            let resp = http_patch(&url, &json!({ "enabled": false }))?;
+            if raw_json {
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            } else {
+                println!("{} Provider '{}' disabled.", "✓".bright_green(), name);
+            }
             Ok(())
         }
         Some("delete") => {
             let name = args.get(1).ok_or_else(|| {
                 bifrost_core::BifrostError::Config("provider name required".to_string())
             })?;
+            let raw_json = args[2..].iter().any(|a| a == "--json");
             let url = provider_url(host, port, name, "");
-            http_delete(&url)?;
-            println!("{} Provider '{}' deleted.", "✓".bright_green(), name);
+            let resp = http_delete(&url)?;
+            if raw_json {
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            } else {
+                println!("{} Provider '{}' deleted.", "✓".bright_green(), name);
+            }
             Ok(())
         }
         Some("status") => {
@@ -162,7 +206,11 @@ fn handle_im_provider(host: &str, port: u16, args: &[String]) -> Result<()> {
             })?;
             let url = provider_url(host, port, name, "/status");
             let resp = http_get(&url)?;
-            print_provider_status(name, &resp);
+            if args[2..].iter().any(|a| a == "--json") {
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            } else {
+                print_provider_status(name, &resp);
+            }
             Ok(())
         }
         Some("capabilities") => {
@@ -187,7 +235,7 @@ fn handle_im_provider(host: &str, port: u16, args: &[String]) -> Result<()> {
         Some("scopes") => handle_im_provider_scopes(host, port, &args[1..]),
         _ => {
             eprintln!(
-                "Usage: bifrost im provider <list|get|add|update|delete|status|capabilities|scopes>"
+                "Usage: bifrost im provider <list|get|add|update|enable|disable|delete|status|capabilities|scopes>"
             );
             Ok(())
         }
@@ -208,12 +256,15 @@ struct ProviderAddArgs {
     event_connection_enabled: Option<bool>,
     runner: Option<String>,
     mode: Option<String>,
+    security_mode: Option<String>,
+    workspace_allowed_paths: Vec<String>,
     manager_session_scope: Option<String>,
     manager_workspace: Option<String>,
     manager_max_concurrency: Option<usize>,
     chat_max_concurrency: Option<usize>,
     show_worker_progress_card: Option<bool>,
     group_reply_in_thread: Option<bool>,
+    work_dir: Option<String>,
     brand: Option<String>,
 }
 
@@ -278,6 +329,15 @@ impl ProviderAddArgs {
         if let Some(value) = self.mode {
             agent_cfg.insert("mode".to_string(), json!(value));
         }
+        if let Some(value) = self.security_mode {
+            agent_cfg.insert("security_mode".to_string(), json!(value));
+        }
+        if !self.workspace_allowed_paths.is_empty() {
+            agent_cfg.insert(
+                "workspace_allowed_paths".to_string(),
+                json!(self.workspace_allowed_paths),
+            );
+        }
         if let Some(value) = self.manager_session_scope {
             agent_cfg.insert("manager_session_scope".to_string(), json!(value));
         }
@@ -298,6 +358,9 @@ impl ProviderAddArgs {
         }
         if let Some(value) = self.group_reply_in_thread {
             agent_cfg.insert("group_reply_in_thread".to_string(), json!(value));
+        }
+        if let Some(value) = self.work_dir {
+            agent_cfg.insert("work_dir".to_string(), json!(value));
         }
         if !agent_cfg.is_empty() {
             body["agent_config"] = Value::Object(agent_cfg);
@@ -328,12 +391,15 @@ fn parse_provider_add_args(name: &str, args: &[String]) -> Result<ProviderAddArg
         event_connection_enabled: None,
         runner: None,
         mode: None,
+        security_mode: None,
+        workspace_allowed_paths: Vec::new(),
         manager_session_scope: None,
         manager_workspace: None,
         manager_max_concurrency: None,
         chat_max_concurrency: None,
         show_worker_progress_card: None,
         group_reply_in_thread: None,
+        work_dir: None,
         brand: None,
     };
 
@@ -371,20 +437,40 @@ fn parse_provider_add_args(name: &str, args: &[String]) -> Result<ProviderAddArg
                     parsed.enabled = Some(v.parse::<bool>().unwrap_or(true));
                 }
             }
+            "--enable" => {
+                if parsed.enabled == Some(false) {
+                    return Err(bifrost_core::BifrostError::Config(
+                        "--enable and --disable cannot be used together".to_string(),
+                    ));
+                }
+                parsed.enabled = Some(true);
+            }
+            "--disable" => {
+                if parsed.enabled == Some(true) {
+                    return Err(bifrost_core::BifrostError::Config(
+                        "--enable and --disable cannot be used together".to_string(),
+                    ));
+                }
+                parsed.enabled = Some(false);
+            }
             "--owner-open-id" => {
                 i += 1;
                 parsed.owner_open_id = args.get(i).cloned();
             }
-            "--owner-auth-enabled" => {
+            "--owner-auth-enabled" | "--owner-auth" => {
+                let flag_name = args[i].as_str();
                 i += 1;
-                if let Some(v) = args.get(i) {
-                    let flag = v.parse::<bool>().map_err(|_| {
-                        bifrost_core::BifrostError::Config(format!(
-                            "invalid --owner-auth-enabled '{v}': expected true or false"
-                        ))
-                    })?;
-                    parsed.owner_auth_enabled = Some(flag);
-                }
+                let Some(v) = args.get(i) else {
+                    return Err(bifrost_core::BifrostError::Config(format!(
+                        "{flag_name} requires a value: true or false"
+                    )));
+                };
+                let flag = v.parse::<bool>().map_err(|_| {
+                    bifrost_core::BifrostError::Config(format!(
+                        "invalid {flag_name} '{v}': expected true or false"
+                    ))
+                })?;
+                parsed.owner_auth_enabled = Some(flag);
             }
             "--non-owner-dm-policy" => {
                 i += 1;
@@ -417,6 +503,32 @@ fn parse_provider_add_args(name: &str, args: &[String]) -> Result<ProviderAddArg
                     }
                     parsed.mode = Some(normalized);
                 }
+            }
+            "--security-mode" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    return Err(bifrost_core::BifrostError::Config(
+                        "--security-mode requires a value: owner_manager, workspace_scoped, or strict_application"
+                            .to_string(),
+                    ));
+                };
+                parsed.security_mode = Some(parse_security_mode_arg(v)?);
+            }
+            "--workspace-allowed-path" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    return Err(bifrost_core::BifrostError::Config(
+                        "--workspace-allowed-path requires an absolute directory path".to_string(),
+                    ));
+                };
+                let clean = parse_workspace_allowed_path_arg(v)?;
+                if !parsed.workspace_allowed_paths.contains(&clean) {
+                    parsed.workspace_allowed_paths.push(clean);
+                }
+            }
+            "--work-dir" => {
+                i += 1;
+                parsed.work_dir = args.get(i).cloned();
             }
             "--manager-session-scope" => {
                 i += 1;
@@ -521,8 +633,20 @@ fn build_setup_provider_body(
     if let Some(policy) = args.non_owner_dm_policy.as_deref() {
         body["non_owner_dm_policy"] = json!(policy);
     }
+    if let Some(mode) = args.mode.as_deref() {
+        body["agent_config"]["mode"] = json!(mode);
+    }
+    if let Some(security_mode) = args.security_mode.as_deref() {
+        body["agent_config"]["security_mode"] = json!(security_mode);
+    }
+    if !args.workspace_allowed_paths.is_empty() {
+        body["agent_config"]["workspace_allowed_paths"] = json!(args.workspace_allowed_paths);
+    }
     if let Some(group_reply_in_thread) = args.group_reply_in_thread {
         body["agent_config"]["group_reply_in_thread"] = json!(group_reply_in_thread);
+    }
+    if let Some(work_dir) = args.work_dir.as_deref() {
+        body["agent_config"]["work_dir"] = json!(work_dir);
     }
 
     body
@@ -896,6 +1020,9 @@ fn required_string<'a>(value: &'a Value, field: &str) -> Result<&'a str> {
 fn parse_provider_update_args(args: &[String]) -> Result<Value> {
     let mut body = json!({});
     let mut agent_cfg = serde_json::Map::new();
+    let mut enabled_flag: Option<bool> = None;
+    let mut workspace_allowed_paths: Vec<String> = Vec::new();
+    let mut clear_workspace_allowed_paths = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -906,6 +1033,20 @@ fn parse_provider_update_args(args: &[String]) -> Result<Value> {
                     body["display_name"] = json!(v);
                 }
             }
+            "--app-id" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    body["app_id"] = json!(v);
+                }
+            }
+            "--secret" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    let resolved = resolve_secret(v)
+                        .map_err(|error| bifrost_core::BifrostError::Config(error.to_string()))?;
+                    body["app_secret"] = json!(resolved);
+                }
+            }
             "--enable-long-connection" => {
                 i += 1;
                 if let Some(v) = args.get(i) {
@@ -914,9 +1055,41 @@ fn parse_provider_update_args(args: &[String]) -> Result<Value> {
             }
             "--enabled" => {
                 i += 1;
-                if let Some(v) = args.get(i) {
-                    body["enabled"] = json!(v.parse::<bool>().unwrap_or(true));
+                let Some(v) = args.get(i) else {
+                    return Err(bifrost_core::BifrostError::Config(
+                        "--enabled requires a value: true or false".to_string(),
+                    ));
+                };
+                let flag = v.parse::<bool>().map_err(|_| {
+                    bifrost_core::BifrostError::Config(format!(
+                        "invalid --enabled '{v}': expected true or false"
+                    ))
+                })?;
+                if enabled_flag.is_some_and(|prev| prev != flag) {
+                    return Err(bifrost_core::BifrostError::Config(
+                        "conflicting enable/disable flags provided".to_string(),
+                    ));
                 }
+                enabled_flag = Some(flag);
+                body["enabled"] = json!(flag);
+            }
+            "--enable" => {
+                if enabled_flag == Some(false) {
+                    return Err(bifrost_core::BifrostError::Config(
+                        "--enable and --disable cannot be used together".to_string(),
+                    ));
+                }
+                enabled_flag = Some(true);
+                body["enabled"] = json!(true);
+            }
+            "--disable" => {
+                if enabled_flag == Some(true) {
+                    return Err(bifrost_core::BifrostError::Config(
+                        "--enable and --disable cannot be used together".to_string(),
+                    ));
+                }
+                enabled_flag = Some(false);
+                body["enabled"] = json!(false);
             }
             "--owner-open-id" => {
                 i += 1;
@@ -924,16 +1097,20 @@ fn parse_provider_update_args(args: &[String]) -> Result<Value> {
                     body["owner_open_id"] = json!(v);
                 }
             }
-            "--owner-auth-enabled" => {
+            "--owner-auth-enabled" | "--owner-auth" => {
+                let flag_name = args[i].as_str();
                 i += 1;
-                if let Some(v) = args.get(i) {
-                    let flag = v.parse::<bool>().map_err(|_| {
-                        bifrost_core::BifrostError::Config(format!(
-                            "invalid --owner-auth-enabled '{v}': expected true or false"
-                        ))
-                    })?;
-                    body["owner_auth_enabled"] = json!(flag);
-                }
+                let Some(v) = args.get(i) else {
+                    return Err(bifrost_core::BifrostError::Config(format!(
+                        "{flag_name} requires a value: true or false"
+                    )));
+                };
+                let flag = v.parse::<bool>().map_err(|_| {
+                    bifrost_core::BifrostError::Config(format!(
+                        "invalid {flag_name} '{v}': expected true or false"
+                    ))
+                })?;
+                body["owner_auth_enabled"] = json!(flag);
             }
             "--non-owner-dm-policy" => {
                 i += 1;
@@ -947,14 +1124,82 @@ fn parse_provider_update_args(args: &[String]) -> Result<Value> {
             }
             "--mode" => {
                 i += 1;
+                let Some(v) = args.get(i) else {
+                    return Err(bifrost_core::BifrostError::Config(
+                        "--mode requires a value: manager or direct".to_string(),
+                    ));
+                };
+                let normalized = v.trim().to_ascii_lowercase();
+                if !matches!(normalized.as_str(), "manager" | "direct") {
+                    return Err(bifrost_core::BifrostError::Config(format!(
+                        "invalid --mode '{v}': must be 'manager' or 'direct'"
+                    )));
+                }
+                agent_cfg.insert("mode".to_string(), json!(normalized));
+            }
+            "--security-mode" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    return Err(bifrost_core::BifrostError::Config(
+                        "--security-mode requires a value: owner_manager, workspace_scoped, or strict_application"
+                            .to_string(),
+                    ));
+                };
+                let trimmed = v.trim();
+                if trimmed.is_empty() {
+                    agent_cfg.insert("security_mode".to_string(), Value::Null);
+                } else {
+                    agent_cfg.insert(
+                        "security_mode".to_string(),
+                        json!(parse_security_mode_arg(trimmed)?),
+                    );
+                }
+            }
+            "--workspace-allowed-path" => {
+                if clear_workspace_allowed_paths {
+                    return Err(bifrost_core::BifrostError::Config(
+                        "--workspace-allowed-path and --clear-workspace-allowed-paths cannot be used together"
+                            .to_string(),
+                    ));
+                }
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    return Err(bifrost_core::BifrostError::Config(
+                        "--workspace-allowed-path requires an absolute directory path".to_string(),
+                    ));
+                };
+                let clean = parse_workspace_allowed_path_arg(v)?;
+                if !workspace_allowed_paths.contains(&clean) {
+                    workspace_allowed_paths.push(clean);
+                }
+            }
+            "--clear-workspace-allowed-paths" => {
+                if !workspace_allowed_paths.is_empty() {
+                    return Err(bifrost_core::BifrostError::Config(
+                        "--workspace-allowed-path and --clear-workspace-allowed-paths cannot be used together"
+                            .to_string(),
+                    ));
+                }
+                clear_workspace_allowed_paths = true;
+            }
+            "--runner" | "--agent-runner" | "--agent-runner-id" => {
+                i += 1;
                 if let Some(v) = args.get(i) {
-                    let normalized = v.trim().to_ascii_lowercase();
-                    if !matches!(normalized.as_str(), "manager" | "direct") {
-                        return Err(bifrost_core::BifrostError::Config(format!(
-                            "invalid --mode '{v}': must be 'manager' or 'direct'"
-                        )));
+                    if v.trim().is_empty() {
+                        agent_cfg.insert("runner".to_string(), Value::Null);
+                    } else {
+                        agent_cfg.insert("runner".to_string(), json!(v));
                     }
-                    agent_cfg.insert("mode".to_string(), json!(normalized));
+                }
+            }
+            "--work-dir" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    if v.trim().is_empty() {
+                        agent_cfg.insert("work_dir".to_string(), Value::Null);
+                    } else {
+                        agent_cfg.insert("work_dir".to_string(), json!(v));
+                    }
                 }
             }
             "--manager-session-scope" => {
@@ -1041,6 +1286,15 @@ fn parse_provider_update_args(args: &[String]) -> Result<Value> {
         i += 1;
     }
 
+    if clear_workspace_allowed_paths {
+        agent_cfg.insert("workspace_allowed_paths".to_string(), Value::Null);
+    } else if !workspace_allowed_paths.is_empty() {
+        agent_cfg.insert(
+            "workspace_allowed_paths".to_string(),
+            json!(workspace_allowed_paths),
+        );
+    }
+
     if !agent_cfg.is_empty() {
         body["agent_config"] = Value::Object(agent_cfg);
     }
@@ -1058,6 +1312,51 @@ fn parse_non_owner_dm_policy_arg(raw: &str) -> Result<String> {
     }
 }
 
+fn parse_security_mode_arg(raw: &str) -> Result<String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "owner_manager" | "owner-manager" => Ok("owner_manager".to_string()),
+        "workspace_scoped" | "workspace-scoped" => Ok("workspace_scoped".to_string()),
+        "strict_application" | "strict-application" => Ok("strict_application".to_string()),
+        _ => Err(bifrost_core::BifrostError::Config(format!(
+            "invalid --security-mode '{raw}': must be 'owner_manager', 'workspace_scoped', or 'strict_application'"
+        ))),
+    }
+}
+
+fn parse_workspace_allowed_path_arg(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(bifrost_core::BifrostError::Config(
+            "--workspace-allowed-path cannot be empty".to_string(),
+        ));
+    }
+    let path = Path::new(trimmed);
+    if !path.is_absolute() {
+        return Err(bifrost_core::BifrostError::Config(format!(
+            "invalid --workspace-allowed-path '{trimmed}': must be an absolute path"
+        )));
+    }
+    if path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Err(bifrost_core::BifrostError::Config(format!(
+            "invalid --workspace-allowed-path '{trimmed}': must not contain '..' path traversal"
+        )));
+    }
+    let normalized = if trimmed.len() > 1 {
+        let stripped = trimmed.trim_end_matches(['/', '\\']);
+        if stripped.is_empty() {
+            trimmed.to_string()
+        } else {
+            stripped.to_string()
+        }
+    } else {
+        trimmed.to_string()
+    };
+    Ok(normalized)
+}
+
 fn print_provider_list(resp: &Value) {
     let empty = vec![];
     let providers = resp.as_array().unwrap_or(&empty);
@@ -1067,21 +1366,25 @@ fn print_provider_list(resp: &Value) {
     }
 
     println!(
-        "{:<20} {:<10} {:<10} {:<14} {:<10} {:<15} {}",
+        "{:<20} {:<10} {:<10} {:<18} {:<14} {:<10} {:<12} {}",
         "ID".bold(),
         "TYPE".bold(),
         "MODE".bold(),
+        "SECURITY".bold(),
         "DM_POLICY".bold(),
         "ENABLED".bold(),
         "CONNECTION".bold(),
         "APP_ID".bold()
     );
-    println!("{}", "─".repeat(98));
+    println!("{}", "─".repeat(114));
 
     for p in providers {
         let id = p["id"].as_str().unwrap_or("-");
         let ptype = p["provider_type"].as_str().unwrap_or("-");
         let mode = p["agent_config"]["mode"].as_str().unwrap_or("manager");
+        let security_mode = p["agent_config"]["security_mode"]
+            .as_str()
+            .unwrap_or("owner_manager");
         let dm_policy = if ptype == "feishu" {
             p["non_owner_dm_policy"].as_str().unwrap_or("deny")
         } else {
@@ -1107,8 +1410,8 @@ fn print_provider_list(resp: &Value) {
         };
 
         println!(
-            "{:<20} {:<10} {:<10} {:<14} {:<10} {:<15} {}",
-            id, ptype, mode, dm_policy, enabled_str, conn, masked_app_id
+            "{:<20} {:<10} {:<10} {:<18} {:<14} {:<10} {:<12} {}",
+            id, ptype, mode, security_mode, dm_policy, enabled_str, conn, masked_app_id
         );
     }
 }
@@ -1118,6 +1421,12 @@ fn print_provider_detail(p: &Value) {
     let ptype = p["provider_type"].as_str().unwrap_or("-");
     let display_name = p["display_name"].as_str().unwrap_or("-");
     let mode = p["agent_config"]["mode"].as_str().unwrap_or("manager");
+    let security_mode = p["agent_config"]["security_mode"]
+        .as_str()
+        .unwrap_or("owner_manager");
+    let session_scope = p["agent_config"]["manager_session_scope"]
+        .as_str()
+        .unwrap_or("per_conversation");
     let enabled = p["enabled"].as_bool().unwrap_or(false);
     let conn = if p["event_connection_enabled"].as_bool().unwrap_or(false) {
         "long-conn"
@@ -1128,6 +1437,7 @@ fn print_provider_detail(p: &Value) {
     let owner_auth = p["owner_auth_enabled"].as_bool().unwrap_or(true);
     let dm_policy = p["non_owner_dm_policy"].as_str().unwrap_or("deny");
     let app_id = p["app_id"].as_str().unwrap_or("-");
+    let secret_configured = p["secret_configured"].as_bool().unwrap_or(false);
 
     println!(
         "{} Provider: {}",
@@ -1137,16 +1447,47 @@ fn print_provider_detail(p: &Value) {
     println!("  Display Name:        {}", display_name);
     println!("  Type:                {}", ptype);
     println!("  Mode:                {}", mode);
+    println!("  Security Mode:       {}", security_mode);
+    if let Some(paths) = p["agent_config"]["workspace_allowed_paths"].as_array() {
+        let rendered: Vec<&str> = paths.iter().filter_map(Value::as_str).collect();
+        if !rendered.is_empty() {
+            println!("  Allowed Paths:       {}", rendered.join(", "));
+        }
+    }
     println!(
         "  Enabled:             {}",
         if enabled { "yes" } else { "no" }
     );
     println!("  Connection:          {}", conn);
     println!("  App ID:              {}", app_id);
+    println!(
+        "  Secret Configured:   {}",
+        if secret_configured { "yes" } else { "no" }
+    );
     println!("  Owner Open ID:       {}", owner);
     if ptype == "feishu" {
         println!("  Owner Auth Enabled:  {}", owner_auth);
         println!("  Non-Owner DM Policy: {}", dm_policy);
+        let group_thread = p["agent_config"]["group_reply_in_thread"]
+            .as_bool()
+            .unwrap_or(true);
+        println!("  Group Auto-Thread:   {}", group_thread);
+    }
+    println!("  Session Scope:       {}", session_scope);
+    if let Some(ws) = p["agent_config"]["manager_workspace"].as_str() {
+        println!("  Manager Workspace:   {}", ws);
+    }
+    if let Some(n) = p["agent_config"]["manager_max_concurrency"].as_u64() {
+        println!("  Max Workers:         {}", n);
+    }
+    if let Some(n) = p["agent_config"]["chat_max_concurrency"].as_u64() {
+        println!("  Max Chat Sessions:   {}", n);
+    }
+    if let Some(runner) = p["agent_config"]["runner"].as_str() {
+        println!("  Runner:              {}", runner);
+    }
+    if let Some(work_dir) = p["agent_config"]["work_dir"].as_str() {
+        println!("  Work Dir:            {}", work_dir);
     }
 }
 
@@ -2913,6 +3254,9 @@ fn print_im_help() {
     println!("    schedule      Manage scheduled tasks");
     println!("    owner-grants  List, revoke, or clear Owner authorization grants");
     println!(
+        "    security      Manage Manager security permissions, Owner binding, approvals & audit logs"
+    );
+    println!(
         "    history       View event/run history or fetch remote Feishu chat/thread messages"
     );
     println!(
@@ -2924,8 +3268,19 @@ fn print_im_help() {
     println!("    bifrost im provider add feishu-main --type feishu --runner traex");
     println!("    bifrost im provider add weixin-main --type weixin --runner codex");
     println!("    bifrost im provider add feishu-main --type feishu --app-id cli_xxx --secret env:FEISHU_APP_SECRET --owner-open-id ou_xxx --runner 'Claude Code'");
-    println!("    bifrost im provider get feishu-main");
-    println!("    bifrost im provider update feishu-main --non-owner-dm-policy create_group");
+    println!("    bifrost im provider get feishu-main --json");
+    println!("    bifrost im provider update feishu-main --security-mode workspace_scoped --workspace-allowed-path /path/to/repo");
+    println!("    bifrost im provider update feishu-main --security-mode strict_application --owner-auth true --non-owner-dm-policy create_group");
+    println!("    bifrost im provider enable feishu-main");
+    println!("    bifrost im provider disable feishu-main");
+    println!("    bifrost im security status --provider feishu-main");
+    println!("    bifrost im security configure management --provider feishu-main --ttl 900");
+    println!("    bifrost im security configure development --provider feishu-main --project demo-app --ttl 600");
+    println!("    bifrost im security bind <PAIRING_ID> --provider feishu-main");
+    println!("    bifrost im security pending --provider feishu-main");
+    println!("    bifrost im security approve <APPROVAL_ID> --provider feishu-main");
+    println!("    bifrost im security revoke --provider feishu-main");
+    println!("    bifrost im security audit --provider feishu-main --limit 20");
     println!("    bifrost im provider capabilities feishu-main --format json-pretty");
     println!("    bifrost im target add oncall --provider feishu-main --receive-id-type chat_id --receive-id oc_xxx");
     println!("    bifrost im send weixin-main --text 'hello owner'");

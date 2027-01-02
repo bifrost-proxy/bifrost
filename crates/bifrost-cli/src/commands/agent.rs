@@ -370,6 +370,9 @@ pub fn handle_agent_command(
             }
             Ok(())
         }
+        AgentCommands::Security { action } => {
+            super::agent_security::handle_agent_security_command(host, port, action)
+        }
         AgentCommands::ExternalRunnerWorker => {
             bifrost_admin::im_gateway::external_cli::run_worker_stdio()
                 .map_err(bifrost_core::BifrostError::Config)

@@ -149,7 +149,7 @@ fn im(m: &ArgMatches) -> Operation {
     let mut args = raw.iter().map(String::as_str);
     match (args.next(), args.next()) {
         (None | Some("help" | "-h" | "--help"), _) => Help,
-        (Some("provider"), Some("add" | "update")) => Credential,
+        (Some("provider"), Some("add" | "update" | "enable" | "disable")) => Credential,
         (Some("provider"), Some("get" | "list" | "status" | "capabilities" | "scopes")) => {
             SensitiveRead
         }
@@ -158,6 +158,13 @@ fn im(m: &ArgMatches) -> Operation {
         (Some("provider" | "target" | "route" | "schedule"), Some("delete"))
         | (Some("messages"), Some("clear")) => Delete,
         (Some("owner-grants"), Some("list" | "revoke" | "clear"))
+        | (
+            Some("security"),
+            Some(
+                "status" | "configure" | "bind" | "revoke" | "pending" | "approve" | "reject"
+                | "audit",
+            ),
+        )
         | (Some("owner-approval-hook"), None) => Permission,
         (Some("send" | "edit" | "forward" | "recall"), _)
         | (Some("reaction" | "pin"), Some("add" | "delete")) => MessageSend,

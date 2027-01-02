@@ -32,12 +32,21 @@ fn im_option_takes_value(value: &str) -> bool {
                 | "--enabled"
                 | "--owner-open-id"
                 | "--owner-auth-enabled"
+                | "--owner-auth"
                 | "--non-owner-dm-policy"
                 | "--enable-long-connection"
                 | "--runner"
                 | "--agent-runner"
                 | "--agent-runner-id"
                 | "--mode"
+                | "--security-mode"
+                | "--workspace-allowed-path"
+                | "--work-dir"
+                | "--project"
+                | "--ttl"
+                | "--ttl-seconds"
+                | "--version"
+                | "--id"
                 | "--manager-session-scope"
                 | "--manager-workspace"
                 | "--manager-max-concurrency"
@@ -124,10 +133,39 @@ pub(super) fn print_im_context_help(args: &[String]) {
 
     match (group, action) {
         ("provider", Some("add")) => println!(
-            "Usage: bifrost im provider add <ID> --type <feishu|weixin|wechat> [--app-id <ID>] [--secret <SECRET>] [--display-name <NAME>] [--enabled <BOOL>] [--owner-open-id <ID>] [--owner-auth-enabled <BOOL>] [--non-owner-dm-policy <deny|allow|create_group>] [--enable-long-connection <BOOL>] [--runner <RUNNER>] [--mode <manager|direct>] [--manager-session-scope <per_conversation|unified>] [--manager-workspace <PATH>] [--manager-max-concurrency <N>] [--chat-max-concurrency <N>] [--show-worker-progress-card <BOOL>] [--group-reply-in-thread <BOOL>] [--brand <BRAND>]\n\n--manager-session-scope defaults to per_conversation (concurrent per-conversation Manager sessions with Workspace Peer awareness; pass unified to collapse Owner entry points into one session)."
+            "Usage: bifrost im provider add <ID> --type <feishu|weixin|wechat> [--app-id <ID>] [--secret <SECRET>] [--display-name <NAME>] [--enabled <BOOL>|--enable|--disable] [--owner-open-id <ID>] [--owner-auth <BOOL>|--owner-auth-enabled <BOOL>] [--non-owner-dm-policy <deny|allow|create_group>] [--enable-long-connection <BOOL>] [--runner <RUNNER>] [--work-dir <PATH>] [--mode <manager|direct>] [--security-mode <owner_manager|workspace_scoped|strict_application>] [--workspace-allowed-path <PATH>]... [--manager-session-scope <per_conversation|unified>] [--manager-workspace <PATH>] [--manager-max-concurrency <N>] [--chat-max-concurrency <N>] [--show-worker-progress-card <BOOL>] [--group-reply-in-thread <BOOL>] [--brand <BRAND>] [--json]\n\n--security-mode defaults to owner_manager (workspace_scoped restricts writes to Manager workspace + --workspace-allowed-path; strict_application locks down connected Manager inbox to authorized plugins & temporary local grants).\n--manager-session-scope defaults to per_conversation (concurrent per-conversation Manager sessions with Workspace Peer awareness; pass unified to collapse Owner entry points into one session)."
         ),
         ("provider", Some("update")) => println!(
-            "Usage: bifrost im provider update <ID> [--display-name <NAME>] [--enabled <BOOL>] [--owner-open-id <ID>] [--owner-auth-enabled <BOOL>] [--non-owner-dm-policy <deny|allow|create_group>] [--enable-long-connection <BOOL>] [--mode <manager|direct>] [--manager-session-scope <per_conversation|unified>] [--manager-workspace <PATH>] [--manager-max-concurrency <N>] [--chat-max-concurrency <N>] [--show-worker-progress-card <BOOL>] [--group-reply-in-thread <BOOL>]\n\n--manager-session-scope defaults to per_conversation (concurrent per-conversation Manager sessions with Workspace Peer awareness; pass unified to collapse Owner entry points into one session)."
+            "Usage: bifrost im provider update <ID> [--display-name <NAME>] [--app-id <ID>] [--secret <SECRET>] [--enabled <BOOL>|--enable|--disable] [--owner-open-id <ID>] [--owner-auth <BOOL>|--owner-auth-enabled <BOOL>] [--non-owner-dm-policy <deny|allow|create_group>] [--enable-long-connection <BOOL>] [--runner <RUNNER>] [--work-dir <PATH>] [--mode <manager|direct>] [--security-mode <owner_manager|workspace_scoped|strict_application>] [--workspace-allowed-path <PATH>]... [--clear-workspace-allowed-paths] [--manager-session-scope <per_conversation|unified>] [--manager-workspace <PATH>] [--manager-max-concurrency <N>] [--chat-max-concurrency <N>] [--show-worker-progress-card <BOOL>] [--group-reply-in-thread <BOOL>] [--json]\n\n--security-mode defaults to owner_manager (workspace_scoped restricts writes to Manager workspace + --workspace-allowed-path; strict_application locks down connected Manager inbox to authorized plugins & temporary local grants).\n--manager-session-scope defaults to per_conversation (concurrent per-conversation Manager sessions with Workspace Peer awareness; pass unified to collapse Owner entry points into one session)."
+        ),
+        ("provider", Some("enable" | "disable")) => println!(
+            "Usage: bifrost im provider {} <ID> [--json]",
+            action.unwrap_or_default()
+        ),
+        ("security", Some("status")) => println!(
+            "Usage: bifrost im security status [--provider <ID>] [--json]\n\nInspects Manager security snapshot, effective permission level, sandbox availability, Owner binding, and pending approvals (alias for `bifrost agent security status`)."
+        ),
+        ("security", Some("configure")) => println!(
+            "Usage:\n  bifrost im security configure application [--provider <ID>] [--version <VER>] [--json]\n  bifrost im security configure development --project <NAME> --ttl <60..=3600> [--provider <ID>] [--version <VER>] [--json]\n  bifrost im security configure management --ttl <60..=3600> [--provider <ID>] [--version <VER>] [--json]\n\nConfigures temporary Manager permission scope for a strict_application provider (alias for `bifrost agent security configure`)."
+        ),
+        ("security", Some("bind")) => println!(
+            "Usage: bifrost im security bind <PAIRING_ID> [--provider <ID>] [--version <VER>] [--json]\n\nConfirms Owner DM pairing binding after configuring management mode."
+        ),
+        ("security", Some("revoke")) => println!(
+            "Usage: bifrost im security revoke [--provider <ID>] [--version <VER>] [--json]\n\nImmediately revokes active permissions back to application mode and clears pending requests."
+        ),
+        ("security", Some("pending")) => println!(
+            "Usage: bifrost im security pending [--provider <ID>] [--json]\n\nLists pending high-risk operations awaiting local admin approval."
+        ),
+        ("security", Some("approve" | "reject")) => println!(
+            "Usage: bifrost im security {} <APPROVAL_ID> [--provider <ID>] [--version <VER>] [--json]",
+            action.unwrap_or_default()
+        ),
+        ("security", Some("audit")) => println!(
+            "Usage: bifrost im security audit [--provider <ID>] [--limit <N>] [--json]\n\nLists recent security audit records for the provider."
+        ),
+        ("security", _) => println!(
+            "Usage: bifrost im security <status|configure|bind|revoke|pending|approve|reject|audit> [OPTIONS]\n\nManages IM Agent Manager security permissions, Owner binding, approvals, and audit logs (alias for `bifrost agent security`)."
         ),
         ("owner-grants", Some("list")) => {
             println!("Usage: bifrost im owner-grants list --provider <ID> [--json]")
@@ -148,7 +186,7 @@ pub(super) fn print_im_context_help(args: &[String]) {
             "Usage: bifrost im provider get <ID> [--json]"
         ),
         ("provider", Some("delete" | "status")) => println!(
-            "Usage: bifrost im provider {} <ID>",
+            "Usage: bifrost im provider {} <ID> [--json]",
             action.unwrap_or_default()
         ),
         ("provider", Some("capabilities")) => println!(
@@ -158,7 +196,7 @@ pub(super) fn print_im_context_help(args: &[String]) {
             "Usage: bifrost im provider scopes <PROVIDER_ID> [--format human|json|json-pretty]\n\nLists granted and ungranted Feishu application permission scopes via GET /application/v6/scopes."
         ),
         ("provider", _) => println!(
-            "Usage: bifrost im provider <list|get|add|update|delete|status|capabilities|scopes>"
+            "Usage: bifrost im provider <list|get|add|update|enable|disable|delete|status|capabilities|scopes>"
         ),
         ("send", _) => print_im_send_help(),
         ("recall", _) => println!(

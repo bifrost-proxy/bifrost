@@ -15,10 +15,16 @@ vi.mock("../../../api/imGateway", async () => {
   return {
     ...actual,
     listProviders: vi.fn(),
+    getProvider: vi.fn(),
     getProviderStatus: vi.fn(),
     getExternalCliConfig: vi.fn(),
+    createProvider: vi.fn(),
     updateProvider: vi.fn(),
     updateExternalCliConfig: vi.fn(),
+    connectProvider: vi.fn(),
+    startFeishuSetup: vi.fn(),
+    getFeishuSetupStatus: vi.fn(),
+    createFeishuSetupProvider: vi.fn(),
     listOwnerGrants: vi.fn().mockResolvedValue([]),
   };
 });
@@ -544,6 +550,453 @@ describe("ImGatewayTab group_reply_in_thread switch", () => {
       expect.objectContaining({
         agent_config: expect.objectContaining({
           manager_session_scope: "per_conversation",
+        }),
+      }),
+    );
+  });
+
+  it("displays security mode badge on provider cards and collapses advanced settings by default while preserving fields on save", async () => {
+    vi.mocked(imGatewayApi.listProviders).mockResolvedValue([
+      {
+        id: "feishu-owner-mode",
+        provider_type: "feishu",
+        display_name: "Owner Bot",
+        enabled: true,
+        app_id: "cli_owner_1",
+        owner_open_id: "ou_owner_1",
+        event_connection_enabled: true,
+        event_types: ["message.receive"],
+        agent_config: {
+          mode: "manager",
+          security_mode: "owner_manager",
+          manager_session_scope: "unified",
+          manager_max_concurrency: 6,
+          chat_max_concurrency: 8,
+          work_dir: "/tmp/custom-work",
+          base_instructions: "Keep concise",
+        },
+        created_at: 1,
+        updated_at: 1,
+      },
+      {
+        id: "feishu-strict-mode",
+        provider_type: "feishu",
+        display_name: "Strict Bot",
+        enabled: true,
+        app_id: "cli_strict_1",
+        owner_open_id: "ou_owner_2",
+        event_connection_enabled: true,
+        event_types: ["message.receive"],
+        agent_config: {
+          mode: "manager",
+          security_mode: "strict_application",
+        },
+        created_at: 1,
+        updated_at: 1,
+      },
+    ]);
+
+    await act(async () => {
+      root.render(
+        <MemoryRouter>
+          <ConfigProvider>
+            <ImGatewayTab visibleSections={["connections"]} />
+          </ConfigProvider>
+        </MemoryRouter>,
+      );
+    });
+    await flush();
+
+    // Card badges clearly distinguish owner_manager vs strict_application
+    const ownerBadge = container.querySelector(
+      '[data-testid="settings-im-provider-security-mode-tag-feishu-owner-mode"]',
+    );
+    const strictBadge = container.querySelector(
+      '[data-testid="settings-im-provider-security-mode-tag-feishu-strict-mode"]',
+    );
+    expect(ownerBadge).not.toBeNull();
+    expect(strictBadge).not.toBeNull();
+    expect(ownerBadge?.textContent).not.toEqual(strictBadge?.textContent);
+
+    // Open edit modal on the first provider
+    const editBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="settings-im-provider-edit-feishu-owner-mode"]',
+    );
+    expect(editBtn).not.toBeNull();
+    await act(async () => {
+      editBtn?.click();
+    });
+    await flush();
+
+    // Core section is rendered immediately; Advanced collapse is collapsed by default
+    expect(
+      document.body.querySelector('[data-testid="settings-im-provider-core-section"]'),
+    ).not.toBeNull();
+    const advancedCollapseHeader = document.body.querySelector<HTMLElement>(
+      '[data-testid="settings-im-provider-advanced-collapse"] .ant-collapse-header',
+    );
+    expect(advancedCollapseHeader).not.toBeNull();
+    expect(advancedCollapseHeader?.getAttribute("aria-expanded")).toBe("false");
+
+    // Save WITHOUT expanding Advanced -> all advanced fields remain preserved
+    const okButton = document.body.querySelector<HTMLButtonElement>(
+      ".ant-modal-footer .ant-btn-primary",
+    );
+    await act(async () => {
+      okButton?.click();
+    });
+    await flush();
+
+    expect(imGatewayApi.updateProvider).toHaveBeenCalledWith(
+      "feishu-owner-mode",
+      expect.objectContaining({
+        agent_config: expect.objectContaining({
+          mode: "manager",
+          security_mode: "owner_manager",
+          manager_session_scope: "unified",
+          manager_max_concurrency: 6,
+          chat_max_concurrency: 8,
+          work_dir: "/tmp/custom-work",
+          base_instructions: "Keep concise",
+        }),
+      }),
+    );
+  });
+
+  it("allows expanding advanced thematic groups and switching security_mode to strict_application in edit modal", async () => {
+    vi.mocked(imGatewayApi.listProviders).mockResolvedValue([
+      {
+        id: "feishu-sec-edit",
+        provider_type: "feishu",
+        display_name: "Feishu Sec Edit",
+        enabled: true,
+        app_id: "cli_sec_edit",
+        owner_open_id: "ou_owner",
+        event_connection_enabled: true,
+        event_types: ["message.receive"],
+        agent_config: { mode: "manager" },
+        created_at: 1,
+        updated_at: 1,
+      },
+    ]);
+
+    await act(async () => {
+      root.render(
+        <MemoryRouter>
+          <ConfigProvider>
+            <ImGatewayTab visibleSections={["connections"]} />
+          </ConfigProvider>
+        </MemoryRouter>,
+      );
+    });
+    await flush();
+
+    const editBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="settings-im-provider-edit-feishu-sec-edit"]',
+    );
+    await act(async () => {
+      editBtn?.click();
+    });
+    await flush();
+
+    // Initially owner_manager, so strict mode alert is not shown
+    expect(
+      document.body.querySelector('[data-testid="settings-im-provider-strict-mode-alert"]'),
+    ).toBeNull();
+
+    // Expand Advanced collapse and verify thematic sub-groups exist
+    const advancedCollapseHeader = document.body.querySelector<HTMLElement>(
+      '[data-testid="settings-im-provider-advanced-collapse"] .ant-collapse-header',
+    );
+    await act(async () => {
+      advancedCollapseHeader?.click();
+    });
+    await flush();
+    expect(advancedCollapseHeader?.getAttribute("aria-expanded")).toBe("true");
+    expect(
+      document.body.querySelector('[data-testid="settings-im-provider-advanced-session"]'),
+    ).not.toBeNull();
+    expect(
+      document.body.querySelector('[data-testid="settings-im-provider-advanced-group"]'),
+    ).not.toBeNull();
+    expect(
+      document.body.querySelector('[data-testid="settings-im-provider-advanced-runtime"]'),
+    ).not.toBeNull();
+
+    // Switch security_mode to strict_application via Ant Design Select
+    const securitySelect = document.body.querySelector<HTMLElement>(
+      '[data-testid="settings-im-provider-security-mode-select"] .ant-select-selector',
+    ) ?? document.body.querySelector<HTMLElement>(
+      '[data-testid="settings-im-provider-security-mode-select"]',
+    );
+    expect(securitySelect).not.toBeNull();
+    await act(async () => {
+      securitySelect?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    });
+    await flush();
+
+    const options = Array.from(
+      document.body.querySelectorAll<HTMLElement>(".ant-select-item-option"),
+    );
+    const strictOption = options.find((opt) =>
+      opt.textContent?.toLowerCase().includes("strict") ||
+      opt.textContent?.includes("严格"),
+    );
+    expect(strictOption).toBeDefined();
+    await act(async () => {
+      strictOption?.click();
+    });
+    await flush();
+
+    expect(
+      document.body.querySelector('[data-testid="settings-im-provider-strict-mode-alert"]'),
+    ).not.toBeNull();
+
+    const okButton = document.body.querySelector<HTMLButtonElement>(
+      ".ant-modal-footer .ant-btn-primary",
+    );
+    await act(async () => {
+      okButton?.click();
+    });
+    await flush();
+
+    expect(imGatewayApi.updateProvider).toHaveBeenCalledWith(
+      "feishu-sec-edit",
+      expect.objectContaining({
+        agent_config: expect.objectContaining({
+          security_mode: "strict_application",
+        }),
+      }),
+    );
+  });
+
+  it("allows selecting security_mode in the create-provider configure step with grouped core/advanced layout", async () => {
+    vi.mocked(imGatewayApi.listProviders).mockResolvedValue([]);
+    vi.mocked(imGatewayApi.startFeishuSetup).mockResolvedValue({
+      success: true,
+      session_id: "fas_test_1",
+      verification_url: "https://open.feishu.cn/setup/test",
+      expires_at: Date.now() + 600_000,
+      expires_in_seconds: 600,
+      interval_seconds: 2,
+      brand: "feishu",
+    });
+    vi.mocked(imGatewayApi.getFeishuSetupStatus).mockResolvedValue({
+      success: true,
+      status: "confirmed",
+      app_id: "cli_new_feishu",
+      secret_configured: true,
+      owner_open_id: "ou_new_owner",
+      brand: "feishu",
+      base_url: "https://open.feishu.cn/open-apis",
+    });
+    const created: imGatewayApi.ImProviderConfig = {
+      id: "feishu-main",
+      provider_type: "feishu",
+      display_name: "New Feishu",
+      enabled: true,
+      app_id: "cli_new_feishu",
+      secret_configured: true,
+      owner_open_id: "ou_new_owner",
+      owner_auth_enabled: true,
+      non_owner_dm_policy: "deny",
+      event_connection_enabled: true,
+      event_types: ["message.receive"],
+      agent_config: { mode: "manager" },
+      created_at: 1,
+      updated_at: 1,
+    };
+    vi.mocked(imGatewayApi.createFeishuSetupProvider).mockResolvedValue({
+      success: true,
+      provider: created,
+    });
+    vi.mocked(imGatewayApi.connectProvider).mockResolvedValue({ success: true });
+    vi.mocked(imGatewayApi.getProvider).mockResolvedValue(created);
+
+    await act(async () => {
+      root.render(
+        <MemoryRouter>
+          <ConfigProvider>
+            <ImGatewayTab visibleSections={["connections"]} />
+          </ConfigProvider>
+        </MemoryRouter>,
+      );
+    });
+    await flush();
+
+    // Open Add Provider modal
+    const addBtn = Array.from(container.querySelectorAll<HTMLButtonElement>("button")).find((btn) =>
+      btn.querySelector(".anticon-plus") !== null,
+    );
+    expect(addBtn).toBeDefined();
+    await act(async () => {
+      addBtn?.click();
+    });
+    await flush();
+
+    // Step 0: select Feishu card and click Next
+    const feishuCard = Array.from(document.body.querySelectorAll<HTMLElement>(".ant-card")).find(
+      (card) => card.textContent?.includes("Feishu") || card.textContent?.includes("飞书"),
+    );
+    expect(feishuCard).toBeDefined();
+    await act(async () => {
+      feishuCard?.click();
+    });
+    await flush();
+
+    const nextBtn = document.body.querySelector<HTMLButtonElement>(
+      ".ant-modal-footer .ant-btn-primary",
+    );
+    await act(async () => {
+      nextBtn?.click();
+    });
+    await flush();
+    expect(imGatewayApi.startFeishuSetup).toHaveBeenCalledWith({ brand: "feishu" });
+
+    // Wait for the 2s Feishu setup poll to confirm and auto-advance to Step 2 (Configure)
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 2200));
+    });
+    await flush();
+
+    // Step 2: Core section is visible, Advanced section is collapsed by default
+    expect(
+      document.body.querySelector('[data-testid="settings-im-provider-core-section"]'),
+    ).not.toBeNull();
+    const advancedHeader = document.body.querySelector<HTMLElement>(
+      '[data-testid="settings-im-provider-advanced-collapse"] .ant-collapse-header',
+    );
+    expect(advancedHeader?.getAttribute("aria-expanded")).toBe("false");
+
+    // Select strict_application in Step 2 Configure
+    const securitySelect =
+      document.body.querySelector<HTMLElement>(
+        '[data-testid="settings-im-provider-security-mode-select"] .ant-select-selector',
+      ) ??
+      document.body.querySelector<HTMLElement>(
+        '[data-testid="settings-im-provider-security-mode-select"]',
+      );
+    expect(securitySelect).not.toBeNull();
+    await act(async () => {
+      securitySelect?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    });
+    await flush();
+
+    const strictOption = Array.from(
+      document.body.querySelectorAll<HTMLElement>(".ant-select-item-option"),
+    ).find(
+      (opt) => opt.textContent?.toLowerCase().includes("strict") || opt.textContent?.includes("严格"),
+    );
+    expect(strictOption).toBeDefined();
+    await act(async () => {
+      strictOption?.click();
+    });
+    await flush();
+
+    // Click Save Configuration
+    const saveBtn = document.body.querySelector<HTMLButtonElement>(
+      ".ant-modal-footer .ant-btn-primary",
+    );
+    await act(async () => {
+      saveBtn?.click();
+    });
+    await flush();
+
+    expect(imGatewayApi.updateProvider).toHaveBeenCalledWith(
+      "feishu-main",
+      expect.objectContaining({
+        agent_config: expect.objectContaining({
+          security_mode: "strict_application",
+        }),
+      }),
+    );
+  });
+
+  it("displays workspace_scoped badge on provider card and saves workspace_allowed_paths in edit modal", async () => {
+    vi.mocked(imGatewayApi.listProviders).mockResolvedValue([
+      {
+        id: "feishu-ws-ui",
+        provider_type: "feishu",
+        display_name: "Workspace Scoped Bot",
+        enabled: true,
+        app_id: "cli_ws_ui",
+        owner_open_id: "ou_owner",
+        event_connection_enabled: true,
+        event_types: ["message.receive"],
+        agent_config: {
+          mode: "manager",
+          security_mode: "workspace_scoped",
+          workspace_allowed_paths: ["/tmp/repo-a", "/tmp/repo-b"],
+        },
+        created_at: 1,
+        updated_at: 1,
+      },
+    ]);
+
+    await act(async () => {
+      root.render(
+        <MemoryRouter>
+          <ConfigProvider>
+            <ImGatewayTab visibleSections={["connections"]} />
+          </ConfigProvider>
+        </MemoryRouter>,
+      );
+    });
+    await flush();
+
+    // Card shows workspace_scoped badge
+    const badge = container.querySelector(
+      '[data-testid="settings-im-provider-security-mode-tag-feishu-ws-ui"]',
+    );
+    expect(badge).not.toBeNull();
+    expect(
+      badge?.textContent?.includes("Workspace Scoped") ||
+        badge?.textContent?.includes("工作区受控"),
+    ).toBe(true);
+
+    // Open edit modal -> workspace_scoped alert & textarea prefilled
+    const editBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="settings-im-provider-edit-feishu-ws-ui"]',
+    );
+    await act(async () => {
+      editBtn?.click();
+    });
+    await flush();
+
+    expect(
+      document.body.querySelector('[data-testid="settings-im-provider-workspace-scoped-alert"]'),
+    ).not.toBeNull();
+    const textarea = document.body.querySelector<HTMLTextAreaElement>(
+      '[data-testid="settings-im-provider-workspace-allowed-paths-input"]',
+    );
+    expect(textarea).not.toBeNull();
+    expect(textarea?.value).toBe("/tmp/repo-a\n/tmp/repo-b");
+
+    // Update textarea with duplicate + trailing slash + blank line
+    const nativeSetter = Object.getOwnPropertyDescriptor(
+      window.HTMLTextAreaElement.prototype,
+      "value",
+    )?.set;
+    await act(async () => {
+      nativeSetter?.call(textarea, "/tmp/repo-a/\n\n/tmp/repo-c\n/tmp/repo-a");
+      textarea?.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flush();
+
+    const okButton = document.body.querySelector<HTMLButtonElement>(
+      ".ant-modal-footer .ant-btn-primary",
+    );
+    await act(async () => {
+      okButton?.click();
+    });
+    await flush();
+
+    expect(imGatewayApi.updateProvider).toHaveBeenCalledWith(
+      "feishu-ws-ui",
+      expect.objectContaining({
+        agent_config: expect.objectContaining({
+          security_mode: "workspace_scoped",
+          workspace_allowed_paths: ["/tmp/repo-a", "/tmp/repo-c"],
         }),
       }),
     );

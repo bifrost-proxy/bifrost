@@ -6,7 +6,9 @@ import {
   Badge,
   Button,
   Card,
+  Collapse,
   Descriptions,
+  Divider,
   Empty,
   Form,
   Grid,
@@ -41,6 +43,7 @@ import {
   PlusOutlined,
   ReloadOutlined,
   RocketOutlined,
+  SafetyCertificateOutlined,
   SendOutlined,
 } from "@ant-design/icons";
 import * as imGatewayApi from "../../../api/imGateway";
@@ -72,6 +75,41 @@ type SetupProviderType = "weixin" | "feishu";
 
 function defaultProviderId(type: SetupProviderType): string {
   return type === "weixin" ? "weixin-main" : "feishu-main";
+}
+
+function isValidAbsoluteAllowedPath(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return true;
+  const isAbsolute =
+    trimmed.startsWith("/") ||
+    /^[A-Za-z]:[\\/]/.test(trimmed) ||
+    trimmed.startsWith("\\\\");
+  if (!isAbsolute) return false;
+  const segments = trimmed.split(/[\\/]+/);
+  return !segments.includes("..");
+}
+
+function parseWorkspaceAllowedPathsInput(
+  raw: string | string[] | undefined,
+): string[] {
+  const lines = Array.isArray(raw)
+    ? raw
+    : typeof raw === "string"
+    ? raw.split(/\r?\n/)
+    : [];
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const normalized =
+      trimmed.length > 1 ? trimmed.replace(/[\\/]+$/, "") || trimmed : trimmed;
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      result.push(normalized);
+    }
+  }
+  return result;
 }
 
 function nextProviderId(type: SetupProviderType, providers: ImProviderConfig[]): string {
@@ -417,10 +455,15 @@ function ConnectionsPanel({
   const [agentDefaults, setAgentDefaults] = useState<AgentConfig | null>(null);
   const [externalCliConfig, setExternalCliConfig] =
     useState<ExternalCliGatewayConfig | null>(null);
+  const [advancedSectionKeys, setAdvancedSectionKeys] = useState<string[]>([]);
   const [form] = Form.useForm();
   const selectedNonOwnerDmPolicy =
     (Form.useWatch("non_owner_dm_policy", form) as imGatewayApi.NonOwnerDmPolicy | undefined) ||
     "deny";
+  const selectedSecurityMode =
+    (Form.useWatch(["agent_config", "security_mode"], form) as
+      | imGatewayApi.ImProviderSecurityMode
+      | undefined) || "owner_manager";
   const watchedOwnerOpenId = Form.useWatch("owner_open_id", form) as string | undefined;
   const selectedProviderType =
     (Form.useWatch("provider_type", form) as string | undefined) ||
@@ -524,6 +567,9 @@ function ConnectionsPanel({
     const agentConfig = values.agent_config as
       | {
           mode?: "manager" | "direct";
+          security_mode?: imGatewayApi.ImProviderSecurityMode;
+          workspace_allowed_paths?: string[];
+          workspace_allowed_paths_text?: string;
           manager_session_scope?: "unified" | "per_conversation";
           manager_workspace?: string;
           manager_max_concurrency?: number;
@@ -538,6 +584,15 @@ function ConnectionsPanel({
         }
       | undefined;
     const mode = agentConfig?.mode;
+    const securityMode = agentConfig?.security_mode;
+    const workspaceAllowedPaths =
+      agentConfig?.workspace_allowed_paths_text !== undefined
+        ? parseWorkspaceAllowedPathsInput(agentConfig.workspace_allowed_paths_text)
+        : agentConfig?.workspace_allowed_paths !== undefined
+        ? parseWorkspaceAllowedPathsInput(agentConfig.workspace_allowed_paths)
+        : clearEmptyAgentConfig
+        ? imGatewayApi.effectiveWorkspaceAllowedPaths(editingProvider ?? createdProvider)
+        : [];
     const managerSessionScope = agentConfig?.manager_session_scope;
     const managerWorkspace = agentConfig?.manager_workspace?.trim();
     const managerMaxConcurrency =
@@ -598,6 +653,8 @@ function ConnectionsPanel({
     const userInstructions = agentConfig?.user_instructions?.trim();
     const hasAnyAgentConfig = Boolean(
       mode ||
+        securityMode ||
+        workspaceAllowedPaths.length > 0 ||
         managerSessionScope ||
         managerWorkspace ||
         managerMaxConcurrency !== undefined ||
@@ -614,6 +671,9 @@ function ConnectionsPanel({
       if (hasAnyAgentConfig) {
         payload.agent_config = {
           mode: mode || "manager",
+          security_mode: securityMode || "owner_manager",
+          workspace_allowed_paths:
+            workspaceAllowedPaths.length > 0 ? workspaceAllowedPaths : null,
           manager_session_scope: managerSessionScope || "per_conversation",
           manager_workspace: managerWorkspace || null,
           manager_max_concurrency: managerMaxConcurrency ?? null,
@@ -636,6 +696,10 @@ function ConnectionsPanel({
     if (hasAnyAgentConfig) {
       payload.agent_config = {
         ...(mode ? { mode } : {}),
+        ...(securityMode ? { security_mode: securityMode } : {}),
+        ...(workspaceAllowedPaths.length > 0
+          ? { workspace_allowed_paths: workspaceAllowedPaths }
+          : {}),
         ...(managerSessionScope ? { manager_session_scope: managerSessionScope } : {}),
         ...(managerWorkspace ? { manager_workspace: managerWorkspace } : {}),
         ...(managerMaxConcurrency !== undefined
@@ -697,6 +761,7 @@ function ConnectionsPanel({
     setFeishuSetup(null);
     setFeishuAutoConnectAttemptedSessionId(null);
     setFeishuAutoConnecting(false);
+    setAdvancedSectionKeys([]);
     form.resetFields();
     form.setFieldsValue({
       provider_type: "weixin",
@@ -706,6 +771,8 @@ function ConnectionsPanel({
       event_connection_enabled: true,
       agent_config: {
         mode: "manager",
+        security_mode: "owner_manager",
+        workspace_allowed_paths_text: "",
         manager_session_scope: "per_conversation",
         manager_max_concurrency: 4,
         chat_max_concurrency: 4,
@@ -725,6 +792,7 @@ function ConnectionsPanel({
     setFeishuSetup(null);
     setFeishuAutoConnectAttemptedSessionId(null);
     setFeishuAutoConnecting(false);
+    setAdvancedSectionKeys([]);
     form.setFieldsValue({
       ...provider,
       owner_auth_enabled: imGatewayApi.effectiveOwnerAuthEnabled(provider),
@@ -732,6 +800,10 @@ function ConnectionsPanel({
       app_secret: undefined,
       agent_config: {
         mode: imGatewayApi.effectiveProviderMode(provider),
+        security_mode: imGatewayApi.effectiveSecurityMode(provider),
+        workspace_allowed_paths_text: imGatewayApi
+          .effectiveWorkspaceAllowedPaths(provider)
+          .join("\n"),
         manager_session_scope: imGatewayApi.effectiveManagerSessionScope(provider),
         manager_workspace: provider.agent_config?.manager_workspace,
         manager_max_concurrency: provider.agent_config?.manager_max_concurrency ?? 4,
@@ -791,11 +863,19 @@ function ConnectionsPanel({
       non_owner_dm_policy: "deny",
       event_connection_enabled: true,
       agent_config: {
+        mode: "manager",
+        security_mode: "owner_manager",
+        workspace_allowed_paths_text: "",
+        manager_session_scope: "per_conversation",
+        manager_max_concurrency: 4,
+        chat_max_concurrency: 4,
+        manager_show_worker_progress_card: true,
         group_reply_in_thread: true,
         runner: "__inherit__",
       },
       group_thread_auto_follow: imGatewayApi.effectiveGroupThreadAutoFollow(null),
     });
+    setAdvancedSectionKeys([]);
     setCreatedProvider(null);
     setCreateStep(1);
     if (nextType === "feishu") {
@@ -864,6 +944,11 @@ function ConnectionsPanel({
         app_secret: undefined,
         agent_config: {
           mode: imGatewayApi.effectiveProviderMode(provider),
+          security_mode: imGatewayApi.effectiveSecurityMode(provider),
+          workspace_allowed_paths_text: imGatewayApi
+            .effectiveWorkspaceAllowedPaths(provider)
+            .join("\n"),
+          manager_session_scope: imGatewayApi.effectiveManagerSessionScope(provider),
           manager_workspace: provider.agent_config?.manager_workspace,
           manager_max_concurrency: provider.agent_config?.manager_max_concurrency ?? 4,
           chat_max_concurrency: provider.agent_config?.chat_max_concurrency ?? 4,
@@ -878,6 +963,7 @@ function ConnectionsPanel({
         },
         group_thread_auto_follow: imGatewayApi.effectiveGroupThreadAutoFollow(provider),
       });
+      setAdvancedSectionKeys([]);
       setCreateStep(2);
       message.success(t("imGateway.feishu.providerConnected"));
       onRefresh();
@@ -1092,15 +1178,31 @@ function ConnectionsPanel({
           setCreatedProvider(provider);
           form.setFieldsValue({
             ...provider,
+            owner_auth_enabled: imGatewayApi.effectiveOwnerAuthEnabled(provider),
+            non_owner_dm_policy: imGatewayApi.effectiveNonOwnerDmPolicy(provider),
             app_secret: undefined,
             agent_config: {
+              mode: imGatewayApi.effectiveProviderMode(provider),
+              security_mode: imGatewayApi.effectiveSecurityMode(provider),
+              workspace_allowed_paths_text: imGatewayApi
+                .effectiveWorkspaceAllowedPaths(provider)
+                .join("\n"),
+              manager_session_scope: imGatewayApi.effectiveManagerSessionScope(provider),
+              manager_workspace: provider.agent_config?.manager_workspace,
+              manager_max_concurrency: provider.agent_config?.manager_max_concurrency ?? 4,
+              chat_max_concurrency: provider.agent_config?.chat_max_concurrency ?? 4,
+              manager_show_worker_progress_card:
+                provider.agent_config?.manager_show_worker_progress_card ?? true,
+              group_reply_in_thread: imGatewayApi.effectiveGroupReplyInThread(provider),
               runner: providerRunnerFormValue(provider),
               work_dir: provider.agent_config?.work_dir,
               base_instructions: provider.agent_config?.base_instructions,
               developer_instructions: provider.agent_config?.developer_instructions,
               user_instructions: provider.agent_config?.user_instructions,
             },
+            group_thread_auto_follow: imGatewayApi.effectiveGroupThreadAutoFollow(provider),
           });
+          setAdvancedSectionKeys([]);
           setCreateStep(2);
           setWeixinLogin(null);
           message.success(t("imGateway.weixin.loginCompleted"));
@@ -1277,6 +1379,33 @@ function ConnectionsPanel({
     }
   };
 
+  const renderSecurityModeTag = (provider: ImProviderConfig) => {
+    const mode = imGatewayApi.effectiveSecurityMode(provider);
+    const color =
+      mode === "strict_application"
+        ? "orange"
+        : mode === "workspace_scoped"
+        ? "green"
+        : "blue";
+    const label =
+      mode === "strict_application"
+        ? t("imGateway.securityMode.strictApplication")
+        : mode === "workspace_scoped"
+        ? t("imGateway.securityMode.workspaceScoped")
+        : t("imGateway.securityMode.ownerManager");
+    return (
+      <Tooltip title={t("imGateway.securityMode.hint")}>
+        <Tag
+          color={color}
+          icon={<SafetyCertificateOutlined />}
+          data-testid={`settings-im-provider-security-mode-tag-${provider.id}`}
+        >
+          {label}
+        </Tag>
+      </Tooltip>
+    );
+  };
+
   const addProviderOkText = editingProvider
     ? t("common.save")
     : createStep === 0
@@ -1440,6 +1569,7 @@ function ConnectionsPanel({
                       <Tag>
                         {p.event_connection_enabled ? t("imGateway.connectionMode.longConnection") : t("imGateway.connectionMode.webhook")}
                       </Tag>
+                      {renderSecurityModeTag(p)}
                       {displayRunnerLabel(p) ? (
                         <Tag color="geekblue">
                           {displayRunnerLabel(p)}
@@ -1658,6 +1788,7 @@ function ConnectionsPanel({
                         <Tag>
                           {p.event_connection_enabled ? t("imGateway.connectionMode.longConnection") : t("imGateway.connectionMode.webhook")}
                         </Tag>
+                        {renderSecurityModeTag(p)}
                       </Space>
                     }
                     extra={
@@ -2029,6 +2160,7 @@ function ConnectionsPanel({
           setFeishuSetup(null);
           setFeishuAutoConnectAttemptedSessionId(null);
           setFeishuAutoConnecting(false);
+          setAdvancedSectionKeys([]);
           form.resetFields();
         }}
         okText={addProviderOkText}
@@ -2240,422 +2372,632 @@ function ConnectionsPanel({
             ) : null
           )}
           {(editingProvider || createStep === 2) && (
-            <>
-              {selectedProviderType === "feishu" && (
-                <Alert
-                  type="info"
-                  showIcon
-                  style={{ marginBottom: 14 }}
-                  message={t("imGateway.feishuPermission.title")}
-                  description={
-                    <span>
-                      {t("imGateway.feishuPermission.part1")}
-                      <Text code>im.chat.member.bot.added_v1</Text>{" "}
-                      {t("imGateway.feishuPermission.part2")}
-                      <Text code>im:chat.members:bot_access</Text>
-                      {t("imGateway.feishuPermission.part3")}{" "}
-                      <Text code>im:message.group_msg</Text>
-                      {t("imGateway.feishuPermission.part4")}
-                    </span>
-                  }
-                />
-              )}
-          <Form.Item name="display_name" label={t("imGateway.field.displayName")}>
-            <Input placeholder={t("imGateway.field.displayNamePlaceholder")} />
-          </Form.Item>
-          <Form.Item name="enabled" label={t("common.enabled")} valuePropName="checked">
-            <Switch />
-          </Form.Item>
-          <Form.Item name="owner_open_id" label={t("imGateway.field.ownerOpenId")}>
-            <Input placeholder={t("imGateway.field.ownerOpenIdPlaceholder")} />
-          </Form.Item>
-          {selectedProviderType === "feishu" && (
-            <Form.Item
-              name="owner_auth_enabled"
-              label={t("imGateway.ownerAuth.label")}
-              valuePropName="checked"
-              extra={<Text type="secondary">{t("imGateway.ownerAuth.hint")}</Text>}
-            >
-              <Switch data-testid="settings-im-provider-owner-auth-switch" />
-            </Form.Item>
-          )}
-          {selectedProviderType === "feishu" && (
-            <>
-              <Form.Item
-                name="non_owner_dm_policy"
-                label={t("imGateway.nonOwnerDmPolicy.label")}
-                extra={<Text type="secondary">{t("imGateway.nonOwnerDmPolicy.hint")}</Text>}
-              >
-                <Radio.Group data-testid="settings-im-provider-non-owner-dm-policy">
-                  <Space direction="vertical" size={8} style={{ width: "100%" }}>
-                    <Radio
-                      value="deny"
-                      data-testid="settings-im-provider-non-owner-dm-policy-deny"
-                    >
-                      <Space direction="vertical" size={0}>
-                        <Text strong>{t("imGateway.nonOwnerDmPolicy.optionDeny")}</Text>
-                        <Text type="secondary" style={{ fontSize: 12 }}>
-                          {t("imGateway.nonOwnerDmPolicy.optionDenyDesc")}
-                        </Text>
-                      </Space>
-                    </Radio>
-                    <Radio
-                      value="allow"
-                      data-testid="settings-im-provider-non-owner-dm-policy-allow"
-                    >
-                      <Space direction="vertical" size={0}>
-                        <Text strong>{t("imGateway.nonOwnerDmPolicy.optionAllow")}</Text>
-                        <Text type="secondary" style={{ fontSize: 12 }}>
-                          {t("imGateway.nonOwnerDmPolicy.optionAllowDesc")}
-                        </Text>
-                      </Space>
-                    </Radio>
-                    <Radio
-                      value="create_group"
-                      data-testid="settings-im-provider-non-owner-dm-policy-create-group"
-                    >
-                      <Space direction="vertical" size={0}>
-                        <Text strong>{t("imGateway.nonOwnerDmPolicy.optionCreateGroup")}</Text>
-                        <Text type="secondary" style={{ fontSize: 12 }}>
-                          {t("imGateway.nonOwnerDmPolicy.optionCreateGroupDesc")}
-                        </Text>
-                      </Space>
-                    </Radio>
+            <Space direction="vertical" size={14} style={{ width: "100%" }}>
+              <Card
+                size="small"
+                data-testid="settings-im-provider-core-section"
+                style={{
+                  borderColor: token.colorBorderSecondary,
+                  background: token.colorBgContainer,
+                }}
+                title={
+                  <Space direction="vertical" size={0}>
+                    <Text strong>{t("imGateway.providerForm.coreSectionTitle")}</Text>
+                    <Text type="secondary" style={{ fontSize: 12, fontWeight: 400 }}>
+                      {t("imGateway.providerForm.coreSectionDesc")}
+                    </Text>
                   </Space>
-                </Radio.Group>
-              </Form.Item>
-              {selectedNonOwnerDmPolicy === "create_group" && (
-                <Space direction="vertical" size={8} style={{ width: "100%", marginBottom: 14 }}>
-                  <Alert
-                    type="info"
-                    showIcon
-                    data-testid="settings-im-provider-create-group-scope-hint"
-                    message={t("imGateway.nonOwnerDmPolicy.createGroupScopeHint")}
-                  />
-                  {!watchedOwnerOpenId?.trim() && (
-                    <Alert
-                      type="warning"
-                      showIcon
-                      data-testid="settings-im-provider-create-group-missing-owner-warning"
-                      message={t("imGateway.nonOwnerDmPolicy.missingOwnerWarning")}
-                    />
-                  )}
-                </Space>
-              )}
-            </>
-          )}
-          {editingProvider && (
-            <>
-              <Form.Item name="app_id" label={t("imGateway.field.appId")}>
-                <Input
-                  placeholder={
-                    selectedProviderType === "weixin"
-                      ? t("imGateway.field.appIdWeixinPlaceholder")
-                      : t("imGateway.field.appIdPlaceholder")
-                  }
-                  disabled={selectedProviderType === "weixin"}
-                />
-              </Form.Item>
-              <Form.Item
-                name="app_secret"
-                label={selectedProviderType === "weixin" ? t("imGateway.field.botToken") : t("imGateway.field.appSecret")}
-                extra={
-                  selectedProviderType === "weixin"
-                    ? t("imGateway.field.botTokenHint")
-                    : t("imGateway.field.appSecretHint")
                 }
               >
-                <Input.Password
-                  placeholder={
-                    selectedProviderType === "weixin"
-                      ? t("imGateway.field.botTokenPlaceholder")
-                      : t("imGateway.field.appSecretPlaceholder")
-                  }
-                />
-              </Form.Item>
-            </>
-          )}
-          <Form.Item
-            name={["agent_config", "mode"]}
-            label={t("imGateway.mode.label")}
-            extra={
-              <Text type="secondary">
-                {t("imGateway.mode.hint")}
-              </Text>
-            }
-          >
-            <Select
-              data-testid="settings-im-provider-mode-select"
-              options={[
-                { label: t("imGateway.mode.managerOption"), value: "manager" },
-                { label: t("imGateway.mode.directOption"), value: "direct" },
-              ]}
-            />
-          </Form.Item>
-          <Form.Item
-            name={["agent_config", "manager_session_scope"]}
-            label={t("imGateway.manager.sessionScope")}
-            extra={
-              <Text type="secondary">
-                {t("imGateway.manager.sessionScopeHint")}
-              </Text>
-            }
-          >
-            <Select
-              data-testid="settings-im-provider-manager-session-scope-select"
-              options={[
-                {
-                  label: t("imGateway.manager.sessionScopePerConversation"),
-                  value: "per_conversation",
-                },
-                {
-                  label: t("imGateway.manager.sessionScopeUnified"),
-                  value: "unified",
-                },
-              ]}
-            />
-          </Form.Item>
-          <Form.Item
-            name={["agent_config", "manager_workspace"]}
-            label={t("imGateway.manager.workspaceOverride")}
-            extra={
-              <Text type="secondary">
-                {t("imGateway.manager.workspaceOverrideHint")}
-              </Text>
-            }
-          >
-            <Input
-              placeholder={t("imGateway.manager.workspaceOverridePlaceholder")}
-            />
-          </Form.Item>
-          <Form.Item
-            name={["agent_config", "manager_max_concurrency"]}
-            label={t("imGateway.manager.maxConcurrency")}
-          >
-            <Select
-              options={[1, 2, 3, 4, 6, 8, 12, 16].map((n) => ({
-                label: String(n),
-                value: n,
-              }))}
-            />
-          </Form.Item>
-          <Form.Item
-            name={["agent_config", "chat_max_concurrency"]}
-            label={t("imGateway.manager.chatMaxConcurrency")}
-            extra={
-              <Text type="secondary">
-                {t("imGateway.manager.chatMaxConcurrencyHint")}
-              </Text>
-            }
-          >
-            <Select
-              data-testid="settings-im-provider-chat-max-concurrency-select"
-              options={[1, 2, 3, 4, 6, 8, 12, 16].map((n) => ({
-                label: String(n),
-                value: n,
-              }))}
-            />
-          </Form.Item>
-          <Form.Item
-            name={["agent_config", "manager_show_worker_progress_card"]}
-            label={t("imGateway.manager.showWorkerProgressCard")}
-            valuePropName="checked"
-            extra={
-              <Text type="secondary">
-                {t("imGateway.manager.showWorkerProgressCardHint")}
-              </Text>
-            }
-          >
-            <Switch />
-          </Form.Item>
-          {selectedProviderType === "feishu" && (
-            <Form.Item
-              name={["agent_config", "group_reply_in_thread"]}
-              label={t("imGateway.groupReplyInThread.label")}
-              valuePropName="checked"
-              extra={
-                <Text type="secondary">
-                  {t("imGateway.groupReplyInThread.hint")}
-                </Text>
-              }
-            >
-              <Switch data-testid="settings-im-provider-group-reply-in-thread-switch" />
-            </Form.Item>
-          )}
-          {selectedProviderType === "feishu" && (
-            <>
-              <Form.Item
-                name={["group_thread_auto_follow", "policy"]}
-                label={t("imGateway.groupThreadAutoFollow.label")}
-                extra={
-                  <Text type="secondary">
-                    {t("imGateway.groupThreadAutoFollow.hint")}
-                  </Text>
-                }
-              >
-                <Select
-                  data-testid="settings-im-provider-group-auto-follow-policy-select"
-                  options={[
-                    {
-                      value: "mention_only",
-                      label: t("imGateway.groupThreadAutoFollow.mentionOnly"),
-                    },
-                    {
-                      value: "auto_selective",
-                      label: t("imGateway.groupThreadAutoFollow.autoSelective"),
-                    },
-                  ]}
-                />
-              </Form.Item>
-              {selectedAutoFollowPolicy === "auto_selective" && (
-                <>
+                <div
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "minmax(0, 1fr) auto",
+                    gap: "0 16px",
+                    alignItems: "start",
+                  }}
+                >
+                  <Form.Item name="display_name" label={t("imGateway.field.displayName")}>
+                    <Input placeholder={t("imGateway.field.displayNamePlaceholder")} />
+                  </Form.Item>
                   <Form.Item
-                    name={["group_thread_auto_follow", "triage_mode"]}
-                    label={t("imGateway.groupThreadAutoFollow.triageMode")}
-                    extra={
-                      <Text type="secondary">
-                        {t("imGateway.groupThreadAutoFollow.triageModeHint")}
-                      </Text>
-                    }
+                    name="enabled"
+                    label={t("common.enabled")}
+                    valuePropName="checked"
                   >
-                    <Select
-                      data-testid="settings-im-provider-group-auto-follow-triage-select"
-                      options={[
+                    <Switch />
+                  </Form.Item>
+                </div>
+
+                <Form.Item name="owner_open_id" label={t("imGateway.field.ownerOpenId")}>
+                  <Input placeholder={t("imGateway.field.ownerOpenIdPlaceholder")} />
+                </Form.Item>
+
+                {selectedProviderType === "feishu" && (
+                  <Form.Item
+                    name="owner_auth_enabled"
+                    label={t("imGateway.ownerAuth.label")}
+                    valuePropName="checked"
+                    extra={<Text type="secondary">{t("imGateway.ownerAuth.hint")}</Text>}
+                  >
+                    <Switch data-testid="settings-im-provider-owner-auth-switch" />
+                  </Form.Item>
+                )}
+
+                <Form.Item
+                  name={["agent_config", "security_mode"]}
+                  label={t("imGateway.securityMode.label")}
+                  extra={<Text type="secondary">{t("imGateway.securityMode.hint")}</Text>}
+                >
+                  <Select
+                    data-testid="settings-im-provider-security-mode-select"
+                    options={[
+                      {
+                        label: t("imGateway.securityMode.ownerManagerOption"),
+                        value: "owner_manager",
+                      },
+                      {
+                        label: t("imGateway.securityMode.workspaceScopedOption"),
+                        value: "workspace_scoped",
+                      },
+                      {
+                        label: t("imGateway.securityMode.strictApplicationOption"),
+                        value: "strict_application",
+                      },
+                    ]}
+                  />
+                </Form.Item>
+
+                {selectedSecurityMode === "workspace_scoped" && (
+                  <>
+                    <Alert
+                      type="info"
+                      showIcon
+                      style={{ marginBottom: 12 }}
+                      data-testid="settings-im-provider-workspace-scoped-alert"
+                      message={t("imGateway.securityMode.workspaceScopedHint")}
+                    />
+                    <Form.Item
+                      name={["agent_config", "workspace_allowed_paths_text"]}
+                      label={t("imGateway.securityMode.allowedPathsLabel")}
+                      extra={
+                        <Text type="secondary">
+                          {t("imGateway.securityMode.allowedPathsHint")}
+                        </Text>
+                      }
+                      rules={[
                         {
-                          value: "lightweight",
-                          label: t("imGateway.groupThreadAutoFollow.triageLightweight"),
-                        },
-                        {
-                          value: "direct_no_action",
-                          label: t("imGateway.groupThreadAutoFollow.triageDirectNoAction"),
+                          validator: async (_, value: string | undefined) => {
+                            if (!value || !value.trim()) return;
+                            const lines = value.split(/\r?\n/);
+                            if (lines.some((line) => !isValidAbsoluteAllowedPath(line))) {
+                              throw new Error(t("imGateway.securityMode.allowedPathsInvalid"));
+                            }
+                          },
                         },
                       ]}
-                    />
-                  </Form.Item>
-                  <Form.Item
-                    name={["group_thread_auto_follow", "debounce_ms"]}
-                    label={t("imGateway.groupThreadAutoFollow.debounceMs")}
-                    extra={
-                      <Text type="secondary">
-                        {t("imGateway.groupThreadAutoFollow.debounceMsHint")}
+                    >
+                      <Input.TextArea
+                        rows={3}
+                        data-testid="settings-im-provider-workspace-allowed-paths-input"
+                        placeholder={t("imGateway.securityMode.allowedPathsPlaceholder")}
+                      />
+                    </Form.Item>
+                  </>
+                )}
+
+                {selectedSecurityMode === "strict_application" && (
+                  <Alert
+                    type="warning"
+                    showIcon
+                    style={{ marginBottom: 14 }}
+                    data-testid="settings-im-provider-strict-mode-alert"
+                    message={t("imGateway.securityMode.strictHint")}
+                  />
+                )}
+
+                {selectedProviderType === "feishu" && (
+                  <>
+                    <Form.Item
+                      name="non_owner_dm_policy"
+                      label={t("imGateway.nonOwnerDmPolicy.label")}
+                      extra={<Text type="secondary">{t("imGateway.nonOwnerDmPolicy.hint")}</Text>}
+                    >
+                      <Radio.Group data-testid="settings-im-provider-non-owner-dm-policy">
+                        <Space direction="vertical" size={8} style={{ width: "100%" }}>
+                          <Radio
+                            value="deny"
+                            data-testid="settings-im-provider-non-owner-dm-policy-deny"
+                          >
+                            <Space direction="vertical" size={0}>
+                              <Text strong>{t("imGateway.nonOwnerDmPolicy.optionDeny")}</Text>
+                              <Text type="secondary" style={{ fontSize: 12 }}>
+                                {t("imGateway.nonOwnerDmPolicy.optionDenyDesc")}
+                              </Text>
+                            </Space>
+                          </Radio>
+                          <Radio
+                            value="allow"
+                            data-testid="settings-im-provider-non-owner-dm-policy-allow"
+                          >
+                            <Space direction="vertical" size={0}>
+                              <Text strong>{t("imGateway.nonOwnerDmPolicy.optionAllow")}</Text>
+                              <Text type="secondary" style={{ fontSize: 12 }}>
+                                {t("imGateway.nonOwnerDmPolicy.optionAllowDesc")}
+                              </Text>
+                            </Space>
+                          </Radio>
+                          <Radio
+                            value="create_group"
+                            data-testid="settings-im-provider-non-owner-dm-policy-create-group"
+                          >
+                            <Space direction="vertical" size={0}>
+                              <Text strong>
+                                {t("imGateway.nonOwnerDmPolicy.optionCreateGroup")}
+                              </Text>
+                              <Text type="secondary" style={{ fontSize: 12 }}>
+                                {t("imGateway.nonOwnerDmPolicy.optionCreateGroupDesc")}
+                              </Text>
+                            </Space>
+                          </Radio>
+                        </Space>
+                      </Radio.Group>
+                    </Form.Item>
+                    {selectedNonOwnerDmPolicy === "create_group" && (
+                      <Space
+                        direction="vertical"
+                        size={8}
+                        style={{ width: "100%", marginBottom: 14 }}
+                      >
+                        <Alert
+                          type="info"
+                          showIcon
+                          data-testid="settings-im-provider-create-group-scope-hint"
+                          message={t("imGateway.nonOwnerDmPolicy.createGroupScopeHint")}
+                        />
+                        {!watchedOwnerOpenId?.trim() && (
+                          <Alert
+                            type="warning"
+                            showIcon
+                            data-testid="settings-im-provider-create-group-missing-owner-warning"
+                            message={t("imGateway.nonOwnerDmPolicy.missingOwnerWarning")}
+                          />
+                        )}
+                      </Space>
+                    )}
+                  </>
+                )}
+
+                <Form.Item
+                  name={["agent_config", "mode"]}
+                  label={t("imGateway.mode.label")}
+                  extra={<Text type="secondary">{t("imGateway.mode.hint")}</Text>}
+                >
+                  <Select
+                    data-testid="settings-im-provider-mode-select"
+                    options={[
+                      { label: t("imGateway.mode.managerOption"), value: "manager" },
+                      { label: t("imGateway.mode.directOption"), value: "direct" },
+                    ]}
+                  />
+                </Form.Item>
+
+                {editingProvider && (
+                  <>
+                    <Divider titlePlacement="start" plain style={{ margin: "12px 0" }}>
+                      <Text type="secondary" style={{ fontSize: 12 }}>
+                        {t("imGateway.providerForm.credentialsSubsection")}
                       </Text>
-                    }
-                  >
-                    <InputNumber min={0} max={30000} step={500} style={{ width: "100%" }} />
-                  </Form.Item>
-                  <Form.Item
-                    name={["group_thread_auto_follow", "confidence_threshold"]}
-                    label={t("imGateway.groupThreadAutoFollow.confidenceThreshold")}
-                    extra={
-                      <Text type="secondary">
-                        {t("imGateway.groupThreadAutoFollow.confidenceThresholdHint")}
-                      </Text>
-                    }
-                  >
-                    <InputNumber min={0} max={1} step={0.05} style={{ width: "100%" }} />
-                  </Form.Item>
-                  <Form.Item
-                    name={["group_thread_auto_follow", "idle_ttl_hours"]}
-                    label={t("imGateway.groupThreadAutoFollow.idleTtlHours")}
-                    extra={
-                      <Text type="secondary">
-                        {t("imGateway.groupThreadAutoFollow.idleTtlHoursHint")}
-                      </Text>
-                    }
-                  >
-                    <InputNumber min={1} max={720} step={1} style={{ width: "100%" }} />
-                  </Form.Item>
-                  <Form.Item
-                    name={["group_thread_auto_follow", "allow_non_owner_worker_relay"]}
-                    label={t("imGateway.groupThreadAutoFollow.allowNonOwnerWorkerRelay")}
-                    valuePropName="checked"
-                    extra={
-                      <Text type="secondary">
-                        {t("imGateway.groupThreadAutoFollow.allowNonOwnerWorkerRelayHint")}
-                      </Text>
-                    }
-                  >
-                    <Switch data-testid="settings-im-provider-allow-non-owner-relay-switch" />
-                  </Form.Item>
-                </>
-              )}
-            </>
-          )}
-          <Form.Item
-            name={["agent_config", "runner"]}
-            label={t("imGateway.field.agentRunner")}
-            extra={
-              <Text type="secondary">
-                {t("imGateway.form.runnerHint", { runner: inheritedRunner })}
-              </Text>
-            }
-          >
-            <Select options={agentRunnerOptions} />
-          </Form.Item>
-          <Form.Item
-            name={["agent_config", "work_dir"]}
-            label={t("imGateway.field.agentWorkingDirectory")}
-            extra={
-              <Text type="secondary">
-                {t("imGateway.form.inheritsPrefix")}
-                <Text code>{inheritedWorkDir}</Text>
-                {t("imGateway.form.workDirOverrideHint")}
-              </Text>
-            }
-          >
-            <Input placeholder={inheritedWorkDir} />
-          </Form.Item>
-          <Form.Item
-            name={["agent_config", "base_instructions"]}
-            extra={
-              <Text type="secondary">
-                {t("imGateway.form.baseInstructionsHint")}
-              </Text>
-            }
-          >
-            <LongTextModalField
-              label={t("imGateway.field.baseInstructions")}
-              placeholder={inheritedBaseInstructions}
-              testId="settings-im-provider-base-instructions"
-              copyPlaceholderLabel={t("imGateway.form.copyInheritedIntoEditor")}
-            />
-          </Form.Item>
-          <Form.Item
-            name={["agent_config", "developer_instructions"]}
-            extra={
-              <Text type="secondary">
-                {t("imGateway.form.everyMessageHint", { value: inheritedDeveloperInstructions })}
-              </Text>
-            }
-          >
-            <LongTextModalField
-              label={t("imGateway.field.developerInstructions")}
-              placeholder={inheritedDeveloperInstructions}
-              testId="settings-im-provider-developer-instructions"
-            />
-          </Form.Item>
-          <Form.Item
-            name={["agent_config", "user_instructions"]}
-            extra={
-              <Text type="secondary">
-                {t("imGateway.form.everyMessageHint", { value: inheritedUserInstructions })}
-              </Text>
-            }
-          >
-            <LongTextModalField
-              label={t("imGateway.field.userInstructions")}
-              placeholder={inheritedUserInstructions}
-              testId="settings-im-provider-user-instructions"
-            />
-          </Form.Item>
-          <Form.Item
-            name="event_connection_enabled"
-            hidden
-            initialValue={true}
-          >
-            <Switch />
-          </Form.Item>
-            </>
+                    </Divider>
+                    <Form.Item name="app_id" label={t("imGateway.field.appId")}>
+                      <Input
+                        placeholder={
+                          selectedProviderType === "weixin"
+                            ? t("imGateway.field.appIdWeixinPlaceholder")
+                            : t("imGateway.field.appIdPlaceholder")
+                        }
+                        disabled={selectedProviderType === "weixin"}
+                      />
+                    </Form.Item>
+                    <Form.Item
+                      name="app_secret"
+                      label={
+                        selectedProviderType === "weixin"
+                          ? t("imGateway.field.botToken")
+                          : t("imGateway.field.appSecret")
+                      }
+                      extra={
+                        selectedProviderType === "weixin"
+                          ? t("imGateway.field.botTokenHint")
+                          : t("imGateway.field.appSecretHint")
+                      }
+                      style={{ marginBottom: 0 }}
+                    >
+                      <Input.Password
+                        placeholder={
+                          selectedProviderType === "weixin"
+                            ? t("imGateway.field.botTokenPlaceholder")
+                            : t("imGateway.field.appSecretPlaceholder")
+                        }
+                      />
+                    </Form.Item>
+                  </>
+                )}
+              </Card>
+
+              <Collapse
+                size="small"
+                activeKey={advancedSectionKeys}
+                onChange={(keys) =>
+                  setAdvancedSectionKeys(
+                    Array.isArray(keys) ? keys.map(String) : keys ? [String(keys)] : [],
+                  )
+                }
+                data-testid="settings-im-provider-advanced-collapse"
+                items={[
+                  {
+                    key: "advanced",
+                    forceRender: true,
+                    label: (
+                      <Space direction="vertical" size={0}>
+                        <Text strong>{t("imGateway.providerForm.advancedSectionTitle")}</Text>
+                        <Text type="secondary" style={{ fontSize: 12 }}>
+                          {t("imGateway.providerForm.advancedSectionDesc")}
+                        </Text>
+                      </Space>
+                    ),
+                    children: (
+                      <Space direction="vertical" size={16} style={{ width: "100%" }}>
+                        <div data-testid="settings-im-provider-advanced-session">
+                          <Divider titlePlacement="start" plain style={{ margin: "0 0 12px" }}>
+                            <Text strong style={{ fontSize: 12 }}>
+                              {t("imGateway.providerForm.groupSessionConcurrency")}
+                            </Text>
+                          </Divider>
+                          <Form.Item
+                            name={["agent_config", "manager_session_scope"]}
+                            label={t("imGateway.manager.sessionScope")}
+                            extra={
+                              <Text type="secondary">
+                                {t("imGateway.manager.sessionScopeHint")}
+                              </Text>
+                            }
+                          >
+                            <Select
+                              data-testid="settings-im-provider-manager-session-scope-select"
+                              options={[
+                                {
+                                  label: t("imGateway.manager.sessionScopePerConversation"),
+                                  value: "per_conversation",
+                                },
+                                {
+                                  label: t("imGateway.manager.sessionScopeUnified"),
+                                  value: "unified",
+                                },
+                              ]}
+                            />
+                          </Form.Item>
+                          <div
+                            style={{
+                              display: "grid",
+                              gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
+                              gap: "0 16px",
+                            }}
+                          >
+                            <Form.Item
+                              name={["agent_config", "manager_max_concurrency"]}
+                              label={t("imGateway.manager.maxConcurrency")}
+                            >
+                              <Select
+                                options={[1, 2, 3, 4, 6, 8, 12, 16].map((n) => ({
+                                  label: String(n),
+                                  value: n,
+                                }))}
+                              />
+                            </Form.Item>
+                            <Form.Item
+                              name={["agent_config", "chat_max_concurrency"]}
+                              label={t("imGateway.manager.chatMaxConcurrency")}
+                              extra={
+                                <Text type="secondary">
+                                  {t("imGateway.manager.chatMaxConcurrencyHint")}
+                                </Text>
+                              }
+                            >
+                              <Select
+                                data-testid="settings-im-provider-chat-max-concurrency-select"
+                                options={[1, 2, 3, 4, 6, 8, 12, 16].map((n) => ({
+                                  label: String(n),
+                                  value: n,
+                                }))}
+                              />
+                            </Form.Item>
+                          </div>
+                          <Form.Item
+                            name={["agent_config", "manager_show_worker_progress_card"]}
+                            label={t("imGateway.manager.showWorkerProgressCard")}
+                            valuePropName="checked"
+                            extra={
+                              <Text type="secondary">
+                                {t("imGateway.manager.showWorkerProgressCardHint")}
+                              </Text>
+                            }
+                          >
+                            <Switch />
+                          </Form.Item>
+                          <Form.Item
+                            name={["agent_config", "manager_workspace"]}
+                            label={t("imGateway.manager.workspaceOverride")}
+                            extra={
+                              <Text type="secondary">
+                                {t("imGateway.manager.workspaceOverrideHint")}
+                              </Text>
+                            }
+                            style={{ marginBottom: 0 }}
+                          >
+                            <Input
+                              placeholder={t("imGateway.manager.workspaceOverridePlaceholder")}
+                            />
+                          </Form.Item>
+                        </div>
+
+                        {selectedProviderType === "feishu" && (
+                          <div data-testid="settings-im-provider-advanced-group">
+                            <Divider titlePlacement="start" plain style={{ margin: "0 0 12px" }}>
+                              <Text strong style={{ fontSize: 12 }}>
+                                {t("imGateway.providerForm.groupCollaboration")}
+                              </Text>
+                            </Divider>
+                            <Alert
+                              type="info"
+                              showIcon
+                              style={{ marginBottom: 14 }}
+                              message={t("imGateway.feishuPermission.title")}
+                              description={
+                                <span>
+                                  {t("imGateway.feishuPermission.part1")}
+                                  <Text code>im.chat.member.bot.added_v1</Text>{" "}
+                                  {t("imGateway.feishuPermission.part2")}
+                                  <Text code>im:chat.members:bot_access</Text>
+                                  {t("imGateway.feishuPermission.part3")}{" "}
+                                  <Text code>im:message.group_msg</Text>
+                                  {t("imGateway.feishuPermission.part4")}
+                                </span>
+                              }
+                            />
+                            <Form.Item
+                              name={["agent_config", "group_reply_in_thread"]}
+                              label={t("imGateway.groupReplyInThread.label")}
+                              valuePropName="checked"
+                              extra={
+                                <Text type="secondary">
+                                  {t("imGateway.groupReplyInThread.hint")}
+                                </Text>
+                              }
+                            >
+                              <Switch data-testid="settings-im-provider-group-reply-in-thread-switch" />
+                            </Form.Item>
+                            <Form.Item
+                              name={["group_thread_auto_follow", "policy"]}
+                              label={t("imGateway.groupThreadAutoFollow.label")}
+                              extra={
+                                <Text type="secondary">
+                                  {t("imGateway.groupThreadAutoFollow.hint")}
+                                </Text>
+                              }
+                            >
+                              <Select
+                                data-testid="settings-im-provider-group-auto-follow-policy-select"
+                                options={[
+                                  {
+                                    value: "mention_only",
+                                    label: t("imGateway.groupThreadAutoFollow.mentionOnly"),
+                                  },
+                                  {
+                                    value: "auto_selective",
+                                    label: t("imGateway.groupThreadAutoFollow.autoSelective"),
+                                  },
+                                ]}
+                              />
+                            </Form.Item>
+                            {selectedAutoFollowPolicy === "auto_selective" && (
+                              <>
+                                <Form.Item
+                                  name={["group_thread_auto_follow", "triage_mode"]}
+                                  label={t("imGateway.groupThreadAutoFollow.triageMode")}
+                                  extra={
+                                    <Text type="secondary">
+                                      {t("imGateway.groupThreadAutoFollow.triageModeHint")}
+                                    </Text>
+                                  }
+                                >
+                                  <Select
+                                    data-testid="settings-im-provider-group-auto-follow-triage-select"
+                                    options={[
+                                      {
+                                        value: "lightweight",
+                                        label: t(
+                                          "imGateway.groupThreadAutoFollow.triageLightweight",
+                                        ),
+                                      },
+                                      {
+                                        value: "direct_no_action",
+                                        label: t(
+                                          "imGateway.groupThreadAutoFollow.triageDirectNoAction",
+                                        ),
+                                      },
+                                    ]}
+                                  />
+                                </Form.Item>
+                                <div
+                                  style={{
+                                    display: "grid",
+                                    gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))",
+                                    gap: "0 12px",
+                                  }}
+                                >
+                                  <Form.Item
+                                    name={["group_thread_auto_follow", "debounce_ms"]}
+                                    label={t("imGateway.groupThreadAutoFollow.debounceMs")}
+                                    extra={
+                                      <Text type="secondary">
+                                        {t("imGateway.groupThreadAutoFollow.debounceMsHint")}
+                                      </Text>
+                                    }
+                                  >
+                                    <InputNumber
+                                      min={0}
+                                      max={30000}
+                                      step={500}
+                                      style={{ width: "100%" }}
+                                    />
+                                  </Form.Item>
+                                  <Form.Item
+                                    name={["group_thread_auto_follow", "confidence_threshold"]}
+                                    label={t("imGateway.groupThreadAutoFollow.confidenceThreshold")}
+                                    extra={
+                                      <Text type="secondary">
+                                        {t(
+                                          "imGateway.groupThreadAutoFollow.confidenceThresholdHint",
+                                        )}
+                                      </Text>
+                                    }
+                                  >
+                                    <InputNumber
+                                      min={0}
+                                      max={1}
+                                      step={0.05}
+                                      style={{ width: "100%" }}
+                                    />
+                                  </Form.Item>
+                                  <Form.Item
+                                    name={["group_thread_auto_follow", "idle_ttl_hours"]}
+                                    label={t("imGateway.groupThreadAutoFollow.idleTtlHours")}
+                                    extra={
+                                      <Text type="secondary">
+                                        {t("imGateway.groupThreadAutoFollow.idleTtlHoursHint")}
+                                      </Text>
+                                    }
+                                  >
+                                    <InputNumber
+                                      min={1}
+                                      max={720}
+                                      step={1}
+                                      style={{ width: "100%" }}
+                                    />
+                                  </Form.Item>
+                                </div>
+                                <Form.Item
+                                  name={["group_thread_auto_follow", "allow_non_owner_worker_relay"]}
+                                  label={t(
+                                    "imGateway.groupThreadAutoFollow.allowNonOwnerWorkerRelay",
+                                  )}
+                                  valuePropName="checked"
+                                  extra={
+                                    <Text type="secondary">
+                                      {t(
+                                        "imGateway.groupThreadAutoFollow.allowNonOwnerWorkerRelayHint",
+                                      )}
+                                    </Text>
+                                  }
+                                  style={{ marginBottom: 0 }}
+                                >
+                                  <Switch data-testid="settings-im-provider-allow-non-owner-relay-switch" />
+                                </Form.Item>
+                              </>
+                            )}
+                          </div>
+                        )}
+
+                        <div data-testid="settings-im-provider-advanced-runtime">
+                          <Divider titlePlacement="start" plain style={{ margin: "0 0 12px" }}>
+                            <Text strong style={{ fontSize: 12 }}>
+                              {t("imGateway.providerForm.groupRuntimePrompts")}
+                            </Text>
+                          </Divider>
+                          <Form.Item
+                            name={["agent_config", "runner"]}
+                            label={t("imGateway.field.agentRunner")}
+                            extra={
+                              <Text type="secondary">
+                                {t("imGateway.form.runnerHint", { runner: inheritedRunner })}
+                              </Text>
+                            }
+                          >
+                            <Select options={agentRunnerOptions} />
+                          </Form.Item>
+                          <Form.Item
+                            name={["agent_config", "work_dir"]}
+                            label={t("imGateway.field.agentWorkingDirectory")}
+                            extra={
+                              <Text type="secondary">
+                                {t("imGateway.form.inheritsPrefix")}
+                                <Text code>{inheritedWorkDir}</Text>
+                                {t("imGateway.form.workDirOverrideHint")}
+                              </Text>
+                            }
+                          >
+                            <Input placeholder={inheritedWorkDir} />
+                          </Form.Item>
+                          <Form.Item
+                            name={["agent_config", "base_instructions"]}
+                            extra={
+                              <Text type="secondary">
+                                {t("imGateway.form.baseInstructionsHint")}
+                              </Text>
+                            }
+                          >
+                            <LongTextModalField
+                              label={t("imGateway.field.baseInstructions")}
+                              placeholder={inheritedBaseInstructions}
+                              testId="settings-im-provider-base-instructions"
+                              copyPlaceholderLabel={t("imGateway.form.copyInheritedIntoEditor")}
+                            />
+                          </Form.Item>
+                          <Form.Item
+                            name={["agent_config", "developer_instructions"]}
+                            extra={
+                              <Text type="secondary">
+                                {t("imGateway.form.everyMessageHint", {
+                                  value: inheritedDeveloperInstructions,
+                                })}
+                              </Text>
+                            }
+                          >
+                            <LongTextModalField
+                              label={t("imGateway.field.developerInstructions")}
+                              placeholder={inheritedDeveloperInstructions}
+                              testId="settings-im-provider-developer-instructions"
+                            />
+                          </Form.Item>
+                          <Form.Item
+                            name={["agent_config", "user_instructions"]}
+                            extra={
+                              <Text type="secondary">
+                                {t("imGateway.form.everyMessageHint", {
+                                  value: inheritedUserInstructions,
+                                })}
+                              </Text>
+                            }
+                            style={{ marginBottom: 0 }}
+                          >
+                            <LongTextModalField
+                              label={t("imGateway.field.userInstructions")}
+                              placeholder={inheritedUserInstructions}
+                              testId="settings-im-provider-user-instructions"
+                            />
+                          </Form.Item>
+                        </div>
+                      </Space>
+                    ),
+                  },
+                ]}
+              />
+
+              <Form.Item name="event_connection_enabled" hidden initialValue={true}>
+                <Switch />
+              </Form.Item>
+            </Space>
           )}
         </Form>
       </Modal>

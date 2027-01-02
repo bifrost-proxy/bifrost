@@ -2625,6 +2625,11 @@ pub(super) async fn run_external_cli_agent_chat(
         );
         if passive_event.is_some() && non_owner_enforcement.is_some() {
             request.adapter_config.sandbox = Some("read-only".into());
+        } else if non_owner_enforcement.is_none() {
+            super::super::manager::apply_workspace_scoped_sandbox(
+                &latest_provider_for_auth,
+                &mut request,
+            );
         }
         let approval_handler = non_owner_enforcement
             .as_ref()

@@ -113,6 +113,10 @@ pub(super) fn command(path: &[&str]) -> Operation {
         }
         ["setting", "grant", "list" | "update" | "revoke"] => Permission,
         ["remote", "computer", "approve-app" | "deny-app" | "clear-app-approval"] => Permission,
+        ["agent", "security"] => Permission,
+        ["agent", "security", "status" | "configure" | "bind" | "revoke" | "pending" | "approve" | "reject" | "audit"] => {
+            Permission
+        }
         ["plugin", "skills"] => PluginSkills,
         ["plugin", "describe"] => PluginDescribe,
         ["plugin", "create" | "enable" | "disable"] => Config,

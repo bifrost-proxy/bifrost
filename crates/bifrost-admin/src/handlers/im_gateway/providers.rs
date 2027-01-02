@@ -79,6 +79,17 @@ pub(super) async fn handle_providers(
                         );
                     }
                 };
+                if let Some(paths) = config
+                    .agent_config
+                    .as_ref()
+                    .and_then(|cfg| cfg.workspace_allowed_paths.as_deref())
+                {
+                    if let Err(err) =
+                        crate::im_gateway::types::normalize_workspace_allowed_paths(paths)
+                    {
+                        return error_response(StatusCode::BAD_REQUEST, &err);
+                    }
+                }
                 let now = now_ms();
                 if config.created_at == 0 {
                     config.created_at = now;

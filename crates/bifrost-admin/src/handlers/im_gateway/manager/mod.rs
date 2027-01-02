@@ -33,6 +33,7 @@ use super::*;
 
 pub(crate) mod callbacks;
 mod codex_turn;
+pub(crate) use codex_turn::apply_workspace_scoped_sandbox;
 pub(crate) mod devices;
 pub(crate) mod followups;
 #[cfg(test)]
@@ -1116,6 +1117,75 @@ fn create_bound_task(
     service.manager_store.create_task(task)
 }
 
+fn canonicalize_or_normalize_path(path: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return canonical;
+    }
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    // Canonicalize the deepest existing ancestor so symlinked roots (e.g. /var -> /private/var
+    // on macOS) match canonicalized existing directories even before a leaf dir is created.
+    let mut ancestor = normalized.as_path();
+    let mut tail = Vec::new();
+    while let Some(parent) = ancestor.parent() {
+        if let Some(name) = ancestor.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if let Ok(canonical_parent) = std::fs::canonicalize(parent) {
+            let mut joined = canonical_parent;
+            for segment in tail.into_iter().rev() {
+                joined.push(segment);
+            }
+            return joined;
+        }
+        ancestor = parent;
+    }
+    normalized
+}
+
+/// Validates that a local Worker `cwd` is allowed under `workspace_scoped` mode.
+///
+/// The canonicalized `candidate_dir` must stay inside the provider's Manager
+/// workspace directory (including its `worktrees/` subdirectory) or one of the
+/// explicit `agent_config.workspace_allowed_paths` allowlist roots.
+pub(crate) fn validate_workspace_scoped_worker_cwd(
+    data_dir: &Path,
+    provider: &ImProviderConfig,
+    candidate_dir: &Path,
+) -> Result<(), String> {
+    if !provider.is_workspace_scoped_mode() {
+        return Ok(());
+    }
+    let candidate = canonicalize_or_normalize_path(candidate_dir);
+    let (workspace_root, _) = crate::im_gateway::resolve_manager_workspace_path(data_dir, provider);
+    let workspace_canonical = canonicalize_or_normalize_path(&workspace_root);
+    if candidate.starts_with(&workspace_canonical) {
+        return Ok(());
+    }
+    for allowed in provider.effective_workspace_allowed_paths() {
+        let allowed_canonical = canonicalize_or_normalize_path(Path::new(&allowed));
+        if candidate.starts_with(&allowed_canonical) {
+            return Ok(());
+        }
+    }
+    Err(format!(
+        "worker work_dir '{}' is outside the allowed scope for provider '{}' in workspace_scoped security mode (Manager workspace: '{}'). Add it to Provider workspace_allowed_paths in Settings or run: bifrost im provider update {} --workspace-allowed-path \"{}\"",
+        candidate.display(),
+        provider.id,
+        workspace_canonical.display(),
+        provider.id,
+        candidate.display(),
+    ))
+}
+
 async fn handle_spawn_task(
     req: Request<Incoming>,
     service: &SharedImGatewayService,
@@ -1265,7 +1335,21 @@ async fn handle_spawn_task(
     let base_agent = service.agent_config_store.load();
     let default_target_dir = provider
         .as_ref()
-        .map(|p| effective_agent_config_for_provider(&base_agent, p).resolve_work_dir())
+        .map(|p| {
+            let has_explicit_provider_work_dir = p
+                .agent_config
+                .as_ref()
+                .and_then(|cfg| cfg.work_dir.as_deref())
+                .map(str::trim)
+                .is_some_and(|value| !value.is_empty());
+            if p.is_workspace_scoped_mode() && !has_explicit_provider_work_dir {
+                ensure_manager_workspace(&service.data_dir, p).unwrap_or_else(|_| {
+                    crate::im_gateway::resolve_manager_workspace_path(&service.data_dir, p).0
+                })
+            } else {
+                effective_agent_config_for_provider(&base_agent, p).resolve_work_dir()
+            }
+        })
         .unwrap_or_else(|| base_agent.resolve_work_dir());
 
     let requested_work_dir = body
@@ -1297,6 +1381,13 @@ async fn handle_spawn_task(
                         candidate_dir.display()
                     ),
                 );
+            }
+            if let Some(p) = provider.as_ref() {
+                if let Err(policy_err) =
+                    validate_workspace_scoped_worker_cwd(&service.data_dir, p, &candidate_dir)
+                {
+                    return error_response(StatusCode::FORBIDDEN, &policy_err);
+                }
             }
             if body.worktree {
                 let workspace_path = provider
@@ -1684,6 +1775,9 @@ async fn execute_local_worker_task(
 
         let cli_prefix = resolve_manager_cli_prefix(&service.data_dir, service.proxy_port);
         let provider_config = service.provider_store.get(&task.provider_id);
+        if let Some(cfg) = provider_config.as_ref() {
+            codex_turn::apply_workspace_scoped_sandbox(cfg, &mut request);
+        }
         if let Some(cap) = provider_config.as_ref().and_then(|cfg| {
             service.manager_store.mail_grant(
                 cfg,

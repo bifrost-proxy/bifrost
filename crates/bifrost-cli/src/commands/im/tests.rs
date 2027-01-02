@@ -2770,3 +2770,502 @@ fn delivery_policy_cli_owner_window_reports_unavailable_and_quick_card_degrades_
     assert_eq!(parts[1]["type"], "card");
     assert_eq!(parts[1]["card"]["elements"][0]["content"], "note");
 }
+
+#[test]
+fn provider_add_and_update_parse_security_mode_owner_auth_and_enable_disable() {
+    let base_tmp = std::env::temp_dir();
+    let repo_dir = base_tmp.join("bifrost-cli-repo").display().to_string();
+    let work_dir = base_tmp.join("bifrost-cli-work").display().to_string();
+    let ws_dir = base_tmp.join("bifrost-cli-ws").display().to_string();
+
+    let added = parse_provider_add_args(
+        "feishu-sec",
+        &[
+            "--type".into(),
+            "feishu".into(),
+            "--app-id".into(),
+            "cli_sec".into(),
+            "--secret".into(),
+            "sk_sec".into(),
+            "--security-mode".into(),
+            "strict-application".into(),
+            "--owner-auth".into(),
+            "true".into(),
+            "--non-owner-dm-policy".into(),
+            "create_group".into(),
+            "--disable".into(),
+            "--work-dir".into(),
+            repo_dir.clone(),
+        ],
+    )
+    .expect("parse add with security mode");
+    let create_body = added.clone().into_create_body();
+    assert_eq!(create_body["enabled"], json!(false));
+    assert_eq!(create_body["owner_auth_enabled"], json!(true));
+    assert_eq!(create_body["non_owner_dm_policy"], json!("create_group"));
+    assert_eq!(
+        create_body["agent_config"]["security_mode"],
+        json!("strict_application")
+    );
+    assert_eq!(create_body["agent_config"]["work_dir"], json!(repo_dir));
+
+    let enabled_add =
+        parse_provider_add_args("feishu-en", &["--enable".into()]).expect("parse add --enable");
+    assert_eq!(enabled_add.enabled, Some(true));
+    assert!(parse_provider_add_args("bad", &["--disable".into(), "--enable".into()]).is_err());
+    assert!(parse_provider_add_args("bad", &["--owner-auth".into()]).is_err());
+    assert!(parse_provider_add_args("bad", &["--security-mode".into()]).is_err());
+
+    let setup_body = build_setup_provider_body(&added, "feishu", "Codex");
+    assert_eq!(
+        setup_body["agent_config"]["security_mode"],
+        json!("strict_application")
+    );
+
+    let updated = parse_provider_update_args(&[
+        "--app-id".into(),
+        "cli_new".into(),
+        "--secret".into(),
+        "sk_new".into(),
+        "--security-mode".into(),
+        "strict_application".into(),
+        "--owner-open-id".into(),
+        "ou_owner_99".into(),
+        "--owner-auth".into(),
+        "false".into(),
+        "--non-owner-dm-policy".into(),
+        "allow".into(),
+        "--mode".into(),
+        "manager".into(),
+        "--enable".into(),
+        "--runner".into(),
+        "Traex".into(),
+        "--work-dir".into(),
+        work_dir.clone(),
+    ])
+    .expect("parse update flags");
+    assert_eq!(updated["app_id"], json!("cli_new"));
+    assert_eq!(updated["app_secret"], json!("sk_new"));
+    assert_eq!(updated["enabled"], json!(true));
+    assert_eq!(updated["owner_open_id"], json!("ou_owner_99"));
+    assert_eq!(updated["owner_auth_enabled"], json!(false));
+    assert_eq!(updated["non_owner_dm_policy"], json!("allow"));
+    assert_eq!(updated["agent_config"]["mode"], json!("manager"));
+    assert_eq!(
+        updated["agent_config"]["security_mode"],
+        json!("strict_application")
+    );
+    assert_eq!(updated["agent_config"]["runner"], json!("Traex"));
+    assert_eq!(updated["agent_config"]["work_dir"], json!(work_dir));
+
+    let reset_fields = parse_provider_update_args(&[
+        "--security-mode".into(),
+        "".into(),
+        "--runner".into(),
+        "".into(),
+        "--work-dir".into(),
+        "".into(),
+        "--disable".into(),
+    ])
+    .expect("empty strings clear to null");
+    assert_eq!(reset_fields["agent_config"]["security_mode"], Value::Null);
+    assert_eq!(reset_fields["agent_config"]["runner"], Value::Null);
+    assert_eq!(reset_fields["agent_config"]["work_dir"], Value::Null);
+    assert_eq!(reset_fields["enabled"], json!(false));
+
+    assert!(parse_provider_update_args(&["--security-mode".into(), "invalid".into()]).is_err());
+    assert!(parse_provider_update_args(&["--security-mode".into()]).is_err());
+    assert!(parse_provider_update_args(&["--enabled".into()]).is_err());
+    assert!(parse_provider_update_args(&["--enabled".into(), "maybe".into()]).is_err());
+    assert!(parse_provider_update_args(&["--mode".into()]).is_err());
+    assert!(parse_provider_update_args(&["--owner-auth".into()]).is_err());
+    assert!(parse_provider_update_args(&["--enable".into(), "--disable".into()]).is_err());
+    assert!(parse_provider_update_args(&["--disable".into(), "--enable".into()]).is_err());
+    assert!(
+        parse_provider_update_args(&["--enable".into(), "--enabled".into(), "false".into(),])
+            .is_err()
+    );
+    assert!(parse_provider_update_args(&["--owner-auth".into(), "maybe".into()]).is_err());
+    assert!(parse_provider_add_args("bad", &["--enable".into(), "--disable".into()]).is_err());
+
+    print_provider_detail(&json!({
+        "id": "feishu-full",
+        "provider_type": "feishu",
+        "display_name": "Full Feishu",
+        "enabled": true,
+        "event_connection_enabled": true,
+        "app_id": "cli_1234567890",
+        "secret_configured": true,
+        "owner_open_id": "ou_owner",
+        "owner_auth_enabled": true,
+        "non_owner_dm_policy": "create_group",
+        "agent_config": {
+            "mode": "manager",
+            "security_mode": "strict_application",
+            "manager_session_scope": "per_conversation",
+            "manager_workspace": ws_dir,
+            "manager_max_concurrency": 6,
+            "chat_max_concurrency": 8,
+            "group_reply_in_thread": true,
+            "runner": "Codex",
+            "work_dir": repo_dir
+        }
+    }));
+}
+
+#[test]
+fn provider_enable_disable_update_and_security_im_commands_call_expected_http_endpoints() {
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let server = rt.block_on(MockServer::start());
+    let (host, port) = mock_server_host_port(&server);
+
+    rt.block_on(async {
+        Mock::given(method("POST"))
+            .and(path("/_bifrost/api/im-gateway/providers"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({ "id": "hook-1", "success": true })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("PATCH"))
+            .and(path("/_bifrost/api/im-gateway/providers/feishu-main"))
+            .and(body_partial_json(json!({ "enabled": true })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "success": true })))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("PATCH"))
+            .and(path("/_bifrost/api/im-gateway/providers/feishu-main"))
+            .and(body_partial_json(json!({ "enabled": false })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "success": true })))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path(
+                "/_bifrost/api/im-gateway/providers/feishu-main/status",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "state": "connected" })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("DELETE"))
+            .and(path("/_bifrost/api/im-gateway/providers/hook-1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "success": true })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("PATCH"))
+            .and(path("/_bifrost/api/im-gateway/providers/feishu-sec"))
+            .and(body_partial_json(json!({
+                "agent_config": { "security_mode": "strict_application" }
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "success": true })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/_bifrost/api/im-gateway/manager/security"))
+            .and(query_param("providerId", "feishu-sec"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "version": "v1",
+                "providerId": "feishu-sec",
+                "channel": "feishu",
+                "effective": false,
+                "serverTime": 1_700_000_000_000u64,
+                "verified": false,
+                "pairing": null,
+                "mode": "application",
+                "project": null,
+                "owner": "Owner · 1234567890",
+                "expiresAt": null,
+                "sandbox": { "available": true, "engine": "host", "detail": "ok" },
+                "pending": [],
+                "audit": []
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+    });
+
+    handle_im_provider(
+        &host,
+        port,
+        &[
+            "add".into(),
+            "hook-1".into(),
+            "--type".into(),
+            "webhook".into(),
+            "--json".into(),
+        ],
+    )
+    .expect("provider add json");
+    handle_im_provider(
+        &host,
+        port,
+        &["enable".into(), "feishu-main".into(), "--json".into()],
+    )
+    .expect("provider enable json");
+    handle_im_provider(&host, port, &["enable".into(), "feishu-main".into()])
+        .expect("provider enable human");
+    handle_im_provider(
+        &host,
+        port,
+        &["disable".into(), "feishu-main".into(), "--json".into()],
+    )
+    .expect("provider disable json");
+    handle_im_provider(&host, port, &["disable".into(), "feishu-main".into()])
+        .expect("provider disable human");
+    handle_im_provider(
+        &host,
+        port,
+        &["status".into(), "feishu-main".into(), "--json".into()],
+    )
+    .expect("provider status json");
+    handle_im_provider(
+        &host,
+        port,
+        &["delete".into(), "hook-1".into(), "--json".into()],
+    )
+    .expect("provider delete json");
+    assert!(handle_im_provider(&host, port, &["enable".into()]).is_err());
+    assert!(handle_im_provider(&host, port, &["disable".into()]).is_err());
+
+    handle_im_provider(
+        &host,
+        port,
+        &[
+            "update".into(),
+            "feishu-sec".into(),
+            "--security-mode".into(),
+            "strict_application".into(),
+            "--json".into(),
+        ],
+    )
+    .expect("provider update security_mode");
+    handle_im_command(
+        &host,
+        port,
+        &[
+            "security".into(),
+            "status".into(),
+            "--provider".into(),
+            "feishu-sec".into(),
+            "--json".into(),
+        ],
+    )
+    .expect("im security status");
+
+    assert!(is_im_context_help_request(&[
+        "security".into(),
+        "configure".into(),
+        "--help".into()
+    ]));
+    assert!(is_im_context_help_request(&[
+        "provider".into(),
+        "enable".into(),
+        "--help".into()
+    ]));
+    for help_args in [
+        vec!["provider", "enable", "--help"],
+        vec!["provider", "disable", "--help"],
+        vec!["provider", "update", "--help"],
+        vec!["security", "--help"],
+        vec!["security", "status", "--help"],
+        vec!["security", "configure", "--help"],
+        vec!["security", "bind", "--help"],
+        vec!["security", "revoke", "--help"],
+        vec!["security", "pending", "--help"],
+        vec!["security", "approve", "--help"],
+        vec!["security", "reject", "--help"],
+        vec!["security", "audit", "--help"],
+    ] {
+        let owned: Vec<String> = help_args.into_iter().map(String::from).collect();
+        handle_im_command(&host, port, &owned).expect("im help command");
+    }
+
+    rt.block_on(server.verify());
+}
+
+#[test]
+fn provider_workspace_scoped_and_allowed_paths_cli_parsing_and_http_update() {
+    let base_tmp = std::env::temp_dir();
+    let repo_a = base_tmp.join("bifrost-cli-repo-a").display().to_string();
+    let repo_a_trailing = format!("{repo_a}/");
+    let repo_b = base_tmp.join("bifrost-cli-repo-b").display().to_string();
+    let repo_1 = base_tmp.join("bifrost-cli-repo-1").display().to_string();
+    let repo_2 = base_tmp.join("bifrost-cli-repo-2").display().to_string();
+    let repo_2_trailing = format!("{repo_2}/");
+    let traversal = base_tmp
+        .join("a")
+        .join("..")
+        .join("b")
+        .display()
+        .to_string();
+
+    let added = parse_provider_add_args(
+        "feishu-ws",
+        &[
+            "--type".into(),
+            "feishu".into(),
+            "--app-id".into(),
+            "cli_ws".into(),
+            "--secret".into(),
+            "sk_ws".into(),
+            "--security-mode".into(),
+            "workspace-scoped".into(),
+            "--workspace-allowed-path".into(),
+            repo_a_trailing,
+            "--workspace-allowed-path".into(),
+            repo_b.clone(),
+            "--workspace-allowed-path".into(),
+            repo_a.clone(),
+        ],
+    )
+    .expect("parse add workspace_scoped");
+    let create_body = added.clone().into_create_body();
+    assert_eq!(
+        create_body["agent_config"]["security_mode"],
+        json!("workspace_scoped")
+    );
+    assert_eq!(
+        create_body["agent_config"]["workspace_allowed_paths"],
+        json!([repo_a, repo_b])
+    );
+    let setup_body = build_setup_provider_body(&added, "feishu", "Codex");
+    assert_eq!(
+        setup_body["agent_config"]["workspace_allowed_paths"],
+        json!([repo_a, repo_b])
+    );
+
+    let updated = parse_provider_update_args(&[
+        "--security-mode".into(),
+        "workspace_scoped".into(),
+        "--workspace-allowed-path".into(),
+        repo_1.clone(),
+        "--workspace-allowed-path".into(),
+        repo_2_trailing,
+    ])
+    .expect("parse update workspace_scoped");
+    assert_eq!(
+        updated["agent_config"]["security_mode"],
+        json!("workspace_scoped")
+    );
+    assert_eq!(
+        updated["agent_config"]["workspace_allowed_paths"],
+        json!([repo_1, repo_2])
+    );
+
+    let cleared = parse_provider_update_args(&["--clear-workspace-allowed-paths".into()])
+        .expect("clear allowed paths");
+    assert_eq!(
+        cleared["agent_config"]["workspace_allowed_paths"],
+        Value::Null
+    );
+
+    // Invalid paths and conflicting flags rejected
+    assert!(parse_provider_add_args("bad", &["--workspace-allowed-path".into()]).is_err());
+    assert!(parse_provider_update_args(&["--workspace-allowed-path".into(), "".into()]).is_err());
+    assert!(parse_provider_update_args(&[
+        "--workspace-allowed-path".into(),
+        "relative/dir".into(),
+    ])
+    .is_err());
+    assert!(parse_provider_update_args(&["--workspace-allowed-path".into(), traversal]).is_err());
+    assert!(parse_provider_update_args(&["--workspace-allowed-path".into()]).is_err());
+    assert!(parse_provider_update_args(&[
+        "--workspace-allowed-path".into(),
+        repo_1.clone(),
+        "--clear-workspace-allowed-paths".into(),
+    ])
+    .is_err());
+    assert!(parse_provider_update_args(&[
+        "--clear-workspace-allowed-paths".into(),
+        "--workspace-allowed-path".into(),
+        repo_1.clone(),
+    ])
+    .is_err());
+
+    print_provider_detail(&json!({
+        "id": "feishu-ws",
+        "provider_type": "feishu",
+        "display_name": "WS Feishu",
+        "enabled": true,
+        "event_connection_enabled": true,
+        "secret_configured": true,
+        "agent_config": {
+            "mode": "manager",
+            "security_mode": "workspace_scoped",
+            "workspace_allowed_paths": [repo_1, repo_2]
+        }
+    }));
+
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let server = rt.block_on(MockServer::start());
+    let (host, port) = mock_server_host_port(&server);
+    rt.block_on(async {
+        Mock::given(method("PATCH"))
+            .and(path("/_bifrost/api/im-gateway/providers/feishu-ws"))
+            .and(body_partial_json(json!({
+                "agent_config": {
+                    "security_mode": "workspace_scoped",
+                    "workspace_allowed_paths": [repo_1, repo_2]
+                }
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "success": true })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("PATCH"))
+            .and(path("/_bifrost/api/im-gateway/providers/feishu-ws"))
+            .and(body_partial_json(json!({
+                "agent_config": {
+                    "workspace_allowed_paths": null
+                }
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "success": true })))
+            .expect(1)
+            .mount(&server)
+            .await;
+    });
+
+    handle_im_provider(
+        &host,
+        port,
+        &[
+            "update".into(),
+            "feishu-ws".into(),
+            "--security-mode".into(),
+            "workspace_scoped".into(),
+            "--workspace-allowed-path".into(),
+            repo_1,
+            "--workspace-allowed-path".into(),
+            repo_2,
+            "--json".into(),
+        ],
+    )
+    .expect("update workspace_scoped over HTTP");
+
+    handle_im_provider(
+        &host,
+        port,
+        &[
+            "update".into(),
+            "feishu-ws".into(),
+            "--clear-workspace-allowed-paths".into(),
+            "--json".into(),
+        ],
+    )
+    .expect("clear workspace_allowed_paths over HTTP");
+
+    rt.block_on(server.verify());
+}
