@@ -7,11 +7,17 @@ use std::time::Duration;
 const BIN: &str = env!("CARGO_BIN_EXE_bifrost");
 const WAIT: Duration = Duration::from_secs(1);
 
+fn bin_path() -> std::path::PathBuf {
+    std::env::var_os("CARGO_BIN_EXE_bifrost")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(BIN))
+}
+
 #[test]
 fn shared_budget_and_early_retirement() {
     if std::env::var_os("BIFROST_BUDGET_TEST_CHILD").is_none() {
         for invalid in ["31", "16385", "x"] {
-            let out = Command::new(BIN)
+            let out = Command::new(bin_path())
                 .args(["--version"])
                 .env("BIFROST_SANDBOX_MEMORY_MB", invalid)
                 .output()
@@ -29,7 +35,7 @@ fn shared_budget_and_early_retirement() {
         assert!(status.success());
         return;
     }
-    pool::configure(BIN.into(), Mode::Process, 8).unwrap();
+    pool::configure(bin_path(), Mode::Process, 8).unwrap();
     let held = Lease::acquire(Workload::Rule, WAIT).unwrap();
     for job in [
         Workload::Stream,

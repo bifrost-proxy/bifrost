@@ -124,7 +124,9 @@ def worker():
         env={"TMPDIR": tempfile.gettempdir()},
     )
     try:
-        assert read(p) == b"bifrost-sandbox-v1"
+        hello = json.loads(read(p))
+        assert hello.get("protocol") == "bifrost-sandbox-v2", hello
+        assert isinstance(hello.get("isolation"), dict), hello
         yield p, now() - t
     finally:
         p.stdin.close()

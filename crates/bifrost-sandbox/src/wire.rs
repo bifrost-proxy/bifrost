@@ -1,14 +1,33 @@
 //! Private, length-delimited stdio protocol. Zero identifies a job or its
 //! result. Non-zero IDs multiplex concurrent host calls during that job.
+use crate::os_sandbox::{self, OsIsolationMode, OsIsolationReport, PreRuntimeState};
 use parking_lot::Mutex;
-use serde::{de::DeserializeOwned, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::sync::{mpsc, Arc};
 use tokio::sync::oneshot;
 
+pub const PROTOCOL_V2: &str = "bifrost-sandbox-v2";
 const MAX_FRAME: usize = 64 * 1024 * 1024;
 const MAX_PENDING: usize = 64;
+
+/// Readiness handshake sent by every sandbox worker after OS isolation is
+/// applied and before any job is read or executed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Handshake {
+    pub protocol: String,
+    pub isolation: OsIsolationReport,
+}
+
+impl Handshake {
+    pub fn new(isolation: OsIsolationReport) -> Self {
+        Self {
+            protocol: PROTOCOL_V2.to_string(),
+            isolation,
+        }
+    }
+}
 
 // Bound the parent allocation during JSON encoding, including escaped strings.
 pub(crate) fn serialize(value: &impl Serialize) -> io::Result<Vec<u8>> {
@@ -92,9 +111,30 @@ impl Host {
     }
 }
 
+/// Serve worker jobs after locking down the OS sandbox.
+pub fn serve(mut run: impl FnMut(&[u8], &Host) -> io::Result<Vec<u8>>) -> io::Result<()> {
+    serve_with_pre_state(None, move |data, host, _report| run(data, host))
+}
+
+/// Serve worker jobs with access to the active [`OsIsolationReport`].
+pub fn serve_with_report(
+    run: impl FnMut(&[u8], &Host, &OsIsolationReport) -> io::Result<Vec<u8>>,
+) -> io::Result<()> {
+    serve_with_pre_state(None, run)
+}
+
 // Keep reading even when JS or a native function is blocked. An inherited
 // pipe closing on parent death must never leave a detached worker running.
-pub fn serve(mut run: impl FnMut(&[u8], &Host) -> io::Result<Vec<u8>>) -> io::Result<()> {
+pub fn serve_with_pre_state(
+    pre: Option<PreRuntimeState>,
+    mut run: impl FnMut(&[u8], &Host, &OsIsolationReport) -> io::Result<Vec<u8>>,
+) -> io::Result<()> {
+    let mode = OsIsolationMode::from_env()?;
+    let pre = match pre {
+        Some(existing) => Some(existing),
+        None => Some(os_sandbox::apply_pre_runtime(mode)?),
+    };
+
     let host = Host::default();
     let reader = host.clone();
     let (tx, rx) = mpsc::sync_channel(1);
@@ -113,9 +153,13 @@ pub fn serve(mut run: impl FnMut(&[u8], &Host) -> io::Result<Vec<u8>>) -> io::Re
             }
             std::process::exit(0);
         })?;
-    write(io::stdout().lock(), 0, b"bifrost-sandbox-v1")?;
+
+    let isolation = os_sandbox::apply_worker_sandbox(mode, pre)?;
+    let handshake = serialize(&Handshake::new(isolation.clone()))?;
+    write(io::stdout().lock(), 0, &handshake)?;
+
     for data in rx {
-        let response = run(&data, &host)?;
+        let response = run(&data, &host, &isolation)?;
         let mut calls = host.0.lock();
         calls.replies.clear();
         write(io::stdout().lock(), 0, &response)?;
@@ -137,5 +181,27 @@ mod tests {
             read(&u32::MAX.to_le_bytes()[..]).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn handshake_round_trips_isolation_report() {
+        let report = OsIsolationReport {
+            platform: "linux".into(),
+            requested_mode: OsIsolationMode::Strict,
+            active: true,
+            degraded: false,
+            mechanisms: vec![
+                "no_new_privs".into(),
+                "rlimit".into(),
+                "landlock_v4".into(),
+                "seccomp_bpf".into(),
+            ],
+            degradation_reason: None,
+        };
+        let hello = Handshake::new(report.clone());
+        let encoded = serialize(&hello).unwrap();
+        let decoded: Handshake = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded.protocol, PROTOCOL_V2);
+        assert_eq!(decoded.isolation, report);
     }
 }

@@ -249,13 +249,15 @@ pub(super) fn install<'js>(
 }
 
 pub fn run_repl_worker() -> io::Result<()> {
+    let os_mode = bifrost_sandbox::os_sandbox::OsIsolationMode::from_env()?;
+    let pre_state = bifrost_sandbox::os_sandbox::apply_pre_runtime(os_mode)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
         .build()?;
     let abort = AbortSwitch::new();
     let mut worker = None;
-    pool::serve(|data, host| {
+    pool::serve_with_pre_state(Some(pre_state), |data, host, _report| {
         let eval: Eval = serde_json::from_slice(data)?;
         let req = ReplEvalRequest {
             code: eval.code,

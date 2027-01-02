@@ -2,8 +2,12 @@
 //! Host bindings and their permissions belong to the caller. Interrupts are
 //! cooperative and cannot preempt a blocking native callback.
 
+pub mod os_sandbox;
 pub mod pool;
 mod wire;
+
+pub use os_sandbox::{OsIsolationMode, OsIsolationReport};
+pub use wire::{Handshake, PROTOCOL_V2};
 
 use std::cell::Cell;
 use std::rc::Rc;

@@ -21,6 +21,37 @@ fn main() {
     }
 
     generate_embedded_skills();
+    configure_windows_delayload();
+}
+
+fn configure_windows_delayload() {
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    if target_os != "windows" || target_env != "msvc" {
+        return;
+    }
+    // Delay-load GUI, Shell, OLE, and Windows-only auxiliary DLLs in `bifrost.exe`
+    // so `__sandbox-worker` subprocesses never load `user32.dll`/`gdi32.dll` at
+    // startup. This allows zero-capability AppContainer, creation-time
+    // `WIN32K_SYSTEM_CALL_DISABLE`, and Restricted Token workers to boot cleanly
+    // in both interactive Session 1 and headless Session 0 (Windows Services/SSH/CI)
+    // while keeping tray/GUI commands 100% transparent on first call.
+    for dll in [
+        "user32.dll",
+        "gdi32.dll",
+        "shell32.dll",
+        "comctl32.dll",
+        "ole32.dll",
+        "oleaut32.dll",
+        "msimg32.dll",
+        "setupapi.dll",
+        "wininet.dll",
+        "fwpuclnt.dll",
+        "pdh.dll",
+    ] {
+        println!("cargo:rustc-link-arg-bin=bifrost=/DELAYLOAD:{dll}");
+    }
+    println!("cargo:rustc-link-arg-bin=bifrost=delayimp.lib");
 }
 
 fn generate_embedded_skills() {

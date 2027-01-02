@@ -1,12 +1,14 @@
 //! Synchronous leases for blocking script tasks and session owner threads.
 //! A separate supervisor owns each Child so a stuck pipe cannot block a kill.
-use crate::wire;
-pub use crate::wire::{serve, Host};
+use crate::os_sandbox::{
+    self, OsIsolationMode, OsIsolationReport, SpawnedChild, WorkerStdin, WorkerStdout,
+};
+use crate::wire::{self, Handshake, PROTOCOL_V2};
+pub use crate::wire::{serve, serve_with_pre_state, serve_with_report, Host};
 use parking_lot::{Condvar, Mutex};
 use serde::{de::DeserializeOwned, Serialize};
 use std::io::{self, BufReader};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 mod memory;
@@ -28,6 +30,7 @@ pub enum Workload {
     Preview,
     Stream,
     Repl,
+    Probe,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +65,7 @@ struct Settings {
     executable: PathBuf,
     mode: Mode,
     slots: usize,
+    os_isolation: OsIsolationMode,
     budget: Arc<Budget>,
 }
 
@@ -70,6 +74,15 @@ static SETTINGS: OnceLock<Settings> = OnceLock::new();
 /// Embedders without a worker entry point retain the in-process API. Bifrost
 /// registers its own executable once before any service or CLI dispatch.
 pub fn configure(executable: PathBuf, mode: Mode, slots: usize) -> io::Result<()> {
+    configure_with_isolation(executable, mode, slots, OsIsolationMode::from_env()?)
+}
+
+pub fn configure_with_isolation(
+    executable: PathBuf,
+    mode: Mode,
+    slots: usize,
+    os_isolation: OsIsolationMode,
+) -> io::Result<()> {
     if !(1..=32).contains(&slots) {
         return Err(io::Error::other("BIFROST_SANDBOX_WORKERS must be 1..32"));
     }
@@ -78,6 +91,7 @@ pub fn configure(executable: PathBuf, mode: Mode, slots: usize) -> io::Result<()
             executable,
             mode,
             slots,
+            os_isolation,
             budget: Budget::from_env()?,
         })
         .map_err(|_| io::Error::other("sandbox pool already configured"))
@@ -98,11 +112,16 @@ pub fn configure_current() -> io::Result<()> {
             .map_or(2, usize::from)
             .clamp(2, 8),
     };
-    configure(std::env::current_exe()?, mode, slots)
+    let os_isolation = OsIsolationMode::from_env()?;
+    configure_with_isolation(std::env::current_exe()?, mode, slots, os_isolation)
 }
 
 pub fn isolated(workload: Workload) -> bool {
     SETTINGS.get().is_some_and(|s| s.mode.isolates(workload))
+}
+
+pub fn os_isolation_mode() -> Option<OsIsolationMode> {
+    SETTINGS.get().map(|s| s.os_isolation)
 }
 
 #[derive(Clone, Copy)]
@@ -131,7 +150,7 @@ impl Watch {
     }
 }
 
-struct Supervised(Child, Reservation);
+struct Supervised(SpawnedChild, Reservation);
 impl Drop for Supervised {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -144,7 +163,13 @@ fn supervise(child: Arc<Mutex<Supervised>>, watch: Weak<Mutex<Watch>>) {
     loop {
         let Some(owner) = watch.upgrade() else {
             // Closing stdin asks an ordinary retiring worker to exit first.
-            for _ in 0..10 {
+            // Allow extra flush headroom when LLVM coverage instrumentation is active.
+            let polls = if std::env::var_os("LLVM_PROFILE_FILE").is_some() {
+                100
+            } else {
+                10
+            };
+            for _ in 0..polls {
                 if matches!(child.lock().0.try_wait(), Ok(Some(_))) {
                     return;
                 }
@@ -183,7 +208,7 @@ fn supervise(child: Arc<Mutex<Supervised>>, watch: Weak<Mutex<Watch>>) {
 
 #[derive(Clone)]
 pub struct Reply {
-    input: Arc<Mutex<ChildStdin>>,
+    input: Arc<Mutex<WorkerStdin>>,
     id: u64,
 }
 
@@ -193,73 +218,111 @@ impl Reply {
     }
 }
 
+fn log_worker_ready(pid: u32, worker_kind: &str, isolation: &OsIsolationReport) {
+    if isolation.degraded {
+        tracing::warn!(pid, kind = worker_kind, platform = %isolation.platform, mode = isolation.requested_mode.as_str(), active = isolation.active, mechanisms = ?isolation.mechanisms, degradation_reason = ?isolation.degradation_reason, "sandbox worker ready with degraded OS isolation");
+    } else {
+        tracing::info!(pid, kind = worker_kind, platform = %isolation.platform, mode = isolation.requested_mode.as_str(), active = isolation.active, mechanisms = ?isolation.mechanisms, "sandbox worker ready");
+    }
+}
+
+fn finalize_handshake(
+    requested_mode: OsIsolationMode,
+    hello_bytes: &[u8],
+    parent_hint: Option<os_sandbox::ParentIsolationHint>,
+) -> io::Result<OsIsolationReport> {
+    let mut handshake: Handshake = serde_json::from_slice(hello_bytes)
+        .map_err(|_| io::Error::other("sandbox protocol mismatch"))?;
+    if handshake.protocol != PROTOCOL_V2 {
+        return Err(io::Error::other("sandbox protocol version mismatch"));
+    }
+    if let Some(hint) = parent_hint {
+        if hint.degraded && !handshake.isolation.degraded {
+            handshake.isolation.degraded = true;
+        }
+        if handshake.isolation.degradation_reason.is_none() {
+            handshake.isolation.degradation_reason = hint.degradation_reason;
+        }
+    }
+    if requested_mode == OsIsolationMode::Strict
+        && (!handshake.isolation.active || handshake.isolation.degraded)
+    {
+        return Err(io::Error::other(format!(
+            "strict OS sandbox isolation required but worker reported active={} degraded={} mechanisms={:?} reason={:?}",
+            handshake.isolation.active,
+            handshake.isolation.degraded,
+            handshake.isolation.mechanisms,
+            handshake.isolation.degradation_reason
+        )));
+    }
+    Ok(handshake.isolation)
+}
+
 struct Worker {
-    input: Arc<Mutex<ChildStdin>>,
-    output: BufReader<ChildStdout>,
+    input: Arc<Mutex<WorkerStdin>>,
+    output: BufReader<WorkerStdout>,
     watch: Arc<Mutex<Watch>>,
     child: Weak<Mutex<Supervised>>,
     pid: u32,
     uses: usize,
+    isolation: OsIsolationReport,
 }
 
 impl Worker {
     fn spawn(
         settings: &Settings,
-        repl: bool,
+        worker_kind: &str,
         watch: Arc<Mutex<Watch>>,
         permit: Reservation,
     ) -> io::Result<Self> {
-        let mut cmd = Command::new(&settings.executable);
-        // Do not inherit credentials or application configuration from the proxy.
-        cmd.env_clear();
-        for name in [
-            "SystemRoot",
-            "WINDIR",
-            "TEMP",
-            "TMP",
-            "TMPDIR",
-            "TZ",
-            "SSL_CERT_DIR",
-            "SSL_CERT_FILE",
-            "LLVM_PROFILE_FILE",
-        ] {
-            if let Some(value) = std::env::var_os(name) {
-                cmd.env(name, value);
-            }
-        }
-        cmd.arg(WORKER_ARG)
-            .arg(if repl { "repl" } else { "script" })
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000);
-        }
-        let mut child = Supervised(cmd.spawn()?, permit);
+        let spawned = os_sandbox::spawn_worker_process(
+            &settings.executable,
+            WORKER_ARG,
+            worker_kind,
+            settings.os_isolation,
+        )?;
+        let parent_hint = spawned.parent_hint;
+        let child = Supervised(spawned.child, permit);
         let pid = child.0.id();
         watch.lock().state = State::Busy(Instant::now(), STARTUP);
         child.1.bind(pid);
-        let input = child.0.stdin.take().unwrap();
-        let output = child.0.stdout.take().unwrap();
         let child = Arc::new(Mutex::new(child));
         let mut worker = Self {
             child: Arc::downgrade(&child),
-            input: Arc::new(Mutex::new(input)),
-            output: BufReader::new(output),
+            input: Arc::new(Mutex::new(spawned.stdin)),
+            output: BufReader::new(spawned.stdout),
             watch: watch.clone(),
             pid,
             uses: 0,
+            isolation: OsIsolationReport::disabled(settings.os_isolation),
         };
         let weak = Arc::downgrade(&watch);
         std::thread::Builder::new()
             .name("sandbox-supervisor".into())
             .spawn(move || supervise(child, weak))?;
-        let (id, hello) = wire::read(&mut worker.output)?;
-        if id != 0 || hello != b"bifrost-sandbox-v1" {
+        let (id, hello_bytes) = match wire::read(&mut worker.output) {
+            Ok(frame) => frame,
+            Err(err) => {
+                let mut exit_status = None;
+                if let Some(c) = worker.child.upgrade() {
+                    for _ in 0..10 {
+                        if let Ok(Some(st)) = c.lock().0.try_wait() {
+                            exit_status = Some(st);
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+                return Err(io::Error::new(
+                    err.kind(),
+                    format!("sandbox worker handshake failed ({err}; exit={exit_status:?})"),
+                ));
+            }
+        };
+        if id != 0 {
             return Err(io::Error::other("sandbox protocol mismatch"));
         }
+        worker.isolation = finalize_handshake(settings.os_isolation, &hello_bytes, parent_hint)?;
         {
             let mut w = watch.lock();
             if let State::Dead(reason) = w.state {
@@ -267,7 +330,7 @@ impl Worker {
             }
             w.state = State::Pinned;
         }
-        tracing::debug!(pid, repl, "sandbox worker ready");
+        log_worker_ready(pid, worker_kind, &worker.isolation);
         Ok(worker)
     }
 
@@ -311,6 +374,7 @@ struct Pool {
 static JOBS: OnceLock<Pool> = OnceLock::new();
 static STREAMS: OnceLock<Pool> = OnceLock::new();
 static SESSIONS: OnceLock<Pool> = OnceLock::new();
+static PROBES: OnceLock<Pool> = OnceLock::new();
 
 /// A lease is exclusive. Stateful leases never enter the reusable idle list.
 pub struct Lease {
@@ -325,10 +389,11 @@ impl Lease {
         let settings = SETTINGS
             .get()
             .ok_or_else(|| io::Error::other("sandbox worker not configured"))?;
-        let (pool, slots, reusable) = match work {
-            Workload::Stream => (&STREAMS, 32, false),
-            Workload::Repl => (&SESSIONS, 16, false),
-            _ => (&JOBS, settings.slots, true),
+        let (pool, slots, reusable, worker_kind) = match work {
+            Workload::Stream => (&STREAMS, 32, false, "script"),
+            Workload::Repl => (&SESSIONS, 16, false, "repl"),
+            Workload::Probe => (&PROBES, 8, false, "probe"),
+            _ => (&JOBS, settings.slots, true, "script"),
         };
         let pool = pool.get_or_init(Pool::default);
         let mut queue = pool.queue.lock();
@@ -394,12 +459,7 @@ impl Lease {
             healthy: false,
         };
         if let Some((watch, permit)) = spawn {
-            lease.worker = Some(Worker::spawn(
-                settings,
-                work == Workload::Repl,
-                watch,
-                permit,
-            )?);
+            lease.worker = Some(Worker::spawn(settings, worker_kind, watch, permit)?);
         }
         lease.healthy = true;
         Ok(lease)
@@ -407,6 +467,10 @@ impl Lease {
 
     pub fn pid(&self) -> u32 {
         self.worker.as_ref().unwrap().pid
+    }
+
+    pub fn isolation(&self) -> &OsIsolationReport {
+        &self.worker.as_ref().unwrap().isolation
     }
 
     pub fn call<T: Serialize, U: DeserializeOwned>(
@@ -506,6 +570,7 @@ mod tests {
             Workload::Preview,
             Workload::Parser,
             Workload::Repl,
+            Workload::Probe,
         ] {
             assert_eq!(
                 Mode::parse("auto").unwrap().isolates(w),
@@ -535,5 +600,49 @@ mod tests {
         assert_eq!(watch.reason(now), Some("aborted"));
         watch.state = State::Dead("exited");
         assert_eq!(watch.reason(now), Some("exited"));
+    }
+
+    #[test]
+    fn finalize_handshake_validates_protocol_merges_hint_and_enforces_strict() {
+        assert!(finalize_handshake(OsIsolationMode::Auto, b"not-json", None).is_err());
+
+        let bad_ver = serde_json::to_vec(&Handshake {
+            protocol: "bifrost-sandbox-v1".into(),
+            isolation: OsIsolationReport::disabled(OsIsolationMode::Off),
+        })
+        .unwrap();
+        assert!(finalize_handshake(OsIsolationMode::Off, &bad_ver, None).is_err());
+
+        let active = Handshake::new(OsIsolationReport {
+            platform: "linux".into(),
+            requested_mode: OsIsolationMode::Auto,
+            active: true,
+            degraded: false,
+            mechanisms: vec!["seccomp_bpf".into()],
+            degradation_reason: None,
+        });
+        let active_bytes = serde_json::to_vec(&active).unwrap();
+        let hint = os_sandbox::ParentIsolationHint {
+            mechanisms: vec!["restricted_token_low".into()],
+            degraded: true,
+            degradation_reason: Some("acl fallback".into()),
+        };
+        let merged =
+            finalize_handshake(OsIsolationMode::Auto, &active_bytes, Some(hint.clone())).unwrap();
+        assert!(merged.degraded);
+        assert_eq!(merged.degradation_reason.as_deref(), Some("acl fallback"));
+
+        // Strict mode rejects degraded or inactive reports.
+        assert!(finalize_handshake(OsIsolationMode::Strict, &active_bytes, Some(hint)).is_err());
+        let off_bytes = serde_json::to_vec(&Handshake::new(OsIsolationReport::disabled(
+            OsIsolationMode::Off,
+        )))
+        .unwrap();
+        assert!(finalize_handshake(OsIsolationMode::Strict, &off_bytes, None).is_err());
+        assert!(finalize_handshake(OsIsolationMode::Strict, &active_bytes, None).is_ok());
+
+        // Exercise both normal and degraded readiness logging paths.
+        log_worker_ready(1234, "script", &active.isolation);
+        log_worker_ready(1235, "script", &merged);
     }
 }

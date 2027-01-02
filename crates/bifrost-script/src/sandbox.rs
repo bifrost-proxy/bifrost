@@ -255,8 +255,322 @@ fn is_private_netfetch_ip(ip: IpAddr) -> bool {
     }
 }
 
+pub(crate) type WorkerIoBroker = std::sync::Arc<
+    dyn Fn(WorkerIoRequest) -> std::result::Result<serde_json::Value, String> + Send + Sync,
+>;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) enum WorkerIoRequest {
+    FileReadText {
+        path: String,
+    },
+    FileWriteText {
+        path: String,
+        content: String,
+    },
+    FileAppendText {
+        path: String,
+        content: String,
+    },
+    FileExists {
+        path: String,
+    },
+    FileRemove {
+        path: String,
+    },
+    FileListDir {
+        path: Option<String>,
+    },
+    NetFetch {
+        url: String,
+        options_json: Option<String>,
+    },
+}
+
+pub(crate) fn execute_worker_io(
+    config: &SandboxConfig,
+    req: WorkerIoRequest,
+) -> std::result::Result<serde_json::Value, String> {
+    match req {
+        WorkerIoRequest::FileReadText { path } => {
+            exec_file_read_text(config, &path).map(serde_json::Value::String)
+        }
+        WorkerIoRequest::FileWriteText { path, content } => {
+            exec_file_write_text(config, &path, &content).map(serde_json::Value::Bool)
+        }
+        WorkerIoRequest::FileAppendText { path, content } => {
+            exec_file_append_text(config, &path, &content).map(serde_json::Value::Bool)
+        }
+        WorkerIoRequest::FileExists { path } => {
+            exec_file_exists(config, &path).map(serde_json::Value::Bool)
+        }
+        WorkerIoRequest::FileRemove { path } => {
+            exec_file_remove(config, &path).map(serde_json::Value::Bool)
+        }
+        WorkerIoRequest::FileListDir { path } => exec_file_list_dir(config, path.as_deref())
+            .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string())),
+        WorkerIoRequest::NetFetch { url, options_json } => {
+            exec_net_fetch(config, &url, options_json.as_deref()).map(serde_json::Value::String)
+        }
+    }
+}
+
+fn ensure_file_root(config: &SandboxConfig) -> std::result::Result<(), String> {
+    if let Some(ref root) = config.file_root {
+        std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn exec_file_read_text(config: &SandboxConfig, path: &str) -> std::result::Result<String, String> {
+    ensure_file_root(config)?;
+    let full = resolve_file_path(
+        config.file_root.as_deref(),
+        &config.file_allowed_dirs,
+        path,
+        false,
+    )
+    .map_err(|e| e.to_string())?;
+    let metadata = std::fs::metadata(&full).map_err(|e| e.to_string())?;
+    let size = metadata.len() as usize;
+    if size > config.max_file_bytes {
+        return Err(format!(
+            "文件过大: {} bytes (limit {})",
+            size, config.max_file_bytes
+        ));
+    }
+    std::fs::read_to_string(&full).map_err(|e| e.to_string())
+}
+
+fn exec_file_write_text(
+    config: &SandboxConfig,
+    path: &str,
+    content: &str,
+) -> std::result::Result<bool, String> {
+    ensure_file_root(config)?;
+    if content.len() > config.max_file_bytes {
+        return Err(format!(
+            "写入内容过大: {} bytes (limit {})",
+            content.len(),
+            config.max_file_bytes
+        ));
+    }
+    let full = resolve_file_path(
+        config.file_root.as_deref(),
+        &config.file_allowed_dirs,
+        path,
+        true,
+    )
+    .map_err(|e| e.to_string())?;
+    if let Some(parent) = full.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&full, content).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+fn exec_file_append_text(
+    config: &SandboxConfig,
+    path: &str,
+    content: &str,
+) -> std::result::Result<bool, String> {
+    use std::io::Write;
+    ensure_file_root(config)?;
+    if content.len() > config.max_file_bytes {
+        return Err(format!(
+            "追加内容过大: {} bytes (limit {})",
+            content.len(),
+            config.max_file_bytes
+        ));
+    }
+    let full = resolve_file_path(
+        config.file_root.as_deref(),
+        &config.file_allowed_dirs,
+        path,
+        true,
+    )
+    .map_err(|e| e.to_string())?;
+    if let Some(parent) = full.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&full)
+        .map_err(|e| e.to_string())?;
+    f.write_all(content.as_bytes()).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+fn exec_file_exists(config: &SandboxConfig, path: &str) -> std::result::Result<bool, String> {
+    ensure_file_root(config)?;
+    let full = resolve_file_path(
+        config.file_root.as_deref(),
+        &config.file_allowed_dirs,
+        path,
+        false,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(full.exists())
+}
+
+fn exec_file_remove(config: &SandboxConfig, path: &str) -> std::result::Result<bool, String> {
+    ensure_file_root(config)?;
+    let full = resolve_file_path(
+        config.file_root.as_deref(),
+        &config.file_allowed_dirs,
+        path,
+        false,
+    )
+    .map_err(|e| e.to_string())?;
+    if full.is_dir() {
+        std::fs::remove_dir_all(&full).map_err(|e| e.to_string())?;
+    } else if full.exists() {
+        std::fs::remove_file(&full).map_err(|e| e.to_string())?;
+    }
+    Ok(true)
+}
+
+fn exec_file_list_dir(
+    config: &SandboxConfig,
+    path: Option<&str>,
+) -> std::result::Result<Vec<String>, String> {
+    ensure_file_root(config)?;
+    let rel = path.unwrap_or(".");
+    let full = resolve_file_path(
+        config.file_root.as_deref(),
+        &config.file_allowed_dirs,
+        rel,
+        false,
+    )
+    .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(&full).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if let Some(name) = entry.file_name().to_str() {
+            out.push(name.to_string());
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+fn exec_net_fetch(
+    config: &SandboxConfig,
+    url: &str,
+    options_json: Option<&str>,
+) -> std::result::Result<String, String> {
+    if !config.allow_network {
+        return Err("net API 未启用".to_string());
+    }
+    let parsed = reqwest::Url::parse(url).map_err(|e| e.to_string())?;
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return Err(format!("仅允许 http/https，当前为: {}", scheme));
+    }
+
+    let mut method = "GET".to_string();
+    let mut headers = HashMap::<String, String>::new();
+    let mut body: Option<String> = None;
+    let mut body_bytes: Option<Vec<u8>> = None;
+    let mut req_timeout_ms = config.network_timeout_ms;
+
+    if let Some(json) = options_json {
+        let v: JsonValue = serde_json::from_str(json).map_err(|e| e.to_string())?;
+        if let Some(m) = v.get("method").and_then(|x| x.as_str()) {
+            method = m.to_string();
+        }
+        if let Some(t) = v.get("timeoutMs").and_then(|x| x.as_u64()) {
+            req_timeout_ms = t;
+        }
+        if let Some(h) = v.get("headers").and_then(|x| x.as_object()) {
+            for (k, vv) in h {
+                let val = vv
+                    .as_str()
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| vv.to_string());
+                headers.insert(k.to_string(), val);
+            }
+        }
+        if let Some(b) = v.get("body") {
+            match b {
+                JsonValue::Null => body = None,
+                JsonValue::String(s) => body = Some(s.clone()),
+                other => body = Some(other.to_string()),
+            }
+        }
+        if let Some(b64) = v.get("bodyBase64").and_then(|x| x.as_str()) {
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .map_err(|e| e.to_string())?;
+            body_bytes = Some(decoded);
+            body = None;
+        }
+    }
+
+    let body_len = body_bytes
+        .as_ref()
+        .map(|b| b.len())
+        .or_else(|| body.as_ref().map(|b| b.len()));
+    if let Some(len) = body_len {
+        if len > config.max_net_request_bytes {
+            return Err(format!(
+                "请求体过大: {} bytes (limit {})",
+                len, config.max_net_request_bytes
+            ));
+        }
+    }
+
+    validate_net_fetch_target(&parsed, config.allow_private_network)?;
+
+    let m = reqwest::Method::from_bytes(method.as_bytes()).map_err(|e| e.to_string())?;
+    let client = bifrost_core::outbound_blocking_reqwest_client_builder()
+        .timeout(std::time::Duration::from_millis(req_timeout_ms))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let mut req = client.request(m, parsed);
+    for (k, v) in headers.iter() {
+        req = req.header(k, v);
+    }
+    if let Some(b) = body_bytes {
+        req = req.body(b);
+    } else if let Some(b) = body {
+        req = req.body(b);
+    }
+
+    let resp = req.send().map_err(|e| e.to_string())?;
+    let status = resp.status();
+
+    let mut resp_headers = HashMap::<String, String>::new();
+    for (k, v) in resp.headers().iter() {
+        resp_headers.insert(k.to_string(), v.to_str().unwrap_or("").to_string());
+    }
+
+    use std::io::Read;
+    let mut buf = Vec::new();
+    let mut limited = resp.take(config.max_net_response_bytes as u64);
+    std::io::Read::read_to_end(&mut limited, &mut buf).map_err(|e| e.to_string())?;
+    if buf.len() >= config.max_net_response_bytes {
+        return Err(format!(
+            "响应体过大，已达到限制: {} bytes",
+            config.max_net_response_bytes
+        ));
+    }
+    let body_text = String::from_utf8_lossy(&buf).to_string();
+
+    let out = serde_json::json!({
+        "status": status.as_u16(),
+        "ok": status.is_success(),
+        "headers": resp_headers,
+        "body": body_text,
+    });
+    Ok(out.to_string())
+}
+
 pub struct Sandbox {
     pub(crate) client_app_lookup: Option<crate::ClientAppLookup>,
+    pub(crate) io_broker: Option<WorkerIoBroker>,
     context: bifrost_sandbox::Sandbox,
     config: SandboxConfig,
 }
@@ -282,6 +596,25 @@ impl Sandbox {
 
         Ok(Self {
             client_app_lookup: None,
+            io_broker: None,
+            context,
+            config,
+        })
+    }
+
+    /// Worker-side constructor: never touches the host filesystem directly;
+    /// `file.*` and `net.fetch` calls are brokered back to the parent process
+    /// over stdio so the worker remains locked inside its OS kernel sandbox.
+    pub(crate) fn new_worker(config: SandboxConfig, broker: WorkerIoBroker) -> Result<Self> {
+        let context = bifrost_sandbox::Sandbox::new(
+            config.max_memory,
+            Duration::from_millis(config.timeout_ms),
+        )
+        .map_err(quick_js_error)?;
+
+        Ok(Self {
+            client_app_lookup: None,
+            io_broker: Some(broker),
             context,
             config,
         })
@@ -1330,135 +1663,102 @@ impl Sandbox {
         let enabled = self.config.file_root.is_some() || !self.config.file_allowed_dirs.is_empty();
         file_obj.set("enabled", enabled).map_err(quick_js_error)?;
 
-        let file_root = self.config.file_root.clone();
-        let file_allowed_dirs = self.config.file_allowed_dirs.clone();
-        let max_file_bytes = self.config.max_file_bytes;
-
+        let cfg = self.config.clone();
+        let broker = self.io_broker.clone();
         let read_text = Function::new(js_ctx.clone(), move |path: String| -> js::Result<String> {
-            let full = resolve_file_path(file_root.as_deref(), &file_allowed_dirs, &path, false)
-                .map_err(|e| js_err("file", "readText", e))?;
-            let metadata = std::fs::metadata(&full).map_err(|e| js_err("file", "readText", e))?;
-            let size = metadata.len() as usize;
-            if size > max_file_bytes {
-                return Err(js::Error::new_from_js_message(
-                    "file",
-                    "readText",
-                    format!("文件过大: {} bytes (limit {})", size, max_file_bytes),
-                ));
+            if let Some(ref broker) = broker {
+                let val = broker(WorkerIoRequest::FileReadText { path })
+                    .map_err(|e| js_err("file", "readText", e))?;
+                return val
+                    .as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| js_err("file", "readText", "invalid host file reply"));
             }
-            std::fs::read_to_string(&full).map_err(|e| js_err("file", "readText", e))
+            exec_file_read_text(&cfg, &path).map_err(|e| js_err("file", "readText", e))
         });
         file_obj
             .set("readText", read_text)
             .map_err(quick_js_error)?;
 
-        let file_root = self.config.file_root.clone();
-        let file_allowed_dirs = self.config.file_allowed_dirs.clone();
+        let cfg = self.config.clone();
+        let broker = self.io_broker.clone();
         let write_text = Function::new(
             js_ctx.clone(),
             move |path: String, content: String| -> js::Result<bool> {
-                if content.len() > max_file_bytes {
-                    return Err(js::Error::new_from_js_message(
-                        "file",
-                        "writeText",
-                        format!(
-                            "写入内容过大: {} bytes (limit {})",
-                            content.len(),
-                            max_file_bytes
-                        ),
-                    ));
+                if let Some(ref broker) = broker {
+                    let val = broker(WorkerIoRequest::FileWriteText { path, content })
+                        .map_err(|e| js_err("file", "writeText", e))?;
+                    return val
+                        .as_bool()
+                        .ok_or_else(|| js_err("file", "writeText", "invalid host file reply"));
                 }
-                let full = resolve_file_path(file_root.as_deref(), &file_allowed_dirs, &path, true)
-                    .map_err(|e| js_err("file", "writeText", e))?;
-                if let Some(parent) = full.parent() {
-                    std::fs::create_dir_all(parent).map_err(|e| js_err("file", "writeText", e))?;
-                }
-                std::fs::write(&full, content).map_err(|e| js_err("file", "writeText", e))?;
-                Ok(true)
+                exec_file_write_text(&cfg, &path, &content)
+                    .map_err(|e| js_err("file", "writeText", e))
             },
         );
         file_obj
             .set("writeText", write_text)
             .map_err(quick_js_error)?;
 
-        let file_root = self.config.file_root.clone();
-        let file_allowed_dirs = self.config.file_allowed_dirs.clone();
+        let cfg = self.config.clone();
+        let broker = self.io_broker.clone();
         let append_text = Function::new(
             js_ctx.clone(),
             move |path: String, content: String| -> js::Result<bool> {
-                use std::io::Write;
-
-                if content.len() > max_file_bytes {
-                    return Err(js::Error::new_from_js_message(
-                        "file",
-                        "appendText",
-                        format!(
-                            "追加内容过大: {} bytes (limit {})",
-                            content.len(),
-                            max_file_bytes
-                        ),
-                    ));
+                if let Some(ref broker) = broker {
+                    let val = broker(WorkerIoRequest::FileAppendText { path, content })
+                        .map_err(|e| js_err("file", "appendText", e))?;
+                    return val
+                        .as_bool()
+                        .ok_or_else(|| js_err("file", "appendText", "invalid host file reply"));
                 }
-
-                let full = resolve_file_path(file_root.as_deref(), &file_allowed_dirs, &path, true)
-                    .map_err(|e| js_err("file", "appendText", e))?;
-                if let Some(parent) = full.parent() {
-                    std::fs::create_dir_all(parent).map_err(|e| js_err("file", "appendText", e))?;
-                }
-                let mut f = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&full)
-                    .map_err(|e| js_err("file", "appendText", e))?;
-                f.write_all(content.as_bytes())
-                    .map_err(|e| js_err("file", "appendText", e))?;
-                Ok(true)
+                exec_file_append_text(&cfg, &path, &content)
+                    .map_err(|e| js_err("file", "appendText", e))
             },
         );
         file_obj
             .set("appendText", append_text)
             .map_err(quick_js_error)?;
 
-        let file_root = self.config.file_root.clone();
-        let file_allowed_dirs = self.config.file_allowed_dirs.clone();
+        let cfg = self.config.clone();
+        let broker = self.io_broker.clone();
         let exists = Function::new(js_ctx.clone(), move |path: String| -> js::Result<bool> {
-            let full = resolve_file_path(file_root.as_deref(), &file_allowed_dirs, &path, false)
-                .map_err(|e| js_err("file", "exists", e))?;
-            Ok(full.exists())
+            if let Some(ref broker) = broker {
+                let val = broker(WorkerIoRequest::FileExists { path })
+                    .map_err(|e| js_err("file", "exists", e))?;
+                return val
+                    .as_bool()
+                    .ok_or_else(|| js_err("file", "exists", "invalid host file reply"));
+            }
+            exec_file_exists(&cfg, &path).map_err(|e| js_err("file", "exists", e))
         });
         file_obj.set("exists", exists).map_err(quick_js_error)?;
 
-        let file_root = self.config.file_root.clone();
-        let file_allowed_dirs = self.config.file_allowed_dirs.clone();
+        let cfg = self.config.clone();
+        let broker = self.io_broker.clone();
         let remove = Function::new(js_ctx.clone(), move |path: String| -> js::Result<bool> {
-            let full = resolve_file_path(file_root.as_deref(), &file_allowed_dirs, &path, false)
-                .map_err(|e| js_err("file", "remove", e))?;
-            if full.is_dir() {
-                std::fs::remove_dir_all(&full).map_err(|e| js_err("file", "remove", e))?;
-            } else if full.exists() {
-                std::fs::remove_file(&full).map_err(|e| js_err("file", "remove", e))?;
+            if let Some(ref broker) = broker {
+                let val = broker(WorkerIoRequest::FileRemove { path })
+                    .map_err(|e| js_err("file", "remove", e))?;
+                return val
+                    .as_bool()
+                    .ok_or_else(|| js_err("file", "remove", "invalid host file reply"));
             }
-            Ok(true)
+            exec_file_remove(&cfg, &path).map_err(|e| js_err("file", "remove", e))
         });
         file_obj.set("remove", remove).map_err(quick_js_error)?;
 
-        let file_root = self.config.file_root.clone();
-        let file_allowed_dirs = self.config.file_allowed_dirs.clone();
+        let cfg = self.config.clone();
+        let broker = self.io_broker.clone();
         let list_dir = Function::new(
             js_ctx.clone(),
             move |path: Option<String>| -> js::Result<Vec<String>> {
-                let rel = path.unwrap_or_else(|| ".".to_string());
-                let full = resolve_file_path(file_root.as_deref(), &file_allowed_dirs, &rel, false)
-                    .map_err(|e| js_err("file", "listDir", e))?;
-                let mut out = Vec::new();
-                for entry in std::fs::read_dir(&full).map_err(|e| js_err("file", "listDir", e))? {
-                    let entry = entry.map_err(|e| js_err("file", "listDir", e))?;
-                    if let Some(name) = entry.file_name().to_str() {
-                        out.push(name.to_string());
-                    }
+                if let Some(ref broker) = broker {
+                    let val = broker(WorkerIoRequest::FileListDir { path })
+                        .map_err(|e| js_err("file", "listDir", e))?;
+                    return serde_json::from_value(val).map_err(|e| js_err("file", "listDir", e));
                 }
-                out.sort();
-                Ok(out)
+                exec_file_list_dir(&cfg, path.as_deref()).map_err(|e| js_err("file", "listDir", e))
             },
         );
         file_obj.set("listDir", list_dir).map_err(quick_js_error)?;
@@ -1476,138 +1776,24 @@ impl Sandbox {
             .set("enabled", self.config.allow_network)
             .map_err(quick_js_error)?;
 
-        let allow_network = self.config.allow_network;
-        let allow_private_network = self.config.allow_private_network;
-        let timeout_ms = self.config.network_timeout_ms;
-        let max_req = self.config.max_net_request_bytes;
-        let max_resp = self.config.max_net_response_bytes;
+        let cfg = self.config.clone();
+        let broker = self.io_broker.clone();
 
         // 说明：由于 QuickJS 在当前模式下为同步执行，网络接口采用阻塞请求，并返回 JSON 字符串。
         // JS 侧可用 JSON.parse(...) 获取结构化结果。
         let fetch = Function::new(
             js_ctx.clone(),
             move |url: String, options_json: Option<String>| -> js::Result<String> {
-                if !allow_network {
-                    return Err(js::Error::new_from_js_message(
-                        "net",
-                        "fetch",
-                        "net API 未启用",
-                    ));
+                if let Some(ref broker) = broker {
+                    let val = broker(WorkerIoRequest::NetFetch { url, options_json })
+                        .map_err(|e| js_err("net", "fetch", e))?;
+                    return val
+                        .as_str()
+                        .map(str::to_string)
+                        .ok_or_else(|| js_err("net", "fetch", "invalid host net reply"));
                 }
-
-                let parsed = reqwest::Url::parse(&url).map_err(|e| js_err("net", "fetch", e))?;
-                let scheme = parsed.scheme();
-                if scheme != "http" && scheme != "https" {
-                    return Err(js::Error::new_from_js_message(
-                        "net",
-                        "fetch",
-                        format!("仅允许 http/https，当前为: {}", scheme),
-                    ));
-                }
-
-                let mut method = "GET".to_string();
-                let mut headers = HashMap::<String, String>::new();
-                let mut body: Option<String> = None;
-                let mut body_bytes: Option<Vec<u8>> = None;
-                let mut req_timeout_ms = timeout_ms;
-
-                if let Some(json) = options_json {
-                    let v: JsonValue =
-                        serde_json::from_str(&json).map_err(|e| js_err("net", "fetch", e))?;
-                    if let Some(m) = v.get("method").and_then(|x| x.as_str()) {
-                        method = m.to_string();
-                    }
-                    if let Some(t) = v.get("timeoutMs").and_then(|x| x.as_u64()) {
-                        req_timeout_ms = t;
-                    }
-                    if let Some(h) = v.get("headers").and_then(|x| x.as_object()) {
-                        for (k, vv) in h {
-                            let val = vv
-                                .as_str()
-                                .map(|s| s.to_string())
-                                .unwrap_or_else(|| vv.to_string());
-                            headers.insert(k.to_string(), val);
-                        }
-                    }
-                    if let Some(b) = v.get("body") {
-                        match b {
-                            JsonValue::Null => body = None,
-                            JsonValue::String(s) => body = Some(s.clone()),
-                            other => body = Some(other.to_string()),
-                        }
-                    }
-                    if let Some(b64) = v.get("bodyBase64").and_then(|x| x.as_str()) {
-                        let decoded = base64::engine::general_purpose::STANDARD
-                            .decode(b64)
-                            .map_err(|e| js_err("net", "fetch", e))?;
-                        body_bytes = Some(decoded);
-                        body = None;
-                    }
-                }
-
-                let body_len = body_bytes
-                    .as_ref()
-                    .map(|b| b.len())
-                    .or_else(|| body.as_ref().map(|b| b.len()));
-                if let Some(len) = body_len {
-                    if len > max_req {
-                        return Err(js::Error::new_from_js_message(
-                            "net",
-                            "fetch",
-                            format!("请求体过大: {} bytes (limit {})", len, max_req),
-                        ));
-                    }
-                }
-
-                validate_net_fetch_target(&parsed, allow_private_network)
-                    .map_err(|message| js::Error::new_from_js_message("net", "fetch", message))?;
-
-                let m = reqwest::Method::from_bytes(method.as_bytes())
-                    .map_err(|e| js_err("net", "fetch", e))?;
-                let client = bifrost_core::outbound_blocking_reqwest_client_builder()
-                    .timeout(std::time::Duration::from_millis(req_timeout_ms))
-                    .build()
-                    .map_err(|e| js_err("net", "fetch", e))?;
-
-                let mut req = client.request(m, parsed);
-                for (k, v) in headers.iter() {
-                    req = req.header(k, v);
-                }
-                if let Some(b) = body_bytes {
-                    req = req.body(b);
-                } else if let Some(b) = body {
-                    req = req.body(b);
-                }
-
-                let resp = req.send().map_err(|e| js_err("net", "fetch", e))?;
-                let status = resp.status();
-
-                let mut resp_headers = HashMap::<String, String>::new();
-                for (k, v) in resp.headers().iter() {
-                    resp_headers.insert(k.to_string(), v.to_str().unwrap_or("").to_string());
-                }
-
-                use std::io::Read;
-                let mut buf = Vec::new();
-                let mut limited = resp.take(max_resp as u64);
-                std::io::Read::read_to_end(&mut limited, &mut buf)
-                    .map_err(|e| js_err("net", "fetch", e))?;
-                if buf.len() >= max_resp {
-                    return Err(js::Error::new_from_js_message(
-                        "net",
-                        "fetch",
-                        format!("响应体过大，已达到限制: {} bytes", max_resp),
-                    ));
-                }
-                let body_text = String::from_utf8_lossy(&buf).to_string();
-
-                let out = serde_json::json!({
-                    "status": status.as_u16(),
-                    "ok": status.is_success(),
-                    "headers": resp_headers,
-                    "body": body_text,
-                });
-                Ok(out.to_string())
+                exec_net_fetch(&cfg, &url, options_json.as_deref())
+                    .map_err(|e| js_err("net", "fetch", e))
             },
         );
 
@@ -3976,5 +4162,106 @@ mod more_tests_trunc_and_limits {
         assert_eq!(data["bodySize"].as_u64().unwrap(), big_body.len() as u64);
         assert!(data["hexTruncated"].as_bool().unwrap());
         assert!(data["textTruncated"].as_bool().unwrap());
+    }
+
+    #[test]
+    fn test_worker_io_broker_covers_all_file_and_net_ops() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cfg = SandboxConfig {
+            file_root: Some(tmp.path().join("sandbox_root")),
+            allow_network: true,
+            allow_private_network: true,
+            ..Default::default()
+        };
+        let broker_cfg = cfg.clone();
+        let broker: WorkerIoBroker =
+            std::sync::Arc::new(move |req| execute_worker_io(&broker_cfg, req));
+        let mut sandbox = Sandbox::new_worker(cfg, broker).unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+            }
+        });
+
+        let request = RequestData {
+            url: "http://example.com/".to_string(),
+            method: "GET".to_string(),
+            host: "example.com".to_string(),
+            path: "/".to_string(),
+            protocol: "http".to_string(),
+            client_ip: "127.0.0.1".to_string(),
+            client_app: None,
+            headers: HashMap::new(),
+            body: None,
+        };
+        let ctx = ScriptContext {
+            request_id: "worker-io".to_string(),
+            script_name: "worker-io".to_string(),
+            script_type: ScriptType::Request,
+            values: HashMap::new(),
+            matched_rules: vec![],
+        };
+        let script = format!(
+            r#"
+            const before = file.exists("a/test.txt");
+            file.writeText("a/test.txt", "hi");
+            file.appendText("a/test.txt", "!");
+            const text = file.readText("a/test.txt");
+            const entries = file.listDir("a");
+            const after = file.exists("a/test.txt");
+            file.remove("a/test.txt");
+            const fetched = JSON.parse(net.fetch("http://{addr}/", null));
+            request.body = JSON.stringify({{ before, text, entries, after, fetched: fetched.body }});
+            "#
+        );
+        let (mods, _) = sandbox
+            .execute_request_script(&script, &request, &ctx)
+            .unwrap();
+        let _ = srv.join();
+        let v: serde_json::Value = serde_json::from_str(mods.body.as_deref().unwrap()).unwrap();
+        assert_eq!(v["before"], false);
+        assert_eq!(v["text"], "hi!");
+        assert_eq!(v["entries"], serde_json::json!(["test.txt"]));
+        assert_eq!(v["after"], true);
+        assert_eq!(v["fetched"], "ok");
+
+        // Cover invalid reply type handling in brokered closures.
+        let bad_broker: WorkerIoBroker = std::sync::Arc::new(|_| Ok(serde_json::json!(12345)));
+        let mut bad_sb = Sandbox::new_worker(
+            SandboxConfig {
+                file_root: Some(tmp.path().join("bad")),
+                allow_network: true,
+                ..Default::default()
+            },
+            bad_broker,
+        )
+        .unwrap();
+        let err_script = r#"
+            let errs = 0;
+            for (const fn of [
+                () => file.readText("a"),
+                () => file.writeText("a", "b"),
+                () => file.appendText("a", "b"),
+                () => file.exists("a"),
+                () => file.remove("a"),
+                () => file.listDir("a"),
+                () => net.fetch("http://example.com/", null),
+            ]) {
+                try { fn(); } catch (_) { errs++; }
+            }
+            request.body = String(errs);
+        "#;
+        let (mods, _) = bad_sb
+            .execute_request_script(err_script, &request, &ctx)
+            .unwrap();
+        assert_eq!(mods.body.as_deref(), Some("7"));
     }
 }

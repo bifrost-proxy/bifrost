@@ -959,6 +959,7 @@ name = "bifrost-sandbox"
 version = "0.0.244"
 dependencies = [
  "futures",
+ "libc",
  "parking_lot 0.13.0",
  "rquickjs",
  "serde",
@@ -966,6 +967,7 @@ dependencies = [
  "sysinfo",
  "tokio",
  "tracing",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
