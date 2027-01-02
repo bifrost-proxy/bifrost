@@ -663,3 +663,163 @@ fn policy_role_scope_isolates_team_rows_and_prevents_cross_team_escalation() {
     assert!(call(d, &alice, json!({"op":"run","instance":"main","action":"add_team_task","key":"i1","input":{"id":"t4","owner":alex_id,"team":"beta","title":"Cross"}})).is_err());
     assert!(call(d, &alice, json!({"op":"run","instance":"main","action":"add_team_task","key":"i2","input":{"id":"t5","owner":alex_id,"team":"alpha","title":"Hidden"}})).is_err());
 }
+
+#[test]
+fn policy_role_change_invalidates_receipts_commits_and_blocks_cross_team_self_insert() {
+    use std::{
+        sync::atomic::{AtomicBool, Ordering},
+        time::Duration,
+    };
+    static WAITING: AtomicBool = AtomicBool::new(false);
+
+    let dir = tempfile::tempdir().unwrap();
+    let key = initialize(dir.path()).unwrap();
+    let lab = Lab { dir, key };
+    let manifest = json!({
+        "id": "team_items",
+        "title": "Team Items",
+        "version": "1.0.0",
+        "host": ">=0.0.243, <1",
+        "permissions": ["browse", "team_edit"],
+        "mounts": [["browse"], ["browse", "team_edit"]],
+        "data": {"version": 1, "fields": {}, "initial": {}},
+        "collections": {
+            "items": {
+                "fields": {
+                    "owner": "string",
+                    "team": "string",
+                    "title": "string"
+                },
+                "indexes": ["owner", "team"],
+                "policy": {
+                    "owner": "owner",
+                    "scope_field": "team",
+                    "rules": [
+                        {
+                            "permission": "browse",
+                            "scope": "role",
+                            "read": ["owner", "team", "title"]
+                        },
+                        {
+                            "permission": "team_edit",
+                            "scope": "role",
+                            "write": ["owner", "team", "title"]
+                        }
+                    ]
+                }
+            }
+        },
+        "actions": [
+            {
+                "id": "create_self",
+                "description": "Insert own team item",
+                "mode": "write",
+                "permission": "team_edit",
+                "input": {"id": "string", "team": "string", "title": "string"},
+                "example": {"id": "a1", "team": "alpha", "title": "Doc"},
+                "output": {"team": "string", "count": "integer"}
+            },
+            {
+                "id": "list_items",
+                "description": "List visible team items",
+                "mode": "read",
+                "permission": "browse",
+                "input": {},
+                "example": {},
+                "output": {"count": "integer"}
+            }
+        ],
+        "views": []
+    });
+    let script = r#"({
+        create_self({id, team, title}, host) {
+            host.db.insert("items", id, {owner: host.context.member, team, title});
+            return {team, count: host.db.aggregate("items")};
+        },
+        list_items(_, host) {
+            return {count: host.db.aggregate("items")};
+        }
+    })"#;
+
+    lab.ok(json!({"op":"install","package":{"manifest":manifest,"script":script}}));
+    lab.ok(json!({"op":"create","plugin":"team_items","space":"org","instance":"main"}));
+    // Both alpha and beta grant the exact same permission names.
+    for role in ["alpha", "beta"] {
+        lab.ok(json!({"op":"space","command":"role","space":"org","role":role,"plugin":"team_items","permissions":["browse","team_edit"]}));
+    }
+    lab.ok(json!({"op":"space","command":"assign","space":"org","subject":"alice","role":"alpha"}));
+    let pending = lab.ok(json!({"op":"space","command":"bind","space":"org","subject":"alice","provider":"p1","member":"u1"}));
+    let alice = lab.ok(json!({"op":"space","command":"confirm","challenge":pending["challenge"]}))
+        ["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let d = lab.dir.path();
+
+    // P2 regression: inserting a self-owned row targeting another team ("beta") must fail closed.
+    let cross_team = json!({"op":"run","instance":"main","action":"create_self","key":"spoof","input":{"id":"bad","team":"beta","title":"Injected"}});
+    assert!(call(d, &alice, cross_team).is_err());
+    assert_eq!(
+        lab.ok(json!({"op":"run","instance":"main","action":"list_items","input":{}}))["output"]
+            ["count"],
+        0
+    );
+
+    // Inserting a self-owned row for own team ("alpha") succeeds.
+    let own_team = json!({"op":"run","instance":"main","action":"create_self","key":"k-alpha","input":{"id":"i1","team":"alpha","title":"Mine"}});
+    let receipt = call(d, &alice, own_team.clone()).unwrap();
+    assert_eq!(receipt["output"]["team"], "alpha");
+    assert_eq!(receipt["output"]["count"], 1);
+
+    // P1 regression (receipt replay): reassigning alice from alpha -> beta (same permissions!)
+    // must invalidate replaying the stale alpha receipt with the same idempotency key.
+    lab.ok(json!({"op":"space","command":"assign","space":"org","subject":"alice","role":"beta"}));
+    assert!(matches!(call(d, &alice, own_team), Err(Error::Conflict)));
+
+    // P1 regression (in-flight commit race): an action that snapshots under beta must fail closed
+    // at commit time if the member is reassigned to alpha before the write transaction acquires lock.
+    let mut reader = open(d).unwrap();
+    reader
+        .fixture_mut()
+        .busy_handler(Some(|tries| {
+            WAITING.store(true, Ordering::Release);
+            std::thread::sleep(Duration::from_millis(5));
+            tries < 1000
+        }))
+        .unwrap();
+    let mut writer = open(d).unwrap();
+    let lock = writer.write().unwrap();
+    let in_flight_token = alice.clone();
+    let pending_run = std::thread::spawn(move || {
+        dispatch(
+            &mut reader,
+            &in_flight_token,
+            serde_json::from_value(json!({
+                "op":"run","instance":"main","action":"create_self","key":"k-race",
+                "input":{"id":"i2","team":"beta","title":"Raced"}
+            }))
+            .unwrap(),
+        )
+    });
+    for _ in 0..1000 {
+        if WAITING.load(Ordering::Acquire) || pending_run.is_finished() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(WAITING.load(Ordering::Acquire));
+    lock.fixture()
+        .execute(
+            "UPDATE identity_members SET role='alpha' WHERE space='org' AND subject='alice'",
+            [],
+        )
+        .unwrap();
+    lock.commit().unwrap();
+    assert!(matches!(pending_run.join().unwrap(), Err(Error::Denied)));
+    // Only the original i1 row exists; the raced i2 insert was discarded.
+    assert_eq!(
+        lab.ok(json!({"op":"run","instance":"main","action":"list_items","input":{}}))["output"]
+            ["count"],
+        1
+    );
+}

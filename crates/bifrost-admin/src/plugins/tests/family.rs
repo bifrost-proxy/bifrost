@@ -1024,3 +1024,265 @@ fn generic_manifest_app_and_channel_policies_work_without_kernel_hardcoding() {
     });
     assert!(verify_package(bad_pkg, None, 0).is_err());
 }
+
+#[test]
+fn channel_disambiguates_shared_prefix_across_multiple_plugins() {
+    use access::channel::{parse, Outcome, Turn};
+    let lab = Lab::new();
+    let base_manifest: Value = serde_json::from_str(include_str!(
+        "../../../../../examples/plugins/reading/manifest.json"
+    ))
+    .unwrap();
+    let script = include_str!("../../../../../examples/plugins/reading/main.js");
+    let react = include_str!("../../../../../examples/plugins/reading/view.js");
+
+    // Install two distinct enabled plugins that both declare the same channel prefix ("阅读记录").
+    lab.ok(
+        json!({"op":"install","package":{"manifest":base_manifest,"script":script,"react":react}}),
+    );
+    let mut clone_manifest = base_manifest;
+    clone_manifest["id"] = json!("reading_clone");
+    lab.ok(
+        json!({"op":"install","package":{"manifest":clone_manifest,"script":script,"react":react}}),
+    );
+
+    lab.ok(json!({"op":"create","space":"demo","plugin":"reading","instance":"desk"}));
+    lab.ok(json!({"op":"create","space":"demo","plugin":"reading_clone","instance":"lab"}));
+    let m_desk = lab.ok(json!({"op":"mount","instance":"desk","provider":"wx","member":"both","permissions":["browse","log"]}));
+    let m_lab = lab.ok(json!({"op":"mount","instance":"lab","provider":"wx","member":"both","permissions":["browse","log"]}));
+    let m_only_lab = lab.ok(json!({"op":"mount","instance":"lab","provider":"wx","member":"only_lab","permissions":["browse","log"]}));
+
+    let dir = lab.dir.path();
+    call(dir, m_desk["token"].as_str().unwrap(), json!({"op":"run","instance":"desk","action":"record","input":{"book":"Desk Book","minutes":10},"key":"d1"})).unwrap();
+    call(dir, m_lab["token"].as_str().unwrap(), json!({"op":"run","instance":"lab","action":"record","input":{"book":"Lab Book","minutes":20},"key":"l1"})).unwrap();
+    call(dir, m_only_lab["token"].as_str().unwrap(), json!({"op":"run","instance":"lab","action":"record","input":{"book":"Only Lab Book","minutes":15},"key":"ol1"})).unwrap();
+
+    let run = |user: &str, text: &str| {
+        Turn {
+            dir: dir.to_owned(),
+            provider: "wx".into(),
+            member: user.into(),
+            session: "private".into(),
+            chat: "chat".into(),
+            event: fresh(),
+            card: None,
+        }
+        .run(parse(dir, text).unwrap())
+    };
+
+    // Explicit instance routes to the matching second plugin rather than being swallowed by the first.
+    let Outcome::Report(lease_lab, ref_lab) = run("both", "阅读记录 lab 报表") else {
+        panic!("expected report for reading_clone instance 'lab'");
+    };
+    let lab_tree = lease_lab
+        .render_reply("wx", "both", "private", &ref_lab, Some)
+        .unwrap();
+    assert!(lab_tree.to_string().contains("Lab Book"));
+
+    let Outcome::Report(lease_desk, ref_desk) = run("both", "阅读记录 desk 报表") else {
+        panic!("expected report for reading instance 'desk'");
+    };
+    let desk_tree = lease_desk
+        .render_reply("wx", "both", "private", &ref_desk, Some)
+        .unwrap();
+    assert!(desk_tree.to_string().contains("Desk Book"));
+
+    // Omitting the instance when multiple plugins match produces a clear disambiguation hint.
+    let Outcome::Message(hint) = run("both", "阅读记录 报表") else {
+        panic!("expected disambiguation hint across multiple plugins");
+    };
+    assert!(hint.contains("desk") && hint.contains("lab"));
+
+    // A member authorized only on the second plugin resolves directly without specifying the instance.
+    let Outcome::Report(lease_only, ref_only) = run("only_lab", "阅读记录 报表") else {
+        panic!("expected direct resolution for member with single authorized instance");
+    };
+    let only_tree = lease_only
+        .render_reply("wx", "only_lab", "private", &ref_only, Some)
+        .unwrap();
+    assert!(only_tree.to_string().contains("Only Lab Book"));
+}
+
+#[test]
+fn channel_parses_ascii_draft_prefix_without_swallowing_verb_as_instance() {
+    use access::channel::{parse, Intent, Outcome, Turn};
+    let dir = tempfile::tempdir().unwrap();
+    let key = initialize(dir.path()).unwrap();
+    let lab = Lab { dir, key };
+    let manifest = json!({
+        "id": "points_en",
+        "title": "Points EN",
+        "version": "1.0.0",
+        "host": ">=0.0.243, <1",
+        "permissions": ["read", "spend", "review"],
+        "mounts": [["read"], ["read", "spend"], ["read", "spend", "review"]],
+        "channel": {
+            "prefix": "Points",
+            "help": "Send 'Points redeem 2 for book' or 'Points report'.",
+            "views": [{"keywords": ["report"], "view": "report"}],
+            "approval": {
+                "action": "spend",
+                "pending_keywords": ["pending"],
+                "draft_prefix": "redeem",
+                "unit_separator": " for ",
+                "amount_field": "units",
+                "amount_min": 1,
+                "amount_max": 100,
+                "note_field": "note",
+                "unit_label": "pts",
+                "verbs": {
+                    "request": "confirm",
+                    "approve": "approve",
+                    "reject": "reject",
+                    "execute": "execute"
+                }
+            }
+        },
+        "data": {"version": 1, "fields": {}, "initial": {}},
+        "approvals": [{"action": "spend", "permission": "review", "ttl": 600}],
+        "actions": [
+            {
+                "id": "summary",
+                "description": "Read tree",
+                "mode": "read",
+                "permission": "read",
+                "input": {},
+                "example": {},
+                "output": {"tree": "object"}
+            },
+            {
+                "id": "spend",
+                "description": "Spend points",
+                "mode": "write",
+                "permission": "spend",
+                "input": {"units": "integer", "note": "string"},
+                "example": {"units": 2, "note": "book"},
+                "output": {"ok": "boolean"}
+            }
+        ],
+        "views": [
+            {
+                "id": "report",
+                "title": "Report",
+                "kind": "tree",
+                "query": "summary",
+                "actions": ["spend"],
+                "components": [{"type": "form", "action": "spend", "label": "Redeem"}]
+            }
+        ]
+    });
+    let script = r#"({
+        summary() { return { tree: { title: "Points", children: [{ type: "Text", style: "body", text: "OK" }] } }; },
+        spend() { return { ok: true }; }
+    })"#;
+    lab.ok(json!({"op":"install","package":{"manifest":manifest,"script":script}}));
+    lab.ok(json!({"op":"create","plugin":"points_en","space":"demo","instance":"home"}));
+    lab.ok(json!({"op":"space","command":"role","space":"demo","role":"member","plugin":"points_en","permissions":["read","spend"]}));
+    lab.ok(json!({"op":"space","command":"assign","space":"demo","subject":"kid","role":"member"}));
+    let b = lab.ok(json!({"op":"space","command":"bind","space":"demo","subject":"kid","provider":"wx","member":"u1"}));
+    lab.ok(json!({"op":"space","command":"confirm","challenge":b["challenge"]}));
+
+    let d = lab.dir.path();
+    // ASCII draftPrefix "redeem" without an instance ID must not be swallowed as an instance name.
+    let parsed = parse(d, "Points redeem 2 for book").unwrap();
+    assert_eq!(
+        parsed,
+        Intent::Draft {
+            plugin: "points_en".into(),
+            instance: None,
+            action: "spend".into(),
+            amount_field: "units".into(),
+            amount: 2,
+            note_field: "note".into(),
+            note: "book".into(),
+        }
+    );
+    let Outcome::Offer(offer) = Turn {
+        dir: d.into(),
+        provider: "wx".into(),
+        member: "u1".into(),
+        session: "s1".into(),
+        chat: "c1".into(),
+        event: fresh(),
+        card: None,
+    }
+    .run(parsed) else {
+        panic!("expected draft offer for 'Points redeem 2 for book'");
+    };
+    assert_eq!(offer.options[0].0, "confirm");
+    assert!(offer.text.contains("2 pts · book"));
+
+    // Explicit instance + ASCII draftPrefix still parses cleanly.
+    assert_eq!(
+        parse(d, "Points home redeem 5 for movie"),
+        Some(Intent::Draft {
+            plugin: "points_en".into(),
+            instance: Some("home".into()),
+            action: "spend".into(),
+            amount_field: "units".into(),
+            amount: 5,
+            note_field: "note".into(),
+            note: "movie".into(),
+        })
+    );
+    // An instance literally named "redeem" still works when specified explicitly.
+    assert_eq!(
+        parse(d, "Points redeem redeem 3 for snack"),
+        Some(Intent::Draft {
+            plugin: "points_en".into(),
+            instance: Some("redeem".into()),
+            action: "spend".into(),
+            amount_field: "units".into(),
+            amount: 3,
+            note_field: "note".into(),
+            note: "snack".into(),
+        })
+    );
+    // Invalid amount, missing separator, or non-boundary ASCII prefix falls back to Help.
+    assert!(matches!(parse(d, "Points redeem 2"), Some(Intent::Help(_))));
+    let help_intent = parse(d, "Points redeem 0 for book").unwrap();
+    assert!(matches!(help_intent, Intent::Help(_)));
+    let help_outcome = Turn {
+        dir: d.into(),
+        provider: "wx".into(),
+        member: "u1".into(),
+        session: "s1".into(),
+        chat: "c1".into(),
+        event: fresh(),
+        card: None,
+    }
+    .run(help_intent);
+    assert!(
+        matches!(help_outcome, Outcome::Message(msg) if msg.contains("Points redeem 2 for book"))
+    );
+    assert!(matches!(
+        parse(d, "Points redeemer 2 for book"),
+        Some(Intent::Help(_))
+    ));
+
+    // Unknown explicit instance denies cleanly; multiple instances of a plugin without
+    // custom multi_instance_hint use the generic fallback disambiguation message.
+    let unknown_inst = Turn {
+        dir: d.into(),
+        provider: "wx".into(),
+        member: "u1".into(),
+        session: "s1".into(),
+        chat: "c1".into(),
+        event: fresh(),
+        card: None,
+    }
+    .run(parse(d, "Points missing report").unwrap());
+    assert!(matches!(unknown_inst, Outcome::Message(msg) if msg.contains("未能确认")));
+    lab.ok(json!({"op":"create","plugin":"points_en","space":"demo","instance":"second"}));
+    let multi = Turn {
+        dir: d.into(),
+        provider: "wx".into(),
+        member: "u1".into(),
+        session: "s1".into(),
+        chat: "c1".into(),
+        event: fresh(),
+        card: None,
+    }
+    .run(parse(d, "Points report").unwrap());
+    assert!(matches!(multi, Outcome::Message(msg) if msg.contains("存在多个「Points」实例")));
+}

@@ -25,6 +25,9 @@ pub(crate) enum Intent {
         note_field: String,
         note: String,
     },
+    /// Multiple enabled plugins matched the same channel prefix; `Turn::try_run`
+    /// disambiguates across authorized instances (and explicit instance IDs).
+    Dispatch(Vec<Intent>),
     Decide(String, String),
 }
 
@@ -55,6 +58,108 @@ pub(crate) fn parse(dir: &Path, s: &str) -> Option<Intent> {
     parse_with_manifests(&manifests, s)
 }
 
+enum BodyMatch {
+    Matched(Intent),
+    MalformedDraft,
+    NoMatch,
+}
+
+fn strip_draft_prefix<'a>(body: &'a str, draft_prefix: &str) -> Option<&'a str> {
+    let rest = body.strip_prefix(draft_prefix)?;
+    // For ASCII verbs like "redeem", require a whitespace or digit boundary so
+    // an unrelated identifier such as "redeemer" is never treated as the verb.
+    if draft_prefix.is_ascii()
+        && !rest.is_empty()
+        && !rest.starts_with(char::is_whitespace)
+        && !rest.starts_with(|c: char| c.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(rest)
+}
+
+fn match_body(
+    manifest: &Manifest,
+    channel: &manifest::ChannelPolicy,
+    instance: Option<String>,
+    body: &str,
+) -> BodyMatch {
+    for rule in &channel.views {
+        if rule.keywords.iter().any(|kw| kw == body) {
+            return BodyMatch::Matched(Intent::View {
+                plugin: manifest.id.clone(),
+                instance,
+                view: rule.view.clone(),
+            });
+        }
+    }
+    if let Some(ap) = &channel.approval {
+        if ap.pending_keywords.iter().any(|kw| kw == body) {
+            return BodyMatch::Matched(Intent::Pending {
+                plugin: manifest.id.clone(),
+                instance,
+            });
+        }
+        if let Some(after_prefix) = strip_draft_prefix(body, &ap.draft_prefix) {
+            let Some((amount_text, note)) =
+                after_prefix.trim_start().split_once(&ap.unit_separator)
+            else {
+                return BodyMatch::MalformedDraft;
+            };
+            let Ok(amount) = amount_text.parse::<u64>() else {
+                return BodyMatch::MalformedDraft;
+            };
+            let note = note.trim();
+            if amount < ap.amount_min
+                || amount > ap.amount_max
+                || amount_text != amount.to_string()
+                || note.is_empty()
+                || note.chars().count() > 64
+                || !note
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || " -·".contains(c))
+            {
+                return BodyMatch::MalformedDraft;
+            }
+            return BodyMatch::Matched(Intent::Draft {
+                plugin: manifest.id.clone(),
+                instance,
+                action: ap.action.clone(),
+                amount_field: ap.amount_field.clone(),
+                amount,
+                note_field: ap.note_field.clone(),
+                note: note.to_owned(),
+            });
+        }
+    }
+    BodyMatch::NoMatch
+}
+
+fn parse_for_manifest(
+    manifest: &Manifest,
+    channel: &manifest::ChannelPolicy,
+    tail: &str,
+) -> Option<Intent> {
+    // Try matching declared view/pending/draft verbs WITHOUT consuming the first
+    // token as an instance ID first, so ASCII verbs like "redeem" in
+    // "Points redeem 2 for book" are never misparsed as an instance ID.
+    if let BodyMatch::Matched(intent) = match_body(manifest, channel, None, tail) {
+        return Some(intent);
+    }
+    // Otherwise try treating the leading valid identifier as an explicit instance ID
+    // (also handles an instance literally named "redeem" in "Points redeem redeem 2 for book").
+    if let Some((tok, rest)) = tail.split_once(' ') {
+        if id(tok) {
+            if let BodyMatch::Matched(intent) =
+                match_body(manifest, channel, Some(tok.to_owned()), rest.trim_start())
+            {
+                return Some(intent);
+            }
+        }
+    }
+    None
+}
+
 pub(super) fn parse_with_manifests(manifests: &[Manifest], s: &str) -> Option<Intent> {
     let s = s.trim();
     if s.is_empty() {
@@ -73,6 +178,9 @@ pub(super) fn parse_with_manifests(manifests: &[Manifest], s: &str) -> Option<In
         }
     }
 
+    let mut matches = Vec::new();
+    let mut fallback_help: Option<String> = None;
+
     for manifest in manifests {
         let Some(channel) = manifest.channel.as_ref() else {
             continue;
@@ -83,64 +191,23 @@ pub(super) fn parse_with_manifests(manifests: &[Manifest], s: &str) -> Option<In
         if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
             continue;
         }
-        let help = || channel.help.clone().map(Intent::Help);
+        if fallback_help.is_none() {
+            fallback_help.clone_from(&channel.help);
+        }
         if s.len() > 384 || s.chars().any(char::is_control) {
-            return help();
+            continue;
         }
         let tail = rest.trim_start();
-        let (instance, body) = match tail.split_once(' ') {
-            Some((i, r)) if id(i) => (Some(i.to_owned()), r.trim_start()),
-            _ => (None, tail),
-        };
-        for rule in &channel.views {
-            if rule.keywords.iter().any(|kw| kw == body) {
-                return Some(Intent::View {
-                    plugin: manifest.id.clone(),
-                    instance,
-                    view: rule.view.clone(),
-                });
-            }
+        if let Some(intent) = parse_for_manifest(manifest, channel, tail) {
+            matches.push(intent);
         }
-        if let Some(ap) = &channel.approval {
-            if ap.pending_keywords.iter().any(|kw| kw == body) {
-                return Some(Intent::Pending {
-                    plugin: manifest.id.clone(),
-                    instance,
-                });
-            }
-            if let Some((amount_text, note)) = body
-                .strip_prefix(&ap.draft_prefix)
-                .and_then(|x| x.trim_start().split_once(&ap.unit_separator))
-            {
-                let Ok(amount) = amount_text.parse::<u64>() else {
-                    return help();
-                };
-                let note = note.trim();
-                if amount < ap.amount_min
-                    || amount > ap.amount_max
-                    || amount_text != amount.to_string()
-                    || note.is_empty()
-                    || note.chars().count() > 64
-                    || !note
-                        .chars()
-                        .all(|c| c.is_alphanumeric() || " -·".contains(c))
-                {
-                    return help();
-                }
-                return Some(Intent::Draft {
-                    plugin: manifest.id.clone(),
-                    instance,
-                    action: ap.action.clone(),
-                    amount_field: ap.amount_field.clone(),
-                    amount,
-                    note_field: ap.note_field.clone(),
-                    note: note.to_owned(),
-                });
-            }
-        }
-        return help();
     }
-    None
+
+    match matches.len() {
+        0 => fallback_help.map(Intent::Help),
+        1 => matches.into_iter().next(),
+        _ => Some(Intent::Dispatch(matches)),
+    }
 }
 
 pub(crate) enum Outcome {
@@ -184,6 +251,19 @@ fn pin(db: &Store, actor: &Actor, i: &str) -> Result<String> {
     ))?))
 }
 
+fn intent_target(intent: &Intent) -> Option<(&str, Option<&str>)> {
+    match intent {
+        Intent::View {
+            plugin, instance, ..
+        }
+        | Intent::Pending { plugin, instance }
+        | Intent::Draft {
+            plugin, instance, ..
+        } => Some((plugin.as_str(), instance.as_deref())),
+        _ => None,
+    }
+}
+
 pub(crate) struct Turn {
     pub dir: std::path::PathBuf,
     pub provider: String,
@@ -214,43 +294,72 @@ impl Turn {
             &self.chat,
             &self.session,
         ))?);
-        let (plugin_id, selected) = match &intent {
-            Intent::Help(msg) => return Ok(Outcome::Message(msg.clone())),
-            Intent::View {
-                plugin, instance, ..
-            }
-            | Intent::Pending { plugin, instance }
-            | Intent::Draft {
-                plugin, instance, ..
-            } => (plugin.clone(), instance.as_deref()),
-            Intent::Decide(verb, key) => return self.decide(&mut db, token, &binding, verb, key),
+        let candidates = match intent {
+            Intent::Help(msg) => return Ok(Outcome::Message(msg)),
+            Intent::Decide(verb, key) => return self.decide(&mut db, token, &binding, &verb, &key),
+            Intent::Dispatch(items) => items,
+            single => vec![single],
         };
-        let pkg = package(&db, &plugin_id)?;
-        let channel_policy = pkg.manifest.channel.as_ref().ok_or(Error::Denied)?;
         let catalog = catalog(&db, &actor)?;
-        let mut instances = catalog["instances"]
-            .as_array()
-            .ok_or(Error::Denied)?
-            .iter()
-            .filter(|v| v["plugin"] == plugin_id)
-            .filter_map(|v| v["id"].as_str())
-            .filter(|i| selected.is_none_or(|s| s == *i));
-        let i = instances.next().ok_or(Error::Denied)?;
-        if instances.next().is_some() {
-            let hint = channel_policy
-                .multi_instance_hint
-                .clone()
-                .unwrap_or_else(|| {
-                    format!(
-                        "存在多个「{}」实例，请在前缀后注明实例名。",
-                        channel_policy.prefix
-                    )
-                });
+        let catalog_instances = catalog["instances"].as_array().ok_or(Error::Denied)?;
+        let mut resolved: Vec<(Intent, String)> = Vec::new();
+        for candidate in candidates {
+            let Some((plugin_id, selected)) = intent_target(&candidate) else {
+                continue;
+            };
+            for inst in catalog_instances
+                .iter()
+                .filter(|v| v["plugin"] == plugin_id)
+                .filter_map(|v| v["id"].as_str())
+                .filter(|id| selected.is_none_or(|s| s == *id))
+            {
+                resolved.push((candidate.clone(), inst.to_owned()));
+            }
+        }
+        if resolved.is_empty() {
+            return Err(Error::Denied);
+        }
+        if resolved.len() > 1 {
+            let first_plugin = intent_target(&resolved[0].0)
+                .map(|(p, _)| p)
+                .ok_or(Error::Denied)?;
+            let same_plugin = resolved
+                .iter()
+                .all(|(c, _)| intent_target(c).map(|(p, _)| p) == Some(first_plugin));
+            let pkg = package(&db, first_plugin)?;
+            let channel_policy = pkg.manifest.channel.as_ref().ok_or(Error::Denied)?;
+            let hint = if same_plugin {
+                channel_policy
+                    .multi_instance_hint
+                    .clone()
+                    .unwrap_or_else(|| {
+                        format!(
+                            "存在多个「{}」实例，请在前缀后注明实例名。",
+                            channel_policy.prefix
+                        )
+                    })
+            } else {
+                let names = resolved
+                    .iter()
+                    .map(|(_, id)| id.as_str())
+                    .collect::<Vec<_>>()
+                    .join("、");
+                format!(
+                    "存在多个「{}」实例（{names}），请在前缀后注明实例名。",
+                    channel_policy.prefix
+                )
+            };
             return Ok(Outcome::Message(hint));
         }
+        let (intent, i) = resolved.into_iter().next().ok_or(Error::Denied)?;
+        let plugin_id = intent_target(&intent)
+            .map(|(p, _)| p.to_owned())
+            .ok_or(Error::Denied)?;
+        let pkg = package(&db, &plugin_id)?;
+        let channel_policy = pkg.manifest.channel.as_ref().ok_or(Error::Denied)?;
 
         if let Intent::View { view, .. } = intent {
-            let report = query_view(&mut db, token, i, &view, None)?;
+            let report = query_view(&mut db, token, &i, &view, None)?;
             let result = reply::select(&mut db, token, &report)?;
             return Ok(Outcome::Report(
                 lease,
@@ -259,7 +368,7 @@ impl Turn {
         }
 
         let ap = channel_policy.approval.as_ref().ok_or(Error::Denied)?;
-        let stamp = pin(&db, &actor, i)?;
+        let stamp = pin(&db, &actor, &i)?;
         let mut commands = Vec::new();
         let unit = ap.unit_label.as_deref().unwrap_or("");
         let unit_spaced = if unit.is_empty() {
@@ -385,7 +494,7 @@ impl Turn {
             _ => return Err(Error::Denied),
         };
         let tx = db.write()?;
-        if pin(&tx, &actor, i)? != stamp {
+        if pin(&tx, &actor, &i)? != stamp {
             return Err(Error::Conflict);
         }
         tx.accounts()?.prune_choices(&binding, now())?;
@@ -397,7 +506,7 @@ impl Turn {
             tx.accounts()?.offer_choice(database::OfferChoice {
                 code: &hash(&key),
                 binding: &binding,
-                instance: i,
+                instance: &i,
                 stamp: &stamp,
                 batch: &group,
                 verb: &verb,

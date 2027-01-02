@@ -24,8 +24,8 @@ import { useI18n } from "../../i18n";
 import ToolboxBreadcrumb from "../../components/ToolboxBreadcrumb";
 import type { Catalog } from "./model";
 import { connect } from "./connect";
-import { openBusiness } from "../../business/api";
-import { appPath } from "./routes";
+import { buildBusinessAppUrl, launchBusinessApp } from "./launch";
+import { isDesktopShell } from "../../runtime";
 import Workspace from "./Workspace";
 import Management from "./Management";
 import Collections from "./Collections";
@@ -193,13 +193,24 @@ function Center({ secret, lock }: { secret: string; lock: () => void }) {
                       setOpening(i.id);
                       setNotice("");
                       try {
-                        await openBusiness(i.plugin, i.id, secret);
-                        location.assign("/_bifrost" + appPath(i));
+                        const result = await launchBusinessApp(i, secret);
+                        if (result.mode === "desktop") {
+                          setNotice(
+                            zh
+                              ? "已在系统浏览器打开独立应用，请在浏览器内使用成员凭据或邀请码登录。"
+                              : "Opened the standalone app in your browser. Sign in there with a member credential or invite code.",
+                          );
+                          setOpening("");
+                        }
                       } catch {
                         setNotice(
-                          zh
-                            ? "请使用已授权的成员身份进入应用"
-                            : "Sign in with a member credential first",
+                          isDesktopShell()
+                            ? zh
+                              ? "无法在系统浏览器打开应用，请复制业务链接手动访问。"
+                              : "Could not open the app in your browser. Copy the app URL instead."
+                            : zh
+                              ? "请使用已授权的成员身份进入应用"
+                              : "Sign in with a member credential first",
                         );
                         setOpening("");
                       }
@@ -209,10 +220,7 @@ function Center({ secret, lock }: { secret: string; lock: () => void }) {
                   </Button>
                   <Typography.Text
                     copyable={{
-                      text: new URL(
-                        "/_bifrost" + appPath(i),
-                        window.location.origin,
-                      ).href,
+                      text: buildBusinessAppUrl(i),
                     }}
                   >
                     {zh ? "复制业务链接" : "Copy app URL"}
