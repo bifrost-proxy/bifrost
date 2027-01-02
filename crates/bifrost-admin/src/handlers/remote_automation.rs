@@ -5,7 +5,12 @@ use std::sync::Arc;
 
 use bifrost_automation::config::{AutomationConfig, AutomationError};
 use bifrost_automation::policy::AutomationScope;
-use bifrost_automation::{AutomationManager, SharedAutomationManager};
+#[cfg(test)]
+use bifrost_automation::AutomationManager;
+use bifrost_automation::SharedAutomationManager;
+#[cfg(test)]
+use bifrost_remote::automation::shared_automation_manager_for_dir;
+pub use bifrost_remote::shared_automation_manager;
 use http_body_util::BodyExt;
 use hyper::{body::Incoming, Method, Request, Response, StatusCode};
 use parking_lot::Mutex;
@@ -13,33 +18,6 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::handlers::{error_response, json_response, method_not_allowed, BoxBody};
-
-const MAX_CACHED_MANAGERS: usize = 16;
-
-static SHARED_AUTOMATION: Mutex<Vec<(PathBuf, SharedAutomationManager)>> = Mutex::new(Vec::new());
-
-/// Returns a process-shared [`AutomationManager`] synchronized with the active
-/// `bifrost_storage::data_dir()`.
-pub fn shared_automation_manager(proxy_port: Option<u16>) -> SharedAutomationManager {
-    shared_automation_manager_for_dir(bifrost_storage::data_dir(), proxy_port)
-}
-
-fn shared_automation_manager_for_dir(
-    dir: PathBuf,
-    proxy_port: Option<u16>,
-) -> SharedAutomationManager {
-    let mut guard = SHARED_AUTOMATION.lock();
-    if let Some((_, manager)) = guard.iter().find(|(cached_dir, _)| *cached_dir == dir) {
-        return manager.clone();
-    }
-    let manager = Arc::new(AutomationManager::new(dir.clone(), proxy_port));
-    manager.retain_cua_helper();
-    if guard.len() >= MAX_CACHED_MANAGERS {
-        guard.remove(0);
-    }
-    guard.push((dir, manager.clone()));
-    manager
-}
 
 // Helper RPC, signing and Launch Services are synchronous. Never run them
 // on an async worker shared with the proxy or other admin connections.

@@ -99,6 +99,16 @@ min = 90.0
 # unit coverage (CI union with bifrost-admin and bifrost-proxy tests is higher).
 min = 74.0
 
+[crates.bifrost-worker-runtime]
+# Extracted from bifrost-admin (56% floor) in Phase 2; measured 86.81% standalone
+# and 96.17% merged workspace coverage with bifrost-remote/bifrost-admin/bifrost-cli.
+min = 90.0
+
+[crates.bifrost-remote]
+# Extracted from bifrost-admin (56% floor) in Phase 2; measured 84.18% standalone
+# and 87.85% merged workspace coverage (CI union with proxy/remote E2E is higher).
+min = 82.0
+
 [crates.agent]
 # Current baseline 78.78%; ratchet just below measured coverage.
 min = 78.0

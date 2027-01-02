@@ -8,7 +8,7 @@ use super::{
     empty_body, error_response, full_body, json_response, method_not_allowed,
     public_response_builder, BoxBody,
 };
-use crate::remote_invoke::{Identity, RemoteInvokeConfig, RemoteInvokeWorker};
+use crate::remote_invoke::{Identity, RemoteInvokeConfig};
 use crate::state::SharedAdminState;
 
 #[derive(Debug, Serialize)]
@@ -554,7 +554,7 @@ async fn reconcile_remote_invoke_workers(state: &SharedAdminState) {
         {
             continue;
         }
-        let worker = RemoteInvokeWorker::new(
+        let worker = crate::remote_invoke::new_worker_with_state(
             RemoteInvokeConfig {
                 relay_url: relay_url.clone(),
                 ..Default::default()

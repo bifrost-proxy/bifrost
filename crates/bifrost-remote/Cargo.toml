@@ -1,0 +1,69 @@
+[package]
+name = "bifrost-remote"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license-file.workspace = true
+description = "Remote invoke pairing, relay transport, grant authorization, E2EE session handling, isolated execution runtime, and remote shell/file/automation execution for Bifrost"
+
+[dependencies]
+bifrost-automation = { path = "../bifrost-automation" }
+bifrost-command = { path = "../bifrost-command" }
+bifrost-core = { path = "../bifrost-core" }
+bifrost-power = { path = "../bifrost-power" }
+bifrost-storage = { path = "../bifrost-storage" }
+bifrost-sync = { path = "../bifrost-sync" }
+bifrost-worker-runtime = { path = "../bifrost-worker-runtime" }
+
+async-trait.workspace = true
+base64 = "0.23"
+blake3 = "1"
+bytes.workspace = true
+chrono = { workspace = true, features = ["serde"] }
+dashmap = "6"
+fs2 = "0.4"
+futures-util = { version = "0.3", features = ["sink"] }
+gethostname = "1"
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util = { version = "0.1", features = ["tokio"] }
+ignore = "0.4"
+once_cell.workspace = true
+parking_lot.workspace = true
+portable-pty = "0.9"
+rand.workspace = true
+regex.workspace = true
+reqwest = { version = "0.13", default-features = false, features = [
+  "json",
+  "multipart",
+  "rustls",
+  "query",
+  "form",
+  "stream",
+] }
+ring = "0.17"
+rusqlite = { workspace = true, features = ["hooks"] }
+serde.workspace = true
+serde_json.workspace = true
+sha1 = "0.11"
+sha2 = "0.11"
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+toml.workspace = true
+toml_edit.workspace = true
+tracing.workspace = true
+url.workspace = true
+urlencoding.workspace = true
+uuid = { version = "1", features = ["v4"] }
+zstd = "0.14"
+
+[dev-dependencies]
+bifrost-worker-runtime = { path = "../bifrost-worker-runtime", features = ["test-support"] }
+tokio = { workspace = true, features = ["test-util"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+nix = "0.32"
+
+[features]
+test-support = []

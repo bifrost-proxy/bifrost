@@ -15,6 +15,8 @@ members = [
   "crates/bifrost-sync",
   "crates/bifrost-device",
   "crates/bifrost-automation",
+  "crates/bifrost-worker-runtime",
+  "crates/bifrost-remote",
   "crates/bifrost-admin",
   "crates/bifrost-cli",
   "crates/bifrost-vpn",
@@ -51,6 +53,9 @@ opt-level = "z"
 opt-level = "z"
 
 [profile.release.package.bifrost-automation]
+opt-level = "z"
+
+[profile.release.package.bifrost-remote]
 opt-level = "z"
 
 [profile.ci-release]
