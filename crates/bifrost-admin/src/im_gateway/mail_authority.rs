@@ -1,12 +1,15 @@
 //! Capabilities are opaque and revocable. CLI flags name objects, never principals.
-use super::mail_delivery::{binding, digest};
 use super::{
-    manager_store::ImManagerStore, manager_workspace::resolve_manager_workspace_path,
-    peer_registry::normalize_workspace_dir, types::ImProviderConfig,
+    mail_delivery::{binding, digest},
+    manager_store::ImManagerStore,
 };
-use rusqlite::params;
 use serde_json::json;
 use std::io::Write;
+
+use super::{
+    manager_workspace::resolve_manager_workspace_path, peer_registry::normalize_workspace_dir,
+    types::ImProviderConfig,
+};
 
 pub(crate) const CAP_ENV: &str = "BIFROST_MAILBOX_CAPABILITY";
 
@@ -44,27 +47,40 @@ impl Principal {
 }
 
 pub(crate) fn scope(
-    store: &ImManagerStore,
+    store: &super::manager_store::ImManagerStore,
     cfg: &ImProviderConfig,
     session: &str,
 ) -> Option<String> {
-    let ws = resolve_manager_workspace_path(store.mail_root(), cfg).0;
-    binding(
-        store.mail_root(),
-        cfg,
-        session,
-        &normalize_workspace_dir(&ws),
-    )
+    scope_at(store.mail_root(), cfg, session)
+}
+pub(in crate::im_gateway) fn scope_at(
+    root: &std::path::Path,
+    cfg: &ImProviderConfig,
+    session: &str,
+) -> Option<String> {
+    let ws = resolve_manager_workspace_path(root, cfg).0;
+    binding(root, cfg, session, &normalize_workspace_dir(&ws))
 }
 
+mod sqlite;
+
+pub(crate) struct Credential {
+    role: String,
+    subject: String,
+    provider: String,
+    session: String,
+    binding: String,
+}
+pub(crate) trait Authority {
+    fn reset_epoch(&self) -> Result<(), String>;
+    fn issue(&self, digest: &str, credential: Credential, expires: u64) -> Result<(), String>;
+    fn live(&self, digest: &str, now: u64) -> Option<Credential>;
+}
 impl ImManagerStore {
     // Only the admin router starts an epoch. Separate IM subprocesses share
     // the database but must not reset the control plane's credentials.
     pub(crate) fn begin_mail_epoch(&self, port: Option<u16>) -> Result<(), String> {
-        self.connection
-            .lock()
-            .execute("DELETE FROM im_mail_authority", [])
-            .map_err(|e| e.to_string())?;
+        self.authority().reset_epoch()?;
         let Some(port) = port else { return Ok(()) };
         let key = self
             .issue_mail("admin", "", "", "", "", i64::MAX as u64)
@@ -92,19 +108,6 @@ impl ImManagerStore {
         std::fs::rename(temp, path).map_err(|e| e.to_string())
     }
 
-    fn issue_mail(
-        &self,
-        role: &str,
-        subject: &str,
-        provider: &str,
-        session: &str,
-        scope: &str,
-        expires: u64,
-    ) -> Option<String> {
-        let token = uuid::Uuid::new_v4().to_string();
-        self.connection.lock().execute("INSERT INTO im_mail_authority(digest,role,subject,provider,session,binding,expires) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![digest(json!(token)),role,subject,provider,session,scope,expires]).ok()?;
-        Some(token)
-    }
     pub(crate) fn mail_grant(
         &self,
         cfg: &ImProviderConfig,
@@ -112,7 +115,8 @@ impl ImManagerStore {
         worker: Option<&str>,
         now: u64,
     ) -> Option<String> {
-        let epoch = super::ImProviderStore::mailbox_epochs(self.mail_root(), &cfg.id)?.0;
+        let epoch =
+            crate::im_gateway::ImProviderStore::mailbox_epochs(self.mail_root(), &cfg.id)?.0;
         let b = digest(json!([scope(self, cfg, session)?, epoch]));
         let role = if worker.is_some() { "worker" } else { "owner" };
         self.issue_mail(
@@ -130,14 +134,19 @@ impl ImManagerStore {
         providers: &[ImProviderConfig],
         now: u64,
     ) -> Option<Principal> {
-        let (role,subject,p,s,b):(String,String,String,String,String)=self.connection.lock().query_row(
- "SELECT role,subject,provider,session,binding FROM im_mail_authority WHERE digest=?1 AND expires>?2",params![digest(json!(key)),now],
- |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).ok()?;
+        let Credential {
+            role,
+            subject,
+            provider: p,
+            session: s,
+            binding: b,
+        } = self.authority().live(&digest(json!(key)), now)?;
         if role == "admin" {
             return Some(Principal::Admin);
         }
         let cfg = providers.iter().find(|x| x.id == p)?;
-        let epoch = super::ImProviderStore::mailbox_epochs(self.mail_root(), &cfg.id)?.0;
+        let epoch =
+            crate::im_gateway::ImProviderStore::mailbox_epochs(self.mail_root(), &cfg.id)?.0;
         let binding = scope(self, cfg, &s)?;
         if digest(json!([binding, epoch])) != b {
             return None;
@@ -149,5 +158,32 @@ impl ImManagerStore {
             }
             _ => None,
         }
+    }
+}
+impl ImManagerStore {
+    fn issue_mail(
+        &self,
+        role: &str,
+        subject: &str,
+        provider: &str,
+        session: &str,
+        scope: &str,
+        expires: u64,
+    ) -> Option<String> {
+        let token = uuid::Uuid::new_v4().to_string();
+        self.authority()
+            .issue(
+                &digest(json!(token)),
+                Credential {
+                    role: role.into(),
+                    subject: subject.into(),
+                    provider: provider.into(),
+                    session: session.into(),
+                    binding: scope.into(),
+                },
+                expires,
+            )
+            .ok()?;
+        Some(token)
     }
 }
