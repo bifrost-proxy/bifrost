@@ -229,6 +229,14 @@ fn isolated(temp: &tempfile::TempDir) -> Command {
         .env("BIFROST_DATA_DIR", temp.path())
         .env("BIFROST_DISABLE_TRAY", "1")
         .env("BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT", "1");
+    // In instrumented CI, keep compiler output in the harness directory.
+    // The isolated working directory must remain empty on denied operations.
+    if let Some(file) = std::env::var_os("LLVM_PROFILE_FILE") {
+        cmd.env(
+            "LLVM_PROFILE_FILE",
+            std::env::current_dir().unwrap().join(file),
+        );
+    }
     cmd
 }
 
