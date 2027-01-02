@@ -119,7 +119,7 @@ fn authenticated_host_uses_real_parser_and_never_approves_unknown_commands() {
             (&["sp", "status"], Proxy),
             (&["plugin", "list"], PluginList),
             (&["plugin", "dev", "check", "project"], ProjectCheck),
-            (&["plugin", "upgrade", "project"], PluginInstall),
+            (&["plugin", "install", "project"], PluginInstall),
             (
                 &["plugin", "install", "project", "--confirm-permissions"],
                 Permission,

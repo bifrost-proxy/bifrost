@@ -15,7 +15,7 @@ plugin space assign demo alex editor
 plugin space bind demo alex --provider sample-a --member member-a
 ```
 
-先核实账号确实属于该成员，再执行 `plugin space confirm <challenge>`。预览五分钟内有效，只可确认一次。确认返回 binding 和一次性展示的成员 token。妥善保管凭据，不要传给模型。再用另一组已验证身份执行 `plugin space bind demo alex --provider sample-b --member member-b`，核对后确认。不要按昵称推断账号归属。若同一空间已存在该账号的旧挂载，先确认影响范围，再显式解除旧挂载。旧挂载的个人记录不会自动迁入新主体。
+先核实账号确实属于该成员，再执行 `plugin space confirm <challenge>`。预览五分钟内有效，只可确认一次。确认返回 binding 和一次性展示的成员 token。妥善保管凭据，不要传给模型。再用另一组已验证身份执行 `plugin space bind demo alex --provider sample-b --member member-b`，核对后确认。不要按昵称推断账号归属。若同一空间已存在该账号的直接挂载，先确认影响范围，再显式解除直接挂载。直接挂载的个人记录不会自动迁入新主体。
 
 在分别使用两个成员凭据的终端中，先后执行下列命令。
 

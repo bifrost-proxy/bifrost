@@ -48,6 +48,28 @@ def trial():
         "记录本人阅读书名、分钟和总时长，提供手记和报表")
     checked = cli("dev", "check", str(directory))
     assert checked["pairs"] == [dict(react="journal", tree="report", query="summary")]
+    # CLI checks and direct installation must enforce the same collection scope.
+    manifest = directory / "manifest.json"
+    source = manifest.read_text()
+    try:
+        for scope in ({}, {"shared": False}, {"shared": True, "policy": None},
+                      {"shared": True, "policy": "existing"}):
+            package = json.loads(source)
+            sessions = package["collections"]["sessions"]
+            policy = sessions.pop("policy")
+            sessions.update(scope)
+            if sessions.get("policy") == "existing":
+                sessions["policy"] = policy
+            manifest.write_text(json.dumps(package))
+            rejected = subprocess.run(
+                [BIN, "-p", PORT, "plugin", "dev", "check", str(directory)],
+                capture_output=True, timeout=20)
+            assert rejected.returncode != 0
+            api(dict(op="install", confirm_permissions=True, package=dict(
+                manifest=package, script=(directory / "main.js").read_text(),
+                react=(directory / "view.js").read_text())), status=400)
+    finally:
+        manifest.write_text(source)
     cases = directory / "tests.json"
     original = json.loads(cases.read_text())
     original[1]["expect"]["saved"] = False

@@ -1,7 +1,6 @@
 import { useApprovals } from "./Approvals";
 import { useEffect, useState } from "react";
 import { Alert, Empty, Space, Spin, Tabs, Tag, Typography } from "antd";
-import { useNavigate, useParams } from "react-router-dom";
 import type { Api, Instance, Detail } from "./model";
 import { Content } from "./Content";
 import { useI18n } from "../../i18n";
@@ -17,8 +16,7 @@ interface Props {
 export default function Workspace({ api, item, refresh }: Props) {
   const { locale } = useI18n();
   const mode = useThemeStore((s) => s.resolvedTheme);
-  const navigate = useNavigate();
-  const { view } = useParams();
+  const [view, setView] = useState<string>();
   const [detail, setDetail] = useState<Detail>();
   const [error, setError] = useState("");
   const { panel, request } = useApprovals(api, item, detail, refresh, locale);
@@ -56,7 +54,7 @@ export default function Workspace({ api, item, refresh }: Props) {
         <>
           <Tabs
             activeKey={selected.id}
-            onChange={(key) => navigate("/plugins/" + item.id + "/" + key)}
+            onChange={setView}
             items={detail.views.map((v) => ({
               key: v.id,
               label: (

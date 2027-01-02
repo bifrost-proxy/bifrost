@@ -271,7 +271,7 @@ fn delegated_commands_stop_before_logging_or_target_access() {
         &["agent", "report", "SECRET_VALUE", "--task", "a"],
         &["agent", "stop", "a"],
         &["plugin", "list"],
-        &["plugin", "upgrade", "SECRET_VALUE"],
+        &["plugin", "install", "SECRET_VALUE"],
         &["plugin", "dev", "new", "hidden", "--id", "fake"],
         &["--device", "other", "plugin", "help"],
         &["--log-dir", "hidden", "plugin", "help"],

@@ -95,8 +95,8 @@ L0 仅为公开信息或协议入口。L1 受业务授权。L2 受隔离工程�
 | `plugin space override` |  | leaf | `permission.change` | L4 |
 | `plugin skills` |  | leaf | `plugin.skills` | L1 |
 | `plugin describe` |  | leaf | `plugin.describe` | L1 |
-| `plugin install` | upgrade | leaf | `plugin.install` | L3 |
-| `plugin create` | instance | leaf | `config.manage` | L3 |
+| `plugin install` |  | leaf | `plugin.install` | L3 |
+| `plugin create` |  | leaf | `config.manage` | L3 |
 | `plugin mount` |  | leaf | `permission.change` | L4 |
 | `plugin unmount` |  | leaf | `permission.change` | L4 |
 | `plugin enable` |  | leaf | `config.manage` | L3 |

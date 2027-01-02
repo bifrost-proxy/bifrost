@@ -11,7 +11,7 @@ const a = {
 };
 const b = { ...a, id: "second" };
 const c = { ...a, id: "other", plugin: "other" };
-it("opens only the correct authorized app and keeps legacy instances", () => {
+it("selects only enabled instances of the named app", () => {
   expect(appPath({ ...a }, "cards")).toBe("/apps/family/home/cards");
   expect(selectApp([a, c], "family").item).toBe(a);
   expect(selectApp([a, b, c], "family").item).toBeUndefined();
@@ -21,6 +21,7 @@ it("opens only the correct authorized app and keeps legacy instances", () => {
     true,
   );
   expect(selectApp([b], "family", "home").unavailable).toBe(true);
-  expect(selectApp([a], undefined, "home").item).toBe(a);
-  expect(selectApp([a]).item).toBeUndefined();
+  expect(selectApp([a], "", "home").unavailable).toBe(true);
+  expect(selectApp([a], "other", "home").unavailable).toBe(true);
+  expect(selectApp([c, a], "family", "home").options).toEqual([a]);
 });

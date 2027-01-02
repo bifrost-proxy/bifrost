@@ -13,24 +13,19 @@ export function appPath(item: Pick<Instance, "plugin" | "id">, view?: string) {
 // different instance for an explicit deep link, even after revocation.
 export function selectApp(
   instances: Instance[],
-  plugin?: string,
+  plugin: string,
   instance?: string,
 ) {
-  const options =
-    plugin === undefined
-      ? instances
-      : instances.filter((i) => i.plugin === plugin && i.enabled);
+  const options = instances.filter((i) => i.plugin === plugin && i.enabled);
   const item =
     instance === undefined
-      ? plugin !== undefined && options.length === 1
+      ? options.length === 1
         ? options[0]
         : undefined
-      : options.find((i) => i.enabled && i.id === instance);
+      : options.find((i) => i.id === instance);
   return {
     options,
     item,
-    unavailable:
-      !item &&
-      (instance !== undefined || (plugin !== undefined && !options.length)),
+    unavailable: !item && (instance !== undefined || !options.length),
   };
 }

@@ -161,7 +161,7 @@ mod tests {
 
     #[tokio::test]
     async fn business_deep_links_never_fall_back_to_the_admin_entry() {
-        let admin = response_body(serve_static_file("/plugins/home/book", &gzip_headers())).await;
+        let admin = response_body(serve_static_file("/plugins", &gzip_headers())).await;
         for path in ["/apps", "/apps/family", "/apps/family/home/report"] {
             let response = serve_static_file(path, &gzip_headers());
             if let Some(file) = <Asset as Embed>::get("apps.html") {

@@ -82,14 +82,12 @@ enum Command {
         instance: String,
     },
     /// Install or atomically upgrade a local package directory
-    #[command(alias = "upgrade")]
     Install {
         directory: PathBuf,
         #[command(flatten)]
         review: lifecycle::Review,
     },
     /// Create an isolated instance
-    #[command(alias = "instance")]
     Create {
         plugin: String,
         instance: String,
@@ -120,7 +118,7 @@ enum Command {
     Uninstall {
         plugin: String,
     },
-    /// Inspect collection fields, indexes and row/field policies (owner only). Missing policy means shared.
+    /// Inspect collection fields, indexes and row/field policies (owner only). Each collection declares a policy or shared:true.
     Records {
         instance: String,
     },

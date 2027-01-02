@@ -359,7 +359,7 @@ function AppRoutes() {
           <Route path="rules" element={<Rules />} />
           <Route path="observe" element={<Observe />} />
           <Route path="toolbox" element={<Toolbox />} />
-          <Route path="plugins/:instance?/:view?" element={<Plugins />} />
+          <Route path="plugins" element={<Plugins />} />
           <Route
             path="view-preview"
             element={

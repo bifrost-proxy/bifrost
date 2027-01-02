@@ -85,9 +85,11 @@ test("both plugin views share revisions and revoke the sandbox", async ({
       },
     });
   });
-  await page.goto("/_bifrost/plugins/lab/desk");
+  await page.goto("/_bifrost/plugins");
   await page.locator("#token").fill("a".repeat(64));
   await page.locator("button[type=submit]").click();
+  await page.getByRole("button", { name: /打开实例|Open instance/ }).click();
+  await expect(page).toHaveURL(/\/_bifrost\/plugins$/);
   await expect(page.getByLabel("name", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: /Add swatch/ }).click();
   await expect(page.locator(".ant-statistic-content")).toHaveText(["1", "1"]);
@@ -230,6 +232,18 @@ test("family requests leave both views through the trusted preview and disappear
         react: family("view.js"),
       });
     }
+    if (body.op === "view") {
+      expect(body.view).toBe("report");
+      return reply({
+        revision: 1,
+        output: {
+          tree: {
+            title: "My points",
+            children: [{ type: "Text", style: "body", text: "Balance 5" }],
+          },
+        },
+      });
+    }
     if (body.op === "run") {
       expect(body.action).toBe("summary");
       return reply({
@@ -257,9 +271,13 @@ test("family requests leave both views through the trusted preview and disappear
     expect(body.digest).toBe("quote");
     return reply({ id: "one", status: "pending", revision: 1 });
   });
-  await page.goto("/_bifrost/plugins/home/book");
+  await page.goto("/_bifrost/plugins");
   await page.locator("#token").fill("a".repeat(64));
   await page.locator("button[type=submit]").click();
+  await page.getByRole("button", { name: /打开实例|Open instance/ }).click();
+  await expect(page).toHaveURL(/\/_bifrost\/plugins$/);
+  await expect(page.getByText("Balance 5")).toBeVisible();
+  await page.getByRole("tab", { name: /Ledger/ }).click();
   const notes = page.getByLabel("note", { exact: true });
   await expect(notes).toHaveCount(2);
   await expect(notes.nth(0)).toHaveValue("Reading");
@@ -336,9 +354,11 @@ test("the reading starter writes via the sandbox bridge and opens the matching T
       json: { revision, output: cases[revision ? 2 : 0].expect },
     });
   });
-  await page.goto("/_bifrost/plugins/desk/journal");
+  await page.goto("/_bifrost/plugins");
   await page.locator("#token").fill("a".repeat(64));
   await page.locator("button[type=submit]").click();
+  await page.getByRole("button", { name: /打开实例|Open instance/ }).click();
+  await expect(page).toHaveURL(/\/_bifrost\/plugins$/);
   const frame = page.frameLocator("iframe[title*='阅读手记']");
   await frame.getByLabel("Book").fill("North Star");
   await frame.getByRole("button", { name: "Log reading" }).click();

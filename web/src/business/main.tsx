@@ -219,7 +219,7 @@ function Session({ member, lock }: { member: string; lock: () => void }) {
       window.removeEventListener("focus", refresh);
     };
   }, [refresh]);
-  const [, plugin, instance, view] = route ?? [];
+  const [, plugin = "", instance, view] = route ?? [];
   const { item, options, unavailable } = selectApp(
     catalog?.instances ?? [],
     plugin,

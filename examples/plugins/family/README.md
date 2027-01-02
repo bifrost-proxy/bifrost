@@ -2,7 +2,7 @@
 
 这是可复制的本地插件包，安装后账本为空。所有名字、通道和流水都可用合成值。先按[开发指南](../README.md)准备隔离服务、Bash 的 plugin 函数、jq 和一次性本地管理凭据。以下仅在新建的测试数据目录使用，不要使用真实账户、IM 或系统计划任务。
 
-插件中心可以直接打开或复制 `/_bifrost/apps/family/home/report`。应用使用原端口，刷新后重新输入成员凭据即可回到原视图。`/_bifrost/apps/family` 在只有一个获授权实例时直达。报表显示本人余额、累计笔数与最近 12 笔，满两笔显示趋势。用 `plugin view home report` 可核对相同的规范树。明细和自定义卡片沿用原查询，管理与权限详情仍在 `/_bifrost/plugins/home/book`。
+插件中心可以直接打开或复制 `/_bifrost/apps/family/home/report`。应用使用原端口，刷新后重新输入成员凭据即可回到原视图。`/_bifrost/apps/family` 在只有一个获授权实例时直达。报表显示本人余额、累计笔数与最近 12 笔，满两笔显示趋势。用 `plugin view home report` 可核对相同的规范树。明细和自定义卡片沿用原查询，管理与权限详情请在 `/_bifrost/plugins` 选择 home 并打开实例。
 
 ## 建立同一个家庭
 
@@ -59,7 +59,7 @@ CLI、Admin API 和 MCP 的 plugin 工具共用同一状态。已授权成员可
 
 - [清单](manifest.json)中的 ledger 由宿主按 member 隔离。孩子只读本人可见字段。兑换写入本人行时由宿主补齐归属，[业务脚本](main.js)固定负向变动和内部备注，输入仅含正整数 units 和 note。单次 1 至 100 分，不允许代他人兑换。策略约束行和字段，金额方向及业务含义仍需审查包代码。奖励目标需管理员核实完整标识，示例只校验标识格式。
 - 宿主阻止直接运行 debit 和 refund。审批和执行分离，另一通道的同一人不能自批。补偿需要 manage，核对原申请者和原金额后仅追加冲正。此流程只演示本地事务，不承诺撤回外部副作用。
-- 未设 policy 的旧集合和快照仍共享。示例快照仅保存实例内公开的提醒计数，不向快照、事件和审批输出复制管理备注。不要用共享修订号隐藏活动频率。
+- 只有显式 shared:true 集合与实例快照共享。示例快照仅保存实例内公开的提醒计数，不向快照、事件和审批输出复制管理备注。不要用共享修订号隐藏活动频率。
 - 内部提醒需管理员通过 `plugin events subscribe home family.reminder receive` 精确订阅，执行 `plugin jobs preview home reminder --delegate-seconds 3600`，审核并以相同参数和 `--confirm` 确认 grant。只有受信 Manager 的 reminder 动作可据此生成跨会话委托。输入 at 为未来的 Unix 秒。使用 jobs show 和 jobs approve 逐笔确认，可通过 `plugin jobs undelegate home JOB` 单独撤销。普通成员调用不会变成 Manager。切勿将原会话令牌交给后台任务。
 - [隔离脚本](../../../e2e-tests/tests/test_plugin_family.sh)验证合成身份下 CLI、API 和 MCP 的账本。Rust 用例 `family_reminder_outlives_manager_but_not_revocation` 用临时数据库、短期租约、模拟到期与进程重启验证后台投递，不发送真实消息。
 
