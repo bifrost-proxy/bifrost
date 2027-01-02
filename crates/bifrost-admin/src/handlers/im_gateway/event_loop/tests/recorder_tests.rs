@@ -1927,6 +1927,13 @@ async fn plugin_reply_private_approval_across_loopback_providers() {
     )
     .is_err());
     let (click, toast) = decode(&raw).unwrap().unwrap();
+    let mut live = fs.clone();
+    live.owner_open_id = click.source.user_id.clone();
+    assert!(click.source.message_id.is_none());
+    assert!(security::inbox::allowed(&live, &click));
+    let mut forged = click.clone();
+    forged.message.as_mut().unwrap().text = "停止任务 wt_demo".into();
+    assert!(!security::inbox::allowed(&live, &forged));
     assert!(toast.to_string().contains("等待权限校验"));
     let mut wrong = click.clone();
     wrong.message.as_mut().unwrap().parent_id = Some("another".into());

@@ -2644,6 +2644,7 @@ pub(super) async fn run_external_cli_agent_chat(
             latest_provider_for_auth.configured_chat_max_concurrency(),
         );
         let mut plugin_lease = if allow_manager_context
+            && security::restricted(ctx.provider)
             && !passive_auto_follow
             && current_event.source.chat_type.as_deref() == Some("p2p")
             && !matches!(

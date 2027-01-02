@@ -1,0 +1,399 @@
+//! Manager authority lives only in this host process. Neither provider input,
+//! Runner preferences, nor queued tasks can mint a Console grant.
+use super::*;
+use crate::im_gateway::{ImManagerStore, ManagerTask, ManagerTaskStatus};
+use parking_lot::Mutex;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::{HashMap, VecDeque};
+
+pub(super) mod inbox;
+mod native;
+pub(super) use inbox::{Binding, Inbox};
+
+type Epoch = (String, String);
+type Result<T> = std::result::Result<T, StatusCode>;
+const DENY: StatusCode = StatusCode::FORBIDDEN;
+const BAD: StatusCode = StatusCode::BAD_REQUEST;
+const STALE: StatusCode = StatusCode::CONFLICT;
+fn fresh() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+fn owner(p: &ImProviderConfig) -> Option<&str> {
+    p.owner_open_id
+        .as_deref()
+        .filter(|v| !v.is_empty() && *v == v.trim())
+}
+fn subject(p: &ImProviderConfig) -> Option<String> {
+    owner(p).map(|s| {
+        format!(
+            "Owner · {}",
+            &blake3::hash(format!("{}\0{s}", p.id).as_bytes()).to_hex()[..10]
+        )
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Change {
+    provider_id: String,
+    version: String,
+    op: String,
+    mode: Option<String>,
+    project: Option<String>,
+    ttl_seconds: Option<u64>,
+    id: Option<String>,
+}
+
+enum Grant {
+    Application,
+    Development {
+        project: String,
+        workspace: Arc<native::Workspace>,
+    },
+    Management,
+}
+
+struct Stop {
+    id: String,
+    task: ManagerTask,
+    handle: tokio::task::Id,
+    until: u64,
+}
+
+struct Policy {
+    epoch: Epoch,
+    subject: Option<String>,
+    version: String,
+    grant: Grant,
+    since: u64,
+    until: Option<u64>,
+    pending: Vec<Stop>,
+    history: VecDeque<Value>,
+}
+
+impl Policy {
+    fn new(epoch: Epoch, subject: Option<String>) -> Self {
+        Self {
+            epoch,
+            subject,
+            version: fresh(),
+            grant: Grant::Application,
+            since: 0,
+            until: None,
+            pending: vec![],
+            history: VecDeque::new(),
+        }
+    }
+
+    fn record(&mut self, at: u64, action: &str, resource: &str, outcome: &str) {
+        self.version = fresh();
+        self.history.push_front(json!({"at":at,"subject":self.subject.as_deref().unwrap_or("本机管理员"),"action":action,"resource":resource,"outcome":outcome}));
+        self.history.truncate(50);
+    }
+
+    fn clear(&mut self) {
+        self.pending.clear();
+        self.grant = Grant::Application;
+        self.until = None;
+    }
+
+    fn expire(&mut self, now: u64) {
+        if self.until.is_some_and(|end| now >= end || now < self.since) {
+            self.clear();
+            self.record(now, "expire", "授权", "expired");
+        } else {
+            let expired: Vec<_> = self
+                .pending
+                .iter()
+                .filter(|s| now >= s.until)
+                .map(|s| s.task.task_id.clone())
+                .collect();
+            self.pending.retain(|s| now < s.until);
+            for id in expired {
+                self.record(now, "stop_task", &id, "expired")
+            }
+        }
+    }
+
+    fn snapshot(&self, provider: &str, now: u64, available: bool) -> Value {
+        let (mode, project, engine, detail) = match &self.grant {
+            Grant::Application => ("application", None, "host",
+                "仅已授权的业务操作。无通用模型、命令、文件或网络工具。"),
+            Grant::Management => ("management", None, "host",
+                "仅本人私聊提议停止指定本机任务，每次需在本机复核。"),
+            Grant::Development { project, .. } => ("development", Some(project), "codex",
+                "Codex 0.180.0 命名权限，临时项目可写，禁网络。仅创建、查看、写入、检查和测试。撤销后清空项目。"),
+        };
+        let pending = self
+            .pending
+            .iter()
+            .map(|s| {
+                let id = &s.task.task_id;
+                json!({
+                    "id": s.id, "subject": self.subject, "action": "stop_task",
+                    "resource": id, "parameters": format!("taskId={id}"),
+                    "risk": "停止本机任务，未保存工作可能丢失", "expiresAt": s.until
+                })
+            })
+            .collect::<Vec<_>>();
+        let detail = if available {
+            detail.into()
+        } else {
+            format!("{detail} 受限开发不可用，需通过 macOS Codex 0.180.0 隔离自检。")
+        };
+        json!({
+            "version": self.version, "providerId": provider, "serverTime": now,
+            "mode": mode, "project": project, "owner": self.subject, "expiresAt": self.until,
+            "sandbox": {"available": available, "engine": engine, "detail": detail},
+            "pending": pending, "audit": self.history
+        })
+    }
+
+    fn apply(
+        &mut self,
+        service: &ImGatewayService,
+        c: &Change,
+        workspace: Option<native::Workspace>,
+        now: u64,
+    ) -> Result<()> {
+        if self.version != c.version {
+            return Err(STALE);
+        }
+        match (
+            c.op.as_str(),
+            c.mode.as_deref(),
+            c.project.as_deref(),
+            c.ttl_seconds,
+            c.id.as_deref(),
+        ) {
+            ("revoke", None, None, None, None)
+            | ("configure", Some("application"), None, None, None) => {
+                self.clear();
+                self.record(
+                    now,
+                    &c.op,
+                    "授权",
+                    if c.op == "revoke" {
+                        "revoked"
+                    } else {
+                        "application"
+                    },
+                );
+            }
+            ("configure", Some(mode), project, Some(ttl @ 60..=3600), None) => {
+                if self.subject.is_none() {
+                    return Err(DENY);
+                }
+                let grant = match (mode, project) {
+                    ("management", None) => Grant::Management,
+                    ("development", Some(name)) if valid_project(name) => Grant::Development {
+                        project: name.into(),
+                        workspace: Arc::new(workspace.ok_or(StatusCode::SERVICE_UNAVAILABLE)?),
+                    },
+                    _ => return Err(BAD),
+                };
+                self.clear();
+                self.grant = grant;
+                self.since = now;
+                self.until = Some(now + 1000 * ttl);
+                self.record(now, "configure", project.unwrap_or("授权"), mode);
+            }
+            ("approve" | "reject", None, None, None, Some(id))
+                if matches!(self.grant, Grant::Management) =>
+            {
+                let pos = self.pending.iter().position(|s| s.id == id).ok_or(STALE)?;
+                let stop = self.pending.remove(pos);
+                let resource = &stop.task.task_id;
+                if c.op == "reject" {
+                    self.record(now, "stop_task", resource, "rejected");
+                } else {
+                    // Consume before acting. Never resolve a replacement run by name.
+                    self.record(now, "stop_task", resource, "approved");
+                    if !service.active_manager_workers.abort_exact(
+                        &service.manager_store,
+                        &stop.task,
+                        stop.handle,
+                        now,
+                    ) {
+                        self.record(now, "stop_task", resource, "failed");
+                        return Err(STALE);
+                    }
+                    service
+                        .agent_session_manager
+                        .release_active(&stop.task.worker_session_key);
+                    self.record(now, "stop_task", resource, "success");
+                }
+            }
+            _ => return Err(BAD),
+        }
+        Ok(())
+    }
+}
+
+fn valid_project(name: &str) -> bool {
+    name.len() <= 48
+        && name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+#[derive(Default)]
+pub(super) struct Console {
+    policies: Mutex<HashMap<String, Policy>>,
+    sandbox: tokio::sync::OnceCell<bool>,
+    initializing: tokio::sync::Mutex<()>,
+}
+
+impl Console {
+    // No await inside this critical section. Provider file lock precedes policy lock.
+    fn with<T>(
+        &self,
+        dir: &std::path::Path,
+        providers: &ImProviderStore,
+        id: &str,
+        f: impl FnOnce(&ImProviderConfig, &mut Policy, u64) -> Result<T>,
+    ) -> Result<T> {
+        let (_lock, p) = providers.mailbox_snapshot(id).ok_or(DENY)?;
+        if !restricted(&p)
+            || !matches!(
+                p.provider_type,
+                ImProviderType::Feishu | ImProviderType::Weixin
+            )
+        {
+            return Err(DENY);
+        }
+        let epoch = ImProviderStore::mailbox_epochs(dir, id).ok_or(DENY)?;
+        let owner = subject(&p);
+        let mut all = self.policies.lock();
+        let policy = all
+            .entry(id.into())
+            .or_insert_with(|| Policy::new(epoch.clone(), owner.clone()));
+        if policy.epoch != epoch || policy.subject != owner {
+            *policy = Policy::new(epoch, owner)
+        }
+        let now = now_ms();
+        policy.expire(now);
+        f(&p, policy, now)
+    }
+
+    async fn update(
+        &self,
+        service: &ImGatewayService,
+        id: &str,
+        change: Option<&Change>,
+    ) -> Result<Value> {
+        let with = |c: &Change| {
+            self.with(
+                &service.data_dir,
+                &service.provider_store,
+                id,
+                |_, policy, _| {
+                    if policy.version != c.version {
+                        return Err(STALE);
+                    }
+                    if policy.subject.is_none() {
+                        return Err(DENY);
+                    }
+                    Ok(())
+                },
+            )
+        };
+        let mut workspace = None;
+        if let Some(c) = change.filter(|c| c.mode.as_deref() == Some("development")) {
+            let _guard = self.initializing.try_lock().map_err(|_| STALE)?;
+            with(c)?;
+            if !c.project.as_deref().is_some_and(valid_project) {
+                return Err(BAD);
+            }
+            if *self.sandbox.get_or_init(native::probe).await {
+                workspace =
+                    native::Workspace::verified(std::env::current_exe().map_err(|_| DENY)?).await;
+            }
+        } else if change.is_none() {
+            self.sandbox.get_or_init(native::probe).await;
+        }
+        self.with(
+            &service.data_dir,
+            &service.provider_store,
+            id,
+            |_, policy, now| {
+                if let Some(c) = change {
+                    policy.apply(service, c, workspace, now)?;
+                    if let Some(ttl) = c.ttl_seconds {
+                        // Cleanup even if the owner never opens the drawer again.
+                        let weak = Arc::downgrade(&service.security);
+                        let key = id.to_string();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_secs(ttl)).await;
+                            if let Some(console) = weak.upgrade() {
+                                if let Some(p) = console.policies.lock().get_mut(&key) {
+                                    p.expire(now_ms());
+                                }
+                            }
+                        });
+                    }
+                }
+                Ok(policy.snapshot(id, now, self.sandbox.get() == Some(&true)))
+            },
+        )
+    }
+}
+
+pub(super) async fn handle(
+    req: Request<Incoming>,
+    service: &ImGatewayService,
+) -> Response<BoxBody> {
+    let res = match *req.method() {
+        Method::GET => {
+            let query = utils::parse_query_params(req.uri().query().unwrap_or_default());
+            let Some(id) = query.get("providerId") else {
+                return error_response(BAD, "providerId required");
+            };
+            service.security.update(service, id, None).await
+        }
+        Method::POST => {
+            let Ok(bytes) = http_body_util::Limited::new(req.into_body(), 4096)
+                .collect()
+                .await
+            else {
+                return error_response(BAD, "invalid change");
+            };
+            let Ok(change) = serde_json::from_slice::<Change>(&bytes.to_bytes()) else {
+                return error_response(BAD, "invalid change");
+            };
+            service
+                .security
+                .update(service, &change.provider_id, Some(&change))
+                .await
+        }
+        _ => return method_not_allowed(),
+    };
+    match res {
+        Ok(value) => {
+            let mut r = json_response(&value);
+            r.headers_mut()
+                .insert("cache-control", "no-store".parse().unwrap());
+            r
+        }
+        Err(code) => error_response(
+            code,
+            if code == STALE {
+                "授权或任务已变化，请刷新并重新核对"
+            } else {
+                "无法执行，请检查本机权限、有效期与隔离能力"
+            },
+        ),
+    }
+}
+
+/// A connected Manager is not an unattended OS automation principal.
+/// Detached, operator-created automation profiles have no IM inbox grants.
+pub(super) fn restricted(provider: &ImProviderConfig) -> bool {
+    provider.is_manager_mode() && provider.event_connection_enabled
+}
+
+#[cfg(test)]
+mod tests;

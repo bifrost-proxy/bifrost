@@ -91,6 +91,33 @@ impl ActiveManagerWorkers {
         self.handles.remove(task_id);
     }
 
+    pub(super) fn running(&self, id: &str) -> Option<tokio::task::Id> {
+        self.handles
+            .get(id)
+            .filter(|h| !h.is_finished())
+            .map(|h| h.id())
+    }
+
+    pub(super) fn abort_exact(
+        &self,
+        store: &crate::im_gateway::ImManagerStore,
+        task: &ManagerTask,
+        handle: tokio::task::Id,
+        now: u64,
+    ) -> bool {
+        let id = &task.task_id;
+        let Some((_, running)) = self.handles.remove_if(id, |_, h| {
+            h.id() == handle && !h.is_finished() && store.stop_if_unchanged(task, now)
+        }) else {
+            return false;
+        };
+        running.abort();
+        self.clear_follow_ups(id);
+        let _ =
+            store.append_task_event(id, "stopped", None, "Stopped by local Owner approval", now);
+        true
+    }
+
     pub fn abort(&self, task_id: &str) -> bool {
         if let Some((_, handle)) = self.handles.remove(task_id) {
             handle.abort();
@@ -390,6 +417,22 @@ pub(super) async fn handle_manager(
     }
 
     if let Some(task_rest) = rest.strip_prefix("/tasks/") {
+        if req.method() != Method::GET {
+            let id = task_rest.split('/').next().unwrap_or_default();
+            if service
+                .manager_store
+                .get_task(id)
+                .ok()
+                .flatten()
+                .and_then(|t| service.provider_store.get(&t.provider_id))
+                .is_some_and(|p| super::security::restricted(&p))
+            {
+                return error_response(
+                    StatusCode::FORBIDDEN,
+                    "Connected Manager tasks require a scoped local approval",
+                );
+            }
+        }
         if let Some(task_id) = task_rest.strip_suffix("/result") {
             return match *req.method() {
                 Method::GET => handle_task_result(&req, service, task_id),
@@ -1111,6 +1154,20 @@ async fn handle_spawn_task(
         body.provider_id.as_deref(),
         parent_session_key.as_deref(),
     );
+    if provider.as_ref().is_some_and(super::security::restricted)
+        || body
+            .parent_session_key
+            .as_deref()
+            .and_then(infer_provider_id_from_session_key)
+            .and_then(|id| service.provider_store.get(&id))
+            .as_ref()
+            .is_some_and(super::security::restricted)
+    {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "Connected Manager cannot spawn or adopt Workers",
+        );
+    }
     let provider_id = provider
         .as_ref()
         .map(|p| p.id.clone())
@@ -3578,6 +3635,20 @@ async fn handle_adopt_task(
         body.provider_id.as_deref(),
         body.parent_session_key.as_deref(),
     );
+    if provider.as_ref().is_some_and(super::security::restricted)
+        || body
+            .parent_session_key
+            .as_deref()
+            .and_then(infer_provider_id_from_session_key)
+            .and_then(|id| service.provider_store.get(&id))
+            .as_ref()
+            .is_some_and(super::security::restricted)
+    {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "Connected Manager cannot spawn or adopt Workers",
+        );
+    }
     let provider_id = provider
         .as_ref()
         .map(|p| p.id.clone())

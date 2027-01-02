@@ -4,6 +4,7 @@ use super::*;
 
 pub(crate) enum Intent {
     Help,
+    Reading(Option<String>),
     Report(Option<String>),
     Pending(Option<String>),
     Draft(Option<String>, u8, String),
@@ -26,6 +27,13 @@ pub(crate) fn parse(s: &str) -> Option<Intent> {
         if code(key) && VERBS.iter().any(|(v, _)| *v == verb) {
             return Some(Intent::Decide(verb.into(), key.to_ascii_lowercase()));
         }
+    }
+    if let Some(tail) = s.strip_prefix("阅读记录 ") {
+        return match tail.split_once(' ') {
+            None if tail == "报表" => Some(Intent::Reading(None)),
+            Some((i, "报表")) if id(i) => Some(Intent::Reading(Some(i.into()))),
+            _ => None,
+        };
     }
     let tail = s.strip_prefix("家庭积分")?.trim_start();
     if s.len() > 384 || s.chars().any(char::is_control) {
@@ -140,27 +148,34 @@ impl Turn {
                     .into(),
                 ))
             }
-            Intent::Report(i) | Intent::Pending(i) | Intent::Draft(i, ..) => i,
+            Intent::Reading(i) | Intent::Report(i) | Intent::Pending(i) | Intent::Draft(i, ..) => i,
             Intent::Decide(verb, key) => return self.decide(&mut db, token, &binding, verb, key),
         };
+        let reading = matches!(intent, Intent::Reading(_));
         let catalog = catalog(&db, &actor)?;
         let mut instances = catalog["instances"]
             .as_array()
             .ok_or(Error::Denied)?
             .iter()
-            .filter(|v| v["plugin"] == "family")
+            .filter(|v| v["plugin"] == if reading { "reading" } else { "family" })
             .filter_map(|v| v["id"].as_str())
             .filter(|i| selected.as_deref().is_none_or(|s| s == *i));
         let i = instances.next().ok_or(Error::Denied)?;
         if instances.next().is_some() {
-            return Ok(Outcome::Message(
-                "有多个家庭，请注明实例，例如「家庭积分 home 报表」。".into(),
-            ));
+            return Ok(Outcome::Message(if reading {
+                "请注明阅读实例，例如「阅读记录 books 报表」。".into()
+            } else {
+                "有多个家庭，请注明实例，例如「家庭积分 home 报表」。".into()
+            }));
         }
-        let stamp = pin(&db, &actor, i)?;
+        let stamp = if reading {
+            String::new()
+        } else {
+            pin(&db, &actor, i)?
+        };
         let mut commands = Vec::new();
         let text = match intent {
-            Intent::Report(_) => {
+            Intent::Reading(_) | Intent::Report(_) => {
                 let report = query_view(&mut db, token, i, "report", None)?;
                 let result = reply::select(&mut db, token, &report)?;
                 return Ok(Outcome::Report(

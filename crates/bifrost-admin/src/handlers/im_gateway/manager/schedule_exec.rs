@@ -146,6 +146,14 @@ pub(crate) async fn execute_manager_schedule_once(
         return run;
     };
 
+    if super::super::security::restricted(&provider) {
+        finish_failed_run(
+            &mut run,
+            "Connected Manager cannot run unattended commands or preflight scripts".into(),
+        );
+        return run;
+    }
+
     let base_agent_config = service.agent_config_store.load();
     let provider_agent_config = effective_agent_config_for_provider(&base_agent_config, &provider);
     let canonical_manager_session =

@@ -349,6 +349,37 @@ impl ImManagerStore {
         Ok(())
     }
 
+    /// Compare the complete approved snapshot inside the same write transaction.
+    pub(crate) fn stop_if_unchanged(&self, task: &ManagerTask, now: u64) -> bool {
+        let mut conn = self.connection.lock();
+        let Ok(tx) = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        else {
+            return false;
+        };
+        if task.status != ManagerTaskStatus::Running
+            || Self::get_task_on(&tx, &task.task_id)
+                .ok()
+                .flatten()
+                .as_ref()
+                != Some(task)
+        {
+            return false;
+        }
+        matches!(
+            tx.execute(
+                "UPDATE im_manager_tasks SET status=?2, pending_question_json=NULL,
+            finished_at=?3, updated_at=?3, last_event_summary='Stopped by local Owner approval'
+            WHERE task_id=?1",
+                params![
+                    task.task_id,
+                    ManagerTaskStatus::Stopped.as_str(),
+                    now as i64
+                ]
+            ),
+            Ok(1)
+        ) && tx.commit().is_ok()
+    }
+
     pub fn get_task(&self, task_id: &str) -> Result<Option<ManagerTask>, String> {
         Self::get_task_on(&self.connection.lock(), task_id)
     }

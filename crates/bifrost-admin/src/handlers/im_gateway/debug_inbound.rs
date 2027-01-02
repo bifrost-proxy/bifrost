@@ -136,6 +136,12 @@ async fn inject_mock_bot_joined(
     let Some(provider) = service.provider_store.get(provider_id) else {
         return error_response(StatusCode::NOT_FOUND, "provider not found");
     };
+    if security::restricted(&provider) {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "A live Manager cannot accept synthetic identities",
+        );
+    }
     if provider.provider_type != ImProviderType::Feishu {
         return error_response(
             StatusCode::BAD_REQUEST,
@@ -219,6 +225,12 @@ async fn inject_mock_card_action(
     let Some(provider) = service.provider_store.get(provider_id) else {
         return error_response(StatusCode::NOT_FOUND, "provider not found");
     };
+    if security::restricted(&provider) {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "A live Manager cannot accept synthetic identities",
+        );
+    }
     if provider.provider_type != ImProviderType::Feishu {
         return error_response(
             StatusCode::BAD_REQUEST,
@@ -282,6 +294,12 @@ async fn inject_mock_inbound(
     let Some(provider) = service.provider_store.get(&body.provider_id) else {
         return error_response(StatusCode::NOT_FOUND, "provider not found");
     };
+    if security::restricted(&provider) {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "A live Manager cannot accept synthetic identities",
+        );
+    }
 
     let sender_id = body
         .user_id
@@ -573,7 +591,7 @@ mod tests {
             owner_open_id: None,
             owner_auth_enabled: true,
             non_owner_dm_policy: Default::default(),
-            event_connection_enabled: true,
+            event_connection_enabled: false,
             event_types: Vec::new(),
             agent_config: None,
             group_thread_auto_follow: None,

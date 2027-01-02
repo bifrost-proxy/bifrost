@@ -283,3 +283,51 @@ mod family;
 pub(crate) use family::{channel_family, selected_report};
 mod identity;
 mod policy;
+
+#[test]
+fn reading_private_manager_report_is_bound_to_one_reader_and_current_mount() {
+    use access::channel::{parse, Outcome, Turn};
+    let lab = Lab::new();
+    let manifest: Value = serde_json::from_str(include_str!(
+        "../../../../examples/plugins/reading/manifest.json"
+    ))
+    .unwrap();
+    lab.ok(json!({"op":"install","package":{"manifest":manifest,
+        "script":include_str!("../../../../examples/plugins/reading/main.js"),
+        "react":include_str!("../../../../examples/plugins/reading/view.js")}}));
+    lab.ok(json!({"op":"create","space":"demo","plugin":"reading","instance":"desk"}));
+    let mount=lab.ok(json!({"op":"mount","instance":"desk","provider":"wx","member":"reader","permissions":["browse","log"]}));
+    let dir = lab.dir.path();
+    call(dir,mount["token"].as_str().unwrap(),json!({"op":"run","instance":"desk","action":"record","input":{"book":"North Star","minutes":15},"key":"sample"})).unwrap();
+    let query = |user: &str, text: &str| {
+        Turn {
+            dir: dir.to_owned(),
+            provider: "wx".into(),
+            member: user.into(),
+            session: "private".into(),
+            chat: "reader".into(),
+            event: "msg".into(),
+            card: None,
+        }
+        .run(parse(text).unwrap())
+    };
+    assert!(parse("阅读记录 ../desk 报表").is_none());
+    assert!(matches!(
+        query("other", "阅读记录 报表"),
+        Outcome::Message(_)
+    ));
+    for cmd in ["阅读记录 报表", "阅读记录 desk 报表"] {
+        let Outcome::Report(lease, id) = query("reader", cmd) else {
+            panic!("reading report not selected")
+        };
+        let tree = lease
+            .render_reply("wx", "reader", "private", &id, Some)
+            .unwrap();
+        assert!(tree.to_string().contains("North Star"));
+    }
+    lab.ok(json!({"op":"unmount","mount":mount["mount"]}));
+    assert!(matches!(
+        query("reader", "阅读记录 报表"),
+        Outcome::Message(_)
+    ));
+}

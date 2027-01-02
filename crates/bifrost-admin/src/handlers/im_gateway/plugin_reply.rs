@@ -186,6 +186,18 @@ fn literal_report(text: String) -> serde_json::Value {
     }
 }
 
+pub(super) async fn notice(
+    client: &ImProviderClient,
+    provider: &ImProviderConfig,
+    event: &ImEvent,
+    logs: &Arc<ImMessageLogStore>,
+    text: String,
+) {
+    if let Some((_, target)) = peer(client, provider, event) {
+        deliver(plain(text), client, provider, event, target, logs).await;
+    }
+}
+
 fn plain(text: String) -> PluginView {
     PluginView::Report { text, png: None }
 }

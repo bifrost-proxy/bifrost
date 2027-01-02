@@ -1212,7 +1212,11 @@ pub(super) async fn run_event_loop_with_options(
                 .get(&batch.key.provider_id)
                 .unwrap_or_else(|| provider.clone());
             let agent_config = agent_config_store.load();
-            if !latest_provider.enabled || !agent_config.enabled {
+            if latest_provider.is_manager_mode() != provider.is_manager_mode()
+                || (!provider.event_connection_enabled && latest_provider.event_connection_enabled)
+                || !latest_provider.enabled
+                || !agent_config.enabled
+            {
                 continue;
             }
             let external_cli_config = external_cli_config_store.load();
@@ -1371,11 +1375,16 @@ pub(super) async fn run_event_loop_with_options(
             }
         };
         let mut pending_completion = event_store.pending_completion(&event);
+        let initial_mode = provider.is_manager_mode();
+        let was_detached = !provider.event_connection_enabled;
         let provider = provider_store
             .get(&event.provider_id)
             .unwrap_or_else(|| provider.clone());
 
-        if !provider.enabled {
+        if initial_mode != provider.is_manager_mode()
+            || (was_detached && provider.event_connection_enabled)
+            || !provider.enabled
+        {
             info!(
                 provider_id = %event.provider_id,
                 event_id = %event.event_id,
@@ -2469,7 +2478,7 @@ pub(super) async fn run_event_loop_with_options(
         };
         if !is_group_event
             && !is_doc_comment_event
-            && provider.is_manager_mode()
+            && security::restricted(&provider)
             && inbound_dispatch.priority_worker_task_id.is_none()
             && matched_worker_anchor.is_none()
             && matches
