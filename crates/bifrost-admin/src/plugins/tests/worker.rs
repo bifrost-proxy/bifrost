@@ -133,8 +133,17 @@ async fn plugin_worker_receives_materialized_readonly_skills_and_cleans_up_on_ex
     manager.attach(&mut env, None);
     let token = &env["BIFROST_PLUGIN_AGENT_TOKEN"];
 
+    // Create a stale orphan runtime-skills dir before ImGatewayService::new to verify startup cleanup.
+    let stale_orphan = skills::runtime_skills_root(lab.dir.path()).join("a".repeat(64));
+    std::fs::create_dir_all(&stale_orphan).unwrap();
+    std::fs::write(stale_orphan.join("stale.md"), "stale").unwrap();
+
     let capture = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let service = Arc::new(ImGatewayService::new(lab.dir.path()));
+    assert!(
+        !stale_orphan.exists(),
+        "ImGatewayService startup must remove orphaned runtime-skills directories"
+    );
     add_feishu_provider(&service, "local", "http://127.0.0.1:1", None, None);
     configure_mock_runner(
         &service,
@@ -170,6 +179,8 @@ print("done")"#,
         .await
         .unwrap();
     assert_eq!(response.status().as_u16(), 202);
+    let body: Value = response.json().await.unwrap();
+    let task_id = body["task"]["taskId"].as_str().unwrap().to_string();
 
     let wait = Duration::from_secs(20);
     let (mut socket, _) = tokio::time::timeout(wait, capture.accept())
@@ -241,23 +252,121 @@ print("done")"#,
     .await
     .expect("materialized runtime-skills dir was not cleaned up after worker exit");
 
-    // Verify ActiveManagerWorkers::abort cleans up registered plugin skill dirs immediately on stop.
-    let stop_worker_lease =
-        access::worker_lease(lab.dir.path(), token, "local", "local:me", "task-stop").unwrap();
-    let stop_mat = stop_worker_lease.materialize_skills().unwrap();
-    let stop_dir = stop_mat.root_dir().to_path_buf();
-    assert!(stop_dir.exists());
+    // Wait for task status to transition out of Running before testing follow-up send & retry with x-bifrost-plugin.
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    tokio::time::timeout(wait, async {
+        loop {
+            let status_resp: Value = client
+                .get(format!(
+                    "http://{addr}/_bifrost/api/im-gateway/manager/tasks/{task_id}"
+                ))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if status_resp["task"]["status"] != "running" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("worker task did not settle");
+
+    // Follow-up send and retry also inherit a scoped read-only worker lease when x-bifrost-plugin is present.
+    for (endpoint, payload) in [
+        (
+            format!("http://{addr}/_bifrost/api/im-gateway/manager/tasks/{task_id}/send"),
+            json!({"message": "Follow up plugin check"}),
+        ),
+        (
+            format!("http://{addr}/_bifrost/api/im-gateway/manager/tasks/{task_id}/retry"),
+            json!({"prompt": "Retry plugin check"}),
+        ),
+    ] {
+        let resp = client
+            .post(&endpoint)
+            .header("x-bifrost-plugin", token)
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 202);
+        let (mut next_sock, _) = tokio::time::timeout(wait, capture.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut next_len_buf = [0u8; 4];
+        tokio::time::timeout(wait, next_sock.read_exact(&mut next_len_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut next_payload = vec![0u8; u32::from_be_bytes(next_len_buf) as usize];
+        tokio::time::timeout(wait, next_sock.read_exact(&mut next_payload))
+            .await
+            .unwrap()
+            .unwrap();
+        let next_obs: Value = serde_json::from_slice(&next_payload).unwrap();
+        assert!(next_obs["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("<untrusted-plugin-skills>"));
+        next_sock.write_all(b"1").await.unwrap();
+        tokio::time::timeout(wait, async {
+            loop {
+                let status_resp: Value = client
+                    .get(format!(
+                        "http://{addr}/_bifrost/api/im-gateway/manager/tasks/{task_id}"
+                    ))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                if status_resp["task"]["status"] != "running" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("follow-up/retry worker turn did not settle");
+    }
+
+    // Verify ActiveManagerWorkers::register_plugin_skills replacement & abort both clean up skill dirs immediately.
+    let stop_worker_lease_1 =
+        access::worker_lease(lab.dir.path(), token, "local", "local:me", "task-stop-1").unwrap();
+    let stop_mat_1 = stop_worker_lease_1.materialize_skills().unwrap();
+    let stop_dir_1 = stop_mat_1.root_dir().to_path_buf();
+    let stop_worker_lease_2 =
+        access::worker_lease(lab.dir.path(), token, "local", "local:me", "task-stop-2").unwrap();
+    let stop_mat_2 = stop_worker_lease_2.materialize_skills().unwrap();
+    let stop_dir_2 = stop_mat_2.root_dir().to_path_buf();
+    assert!(stop_dir_1.exists() && stop_dir_2.exists());
     let workers = crate::handlers::im_gateway::manager::ActiveManagerWorkers::new();
     workers.register_plugin_skills(
         "task-stop",
         lab.dir.path().to_path_buf(),
-        stop_mat.lease_hash().to_string(),
+        stop_mat_1.lease_hash().to_string(),
+    );
+    workers.register_plugin_skills(
+        "task-stop",
+        lab.dir.path().to_path_buf(),
+        stop_mat_2.lease_hash().to_string(),
+    );
+    assert!(
+        !stop_dir_1.exists(),
+        "replacing a task's registered plugin skills must clean up the previous directory"
     );
     workers.abort("task-stop");
     assert!(
-        !stop_dir.exists(),
+        !stop_dir_2.exists(),
         "aborting a worker task must immediately remove its materialized skill directory"
     );
-    drop(stop_mat);
+    drop(stop_mat_1);
+    drop(stop_mat_2);
     server.abort();
 }
