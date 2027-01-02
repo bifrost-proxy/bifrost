@@ -451,8 +451,10 @@ phase_mismatch_status="$(curl -sS -o "$TMP_DIR/phase-mismatch.json" -D "$TMP_DIR
 assert_cors_origin "$TMP_DIR/phase-mismatch.headers" "tauri://localhost"
 assert_json_value "$(curl -fsS "$(pending_url)")" ".[0].phase" "request"
 
-request_edit_resume_payload="$(jq -c --arg url "http://127.0.0.1:${MOCK_PORT}/request-edited?mode=e2e" '.headers += [["X-Breakpoint-Request","edited"],["X-Note","中文"],["X-Opaque","ÿ"],["X-Duplicate","one"],["X-Duplicate","two"]] | {request_id: .request_id, phase: .phase, method: "PUT", url: $url, headers: .headers, body: "edited-request-body"}' "$REQ_EDIT_EVENT_FILE")"
-curl -fsS -X POST "$(resume_url)" -H 'Content-Type: application/json' --data "$request_edit_resume_payload" >/dev/null
+jq -a -c --arg url "http://127.0.0.1:${MOCK_PORT}/request-edited?mode=e2e" \
+    '.headers += [["X-Breakpoint-Request","edited"],["X-Note","\u4e2d\u6587"],["X-Opaque","\u00ff"],["X-Duplicate","one"],["X-Duplicate","two"]] | {request_id: .request_id, phase: .phase, method: "PUT", url: $url, headers: .headers, body: "edited-request-body"}' \
+    "$REQ_EDIT_EVENT_FILE" >"$TMP_DIR/request-edit-resume.json"
+curl -fsS -X POST "$(resume_url)" -H 'Content-Type: application/json' --data-binary "@$TMP_DIR/request-edit-resume.json" >/dev/null
 wait "$CURL_PID"
 CURL_PID=""
 wait "$WS_PID"
