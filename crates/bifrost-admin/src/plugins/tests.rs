@@ -1,7 +1,7 @@
 use super::*;
 use tempfile::TempDir;
 
-fn install_studio() -> Value {
+pub(super) fn install_studio() -> Value {
     let manifest: Value = serde_json::from_str(include_str!(
         "../../../../examples/plugins/studio/manifest.json"
     ))
@@ -14,7 +14,7 @@ fn read(instance: &str) -> Value {
 fn paint(key: &str) -> Value {
     json!({"op":"run","instance":"a","action":"paint","key":key,"input":{"name":"Iris","color":"#7766CC"}})
 }
-fn mount(provider: &str) -> Value {
+pub(super) fn mount(provider: &str) -> Value {
     json!({"op":"mount","instance":"a","provider":provider,"member":"me","permissions":["browse","paint"]})
 }
 fn call(dir: &Path, token: &str, v: Value) -> Result<Value> {

@@ -9,14 +9,6 @@ mod snapshots;
 pub(super) use contracts::{dependencies, validate, Migration};
 pub(super) use snapshots::backup;
 
-pub(super) fn schema(db: &Connection) -> Result<()> {
-    db.execute_batch("
-        CREATE TABLE IF NOT EXISTS lifecycle_recovery(singleton INTEGER PRIMARY KEY CHECK(singleton=1),hash TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS lifecycle_source(plugin TEXT PRIMARY KEY,digest TEXT NOT NULL,publisher TEXT,trusted TEXT);
-    ")?;
-    snapshots::schema(db)
-}
-
 fn digest(text: &str) -> String {
     blake3::hash(text.as_bytes()).to_hex().to_string()
 }
@@ -28,20 +20,15 @@ struct Current {
     publisher: Option<String>,
     trusted: Option<String>,
     enabled: bool,
-    legacy_tombstone: bool,
 }
 
-fn current(db: &Connection, plugin: &str) -> Result<Option<Current>> {
-    let mut stmt=db.prepare("SELECT d.manifest,d.package,d.enabled,s.digest,s.publisher,s.trusted FROM definitions d LEFT JOIN lifecycle_source s USING(plugin) WHERE plugin=?")?;
-    let mut rows = stmt.query([plugin])?;
-    let Some(row) = rows.next()? else {
+fn current(db: &Store, plugin: &str) -> Result<Option<Current>> {
+    let Some((manifest, package, enabled, pin, publisher, trusted)) =
+        db.catalog()?.installation(plugin)?
+    else {
         return Ok(None);
     };
-    let manifest: String = row.get(0)?;
-    let package: Option<String> = row.get(1)?;
-    let pin: Option<String> = row.get(3)?;
-    let legacy_tombstone = package.is_none() && pin.is_none();
-    let checksum = pin.unwrap_or_else(|| digest(package.as_deref().unwrap_or(&manifest)));
+    let checksum = pin.ok_or(Error::Invalid("missing installation digest"))?;
     ensure(
         package.as_ref().is_none_or(|p| digest(p) == checksum),
         "installed package digest mismatch",
@@ -50,24 +37,18 @@ fn current(db: &Connection, plugin: &str) -> Result<Option<Current>> {
         manifest: serde_json::from_str(&manifest)?,
         package,
         digest: checksum,
-        publisher: row.get(4)?,
-        trusted: row.get(5)?,
-        enabled: row.get(2)?,
-        legacy_tombstone,
+        publisher,
+        trusted,
+        enabled,
     }))
 }
 
-fn pin(db: &Connection, plugin: &str, checksum: &str, publisher: Option<&str>) -> Result<()> {
-    db.execute(
-        "INSERT INTO lifecycle_source VALUES(?1,?2,?3,?3)
-         ON CONFLICT(plugin) DO UPDATE SET digest=excluded.digest,publisher=excluded.publisher,
-         trusted=coalesce(lifecycle_source.trusted,excluded.publisher)",
-        params![plugin, checksum, publisher],
-    )?;
+fn pin(db: &Store, plugin: &str, checksum: &str, publisher: Option<&str>) -> Result<()> {
+    db.catalog()?.pin_publisher(plugin, checksum, publisher)?;
     Ok(())
 }
 
-pub(super) fn uninstall(db: &Connection, plugin: &str) -> Result<()> {
+pub(super) fn uninstall(db: &Store, plugin: &str) -> Result<()> {
     let old = current(db, plugin)?.ok_or(Error::Conflict)?;
     backup(db, plugin, "uninstall")?;
     pin(db, plugin, &old.digest, old.publisher.as_deref())
@@ -96,14 +77,7 @@ fn authorize(old: &Current, change: &Update<'_>, text: &str) -> Result<()> {
         )?;
     }
     let exact = old.digest == digest(text);
-    if old.legacy_tombstone {
-        // V1 removed all executable content. Require a reviewed reinstall of
-        // the original manifest before accepting a separate upgrade.
-        ensure(
-            encode(&old.manifest)? == encode(m)?,
-            "reinstall the original legacy manifest first",
-        )?;
-    } else if order.is_eq() {
+    if order.is_eq() {
         ensure(exact, "reinstall requires the original package")?;
     }
     if old.trusted.is_none() {
@@ -124,7 +98,7 @@ fn authorize(old: &Current, change: &Update<'_>, text: &str) -> Result<()> {
     Ok(())
 }
 
-fn install(db: &Connection, change: Update<'_>) -> Result<Value> {
+fn install(db: &Store, change: Update<'_>) -> Result<Value> {
     let m = &change.package.manifest;
     let text = encode(change.package)?;
     let checksum = digest(&text);
@@ -138,11 +112,7 @@ fn install(db: &Connection, change: Update<'_>) -> Result<Value> {
         if let Some(key) = change.restore {
             // Restore the snapshot's actual origin. A later publisher pin
             // still controls future updates, even across an unsigned rollback.
-            origin = db.query_row(
-                "SELECT publisher FROM lifecycle_backups WHERE backup=? AND plugin=?",
-                params![key, m.id],
-                |r| r.get(0),
-            )?;
+            origin = db.catalog()?.backup_publisher(key, &m.id)?;
             publisher = origin.as_deref();
             ensure(
                 publisher.is_none() || publisher == old.trusted.as_deref(),
@@ -175,10 +145,8 @@ fn install(db: &Connection, change: Update<'_>) -> Result<Value> {
             "no previous installation",
         )?;
     }
-    db.execute("INSERT INTO definitions(plugin,manifest,package,generation,enabled,title) VALUES(?,?,?,?,?,?)
-        ON CONFLICT(plugin) DO UPDATE SET manifest=excluded.manifest,package=excluded.package,
-        generation=excluded.generation,enabled=excluded.enabled,title=excluded.title",
-        params![m.id,encode(m)?,text,fresh(),enabled,m.title])?;
+    db.catalog()?
+        .install_definition(&m.id, &encode(m)?, &text, &fresh(), enabled, &m.title)?;
     pin(db, &m.id, &checksum, publisher)?;
     dependencies(db, Some(&m.id))?;
     Ok(
@@ -186,7 +154,7 @@ fn install(db: &Connection, change: Update<'_>) -> Result<Value> {
     )
 }
 
-pub(super) fn run(db: &mut Connection, token: &str, op: &Op) -> Result<(Value, bool)> {
+pub(super) fn run(db: &mut Store, token: &str, op: &Op) -> Result<(Value, bool)> {
     let actor = authenticate(db, token)?;
     actor.owner()?;
     let (verb, target) = match op {
@@ -196,7 +164,7 @@ pub(super) fn run(db: &mut Connection, token: &str, op: &Op) -> Result<(Value, b
         Op::Restore { plugin, .. } => ("restore", plugin.as_str()),
         Op::Backup { plugin } => ("backup", plugin.as_str()),
         Op::History { plugin } => {
-            let tx = db.transaction()?;
+            let tx = db.read()?;
             authenticate(&tx, token)?.owner()?;
             return Ok((snapshots::history(&tx, plugin)?, false));
         }
@@ -215,12 +183,12 @@ pub(super) fn run(db: &mut Connection, token: &str, op: &Op) -> Result<(Value, b
     result
 }
 
-fn execute(db: &mut Connection, token: &str, op: &Op, verb: &'static str) -> Result<(Value, bool)> {
+fn execute(db: &mut Store, token: &str, op: &Op, verb: &'static str) -> Result<(Value, bool)> {
     let owned;
     let selected;
     let update = match op {
         Op::Backup { plugin } => {
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let tx = db.write()?;
             let actor = authenticate(&tx, token)?;
             actor.owner()?;
             let key = backup(&tx, plugin, "manual")?;
@@ -283,12 +251,9 @@ fn execute(db: &mut Connection, token: &str, op: &Op, verb: &'static str) -> Res
         }
         _ => unreachable!(),
     };
-    if update.restore.is_none() {
-        records::require_scopes(&update.package.manifest)?;
-    }
     update.package.validate()?;
     let plugin = &update.package.manifest.id;
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx = db.write()?;
     let actor = authenticate(&tx, token)?;
     actor.owner()?;
     let value = install(&tx, update)?;

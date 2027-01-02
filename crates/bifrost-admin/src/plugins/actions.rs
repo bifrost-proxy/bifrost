@@ -10,21 +10,12 @@ pub(super) struct Call {
     pub(super) revision: Option<i64>,
     pub(super) generation: Option<String>,
 }
-pub(super) fn generation(db: &Connection, plugin: &str) -> Result<String> {
-    Ok(db.query_row(
-        "SELECT generation FROM definitions WHERE plugin=? AND enabled=1",
-        [plugin],
-        |r| r.get(0),
-    )?)
+pub(super) fn generation(db: &Store, plugin: &str) -> Result<String> {
+    db.generation(plugin)
 }
 
 impl Call {
-    fn authorization(
-        &self,
-        db: &Connection,
-        actor: &Actor,
-        m: &Manifest,
-    ) -> Result<Option<String>> {
+    fn authorization(&self, db: &Store, actor: &Actor, m: &Manifest) -> Result<Option<String>> {
         m.collections
             .values()
             .any(records::Collection::protected)
@@ -33,7 +24,7 @@ impl Call {
     }
     pub(super) fn replay(
         &self,
-        db: &Connection,
+        db: &Store,
         actor: &Actor,
         generation: &str,
         manifest: &Manifest,
@@ -42,16 +33,7 @@ impl Call {
             return Ok(None);
         };
         let principal = access::principal(db, actor, &self.instance)?;
-        // Session-scoped v1 receipts may only be reused by the original actor
-        // while using a v1 mount, never after a different binding is confirmed.
-        let legacy = (principal == actor.legacy_member()).then(|| actor.name());
-        let found: Option<(String, String)> = db
-            .query_row(
-                "SELECT fingerprint,receipt FROM receipts WHERE instance=?1 AND actor IN (?2,?3) AND key=?4 ORDER BY actor=?2 DESC LIMIT 1",
-                params![self.instance, principal, legacy, key],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
+        let found = db.receipt(&self.instance, &principal, key)?;
         if let Some((fingerprint, text)) = found {
             let authorization = self.authorization(db, actor, manifest)?;
             if fingerprint != self.fingerprint(generation, authorization.as_deref()) {
@@ -62,18 +44,20 @@ impl Call {
         Ok(None)
     }
     fn fingerprint(&self, generation: &str, authorization: Option<&str>) -> String {
-        let mut value = json!([self.action, self.input, self.revision, generation]);
-        // Keep v1/v2 fingerprints byte-identical for shared collections.
-        if let (Some(grant), Some(parts)) = (authorization, value.as_array_mut()) {
-            parts.push(json!(grant));
-        }
+        let value = json!([
+            self.action,
+            self.input,
+            self.revision,
+            generation,
+            authorization
+        ]);
         blake3::hash(value.to_string().as_bytes())
             .to_hex()
             .to_string()
     }
 }
 
-pub(super) fn run(db: &mut Connection, token: &str, call: Call) -> Result<(Value, bool)> {
+pub(super) fn run(db: &mut Store, token: &str, call: Call) -> Result<(Value, bool)> {
     ensure(
         id(&call.instance) && id(&call.action) && call.input.to_string().len() <= 32 * 1024,
         "invalid action request",
@@ -86,13 +70,13 @@ pub(super) fn run(db: &mut Connection, token: &str, call: Call) -> Result<(Value
     result
 }
 pub(super) fn execute(
-    db: &mut Connection,
+    db: &mut Store,
     auth: jobs::Auth<'_>,
     call: &Call,
     gate: &approval::Gate,
 ) -> Result<(Value, bool)> {
     let session = records::Session::new(db, &call.instance)?;
-    let tx = session.db.unchecked_transaction()?;
+    let tx = session.db.read()?;
     let actor = auth.check(&tx)?;
     if actor.role != "owner" {
         actor.allowed(&tx, &call.instance)?;
@@ -160,7 +144,7 @@ pub(super) fn execute(
         "read attempted mutation",
     )?;
 
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx = db.write()?;
     let actor = auth.check(&tx)?;
     actor.permits(&tx, &call.instance, action)?;
     if access::context(&tx, &actor, &call.instance)? != context {
@@ -190,7 +174,7 @@ pub(super) fn execute(
     }
     if let approval::Gate::Draft { request, .. } = gate {
         // Validate capability grants and proposals in a disposable savepoint.
-        tx.execute_batch("SAVEPOINT simulate")?;
+        tx.approvals()?.begin_simulation()?;
         jobs::enqueue(
             &tx,
             auth,
@@ -200,7 +184,7 @@ pub(super) fn execute(
             m,
             &result["proposals"],
         )?;
-        tx.execute_batch("ROLLBACK TO simulate; RELEASE simulate")?;
+        tx.approvals()?.discard_simulation()?;
         let item = permit.as_ref().ok_or(Error::Denied)?.submit(
             &tx,
             &actor,
@@ -225,26 +209,19 @@ pub(super) fn execute(
         if !ids.is_empty() {
             receipt["jobs"] = json!(ids);
         }
-        if tx.execute(
-            "UPDATE instances SET state=?,revision=revision+1 WHERE instance=? AND revision=?",
-            params![next, call.instance, revision],
-        )? != 1
-        {
+        if tx.advance_instance(&next, &call.instance, revision)? != 1 {
             return Err(Error::Conflict);
         }
         session.apply(&tx)?;
         if let Some(p) = &mut permit {
             p.complete(&tx, &actor, &mut receipt)?;
         }
-        tx.execute(
-            "INSERT INTO receipts VALUES(?,?,?,?,?)",
-            params![
-                call.instance,
-                access::principal(&tx, &actor, &call.instance)?,
-                call.key,
-                call.fingerprint(&epoch, authorization.as_deref()),
-                encode(&receipt)?
-            ],
+        tx.save_receipt(
+            &call.instance,
+            &access::principal(&tx, &actor, &call.instance)?,
+            (call.key).as_deref(),
+            &call.fingerprint(&epoch, authorization.as_deref()),
+            &encode(&receipt)?,
         )?;
     }
     auth.complete(&tx, &receipt["output"])?;
@@ -254,7 +231,7 @@ pub(super) fn execute(
 }
 
 pub(super) fn deliver(
-    db: &mut Connection,
+    db: &mut Store,
     job: &jobs::Job,
     instance: String,
     action: String,

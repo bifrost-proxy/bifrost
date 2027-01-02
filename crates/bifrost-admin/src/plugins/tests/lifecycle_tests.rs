@@ -30,17 +30,13 @@ fn migration(lab: &Lab) -> Value {
 }
 
 #[test]
-fn legacy_db_migrates_all_instances_and_preserves_legal_mounts() {
+fn package_upgrade_migrates_all_instances_and_preserves_legal_mounts() {
     let lab = Lab::new();
     let dir = lab.dir.path();
     let member = lab.ok(mount("x"));
     let token = member["token"].as_str().unwrap();
     lab.ok(paint("first"));
     let db = open(dir).unwrap();
-    db.execute_batch(
-        "DROP TABLE lifecycle_source;DROP TABLE lifecycle_backups;DROP TABLE lifecycle_recovery;",
-    )
-    .unwrap();
     let mut p = migration(&lab);
     p.as_object_mut().unwrap().remove("replace_digest");
     lab.reject(p);
@@ -88,26 +84,32 @@ fn incomplete_migrations_or_interrupted_commits_leave_no_partial_state() {
         p["package"]["manifest"]["migrations"] = steps;
         lab.reject(p);
     }
-    db.execute_batch(
-        "CREATE TRIGGER abort_second BEFORE UPDATE ON instances WHEN NEW.instance='b'
+    db.fixture()
+        .execute_batch(
+            "CREATE TRIGGER abort_second BEFORE UPDATE ON instances WHEN NEW.instance='b'
         BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
-    )
-    .unwrap();
+        )
+        .unwrap();
     lab.reject(migration(&lab));
-    db.execute_batch("DROP TRIGGER abort_second;").unwrap();
+    db.fixture()
+        .execute_batch("DROP TRIGGER abort_second;")
+        .unwrap();
     assert_eq!(lab.ok(history()), before);
     assert_eq!(lab.ok(read("a"))["revision"], 0);
     lab.ok(migration(&lab));
     let after = lab.ok(history());
-    db.execute_batch(
-        "CREATE TRIGGER abort_restore BEFORE UPDATE ON definitions
+    db.fixture()
+        .execute_batch(
+            "CREATE TRIGGER abort_restore BEFORE UPDATE ON definitions
         BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
-    )
-    .unwrap();
+        )
+        .unwrap();
     lab.reject(rollback());
     assert_eq!(lab.ok(history()), after);
     assert_eq!(lab.ok(read("a"))["revision"], 1);
-    db.execute_batch("DROP TRIGGER abort_restore;").unwrap();
+    db.fixture()
+        .execute_batch("DROP TRIGGER abort_restore;")
+        .unwrap();
     lab.ok(rollback());
     let key = lab.ok(backup());
     lab.ok(json!({"op":"create","plugin":"studio","space":"demo","instance":"new"}));
@@ -119,23 +121,23 @@ fn incomplete_migrations_or_interrupted_commits_leave_no_partial_state() {
 fn snapshots_isolate_record_rows_and_indexes_and_verify_code() {
     let lab = Lab::new();
     let db = open(lab.dir.path()).unwrap();
-    db.execute_batch("CREATE TABLE IF NOT EXISTS record_rows(instance TEXT,collection TEXT,id TEXT,doc TEXT,seq INTEGER PRIMARY KEY AUTOINCREMENT,UNIQUE(instance,collection,id));
-        CREATE TABLE IF NOT EXISTS record_index(instance TEXT,collection TEXT,field TEXT,value TEXT,id TEXT,PRIMARY KEY(instance,collection,field,value,id));
-        INSERT INTO record_rows(instance,collection,id,doc) VALUES('a','ledger','one','{}'),('a','ledger','two','{}');
+    db.fixture().execute_batch("        INSERT INTO record_rows(instance,collection,id,doc,seq) VALUES('a','ledger','one','{}',1),('a','ledger','two','{}',2); INSERT INTO record_clocks VALUES('a',2);
         INSERT INTO record_index VALUES('a','ledger','units','1','one');").unwrap();
     let saved = lab.ok(backup());
-    db.execute_batch("DELETE FROM record_rows;DELETE FROM record_index;
-        INSERT INTO record_rows(instance,collection,id,doc) VALUES('a','ledger','three','{}'),('else','other','external','{}');").unwrap();
+    db.fixture().execute_batch("DELETE FROM record_rows;DELETE FROM record_index;
+        INSERT INTO record_rows(instance,collection,id,doc,seq) VALUES('a','ledger','three','{}',3),('else','other','external','{}',1);").unwrap();
     lab.ok(restore(&saved["backup"]));
     let ordered: String = db
+        .fixture()
         .query_row(
-            "SELECT group_concat(id,',') FROM (SELECT id FROM record_rows ORDER BY seq)",
+            "SELECT group_concat(id,',') FROM (SELECT id FROM record_rows ORDER BY instance DESC,seq)",
             [],
             |r| r.get(0),
         )
         .unwrap();
     assert_eq!(ordered, "external,one,two");
     let field: String = db
+        .fixture()
         .query_row(
             "SELECT field FROM record_index WHERE instance='a'",
             [],
@@ -143,7 +145,8 @@ fn snapshots_isolate_record_rows_and_indexes_and_verify_code() {
         )
         .unwrap();
     assert_eq!(field, "units");
-    db.execute("UPDATE lifecycle_backups SET package=package||' '", [])
+    db.fixture()
+        .execute("UPDATE lifecycle_backups SET package=package||' '", [])
         .unwrap();
     lab.reject(restore(&saved["backup"]));
 }
@@ -277,7 +280,7 @@ fn owner_and_recovery_are_distinct_rotating_single_use_secrets() {
 }
 
 #[test]
-fn unsigned_reinstalls_require_original_content_and_legacy_review() {
+fn unsigned_reinstalls_require_original_content_and_a_pinned_digest() {
     let lab = Lab::new();
     lab.ok(paint("before"));
     lab.ok(json!({"op":"uninstall","plugin":"studio"}));
@@ -286,15 +289,14 @@ fn unsigned_reinstalls_require_original_content_and_legacy_review() {
         json!(format!("{} ", other["package"]["script"].as_str().unwrap()));
     other["replace_digest"] = lab.ok(history())["digest"].clone();
     lab.reject(other);
+    let upgrade = update(&lab);
     let db = open(lab.dir.path()).unwrap();
-    db.execute_batch("DELETE FROM lifecycle_source; DELETE FROM lifecycle_backups;")
+    db.fixture()
+        .execute_batch("DELETE FROM lifecycle_source; DELETE FROM lifecycle_backups;")
         .unwrap();
     lab.reject(install_studio());
-    lab.reject(update(&lab));
-    let mut trusted = install_studio();
-    trusted["replace_digest"] = lab.ok(history())["digest"].clone();
-    lab.ok(trusted);
-    assert_eq!(lab.ok(read("a"))["output"]["total"], 1);
+    lab.reject(upgrade);
+    lab.reject(history());
 }
 
 #[test]
@@ -305,14 +307,17 @@ fn recovery_is_atomic_under_failure_and_concurrent_reuse() {
     let owner = secrets["token"].as_str().unwrap();
     let code = secrets["recovery"].as_str().unwrap();
     let db = open(path).unwrap();
-    db.execute_batch(
-        "CREATE TRIGGER abort_key BEFORE INSERT ON credentials
+    db.fixture()
+        .execute_batch(
+            "CREATE TRIGGER abort_key BEFORE INSERT ON credentials
         BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
-    )
-    .unwrap();
+        )
+        .unwrap();
     assert!(rekey(path, code, true).is_err());
     assert!(call(path, owner, json!({"op":"list"})).is_ok());
-    db.execute_batch("DROP TRIGGER abort_key;").unwrap();
+    db.fixture()
+        .execute_batch("DROP TRIGGER abort_key;")
+        .unwrap();
     std::thread::scope(|s| {
         let a = s.spawn(|| rekey(path, code, true).is_ok());
         let b = s.spawn(|| rekey(path, code, true).is_ok());

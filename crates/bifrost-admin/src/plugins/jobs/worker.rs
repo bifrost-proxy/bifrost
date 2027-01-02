@@ -9,7 +9,7 @@ pub fn start_worker(push: crate::push::SharedPushManager) -> tokio::task::JoinHa
         loop {
             let path = dir.clone();
             let changed = tokio::task::spawn_blocking(move || {
-                if !path.join("plugins.sqlite3").is_file() {
+                if !database::present(&path)? {
                     return Ok(false);
                 }
                 tick(&mut open(&path)?)
@@ -33,27 +33,14 @@ pub fn start_worker(push: crate::push::SharedPushManager) -> tokio::task::JoinHa
     })
 }
 
-pub(in crate::plugins) fn claim(db: &mut Connection) -> Result<Option<Job>> {
+pub(in crate::plugins) fn claim(db: &mut Store) -> Result<Option<Job>> {
     // A failed process leaves a finite lease. Use an immediate transaction
     // only if there is eligible work, and recheck under the lock.
-    const READY: &str = "SELECT id,instance,ticket,attempts,status FROM async_jobs
-        WHERE status IN ('queued','running') AND ready<=? ORDER BY ready,rowid LIMIT 1";
-    if !db.prepare(READY)?.exists([now()])? {
+    if !db.jobs()?.work_ready(now())? {
         return Ok(None);
     }
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let Some((id, instance, ticket, attempts, status)) = tx
-        .query_row(READY, [now()], |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, String>(4)?,
-            ))
-        })
-        .optional()?
-    else {
+    let tx = db.write()?;
+    let Some((id, instance, ticket, attempts, status)) = tx.jobs()?.next_job(now())? else {
         return Ok(None);
     };
     let mut j = Job {
@@ -69,10 +56,8 @@ pub(in crate::plugins) fn claim(db: &mut Connection) -> Result<Option<Job>> {
     if !uncertain && attempts < 3 {
         j.attempts += 1;
     }
-    tx.execute(
-        "UPDATE async_jobs SET status='running',ready=?,lease=?,attempts=? WHERE id=?",
-        params![now() + 30, j.lease, j.attempts, j.id],
-    )?;
+    tx.jobs()?
+        .take_lease(now() + 30, &j.lease, j.attempts, &j.id)?;
     if uncertain || attempts >= 3 {
         let reason = if uncertain {
             "external outcome unknown"
@@ -90,7 +75,7 @@ impl Job {
         self.ticket.route.is_none() && matches!(self.ticket.cap.kind, Kind::Ai | Kind::Http)
     }
 
-    fn record_failure(&self, db: &Connection, reason: &str, retry: bool) -> Result<()> {
+    fn record_failure(&self, db: &Store, reason: &str, retry: bool) -> Result<()> {
         if !self.live(db)? {
             return Ok(());
         }
@@ -99,24 +84,19 @@ impl Job {
         } else {
             "failed"
         };
-        db.execute(
-            "UPDATE async_jobs SET status=?,error=?,lease=NULL,ready=? WHERE id=?",
-            params![status, reason, now() + self.attempts, self.id],
-        )?;
-        db.execute(
-            "INSERT INTO audit VALUES(?,?,?,?,?)",
-            params![
-                now(),
-                "plugin-worker",
-                "job.attempt",
-                self.id,
-                format!("{status}: {reason}")
-            ],
+        db.jobs()?
+            .finish_attempt(status, reason, now() + self.attempts, &self.id)?;
+        db.audit(
+            now(),
+            "plugin-worker",
+            "job.attempt",
+            &self.id,
+            &format!("{status}: {reason}"),
         )?;
         Ok(())
     }
 
-    fn run(&self, db: &mut Connection) -> Result<()> {
+    fn run(&self, db: &mut Store) -> Result<()> {
         let actor = Auth::Job(self).check(db)?;
         let t = &self.ticket;
         if let Some(route) = &t.route {
@@ -153,7 +133,7 @@ impl Job {
         } else {
             None
         };
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = db.write()?;
         Auth::Job(self).check(&tx)?;
         let result = match response {
             Some(v) => v,
@@ -165,7 +145,7 @@ impl Job {
     }
 }
 
-pub(in crate::plugins) fn tick(db: &mut Connection) -> Result<bool> {
+pub(in crate::plugins) fn tick(db: &mut Store) -> Result<bool> {
     if delegation::expire_pending(db)? {
         return Ok(true);
     }
@@ -174,7 +154,7 @@ pub(in crate::plugins) fn tick(db: &mut Connection) -> Result<bool> {
     };
     if let Err(e) = j.run(db) {
         let retry = !j.external() && !matches!(e, Error::Denied);
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = db.write()?;
         j.record_failure(&tx, &e.to_string(), retry)?;
         tx.commit()?;
     }

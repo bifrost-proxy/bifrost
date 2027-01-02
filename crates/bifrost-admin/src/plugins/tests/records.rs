@@ -28,6 +28,7 @@ fn records_large_ledger_is_paged_indexed_and_isolated() {
     }
     let db = open(lab.dir.path()).unwrap();
     let bytes: i64 = db
+        .fixture()
         .query_row("SELECT sum(length(doc)) FROM record_rows", [], |r| r.get(0))
         .unwrap();
     assert!(bytes > 128 * 1024);
@@ -142,8 +143,9 @@ fn records_crud_and_aggregates_include_staged_changes_and_preserve_order() {
     );
     let db = open(lab.dir.path()).unwrap();
     assert_eq!(
-        db.query_row("SELECT count(*) FROM record_index", [], |r| r
-            .get::<_, i64>(0))
+        db.fixture()
+            .query_row("SELECT count(*) FROM record_index", [], |r| r
+                .get::<_, i64>(0))
             .unwrap(),
         2
     );
@@ -169,7 +171,7 @@ fn records_rejections_poison_the_whole_action_even_when_caught() {
         assert_eq!(lab.ok(read("a"))["revision"],0);
         let db=open(lab.dir.path()).unwrap();
         for table in ["record_rows","record_index","receipts"] {
-            assert_eq!(db.query_row(&format!("SELECT count(*) FROM {table}"),[],|r|r.get::<_,i64>(0)).unwrap(),0,"{invalid}");
+            assert_eq!(db.fixture().query_row(&format!("SELECT count(*) FROM {table}"),[],|r|r.get::<_,i64>(0)).unwrap(),0,"{invalid}");
         }
     }
     let lab = probe("try {db.remove('ledger','a')} catch (_) {}", true);
@@ -190,12 +192,14 @@ fn records_rejections_poison_the_whole_action_even_when_caught() {
 fn records_late_transaction_failure_rolls_back_the_entire_action() {
     let lab = Lab::new();
     let db = open(lab.dir.path()).unwrap();
-    db.execute_batch("CREATE TRIGGER reject_success BEFORE INSERT ON audit
+    db.fixture().execute_batch("CREATE TRIGGER reject_success BEFORE INSERT ON audit
         WHEN NEW.outcome='ok' AND NEW.verb='paint' BEGIN SELECT RAISE(ABORT,'simulated disk error'); END;").unwrap();
     lab.reject(paint("once"));
     assert_eq!(lab.ok(read("a"))["revision"], 0);
     assert_eq!(lab.ok(read("a"))["output"]["balance"], 0);
-    db.execute_batch("DROP TRIGGER reject_success").unwrap();
+    db.fixture()
+        .execute_batch("DROP TRIGGER reject_success")
+        .unwrap();
     assert_eq!(lab.ok(paint("once"))["revision"], 1);
     assert_eq!(lab.ok(paint("once"))["revision"], 1);
     assert_eq!(lab.ok(read("a"))["output"]["balance"], 1);
@@ -216,7 +220,7 @@ fn expired_callback_discards_staged_records_and_action_timeout_rolls_back() {
     let plugin = package(&db, "studio").unwrap();
     {
         let session = crate::plugins::records::Session::new(&db, "a").unwrap();
-        let tx = session.db.unchecked_transaction().unwrap();
+        let tx = session.db.read().unwrap();
         let actor = authenticate(&tx, &lab.key).unwrap();
         let perform = session
             .bind(&plugin.manifest.collections, true, &actor)
@@ -239,6 +243,7 @@ fn expired_callback_discards_staged_records_and_action_timeout_rolls_back() {
         // timed out evaluation is eligible for the final write transaction.
         session.finish().unwrap();
         assert!(tx
+            .fixture()
             .prepare("SELECT 1 FROM changes WHERE id='late'")
             .unwrap()
             .exists([])
@@ -250,6 +255,7 @@ fn expired_callback_discards_staged_records_and_action_timeout_rolls_back() {
     assert_eq!(fresh["output"]["total"], 0);
     for table in ["record_rows", "record_index", "receipts", "async_jobs"] {
         assert!(!db
+            .fixture()
             .prepare(&format!("SELECT 1 FROM {table}"))
             .unwrap()
             .exists([])
@@ -278,12 +284,13 @@ fn write_page_survives_deleted_high_water_and_staged_changes() {
         false,
     );
     let db = open(lab.dir.path()).unwrap();
-    db.execute_batch(
-        "INSERT INTO record_rows(instance,collection,id,doc,seq)
+    db.fixture()
+        .execute_batch(
+            "INSERT INTO record_rows(instance,collection,id,doc,seq)
         VALUES('a','ledger','deleted','{}',100);
-        DELETE FROM record_rows WHERE id='deleted';",
-    )
-    .unwrap();
+        DELETE FROM record_rows WHERE id='deleted'; INSERT INTO record_clocks VALUES('a',100);",
+        )
+        .unwrap();
     let receipt = lab.ok(paint("page"));
     assert_eq!(lab.ok(paint("page")), receipt);
     let cursor = receipt["output"]["total"].as_i64().unwrap();
@@ -294,7 +301,7 @@ fn write_page_survives_deleted_high_water_and_staged_changes() {
     let third = lab.ok(history("a", cursor, 1));
     assert_eq!(third["output"]["rows"][0]["id"], "third");
     assert_eq!(third["output"]["next"], 0);
-    // A removed staged insert leaves the logical sequence ahead of SQLite.
+    // A removed staged insert leaves the logical clock ahead of the remaining rows.
     assert_eq!(lab.ok(paint("later"))["output"]["total"], 4);
     let rest = lab.ok(history("a", cursor, 10));
     let rows = rest["output"]["rows"].as_array().unwrap();
@@ -309,7 +316,7 @@ fn staged_cursor_is_independent_of_an_interleaved_instance_commit() {
     let mut db = open(lab.dir.path()).unwrap();
     let actor = authenticate(&db, &lab.key).unwrap();
     let session = crate::plugins::records::Session::new(&db, "a").unwrap();
-    let tx = session.db.unchecked_transaction().unwrap();
+    let tx = session.db.read().unwrap();
     let p = package(&tx, "studio").unwrap();
     let store = session.bind(&p.manifest.collections, true, &actor).unwrap();
     let proposal = bifrost_script::run_plugin_with_db(
@@ -327,7 +334,7 @@ fn staged_cursor_is_independent_of_an_interleaved_instance_commit() {
     let mut other = paint("interleave");
     other["instance"] = json!("b");
     lab.ok(other);
-    let commit = db.transaction().unwrap();
+    let commit = db.write().unwrap();
     session.apply(&commit).unwrap();
     commit.commit().unwrap();
     let reader = crate::plugins::records::Session::new(&db, "a").unwrap();
@@ -349,27 +356,7 @@ fn staged_cursor_is_independent_of_an_interleaved_instance_commit() {
 }
 
 #[test]
-fn upgrading_legacy_rows_keeps_committed_cursors() {
-    let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(
-        "CREATE TABLE record_rows(instance TEXT, collection TEXT, id TEXT, doc TEXT,
-          seq INTEGER PRIMARY KEY AUTOINCREMENT, UNIQUE(instance,collection,id));
-         INSERT INTO record_rows VALUES('a','ledger','old','{}',90);",
-    )
-    .unwrap();
-    for _ in 0..2 {
-        crate::plugins::records::schema(&db).unwrap();
-        let cursor: i64 = db
-            .query_row("SELECT COALESCE(page_seq,seq) FROM record_rows", [], |r| {
-                r.get(0)
-            })
-            .unwrap();
-        assert_eq!(cursor, 90);
-    }
-}
-
-#[test]
-fn require_explicit_scope_for_external_packages_but_read_legacy_rows() {
+fn require_explicit_scope_for_all_packages_and_stored_definitions() {
     let lab = Lab::new();
     let mut pkg = install_studio()["package"].take();
     pkg["manifest"]["collections"]["ledger"]
@@ -393,10 +380,11 @@ fn require_explicit_scope_for_external_packages_but_read_legacy_rows() {
     }
     lab.ok(paint("initial"));
     let db = open(lab.dir.path()).unwrap();
-    db.execute(
-        "UPDATE definitions SET package=?,manifest=? WHERE plugin='studio'",
-        params![encode(&pkg).unwrap(), encode(&pkg["manifest"]).unwrap()],
-    )
-    .unwrap();
-    assert_eq!(lab.ok(read("a"))["output"]["balance"], 1);
+    db.fixture()
+        .execute(
+            "UPDATE definitions SET package=?,manifest=? WHERE plugin='studio'",
+            rusqlite::params![encode(&pkg).unwrap(), encode(&pkg["manifest"]).unwrap()],
+        )
+        .unwrap();
+    lab.reject(read("a"));
 }

@@ -360,6 +360,7 @@ fn policy_revocation_between_snapshot_and_commit_discards_staged_changes() {
     lab.ok(award(&who(&lab, &token), 2));
     let mut reader = open(lab.dir.path()).unwrap();
     reader
+        .fixture_mut()
         .busy_handler(Some(|tries| {
             WAITING.store(true, Ordering::Release);
             std::thread::sleep(Duration::from_millis(5));
@@ -367,9 +368,7 @@ fn policy_revocation_between_snapshot_and_commit_discards_staged_changes() {
         }))
         .unwrap();
     let mut writer = open(lab.dir.path()).unwrap();
-    let lock = writer
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .unwrap();
+    let lock = writer.write().unwrap();
     // WAL lets JS read the old grant, then blocks its final IMMEDIATE transaction.
     let pending = std::thread::spawn(move || {
         dispatch(
@@ -385,11 +384,12 @@ fn policy_revocation_between_snapshot_and_commit_discards_staged_changes() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(WAITING.load(Ordering::Acquire));
-    lock.execute(
-        "INSERT INTO identity_overrides VALUES('demo','alex','a',?)",
-        [r#"["browse"]"#],
-    )
-    .unwrap();
+    lock.fixture()
+        .execute(
+            "INSERT INTO identity_overrides VALUES('demo','alex','a',?)",
+            [r#"["browse"]"#],
+        )
+        .unwrap();
     lock.commit().unwrap();
     assert!(matches!(pending.join().unwrap(), Err(Error::Denied)));
     let result = lab.ok(summary());

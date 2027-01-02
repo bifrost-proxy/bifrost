@@ -2,28 +2,9 @@
 //! Manager tool can issue a browser credential or supply the recipient.
 use super::*;
 use hyper::header::HeaderValue;
-use rusqlite::Transaction;
 
 const LIFETIME: i64 = 8 * 3600;
 const PATH: &str = "/_bifrost/api/plugins/app";
-
-pub(in crate::plugins) fn schema(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "
-      CREATE TABLE IF NOT EXISTS app_invites(
-        id TEXT PRIMARY KEY, digest TEXT UNIQUE, instance TEXT, subject TEXT,
-        epoch TEXT, issuer TEXT, generation TEXT, expires INTEGER, UNIQUE(instance,subject));
-      CREATE TABLE IF NOT EXISTS app_sessions(
-        id TEXT PRIMARY KEY, credential TEXT UNIQUE, plugin TEXT, generation TEXT,
-        instance TEXT, subject TEXT, binding TEXT, issuer TEXT, source TEXT, expires INTEGER);
-      CREATE TRIGGER IF NOT EXISTS app_session_cleanup AFTER DELETE ON app_sessions BEGIN
-        DELETE FROM credentials WHERE hash=old.credential;
-        DELETE FROM identity_bindings WHERE provider='app.local' AND binding=old.binding;
-      END;
-    ",
-    )?;
-    Ok(())
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -131,7 +112,7 @@ impl Browser {
     }
 }
 
-fn allowed_host(db: &Connection, actor: &Actor, instance: &str) -> Result<bool> {
+fn allowed_host(db: &Store, actor: &Actor, instance: &str) -> Result<bool> {
     let permissions = actor.allowed(db, instance)?;
     Ok(actor.role == "space"
         && access::instance(db, instance)?.0 == "family"
@@ -139,31 +120,22 @@ fn allowed_host(db: &Connection, actor: &Actor, instance: &str) -> Result<bool> 
             .iter()
             .all(|name| permissions.iter().any(|v| v == name)))
 }
-fn eligible(db: &Connection, instance: &str) -> Result<Vec<(String, String)>> {
-    let mut stmt = db.prepare(
-        "SELECT m.subject,m.epoch,COALESCE(o.permissions,r.permissions)
-        FROM instances i JOIN identity_roles r USING(space,plugin)
-        JOIN identity_members m USING(space,role)
-        LEFT JOIN identity_overrides o USING(space,subject,instance)
-        WHERE i.instance=? AND NOT EXISTS(SELECT 1 FROM identity_bindings b
-            WHERE b.space=m.space AND b.subject=m.subject) ORDER BY m.subject",
-    )?;
-    let mut rows = stmt.query([instance])?;
+fn eligible(db: &Store, instance: &str) -> Result<Vec<(String, String)>> {
     let mut out = vec![];
-    while let Some(row) = rows.next()? {
-        let rights: Vec<String> = serde_json::from_str(&row.get::<_, String>(2)?)?;
+    for (subject, epoch, permissions) in db.accounts()?.eligible_members(instance)? {
+        let rights: Vec<String> = serde_json::from_str(&permissions)?;
         if rights.iter().any(|v| v == "browse")
             && rights
                 .iter()
                 .all(|v| matches!(v.as_str(), "browse" | "redeem"))
         {
-            out.push((row.get(0)?, row.get(1)?));
+            out.push((subject, epoch));
         }
     }
     Ok(out)
 }
 
-fn invite(db: &Connection, actor: &Actor, instance: &str, subject: &str) -> Result<Value> {
+fn invite(db: &Store, actor: &Actor, instance: &str, subject: &str) -> Result<Value> {
     if !allowed_host(db, actor, instance)? {
         return Err(Error::Denied);
     }
@@ -175,19 +147,16 @@ fn invite(db: &Connection, actor: &Actor, instance: &str, subject: &str) -> Resu
     let code = fresh()[..24].to_owned();
     let expires = now() + 600;
     let witness = approval_witness(db, actor, instance)?;
-    db.execute(
-        "INSERT OR REPLACE INTO app_invites VALUES(?,?,?,?,?,?,?,?)",
-        params![
-            fresh(),
-            hash(&code),
-            instance,
-            subject,
-            epoch,
-            encode(&witness)?,
-            actions::generation(db, "family")?,
-            expires
-        ],
-    )?;
+    db.accounts()?.offer_invite(database::OfferInvite {
+        id: &fresh(),
+        digest: &hash(&code),
+        instance,
+        subject,
+        epoch: &epoch,
+        witness: &encode(&witness)?,
+        generation: &actions::generation(db, "family")?,
+        expires,
+    })?;
     audit(db, actor, "app.invite", instance, "ok")?;
     Ok(json!({"code":code,"expires":expires}))
 }
@@ -200,13 +169,14 @@ struct Login {
     issuer: String,
     source: String,
 }
-fn claim(tx: &Transaction<'_>, plugin: &str, code: &str, target: Option<&str>) -> Result<Login> {
+fn claim(tx: &Store, plugin: &str, code: &str, target: Option<&str>) -> Result<Login> {
     if plugin != "family" || code.len() != 24 {
         return Err(Error::Denied);
     }
-    let (instance,subject,epoch,issuer,generation):(String,String,String,String,String)=tx.query_row(
-        "DELETE FROM app_invites WHERE digest=? AND expires>? RETURNING instance,subject,epoch,issuer,generation",
-        (hash(code),now()),|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?.ok_or(Error::Denied)?;
+    let (instance, subject, epoch, issuer, generation): (String, String, String, String, String) =
+        tx.accounts()?
+            .consume_invite(&hash(code), now())?
+            .ok_or(Error::Denied)?;
     if target.is_some_and(|v| v != instance)
         || generation != actions::generation(tx, plugin)?
         || !allowed_host(tx, &serde_json::from_str(&issuer)?, &instance)?
@@ -216,7 +186,8 @@ fn claim(tx: &Transaction<'_>, plugin: &str, code: &str, target: Option<&str>) -
     }
     let binding = fresh();
     let member = fresh();
-    tx.execute("INSERT INTO identity_bindings SELECT ?,space,?,'app.local',? FROM instances WHERE instance=?",(&binding,&subject,&member,&instance))?;
+    tx.accounts()?
+        .bind_app(&binding, &subject, &member, &instance)?;
     let (_, _, mount) = space::grant(
         tx,
         "app.local",
@@ -241,7 +212,7 @@ fn claim(tx: &Transaction<'_>, plugin: &str, code: &str, target: Option<&str>) -
     })
 }
 
-fn member_login(db: &Connection, token: &str, plugin: &str, instance: String) -> Result<Login> {
+fn member_login(db: &Store, token: &str, plugin: &str, instance: String) -> Result<Login> {
     let mut actor = authenticate(db, token)?;
     if !matches!(actor.role.as_str(), "space" | "member")
         || access::instance(db, &instance)?.0 != plugin
@@ -249,10 +220,9 @@ fn member_login(db: &Connection, token: &str, plugin: &str, instance: String) ->
         return Err(Error::Denied);
     }
     actor.allowed(db, &instance)?;
-    let mut stmt = db.prepare("SELECT instance FROM instances WHERE plugin=?")?;
     let mut mounts = vec![];
-    for name in stmt.query_map([plugin], |r| r.get::<_, String>(0))? {
-        if let Ok((_, _, grant)) = actor.grant(db, &name?) {
+    for name in db.accounts()?.plugin_instances(plugin)? {
+        if let Ok((_, _, grant)) = actor.grant(db, &name) {
             mounts.push(grant);
         }
     }
@@ -269,24 +239,13 @@ fn member_login(db: &Connection, token: &str, plugin: &str, instance: String) ->
 
 // Called from authenticate_hash as well as the initial browser check so a
 // revocation during a QuickJS action invalidates the final commit.
-pub(super) fn recheck(db: &Connection, key: &str, actor: &Actor) -> Result<()> {
-    let row: Option<(String, String, String, String, String)> = db
-        .query_row(
-            "SELECT plugin,generation,instance,issuer,source FROM app_sessions WHERE credential=?",
-            [key],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-        )
-        .optional()?;
+pub(super) fn recheck(db: &Store, key: &str, actor: &Actor) -> Result<()> {
+    let row: Option<(String, String, String, String, String)> = db.app_session(key)?;
     if let Some((plugin, generation, instance, issuer, source)) = row {
         if actions::generation(db, &plugin).ok().as_ref() != Some(&generation)
             || actor.allowed(db, &instance).is_err()
             || !issuer.is_empty() && !allowed_host(db, &serde_json::from_str(&issuer)?, &instance)?
-            || !source.is_empty()
-                && !db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM credentials WHERE hash=? AND expires>?)",
-                    (&source, now()),
-                    |r| r.get::<_, bool>(0),
-                )?
+            || !source.is_empty() && !db.credential_live(&source, now())?
         {
             return Err(Error::Denied);
         }
@@ -294,27 +253,26 @@ pub(super) fn recheck(db: &Connection, key: &str, actor: &Actor) -> Result<()> {
     Ok(())
 }
 
-fn devices(db: &Connection, actor: &Actor, instance: &str, current: &str) -> Result<Value> {
+fn devices(db: &Store, actor: &Actor, instance: &str, current: &str) -> Result<Value> {
     let parent = allowed_host(db, actor, instance)?;
     let subject = principal(db, actor, instance)?;
     let mut records = vec![];
-    let mut stmt=db.prepare("SELECT a.id,a.subject,a.expires,c.actor,a.binding FROM app_sessions a JOIN credentials c ON c.hash=a.credential WHERE a.instance=? ORDER BY a.expires DESC")?;
-    let mut rows = stmt.query([instance])?;
-    while let Some(row) = rows.next()? {
-        let other: Actor = serde_json::from_str(&row.get::<_, String>(3)?)?;
-        let invited = !row.get::<_, String>(4)?.is_empty();
+    for (sid, device_subject, expires, other_actor, device_binding) in
+        db.accounts()?.devices(instance)?
+    {
+        let other: Actor = serde_json::from_str(&other_actor)?;
+        let invited = !device_binding.is_empty();
         if parent && invited || principal(db, &other, instance).ok().as_ref() == Some(&subject) {
-            let sid: String = row.get(0)?;
-            records.push(json!({"id":sid,"subject":row.get::<_,String>(1)?,"current":sid==current,"expires":row.get::<_,i64>(2)?}));
+            records.push(
+                json!({"id":sid,"subject":device_subject,"current":sid==current,"expires":expires}),
+            );
         }
     }
     let mut members = vec![];
     if parent {
         members = eligible(db, instance)?.into_iter().map(|x| x.0).collect();
-        let mut stmt = db.prepare("SELECT id,subject,expires FROM app_invites WHERE instance=?")?;
-        let mut rows = stmt.query([instance])?;
-        while let Some(r) = rows.next()? {
-            records.push(json!({"id":r.get::<_,String>(0)?,"subject":r.get::<_,String>(1)?,"expires":r.get::<_,i64>(2)?,"pending":true}));
+        for (id, name, expiry) in db.accounts()?.invitations(instance)? {
+            records.push(json!({"id":id,"subject":name,"expires":expiry,"pending":true}));
         }
     }
     Ok(json!({"devices":records,"members":members,"parent":parent}))
@@ -322,7 +280,7 @@ fn devices(db: &Connection, actor: &Actor, instance: &str, current: &str) -> Res
 
 pub(in crate::plugins) type ResponseData = (Value, bool, Option<HeaderValue>);
 pub(in crate::plugins) fn run(
-    db: &mut Connection,
+    db: &mut Store,
     browser: Browser,
     key: Option<&str>,
     data: &[u8],
@@ -331,7 +289,7 @@ pub(in crate::plugins) fn run(
     if !id(&plugin) {
         return Err(Error::Denied);
     }
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx = db.write()?;
     let old = browser.secret(&plugin).ok();
     if let Command::Login { .. } | Command::Claim { .. } = request {
         cleanup(&tx)?;
@@ -352,29 +310,27 @@ pub(in crate::plugins) fn run(
         } = login;
         let generation = actions::generation(&tx, &plugin)?;
         if let Some(old) = old {
-            tx.execute("DELETE FROM app_sessions WHERE credential=?", [hash(&old)])?;
+            tx.accounts()?.revoke_session(&hash(&old))?;
         }
         let sid = fresh();
         let expires = now() + LIFETIME;
         let cookie = format!("{}{}", fresh(), fresh());
         let digest = hash(&browser.derive(&plugin, &cookie));
-        ensure(
-            tx.query_row("SELECT count(*)<512 FROM app_sessions", [], |r| {
-                r.get::<_, bool>(0)
-            })?,
-            "session limit",
-        )?;
-        tx.execute(
-            "INSERT INTO credentials VALUES(?,?,?)",
-            params![digest, encode(&actor)?, expires],
-        )?;
-        tx.execute(
-            "INSERT INTO app_sessions VALUES(?,?,?,?,?,?,?,?,?,?)",
-            params![
-                sid, digest, plugin, generation, instance, subject, binding, issuer, source,
-                expires
-            ],
-        )?;
+        ensure(tx.accounts()?.session_capacity()?, "session limit")?;
+        tx.accounts()?
+            .issue_credential(&digest, &encode(&actor)?, expires)?;
+        tx.accounts()?.register_session(database::RegisterSession {
+            id: &sid,
+            credential: &digest,
+            plugin: &plugin,
+            generation: &generation,
+            instance: &instance,
+            subject: &subject,
+            binding: &binding,
+            issuer: &issuer,
+            source: &source,
+            expires,
+        })?;
         audit(&tx, &actor, "app.login", &instance, "ok")?;
         tx.commit()?;
         return Ok((
@@ -388,25 +344,17 @@ pub(in crate::plugins) fn run(
     if matches!(request, Command::Resume) {
         authenticate(&tx, &token)?;
         let info = tx
-            .query_row(
-                "SELECT id,expires FROM app_sessions WHERE credential=? AND plugin=?",
-                (&digest, &plugin),
-                |r| Ok(json!({"id":r.get::<_,String>(0)?,"expires":r.get::<_,i64>(1)?})),
-            )
-            .optional()?
+            .accounts()?
+            .resume_session(&digest, &plugin)?
             .ok_or(Error::Denied)?;
         return Ok((info, false, None));
     }
     let sid = browser.session.as_str();
-    if !tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM app_sessions WHERE id=? AND credential=? AND plugin=?)",
-        (sid, &digest, &plugin),
-        |r| r.get::<_, bool>(0),
-    )? {
+    if !tx.accounts()?.session_matches(sid, &digest, &plugin)? {
         return Err(Error::Denied);
     }
     if matches!(request, Command::Logout) {
-        tx.execute("DELETE FROM app_sessions WHERE id=?", [sid])?;
+        tx.accounts()?.close_session(sid)?;
         tx.commit()?;
         return Ok((json!({"ok":true}), false, Some(browser.set(&plugin, ""))));
     }
@@ -444,14 +392,8 @@ pub(in crate::plugins) fn run(
             {
                 return Err(Error::Denied);
             }
-            tx.execute(
-                "DELETE FROM app_sessions WHERE instance=? AND id=?",
-                (&instance, &id),
-            )?;
-            tx.execute(
-                "DELETE FROM app_invites WHERE instance=? AND id=?",
-                (&instance, &id),
-            )?;
+            tx.accounts()?.revoke_device(&instance, &id)?;
+            tx.accounts()?.cancel_invite(&instance, &id)?;
             audit(&tx, &actor, "app.revoke", &instance, "ok")?;
             json!({"ok":true})
         }
@@ -461,8 +403,8 @@ pub(in crate::plugins) fn run(
     Ok((value, false, None))
 }
 
-fn cleanup(db: &Connection) -> Result<()> {
-    db.execute("DELETE FROM app_invites WHERE expires<=?", [now()])?;
-    db.execute("DELETE FROM app_sessions WHERE expires<=? OR NOT EXISTS (SELECT 1 FROM credentials WHERE hash=app_sessions.credential)",[now()])?;
+fn cleanup(db: &Store) -> Result<()> {
+    db.accounts()?.expire_invites(now())?;
+    db.accounts()?.expire_sessions(now())?;
     Ok(())
 }

@@ -28,7 +28,8 @@ use access::{authenticate, Actor};
 use http_body_util::{BodyExt, Limited};
 use hyper::{body::Incoming, Request, Response, StatusCode};
 use manifest::{check, id, Manifest, Mode, Package};
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+mod database;
+use database::{open, Store, UnitOfWork};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -41,8 +42,8 @@ enum Error {
     Denied,
     #[error("revision, installation or idempotency conflict")]
     Conflict,
-    #[error("plugin store unavailable")]
-    Store(#[from] rusqlite::Error),
+    #[error("{0}")]
+    Store(#[from] database::Failure),
     #[error("invalid plugin JSON")]
     Json(#[from] serde_json::Error),
 }
@@ -64,17 +65,6 @@ fn fresh() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
-fn open(dir: &Path) -> Result<Connection> {
-    let db = Connection::open(dir.join("plugins.sqlite3"))?;
-    db.busy_timeout(std::time::Duration::from_secs(2))?;
-    records::schema(&db)?;
-    lifecycle::schema(&db)?;
-    jobs::schema(&db)?;
-    space::schema(&db)?;
-    approval::schema(&db)?;
-    access::app::schema(&db)?;
-    Ok(db)
-}
 /// Local bootstrap only. Never expose the owner token via Admin or a file.
 pub fn initialize(dir: &Path) -> std::result::Result<String, String> {
     access::initialize(dir)
@@ -164,38 +154,28 @@ enum Op {
         call: actions::Call,
     },
 }
-fn package(db: &Connection, plugin: &str) -> Result<Package> {
-    let text: String = db
-        .query_row(
-            "SELECT package FROM definitions WHERE plugin=? AND enabled=1",
-            [plugin],
-            |r| r.get(0),
-        )
-        .optional()?
-        .ok_or(Error::Denied)?;
+fn package(db: &Store, plugin: &str) -> Result<Package> {
+    let text: String = db.package(plugin)?.ok_or(Error::Denied)?;
     let p: Package = serde_json::from_str(&text)?;
     p.manifest.compatible()?;
     Ok(p)
 }
-fn revoke(db: &Connection, plugin: &str) -> Result<()> {
+fn revoke(db: &Store, plugin: &str) -> Result<()> {
     space::revoke(db, plugin)?;
-    db.execute(
-        "DELETE FROM mounts WHERE instance IN (SELECT instance FROM instances WHERE plugin=?)",
-        [plugin],
-    )?;
+    db.catalog()?.revoke_mounts(plugin)?;
     Ok(())
 }
 
 // Resolve only the manifest's read-only binding. Pin the package generation
 // across resolution and execution, including for callers without a Web catalog.
 fn query_view(
-    db: &mut Connection,
+    db: &mut Store,
     token: &str,
     instance: &str,
     view: &str,
     generation: Option<&str>,
 ) -> Result<Value> {
-    let tx = db.transaction()?;
+    let tx = db.read()?;
     let actor = authenticate(&tx, token)?;
     let detail = access::describe(&tx, &actor, instance)?;
     let binding = pairing::resolve(&detail, view)?;
@@ -223,7 +203,7 @@ fn query_view(
     )
 }
 
-fn dispatch(db: &mut Connection, token: &str, op: Op) -> Result<(Value, bool)> {
+fn dispatch(db: &mut Store, token: &str, op: Op) -> Result<(Value, bool)> {
     if let Op::Approval(command) = op {
         return approval::dispatch(db, token, command);
     }
@@ -266,11 +246,7 @@ fn dispatch(db: &mut Connection, token: &str, op: Op) -> Result<(Value, bool)> {
         op,
         Op::Records { .. } | Op::List {} | Op::Describe { .. } | Op::Audit {}
     );
-    let tx = db.transaction_with_behavior(if read {
-        TransactionBehavior::Deferred
-    } else {
-        TransactionBehavior::Immediate
-    })?;
+    let tx = if read { db.read()? } else { db.write()? };
     let actor = authenticate(&tx, token)?;
     match &op {
         Op::List {} => return Ok((access::catalog(&tx, &actor)?, false)),
@@ -298,12 +274,10 @@ fn dispatch(db: &mut Connection, token: &str, op: Op) -> Result<(Value, bool)> {
             if remove {
                 lifecycle::uninstall(&tx, plugin)?;
             }
-            if tx.execute(
-                "UPDATE definitions SET enabled=?, generation=?,
-                package=CASE WHEN ? THEN NULL ELSE package END
-                WHERE plugin=? AND package IS NOT NULL",
-                params![enabled, fresh(), remove, plugin],
-            )? != 1
+            if tx
+                .catalog()?
+                .update_status(enabled, &fresh(), remove, plugin)?
+                != 1
             {
                 return Err(Error::Conflict);
             }
@@ -329,9 +303,11 @@ fn dispatch(db: &mut Connection, token: &str, op: Op) -> Result<(Value, bool)> {
         } => {
             ensure(id(instance) && id(space), "invalid instance or space")?;
             let p = package(&tx, plugin)?;
-            if tx.execute(
-                "INSERT OR IGNORE INTO instances VALUES(?,?,?,?,0)",
-                params![instance, plugin, space, encode(&p.manifest.data.initial)?],
+            if tx.catalog()?.create_instance(
+                instance,
+                plugin,
+                space,
+                &encode(&p.manifest.data.initial)?,
             )? != 1
             {
                 return Err(Error::Conflict);
@@ -355,10 +331,8 @@ fn dispatch(db: &mut Connection, token: &str, op: Op) -> Result<(Value, bool)> {
             )?;
             space::allow_mount(&tx, instance, provider, member)?;
             let mount = fresh();
-            tx.execute(
-                "INSERT OR REPLACE INTO mounts VALUES(?,?,?,?,?)",
-                params![mount, instance, provider, member, encode(permissions)?],
-            )?;
+            tx.catalog()?
+                .mount(&mount, instance, provider, member, &encode(permissions)?)?;
             let key = access::issue(
                 &tx,
                 "member",
@@ -372,39 +346,21 @@ fn dispatch(db: &mut Connection, token: &str, op: Op) -> Result<(Value, bool)> {
             ("mount", instance)
         }
         Op::Unmount { mount } => {
-            ensure(
-                tx.execute("DELETE FROM mounts WHERE mount=?", [mount])? == 1,
-                "unknown mount",
-            )?;
+            ensure(tx.catalog()?.unmount(mount)? == 1, "unknown mount")?;
             ("unmount", mount)
         }
         Op::Records { instance } => {
             let (plugin, _, _) = access::instance(&tx, instance)?;
             return Ok((json!(package(&tx, &plugin)?.manifest.collections), false));
         }
-        Op::Audit {} => {
-            return Ok((
-                json!(rows(
-                    &tx,
-                    "SELECT at,actor,verb,target,outcome FROM audit ORDER BY rowid DESC LIMIT 100",
-                    |r| Ok(json!({
-                        "at":r.get::<_,i64>(0)?,
-                        "actor":r.get::<_,String>(1)?,
-                        "action":r.get::<_,String>(2)?,
-                        "target":r.get::<_,String>(3)?,
-                        "outcome":r.get::<_,String>(4)?
-                    }))
-                )?),
-                false,
-            ))
-        }
+        Op::Audit {} => return Ok((json!(tx.catalog()?.audit_history()?), false)),
         _ => unreachable!(),
     };
     finish(tx, &actor, verb, target, result)
 }
 
 fn finish(
-    tx: rusqlite::Transaction<'_>,
+    tx: UnitOfWork<'_>,
     actor: &Actor,
     verb: &str,
     target: &str,
@@ -412,39 +368,14 @@ fn finish(
 ) -> Result<(Value, bool)> {
     // Reject excess entries in the same transaction, so a successful create
     // can always be discovered and managed without truncated ACLs.
-    ensure(
-        tx.query_row(
-            "SELECT (SELECT count(*) FROM instances)<=512 AND
-        (SELECT count(*) FROM definitions WHERE package IS NOT NULL)<=128 AND
-        (SELECT count(*) FROM mounts)<=512",
-            [],
-            |r| r.get::<_, bool>(0),
-        )?,
-        "plugin catalog full",
-    )?;
-    tx.execute(
-        "DELETE FROM credentials WHERE json_extract(actor,'$.role')='member'
-        AND NOT EXISTS(SELECT 1 FROM mounts WHERE mount=json_extract(actor,'$.mounts[0]'))",
-        [],
-    )?;
+    ensure(tx.catalog()?.catalog_capacity()?, "plugin catalog full")?;
+    tx.catalog()?.purge_members()?;
     audit(&tx, actor, verb, target, "ok")?;
     tx.commit()?;
     Ok((result, true))
 }
-fn rows(
-    db: &Connection,
-    sql: &str,
-    f: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<Value>,
-) -> Result<Vec<Value>> {
-    let mut stmt = db.prepare(sql)?;
-    let list = stmt.query_map([], f)?.collect::<rusqlite::Result<_>>()?;
-    Ok(list)
-}
-fn audit(db: &Connection, actor: &Actor, verb: &str, target: &str, outcome: &str) -> Result<()> {
-    db.execute(
-        "INSERT INTO audit VALUES(?,?,?,?,?)",
-        params![now(), actor.name(), verb, target, outcome],
-    )?;
+fn audit(db: &Store, actor: &Actor, verb: &str, target: &str, outcome: &str) -> Result<()> {
+    db.audit(now(), &actor.name(), verb, target, outcome)?;
     Ok(())
 }
 

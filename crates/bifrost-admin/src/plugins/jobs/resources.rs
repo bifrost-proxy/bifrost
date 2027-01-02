@@ -61,19 +61,14 @@ fn public_address(ip: IpAddr) -> bool {
 }
 
 pub(super) fn target(
-    db: &Connection,
+    db: &Store,
     actor: &Actor,
     source: &str,
     cap: &Capability,
     input: Option<&Value>,
 ) -> Result<(String, String, bool, String)> {
     let (instance, name) = cap.resource.split_once('/').ok_or(Error::Denied)?;
-    let same_space: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM instances a JOIN instances b USING(space)
-        WHERE a.instance=? AND b.instance=?)",
-        params![source, instance],
-        |r| r.get(0),
-    )?;
+    let same_space: bool = db.jobs()?.same_space(source, instance)?;
     if !same_space || source == instance {
         return Err(Error::Denied);
     }
@@ -129,7 +124,7 @@ pub(super) fn preview(t: &Ticket) -> Result<Vec<u64>> {
         .map_err(|_| Error::Invalid("invalid schedule"))
 }
 
-pub(super) fn local(db: &Connection, job: &Job) -> Result<Value> {
+pub(super) fn local(db: &Store, job: &Job) -> Result<Value> {
     let t = &job.ticket;
     let r = &t.cap.resource;
     let i = &job.instance;
@@ -149,43 +144,25 @@ pub(super) fn local(db: &Connection, job: &Job) -> Result<Value> {
             }
         }
         Kind::Notify => {
-            db.execute(
-                "INSERT INTO async_inbox VALUES(?,?,?,?)",
-                params![
-                    job.id,
-                    i,
-                    redact_outbound_credentials(
-                        t.input["message"].as_str().ok_or(Error::Denied)?,
-                        &[]
-                    )
+            db.jobs()?.notify(
+                &job.id,
+                i,
+                redact_outbound_credentials(t.input["message"].as_str().ok_or(Error::Denied)?, &[])
                     .as_ref(),
-                    now()
-                ],
+                now(),
             )?;
             Ok(json!({"delivered":true}))
         }
         Kind::Storage => {
             match t.input["op"].as_str() {
                 Some("write") => {
-                    db.execute(
-                        "INSERT OR REPLACE INTO async_files VALUES(?,?,?)",
-                        params![i, r, t.input["content"].as_str()],
-                    )?;
+                    db.jobs()?.save_file(i, r, t.input["content"].as_str())?;
                 }
                 Some("delete") => {
-                    db.execute(
-                        "DELETE FROM async_files WHERE instance=? AND path=?",
-                        params![i, r],
-                    )?;
+                    db.jobs()?.delete_file(i, r)?;
                 }
                 Some("read") => {
-                    let content: Option<String> = db
-                        .query_row(
-                            "SELECT content FROM async_files WHERE instance=? AND path=?",
-                            params![i, r],
-                            |r| r.get(0),
-                        )
-                        .optional()?;
+                    let content: Option<String> = db.jobs()?.file_content(i, r)?;
                     return Ok(json!({"content":content}));
                 }
                 _ => return Err(Error::Denied),
@@ -196,7 +173,7 @@ pub(super) fn local(db: &Connection, job: &Job) -> Result<Value> {
     }
 }
 
-pub(super) async fn network(job: &Job, db: &Connection) -> Result<Value> {
+pub(super) async fn network(job: &Job, db: &Store) -> Result<Value> {
     let t = &job.ticket;
     let url = endpoint(&t.cap.resource)?;
     let mut client = reqwest::Client::builder()

@@ -36,12 +36,14 @@ fn delayed_manager_task_after_drop() {
     assert!(matches!(call(dir, &token, req), Err(Error::Denied)));
     let db = open(dir).unwrap();
     assert!(!db
+        .fixture()
         .prepare("SELECT hash FROM credentials WHERE hash=?")
         .unwrap()
         .exists([access::hash(&token)])
         .unwrap());
 
     let saved: String = db
+        .fixture()
         .query_row(
             "SELECT ticket || scope FROM async_jobs JOIN async_delegations ON job=id",
             [],
@@ -54,11 +56,12 @@ fn delayed_manager_task_after_drop() {
     let preview = lab.ok(show(id));
     lab.ok(approve(id, &preview["confirm"]));
     assert!(!jobs::tick_at(&mut open(dir).unwrap(), now() + 1000).unwrap());
-    db.execute(
-        "UPDATE async_jobs SET status='running',attempts=1,ready=due+30,lease='lost'",
-        [],
-    )
-    .unwrap();
+    db.fixture()
+        .execute(
+            "UPDATE async_jobs SET status='running',attempts=1,ready=due+30,lease='lost'",
+            [],
+        )
+        .unwrap();
     drop(db);
     assert!(std::process::Command::new(std::env::current_exe().unwrap())
         .args([
@@ -187,11 +190,12 @@ fn revoked_expired_cancelled_or_modified_jobs_do_not_commit() {
     assert!(jobs::tick_at(db, now() + 3601).unwrap());
     assert_eq!(lab.ok(show(&id))["status"], "failed");
     let id = propose(&lab, "digest", json!({"text":"abc"}));
-    db.execute(
-        "UPDATE async_jobs SET ticket=json_set(ticket,'$.input.text','substituted') WHERE id=?",
-        [id.as_str().unwrap()],
-    )
-    .unwrap();
+    db.fixture()
+        .execute(
+            "UPDATE async_jobs SET ticket=json_set(ticket,'$.input.text','substituted') WHERE id=?",
+            [id.as_str().unwrap()],
+        )
+        .unwrap();
     lab.drain_one();
     assert_eq!(lab.ok(show(&id))["status"], "failed");
     let id = propose(&lab, "digest", json!({"text":"abc"}));
@@ -296,6 +300,7 @@ fn interrupted_external_effect_is_not_sent_again() {
     lab.ok(approve(&id, &lab.ok(show(&id))["confirm"]));
     open(lab.dir.path())
         .unwrap()
+        .fixture()
         .execute(
             "UPDATE async_jobs SET status='running',attempts=1,ready=0,lease='lost'",
             [],

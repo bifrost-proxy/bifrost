@@ -42,21 +42,8 @@ pub(super) fn validate(m: &Manifest) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn schema(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS approval_requests(
-        id TEXT PRIMARY KEY, instance TEXT, principal TEXT, opkey TEXT, doc TEXT,
-        UNIQUE(instance,principal,opkey));
-        CREATE TABLE IF NOT EXISTS approval_owner(singleton INTEGER PRIMARY KEY, epoch TEXT);",
-    )?;
-    Ok(())
-}
-
-pub(super) fn rotate_owner(db: &Connection) -> Result<()> {
-    db.execute(
-        "INSERT OR REPLACE INTO approval_owner VALUES(1,?)",
-        [fresh()],
-    )?;
+pub(super) fn rotate_owner(db: &Store) -> Result<()> {
+    db.approvals()?.rotate_approver(&fresh())?;
     Ok(())
 }
 
@@ -114,16 +101,9 @@ struct Witness {
     auth: String,
 }
 
-fn authorization(db: &Connection, actor: &Actor, instance: &str) -> Result<String> {
+fn authorization(db: &Store, actor: &Actor, instance: &str) -> Result<String> {
     let mut permissions = if actor.role == "owner" {
-        vec![db
-            .query_row(
-                "SELECT epoch FROM approval_owner WHERE singleton=1",
-                [],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()?
-            .unwrap_or_default()]
+        vec![db.approvals()?.approver_epoch()?.unwrap_or_default()]
     } else {
         actor.allowed(db, instance)?
     };
@@ -134,13 +114,13 @@ fn authorization(db: &Connection, actor: &Actor, instance: &str) -> Result<Strin
     ]))?))
 }
 impl Witness {
-    fn new(db: &Connection, actor: &Actor, instance: &str) -> Result<Self> {
+    fn new(db: &Store, actor: &Actor, instance: &str) -> Result<Self> {
         Ok(Self {
             actor: access::approval_witness(db, actor, instance)?,
             auth: authorization(db, actor, instance)?,
         })
     }
-    fn valid(&self, db: &Connection, instance: &str) -> bool {
+    fn valid(&self, db: &Store, instance: &str) -> bool {
         authorization(db, &self.actor, instance).is_ok_and(|h| h == self.auth)
     }
 }
@@ -170,21 +150,21 @@ fn rule<'a>(m: &'a Manifest, action: &str) -> Result<&'a Rule> {
         .find(|r| r.action == action)
         .ok_or(Error::Denied)
 }
-fn review(db: &Connection, actor: &Actor, instance: &str, r: &Rule) -> bool {
+fn review(db: &Store, actor: &Actor, instance: &str, r: &Rule) -> bool {
     actor.role == "owner"
         || (!actor.read_only()
             && actor
                 .allowed(db, instance)
                 .is_ok_and(|p| p.contains(&r.permission)))
 }
-fn permitted(db: &Connection, actor: &Actor, instance: &str, m: &Manifest, name: &str) -> bool {
+fn permitted(db: &Store, actor: &Actor, instance: &str, m: &Manifest, name: &str) -> bool {
     m.action(name)
         .and_then(|a| actor.permits(db, instance, a))
         .is_ok()
 }
 
 pub(super) fn describe(
-    db: &Connection,
+    db: &Store,
     actor: &Actor,
     instance: &str,
     m: &Manifest,
@@ -206,22 +186,15 @@ pub(super) fn describe(
 }
 
 impl Ticket {
-    fn load(db: &Connection, sel: &Selection) -> Result<Self> {
+    fn load(db: &Store, sel: &Selection) -> Result<Self> {
         let doc: String = db
-            .query_row(
-                "SELECT doc FROM approval_requests WHERE instance=? AND id=?",
-                params![sel.instance, sel.id],
-                |r| r.get(0),
-            )
-            .optional()?
+            .approvals()?
+            .approval(&sel.instance, &sel.id)?
             .ok_or(Error::Denied)?;
         Ok(serde_json::from_str(&doc)?)
     }
-    fn save(&self, db: &Connection, actor: &Actor) -> Result<()> {
-        db.execute(
-            "UPDATE approval_requests SET doc=? WHERE id=?",
-            params![encode(self)?, self.id],
-        )?;
+    fn save(&self, db: &Store, actor: &Actor) -> Result<()> {
+        db.approvals()?.save_approval(&encode(self)?, &self.id)?;
         audit(
             db,
             actor,
@@ -230,7 +203,7 @@ impl Ticket {
             json!(self.status).as_str().unwrap_or("invalid"),
         )
     }
-    fn current(&self, db: &Connection, epoch: &str, revision: i64) -> Status {
+    fn current(&self, db: &Store, epoch: &str, revision: i64) -> Status {
         if !matches!(self.status, Pending | Approved) {
             return self.status;
         }
@@ -249,11 +222,11 @@ impl Ticket {
         }
         self.status
     }
-    fn mine(&self, db: &Connection, actor: &Actor) -> Result<bool> {
+    fn mine(&self, db: &Store, actor: &Actor) -> Result<bool> {
         Ok(access::context(db, actor, &self.instance)?["member"] == self.member)
     }
     // Never expose actor records, sessions or script output to a reviewer.
-    fn view(&self, db: &Connection, actor: &Actor, m: &Manifest, epoch: &str) -> Result<Value> {
+    fn view(&self, db: &Store, actor: &Actor, m: &Manifest, epoch: &str) -> Result<Value> {
         let r = rule(m, &self.action)?;
         let mine = self.mine(db, actor)?;
         let own = mine && permitted(db, actor, &self.instance, m, &self.action);
@@ -280,7 +253,7 @@ impl Ticket {
     }
 }
 
-pub(super) fn dispatch(db: &mut Connection, token: &str, cmd: Command) -> Result<(Value, bool)> {
+pub(super) fn dispatch(db: &mut Store, token: &str, cmd: Command) -> Result<(Value, bool)> {
     let actor = authenticate(db, token)?;
     let result = if actor.read_only() {
         Err(Error::Denied)
@@ -293,7 +266,7 @@ pub(super) fn dispatch(db: &mut Connection, token: &str, cmd: Command) -> Result
     result
 }
 
-fn handle(db: &mut Connection, token: &str, cmd: Command) -> Result<(Value, bool)> {
+fn handle(db: &mut Store, token: &str, cmd: Command) -> Result<(Value, bool)> {
     use Command::*;
     let request = matches!(cmd, Request(_));
     let undo = matches!(cmd, Undo(_));
@@ -358,9 +331,9 @@ fn handle(db: &mut Connection, token: &str, cmd: Command) -> Result<(Value, bool
     }
 }
 
-fn management(db: &mut Connection, token: &str, cmd: Command) -> Result<(Value, bool)> {
+fn management(db: &mut Store, token: &str, cmd: Command) -> Result<(Value, bool)> {
     use Command::*;
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx = db.write()?;
     let actor = authenticate(&tx, token)?;
     let instance = match &cmd {
         List { instance, .. } => instance,
@@ -374,28 +347,36 @@ fn management(db: &mut Connection, token: &str, cmd: Command) -> Result<(Value, 
     let mut changed = false;
     let result = match &cmd {
         List { before, .. } => {
-            let mut stmt=tx.prepare("SELECT doc FROM approval_requests WHERE instance=?1
-                AND (?2 IS NULL OR rowid < (SELECT rowid FROM approval_requests WHERE instance=?1 AND id=?2))
-                ORDER BY rowid DESC")?;
-            let mut rows = stmt.query(params![instance, before])?;
             let mut items = vec![];
-            while let Some(row) = rows.next()? {
-                let mut t: Ticket = serde_json::from_str(&row.get::<_, String>(0)?)?;
-                let old = t.status;
-                t.status = t.current(&tx, &epoch, revision);
-                match t.view(&tx, &actor, &m, &epoch) {
-                    Ok(item) => {
-                        if t.status != old {
-                            t.save(&tx, &actor)?;
-                            changed = true;
+            let mut cursor = before.clone();
+            loop {
+                let batch = tx.approvals()?.approval_page(instance, cursor.as_deref())?;
+                if batch.is_empty() {
+                    break;
+                }
+                for (id, doc) in batch {
+                    let mut t: Ticket = serde_json::from_str(&doc)?;
+                    ensure(t.id == id, "invalid approval record")?;
+                    cursor = Some(id);
+                    let old = t.status;
+                    t.status = t.current(&tx, &epoch, revision);
+                    match t.view(&tx, &actor, &m, &epoch) {
+                        Ok(item) => {
+                            if t.status != old {
+                                t.save(&tx, &actor)?;
+                                changed = true;
+                            }
+                            items.push(item);
+                            if items.len() == 50 {
+                                break;
+                            }
                         }
-                        items.push(item);
-                        if items.len() == 50 {
-                            break;
-                        }
+                        Err(Error::Denied) => continue,
+                        Err(e) => return Err(e),
                     }
-                    Err(Error::Denied) => continue,
-                    Err(e) => return Err(e),
+                }
+                if items.len() == 50 {
+                    break;
                 }
             }
             json!(items)

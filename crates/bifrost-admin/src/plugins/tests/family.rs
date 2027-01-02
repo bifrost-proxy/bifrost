@@ -113,7 +113,7 @@ fn family_reminder_outlives_manager_but_not_revocation() {
     assert_eq!(lab.ok(show(stop))["status"], "cancelled");
     // Simulate the scheduled wake-up after an interrupted delivery.
     let db = open(dir).unwrap();
-    assert_eq!(db.execute("UPDATE async_jobs SET status='running',ready=due+30,lease='lost',attempts=1 WHERE status='queued'",[]).unwrap(),1);
+    assert_eq!(db.fixture().execute("UPDATE async_jobs SET status='running',ready=due+30,lease='lost',attempts=1 WHERE status='queued'",[]).unwrap(),1);
     drop(db);
     std::fs::write(dir.join(MARKER), []).unwrap();
     let status = std::process::Command::new(std::env::current_exe().unwrap())
@@ -229,7 +229,8 @@ fn plugin_reply_binding_and_stale_results_fail_closed() {
         let token = lease_token(&lease);
         let disable = || {
             let db = open(dir.path()).unwrap();
-            db.execute("UPDATE definitions SET enabled=0 WHERE plugin='family'", [])
+            db.fixture()
+                .execute("UPDATE definitions SET enabled=0 WHERE plugin='family'", [])
                 .unwrap();
         };
         if mode == "revoked" {
@@ -254,6 +255,7 @@ fn plugin_reply_binding_and_stale_results_fail_closed() {
         if mode == "expired" {
             open(dir.path())
                 .unwrap()
+                .fixture()
                 .execute(
                     "UPDATE credentials SET expires=0 WHERE hash=?",
                     [access::hash(&token)],
@@ -386,7 +388,9 @@ fn browser_app_invite_requires_live_distinct_scoped_members() {
     let issue = |p: &mut AppClient| json!({"command":"claim","code":p.app(&lab,None,invite.clone()).unwrap()["code"]});
     let expired = issue(&mut p);
     let db = open(lab.dir.path()).unwrap();
-    db.execute("UPDATE app_invites SET expires=0", []).unwrap();
+    db.fixture()
+        .execute("UPDATE app_invites SET expires=0", [])
+        .unwrap();
     let mut child = AppClient::default();
     assert!(child.app(&lab, None, expired).is_err());
     let first = issue(&mut p);
@@ -566,7 +570,8 @@ fn plugin_reply_turn_selection_and_authority() {
     crossed.run(parse(&new).unwrap());
     assert_eq!(web("list"), json!([]));
     let db = open(dir).unwrap();
-    db.execute("UPDATE channel_choices SET expires=0", [])
+    db.fixture()
+        .execute("UPDATE channel_choices SET expires=0", [])
         .unwrap();
     reply(&new);
     assert_eq!(web("list"), json!([]));
@@ -588,10 +593,12 @@ fn plugin_reply_turn_selection_and_authority() {
     assert_eq!(web("balance"), 30);
     let (offer, new) = request();
     assert!(offer.delivered("ok5"));
-    db.execute("UPDATE definitions SET enabled=0 WHERE plugin='family'", [])
+    db.fixture()
+        .execute("UPDATE definitions SET enabled=0 WHERE plugin='family'", [])
         .unwrap();
     reply(&new);
-    db.execute("UPDATE definitions SET enabled=1 WHERE plugin='family'", [])
+    db.fixture()
+        .execute("UPDATE definitions SET enabled=1 WHERE plugin='family'", [])
         .unwrap();
     assert_eq!(web("list").as_array().unwrap().len(), 1);
 
@@ -607,8 +614,9 @@ fn plugin_reply_turn_selection_and_authority() {
     web("revoke");
     assert!(matches!(reply(&new),Outcome::Message(s) if s.contains("未能确认")));
     assert_eq!(
-        db.query_row("SELECT COUNT(*) FROM approval_requests", [], |r| r
-            .get::<_, i64>(0))
+        db.fixture()
+            .query_row("SELECT COUNT(*) FROM approval_requests", [], |r| r
+                .get::<_, i64>(0))
             .unwrap(),
         1
     );

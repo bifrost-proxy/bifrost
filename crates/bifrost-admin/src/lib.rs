@@ -17,6 +17,7 @@ pub mod client_trust_tracker;
 pub mod connection_monitor;
 pub mod connection_registry;
 pub mod cors;
+mod database;
 pub mod devtools;
 mod frame_store;
 mod handlers;

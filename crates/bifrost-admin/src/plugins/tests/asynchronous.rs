@@ -114,18 +114,21 @@ fn retries_recover_expired_claim_and_stop_at_limit() {
     bad["input"]["color"] = json!("invalid");
     let failed = lab.ok(bad);
     let db = open(lab.dir.path()).unwrap();
-    db.execute(
-        "UPDATE async_jobs SET status='running',attempts=1,ready=0,lease='expired'",
-        [],
-    )
-    .unwrap();
+    db.fixture()
+        .execute(
+            "UPDATE async_jobs SET status='running',attempts=1,ready=0,lease='expired'",
+            [],
+        )
+        .unwrap();
     for (status, count) in [("queued", 2), ("failed", 3)] {
         lab.drain_one();
         let detail = lab.ok(show(&failed["jobs"][0]));
         assert_eq!(detail["status"], status);
         assert_eq!(detail["attempts"], count);
         assert!(detail["error"].as_str().is_some());
-        db.execute("UPDATE async_jobs SET ready=0", []).unwrap();
+        db.fixture()
+            .execute("UPDATE async_jobs SET ready=0", [])
+            .unwrap();
     }
     assert!(!jobs::tick(&mut open(lab.dir.path()).unwrap()).unwrap());
     assert_eq!(lab.ok(read("a"))["revision"], 1);
@@ -278,6 +281,7 @@ fn cross_instance_requires_same_space_authorized_actor_and_pinned_target() {
     lab.reject(job("preview", "snapshot"));
     open(lab.dir.path())
         .unwrap()
+        .fixture()
         .execute(
             "UPDATE instances SET space='demo' WHERE instance='second'",
             [],

@@ -41,7 +41,7 @@ pub(in crate::plugins) enum Events {
 }
 
 pub(in crate::plugins) fn events(
-    db: &Connection,
+    db: &Store,
     actor: &Actor,
     i: &str,
     cmd: &Events,
@@ -55,12 +55,7 @@ pub(in crate::plugins) fn events(
     };
     let (verb, topic) = match cmd {
         Events::List {} => {
-            let mut stmt=db.prepare("SELECT topic,action FROM async_subscriptions WHERE instance=? AND epoch=? ORDER BY topic")?;
-            let subscriptions = stmt
-                .query_map(params![i, epoch], |r| {
-                    Ok(json!({"topic":r.get::<_,String>(0)?,"action":r.get::<_,String>(1)?}))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let subscriptions = db.jobs()?.subscriptions(i, &epoch)?;
             let topics = m
                 .capabilities
                 .iter()
@@ -88,18 +83,12 @@ pub(in crate::plugins) fn events(
                         })),
                 "invalid subscription",
             )?;
-            db.execute(
-                "INSERT OR REPLACE INTO async_subscriptions VALUES(?,?,?,?,?)",
-                params![i, topic, action, epoch, fresh()],
-            )?;
+            db.jobs()?.subscribe(i, topic, action, &epoch, &fresh())?;
             ("subscribe", topic)
         }
         Events::Unsubscribe { topic } => {
             ensure(
-                db.execute(
-                    "DELETE FROM async_subscriptions WHERE instance=? AND topic=?",
-                    params![i, topic],
-                )? == 1,
+                db.jobs()?.unsubscribe(i, topic)? == 1,
                 "unknown subscription",
             )?;
             ("unsubscribe", topic)
@@ -111,28 +100,21 @@ pub(in crate::plugins) fn events(
 
 // One review per subject, bound to the exact source/target installation.
 // Never send a challenge to the JS runtime, a member or a managed lease.
-fn preview(db: &Connection, i: &str, subject: &str) -> Result<String> {
+fn preview(db: &Store, i: &str, subject: &str) -> Result<String> {
     let nonce = fresh();
-    db.execute("DELETE FROM async_previews WHERE expires<=?", [now()])?;
-    db.execute(
-        "INSERT OR REPLACE INTO async_previews VALUES(?,?,?,?)",
-        params![nonce, i, subject, now() + 300],
-    )?;
+    db.jobs()?.expire_previews(now())?;
+    db.jobs()?.save_preview(&nonce, i, subject, now() + 300)?;
     Ok(nonce)
 }
 
-fn confirm(db: &Connection, i: &str, subject: &str, nonce: &str) -> Result<OwnerApprovalDecision> {
-    if db.execute(
-        "DELETE FROM async_previews WHERE instance=? AND subject=? AND nonce=? AND expires>?",
-        params![i, subject, nonce, now()],
-    )? != 1
-    {
+fn confirm(db: &Store, i: &str, subject: &str, nonce: &str) -> Result<OwnerApprovalDecision> {
+    if db.jobs()?.consume_preview(i, subject, nonce, now())? != 1 {
         return Err(Error::Denied);
     }
     Ok(OwnerApprovalDecision::AllowOnce)
 }
 
-fn list(db: &Connection, actor: &Actor, i: &str) -> Result<Value> {
+fn list(db: &Store, actor: &Actor, i: &str) -> Result<Value> {
     let (m, epoch) = definition(db, i)?;
     let mut capabilities = vec![];
     for cap in m.capabilities {
@@ -158,35 +140,13 @@ fn list(db: &Connection, actor: &Actor, i: &str) -> Result<Value> {
         capabilities
             .push(json!({"capability":cap,"granted":granted,"review_each":cap.review_each(),"delegate_seconds":seconds.filter(|_|granted)}));
     }
-    let mut stmt=db.prepare("SELECT j.id,j.capability,j.status,j.created,j.due,j.attempts,j.error,d.root,d.member,d.expires,d.revoked
-        FROM async_jobs j LEFT JOIN async_delegations d ON d.job=j.id WHERE j.instance=?
-        ORDER BY CASE WHEN status IN ('pending','queued','running') THEN 0 ELSE 1 END,j.created DESC,j.rowid DESC LIMIT 200")?;
-    let jobs = stmt
-        .query_map([i], |r| {
-            Ok(
-                json!({"id":r.get::<_,String>(0)?,"capability":r.get::<_,String>(1)?,
-        "status":r.get::<_,String>(2)?,"created":r.get::<_,i64>(3)?,"due":r.get::<_,i64>(4)?,
-        "attempts":r.get::<_,i64>(5)?,"delegation":delegation::metadata(r,7)?,"error":r.get::<_,Option<String>>(6)?}),
-            )
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut stmt = db.prepare(
-        "SELECT id,message,created FROM async_inbox WHERE instance=? ORDER BY rowid DESC LIMIT 30",
-    )?;
-    let inbox = stmt
-        .query_map([i], |r| {
-            Ok(json!({
-                "id": r.get::<_,String>(0)?,
-                "message": r.get::<_,String>(1)?,
-                "created": r.get::<_,i64>(2)?
-            }))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let jobs = db.jobs()?.recent_jobs(i)?;
+    let inbox = db.jobs()?.inbox(i)?;
     Ok(json!({"capabilities":capabilities,"jobs":jobs,"inbox":inbox}))
 }
 
 pub(in crate::plugins) fn manage(
-    db: &Connection,
+    db: &Store,
     actor: &Actor,
     i: &str,
     cmd: &Command,
@@ -235,10 +195,8 @@ pub(in crate::plugins) fn manage(
                     capability,
                     delegate_seconds.map(|s| (grant_id.as_str(), s)),
                 )?;
-                db.execute(
-                    "INSERT OR REPLACE INTO async_grants VALUES(?,?,?,?,?)",
-                    params![i, capability, epoch, grant_id, target_epoch],
-                )?;
+                db.jobs()?
+                    .grant_capability(i, capability, &epoch, &grant_id, &target_epoch)?;
                 if let Some(seconds) = delegate_seconds {
                     audit(
                         db,
@@ -252,7 +210,7 @@ pub(in crate::plugins) fn manage(
             } else {
                 // A new preview replaces any earlier lifetime for this capability.
                 let prefix = format!("cap/{capability}/");
-                db.execute("DELETE FROM async_previews WHERE instance=?1 AND substr(subject,1,length(?2))=?2",params![i,prefix])?;
+                db.jobs()?.drop_previews(i, &prefix)?;
                 value = json!({"instance":i,"capability":cap,"delegate_seconds":delegate_seconds,"generation":epoch,"risk":cap.risk().as_str(),"review_each":cap.review_each(),
                     "confirm":preview(db,i,&subject)?});
                 ("job.preview", capability, false)
@@ -260,17 +218,10 @@ pub(in crate::plugins) fn manage(
         }
         Command::Revoke { capability } => {
             delegation::configure(db, i, capability, None)?;
-            db.execute("UPDATE async_delegations SET revoked=1 WHERE job IN (SELECT id FROM async_jobs WHERE instance=? AND capability=? AND status IN ('pending','queued','running'))",params![i,capability])?;
-            db.execute(
-                "DELETE FROM async_grants WHERE instance=? AND capability=?",
-                params![i, capability],
-            )?;
-            db.execute("DELETE FROM async_previews WHERE instance=?", [i])?;
-            db.execute(
-                "UPDATE async_jobs SET status='cancelled',error='grant revoked',lease=NULL
-                WHERE instance=? AND capability=? AND status IN ('pending','queued','running')",
-                params![i, capability],
-            )?;
+            db.jobs()?.revoke_delegations(i, capability)?;
+            db.jobs()?.revoke_capability(i, capability)?;
+            db.jobs()?.clear_previews(i)?;
+            db.jobs()?.cancel_grant_jobs(i, capability)?;
             ("job.revoke", capability, true)
         }
         Command::Undelegate { job } => {
@@ -278,23 +229,12 @@ pub(in crate::plugins) fn manage(
             ("job.undelegate", job, true)
         }
         Command::Cancel { job } => {
-            ensure(db.execute("UPDATE async_jobs SET status='cancelled',lease=NULL WHERE instance=? AND id=? AND status IN ('pending','queued','running')",
-                params![i,job])?==1,"job is not active")?;
+            ensure(db.jobs()?.cancel_job(i, job)? == 1, "job is not active")?;
             ("job.cancel", job, true)
         }
         Command::Show { job } | Command::Approve { job, .. } => {
-            let (ticket,status,attempts,result,error,due)=db.query_row(
-                "SELECT ticket,status,attempts,result,error,due FROM async_jobs WHERE instance=? AND id=?",
-                params![i,job],
-                |r|Ok((
-                    r.get::<_,String>(0)?,
-                    r.get::<_,String>(1)?,
-                    r.get::<_,i64>(2)?,
-                    r.get::<_,Option<String>>(3)?,
-                    r.get::<_,Option<String>>(4)?,
-                    r.get::<_,i64>(5)?,
-                )),
-            ).optional()?.ok_or(Error::Denied)?;
+            let (ticket, status, attempts, result, error, due) =
+                db.jobs()?.job_details(i, job)?.ok_or(Error::Denied)?;
             let j = Job {
                 id: job.clone(),
                 instance: i.into(),
@@ -311,7 +251,7 @@ pub(in crate::plugins) fn manage(
                 if decision != OwnerApprovalDecision::AllowOnce {
                     return Err(Error::Denied);
                 }
-                db.execute("UPDATE async_jobs SET status='queued' WHERE id=?", [job])?;
+                db.jobs()?.queue_job(job)?;
                 ("job.approve", job, true)
             } else {
                 let output = result

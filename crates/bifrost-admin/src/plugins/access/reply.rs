@@ -11,12 +11,8 @@ struct Selection {
     digest: String,
 }
 
-pub(in crate::plugins) fn select(
-    db: &mut Connection,
-    token: &str,
-    report: &Value,
-) -> Result<Value> {
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+pub(in crate::plugins) fn select(db: &mut Store, token: &str, report: &Value) -> Result<Value> {
+    let tx = db.write()?;
     let actor = authenticate(&tx, token)?;
     ensure(
         matches!(actor.role.as_str(), "manager" | "assistant"),
@@ -31,10 +27,8 @@ pub(in crate::plugins) fn select(
         digest: hash(&encode(report)?),
     };
     // One slot per lease. A newer explicit selection invalidates the older one.
-    tx.execute(
-        "UPDATE credentials SET actor=json_set(actor,'$.selection',json(?)) WHERE hash=?",
-        params![encode(&selection)?, hash(token)],
-    )?;
+    tx.accounts()?
+        .select_reply(&encode(&selection)?, &hash(token))?;
     tx.commit()?;
     Ok(json!({"reply_ref":selection.reference}))
 }
@@ -60,13 +54,7 @@ impl Lease {
         {
             return None;
         }
-        let data: String = db
-            .query_row(
-                "SELECT json_extract(actor,'$.selection') FROM credentials WHERE hash=?",
-                [hash(token)],
-                |r| r.get(0),
-            )
-            .ok()?;
+        let data: String = db.accounts().ok()?.reply_selection(&hash(token)).ok()?;
         let s: Selection = serde_json::from_str(&data).ok()?;
         if reference != s.reference {
             return None;
@@ -78,15 +66,9 @@ impl Lease {
         let output = render(report["output"]["tree"].take())?;
         // No database lock during layout. Close the race with revocation,
         // reinstall, permission or data changes while rendering.
-        let tx = db.transaction().ok()?;
+        let tx = db.read().ok()?;
         let actor = authenticate(&tx, token).ok()?;
-        let current: String = tx
-            .query_row(
-                "SELECT json_extract(actor,'$.selection.reference') FROM credentials WHERE hash=?",
-                [hash(token)],
-                |r| r.get(0),
-            )
-            .ok()?;
+        let current: String = tx.accounts().ok()?.reply_reference(&hash(token)).ok()?;
         let (plugin, _, revision) = instance(&tx, &s.instance).ok()?;
         if current != reference
             || authorization(&tx, &actor, &s.instance).ok()? != s.authorization

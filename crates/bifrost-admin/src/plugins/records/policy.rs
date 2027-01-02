@@ -117,7 +117,7 @@ pub(super) struct Access {
 
 impl Access {
     pub(super) fn bind(
-        db: &Connection,
+        db: &Store,
         instance: &str,
         actor: &Actor,
         defs: &Collections,
@@ -187,11 +187,10 @@ impl Access {
 
     // Apply the narrowest scope required by every filter AND the aggregate
     // operand before ordering, limiting or counting either side of the UNION.
-    pub(super) fn predicate<'a>(
-        &self,
+    pub(super) fn owner_filter<'a>(
+        &'a self,
         fields: impl Iterator<Item = &'a String>,
-        args: &mut Vec<Sql>,
-    ) -> Result<String> {
+    ) -> Result<Option<(&'a str, &'a str)>> {
         let mut own_only = self.all.read.is_empty();
         if self.own.read.is_empty() {
             return Err(Error::Denied);
@@ -202,15 +201,8 @@ impl Access {
             }
             own_only |= !self.all.read.contains(field);
         }
-        if !own_only {
-            return Ok(String::new());
-        }
-        let i = args.len() + 1;
-        args.push(format!("$.\"{}\"", self.owner).into());
-        args.push(self.member.clone().into());
-        Ok(format!(" AND json_extract(doc,?{i})=?{}", i + 1))
+        Ok(own_only.then_some((&self.owner, &self.member)))
     }
-
     pub(super) fn mutate(&self, old: Option<&str>, data: Option<Value>) -> Result<Option<Value>> {
         let Some(mut data) = data else {
             let row = serde_json::from_str(old.ok_or(Error::Denied)?)?;

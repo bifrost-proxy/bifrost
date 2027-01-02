@@ -1,10 +1,10 @@
 //! Instance-bound collections. Scripts never receive a SQL string or connection.
-//! The action snapshot is read-only; staged rows live only in SQLite TEMP.
+//! The action snapshot is read-only; staged rows live only in a private workspace.
 mod policy;
 use super::*;
+use database::{Filter, Window};
 use manifest::{Kind, Schema};
 use policy::{Access, Policy};
-use rusqlite::{params_from_iter, types::Value as Sql, OpenFlags};
 use std::{
     cell::Cell,
     collections::BTreeMap,
@@ -13,24 +13,48 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Debug, Serialize, Deserialize, PartialEq, Clone)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Serialize, PartialEq, Clone)]
 pub(super) struct Collection {
     fields: Schema,
-    #[serde(default)]
     indexes: Vec<String>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "required_policy"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     policy: Option<Policy>,
-    #[serde(
-        default,
-        skip_serializing_if = "std::ops::Not::not",
-        deserialize_with = "shared_only"
-    )]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     shared: bool,
+}
+
+// Every manifest, including a stored definition or backup, has one scope.
+impl<'de> Deserialize<'de> for Collection {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Declaration {
+            fields: Schema,
+            #[serde(default)]
+            indexes: Vec<String>,
+            #[serde(default, deserialize_with = "required_policy")]
+            policy: Option<Policy>,
+            #[serde(default, deserialize_with = "shared_only")]
+            shared: bool,
+        }
+        let Declaration {
+            fields,
+            indexes,
+            policy,
+            shared,
+        } = Declaration::deserialize(d)?;
+        if shared == policy.is_some() {
+            return Err(serde::de::Error::custom(
+                "each collection requires exactly one of policy or shared:true",
+            ));
+        }
+        Ok(Self {
+            fields,
+            indexes,
+            policy,
+            shared,
+        })
+    }
 }
 
 fn shared_only<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
@@ -38,17 +62,6 @@ fn shared_only<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<bo
         return Err(serde::de::Error::custom("shared must be true"));
     }
     Ok(true)
-}
-
-// Old definitions and trusted local snapshots can still be decoded. This
-// distinction comes from the host operation, never a package version flag.
-pub(super) fn require_scopes(m: &Manifest) -> Result<()> {
-    ensure(
-        m.collections
-            .values()
-            .all(|c| c.shared != c.policy.is_some()),
-        "each collection needs either a policy with explicit scopes or shared:true",
-    )
 }
 
 // Explicit null is invalid.
@@ -76,12 +89,7 @@ impl Bound {
 type Collections = BTreeMap<String, Collection>;
 
 /// Describe only effective fields, never the complete policy or the member ID.
-pub(super) fn describe(
-    db: &Connection,
-    actor: &Actor,
-    instance: &str,
-    m: &Manifest,
-) -> Result<Value> {
+pub(super) fn describe(db: &Store, actor: &Actor, instance: &str, m: &Manifest) -> Result<Value> {
     Ok(json!(Access::bind(db, instance, actor, &m.collections)?))
 }
 
@@ -91,7 +99,6 @@ pub(super) fn validate(m: &Manifest) -> Result<()> {
             && m.collections.iter().all(|(name, c)| {
                 id(name)
                     && !c.fields.is_empty()
-                    && !(c.shared && c.policy.is_some())
                     && c.policy.as_ref().is_none_or(|policy| policy.valid(c, m))
                     && manifest::unique(c.fields.keys().map(String::as_str))
                     && c.indexes.len() <= 8
@@ -105,40 +112,6 @@ pub(super) fn validate(m: &Manifest) -> Result<()> {
             }),
         "invalid collection schema, indexes or policy",
     )
-}
-
-pub(super) fn schema(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "
-        CREATE TABLE IF NOT EXISTS record_rows(
-          instance TEXT NOT NULL, collection TEXT NOT NULL, id TEXT NOT NULL, doc TEXT NOT NULL,
-          seq INTEGER PRIMARY KEY AUTOINCREMENT, page_seq INTEGER, UNIQUE(instance,collection,id));
-        CREATE TABLE IF NOT EXISTS record_clocks(instance TEXT PRIMARY KEY, high INTEGER NOT NULL);
-        CREATE TABLE IF NOT EXISTS record_index(
-          instance TEXT NOT NULL, collection TEXT NOT NULL, field TEXT NOT NULL,
-          value TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(instance,collection,field,value,id));
-        CREATE INDEX IF NOT EXISTS record_lookup ON record_index(instance,collection,id);
-    ",
-    )?;
-    // Old rows and restored snapshots keep their original physical order. A
-    // concurrent opener may finish the migration while we wait for the lock.
-    let migrated = || {
-        db.prepare("SELECT 1 FROM pragma_table_info('record_rows') WHERE name='page_seq'")?
-            .exists([])
-    };
-    if !migrated()? {
-        let tx =
-            rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
-        if !migrated()? {
-            tx.execute_batch("ALTER TABLE record_rows ADD COLUMN page_seq INTEGER")?;
-        }
-        tx.commit()?;
-    }
-    db.execute_batch(
-        "CREATE UNIQUE INDEX IF NOT EXISTS record_page_order
-         ON record_rows(instance,collection,COALESCE(page_seq,seq))",
-    )?;
-    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -211,7 +184,7 @@ struct Aggregate {
 }
 
 pub(super) struct Session {
-    pub db: Connection,
+    pub db: Store,
     deadline: Arc<Mutex<Option<Instant>>>,
     instance: String,
     failed: Cell<bool>,
@@ -219,27 +192,9 @@ pub(super) struct Session {
     bytes: Cell<usize>,
 }
 impl Session {
-    pub fn new(db: &Connection, instance: &str) -> Result<Rc<Self>> {
-        let path = db.path().ok_or(Error::Invalid("missing plugin database"))?;
-        let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        db.busy_timeout(Duration::from_millis(100))?;
-        db.execute_batch("
-            PRAGMA temp_store=MEMORY;
-            CREATE TEMP TABLE changes(collection TEXT,id TEXT,doc TEXT,seq INTEGER,PRIMARY KEY(collection,id));
-            CREATE TEMP TABLE entries(collection TEXT,field TEXT,value TEXT,id TEXT);
-        ")?;
-        // rusqlite requires an exclusive connection to register a hook. Install
-        // once, before sharing the session, and arm it only for the JS callback.
+    pub fn new(db: &Store, instance: &str) -> Result<Rc<Self>> {
         let deadline = Arc::new(Mutex::new(None));
-        let timer = Arc::clone(&deadline);
-        db.progress_handler(
-            1000,
-            Some(move || {
-                timer
-                    .lock()
-                    .map_or(true, |end| end.is_some_and(|t| Instant::now() >= t))
-            }),
-        )?;
+        let db = db.snapshot(Arc::clone(&deadline))?;
         Ok(Rc::new(Self {
             db,
             deadline,
@@ -387,26 +342,9 @@ impl Session {
         self.charge(out.len())?;
         Ok(out)
     }
+
     fn get(&self, name: &str, key: &str) -> Result<Option<(i64, String)>> {
-        let staged: Option<(i64, Option<String>)> = self
-            .db
-            .query_row(
-                "SELECT seq,doc FROM changes WHERE collection=? AND id=?",
-                params![name, key],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        if let Some((seq, doc)) = staged {
-            return Ok(doc.map(|d| (seq, d)));
-        }
-        Ok(self
-            .db
-            .query_row(
-                "SELECT COALESCE(page_seq,seq),doc FROM record_rows WHERE instance=? AND collection=? AND id=?",
-                params![self.instance, name, key],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?)
+        self.db.ledger()?.get(&self.instance, name, key)
     }
     fn change(&self, defs: &Definitions, delta: Mutation) -> Result<()> {
         let Mutation {
@@ -429,10 +367,8 @@ impl Session {
             Some(access) => access.mutate(old.as_ref().map(|(_, text)| text.as_str()), data)?,
             None => data,
         };
-        self.db.execute(
-            "DELETE FROM entries WHERE collection=? AND id=?",
-            params![name, key],
-        )?;
+
+        let mut indexes = Vec::new();
         let doc = if let Some(data) = data {
             check(&def.fields, &data)?;
             let text = encode(&data)?;
@@ -440,67 +376,45 @@ impl Session {
             for field in &def.indexes {
                 let value = encode(&data[field])?;
                 ensure(value.len() <= 512, "index too large")?;
-                self.db.execute(
-                    "INSERT INTO entries VALUES(?,?,?,?)",
-                    params![name, field, value, key],
-                )?;
+                indexes.push((field.clone(), value));
             }
             Some(text)
         } else {
             None
         };
-        // Freeze the cursor before JS can return it. The SQLite rowid may
-        // advance independently (another instance commits), or lag behind
-        // (a staged insert is removed). Never reuse either high-water mark.
-        // Replacing a tombstone must keep the position that the final upsert
-        // will retain, even if remove and insert occur in different batches.
-        self.db.execute(
-            "INSERT INTO changes VALUES(?,?,?,COALESCE(?,
-                MAX(COALESCE((SELECT seq FROM sqlite_sequence WHERE name='record_rows'),0),
-                    COALESCE((SELECT high FROM record_clocks WHERE instance=?5),0),
-                    (SELECT COALESCE(MAX(seq),0) FROM changes))+1))
-             ON CONFLICT(collection,id) DO UPDATE SET doc=excluded.doc",
-            params![name, key, doc, old.map(|pair| pair.0), self.instance],
+        self.db.ledger()?.stage(
+            &self.instance,
+            &name,
+            &key,
+            doc.as_deref(),
+            old.map(|pair| pair.0),
+            &indexes,
+        )
+    }
+    fn visible<'a>(
+        &'a self,
+        bound: &'a Bound,
+        collection: &'a str,
+        conditions: &'a BTreeMap<String, Value>,
+        operand: Option<&'a String>,
+    ) -> Result<Filter<'a>> {
+        ensure(
+            conditions
+                .keys()
+                .all(|field| bound.def.indexes.contains(field)),
+            "condition needs a declared index",
         )?;
-        Ok(())
+        let owner = match &bound.access {
+            Some(access) => access.owner_filter(conditions.keys().chain(operand))?,
+            None => None,
+        };
+        Ok(Filter {
+            instance: &self.instance,
+            collection,
+            owner,
+            conditions,
+        })
     }
-
-    // Never interpolate plugin data into SQL. All variable conditions use the
-    // same index lookup with separately bound field names and JSON scalars.
-    fn visible(
-        &self,
-        bound: &Bound,
-        name: String,
-        conditions: BTreeMap<String, Value>,
-        operand: Option<&String>,
-    ) -> Result<(String, Vec<Sql>)> {
-        let mut args = vec![self.instance.clone().into(), name.into()];
-        let mut main = String::from(
-            "SELECT COALESCE(page_seq,seq) AS seq,id,doc FROM record_rows r WHERE instance=?1 AND collection=?2
-            AND NOT EXISTS(SELECT 1 FROM changes c WHERE c.collection=?2 AND c.id=r.id)",
-        );
-        let mut temp =
-            String::from("SELECT seq,id,doc FROM changes WHERE collection=?2 AND doc IS NOT NULL");
-        if let Some(access) = &bound.access {
-            let predicate = access.predicate(conditions.keys().chain(operand), &mut args)?;
-            main.push_str(&predicate);
-            temp.push_str(&predicate);
-        }
-        for (field, val) in conditions {
-            ensure(
-                bound.def.indexes.contains(&field),
-                "condition needs a declared index",
-            )?;
-            let a = args.len() + 1;
-            let b = a + 1;
-            args.push(field.into());
-            args.push(encode(&val)?.into());
-            main.push_str(&format!(" AND id IN (SELECT id FROM record_index WHERE instance=?1 AND collection=?2 AND field=?{a} AND value=?{b})"));
-            temp.push_str(&format!(" AND id IN (SELECT id FROM entries WHERE collection=?2 AND field=?{a} AND value=?{b})"));
-        }
-        Ok((format!("({main} UNION ALL {temp})"), args))
-    }
-
     fn query(&self, defs: &Definitions, name: String, page: Page) -> Result<String> {
         let bound = defs
             .get(&name)
@@ -516,30 +430,23 @@ impl Session {
             (1..=100).contains(&limit) && after >= 0,
             "invalid record page",
         )?;
-        let (from, mut args) = self.visible(bound, name, page.conditions, None)?;
-        // A global SQLite sequence leaks the number of unrelated records. For
-        // protected collections the cursor counts only visible, matching rows.
-        let order = if page.descending { "DESC" } else { "ASC" };
-        let clause = if protected {
-            args.push(i64::from(limit + 1).into());
-            args.push(after.into());
-            format!("ORDER BY seq {order} LIMIT ? OFFSET ?")
-        } else {
-            args.push(after.into());
-            args.push(i64::from(limit + 1).into());
-            let cmp = if page.descending { "<" } else { ">" };
-            format!("WHERE seq{cmp}? ORDER BY seq {order} LIMIT ?")
-        };
-        let mut stmt = self
-            .db
-            .prepare(&format!("SELECT seq,id,doc FROM {from} {clause}"))?;
-        let mut list = stmt.query(params_from_iter(args))?;
+
+        let filter = self.visible(bound, &name, &page.conditions, None)?;
+        let list = self.db.ledger()?.page(
+            filter,
+            Window {
+                after,
+                limit,
+                descending: page.descending,
+                protected,
+            },
+        )?;
         let mut page = Vec::new();
         let mut cursor = None;
         let mut seq = 0i64;
         let mut bytes = 0;
-        while let Some(row) = list.next()? {
-            let text: String = row.get(2)?;
+
+        for (position, id, text) in list {
             let data = bound.project(&text)?;
             if data.is_null() {
                 return Err(Error::Denied);
@@ -557,8 +464,8 @@ impl Session {
                 });
                 break;
             }
-            seq = row.get(0)?;
-            page.push(json!({"id":row.get::<_,String>(1)?,"data":data}));
+            seq = position;
+            page.push(json!({"id":id,"data":data}));
         }
         encode(&json!({"rows":page,"next":cursor}))
     }
@@ -566,105 +473,34 @@ impl Session {
         let bound = defs
             .get(&name)
             .ok_or(Error::Invalid("unknown collection"))?;
-        let (from, mut args) =
-            self.visible(bound, name, options.conditions, options.field.as_ref())?;
-        let op = options.op.as_deref().unwrap_or("count");
-        let expression = match (op, options.field) {
-            ("count", None) => "count(*)".to_owned(),
-            ("sum" | "min" | "max" | "avg", Some(field))
+
+        let filter = self.visible(bound, &name, &options.conditions, options.field.as_ref())?;
+        use database::Aggregate as Op;
+        let agg = match (
+            options.op.as_deref().unwrap_or("count"),
+            options.field.as_deref(),
+        ) {
+            ("count", None) => Op::Count,
+            (op, Some(field))
                 if matches!(
-                    bound.def.fields.get(&field),
+                    bound.def.fields.get(field),
                     Some(Kind::Integer | Kind::Number)
                 ) =>
             {
-                args.push(format!("$.\"{field}\"").into());
-                format!("{op}(json_extract(doc,?{}))", args.len())
+                match op {
+                    "sum" => Op::Sum(field),
+                    "avg" => Op::Avg(field),
+                    "min" => Op::Min(field),
+                    "max" => Op::Max(field),
+                    _ => return Err(Error::Invalid("invalid aggregate")),
+                }
             }
             _ => return Err(Error::Invalid("invalid aggregate")),
         };
-        Ok(self.db.query_row(
-            &format!("SELECT json_quote({expression}) FROM {from}"),
-            params_from_iter(args),
-            |r| r.get(0),
-        )?)
+        self.db.ledger()?.aggregate(filter, agg)
     }
-    pub fn apply(&self, tx: &Connection) -> Result<()> {
-        let mut stmt = self
-            .db
-            .prepare("SELECT collection,id,doc,seq FROM changes ORDER BY seq")?;
-        let mut list = stmt.query([])?;
-        let mut high = None;
-        while let Some(row) = list.next()? {
-            let seq: i64 = row.get(3)?;
-            high = Some(seq);
-            let name: String = row.get(0)?;
-            let key: String = row.get(1)?;
-            let doc: Option<String> = row.get(2)?;
-            tx.execute(
-                "DELETE FROM record_index WHERE instance=? AND collection=? AND id=?",
-                params![self.instance, name, key],
-            )?;
-            if let Some(text) = doc {
-                tx.execute(
-                    "INSERT INTO record_rows(instance,collection,id,doc,page_seq) VALUES(?,?,?,?,?)
-                    ON CONFLICT(instance,collection,id) DO UPDATE SET doc=excluded.doc",
-                    params![self.instance, name, key, text, seq],
-                )?;
-            } else {
-                tx.execute(
-                    "DELETE FROM record_rows WHERE instance=? AND collection=? AND id=?",
-                    params![self.instance, name, key],
-                )?;
-            }
-        }
-        if let Some(high) = high {
-            tx.execute(
-                "INSERT INTO record_clocks(instance,high) VALUES(?,?)
-                 ON CONFLICT(instance) DO UPDATE SET high=MAX(high,excluded.high)",
-                params![self.instance, high],
-            )?;
-        }
-        let mut stmt = self
-            .db
-            .prepare("SELECT collection,field,value,id FROM entries")?;
-        let mut indexes = stmt.query([])?;
-        while let Some(row) = indexes.next()? {
-            tx.execute(
-                "INSERT INTO record_index(instance,collection,field,value,id) VALUES(?,?,?,?,?)",
-                params![
-                    self.instance,
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?
-                ],
-            )?;
-        }
-        Ok(())
+    pub fn apply(&self, tx: &Store) -> Result<()> {
+        tx.ledger()?
+            .apply(&self.instance, self.db.ledger()?.changes()?)
     }
-}
-
-#[test]
-fn progress_interrupt_is_confined_to_the_active_session() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = Connection::open(dir.path().join("deadline.sqlite3")).unwrap();
-    let session = Session::new(&db, "one").unwrap();
-    let other = Session::new(&db, "two").unwrap();
-    let sum = |db: &Connection| {
-        db.query_row(
-            "WITH RECURSIVE numbers(n) AS (
-                VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n<1000
-            ) SELECT sum(n) FROM numbers",
-            [],
-            |row| row.get::<_, i64>(0),
-        )
-    };
-    *session.deadline.lock().unwrap() = Some(Instant::now());
-    assert_eq!(
-        sum(&session.db).unwrap_err().sqlite_error_code(),
-        Some(rusqlite::ErrorCode::OperationInterrupted)
-    );
-    assert_eq!(sum(&other.db).unwrap(), 500500);
-    session.finish().unwrap();
-    assert_eq!(sum(&session.db).unwrap(), 500500);
 }

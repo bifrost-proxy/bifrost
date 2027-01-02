@@ -67,9 +67,9 @@ fn binding_is_confirmed_once_and_checked_against_current_membership() {
     lab.reject(confirm(&newer));
     lab.reject(bind("alex", "local"));
     lab.reject(mount("local"));
-    let legacy = lab.ok(mount("old"));
+    let direct = lab.ok(mount("old"));
     lab.reject(bind("alex", "old"));
-    assert!(call(dir, token(&legacy), read("a")).is_ok());
+    assert!(call(dir, token(&direct), read("a")).is_ok());
     assert!(call(dir, token(&grant), paint("not-allowed")).is_err());
     let preview = lab.ok(bind("alex", "another"));
     lab.ok(mount("another"));
@@ -77,6 +77,7 @@ fn binding_is_confirmed_once_and_checked_against_current_membership() {
     let preview = lab.ok(bind("alex", "late"));
     open(dir)
         .unwrap()
+        .fixture()
         .execute("UPDATE identity_pending SET expires=0", [])
         .unwrap();
     lab.reject(confirm(&preview));
@@ -310,7 +311,7 @@ fn changing_a_role_cannot_silently_reopen_an_exception() {
 #[test]
 fn skill_discovery_pages_only_authorized_indices() {
     let lab = lab_with_docs();
-    let legacy = lab.ok(mount("old"));
+    let direct = lab.ok(mount("old"));
     for n in 0..12 {
         lab.ok(json!({"op":"create","plugin":"studio","space":"other","instance":format!("z{n}")}));
     }
@@ -319,7 +320,7 @@ fn skill_discovery_pages_only_authorized_indices() {
     let end = lab.ok(json!({"op":"skills","offset":page["next"]}));
     assert_eq!(end["skills"].as_array().unwrap().len(), 2);
     assert!(end["next"].is_null());
-    let visible = call(lab.dir.path(), token(&legacy), json!({"op":"skills"})).unwrap();
+    let visible = call(lab.dir.path(), token(&direct), json!({"op":"skills"})).unwrap();
     assert_eq!(visible["skills"].as_array().unwrap().len(), 2);
     lab.reject(json!({"op":"skills","path":"skills/SKILL.md"}));
     lab.reject(json!({"op":"skills","instance":"a","path":"skills/SKILL.md","query":"palette"}));
@@ -357,23 +358,19 @@ fn same_provider_account_in_two_spaces_has_independent_credentials() {
 }
 
 #[test]
-fn legacy_session_receipts_survive_only_on_the_original_grant_path() {
+fn direct_grants_share_one_principal_but_remount_does_not_inherit_receipts() {
     let lab = lab();
     let dir = lab.dir.path();
-    let old = lab.ok(mount("p"));
+    let direct = lab.ok(mount("p"));
     let manager = access::manager_lease(dir, "p", "me", "s").unwrap();
-    let key = leased(&manager);
-    call(dir, &key, paint("old")).unwrap();
-    let db = open(dir).unwrap();
-    let old_actor = authenticate(&db, &key).unwrap().name();
-    db.execute("UPDATE receipts SET actor=? WHERE key='old'", [old_actor])
-        .unwrap();
-    assert_eq!(call(dir, &key, paint("old")).unwrap()["revision"], 1);
-    lab.ok(json!({"op":"unmount","mount":old["mount"]}));
-    lab.ok(confirm(&lab.ok(bind("alex", "p"))));
-    let bound = access::manager_lease(dir, "p", "me", "s").unwrap();
+    let receipt = call(dir, &leased(&manager), paint("key")).unwrap();
+    assert_eq!(call(dir, token(&direct), paint("key")).unwrap(), receipt);
+    lab.ok(json!({"op":"unmount","mount":direct["mount"]}));
+    let next = lab.ok(mount("p"));
+    assert!(call(dir, &leased(&manager), paint("key")).is_err());
+    assert!(call(dir, token(&direct), paint("key")).is_err());
     assert_eq!(
-        call(dir, &leased(&bound), paint("old")).unwrap()["revision"],
+        call(dir, token(&next), paint("key")).unwrap()["revision"],
         2
     );
 }
@@ -392,11 +389,12 @@ fn narrowed_manifest_rechecks_both_role_and_exception() {
         vec![vec!["browse".to_string(), "paint".to_string()]],
     ] {
         m.mounts = mounts;
-        db.execute(
-            "UPDATE definitions SET manifest=? WHERE plugin='studio'",
-            [encode(&m).unwrap()],
-        )
-        .unwrap();
+        db.fixture()
+            .execute(
+                "UPDATE definitions SET manifest=? WHERE plugin='studio'",
+                [encode(&m).unwrap()],
+            )
+            .unwrap();
         assert!(matches!(actor.allowed(&db, "a"), Err(Error::Denied)));
     }
     assert!(actor.allowed(&db, "b").is_ok());

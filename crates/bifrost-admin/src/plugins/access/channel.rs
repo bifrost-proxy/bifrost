@@ -87,15 +87,11 @@ impl Offer {
     pub(crate) fn delivered(self, message: &str) -> bool {
         !message.is_empty()
             && open(&self.dir)
-                .and_then(|db| {
-                    Ok(db.execute(
-            "UPDATE channel_choices SET message=? WHERE batch=? AND message IS NULL AND expires>?",
-            params![message,self.group,now()])?)
-                })
+                .and_then(|db| db.accounts()?.mark_delivered(message, &self.group, now()))
                 .is_ok_and(|n| n == self.options.len())
     }
 }
-fn pin(db: &Connection, actor: &Actor, i: &str) -> Result<String> {
+fn pin(db: &Store, actor: &Actor, i: &str) -> Result<String> {
     let (plugin, _, revision) = instance(db, i)?;
     if plugin != "family" {
         return Err(Error::Denied);
@@ -247,33 +243,27 @@ impl Turn {
             }
             _ => return Err(Error::Denied),
         };
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = db.write()?;
         if pin(&tx, &actor, i)? != stamp {
             return Err(Error::Conflict);
         }
-        tx.execute_batch("CREATE TABLE IF NOT EXISTS channel_choices(code TEXT PRIMARY KEY, binding TEXT, instance TEXT, stamp TEXT, batch TEXT, verb TEXT, data TEXT, expires INTEGER, message TEXT)")?;
-        tx.execute(
-            "DELETE FROM channel_choices WHERE binding=? OR expires<=?",
-            params![binding, now()],
-        )?;
+        tx.accounts()?.init_choices()?;
+        tx.accounts()?.prune_choices(&binding, now())?;
         let group = fresh();
         let expires = now() + 300;
         let mut options = vec![];
         for (verb, data) in commands {
             let key = fresh()[..12].to_owned();
-            tx.execute(
-                "INSERT INTO channel_choices VALUES(?,?,?,?,?,?,?,?,NULL)",
-                params![
-                    hash(&key),
-                    binding,
-                    i,
-                    stamp,
-                    group,
-                    verb,
-                    encode(&data)?,
-                    expires
-                ],
-            )?;
+            tx.accounts()?.offer_choice(database::OfferChoice {
+                code: &hash(&key),
+                binding: &binding,
+                instance: i,
+                stamp: &stamp,
+                batch: &group,
+                verb,
+                data: &encode(&data)?,
+                expires,
+            })?;
             options.push((verb, key));
         }
         tx.commit()?;
@@ -288,22 +278,22 @@ impl Turn {
 
     fn decide(
         &self,
-        db: &mut Connection,
+        db: &mut Store,
         token: &str,
         binding: &str,
         verb: &str,
         key: &str,
     ) -> Result<Outcome> {
         let actor = authenticate(db, token)?;
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (batch,i,stamp,data):(String,String,String,String)=tx.query_row(
-                    "SELECT batch,instance,stamp,data FROM channel_choices WHERE code=? AND binding=? AND expires>? AND message IS NOT NULL AND (? IS NULL OR message=?) AND (?='' OR verb=?)",
-                    params![hash(key),binding,now(),self.card,self.card,verb,verb],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+        let tx = db.write()?;
+        let (batch, i, stamp, data): (String, String, String, String) = tx
+            .accounts()?
+            .channel_choice(&hash(key), binding, now(), (self.card).as_deref(), verb)?;
         if pin(&tx, &actor, &i)? != stamp || (verb.is_empty() != self.card.is_some()) {
             return Err(Error::Denied);
         }
         // Commit consumption before any side effect. Lost receipts never retry a write.
-        tx.execute("DELETE FROM channel_choices WHERE batch=?", [batch])?;
+        tx.accounts()?.consume_choices(&batch)?;
         tx.commit()?;
         let (receipt, _) = approval::dispatch(db, token, serde_json::from_str(&data)?)?;
         let status = match receipt["status"].as_str() {
