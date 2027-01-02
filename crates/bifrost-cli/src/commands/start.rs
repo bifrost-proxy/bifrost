@@ -231,7 +231,7 @@ fn spawn_remote_invoke_worker_startup_task(
             let workers = relay_urls
                 .into_iter()
                 .map(|relay_url| {
-                    bifrost_admin::RemoteInvokeWorker::new(
+                    bifrost_admin::remote_invoke::new_worker_with_state(
                         bifrost_admin::RemoteInvokeConfig {
                             relay_url,
                             ..Default::default()

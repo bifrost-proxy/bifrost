@@ -21,6 +21,8 @@ bifrost-device = { path = "../bifrost-device" }
 bifrost-script = { path = "../bifrost-script" }
 bifrost-power = { path = "../bifrost-power" }
 bifrost-automation = { path = "../bifrost-automation" }
+bifrost-worker-runtime = { path = "../bifrost-worker-runtime" }
+bifrost-remote = { path = "../bifrost-remote" }
 
 tokio = { version = "1", features = ["full", "sync"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
@@ -134,6 +136,8 @@ nix = { version = "0.32", features = ["net", "process", "signal"] }
 
 [dev-dependencies]
 bifrost-traffic = { path = "../bifrost-traffic", features = ["test-support"] }
+bifrost-worker-runtime = { path = "../bifrost-worker-runtime", features = ["test-support"] }
+bifrost-remote = { path = "../bifrost-remote", features = ["test-support"] }
 tokio = { version = "1", features = ["test-util"] }
 tempfile.workspace = true
 

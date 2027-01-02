@@ -129,7 +129,7 @@ fn make_remote_invoke_worker(
 ) -> crate::handlers::remote_invoke::SharedRemoteInvokeWorker {
     let identity =
         crate::remote_invoke::Identity::load_or_create(harness.data_dir()).expect("identity");
-    crate::remote_invoke::RemoteInvokeWorker::new(
+    crate::remote_invoke::new_worker_with_state(
         crate::remote_invoke::RemoteInvokeConfig {
             relay_url: relay_url.to_string(),
             ..Default::default()

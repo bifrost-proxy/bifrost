@@ -1,0 +1,38 @@
+[package]
+name = "bifrost-worker-runtime"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license-file.workspace = true
+description = "Generic auxiliary worker process supervision, stdio framing protocol, and job state machine for Bifrost"
+
+[dependencies]
+dashmap = "6"
+futures-util = "0.3"
+once_cell.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid = { version = "1", features = ["v4"] }
+
+# On macOS even a one-PID refresh otherwise wakes the global Rayon pool.
+[target.'cfg(target_os = "macos")'.dependencies.sysinfo]
+version = "0.40"
+default-features = false
+features = ["system", "disk"]
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+sysinfo = "0.40"
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.32", features = ["process", "signal"] }
+
+[dev-dependencies]
+bifrost-core = { path = "../bifrost-core" }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[features]
+test-support = []

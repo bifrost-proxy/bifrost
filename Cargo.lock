@@ -466,12 +466,14 @@ dependencies = [
  "bifrost-device",
  "bifrost-policy",
  "bifrost-power",
+ "bifrost-remote",
  "bifrost-script",
  "bifrost-storage",
  "bifrost-sync",
  "bifrost-tls",
  "bifrost-traffic",
  "bifrost-vpn-control",
+ "bifrost-worker-runtime",
  "blake3",
  "brotli",
  "bytes",
@@ -904,6 +906,55 @@ dependencies = [
 ]
 
 [[package]]
+name = "bifrost-remote"
+version = "0.0.244"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "bifrost-automation",
+ "bifrost-chrono",
+ "bifrost-command",
+ "bifrost-core",
+ "bifrost-power",
+ "bifrost-storage",
+ "bifrost-sync",
+ "bifrost-worker-runtime",
+ "blake3",
+ "bytes",
+ "dashmap",
+ "fs2",
+ "futures-util",
+ "gethostname",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "ignore",
+ "nix 0.32.0",
+ "once_cell",
+ "parking_lot 0.13.0",
+ "portable-pty",
+ "rand 0.10.5",
+ "regex",
+ "reqwest",
+ "ring",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2 0.11.3",
+ "tempfile",
+ "thiserror 2.0.30",
+ "tokio",
+ "toml",
+ "toml_edit",
+ "tracing",
+ "url",
+ "urlencoding",
+ "uuid",
+ "zstd",
+]
+
+[[package]]
 name = "bifrost-sandbox"
 version = "0.0.244"
 dependencies = [
@@ -1111,6 +1162,25 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "bifrost-worker-runtime"
+version = "0.0.244"
+dependencies = [
+ "bifrost-core",
+ "dashmap",
+ "futures-util",
+ "nix 0.32.0",
+ "once_cell",
+ "parking_lot 0.13.0",
+ "serde",
+ "serde_json",
+ "sysinfo",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
