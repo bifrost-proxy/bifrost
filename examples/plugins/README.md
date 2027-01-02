@@ -6,6 +6,8 @@
 
 ## 让 Agent 从空目录试跑
 
+从一句需求生成个人阅读记录、检查配对、修复错误并导出验证报告，见[阅读记录](reading/README.md)。使用 `bifrost plugin dev components` 或 MCP plugin 的 components 按需查询[组件与五端限制](../../design/plugin-development.md)。
+
 运行 `bifrost plugin dev guide` 获取[离线开发指南](../../crates/bifrost-cli/src/commands/plugin/plugin-dev.md)。依次执行 `bifrost plugin dev new notes --id daily`、`bifrost plugin dev check notes` 和 `bifrost plugin dev test notes`。编辑目录中的 manifest、脚本、界面和 tests.json 后可重复试跑。测试使用全新的临时实例，不会安装到现有服务或授予生产权限。包经审查安装后在插件中心打开或复制业务链接。
 
 ## 从安装到第一次调用
@@ -76,7 +78,7 @@ plugin audit
 {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"plugin","arguments":{"op":"run","instance":"lab","action":"palette","input":{}}}}
 ```
 
-MCP 提供 list、describe、skills、run 和受权限约束的 approval。未配置插件凭据时不注册。使用单独的成员凭据，切勿给 MCP 配置管理凭据。主动私聊的 Manager 会话按宿主入站身份匹配挂载，最长授权 15 分钟。使用已有 `bifrost agent spawn` 派发给同 Provider 和父会话的本地 Worker 时，只传递原挂载下的只读能力，限首次执行，结束后撤销，最迟在原到期时间失效。已授权的本地派发默认携带当前 Provider 和会话，显式指定的值仍由服务端与签发凭据比对。授予新权限需重新获取授权。群聊、被动跟进、回调、远程 Worker、重试与 Webhook 不自动授权。Runner 必须转发宿主提供的环境变量。不要把管理 token 放在服务进程、全局 shell 配置或 Runner 配置中。
+MCP 提供 components、list、describe、view、skills、run 和受权限约束的 approval。未配置插件凭据时不注册。使用单独的成员凭据，切勿给 MCP 配置管理凭据。主动私聊的 Manager 会话按宿主入站身份匹配挂载，最长授权 15 分钟。使用已有 `bifrost agent spawn` 派发给同 Provider 和父会话的本地 Worker 时，只传递原挂载下的只读能力，限首次执行，结束后撤销，最迟在原到期时间失效。已授权的本地派发默认携带当前 Provider 和会话，显式指定的值仍由服务端与签发凭据比对。授予新权限需重新获取授权。群聊、被动跟进、回调、远程 Worker、重试与 Webhook 不自动授权。Runner 必须转发宿主提供的环境变量。不要把管理 token 放在服务进程、全局 shell 配置或 Runner 配置中。
 
 主动私聊的 Manager 给外部模型的租约仅供读取。家庭积分私聊申请和确认由[宿主](../../design/plugin-p0.md)按明确用户输入处理。
 

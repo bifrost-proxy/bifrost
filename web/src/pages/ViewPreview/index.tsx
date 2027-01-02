@@ -1,3 +1,4 @@
+import ComponentGuide from "./ComponentGuide";
 import { useEffect, useState, type CSSProperties } from "react";
 import {
   Alert,
@@ -298,6 +299,7 @@ export default function ViewPreview() {
           <div className={styles.bar}>
             <b>ViewSpec v1</b>
             <div>
+              <ComponentGuide zh={zh} />
               <Button
                 type="text"
                 aria-label={zh ? "重置输入" : "Reset input"}

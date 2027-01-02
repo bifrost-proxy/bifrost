@@ -48,4 +48,5 @@ unset tester
 plugin install "$ROOT/examples/plugins/family" >/dev/null
 plugin create family home --space demo >/dev/null
 python3 -B "$ROOT/e2e-tests/test_utils/plugin_family.py"
+python3 -B "$ROOT/e2e-tests/test_utils/plugin_development.py"
 echo "Family plugin E2E passed"
