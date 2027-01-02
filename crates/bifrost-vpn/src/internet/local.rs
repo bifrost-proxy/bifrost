@@ -219,9 +219,10 @@ impl Upstream {
         mut local: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     ) -> io::Result<()> {
         let mut stream = self.meter.stream(&mut self.stream);
+        let buf_size = download_buffer_size(self.protocol);
         let result = tokio::select! {
             r = tokio::io::copy_bidirectional_with_sizes(
-                &mut local, &mut stream, 8 * 1024, download_buffer_size(self.protocol),
+                &mut local, &mut stream, buf_size, buf_size,
             ) => r.map(drop),
             _=self.route.interrupted()=>Err(io::ErrorKind::ConnectionAborted.into())
         };
@@ -331,13 +332,12 @@ impl Destination {
             } else {
                 dst.ip().to_string()
             };
+            let hy2_fast_open = socks.is_some()
+                && route.path.len() == 1
+                && ctx.listener.bifrost_hysteria2_fast_open
+                && proto == "hysteria2";
             let prefix = match socks {
-                Some(handshake)
-                    if route.path.len() == 1
-                        && (proto == "tuic"
-                            || (ctx.listener.bifrost_hysteria2_fast_open
-                                && proto == "hysteria2")) =>
-                {
+                Some(handshake) if route.path.len() == 1 && (proto == "tuic" || hy2_fast_open) => {
                     // Route selection and gateway authentication must precede local success.
                     let paths = &ctx.exit.plan.paths;
                     let ready = async { paths.client(&route).await?.ready().await };
@@ -351,11 +351,16 @@ impl Destination {
                 _ => Vec::new(),
             };
             let mut pending = prefix.as_slice();
-            match ctx
-                .exit
-                .open_tcp_with_prefix(&route, dst, &host, &mut pending)
-                .await
-            {
+            let opened = if hy2_fast_open {
+                ctx.exit
+                    .open_tcp_fast_open(&route, dst, &host, &mut pending)
+                    .await
+            } else {
+                ctx.exit
+                    .open_tcp_with_prefix(&route, dst, &host, &mut pending)
+                    .await
+            };
+            match opened {
                 Ok(mut stream) => {
                     meter.count(prefix.len() - pending.len(), 0);
                     meter.stream(&mut stream).write_all(pending).await?;

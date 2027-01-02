@@ -350,12 +350,12 @@ fn build_https_client(
     ensure_crypto_provider();
 
     let config = if unsafe_ssl {
-        ClientConfig::builder()
+        bifrost_tls::client_config_builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoVerifier))
             .with_no_client_auth()
     } else {
-        ClientConfig::builder()
+        bifrost_tls::client_config_builder()
             .with_root_certificates(crate::upstream_roots::upstream_roots())
             .with_no_client_auth()
     };
@@ -748,12 +748,12 @@ pub(super) fn get_tls_client_config(unsafe_ssl: bool) -> Arc<ClientConfig> {
     // 允许 TLS 上游通过 ALPN 协商到 HTTP/2，从而避免被强制降级到 HTTP/1.1 造成大文件下载吞吐下降。
     // 这里显式打开 h2 + http/1.1，后续会根据协商结果选择对应的 Hyper handshake。
     let mut config = if unsafe_ssl {
-        ClientConfig::builder()
+        bifrost_tls::client_config_builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoVerifier))
             .with_no_client_auth()
     } else {
-        ClientConfig::builder()
+        bifrost_tls::client_config_builder()
             .with_root_certificates(crate::upstream_roots::upstream_roots())
             .with_no_client_auth()
     };
@@ -766,12 +766,12 @@ pub(super) fn get_tls_client_config_http1_only(unsafe_ssl: bool) -> Arc<ClientCo
     ensure_crypto_provider();
 
     let mut config = if unsafe_ssl {
-        ClientConfig::builder()
+        bifrost_tls::client_config_builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoVerifier))
             .with_no_client_auth()
     } else {
-        ClientConfig::builder()
+        bifrost_tls::client_config_builder()
             .with_root_certificates(crate::upstream_roots::upstream_roots())
             .with_no_client_auth()
     };
@@ -784,12 +784,12 @@ pub(super) fn get_tls_client_config_without_alpn(unsafe_ssl: bool) -> Arc<Client
     ensure_crypto_provider();
 
     let config = if unsafe_ssl {
-        ClientConfig::builder()
+        bifrost_tls::client_config_builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoVerifier))
             .with_no_client_auth()
     } else {
-        ClientConfig::builder()
+        bifrost_tls::client_config_builder()
             .with_root_certificates(crate::upstream_roots::upstream_roots())
             .with_no_client_auth()
     };

@@ -32,6 +32,11 @@ tokio::task_local! { pub(crate) static UPLINK: Uplink; }
 
 pub use bifrost_storage::CongestionControl;
 
+/// Register a `ConfigManager` so native VPN clients inherit `[vpn.quic.upstream_*]` settings.
+pub fn register_config_manager(cm: &Arc<bifrost_storage::ConfigManager>) {
+    quic::register_config_manager(cm);
+}
+
 #[derive(Clone)]
 pub enum Transport {
     Hysteria2,
@@ -148,19 +153,35 @@ impl Client {
             .await
     }
     fn quic(&self) -> quic::QuicUpstreamSpec {
-        let mut tuning = bifrost_storage::QuicTuning::default();
-        let (protocol, uuid, reliable) = match self.transport {
+        let (protocol, uuid, reliable, explicit_cc) = match self.transport {
             Transport::Tuic {
                 uuid,
                 reliable,
                 congestion,
-            } => {
-                if let Some(value) = congestion {
-                    tuning.congestion_control = value;
+            } => (
+                quic::QuicUpstreamProtocol::Tuic,
+                Some(uuid),
+                reliable,
+                congestion,
+            ),
+            _ => (quic::QuicUpstreamProtocol::Hysteria2, None, false, None),
+        };
+        let mut tuning = quic::current_upstream_tuning(protocol);
+        if let Some(value) = explicit_cc {
+            tuning.congestion_control = value;
+        }
+        // When Hysteria2 port-hopping is configured via sing-box `server_ports` without
+        // salamander obfs, promote it to connection-level make-before-break port hopping
+        // so it also benefits from Linux GSO, 0-RTT, and <2s UDP blackhole failover.
+        let options = match &self.options {
+            quic::Options::Hysteria(h) if !h.has_obfs() && h.hopping() => {
+                if tuning.port_hopping.is_none() {
+                    tuning.port_hopping = h.port_hopping_spec();
+                    tuning.hop_interval_secs = h.hop_interval_secs();
                 }
-                (quic::QuicUpstreamProtocol::Tuic, Some(uuid), reliable)
+                quic::Options::Plain
             }
-            _ => (quic::QuicUpstreamProtocol::Hysteria2, None, false),
+            other => other.clone(),
         };
         quic::QuicUpstreamSpec {
             protocol,
@@ -172,7 +193,7 @@ impl Client {
             ca_pem: self.ca.clone(),
             ech: self.ech.clone(),
             pins: self.pins.clone(),
-            options: self.options.clone(),
+            options,
             udp_relay_mode: if reliable {
                 quic::TuicUdpRelayMode::Quic
             } else {
@@ -211,12 +232,12 @@ impl Client {
         }
         let cfg = if let Some(ech) = &self.ech {
             rustls::ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
+                rustls::crypto::aws_lc_rs::default_provider(),
             ))
             .with_ech(ech.mode())
             .map_err(io::Error::other)?
         } else {
-            rustls::ClientConfig::builder()
+            bifrost_tls::client_config_builder()
         }
         .with_root_certificates(roots)
         .with_no_client_auth();
@@ -268,6 +289,30 @@ impl Client {
         }
         let stream = self
             .scoped(quic::open_tcp_with_prefix(
+                &self.quic(),
+                host,
+                port,
+                None,
+                prefix,
+            ))
+            .await
+            .map_err(io::Error::other)?;
+        *prefix = &[];
+        Ok(Box::new(stream))
+    }
+    /// Hysteria 2 fast-open TCP connect: writes CONNECT (+ optional prefix) and returns
+    /// immediately while validating `TCPResponse` lazily on the first read.
+    pub async fn tcp_fast_open(
+        &self,
+        host: &str,
+        port: u16,
+        prefix: &mut &[u8],
+    ) -> io::Result<Connection> {
+        if !matches!(self.transport, Transport::Hysteria2) {
+            return self.tcp_with_prefix(host, port, prefix).await;
+        }
+        let stream = self
+            .scoped(quic::open_tcp_fast_open(
                 &self.quic(),
                 host,
                 port,
@@ -520,9 +565,22 @@ mod tests {
         tuning.validate().unwrap();
         let options = hy.quic().options;
         assert!(matches!(options, quic::Options::Hysteria(_)));
+        // Non-obfs Hysteria2 port hopping promotes server_ports into QuicTuning.port_hopping.
+        let hop_hy = client(Transport::Hysteria2).with_quic_options(
+            HysteriaOptions::new(None, vec![20000, 20001, 20002], Duration::from_secs(20)),
+            false,
+        );
+        let hop_spec = hop_hy.quic();
+        assert!(matches!(hop_spec.options, quic::Options::Plain));
+        assert_eq!(hop_spec.tuning.port_hopping.as_deref(), Some("20000-20002"));
+        assert_eq!(hop_spec.tuning.hop_interval_secs, 20);
+        let tmp_cm = tempfile::tempdir().unwrap();
+        let cm = Arc::new(bifrost_storage::ConfigManager::new(tmp_cm.path().into()).unwrap());
+        register_config_manager(&cm);
+        drop(cm);
         let endpoint = crate::proxy::encrypted::tunnels::quic::socket::bind_upstream(
             "127.0.0.1:0".parse().unwrap(),
-            Default::default(),
+            &Default::default(),
             server,
             &options,
         )

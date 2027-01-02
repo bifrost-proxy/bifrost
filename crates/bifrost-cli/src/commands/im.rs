@@ -2635,7 +2635,7 @@ fn http_post_with_status(url: &str, body: &Value) -> Result<(u16, Value)> {
     let result = super::client::authenticated_request(&agent, "POST", url).send_json(body);
     let (status, response) = match result {
         Ok(response) => (response.status(), response),
-        Err(ureq::Error::Status(status, response)) => (status, response),
+        Err(bifrost_core::admin_http::Error::Status(status, response)) => (status, response),
         Err(error) => return Err(im_network_error("HTTP POST failed", error)),
     };
     read_im_json_response(response).map(|body| (status, body))
@@ -2649,13 +2649,15 @@ fn http_post_bytes(url: &str, bytes: &[u8], content_type: &str) -> Result<Value>
     let result = request.send_bytes(bytes);
     match result {
         Ok(response) => read_im_json_response(response),
-        Err(ureq::Error::Status(status, response)) => upload_status_error(status, response),
+        Err(bifrost_core::admin_http::Error::Status(status, response)) => {
+            upload_status_error(status, response)
+        }
         Err(error) => Err(im_network_error("IM upload failed", error)),
     }
 }
-#[rustfmt::skip] fn upload_status_error(status: u16, response: ureq::Response) -> Result<Value> { let body = read_im_json_response(response).unwrap_or_else(|_| json!({})); let message = body["error"].as_str().unwrap_or("unknown error"); Err(bifrost_core::BifrostError::Network(format!("IM upload failed with HTTP {status}: {message}"))) }
-#[rustfmt::skip] fn im_network_error(context: &str, error: ureq::Error) -> bifrost_core::BifrostError { bifrost_core::BifrostError::Network(format!("{context}: {error}")) }
-#[rustfmt::skip] fn read_im_json_response(response: ureq::Response) -> Result<Value> { let body = response.into_string().map_err(|error| bifrost_core::BifrostError::Parse(format!("failed to read response: {error}")))?; serde_json::from_str(&body).map_err(|error| bifrost_core::BifrostError::Parse(format!("failed to parse response: {error}"))) }
+#[rustfmt::skip] fn upload_status_error(status: u16, response: bifrost_core::admin_http::Response) -> Result<Value> { let body = read_im_json_response(response).unwrap_or_else(|_| json!({})); let message = body["error"].as_str().unwrap_or("unknown error"); Err(bifrost_core::BifrostError::Network(format!("IM upload failed with HTTP {status}: {message}"))) }
+#[rustfmt::skip] fn im_network_error(context: &str, error: bifrost_core::admin_http::Error) -> bifrost_core::BifrostError { bifrost_core::BifrostError::Network(format!("{context}: {error}")) }
+#[rustfmt::skip] fn read_im_json_response(response: bifrost_core::admin_http::Response) -> Result<Value> { let body = response.into_string().map_err(|error| bifrost_core::BifrostError::Parse(format!("failed to read response: {error}")))?; serde_json::from_str(&body).map_err(|error| bifrost_core::BifrostError::Parse(format!("failed to parse response: {error}"))) }
 fn http_patch(url: &str, body: &Value) -> Result<Value> {
     debug!(url = %url, "im: PATCH");
     let agent = bifrost_core::direct_ureq_agent();

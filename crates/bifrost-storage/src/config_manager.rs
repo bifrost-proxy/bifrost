@@ -285,7 +285,7 @@ impl ConfigManager {
             self.record_tuning_stamp(stamp);
             return false;
         };
-        if let Some(quic) = vpn.quic {
+        if let Some(ref quic) = vpn.quic {
             if let Err(msg) = quic.validate() {
                 self.record_invalid_disk_tuning(&config_path, stamp, msg);
                 return false;
@@ -364,7 +364,7 @@ impl ConfigManager {
             .await
             .vpn
             .as_ref()
-            .map(|v| v.quic)
+            .map(|v| v.quic.clone())
             .unwrap_or_default()
     }
 
@@ -378,7 +378,13 @@ impl ConfigManager {
             .validate()
             .map_err(|e| BifrostError::Config(e.into()))?;
         let mut config = self.config.write().await;
-        if config.vpn.as_ref().map(|v| v.quic).unwrap_or_default() != expected {
+        if config
+            .vpn
+            .as_ref()
+            .map(|v| v.quic.clone())
+            .unwrap_or_default()
+            != expected
+        {
             return Ok(false);
         }
         let mut next = config.clone();

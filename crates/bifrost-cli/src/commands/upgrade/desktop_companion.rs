@@ -109,8 +109,8 @@ pub(super) fn should_request_desktop_shutdown_before_update(
 fn running_desktop_process(app_path: &Path) -> Option<(u32, PathBuf)> {
     use sysinfo::{ProcessesToUpdate, System};
 
-    let mut system = System::new();
-    system.refresh_processes(ProcessesToUpdate::All);
+    let mut system = System::new().ok()?;
+    system.refresh_processes(ProcessesToUpdate::All, true);
     select_running_desktop_process(
         app_path,
         std::process::id(),
@@ -296,8 +296,8 @@ fn running_desktop_shell_process(app_path: &Path) -> Option<(u32, PathBuf)> {
     use sysinfo::{ProcessesToUpdate, System};
 
     let expected_executable = desktop_shell_executable(app_path);
-    let mut system = System::new();
-    system.refresh_processes(ProcessesToUpdate::All);
+    let mut system = System::new().ok()?;
+    system.refresh_processes(ProcessesToUpdate::All, true);
     let self_pid = std::process::id();
     select_running_desktop_shell_process(
         &expected_executable,

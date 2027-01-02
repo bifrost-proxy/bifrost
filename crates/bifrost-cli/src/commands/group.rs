@@ -25,19 +25,23 @@ fn base_url_for_port(port: u16) -> String {
     super::client::api_url(port, "")
 }
 
-fn agent() -> ureq::Agent {
+fn agent() -> bifrost_core::admin_http::Agent {
     bifrost_core::direct_ureq_agent_builder()
         .redirects(0)
         .timeout(std::time::Duration::from_secs(10))
         .build()
 }
 
-fn request(agent: &ureq::Agent, method: &str, url: &str) -> ureq::Request {
+fn request(
+    agent: &bifrost_core::admin_http::Agent,
+    method: &str,
+    url: &str,
+) -> bifrost_core::admin_http::Request {
     super::client::authenticated_request(agent, method, url)
 }
 
-fn api_error(url: &str, err: ureq::Error) -> bifrost_core::BifrostError {
-    if let ureq::Error::Status(code, response) = err {
+fn api_error(url: &str, err: bifrost_core::admin_http::Error) -> bifrost_core::BifrostError {
+    if let bifrost_core::admin_http::Error::Status(code, response) = err {
         let body = response.into_string().unwrap_or_default();
         let detail = format_api_error_body(&body).unwrap_or_else(|| body.trim().to_string());
         return bifrost_core::BifrostError::Config(format!(
@@ -632,7 +636,11 @@ mod tests {
                                 .ok();
 
                             let request = read_http_request(&mut stream);
-
+                            // A TCP readiness probe sends no HTTP request and
+                            // must not consume the next scripted response.
+                            if request.is_empty() {
+                                continue;
+                            }
                             request_log.push(request);
 
                             let (status_code, body) = if resp_idx < owned_responses.len() {
@@ -749,6 +757,27 @@ mod tests {
             .unwrap_or(0);
 
         data.len() >= body_start + content_length
+    }
+
+    #[test]
+    fn empty_tcp_probe_does_not_consume_a_mock_http_response() {
+        let server = MockServer::start(vec![(409, "expected conflict")]);
+        let address = ("127.0.0.1", server.port);
+        drop(TcpStream::connect(address).unwrap());
+        let mut stream = TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        stream
+            .write_all(b"PUT /rule HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n")
+            .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        let logs = server.stop();
+        assert_eq!(logs.len(), 1, "{logs:?}");
+        assert!(logs[0].starts_with("PUT /rule HTTP/1.1"));
+        assert!(response.starts_with("HTTP/1.1 409 "));
+        assert!(response.ends_with("expected conflict"));
     }
 
     #[test]

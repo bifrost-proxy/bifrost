@@ -12971,7 +12971,7 @@ mod coverage_boost {
                 .expect("generate server cert"),
         );
         let server_cfg = Arc::new(
-            bifrost_tls::rustls::ServerConfig::builder()
+            bifrost_tls::server_config_builder()
                 .with_no_client_auth()
                 .with_cert_resolver(Arc::new(StaticCertResolver(certified))),
         );

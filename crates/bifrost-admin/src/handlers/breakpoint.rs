@@ -126,7 +126,7 @@ async fn resume(
             if hyper::header::HeaderName::from_bytes(name.as_bytes()).is_err() {
                 return bad_request(format!("Invalid header name: {name}"));
             }
-            if hyper::header::HeaderValue::from_str(value).is_err() {
+            if crate::breakpoint::edited_header_value(value).is_err() {
                 return bad_request(format!("Invalid header value for {name}"));
             }
         }

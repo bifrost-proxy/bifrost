@@ -14,7 +14,7 @@ impl ProxyClient {
         let client = Client::builder()
             .proxy(proxy)
             .timeout(Duration::from_secs(30))
-            .danger_accept_invalid_certs(true)
+            .tls_danger_accept_invalid_certs(true)
             .build()?;
 
         Ok(Self {
@@ -79,7 +79,7 @@ impl DirectClient {
     pub fn new() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let client = Client::builder()
             .timeout(Duration::from_secs(30))
-            .danger_accept_invalid_certs(true)
+            .tls_danger_accept_invalid_certs(true)
             .no_proxy()
             .build()?;
 

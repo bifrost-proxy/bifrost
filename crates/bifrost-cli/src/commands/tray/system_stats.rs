@@ -92,7 +92,7 @@ impl SystemStatsMenuLines {
 pub struct SystemStatsSampler {
     last_cpu_ticks: Option<MacCpuTicks>,
     disk_mount_point: Option<PathBuf>,
-    system: System,
+    system: Option<System>,
     cpu_percent: f32,
     cpu_logical_cores: Option<usize>,
     cpu_performance_cores: Option<usize>,
@@ -554,11 +554,11 @@ struct MacMemorySample {
 impl SystemStatsSampler {
     pub fn new(data_dir: &Path) -> Self {
         let last_cpu_ticks = mac_cpu_ticks();
-        let mut system = System::new_with_specifics(
-            RefreshKind::new().with_memory(MemoryRefreshKind::new().with_swap()),
-        );
-        system.refresh_memory_specifics(MemoryRefreshKind::new().with_swap());
-        let load = System::load_average();
+        let system = System::new_with_specifics(
+            RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_swap()),
+        )
+        .ok();
+        let load = System::load_average().unwrap_or_default();
         let memory_total_bytes = mac_memory_total_bytes().unwrap_or(0);
         let memory_pressure_percent = mac_memory_pressure_percent();
         let memory_sample = mac_memory_sample(memory_total_bytes).unwrap_or(MacMemorySample {
@@ -566,15 +566,16 @@ impl SystemStatsSampler {
             compressed_bytes: 0,
             cached_bytes: 0,
         });
-        let swap_total_bytes = Some(system.total_swap());
-        let swap_used_bytes = Some(system.used_swap());
+        let swap_total_bytes = system.as_ref().map(System::total_swap);
+        let swap_used_bytes = system.as_ref().map(System::used_swap);
 
-        let disks = Disks::new_with_refreshed_list();
-        let disk_mount_point = select_disk_mount_point(disks.list(), Some(data_dir));
+        let disks = Disks::new_with_refreshed_list().ok();
+        let disks = disks.as_deref().unwrap_or_default();
+        let disk_mount_point = select_disk_mount_point(disks, Some(data_dir));
         let disk_used_percent = disk_mount_point.as_deref().and_then(disk_usage_percent);
         let (disk_total_bytes, disk_free_bytes) = disk_mount_point
             .as_deref()
-            .map(|mount| disk_space(disks.list(), mount))
+            .map(|mount| disk_space(disks, mount))
             .unwrap_or((None, None));
         Self {
             cpu_percent: 0.0,
@@ -650,7 +651,7 @@ impl SystemStatsSampler {
                 }
                 self.last_cpu_ticks = Some(current_ticks);
             }
-            let load = System::load_average();
+            let load = System::load_average().unwrap_or_default();
             self.load_one = load.one as f32;
             self.load_five = load.five as f32;
             self.load_fifteen = load.fifteen as f32;
@@ -670,10 +671,11 @@ impl SystemStatsSampler {
                 self.memory_compressed_bytes = memory_sample.compressed_bytes;
                 self.memory_cached_bytes = memory_sample.cached_bytes;
             }
-            self.system
-                .refresh_memory_specifics(MemoryRefreshKind::new().with_swap());
-            self.swap_total_bytes = Some(self.system.total_swap());
-            self.swap_used_bytes = Some(self.system.used_swap());
+            if let Some(system) = &mut self.system {
+                system.refresh_memory_specifics(MemoryRefreshKind::nothing().with_swap());
+                self.swap_total_bytes = Some(system.total_swap());
+                self.swap_used_bytes = Some(system.used_swap());
+            }
             self.last_memory_at = Some(now);
         }
 
@@ -683,13 +685,14 @@ impl SystemStatsSampler {
                 .map(|last| now.saturating_duration_since(last) >= disk_refresh_interval)
                 .unwrap_or(true)
         {
-            let disks = Disks::new_with_refreshed_list();
+            let disks = Disks::new_with_refreshed_list().ok();
+            let disks = disks.as_deref().unwrap_or_default();
             self.disk_used_percent = self
                 .disk_mount_point
                 .as_deref()
                 .and_then(disk_usage_percent);
             if let Some(mount) = self.disk_mount_point.as_deref() {
-                let (total, free) = disk_space(disks.list(), mount);
+                let (total, free) = disk_space(disks, mount);
                 self.disk_total_bytes = total;
                 self.disk_free_bytes = free;
             }

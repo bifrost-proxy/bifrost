@@ -214,7 +214,7 @@ pub(super) async fn connect(
 enum Transport {
     Shadowsocks { method: String, password: String },
     Trojan { pin: ProxyPin, password: String },
-    Quic(QuicUpstreamSpec),
+    Quic(Box<QuicUpstreamSpec>),
 }
 
 struct TunnelQuery<'a> {
@@ -318,7 +318,7 @@ fn transport(url: &Url, lookup: impl Fn(&str) -> Option<String>) -> Result<Trans
                         .filter(|v| !v.trim().is_empty())
                 })
                 .unwrap_or_else(|| host.trim_matches(['[', ']']).to_owned());
-            Ok(Transport::Quic(QuicUpstreamSpec {
+            Ok(Transport::Quic(Box::new(QuicUpstreamSpec {
                 protocol: QuicUpstreamProtocol::Hysteria2,
                 host: host.trim_matches(['[', ']']).to_owned(),
                 port,
@@ -331,7 +331,7 @@ fn transport(url: &Url, lookup: impl Fn(&str) -> Option<String>) -> Result<Trans
                 options: Default::default(),
                 udp_relay_mode: TuicUdpRelayMode::Native,
                 tuning: quic_client::current_upstream_tuning(QuicUpstreamProtocol::Hysteria2),
-            }))
+            })))
         }
         "tuic" => {
             let (host, port) = endpoint(url)?;
@@ -358,7 +358,7 @@ fn transport(url: &Url, lookup: impl Fn(&str) -> Option<String>) -> Result<Trans
                     )));
                 }
             };
-            Ok(Transport::Quic(QuicUpstreamSpec {
+            Ok(Transport::Quic(Box::new(QuicUpstreamSpec {
                 protocol: QuicUpstreamProtocol::Tuic,
                 host: host.trim_matches(['[', ']']).to_owned(),
                 port,
@@ -371,7 +371,7 @@ fn transport(url: &Url, lookup: impl Fn(&str) -> Option<String>) -> Result<Trans
                 options: Default::default(),
                 udp_relay_mode,
                 tuning: quic_client::current_upstream_tuning(QuicUpstreamProtocol::Tuic),
-            }))
+            })))
         }
         _ => Err(BifrostError::Config(
             "Unknown encrypted proxy protocol".into(),
@@ -634,7 +634,7 @@ mod tests {
         crate::ensure_crypto_provider();
         let generator = DynamicCertGenerator::new(generate_root_ca().unwrap().into());
         let key = generator.generate_for_domain("127.0.0.1").unwrap();
-        let fingerprint = format!("{:x}", Sha256::digest(key.cert[0].as_ref()));
+        let fingerprint = hex::encode(Sha256::digest(key.cert[0].as_ref()));
         let acceptor = TlsAcceptor::from(TlsConfig::build_server_config(&key).unwrap());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy = format!("https://user:pass@{}", listener.local_addr().unwrap());

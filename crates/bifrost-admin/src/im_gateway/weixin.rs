@@ -7,12 +7,12 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::Duration;
 
-use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyInit};
+use aes::cipher::{block_padding::Pkcs7, BlockModeDecrypt, BlockModeEncrypt, KeyInit};
 use async_trait::async_trait;
 use base64::Engine as _;
 use futures_util::StreamExt;
 use parking_lot::RwLock;
-use rand::RngCore;
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 use tracing::{debug, info, warn};
@@ -1344,7 +1344,7 @@ impl WeixinProvider {
                     "weixin outbound image AES key init failed: {e}"
                 ))
             })?
-            .encrypt_padded_vec_mut::<Pkcs7>(plaintext))
+            .encrypt_padded_vec::<Pkcs7>(plaintext))
     }
 
     fn bytes_to_hex(bytes: &[u8]) -> String {
@@ -1457,7 +1457,7 @@ impl WeixinProvider {
         let base_url = Self::base_url(config);
         let bot_token = Self::bot_token(config)?;
         let mut aes_key = [0u8; 16];
-        rand::thread_rng().fill_bytes(&mut aes_key);
+        rand::rng().fill_bytes(&mut aes_key);
         let aeskey_hex = Self::bytes_to_hex(&aes_key);
         let ciphertext = Self::encrypt_aes_128_ecb(&pending.bytes, &aes_key)?;
         let rawfilemd5 = format!("{:x}", md5::compute(&pending.bytes));
@@ -1849,7 +1849,7 @@ impl WeixinProvider {
                     "weixin media {label} AES key init failed: {e}"
                 ))
             })?
-            .decrypt_padded_vec_mut::<Pkcs7>(ciphertext)
+            .decrypt_padded_vec::<Pkcs7>(ciphertext)
             .map_err(|e| {
                 bifrost_core::BifrostError::Network(format!(
                     "weixin media {label} AES decrypt failed: {e}"

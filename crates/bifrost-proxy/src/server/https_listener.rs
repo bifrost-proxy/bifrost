@@ -99,7 +99,9 @@ impl HttpsListener {
         crate::ensure_crypto_provider();
         let listener = TcpListener::bind(addr).await?;
         let identity = Identity::load(name, dir)?;
-        let mut config = ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+        let mut config = ServerConfig::builder_with_provider(bifrost_tls::crypto_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("TLS 1.3 supported")
             .with_no_client_auth()
             .with_cert_resolver(identity.clone());
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
@@ -205,16 +207,23 @@ impl QuicListener {
     ) -> Result<Self> {
         crate::ensure_crypto_provider();
         let identity = Identity::load(name, &dir.join(auth.protocol()))?;
-        let mut tls = ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+        let mut tls = ServerConfig::builder_with_provider(bifrost_tls::crypto_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("TLS 1.3 supported")
             .with_no_client_auth()
             .with_cert_resolver(identity.clone());
         tls.alpn_protocols = vec![b"h3".to_vec()];
-        tls.send_tls13_tickets = 0;
+        if tuning.zero_rtt_handshake {
+            tls.send_tls13_tickets = 2;
+            tls.max_early_data_size = u32::MAX;
+        } else {
+            tls.send_tls13_tickets = 0;
+        }
         let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
             .map_err(|e| BifrostError::Config(e.to_string()))?;
         let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(crypto));
-        cfg.transport_config(auth.transport(tuning));
-        let endpoint = quic::socket::bind_server_endpoint(cfg.clone(), addr, tuning)?;
+        cfg.transport_config(auth.transport(&tuning));
+        let endpoint = quic::socket::bind_server_endpoint(cfg.clone(), addr, &tuning)?;
         Ok(Self {
             identity,
             endpoint,
@@ -811,10 +820,9 @@ mod tests {
         let addr = "127.0.0.1:0".parse().unwrap();
         let bind = || HttpsListener::bind(addr, "127.0.0.1".into(), &dir);
         let initial = bind().await.unwrap();
-        let hash = format!(
-            "{:x}",
-            Sha256::digest(initial.identity.ca.certificate_der().unwrap().as_ref())
-        );
+        let hash = hex::encode(Sha256::digest(
+            initial.identity.ca.certificate_der().unwrap().as_ref(),
+        ));
         let first_port = initial.listener.local_addr().unwrap().port();
         let state = Arc::new(bifrost_admin::AdminState::new(first_port));
         let unconfigured_proxy =
@@ -835,7 +843,7 @@ mod tests {
         roots
             .add(CertificateDer::from_pem_slice(public.ca_pem.as_bytes()).unwrap())
             .unwrap();
-        let client = rustls::ClientConfig::builder()
+        let client = bifrost_tls::client_config_builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
         let connector = tokio_rustls::TlsConnector::from(Arc::new(client));

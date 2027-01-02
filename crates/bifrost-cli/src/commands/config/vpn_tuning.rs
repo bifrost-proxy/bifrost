@@ -19,7 +19,7 @@ const TUNNEL_FIELDS: [&str; 9] = [
     "prefer_ipv4_direct",
 ];
 
-const QUIC_FIELDS: [&str; 18] = [
+const QUIC_FIELDS: [&str; 23] = [
     "congestion_control",
     "auto_cubic_max_rtt_ms",
     "bbr_initial_window_bytes",
@@ -38,6 +38,11 @@ const QUIC_FIELDS: [&str; 18] = [
     "max_idle_timeout_secs",
     "keep_alive_interval_secs",
     "hysteria_cc_rx_bps",
+    "zero_rtt_handshake",
+    "port_hopping",
+    "hop_interval_secs",
+    "pool_max_connections",
+    "pool_streams_per_connection",
 ];
 
 pub fn is_vpn_key(key: &str) -> bool {
@@ -134,7 +139,37 @@ fn parse_quic_value(field: &str, raw: &str) -> Result<Value> {
             };
             serde_json::to_value(cc).map_err(|e| BifrostError::Config(e.to_string()))
         }
-        "segmentation_offload" => Ok(Value::Bool(parse_bool(raw).map_err(BifrostError::Config)?)),
+        "segmentation_offload" | "zero_rtt_handshake" => {
+            Ok(Value::Bool(parse_bool(raw).map_err(BifrostError::Config)?))
+        }
+        "port_hopping" => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("none")
+                || trimmed.eq_ignore_ascii_case("null")
+                || trimmed.eq_ignore_ascii_case("off")
+            {
+                Ok(Value::Null)
+            } else {
+                bifrost_storage::QuicTuning::parse_port_hopping(trimmed)
+                    .map_err(|e| BifrostError::Config(format!("{field}: {e}")))?;
+                Ok(Value::String(trimmed.to_string()))
+            }
+        }
+        "pool_max_connections" => {
+            let parsed = raw
+                .trim()
+                .parse::<u8>()
+                .map_err(|e| BifrostError::Config(format!("{field}: {e}")))?;
+            Ok(Value::Number(parsed.into()))
+        }
+        "pool_streams_per_connection" => {
+            let parsed = raw
+                .trim()
+                .parse::<u16>()
+                .map_err(|e| BifrostError::Config(format!("{field}: {e}")))?;
+            Ok(Value::Number(parsed.into()))
+        }
         "bbr_initial_window_bytes"
         | "send_window_bytes"
         | "stream_receive_window_bytes"
@@ -166,10 +201,10 @@ fn parse_quic_value(field: &str, raw: &str) -> Result<Value> {
 
 fn select_quic_protocol(quic: &VpnQuic, protocol: &str) -> QuicTuning {
     match protocol {
-        "hysteria2" => quic.hysteria2,
-        "tuic" => quic.tuic,
-        "upstream_hysteria2" => quic.upstream_hysteria2,
-        "upstream_tuic" => quic.upstream_tuic,
+        "hysteria2" => quic.hysteria2.clone(),
+        "tuic" => quic.tuic.clone(),
+        "upstream_hysteria2" => quic.upstream_hysteria2.clone(),
+        "upstream_tuic" => quic.upstream_tuic.clone(),
         _ => unreachable!(),
     }
 }
@@ -678,6 +713,31 @@ mod tests {
         assert_eq!(
             parse_quic_value("segmentation_offload", "on").unwrap(),
             json!(true)
+        );
+        assert_eq!(
+            parse_quic_value("zero_rtt_handshake", "false").unwrap(),
+            json!(false)
+        );
+        assert_eq!(
+            parse_quic_value("port_hopping", "20000-50000").unwrap(),
+            json!("20000-50000")
+        );
+        assert_eq!(
+            parse_quic_value("port_hopping", "none").unwrap(),
+            Value::Null
+        );
+        assert!(parse_quic_value("port_hopping", "50000-20000").is_err());
+        assert_eq!(
+            parse_quic_value("hop_interval_secs", "45").unwrap(),
+            json!(45)
+        );
+        assert_eq!(
+            parse_quic_value("pool_max_connections", "4").unwrap(),
+            json!(4)
+        );
+        assert_eq!(
+            parse_quic_value("pool_streams_per_connection", "2").unwrap(),
+            json!(2)
         );
         assert_eq!(
             parse_quic_value("bbr_initial_window_bytes", "128KB").unwrap(),

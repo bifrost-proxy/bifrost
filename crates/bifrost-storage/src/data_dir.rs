@@ -64,7 +64,7 @@ pub fn data_dir_fingerprint_for(path: &std::path::Path) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"bifrost-data-dir-v1\0");
     hasher.update(resolved.to_string_lossy().as_bytes());
-    format!("{:x}", hasher.finalize())
+    hex::encode(hasher.finalize())
 }
 
 /// Return the identity of the active Bifrost data directory.

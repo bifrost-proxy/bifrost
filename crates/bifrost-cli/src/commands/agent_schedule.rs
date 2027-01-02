@@ -12,14 +12,17 @@ fn schedule_url(host: &str, port: u16, path: &str) -> String {
 }
 
 fn parse_ureq_response(
-    result: std::result::Result<ureq::Response, ureq::Error>,
+    result: std::result::Result<
+        bifrost_core::admin_http::Response,
+        bifrost_core::admin_http::Error,
+    >,
     context: &str,
 ) -> Result<Value> {
     match result {
         Ok(resp) => resp
             .into_json()
             .map_err(|e| BifrostError::Parse(format!("{context}: parse response JSON: {e}"))),
-        Err(ureq::Error::Status(code, resp)) => {
+        Err(bifrost_core::admin_http::Error::Status(code, resp)) => {
             let body = resp.into_string().unwrap_or_default();
             let detail = serde_json::from_str::<Value>(&body)
                 .ok()
@@ -38,7 +41,10 @@ fn parse_ureq_response(
     }
 }
 
-fn with_caller_session(req: ureq::Request, caller_session: Option<&str>) -> ureq::Request {
+fn with_caller_session(
+    req: bifrost_core::admin_http::Request,
+    caller_session: Option<&str>,
+) -> bifrost_core::admin_http::Request {
     let session = caller_session
         .map(str::trim)
         .filter(|value| !value.is_empty())

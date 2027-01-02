@@ -52,7 +52,7 @@
 | [search-include-body.md](./search-include-body.md) | Search Include Body/Headers 与 Traffic Batch Get | 8 | 五种搜索格式、body 截断、批量 ID/序号与缺失项、显式 json-pretty、非法 include |
 | [traffic-replay.md](./traffic-replay.md) | Traffic Export 与 Replay | 8 | `traffic export` 导出 curl/HAR，`traffic replay` 支持 JSON Patch、refresh-auth、旧字段兼容，并验证 admin `success:false` 时 CLI 非 0 退出、压缩 JSON Patch 后重压，以及 WebUI 导入压缩请求后按明文语义发送 |
 | [cli-ca-cert.md](./cli-ca-cert.md) | CLI CA 证书管理 | 13 | Linux CA 轮换与信任隔离， ca generate/export/info/install 命令，含强制重新生成、指定路径导出、证书格式验证 |
-| [quickjs-pool.md](./quickjs-pool.md) | QuickJS 进程池 | 4 | 模式分流、延迟、超时、异常恢复、轮换和回收 |
+| [quickjs-pool.md](./quickjs-pool.md) | QuickJS 进程池 | 6 | 模式分流、延迟、超时、异常恢复、轮换、全局预算、提前回收和性能门禁 |
 | [cli-values-scripts.md](./cli-values-scripts.md) | CLI Values 与 Scripts | 32 | value/script 完整生命周期、运行态 CLI→Admin API 即时同步、异常 fail-closed、离线兼容和资源消耗回归 |
 | [cli-whitelist.md](./cli-whitelist.md) | CLI 白名单管理 | 31 | whitelist 全子命令：list/add/remove/allow-lan/status/mode/pending/approve/reject/clear-pending/add-temporary/remove-temporary |
 | [cli-admin.md](./cli-admin.md) | CLI Admin 管理 | 14 | admin remote status/enable/disable、admin passwd、admin revoke-all、admin audit |
@@ -78,7 +78,7 @@
 | [cli-tray-dashboard.md](./cli-tray-dashboard.md) | CLI 托盘 Dashboard Header | 6 | macOS 托盘下拉菜单顶部 rich dashboard header，覆盖 CPU 核心拓扑、Memory 主值与顶部 MEM 同口径且保留 pressure 健康状态、长 Memory comp/cache/swap 明细不裁剪、Disk free/read/write IOKit 采样与 collecting fallback、Network up/down 与底部分隔线、顶部 status item 与 dashboard 菜单展开期间同步刷新、底部 Bifrost 状态和版本、颜色区分和菜单打开期间刷新不关闭 |
 | [mobile-availability-terminal.md](./mobile-availability-terminal.md) | 移动端可用性终端面板 | 17 | start 前台默认展示移动端可用性检查面板，有效 LAN/公网 IP 过滤、紧凑短链接二维码随网络变化刷新、非 TTY/CI 重定向默认不输出二维码、最近活跃设备状态颜色、设备级状态不继承 session 聚合状态、设备列表按 IP 稳定排序、WebView 不再渲染 probe event 列表、同设备刷新去重、终端 Access Control Yes/No 审批入口、pending 输入保护、Web UI 审批自动同步、启动控制台噪声回归，HTTPS Trust Check 走 CONNECT 代理且命中 TLS 拦截时不返回 502，active trust-probe HTTP absolute-form 探测经代理进入时不能计为成功，probe listener 健康复用、60 秒 idle 停止/stale 自愈，create session 返回实际绑定 probePort，公开页对代理接管 direct probe 给出明确提示、设备类型从 User-Agent 推断避免 unknown、前台 Ctrl-C 停止不需要额外回车，以及手机公开页证书未信任状态窄屏不闪烁 |
 | [docs-implementation-sync.md](./docs-implementation-sync.md) | Docs 与实现同步质检 | 10 | docs/CLI/Scripts/规则协议说明与当前 `bifrost --help`、traffic/search/remote file help、ScriptType::Parser、bp/devtools/upstreamUnsafeSsl 协议、过滤器 resolver 边界、workspace crate 架构索引、Markdown 相对链接、规则语法示例，以及 IM CLI 交互式配置/Skill 安装说明保持一致 |
-| [rust-dependency-audit-ci.md](./rust-dependency-audit-ci.md) | Rust Dependency Audit CI | 15 | 使用 cargo-deny、cargo-udeps 与 cargo-audit 进行 Rust 依赖审计，验证 CI/local-ci 接入、Dependabot Rust Security 漏洞项修复、可安全处理 Quality 告警修复、剩余 upstream GTK/Tauri informational warning 分类，Traffic DB detail blob 读写、SQLite 无符号整数、自维护时间包、定时任务与 Skill 元数据兼容性 |
+| [rust-dependency-audit-ci.md](./rust-dependency-audit-ci.md) | Rust Dependency Audit CI | 18 | 使用 cargo-deny、cargo-udeps 与 cargo-audit 进行 Rust 依赖审计，验证 CI/local-ci 接入、Dependabot Rust Security 漏洞项修复、可安全处理 Quality 告警修复、上游维护告警分类、分片压缩 WebSocket 回放与 Windows 空请求，Traffic DB detail blob 读写、SQLite 无符号整数、自维护时间包、定时任务与 Skill 元数据兼容性 |
 | [e2e-script-startup.md](./e2e-script-startup.md) | E2E Script Startup | 2 | E2E 脚本启动 Bifrost 测试服务时默认禁用 Sync 自动登录弹窗，公共 helper 与直接启动脚本均受静态守卫覆盖；Sync 登录预检专用脚本在父环境默认禁用时仍只通过 dry-run 文件验证弹窗行为 |
 | [rule-filter-routing-diagnostics.md](./rule-filter-routing-diagnostics.md) | 规则过滤与网络包诊断 | 9 | `includeFilter:///account` 按普通前缀匹配 `/account-center`，多个 `includeFilter` 按 OR 组合，`includeFilter://webpack-hmr` 自动补 `/`，`*/resource/` 匹配目录子资源且 exclude 优先；长 `excludeFilter` 链与 Whistle URL wildcard 可跳过当前规则，`upstreamUnsafeSsl://true` 按规则放行不安全 HTTPS 上游，Traffic 详情与 network `.bifrost` 导出保留实际转发诊断字段，专用 fixture 不被通用 runner 误收集 |
 | [multi-demand-resolver.md](./multi-demand-resolver.md) | 多需求 Resolver 两相缓存 | 6 | 同 URL 多条 `x-feature-env` header 分流规则在 resolver 候选缓存命中后仍按当前请求重新评估 filter gate，覆盖转发、请求/响应修改、状态替换、redirect/statusCode 直接代理决策、excludeFilter 和 skip filter |
@@ -238,7 +238,7 @@
 | [vpn-macos-strict.md](./vpn-macos-strict.md) | macOS 严格路由 | 1 | 单栈 TUN 的 IPv6 保护、IPv4 收发与退出恢复 |
 | [vpn-system-ech.md](./vpn-system-ech.md) | 原生 VPN 路由与 ECH | 5 | 系统 TCP、严格路由、WireGuard 多对端和全局路由、ECH 握手及错误配置 |
 | [vpn-multipath.md](./vpn-multipath.md) | 多节点与规则刷新 | 23 | 前台会话联动、网关分发、多跳回滚、真实订阅刷新、工具箱、UDP 改写与撤权、HY2 容量与 TUN 路由、匹配与 DNS、本机代理、自定义 SRS、公钥固定、WebSocket、进程分流、本机 Clash 控制、HY2 跳端口、TUIC 会话恢复、H2Mux、SS HTTP 封装与 WireGuard 跨网段回程 |
-| [vpn-sg-startup.md](./vpn-sg-startup.md) | QUIC 单流启动 | 9 | Hysteria2 快速首包、SG 公网原生与 sing-box 交错对照、UTM 受控丢包恢复、四流长测、队列突发断流回归、流控计数与重传缓冲、有界乱序接收、排队和突发丢包后的恢复、接收端自适应分级调度与碎片保护回归 |
+| [vpn-sg-startup.md](./vpn-sg-startup.md) | QUIC 单流启动 | 10 | Hysteria2 快速首包与 0-RTT、队列感知安全 Brutal、SG 公网原生与 sing-box 交错对照、UTM 受控丢包恢复、四流/十六流弹性多连接池、端口跳跃与黑洞 <2s 熔断、Linux GSO 自动回退、双向（下行+上行）全矩阵与碎片保护回归 |
 | [vpn-load.md](./vpn-load.md) | 原生 VPN 压测 | 3 | 四种网关协议的吞吐与双端计数、WireGuard 私网短连接、UDP 配额与单连接长尾回归 |
 | [native-private-vpn.md](./native-private-vpn.md) | 三平台原生私网客户端 | 5 | 直连握手、私网 DNS、管理端互通、热撤权、网卡收发、Ping 和释放 |
 | [private-dns-retry.md](./private-dns-retry.md) | 私网 DNS 丢包恢复 | 2 | 首包丢失、重试上限、实时撤权 |

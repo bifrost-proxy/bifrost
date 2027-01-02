@@ -113,7 +113,7 @@ fn official_manifest_client(
 ) -> Result<reqwest::blocking::Client, reqwest::Error> {
     // The configured download mirror and opt-in TLS overrides are transport
     // settings. Neither may influence the authorization to install an archive.
-    let builder = bifrost_core::direct_blocking_reqwest_client_builder();
+    let builder = bifrost_core::http_client::webpki_blocking_client_builder();
     let builder = if let Some(proxy) = proxy {
         builder.proxy(proxy)
     } else {
@@ -121,9 +121,6 @@ fn official_manifest_client(
     };
     builder
         .https_only(true)
-        .tls_built_in_root_certs(true)
-        .tls_built_in_webpki_certs(true)
-        .tls_built_in_native_certs(false)
         .connect_timeout(Duration::from_secs(tuning.connect_timeout_secs))
         .timeout(Duration::from_secs(tuning.download_timeout_secs))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
@@ -550,6 +547,31 @@ mod tests {
 
         let no_ca = download_file_with_progress(&url, &output, tuning).unwrap_err();
         assert!(no_ca.to_string().to_lowercase().contains("cert"));
+
+        // A local CA can authenticate an Admin endpoint but must not be
+        // allowed to authorize release checksums, even when already cached.
+        let previous = env::var_os("SSL_CERT_FILE");
+        env::set_var("SSL_CERT_FILE", &ca);
+        bifrost_core::invalidate_native_certificate_cache();
+        let direct = bifrost_core::direct_blocking_reqwest_client_builder()
+            .timeout(Duration::from_secs(8))
+            .build()
+            .unwrap()
+            .get(&url)
+            .send();
+        let official = official_manifest_client(tuning, None)
+            .unwrap()
+            .get(&url)
+            .send();
+        match previous {
+            Some(value) => env::set_var("SSL_CERT_FILE", value),
+            None => env::remove_var("SSL_CERT_FILE"),
+        }
+        bifrost_core::invalidate_native_certificate_cache();
+        assert!(direct.unwrap().status().is_success());
+        assert!(bifrost_core::http_client::is_unknown_ca_tls_error(
+            &official.unwrap_err()
+        ));
 
         env::set_var("BIFROST_GITHUB_CA_BUNDLE", ca);
         download_file_with_progress(&url, &output, tuning).unwrap();

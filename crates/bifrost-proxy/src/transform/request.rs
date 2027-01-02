@@ -102,7 +102,7 @@ fn apply_req_header_replace(
                 if let Ok(current_str) = current_value.to_str() {
                     let new_value = current_str.replace(&rule.pattern, &rule.replacement);
 
-                    if let Ok(new_header_value) = new_value.parse::<HeaderValue>() {
+                    if let Ok(new_header_value) = HeaderValue::from_bytes(new_value.as_bytes()) {
                         if verbose_logging {
                             info!(
                                 "[{}] [REQ_HEADER_REPLACE] {} : \"{}\" -> \"{}\"",
@@ -127,9 +127,10 @@ fn apply_req_headers(
     ctx: &RequestContext,
 ) {
     for (name, value) in &rules.req_headers {
-        if let (Ok(header_name), Ok(header_value)) =
-            (name.parse::<HeaderName>(), value.parse::<HeaderValue>())
-        {
+        if let (Ok(header_name), Ok(header_value)) = (
+            name.parse::<HeaderName>(),
+            HeaderValue::from_bytes(value.as_bytes()),
+        ) {
             if verbose_logging {
                 let old_value = parts
                     .headers
@@ -290,7 +291,7 @@ fn apply_req_ua(
     ctx: &RequestContext,
 ) {
     if let Some(ref ua) = rules.ua {
-        if let Ok(header_value) = ua.parse::<HeaderValue>() {
+        if let Ok(header_value) = HeaderValue::from_bytes(ua.as_bytes()) {
             if verbose_logging {
                 let old_ua = parts
                     .headers
@@ -313,7 +314,7 @@ fn apply_req_referer(
     ctx: &RequestContext,
 ) {
     if let Some(ref referer) = rules.referer {
-        if let Ok(header_value) = referer.parse::<HeaderValue>() {
+        if let Ok(header_value) = HeaderValue::from_bytes(referer.as_bytes()) {
             if verbose_logging {
                 let old_referer = parts
                     .headers
@@ -340,7 +341,7 @@ fn apply_req_type(
 ) {
     if let Some(ref content_type) = rules.req_type {
         let expanded = expand_content_type_shortcut(content_type);
-        if let Ok(value) = expanded.parse::<HeaderValue>() {
+        if let Ok(value) = HeaderValue::from_bytes(expanded.as_bytes()) {
             if verbose_logging {
                 let old_value = parts
                     .headers
@@ -408,7 +409,7 @@ fn apply_forwarded_for(
             forwarded_for.clone()
         };
 
-        if let Ok(header_value) = new_value.parse::<HeaderValue>() {
+        if let Ok(header_value) = HeaderValue::from_bytes(new_value.as_bytes()) {
             if verbose_logging {
                 let old_value = parts
                     .headers
@@ -558,7 +559,13 @@ mod tests {
             .req_headers
             .push(("X-Another".to_string(), "another-value".to_string()));
 
+        rules.req_headers.push(("X-Note".into(), "中文".into()));
+        rules
+            .req_headers
+            .push(("X-Invalid".into(), "a\r\nb".into()));
         apply_req_rules(&mut parts, &rules, false, &ctx);
+        assert_eq!(parts.headers["x-note"].as_bytes(), "中文".as_bytes());
+        assert!(!parts.headers.contains_key("x-invalid"));
 
         assert_eq!(
             parts

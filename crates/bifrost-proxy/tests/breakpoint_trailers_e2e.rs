@@ -167,7 +167,7 @@ async fn run_trailers_regression(
                 assert!(String::from_utf8(connect_response).unwrap().contains("200"));
                 let mut roots = rustls::RootCertStore::empty();
                 roots.add(ca.certificate_der().unwrap()).unwrap();
-                let mut config = rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+                let mut config = bifrost_tls::client_config_builder().with_root_certificates(roots).with_no_client_auth();
                 config.alpn_protocols = vec![b"h2".to_vec()];
                 let tls = tokio_rustls::TlsConnector::from(Arc::new(config)).connect("127.0.0.1".try_into().unwrap(), socket).await.unwrap();
                 assert_eq!(tls.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));

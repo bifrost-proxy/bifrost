@@ -78,9 +78,7 @@ fn macos_app_quit_menu_enters_desktop_shutdown_coordinator() {
 
 #[test]
 fn macos_info_plist_declares_computer_use_tcc_usage_descriptions() {
-    let plist_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Info.plist");
-    let raw = fs::read_to_string(&plist_path)
-        .expect("desktop/src-tauri/Info.plist must exist for Tauri v2 bundle merge");
+    let raw = include_str!("../Info.plist");
     assert!(
         raw.contains("<key>NSAppleEventsUsageDescription</key>"),
         "Info.plist must declare NSAppleEventsUsageDescription for macOS Automation TCC"
@@ -95,6 +93,9 @@ fn macos_info_plist_declares_computer_use_tcc_usage_descriptions() {
     );
     #[cfg(target_os = "macos")]
     {
+        let dir = tempfile::tempdir().expect("temporary plist directory");
+        let plist_path = dir.path().join("Info.plist");
+        fs::write(&plist_path, raw).expect("write bundled plist for validation");
         let status = Command::new("plutil")
             .arg("-lint")
             .arg(&plist_path)
@@ -216,7 +217,6 @@ fn spawn_delayed_health_server(delay: Duration, status: u16) -> (u16, thread::Jo
     (port, handle)
 }
 
-#[cfg(unix)]
 fn spawn_persistent_health_server(stop: Arc<AtomicBool>) -> (u16, thread::JoinHandle<()>) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind health server");
     listener

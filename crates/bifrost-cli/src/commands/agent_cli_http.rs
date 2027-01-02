@@ -124,14 +124,19 @@ impl AdminJsonClient {
         admin_client::api_url(self.port, api_path)
     }
 
-    fn agent(&self, read_timeout: Duration) -> ureq::Agent {
+    fn agent(&self, read_timeout: Duration) -> bifrost_core::admin_http::Agent {
         direct_ureq_agent_builder()
             .timeout_connect(Duration::from_secs(5))
             .timeout_read(read_timeout)
             .build()
     }
 
-    fn req(&self, agent: &ureq::Agent, method: &str, api_path: &str) -> ureq::Request {
+    fn req(
+        &self,
+        agent: &bifrost_core::admin_http::Agent,
+        method: &str,
+        api_path: &str,
+    ) -> bifrost_core::admin_http::Request {
         let url = self.url(api_path);
         if self.base_url_override.is_some() {
             agent.request(method, &url)
@@ -174,7 +179,10 @@ impl AdminJsonClient {
         match resp {
             Ok(ok) => {
                 let status = ok.status();
-                let content_type = ok.content_type().to_ascii_lowercase();
+                let content_type = ok
+                    .header("content-type")
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
                 if content_type.contains("text/event-stream") {
                     let deadline = Instant::now() + self.timeout;
                     let reader = BufReader::new(ok.into_reader());
@@ -229,9 +237,9 @@ fn extract_err_msg(body: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-fn map_ureq_err(err: ureq::Error, api_path: &str) -> AgentCliError {
+fn map_ureq_err(err: bifrost_core::admin_http::Error, api_path: &str) -> AgentCliError {
     match err {
-        ureq::Error::Status(status, resp) => {
+        bifrost_core::admin_http::Error::Status(status, resp) => {
             let body = resp.into_string().unwrap_or_default();
             let msg = extract_err_msg(&body)
                 .unwrap_or_else(|| format!("HTTP {status} from {api_path}: {body}"));
@@ -245,7 +253,7 @@ fn map_ureq_err(err: ureq::Error, api_path: &str) -> AgentCliError {
                 _ => AgentCliError::new("API_ERROR", msg),
             }
         }
-        ureq::Error::Transport(err) => {
+        bifrost_core::admin_http::Error::Transport(err) => {
             let detail = err.to_string();
             if detail.to_ascii_lowercase().contains("timed out") {
                 return AgentCliError::timeout(format!("request timed out: {detail}"));
@@ -263,7 +271,7 @@ fn map_ureq_err(err: ureq::Error, api_path: &str) -> AgentCliError {
 }
 
 fn parse_text_response(
-    resp: Result<ureq::Response, ureq::Error>,
+    resp: Result<bifrost_core::admin_http::Response, bifrost_core::admin_http::Error>,
     api_path: &str,
 ) -> AgentCliResult<String> {
     match resp {
@@ -399,7 +407,7 @@ pub(crate) fn parse_sse_stream_reader<R: BufRead>(
 }
 
 fn parse_json_response(
-    resp: Result<ureq::Response, ureq::Error>,
+    resp: Result<bifrost_core::admin_http::Response, bifrost_core::admin_http::Error>,
     api_path: &str,
 ) -> AgentCliResult<Value> {
     let text = parse_text_response(resp, api_path)?;

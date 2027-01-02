@@ -27,7 +27,7 @@ use tokio_rustls::rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme}
 use tokio_rustls::TlsConnector;
 
 fn make_insecure_test_client_config(alpn_protocols: Vec<Vec<u8>>) -> ClientConfig {
-    let mut client_config = ClientConfig::builder()
+    let mut client_config = bifrost_tls::client_config_builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(NoVerifier))
         .with_no_client_auth();
@@ -125,7 +125,6 @@ async fn start_flaky_h2_fallback_tls_server(
     body: Bytes,
     content_type: &'static str,
 ) -> FlakyH2FallbackTlsServer {
-    use tokio_rustls::rustls;
     use tokio_rustls::rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
     use tokio_rustls::TlsAcceptor;
 
@@ -141,7 +140,7 @@ async fn start_flaky_h2_fallback_tls_server(
     let certs = vec![cert.der().clone()];
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der));
 
-    let mut server_config = rustls::ServerConfig::builder()
+    let mut server_config = bifrost_tls::server_config_builder()
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .unwrap();
@@ -334,7 +333,6 @@ async fn start_tls_websocket_echo_server(
     ready_tx: oneshot::Sender<u16>,
     negotiated_alpn: Arc<Mutex<Vec<Option<Vec<u8>>>>>,
 ) {
-    use tokio_rustls::rustls;
     use tokio_rustls::rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
     use tokio_rustls::TlsAcceptor;
 
@@ -351,7 +349,7 @@ async fn start_tls_websocket_echo_server(
     let certs = vec![cert.der().clone()];
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der));
 
-    let mut server_config = rustls::ServerConfig::builder()
+    let mut server_config = bifrost_tls::server_config_builder()
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .unwrap();
@@ -491,7 +489,6 @@ async fn start_tls_websocket_header_probe_server(
     ready_tx: oneshot::Sender<u16>,
     captured_request: Arc<Mutex<Option<String>>>,
 ) {
-    use tokio_rustls::rustls;
     use tokio_rustls::rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
     use tokio_rustls::TlsAcceptor;
 
@@ -508,7 +505,7 @@ async fn start_tls_websocket_header_probe_server(
     let certs = vec![cert.der().clone()];
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der));
 
-    let mut server_config = rustls::ServerConfig::builder()
+    let mut server_config = bifrost_tls::server_config_builder()
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .unwrap();

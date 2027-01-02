@@ -110,7 +110,7 @@ fn entry_key(provider_id: &str, account_id: &str) -> String {
     hasher.update(provider_id.trim().as_bytes());
     hasher.update([0]);
     hasher.update(account_id.trim().as_bytes());
-    format!("{:x}", hasher.finalize())
+    hex::encode(hasher.finalize())
 }
 
 #[cfg(unix)]

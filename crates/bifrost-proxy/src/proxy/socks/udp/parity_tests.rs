@@ -55,7 +55,7 @@ fn make_test_inspector(
     });
     let mut roots = rustls::RootCertStore::empty();
     roots.add(ca.certificate_der().unwrap()).unwrap();
-    let mut client_tls = rustls::ClientConfig::builder()
+    let mut client_tls = bifrost_tls::client_config_builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
     client_tls.alpn_protocols = vec![b"h3".to_vec()];

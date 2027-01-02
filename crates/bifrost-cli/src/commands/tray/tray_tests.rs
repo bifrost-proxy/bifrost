@@ -1,5 +1,5 @@
     use super::*;
-    use std::io::{Read, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
@@ -13,13 +13,20 @@
         let seen_for_thread = Arc::clone(&seen);
         let handle = thread::spawn(move || {
             for (status_line, body) in responses {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut buffer = [0_u8; 2048];
-                let n = stream.read(&mut buffer).unwrap();
-                let request = String::from_utf8_lossy(&buffer[..n]);
-                if let Some(first_line) = request.lines().next() {
-                    seen_for_thread.lock().unwrap().push(first_line.to_string());
-                }
+                // A TCP probe has no request. Only consume a fixture after all
+                // headers of the tray's bodyless GET or PUT have arrived.
+                let mut stream = loop {
+                    let (stream, _) = listener.accept().unwrap();
+                    stream.set_read_timeout(Some(HTTP_READ_TIMEOUT)).unwrap();
+                    let mut lines = BufReader::new(&stream).lines();
+                    let Some(first_line) = lines.next() else {
+                        continue;
+                    };
+                    let request = first_line.unwrap();
+                    assert!(lines.any(|line| line.unwrap().is_empty()), "truncated request");
+                    seen_for_thread.lock().unwrap().push(request);
+                    break stream;
+                };
                 let response = format!(
                     "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -28,6 +35,23 @@
             }
         });
         (format!("http://{addr}/_bifrost/"), seen, handle)
+    }
+
+    #[test]
+    fn tray_mock_waits_for_complete_headers_after_an_empty_probe() {
+        let (url, seen, handle) = spawn_test_http_server(vec![("HTTP/1.1 200 OK", "ok")]);
+        let addr = url.strip_prefix("http://").unwrap().split('/').next().unwrap();
+        drop(std::net::TcpStream::connect(addr).unwrap());
+        let mut stream = std::net::TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(HTTP_READ_TIMEOUT)).unwrap();
+        let long_header = "x".repeat(4096);
+        write!(stream, "PUT /rule HTTP/1.1\r\nHost: localhost\r\nX-Test: {long_header}\r\n").unwrap();
+        stream.write_all(b"Content-Length: 0\r\n\r\n").unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        handle.join().unwrap();
+        assert!(response.ends_with("\r\n\r\nok"));
+        assert_eq!(*seen.lock().unwrap(), ["PUT /rule HTTP/1.1"]);
     }
 
     fn sample_runtime() -> RuntimeInfo {

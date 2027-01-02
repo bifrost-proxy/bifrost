@@ -246,14 +246,15 @@ async fn app_upgrade_releases_live_nested_mcp_only_after_validation() {
     let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
     assert_eq!(reply["id"], 1);
 
-    let mut system = System::new();
+    let mut system = System::new().unwrap();
     system.refresh_processes_specifics(
         ProcessesToUpdate::Some(&[
             Pid::from_u32(shell_pid),
             Pid::from_u32(mcp_pid),
             Pid::from_u32(ordinary_pid),
         ]),
-        ProcessRefreshKind::new()
+        true,
+        ProcessRefreshKind::nothing()
             .with_exe(UpdateKind::Always)
             .with_cmd(UpdateKind::Always),
     );

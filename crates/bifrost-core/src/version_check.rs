@@ -538,9 +538,9 @@ pub fn is_newer_version(current: &str, latest: &str) -> bool {
     compare_versions(latest, current) == std::cmp::Ordering::Greater
 }
 
-pub fn classify_ureq_error(err: &ureq::Error) -> &'static str {
+pub fn classify_ureq_error(err: &crate::admin_http::Error) -> &'static str {
     match err {
-        ureq::Error::Status(status, _) => {
+        crate::admin_http::Error::Status(status, _) => {
             if *status == 403 {
                 "GitHub API rate limit exceeded"
             } else if *status == 404 {
@@ -549,12 +549,15 @@ pub fn classify_ureq_error(err: &ureq::Error) -> &'static str {
                 "HTTP error from GitHub API"
             }
         }
-        ureq::Error::Transport(transport) => match transport.kind() {
-            ureq::ErrorKind::Dns => "DNS resolution failed (check network connectivity)",
-            ureq::ErrorKind::ConnectionFailed => {
+        crate::admin_http::Error::Transport(transport) => match transport {
+            ureq::Error::HostNotFound => "DNS resolution failed (check network connectivity)",
+            ureq::Error::ConnectionFailed => {
                 "connection failed (GitHub may be unreachable from your network)"
             }
-            ureq::ErrorKind::Io => {
+            ureq::Error::Timeout(_) => {
+                "connection timed out (GitHub may be unreachable from your network)"
+            }
+            ureq::Error::Io(_) => {
                 let msg = transport.to_string().to_lowercase();
                 if msg.contains("timed out") || msg.contains("timeout") {
                     "connection timed out (GitHub may be unreachable from your network)"
@@ -562,12 +565,14 @@ pub fn classify_ureq_error(err: &ureq::Error) -> &'static str {
                     "network I/O error"
                 }
             }
-            ureq::ErrorKind::ProxyConnect | ureq::ErrorKind::ProxyUnauthorized => {
+            ureq::Error::ConnectProxyFailed(_) | ureq::Error::InvalidProxyUrl => {
                 "proxy-related error"
             }
-            ureq::ErrorKind::InvalidUrl | ureq::ErrorKind::UnknownScheme => "invalid URL",
-            ureq::ErrorKind::TooManyRedirects => "too many redirects",
-            ureq::ErrorKind::InsecureRequestHttpsOnly => "TLS/SSL configuration error",
+            ureq::Error::BadUri(_) | ureq::Error::Http(_) => "invalid URL",
+            ureq::Error::TooManyRedirects => "too many redirects",
+            ureq::Error::RequireHttpsOnly(_) | ureq::Error::Tls(_) | ureq::Error::Rustls(_) => {
+                "TLS/SSL configuration error"
+            }
             _ => "network error",
         },
     }
@@ -2617,6 +2622,45 @@ without proper structure
             "boom"
         );
         assert_eq!(format!("{}", FetchError::Parse("bad".to_string())), "bad");
+    }
+
+    #[test]
+    fn classify_ureq_error_preserves_status_and_transport_diagnostics() {
+        for (status, expected) in [
+            (403, "GitHub API rate limit exceeded"),
+            (404, "GitHub API endpoint not found"),
+            (503, "HTTP error from GitHub API"),
+        ] {
+            let url = spawn_release_page_server(vec![(status, "{}".into())]);
+            let error = crate::direct_ureq_agent().get(&url).call().unwrap_err();
+            assert_eq!(classify_ureq_error(&error), expected);
+        }
+        for (error, hint) in [
+            (ureq::Error::ConnectionFailed, "connection failed"),
+            (
+                ureq::Error::Timeout(ureq::Timeout::Global),
+                "connection timed out",
+            ),
+            (
+                ureq::Error::Io(std::io::Error::other("timeout")),
+                "connection timed out",
+            ),
+            (
+                ureq::Error::Io(std::io::Error::other("reset")),
+                "network I/O error",
+            ),
+            (ureq::Error::InvalidProxyUrl, "proxy-related error"),
+            (ureq::Error::TooManyRedirects, "too many redirects"),
+            (
+                ureq::Error::Tls("invalid certificate"),
+                "TLS/SSL configuration error",
+            ),
+        ] {
+            assert!(
+                classify_ureq_error(&error.into()).starts_with(hint),
+                "{hint}"
+            );
+        }
     }
 
     #[test]

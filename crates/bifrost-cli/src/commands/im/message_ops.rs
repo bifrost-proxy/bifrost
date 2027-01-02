@@ -84,7 +84,7 @@ pub(super) fn http_request_json_with_status(
     };
     let (status, response) = match result {
         Ok(resp) => (resp.status(), resp),
-        Err(ureq::Error::Status(status, resp)) => (status, resp),
+        Err(bifrost_core::admin_http::Error::Status(status, resp)) => (status, resp),
         Err(error) => {
             return Err(BifrostError::Network(format!(
                 "HTTP {method} failed: {error}"
@@ -802,7 +802,7 @@ fn handle_im_media_download(host: &str, port: u16, args: &[String]) -> Result<()
     let result = crate::commands::client::authenticated_request(&agent, "GET", &url).call();
     let response = match result {
         Ok(resp) => resp,
-        Err(ureq::Error::Status(status, resp)) => {
+        Err(bifrost_core::admin_http::Error::Status(status, resp)) => {
             let err_json = read_im_json_response(resp).unwrap_or_else(|_| json!({}));
             return ensure_http_ok(status, &err_json, &format, "im media download");
         }

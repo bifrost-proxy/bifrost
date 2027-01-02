@@ -3,7 +3,7 @@ use bytes::Bytes;
 use hyper::HeaderMap;
 use tracing::{info, warn};
 
-use bifrost_admin::breakpoint::PendingBreakpoint;
+use bifrost_admin::breakpoint::{edited_header_value, PendingBreakpoint};
 use bifrost_admin::{AdminState, SharedPushManager};
 use bifrost_core::Protocol;
 use std::sync::Arc;
@@ -347,21 +347,6 @@ fn breakpoint_headers_to_pairs(headers: &HeaderMap) -> Vec<(String, String)> {
             )
         })
         .collect()
-}
-
-fn edited_header_value(
-    value: &str,
-) -> Result<hyper::header::HeaderValue, hyper::header::InvalidHeaderValue> {
-    let bytes = value
-        .chars()
-        .map(|character| u8::try_from(u32::from(character)))
-        .collect::<Result<Vec<_>, _>>();
-    match bytes {
-        Ok(bytes) => hyper::header::HeaderValue::from_bytes(&bytes),
-        // Newly entered wider Unicode is encoded as UTF-8; the snapshot itself
-        // always uses byte-preserving Latin-1 characters.
-        Err(_) => hyper::header::HeaderValue::from_str(value),
-    }
 }
 
 fn apply_edited_headers(target: &mut HeaderMap, headers: Option<Vec<(String, String)>>) {

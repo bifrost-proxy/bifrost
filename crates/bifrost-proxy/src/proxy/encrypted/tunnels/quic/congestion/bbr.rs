@@ -65,10 +65,21 @@ pub(super) struct DeliveryBbr {
     smoothed_loss: f64,
     last_rtt: Duration,
     last_queued: bool,
+    brutal_target_bps: Option<u64>,
+    brutal_cooldown_epochs: u8,
 }
 
 impl DeliveryBbr {
+    #[cfg(test)]
     pub(super) fn new(initial_window: u64, mtu: u16) -> Self {
+        Self::new_with_target(initial_window, mtu, None)
+    }
+
+    pub(super) fn new_with_target(
+        initial_window: u64,
+        mtu: u16,
+        brutal_target_bps: Option<u64>,
+    ) -> Self {
         let mtu = u64::from(mtu).max(1200);
         let min_cwnd = mtu.saturating_mul(4);
         let init_cwnd = initial_window.max(min_cwnd);
@@ -101,6 +112,8 @@ impl DeliveryBbr {
             smoothed_loss: 0.0,
             last_rtt: Duration::ZERO,
             last_queued: false,
+            brutal_target_bps: brutal_target_bps.filter(|&bps| bps > 0),
+            brutal_cooldown_epochs: 0,
         }
     }
 
@@ -114,12 +127,12 @@ impl DeliveryBbr {
     }
 
     fn loss_compensation(&self, queued: bool) -> f64 {
-        if queued || self.smoothed_loss < 0.05 {
+        if queued || self.brutal_cooldown_epochs > 0 || self.smoothed_loss < 0.05 {
             1.0
         } else {
-            // Cap compensation at 40% random loss (1.67x) so extreme burst loss
-            // cannot drive runaway transmission.
-            1.0 / (1.0 - self.smoothed_loss.min(0.40))
+            // Queue-aware safe Brutal compensation: invert unqueued random loss
+            // up to 60% (2.5x ceiling). Disarms immediately when RTT rises.
+            1.0 / (1.0 - self.smoothed_loss.min(0.60))
         }
     }
 
@@ -134,12 +147,31 @@ impl DeliveryBbr {
         (bw as f64 * min_rtt.as_secs_f64()) as u64
     }
 
+    fn brutal_cwnd(&self, gain: f64, queued: bool) -> u64 {
+        if queued || self.brutal_cooldown_epochs > 0 || gain < 1.0 {
+            return 0;
+        }
+        let (Some(target_bps), Some(min_rtt)) = (self.brutal_target_bps, self.min_rtt) else {
+            return 0;
+        };
+        if min_rtt.is_zero() {
+            return 0;
+        }
+        let brutal_bdp = (target_bps as f64 * min_rtt.as_secs_f64()) as u64;
+        let comp = self.loss_compensation(false);
+        let raw = (brutal_bdp as f64 * comp) as u64;
+        // Strict upper bound: never exceed 2.5x target BDP.
+        let cap = brutal_bdp.saturating_mul(5) / 2;
+        raw.min(cap)
+    }
+
     fn target_cwnd(&self, gain: f64, queued: bool) -> u64 {
         let bdp = self.bdp();
-        if bdp == 0 {
+        let brutal = self.brutal_cwnd(gain, queued);
+        if bdp == 0 && brutal == 0 {
             return self.init_cwnd;
         }
-        let scaled = (bdp as f64 * gain * self.loss_compensation(queued)) as u64;
+        let scaled = ((bdp as f64 * gain * self.loss_compensation(queued)) as u64).max(brutal);
         // Add a modest 2-MSS slack for ACK aggregation without bloating small queues.
         scaled
             .saturating_add(self.mtu.saturating_mul(2))
@@ -147,11 +179,11 @@ impl DeliveryBbr {
     }
 
     fn probe_up_gain(&self) -> f64 {
-        // Use a brisk 1.50x step when climbing out of a small bottleneck
-        // (BDP < 512 KiB), and a gentler 1.28x probe on already high-BDP paths
+        // Use a brisk 1.75x step when climbing out of a small bottleneck
+        // (BDP < 512 KiB), and a gentler 1.32x probe on already high-BDP paths
         // so probing does not overflow modest queues.
         if self.bdp() < 512 * 1024 {
-            1.50
+            1.75
         } else {
             PROBE_CYCLE[0]
         }
@@ -168,7 +200,7 @@ impl DeliveryBbr {
         let gain = self.probe_up_gain();
         let target = self.target_cwnd(gain, false);
         self.cwnd = if self.bdp() < 512 * 1024 {
-            target.max(self.cwnd.saturating_add(self.cwnd / 2))
+            target.max(self.cwnd.saturating_add(self.cwnd.saturating_mul(3) / 4))
         } else {
             target
         };
@@ -196,8 +228,17 @@ impl DeliveryBbr {
 
         // Keep queued detection cleanly above normal Cruise (+25% BDP) jitter so
         // lossless full-rate transfers do not falsely trigger queue drain.
-        let queued = !min_rtt.is_zero()
-            && rtt.saturating_sub(min_rtt) >= (min_rtt * 3 / 10).max(Duration::from_millis(12));
+        // When Brutal target or heavy loss compensation is active, guard with a
+        // tighter queue threshold (+20% / >= 10 ms) to disarm before queue bloat.
+        let brutal_engaged = (self.brutal_target_bps.is_some() || self.smoothed_loss >= 0.30)
+            && self.brutal_cooldown_epochs == 0;
+        let rtt_excess = rtt.saturating_sub(min_rtt);
+        let standard_queued =
+            !min_rtt.is_zero() && rtt_excess >= (min_rtt * 3 / 10).max(Duration::from_millis(12));
+        let brutal_queued = brutal_engaged
+            && !min_rtt.is_zero()
+            && rtt_excess >= (min_rtt / 5).max(Duration::from_millis(10));
+        let queued = standard_queued || brutal_queued;
         self.last_queued = queued;
         if queued {
             self.queued_streak = self.queued_streak.saturating_add(1);
@@ -205,9 +246,11 @@ impl DeliveryBbr {
                 self.had_queue = true;
             }
             self.unqueued_streak = 0;
+            self.brutal_cooldown_epochs = 4;
         } else {
             self.queued_streak = 0;
             self.unqueued_streak = self.unqueued_streak.saturating_add(1);
+            self.brutal_cooldown_epochs = self.brutal_cooldown_epochs.saturating_sub(1);
         }
 
         let epoch_loss = lost as f64 / total as f64;
@@ -294,7 +337,8 @@ impl DeliveryBbr {
                             self.probe_up_stalls = 0;
                             let target = self.target_cwnd(up_gain, false);
                             self.cwnd = if self.bdp() < 512 * 1024 {
-                                target.max(self.cwnd.saturating_add(self.cwnd / 2))
+                                target
+                                    .max(self.cwnd.saturating_add(self.cwnd.saturating_mul(3) / 4))
                             } else {
                                 target
                             };
@@ -309,7 +353,7 @@ impl DeliveryBbr {
                         }
                     }
                 } else if !queued
-                    && ((self.had_queue && self.unqueued_streak >= 2)
+                    && ((self.had_queue && self.unqueued_streak >= 1)
                         || (exited_app_limited && self.bdp() < 512 * 1024))
                 {
                     // Once a sustained bottleneck queue drains or a small-BDP
@@ -400,14 +444,29 @@ impl DeliveryBbr {
         }
 
         if self.mode == Mode::Startup {
+            let unqueued_loss = !self.last_queued
+                && (self.smoothed_loss >= 0.08 || self.brutal_target_bps.is_some());
             let cap = if !self.has_full_epoch {
-                self.init_cwnd.saturating_mul(6)
+                self.init_cwnd
+                    .saturating_mul(if unqueued_loss { 8 } else { 6 })
+            } else if unqueued_loss {
+                self.target_cwnd(2.60, false)
+                    .max(self.init_cwnd.saturating_mul(5))
             } else {
                 self.target_cwnd(1.80, self.last_queued)
                     .max(self.init_cwnd.saturating_mul(2))
             };
+            let step = if unqueued_loss {
+                (bytes as f64 * 1.5 * self.loss_compensation(false)) as u64
+            } else if !self.has_full_epoch && !self.last_queued {
+                // Before the first full epoch completes, ramp cleanly at 1.5x per ACK
+                // up to 3 * init_cwnd (768 KiB) so random loss on RTT 1 never stalls First MiB.
+                bytes.saturating_add(bytes / 2)
+            } else {
+                bytes
+            };
             if self.cwnd < cap {
-                self.cwnd = self.cwnd.saturating_add(bytes).min(cap);
+                self.cwnd = self.cwnd.saturating_add(step).min(cap);
             }
         }
 
@@ -623,5 +682,42 @@ mod tests {
         bbr.on_end_acks(now, 1452, false, Some(1));
         let cloned = bbr.clone_box();
         assert_eq!(cloned.window(), bbr.window());
+    }
+
+    #[test]
+    fn queue_aware_brutal_compensation_boosts_unqueued_loss_and_disarms_on_queue() {
+        let t0 = Instant::now();
+        let min_rtt = Duration::from_millis(50);
+        let queued_rtt = Duration::from_millis(65); // +30% / +15ms -> triggers brutal queue guard
+                                                    // Configure explicit 25 MB/s (200 Mbps) target rate.
+        let mut bbr = DeliveryBbr::new_with_target(262_144, 1350, Some(25_000_000));
+
+        // Prime min_rtt with 50% unqueued random loss -> compensation reaches 2.0x (within 2.5x cap).
+        let mut now = t0;
+        for _ in 0..8 {
+            bbr.on_congestion_event(now, now, false, 500_000);
+            bbr.on_ack_sample(now, 500_000, false, min_rtt, min_rtt);
+            now += Duration::from_millis(55);
+        }
+        assert!(bbr.loss_compensation(false) > 1.9);
+        assert!(bbr.loss_compensation(false) <= 2.5);
+        // 25 MB/s * 50ms = 1.25 MB BDP; with ~2x loss comp -> ~2.5 MB cwnd.
+        let brutal_window = bbr.window();
+        assert!((2_000_000..=3_200_000).contains(&brutal_window));
+
+        // Even at 80% unqueued loss, compensation is strictly capped at 60% (2.5x).
+        for _ in 0..6 {
+            bbr.on_congestion_event(now, now, false, 800_000);
+            bbr.on_ack_sample(now, 200_000, false, min_rtt, min_rtt);
+            now += Duration::from_millis(55);
+        }
+        assert!((bbr.loss_compensation(false) - 2.5).abs() < 0.01);
+
+        // As soon as RTT rises (queueing detected), Brutal compensation disarms immediately.
+        bbr.on_congestion_event(now, now, false, 100_000);
+        bbr.on_ack_sample(now, 400_000, false, queued_rtt, min_rtt);
+        assert_eq!(bbr.loss_compensation(false), 1.0);
+        assert!(bbr.brutal_cooldown_epochs > 0);
+        assert!(bbr.window() < brutal_window);
     }
 }

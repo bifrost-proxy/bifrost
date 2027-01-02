@@ -496,7 +496,7 @@ impl HttpClient for ReqwestClient {
             .map_err(|e| format!("invalid method: {e}"))?;
         let client = bifrost_core::outbound_reqwest_client_builder()
             .timeout(timeout)
-            .danger_accept_invalid_certs(true)
+            .tls_danger_accept_invalid_certs(true)
             .build()
             .map_err(|e| format!("build client: {e}"))?;
         let mut req = client.request(method, url);

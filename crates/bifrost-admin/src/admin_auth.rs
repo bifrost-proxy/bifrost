@@ -3,7 +3,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use bcrypt::{hash, verify, DEFAULT_COST};
 use bifrost_core::{BifrostError, Result};
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
-use rand::{distributions::Alphanumeric, Rng};
+use rand::{distr::Alphanumeric, RngExt};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
@@ -59,7 +59,7 @@ pub fn ensure_admin_auth_material(state: &AdminState) -> Result<()> {
     }
 
     if db.get_jwt_secret().is_none() {
-        let secret: String = rand::thread_rng()
+        let secret: String = rand::rng()
             .sample_iter(&Alphanumeric)
             .take(64)
             .map(char::from)
@@ -196,7 +196,8 @@ pub fn issue_admin_jwt(state: &AdminState, username: &str) -> Result<(String, Ad
     let token = jsonwebtoken::encode(
         &header,
         &claims,
-        &EncodingKey::from_secret(secret.as_bytes()),
+        &EncodingKey::from_secret(secret.as_bytes())
+            .map_err(|e| BifrostError::Config(format!("Invalid JWT secret: {e}")))?,
     )
     .map_err(|e| BifrostError::Storage(format!("Failed to encode JWT: {e}")))?;
     Ok((token, claims))
@@ -219,7 +220,8 @@ pub fn validate_admin_jwt(state: &AdminState, token: &str) -> Result<AdminJwtCla
 
     let data = jsonwebtoken::decode::<AdminJwtClaims>(
         token,
-        &DecodingKey::from_secret(secret.as_bytes()),
+        &DecodingKey::from_secret(secret.as_bytes())
+            .map_err(|e| BifrostError::Config(format!("Invalid JWT secret: {e}")))?,
         &validation,
     )
     .map_err(|e| BifrostError::Proxy(format!("Invalid token: {e}")))?;
@@ -266,7 +268,7 @@ mod tests {
         jsonwebtoken::encode(
             &header,
             claims,
-            &EncodingKey::from_secret(secret.as_bytes()),
+            &EncodingKey::from_secret(secret.as_bytes()).unwrap(),
         )
         .expect("encode jwt")
     }

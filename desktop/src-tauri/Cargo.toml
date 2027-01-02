@@ -1,26 +1,27 @@
 [package]
 name = "bifrost-desktop"
-version = "0.0.243"
+version = "0.0.244"
 edition = "2021"
 authors = ["EdenLiu <hxfdarling@icloud.com>"]
 license-file = "../../LICENSE"
 description = "Tauri desktop shell for Bifrost"
 
 [build-dependencies]
-tauri-build = { version = "2.7.6", features = [] }
+tauri-build = { version = "2.8.1", features = [] }
 
 [dependencies]
-tauri = { version = "2.12.7", features = ["image-png", "macos-private-api", "unstable"] }
+tauri = { version = "2.13.1", features = ["image-png", "macos-private-api", "unstable"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-reqwest = { version = "0.12", default-features = false, features = [
+reqwest = { version = "0.13", default-features = false, features = [
   "blocking",
   "charset",
   "http2",
   "json",
   "multipart",
-  "rustls-tls",
-  "rustls-tls-native-roots",
+  "rustls",
+  "query",
+  "form",
   "socks",
   "stream",
   "system-proxy",
@@ -29,8 +30,8 @@ open = "5.3.5"
 bifrost-tls = { path = "../../crates/bifrost-tls" }
 bifrost-core = { path = "../../crates/bifrost-core" }
 bifrost-storage = { path = "../../crates/bifrost-storage" }
-tauri-plugin-deep-link = "2.4.9"
-tauri-plugin-single-instance = { version = "2.4.2", features = ["deep-link"] }
+tauri-plugin-deep-link = "2.6.3"
+tauri-plugin-single-instance = { version = "2.5.5", features = ["deep-link"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 dispatch2 = "0.3"
@@ -66,10 +67,8 @@ lto = "off"
 opt-level = "z"
 
 [patch.crates-io]
-# GTK3 requires glib 0.18. See vendor/glib/BIFROST.md for the upstream fix.
-glib = { path = "../../vendor/glib" }
 sysproxy = { path = "../../vendor/sysproxy" }
 
 [dev-dependencies]
-tauri = { version = "2.12.7", features = ["test"] }
+tauri = { version = "2.13.1", features = ["test"] }
 tempfile = "3.27.0"

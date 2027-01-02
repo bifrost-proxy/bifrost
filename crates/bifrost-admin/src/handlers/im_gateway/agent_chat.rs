@@ -164,7 +164,7 @@ pub(super) async fn handle_im_new_group_command(
     }
     use sha2::Digest as _;
     let digest = sha2::Sha256::digest(format!("{}:{source_message_id}", provider.id));
-    let uuid = format!("bifrost-{}", &format!("{digest:x}")[..32]);
+    let uuid = format!("bifrost-{}", &hex::encode(digest)[..32]);
     let created = match client
         .create_feishu_group_chat_with_thread(
             provider,

@@ -796,8 +796,13 @@ impl PortApiClient {
         }
     }
 
-    fn api_error(&self, method: &str, url: &str, error: ureq::Error) -> bifrost_core::BifrostError {
-        if let ureq::Error::Status(status, response) = error {
+    fn api_error(
+        &self,
+        method: &str,
+        url: &str,
+        error: bifrost_core::admin_http::Error,
+    ) -> bifrost_core::BifrostError {
+        if let bifrost_core::admin_http::Error::Status(status, response) = error {
             let body = response.into_string().unwrap_or_default();
             let message = serde_json::from_str::<serde_json::Value>(&body)
                 .ok()
@@ -822,6 +827,29 @@ impl PortApiClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn port_api_keeps_admin_error_body_and_status() {
+        use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let server = rt.block_on(async {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(409).set_body_json(serde_json::json!({
+                    "error": "port already bound"
+                })))
+                .mount(&server)
+                .await;
+            server
+        });
+        let url = server.uri();
+        let error = bifrost_core::direct_ureq_agent()
+            .get(&url)
+            .call()
+            .unwrap_err();
+        let message = PortApiClient::new(server.address().port()).api_error("GET", &url, error);
+        assert!(message.to_string().contains("409: port already bound"));
+    }
 
     #[test]
     fn test_parse_port_binding_group_rule_ref() {

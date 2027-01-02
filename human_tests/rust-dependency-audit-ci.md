@@ -247,6 +247,25 @@ PY`。
 4. 执行 `SKIP_FRONTEND_BUILD=1 cargo test --locked -p skills -p bifrost-agent --lib frontmatter`，验证正常、非法和多行 YAML，正文应保留。
 5. 执行 `SKIP_FRONTEND_BUILD=1 cargo test --locked -p bifrost-admin --lib im_gateway::scheduler`，确认预览与执行一致，夏令时跳时、回拨、非法时区和越界时间的测试全部通过。
 
+### TC-RDA-16 全量升级和私有包上游复核
+
+1. 分别以根目录和 `desktop/src-tauri` 为工作目录执行 `cargo metadata --locked --all-features --format-version 1`。确认两份图都使用注册表 glib 0.22，均无 glib 路径补丁，chrono 来自 bifrost-chrono。
+2. 对 `Cargo.lock`、`desktop/src-tauri/Cargo.lock` 和 `vendor/bifrost-chrono/Cargo.lock` 逐一执行 `cargo audit --deny unsound --deny yanked --file <锁文件>`，确认没有漏洞、不健全或撤回告警。复核其他告警的传递依赖来源。
+3. 下载 `https://index.crates.io/ch/ro/chrono` 到临时文件，执行 `python3 scripts/ci/check_chrono_upstream.py "$HOME/.cargo/advisory-db" <临时文件>`。预期校验通过。追加一条版本号更高的未撤回模拟记录后重跑，必须非零退出并提示复核新版本。删除测试文件。
+4. 运行 `actionlint .github/workflows/rust-dependency-review.yml` 和 `python3 scripts/ci/tests/test_chrono_upstream.py`，确认定期任务有效，新增、撤销、变更公告均触发复核。
+
+### TC-RDA-17 升级 flate2 后回放分片压缩消息
+
+1. 在仓库根目录构建当前 CLI。使用临时数据目录执行 `BIFROST_BIN=target/debug/bifrost bash e2e-tests/tests/test_replay_websocket_frames.sh`。
+2. 检查 `/ws/deflate_frag` 用例。上游通过两个帧发送去掉同步刷新尾部的消息，接收帧预览和完整载荷中都应出现 `hello-deflate-frag`。仅连接成功不算通过。
+3. 确认脚本汇总为 `PASSED=10 FAILED=0`，同时覆盖普通帧、WSS、控制帧、超长载荷及子协议协商。
+
+### TC-RDA-18 Windows 空请求和远程执行拒绝响应
+
+1. 在 Windows 11 隔离目录放入当前代码构建的 bifrost-core、bifrost-cli、bifrost-admin 三个库测试程序及所需运行库。运行 core 的 `admin_http::tests::direct_requests_preserve_verbs_bodies_and_error_diagnostics`，通过真实 TCP 请求核对无正文 POST、PUT、PATCH 均发送零长度且没有分块传输头。
+2. 在 Windows 11 连续运行 20 轮 CLI 的 `test_toggle_single_rule_calls_admin_api_for_disable_then_enable`、`tray_mock_waits_for_complete_headers_after_an_empty_probe` 和 Admin 的 `broker_client_streams_chunked_stdin_stdout_and_terminal_frames`。每轮均应按顺序收到禁用 alpha、启用 beta 两个 PUT，空探测不消耗响应，分块输入和输出完整，拒绝请求时收到 `rejected`，无连接重置。
+3. 测试结束后删除本次创建的隔离目录。
+
 ## 清理步骤
 
-本测试不启动服务、不创建运行时数据目录，无需清理临时服务。`/tmp/bifrost-root-audit.json` 与 `/tmp/bifrost-desktop-audit.json` 可在验证完成后删除。若本地执行过程中产生 Cargo 编译缓存，可保留在标准 `target/` 目录中。
+TC-RDA-17 的脚本退出时会停止代理和模拟服务，并清理自行创建的数据目录。`/tmp/bifrost-root-audit.json` 与 `/tmp/bifrost-desktop-audit.json` 可在验证完成后删除。若本地执行过程中产生 Cargo 编译缓存，可保留在标准 `target/` 目录中。

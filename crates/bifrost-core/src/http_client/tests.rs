@@ -544,6 +544,13 @@ fn proxied_builder_with_ca_path_succeeds() {
 }
 
 #[test]
+fn relay_headers_preserve_utf8_without_accepting_line_breaks() {
+    let headers = parse_remote_relay_headers("x-note=中文").unwrap();
+    assert_eq!(headers["x-note"].as_bytes(), "中文".as_bytes());
+    assert!(parse_remote_relay_headers("x-note=a\r\nb").is_err());
+}
+
+#[test]
 fn parse_remote_relay_headers_accepts_ppe_headers() {
     let headers = parse_remote_relay_headers("x-tt-env=ppe_ticket_system, x-use-ppe=1").unwrap();
 

@@ -7,15 +7,15 @@ license-file.workspace = true
 description = "Private-only WireGuard client for managed Bifrost devices"
 
 [dependencies]
-h3 = "0.0.8"
-h3-quinn = "0.0.10"
+h3 = "0.0.9"
+h3-quinn = "0.0.12"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
-base64 = "0.22"
+base64 = "0.23"
 url.workspace = true
 percent-encoding = "2"
 boringtun = { version = "0.7.1", default-features = false }
 clap.workspace = true
-etherparse = "0.16"
+etherparse = "0.21"
 flate2 = "1"
 getifaddrs = "0.6"
 hickory-proto = { version = "0.26.3", default-features = false, features = ["std"] }
@@ -34,7 +34,7 @@ futures-util = { version = "0.3", features = ["sink"] }
 netstack-smoltcp = "0.2.5"
 ipnet.workspace = true
 regex = "1"
-tokio-rustls = { version = "0.26", default-features=false,features=["ring","tls12"] }
+tokio-rustls = { version = "0.26", default-features=false,features=["aws_lc_rs","tls12"] }
 webpki-roots.workspace = true
 socket2 = { version = "0.6", features = ["all"] }
 
@@ -42,7 +42,7 @@ socket2 = { version = "0.6", features = ["all"] }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock", "Win32_NetworkManagement_WindowsFilteringPlatform", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Security", "Win32_System_Rpc"] }
+windows-sys = { version = "0.101", features = ["Win32_Networking_WinSock", "Win32_NetworkManagement_WindowsFilteringPlatform", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Security", "Win32_System_Rpc"] }
 
 [dev-dependencies]
 rcgen.workspace = true

@@ -13,7 +13,7 @@ use bifrost_storage::{
 use bifrost_sync::SyncManagerHandle;
 use chrono::{DateTime, Utc};
 use parking_lot::{Mutex, RwLock};
-use rand::Rng;
+use rand::RngExt;
 use ring::agreement::{agree_ephemeral, EphemeralPrivateKey, UnparsedPublicKey, X25519};
 use ring::digest::{digest, SHA256};
 use ring::rand::SystemRandom;
@@ -4656,8 +4656,8 @@ impl RemoteInvokeWorker {
 }
 
 fn generate_pair_code() -> String {
-    let mut rng = rand::thread_rng();
-    let code: u32 = rng.gen_range(0..10u32.pow(PAIR_CODE_DIGITS));
+    let mut rng = rand::rng();
+    let code: u32 = rng.random_range(0..10u32.pow(PAIR_CODE_DIGITS));
     format!("{:0>width$}", code, width = PAIR_CODE_DIGITS as usize)
 }
 

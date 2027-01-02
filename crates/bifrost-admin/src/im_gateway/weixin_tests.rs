@@ -500,14 +500,14 @@ fn outbound_video_requires_mime_and_file_signature_to_match() {
 
 #[test]
 fn decrypt_aes_128_ecb_accepts_base64_raw_key() {
-    use aes::cipher::BlockEncryptMut;
+    use aes::cipher::BlockModeEncrypt;
 
     type Aes128EcbEnc = ecb::Encryptor<aes::Aes128>;
     let key = [7u8; 16];
     let plaintext = b"fake-png-bytes";
     let ciphertext = Aes128EcbEnc::new_from_slice(&key)
         .unwrap()
-        .encrypt_padded_vec_mut::<Pkcs7>(plaintext);
+        .encrypt_padded_vec::<Pkcs7>(plaintext);
     let key_b64 = base64::engine::general_purpose::STANDARD.encode(key);
 
     let decrypted = WeixinProvider::decrypt_aes_128_ecb(&ciphertext, &key_b64, "unit").unwrap();
@@ -531,7 +531,7 @@ fn parse_aes_key_accepts_hex_and_base64_encoded_hex() {
 
 #[tokio::test]
 async fn download_message_file_resource_decrypts_aes_payload() {
-    use aes::cipher::BlockEncryptMut;
+    use aes::cipher::BlockModeEncrypt;
     use bytes::Bytes;
     use http_body_util::Full;
     use hyper::body::Incoming;
@@ -545,7 +545,7 @@ async fn download_message_file_resource_decrypts_aes_payload() {
     let plaintext = b"decrypted weixin document bytes";
     let ciphertext = Aes128EcbEnc::new_from_slice(&key)
         .unwrap()
-        .encrypt_padded_vec_mut::<Pkcs7>(plaintext);
+        .encrypt_padded_vec::<Pkcs7>(plaintext);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind encrypted file server");

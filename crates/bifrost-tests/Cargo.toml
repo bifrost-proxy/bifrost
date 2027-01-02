@@ -21,8 +21,10 @@ hyper-util.workspace = true
 http-body-util.workspace = true
 parking_lot.workspace = true
 rcgen.workspace = true
-reqwest = { version = "0.12", default-features = false, features = [
-  "rustls-tls",
+reqwest = { version = "0.13", default-features = false, features = [
+  "rustls",
+  "query",
+  "form",
   "socks",
 ] }
 

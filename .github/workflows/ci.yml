@@ -424,9 +424,10 @@ jobs:
     if: needs.classify.outputs.rust_changed == 'true'
     runs-on: ubuntu-latest
     env:
-      CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
-      # Keep cargo-udeps capped at 2 jobs to prevent ubuntu-latest 16 GB OOM (#614).
-      CARGO_UDEPS_JOBS: "2"
+      # Keep the proxy lib and its test harness from compiling concurrently.
+      # The audit consumes dependency metadata and needs no debug symbols.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_UDEPS_JOBS: "1"
       # rustc 543beefeb fails on asn1-rs 0.7.2 (E0308). Pin only the audit.
       CARGO_UDEPS_TOOLCHAIN: nightly-2026-12-28
       SKIP_UDEPS: ${{ needs.classify.outputs.deps_changed != 'true' && '1' || '0' }}
@@ -436,23 +437,6 @@ jobs:
         if: needs.classify.outputs.deps_changed == 'true'
         with:
           toolchain: ${{ env.CARGO_UDEPS_TOOLCHAIN }}
-      - name: Configure slim dev debuginfo for dependencies
-        if: needs.classify.outputs.deps_changed == 'true'
-        shell: bash
-        run: |
-          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
-          mkdir -p "$cargo_home"
-          config_path="$cargo_home/config.toml"
-          if ! grep -Fq '[profile.dev.package."*"]' "$config_path" 2>/dev/null; then
-            cat >> "$config_path" <<'EOF'
-
-          [profile.dev]
-          debug = "line-tables-only"
-
-          [profile.dev.package."*"]
-          debug = 0
-          EOF
-          fi
       - uses: Swatinem/rust-cache@v2
         if: needs.classify.outputs.deps_changed == 'true'
         with:
@@ -710,6 +694,49 @@ jobs:
           path: target/x86_64-unknown-linux-gnu/ci-release/bifrost-e2e
           if-no-files-found: error
           retention-days: 1
+
+  sandbox-perf:
+    name: QuickJS performance and memory
+    needs: [build-linux-x86]
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      BIFROST_BIN: ${{ github.workspace }}/target/release/bifrost
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: bifrost-release-linux
+          path: target/release
+      - name: Check benchmark gate contracts
+        run: |
+          chmod +x "$BIFROST_BIN"
+          python3 -m unittest discover -s scripts/ci/tests -p test_sandbox_perf.py
+      - name: Load recent passing main samples
+        uses: actions/cache/restore@v4
+        with:
+          path: target/sandbox-history
+          key: quickjs-linux-x64-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: quickjs-linux-x64-v1-
+      - name: Measure cold start, IPC, proxy latency, RSS and recycling
+        run: python3 -u e2e-tests/tests/quickjs_benchmark.py
+      - name: Enforce performance and memory budgets
+        run: python3 scripts/ci/sandbox_perf.py --record
+      - name: Publish benchmark report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sandbox-perf-linux
+          path: |
+            target/sandbox-perf.json
+            target/bench-*.log
+          retention-days: 14
+      - name: Save passing main samples
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: target/sandbox-history
+          key: quickjs-linux-x64-v1-${{ github.run_id }}-${{ github.run_attempt }}
 
   e2e-private-network:
     name: E2E Private Network and sing-box profiles (Linux)

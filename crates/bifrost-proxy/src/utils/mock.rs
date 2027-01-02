@@ -32,7 +32,7 @@ fn get_https_client() -> &'static HttpsClient {
     HTTPS_CLIENT.get_or_init(|| {
         ensure_crypto_provider();
 
-        let config = rustls::ClientConfig::builder()
+        let config = bifrost_tls::client_config_builder()
             .with_root_certificates(crate::upstream_roots::upstream_roots())
             .with_no_client_auth();
 
@@ -209,7 +209,7 @@ fn append_res_headers(response: &mut Response<BoxBody>, res_headers: &[(String, 
     for (key, value) in res_headers {
         if let (Ok(name), Ok(val)) = (
             header::HeaderName::from_bytes(key.as_bytes()),
-            header::HeaderValue::from_str(value),
+            header::HeaderValue::from_bytes(value.as_bytes()),
         ) {
             response.headers_mut().append(name, val);
         }

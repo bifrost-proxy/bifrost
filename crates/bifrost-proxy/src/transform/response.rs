@@ -73,7 +73,7 @@ fn apply_res_header_replace(
                 if let Ok(current_str) = current_value.to_str() {
                     let new_value = current_str.replace(&rule.pattern, &rule.replacement);
 
-                    if let Ok(new_header_value) = new_value.parse::<HeaderValue>() {
+                    if let Ok(new_header_value) = HeaderValue::from_bytes(new_value.as_bytes()) {
                         if verbose_logging {
                             info!(
                                 "[{}] [RES_HEADER_REPLACE] {} : \"{}\" -> \"{}\"",
@@ -123,7 +123,7 @@ fn apply_res_headers(
         let processed_value = process_template_value(value, ctx);
         if let (Ok(header_name), Ok(header_value)) = (
             name.parse::<HeaderName>(),
-            processed_value.parse::<HeaderValue>(),
+            HeaderValue::from_bytes(processed_value.as_bytes()),
         ) {
             if verbose_logging {
                 let old_value = parts
@@ -464,7 +464,7 @@ fn apply_res_type(
 ) {
     if let Some(ref content_type) = rules.res_type {
         let expanded = expand_content_type_shortcut(content_type);
-        if let Ok(value) = expanded.parse::<HeaderValue>() {
+        if let Ok(value) = HeaderValue::from_bytes(expanded.as_bytes()) {
             if verbose_logging {
                 let old_value = parts
                     .headers
@@ -546,7 +546,7 @@ fn apply_response_for(
 ) {
     if let Some(ref response_for) = rules.response_for {
         let header_name: HeaderName = "x-bifrost-response-for".parse().unwrap();
-        if let Ok(header_value) = response_for.parse::<HeaderValue>() {
+        if let Ok(header_value) = HeaderValue::from_bytes(response_for.as_bytes()) {
             if verbose_logging {
                 let old_value = parts
                     .headers
@@ -579,9 +579,10 @@ fn apply_res_trailers(
     let mut trailer_names: Vec<String> = Vec::new();
 
     for (name, value) in &rules.trailers {
-        if let (Ok(_header_name), Ok(_header_value)) =
-            (name.parse::<HeaderName>(), value.parse::<HeaderValue>())
-        {
+        if let (Ok(_header_name), Ok(_header_value)) = (
+            name.parse::<HeaderName>(),
+            HeaderValue::from_bytes(value.as_bytes()),
+        ) {
             trailer_names.push(name.clone());
             if verbose_logging {
                 info!("[{}] [RES_TRAILER] {} : \"{}\"", ctx.id_str(), name, value);
@@ -796,7 +797,13 @@ mod tests {
             .res_headers
             .push(("Content-Type".to_string(), "application/json".to_string()));
 
+        rules.res_headers.push(("X-Note".into(), "中文".into()));
+        rules
+            .res_headers
+            .push(("X-Invalid".into(), "a\r\nb".into()));
         apply_res_rules(&mut parts, &rules, false, &ctx, None);
+        assert_eq!(parts.headers["x-note"].as_bytes(), "中文".as_bytes());
+        assert!(!parts.headers.contains_key("x-invalid"));
 
         assert_eq!(
             parts

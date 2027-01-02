@@ -15,8 +15,8 @@ serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
 reqwest = { workspace = true, features = ["blocking"] }
-base64 = "0.22"
-sha2 = "0.10"
+base64 = "0.23"
+sha2 = "0.11"
 
 bifrost-core = { path = "../bifrost-core" }
 bifrost-storage = { path = "../bifrost-storage" }

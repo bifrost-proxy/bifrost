@@ -298,8 +298,9 @@ where
 // roots synchronously on every poll can stall the proxy runtime on macOS.
 // Never follow a redirect with the worker token.
 fn loopback_worker_client() -> reqwest::Result<reqwest::Client> {
-    bifrost_core::direct_reqwest_client_builder()
-        .tls_built_in_root_certs(false)
+    reqwest::Client::builder()
+        .no_proxy()
+        .tls_certs_only([])
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(3))
         .timeout(Duration::from_secs(120))

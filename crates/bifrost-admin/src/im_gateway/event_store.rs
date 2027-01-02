@@ -362,7 +362,7 @@ fn pending_event_key(event: &ImEvent) -> Result<String> {
     } else {
         hasher.update(event.event_id.trim().as_bytes());
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(hex::encode(hasher.finalize()))
 }
 
 #[cfg(unix)]

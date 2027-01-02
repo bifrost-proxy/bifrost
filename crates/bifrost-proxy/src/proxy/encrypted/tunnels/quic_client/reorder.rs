@@ -69,7 +69,7 @@ fn tier(pressure: usize) -> Option<Tier> {
 }
 
 #[derive(Debug)]
-pub(super) struct Reader {
+pub(in crate::proxy::encrypted::tunnels) struct Reader {
     offset: u64,
     eligible: bool,
     ahead: Option<Box<Ahead>>,
@@ -93,7 +93,7 @@ impl std::fmt::Debug for Ahead {
 }
 
 impl Reader {
-    pub(super) fn new(eligible: bool) -> Self {
+    pub(in crate::proxy::encrypted::tunnels) fn new(eligible: bool) -> Self {
         Self {
             offset: 0,
             eligible,
@@ -101,7 +101,7 @@ impl Reader {
         }
     }
 
-    pub(super) fn poll_read(
+    pub(in crate::proxy::encrypted::tunnels) fn poll_read(
         &mut self,
         recv: &mut RecvStream,
         cx: &mut Context<'_>,

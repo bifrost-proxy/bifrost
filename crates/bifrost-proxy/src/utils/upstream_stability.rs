@@ -1,4 +1,4 @@
-use rand::Rng;
+use rand::RngExt;
 use std::future::Future;
 use std::io;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
@@ -161,7 +161,7 @@ impl NetworkAttempt {
                     .saturating_add(1),
             );
             let jitter_ceiling = (delay.as_millis() as u64 / 4).max(1);
-            let jitter = Duration::from_millis(rand::thread_rng().gen_range(0..=jitter_ceiling));
+            let jitter = Duration::from_millis(rand::rng().random_range(0..=jitter_ceiling));
             self.controller
                 .recovery_state()
                 .record_resource_failure(Instant::now(), jitter);

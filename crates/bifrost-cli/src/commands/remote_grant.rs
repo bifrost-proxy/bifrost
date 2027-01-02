@@ -197,7 +197,7 @@ fn resolve_level(
                 .map(|grants| grants.len())
                 .unwrap_or(0)
         ))
-        .items(&choices)
+        .items(choices)
         .default(0)
         .interact()
         .map_err(|error| BifrostError::Config(format!("select permission level: {error}")))?;

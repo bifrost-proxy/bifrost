@@ -459,7 +459,7 @@ pub(super) fn evaluate_pretooluse_hook(raw_stdin: &str, url: &str, token: &str) 
     let payload = extract_hook_check_payload(raw_stdin);
     // No total request/read timeout: Owner approval waits indefinitely by default
     // until Owner decides or the turn is stopped/cancelled.
-    let agent = ureq::AgentBuilder::new()
+    let agent = bifrost_core::admin_http::AgentBuilder::default()
         .timeout_connect(Duration::from_secs(HOOK_HTTP_CONNECT_TIMEOUT_SECS))
         .build();
     let response = match agent
@@ -468,7 +468,7 @@ pub(super) fn evaluate_pretooluse_hook(raw_stdin: &str, url: &str, token: &str) 
         .send_json(&payload)
     {
         Ok(resp) => resp,
-        Err(ureq::Error::Status(status, resp)) => {
+        Err(bifrost_core::admin_http::Error::Status(status, resp)) => {
             let body = resp.into_string().unwrap_or_default();
             return HookOutcome::Deny {
                 reason: format!("Owner approval endpoint rejected request (HTTP {status}): {body}"),

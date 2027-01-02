@@ -123,21 +123,22 @@ pub(in crate::proxy::http) fn apply_websocket_request_header_rules(
     }
 
     for (name, value) in &rules.req_headers {
-        if let (Ok(header_name), Ok(header_value)) =
-            (name.parse::<HeaderName>(), value.parse::<HeaderValue>())
-        {
+        if let (Ok(header_name), Ok(header_value)) = (
+            name.parse::<HeaderName>(),
+            HeaderValue::from_bytes(value.as_bytes()),
+        ) {
             headers.insert(header_name, header_value);
         }
     }
 
     if let Some(ref ua) = rules.ua {
-        if let Ok(value) = ua.parse::<HeaderValue>() {
+        if let Ok(value) = HeaderValue::from_bytes(ua.as_bytes()) {
             headers.insert(USER_AGENT, value);
         }
     }
 
     if let Some(ref referer) = rules.referer {
-        if let Ok(value) = referer.parse::<HeaderValue>() {
+        if let Ok(value) = HeaderValue::from_bytes(referer.as_bytes()) {
             headers.insert(REFERER, value);
         }
     }
@@ -163,9 +164,10 @@ pub(in crate::proxy::http) fn apply_websocket_response_header_rules(
     }
 
     for (name, value) in &rules.res_headers {
-        if let (Ok(header_name), Ok(header_value)) =
-            (name.parse::<HeaderName>(), value.parse::<HeaderValue>())
-        {
+        if let (Ok(header_name), Ok(header_value)) = (
+            name.parse::<HeaderName>(),
+            HeaderValue::from_bytes(value.as_bytes()),
+        ) {
             headers.insert(header_name, header_value);
         }
     }
@@ -272,7 +274,7 @@ fn apply_websocket_header_replace(
             if let Some(current_value) = headers.get(&header_name) {
                 if let Ok(current_str) = current_value.to_str() {
                     let new_value = current_str.replace(&rule.pattern, &rule.replacement);
-                    if let Ok(new_header_value) = new_value.parse::<HeaderValue>() {
+                    if let Ok(new_header_value) = HeaderValue::from_bytes(new_value.as_bytes()) {
                         headers.insert(header_name, new_header_value);
                     }
                 }
@@ -1631,7 +1633,7 @@ pub(crate) fn build_overridden_error_response_from_body(
     for (name, value) in &rules.res_headers {
         if let (Ok(header_name), Ok(header_value)) = (
             hyper::header::HeaderName::from_bytes(name.as_bytes()),
-            HeaderValue::from_str(value),
+            HeaderValue::from_bytes(value.as_bytes()),
         ) {
             response = response.header(header_name, header_value);
         }
@@ -5406,9 +5408,10 @@ async fn handle_http_websocket(
             && lower != "sec-websocket-protocol"
             && lower != "sec-websocket-extensions"
         {
-            if let (Ok(header_name), Ok(header_value)) =
-                (name.parse::<HeaderName>(), value.parse::<HeaderValue>())
-            {
+            if let (Ok(header_name), Ok(header_value)) = (
+                name.parse::<HeaderName>(),
+                HeaderValue::from_bytes(value.as_bytes()),
+            ) {
                 passthrough_response_headers.insert(header_name, header_value);
             }
         }

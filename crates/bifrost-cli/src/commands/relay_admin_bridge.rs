@@ -459,13 +459,13 @@ mod tests {
             .get(&format!("{base_url}/_bifrost/api/missing"))
             .call()
         {
-            Err(ureq::Error::Status(404, _)) => {}
+            Err(bifrost_core::admin_http::Error::Status(404, _)) => {}
             other => panic!("expected 404 status, got {other:?}"),
         }
 
         // Relay transport failure -> 502
         match agent.get(&format!("{base_url}/_bifrost/api/fail")).call() {
-            Err(ureq::Error::Status(502, _)) => {}
+            Err(bifrost_core::admin_http::Error::Status(502, _)) => {}
             other => panic!("expected 502 status, got {other:?}"),
         }
 

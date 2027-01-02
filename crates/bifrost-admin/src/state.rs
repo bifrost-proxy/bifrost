@@ -16,7 +16,7 @@ use std::sync::Arc;
 use bifrost_core::{ClientAccessControl, ProcessResolverDiagnostics, SystemProxyManager};
 use bifrost_storage::{ConfigManager, RulesStorage, SharedConfigManager, ValuesStorage};
 use bifrost_sync::SharedSyncManager;
-use rand::{distributions::Alphanumeric, Rng};
+use rand::{distr::Alphanumeric, RngExt};
 
 use crate::admin_auth_db::{AuthDb, SharedAuthDb};
 use parking_lot::RwLock as ParkingRwLock;
@@ -314,7 +314,7 @@ impl AdminState {
             badge_rules_cache: parking_lot::RwLock::new(
                 r#"{"rules":[],"merged_content":"","share_env":{"active":false}}"#.to_string(),
             ),
-            csrf_token: rand::thread_rng()
+            csrf_token: rand::rng()
                 .sample_iter(&Alphanumeric)
                 .take(48)
                 .map(char::from)
