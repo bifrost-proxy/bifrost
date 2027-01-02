@@ -603,3 +603,32 @@ fn owner_argv_fails_closed_before_dispatch() {
     }
     assert!(owner::parse("执行管理 [\"--help\"]", None).is_err());
 }
+
+#[test]
+fn owner_deduplication_recovers_without_evicting_live_ids() {
+    let (_root, _service, _provider, mut event) = fixture();
+    let mut pairing = owner::Pairing::default();
+    event.message.as_mut().unwrap().create_time = Some(1);
+    pairing.claim(&event, "peer", 0, 1, true).unwrap();
+    let id = pairing.pending(1).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    pairing.bind(&id, 2).unwrap();
+    for n in 0..2047 {
+        event.source.message_id = Some(format!("message-{n}"));
+        event.message.as_mut().unwrap().create_time = Some(3);
+        pairing.claim(&event, "peer", 0, 3, false).unwrap();
+    }
+    let mut next = event.clone();
+    next.source.message_id = Some("next".into());
+    next.message.as_mut().unwrap().create_time = Some(120_001);
+    assert!(pairing.claim(&next, "peer", 0, 120_001, false).is_err());
+    // Only the pairing request has expired. The last command remains live.
+    assert!(pairing.claim(&event, "peer", 0, 120_003, false).is_err());
+    pairing.claim(&next, "peer", 0, 120_003, false).unwrap();
+    assert!(pairing.claim(&event, "peer", 0, 120_004, false).is_err());
+    assert!(pairing.claim(&next, "peer", 0, 120_004, false).is_err());
+    next.source.message_id = Some("third".into());
+    pairing.claim(&next, "peer", 0, 120_004, false).unwrap();
+}

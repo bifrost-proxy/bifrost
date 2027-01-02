@@ -2,7 +2,10 @@
 //! conveys no authority until confirmed in the trusted console.
 use super::*;
 use bifrost_command::operation::{authorize, Caller, Operation};
-use std::{collections::HashSet, process::Stdio};
+use std::process::Stdio;
+
+const REPLAY_WINDOW_MS: u64 = 120_000;
+const MAX_LIVE_IDS: usize = 2048;
 
 struct Peer {
     session: String,
@@ -14,7 +17,7 @@ struct Peer {
 pub(super) struct Pairing {
     request: Option<(String, Peer, u64)>,
     active: Option<Peer>,
-    seen: HashSet<blake3::Hash>,
+    seen: HashMap<blake3::Hash, u64>,
 }
 
 impl Pairing {
@@ -59,9 +62,8 @@ impl Pairing {
         let created = msg.create_time.ok_or(DENY)?;
         if created <= since
             || created > now
-            || now - created > 120_000
+            || now - created > REPLAY_WINDOW_MS
             || msg.update_time.is_some_and(|t| t > created)
-            || self.seen.len() >= 2048
         {
             return Err(DENY);
         }
@@ -76,9 +78,21 @@ impl Pairing {
             }
         }
         // The message ID is stable even if a provider retries with a new event ID.
-        if !self.seen.insert(blake3::hash(message.as_bytes())) {
-            return Err(DENY);
+        // Never evict a live ID. Keep IDs for a full acceptance window
+        // after first receipt, even for a delivery close to its time limit.
+        if self.seen.len() >= MAX_LIVE_IDS {
+            self.seen
+                .retain(|_, first| now.saturating_sub(*first) <= REPLAY_WINDOW_MS);
+            if self.seen.len() >= MAX_LIVE_IDS {
+                return Err(DENY);
+            }
         }
+        let std::collections::hash_map::Entry::Vacant(slot) =
+            self.seen.entry(blake3::hash(message.as_bytes()))
+        else {
+            return Err(DENY);
+        };
+        slot.insert(now);
         if pair {
             self.request = Some((
                 fresh(),

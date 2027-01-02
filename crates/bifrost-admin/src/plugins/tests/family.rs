@@ -621,3 +621,34 @@ fn plugin_reply_turn_selection_and_authority() {
         1
     );
 }
+
+#[test]
+fn browser_sessions_share_a_principal_budget_and_release_slots_on_logout() {
+    let lab = family();
+    let bind = |subject: &str, provider: &str| {
+        let pending=lab.ok(json!({"op":"space","command":"bind","space":"demo","subject":subject,"provider":provider,"member":"member"}));
+        let claim =
+            lab.ok(json!({"op":"space","command":"confirm","challenge":pending["challenge"]}));
+        claim["token"].as_str().unwrap().to_owned()
+    };
+    let key = bind("alex", "first");
+    let other = bind("alex", "second");
+    let login = json!({"command":"login","instance":"home"});
+    let mut active = AppClient::default();
+    active.app(&lab, Some(&key), login.clone()).unwrap();
+    for _ in 1..8 {
+        AppClient::default()
+            .app(&lab, Some(&key), login.clone())
+            .unwrap();
+    }
+    let mut ninth = AppClient::default();
+    assert!(ninth.app(&lab, Some(&other), login.clone()).is_err());
+    active.app(&lab, Some(&key), login.clone()).unwrap();
+    lab.ok(json!({"op":"space","command":"assign","space":"demo","subject":"sam","role":"parent"}));
+    let different = bind("sam", "third");
+    AppClient::default()
+        .app(&lab, Some(&different), login.clone())
+        .unwrap();
+    active.app(&lab, None, json!({"command":"logout"})).unwrap();
+    ninth.app(&lab, Some(&other), login).unwrap();
+}

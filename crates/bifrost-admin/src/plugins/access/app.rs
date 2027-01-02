@@ -253,6 +253,33 @@ pub(super) fn recheck(db: &Store, key: &str, actor: &Actor) -> Result<()> {
     Ok(())
 }
 
+// The write transaction removes an old cookie before counting its replacement.
+// A principal shared by multiple providers has one budget on this instance.
+fn check_capacity(db: &Store, actor: &Actor, plugin: &str, instance: &str) -> Result<()> {
+    const PER_MEMBER: usize = 8;
+    let accounts = db.accounts()?;
+    let (total, app, local) = accounts.session_counts(plugin, instance)?;
+    ensure(total < 512 && app < 128 && local < 64, "session limit")?;
+    if local < PER_MEMBER {
+        return Ok(());
+    }
+    let subject = principal(db, actor, instance)?;
+    let mut count = 0;
+    for (_, _, _, encoded, _) in accounts.devices(instance)? {
+        let other: Actor = serde_json::from_str(&encoded)?;
+        let active = match principal(db, &other, instance) {
+            Ok(id) => id,
+            Err(Error::Denied) => continue, // revoked, no longer usable
+            Err(e) => return Err(e),
+        };
+        if active == subject {
+            count += 1;
+            ensure(count < PER_MEMBER, "session limit")?;
+        }
+    }
+    Ok(())
+}
+
 fn devices(db: &Store, actor: &Actor, instance: &str, current: &str) -> Result<Value> {
     let parent = allowed_host(db, actor, instance)?;
     let subject = principal(db, actor, instance)?;
@@ -316,7 +343,7 @@ pub(in crate::plugins) fn run(
         let expires = now() + LIFETIME;
         let cookie = format!("{}{}", fresh(), fresh());
         let digest = hash(&browser.derive(&plugin, &cookie));
-        ensure(tx.accounts()?.session_capacity()?, "session limit")?;
+        check_capacity(&tx, &actor, &plugin, &instance)?;
         tx.accounts()?
             .issue_credential(&digest, &encode(&actor)?, expires)?;
         tx.accounts()?.register_session(database::RegisterSession {

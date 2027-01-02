@@ -30,6 +30,7 @@
 - Direct、未接入事件的独立本机自动化、系统级管理 API 和其他 CLI 仍属于原有受信任运维能力。它们不会获得本控制台的授权。关闭连接或更换身份使旧代次失效。生产迁移不应把隔离项目复制到用户工作目录或把管理密钥交给插件。
 - 参考 [Codex 权限](https://developers.openai.com/codex/permissions/)、[配置](https://developers.openai.com/codex/config-reference/) 和 [app-server](https://developers.openai.com/codex/app-server/)。核对 0.180.0 生成的 v2 与实验 v2 TurnStartParams。实验 permissions 与 sandboxPolicy 不能组合。普通 readOnly 仍能执行命令并读取邻目录。即便命令沙箱生效也不代表宿主 MCP 已隔离，因此不启用受限模型回合。
 - 当前开发支持仅 macOS 独立 bifrost CLI 和 /opt/homebrew/bin/codex 的 0.180.0 版本。每份开发授权单独创建 0700 临时目录、HOME、CODEX_HOME 和项目。固定调用 codex sandbox -P bifrost-dev，:minimal 和宿主 CLI 仅可读，项目可写，网络关闭。自检要求项目读写成功、同级文件读取和写出失败、拒绝连接已验证监听的本机端口。子进程清空继承环境，文件内容通过 stdin，受限命令最长 15 秒，输出上限 64 KiB。不返回命令 stderr、宿主路径和原始脚本执行报告。其他平台、版本及自检失败时不提供开发，无全权降级。撤权前已启动的项目操作可能在临时目录内执行到超时，失效结果不会交付。
+- 连接内按消息 ID 摘要防重放。首次接收起 120 秒内不逐出，窗口满 2048 条时拒绝新消息，超窗后复用容量。重启清空授权并要求重新绑定，旧消息不能通过新绑定的创建时间检查。
 - 未提供跨重启持久审计。每条连接只保留最近 50 条脱敏授权和操作记录，重启清空，版本用随机标识。配置 60 到 3600 秒，停止提议最多 8 项且最长两分钟，配置变更会清空待审批。
 
 ## 控制台协议

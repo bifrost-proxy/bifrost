@@ -58,6 +58,31 @@ def sessions(parent, child):
     owner.send("invite", subject="childA", status=403, **home)
     own = Browser()
     own.send("login", member=child, **home)
+    # Two concurrent logins compete for the eighth slot. Neither a full
+    # member budget nor a cookie rotation may lock out the parent.
+    peers = [Browser() for _ in range(6)]
+    for peer in peers:
+        peer.send("login", member=child, **home)
+
+    def login_last(_):
+        browser = Browser()
+        try:
+            browser.send("login", member=child, **home)
+        except AssertionError as failure:
+            assert failure.args == (("login", 400, 200),)
+            return None
+        return browser
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        winner, = [b for b in pool.map(login_last, range(2)) if b]
+    own.send("login", member=child, **home)
+    Browser().send("login", member=child, status=400, **home)
+    owner.send("login", member=parent, **home)
+    winner.send("logout")
+    replacement = Browser()
+    replacement.send("login", member=child, **home)
+    for peer in [*peers, replacement]:
+        peer.send("logout")
     own.send("invite", subject="guest", status=403, **home)
     own.send("invoke", operation={"op": "audit"}, status=403)
     old = owner.send("invite", subject="guest", **home)
