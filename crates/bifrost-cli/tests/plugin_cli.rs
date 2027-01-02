@@ -229,6 +229,19 @@ fn isolated(temp: &tempfile::TempDir) -> Command {
         .env("BIFROST_DATA_DIR", temp.path())
         .env("BIFROST_DISABLE_TRAY", "1")
         .env("BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT", "1");
+    #[cfg(windows)]
+    {
+        cmd.env("USERPROFILE", temp.path())
+            .env("TEMP", temp.path())
+            .env("TMP", temp.path());
+        // Winsock requires SystemRoot/SystemDrive on Windows; without it
+        // loopback TCP connections fail with WSAEPROVIDERFAILEDINIT (10106).
+        for key in ["SystemRoot", "SystemDrive", "WINDIR"] {
+            if let Some(val) = std::env::var_os(key) {
+                cmd.env(key, val);
+            }
+        }
+    }
     // In instrumented CI, keep compiler output in the harness directory.
     // The isolated working directory must remain empty on denied operations.
     if let Some(file) = std::env::var_os("LLVM_PROFILE_FILE") {
@@ -532,12 +545,37 @@ fn worker_mailbox_is_bound_to_loopback_and_cannot_authorize_other_commands() {
         std::io::ErrorKind::WouldBlock
     );
     listener.set_nonblocking(false).unwrap();
-    let child = worker()
+    let mut child = worker()
         .args(report)
         .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let (mut conn, _) = listener.accept().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut conn = loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(false).unwrap();
+                break stream;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if let Some(status) = child.try_wait().unwrap() {
+                    let out = child.wait_with_output().unwrap();
+                    panic!(
+                        "worker exited before connecting ({status}): {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for worker mailbox connection"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => panic!("listener accept failed: {e}"),
+        }
+    };
     let mut reader = BufReader::new(&conn);
     let mut headers = String::new();
     while reader.read_line(&mut headers).unwrap() > 2 {}
