@@ -46,15 +46,14 @@ use crate::version_check::{SharedVersionChecker, VersionChecker};
 use crate::ws_payload_store::{SharedWsPayloadStore, WsPayloadStore};
 use once_cell::sync::OnceCell;
 
-pub type SharedScriptManager = Arc<RwLock<ScriptManager>>;
-pub type SharedIpTlsPendingManager = Arc<IpTlsPendingManager>;
-pub type SharedClientTrustTracker = Arc<ClientTlsTrustTracker>;
+pub use bifrost_policy::SharedClientTrustTracker;
+pub use bifrost_script::SharedScriptManager;
 
 pub type SharedAccessControl = Arc<RwLock<ClientAccessControl>>;
 pub type SharedValuesStorage = Arc<ParkingRwLock<ValuesStorage>>;
 pub type SharedSystemProxyManager = Arc<RwLock<SystemProxyManager>>;
 pub type SharedSystemProxyRuntimeFlag = Arc<AtomicBool>;
-pub type SharedRuntimeConfig = Arc<RwLock<RuntimeConfig>>;
+pub use bifrost_storage::{RuntimeConfig, SharedRuntimeConfig};
 pub type SharedTrayLaunchCallback = Arc<dyn Fn() + Send + Sync + 'static>;
 
 const GROUP_CACHE_RETRY_BASE_SECS: u64 = 5;
@@ -130,57 +129,12 @@ impl GroupCacheResolutionState {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct RuntimeConfig {
-    pub enable_tls_interception: bool,
-    pub intercept_exclude: Vec<String>,
-    pub intercept_include: Vec<String>,
-    pub app_intercept_exclude: Vec<String>,
-    pub app_intercept_include: Vec<String>,
-    pub ip_intercept_exclude: Vec<String>,
-    pub ip_intercept_include: Vec<String>,
-    pub unsafe_ssl: bool,
-    pub disconnect_on_config_change: bool,
-}
-
-impl Default for RuntimeConfig {
-    fn default() -> Self {
-        Self {
-            enable_tls_interception: true,
-            intercept_exclude: Vec::new(),
-            intercept_include: Vec::new(),
-            app_intercept_exclude: Vec::new(),
-            app_intercept_include: Vec::new(),
-            ip_intercept_exclude: Vec::new(),
-            ip_intercept_include: Vec::new(),
-            unsafe_ssl: false,
-            disconnect_on_config_change: true,
-        }
-    }
-}
-
-impl RuntimeConfig {
-    pub fn from_tls_config(tls: &bifrost_storage::TlsConfig) -> Self {
-        Self {
-            enable_tls_interception: tls.enable_interception,
-            intercept_exclude: tls.intercept_exclude.clone(),
-            intercept_include: tls.intercept_include.clone(),
-            app_intercept_exclude: tls.app_intercept_exclude.clone(),
-            app_intercept_include: tls.app_intercept_include.clone(),
-            ip_intercept_exclude: tls.ip_intercept_exclude.clone(),
-            ip_intercept_include: tls.ip_intercept_include.clone(),
-            unsafe_ssl: tls.unsafe_ssl,
-            disconnect_on_config_change: tls.disconnect_on_change,
-        }
-    }
-}
-
 pub struct AdminState {
     pub usage: Arc<crate::usage::Usage>,
     pub traffic_db_store: Option<SharedTrafficDbStore>,
     pub async_traffic_writer: Option<SharedAsyncTrafficWriter>,
     pub metrics_collector: SharedMetricsCollector,
-    process_resolver_diagnostics: ParkingRwLock<Option<Arc<ProcessResolverDiagnostics>>>,
+    process_resolver_diagnostics: Arc<ParkingRwLock<Option<Arc<ProcessResolverDiagnostics>>>>,
     pub rules_storage: RulesStorage,
     rule_waiters: rule_publication::Waiters,
     pub values_storage: Option<SharedValuesStorage>,
@@ -190,13 +144,13 @@ pub struct AdminState {
     pub frame_store: Option<SharedFrameStore>,
     pub ws_payload_store: Option<SharedWsPayloadStore>,
     pub start_time: u64,
-    port: AtomicU16,
+    port: Arc<AtomicU16>,
     pub ca_cert_path: Option<PathBuf>,
     pub policies: std::sync::Arc<crate::policy::Center>,
-    pub vpn_listeners: crate::vpn::Listeners,
+    pub vpn_listeners: Arc<crate::vpn::Listeners>,
     pub quic_metrics: std::sync::Arc<crate::vpn::quic_metrics::QuicMetricsRegistry>,
-    pub vpn: std::sync::OnceLock<crate::vpn::Control>,
-    pub proxy_certificates: ParkingRwLock<Vec<crate::ProxyCertificate>>,
+    pub vpn: Arc<std::sync::OnceLock<crate::vpn::Control>>,
+    pub proxy_certificates: Arc<ParkingRwLock<Vec<crate::ProxyCertificate>>>,
     pub system_proxy_manager: Option<SharedSystemProxyManager>,
     pub connection_monitor: SharedConnectionMonitor,
     pub sse_hub: Arc<SseHub>,
@@ -208,10 +162,10 @@ pub struct AdminState {
     pub(crate) system_proxy_intent_lock: tokio::sync::Mutex<()>,
     system_proxy_desired_enabled: Option<SharedSystemProxyRuntimeFlag>,
     system_proxy_enabled_flag: Option<SharedSystemProxyRuntimeFlag>,
-    pub max_body_buffer_size: AtomicUsize,
-    pub max_body_probe_size: AtomicUsize,
-    pub super_performance_mode: AtomicBool,
-    pub binary_traffic_performance_mode: AtomicBool,
+    pub max_body_buffer_size: Arc<AtomicUsize>,
+    pub max_body_probe_size: Arc<AtomicUsize>,
+    pub super_performance_mode: Arc<AtomicBool>,
+    pub binary_traffic_performance_mode: Arc<AtomicBool>,
     pub app_icon_cache: Option<SharedAppIconCache>,
     pub version_checker: SharedVersionChecker,
     pub script_manager: Option<SharedScriptManager>,
@@ -223,7 +177,7 @@ pub struct AdminState {
     pub client_trust_tracker: Option<SharedClientTrustTracker>,
     pub devtools_broker: SharedBrowserDebugBroker,
     pub breakpoint_manager: SharedBreakpointManager,
-    temporary_port_manager: parking_lot::RwLock<Option<SharedTemporaryPortManager>>,
+    temporary_port_manager: Arc<parking_lot::RwLock<Option<SharedTemporaryPortManager>>>,
     /// Keep-awake manager; None if not initialized (e.g. in tests).
     pub keepawake_manager: Option<bifrost_power::SharedKeepAwakeManager>,
     remote_invoke_worker:
@@ -260,7 +214,7 @@ impl AdminState {
             usage: usage.clone(),
             async_traffic_writer: None,
             metrics_collector: Arc::new(MetricsCollector::default().with_usage(usage)),
-            process_resolver_diagnostics: ParkingRwLock::new(None),
+            process_resolver_diagnostics: Arc::new(ParkingRwLock::new(None)),
             rules_storage,
             rule_waiters: Default::default(),
             values_storage: None,
@@ -270,13 +224,13 @@ impl AdminState {
             frame_store: None,
             ws_payload_store: None,
             start_time: chrono::Utc::now().timestamp() as u64,
-            port: AtomicU16::new(port),
+            port: Arc::new(AtomicU16::new(port)),
             ca_cert_path: None,
             policies: Default::default(),
-            vpn_listeners: Default::default(),
+            vpn_listeners: Arc::new(crate::vpn::Listeners::default()),
             quic_metrics: std::sync::Arc::new(crate::vpn::quic_metrics::QuicMetricsRegistry::new()),
-            vpn: Default::default(),
-            proxy_certificates: ParkingRwLock::default(),
+            vpn: Arc::new(std::sync::OnceLock::new()),
+            proxy_certificates: Arc::new(ParkingRwLock::default()),
             system_proxy_manager: None,
             connection_monitor: Arc::new(ConnectionMonitor::new()),
             sse_hub: SseHub::new(),
@@ -288,10 +242,10 @@ impl AdminState {
             system_proxy_intent_lock: tokio::sync::Mutex::new(()),
             system_proxy_desired_enabled: None,
             system_proxy_enabled_flag: None,
-            max_body_buffer_size: AtomicUsize::new(DEFAULT_MAX_BODY_BUFFER_SIZE),
-            max_body_probe_size: AtomicUsize::new(DEFAULT_MAX_BODY_PROBE_SIZE),
-            super_performance_mode: AtomicBool::new(false),
-            binary_traffic_performance_mode: AtomicBool::new(true),
+            max_body_buffer_size: Arc::new(AtomicUsize::new(DEFAULT_MAX_BODY_BUFFER_SIZE)),
+            max_body_probe_size: Arc::new(AtomicUsize::new(DEFAULT_MAX_BODY_PROBE_SIZE)),
+            super_performance_mode: Arc::new(AtomicBool::new(false)),
+            binary_traffic_performance_mode: Arc::new(AtomicBool::new(true)),
             app_icon_cache: None,
             version_checker: Arc::new(VersionChecker::new()),
             script_manager: None,
@@ -303,7 +257,7 @@ impl AdminState {
             client_trust_tracker: None,
             devtools_broker: Arc::new(BrowserDebugBroker::new()),
             breakpoint_manager: Arc::new(BreakpointManager::new()),
-            temporary_port_manager: parking_lot::RwLock::new(None),
+            temporary_port_manager: Arc::new(parking_lot::RwLock::new(None)),
             keepawake_manager: None,
             remote_invoke_worker: parking_lot::RwLock::new(None),
             remote_invoke_workers: parking_lot::RwLock::new(HashMap::new()),
@@ -1387,6 +1341,49 @@ impl AdminState {
         self
     }
 
+    pub fn port_arc(&self) -> Arc<AtomicU16> {
+        Arc::clone(&self.port)
+    }
+
+    pub fn temporary_port_manager_arc(
+        &self,
+    ) -> Arc<parking_lot::RwLock<Option<SharedTemporaryPortManager>>> {
+        Arc::clone(&self.temporary_port_manager)
+    }
+
+    pub fn process_resolver_diagnostics_arc(
+        &self,
+    ) -> Arc<ParkingRwLock<Option<Arc<ProcessResolverDiagnostics>>>> {
+        Arc::clone(&self.process_resolver_diagnostics)
+    }
+
+    pub fn vpn_flow(
+        &self,
+        identity: crate::usage::Identity<'_>,
+        ingress: &str,
+        listener_port: u16,
+        client_port: u16,
+        tunnel_source: Option<std::net::SocketAddr>,
+        transport: crate::usage::Transport,
+    ) -> crate::usage::Meter {
+        crate::usage::vpn::vpn_flow(
+            &self.usage,
+            &self.metrics_collector,
+            self.traffic_db_store.as_ref(),
+            self.get_super_performance_mode(),
+            identity,
+            ingress,
+            listener_port,
+            client_port,
+            tunnel_source,
+            transport,
+        )
+    }
+
+    pub fn as_request_handler(self: &Arc<Self>) -> Arc<dyn bifrost_traffic::AdminRequestHandler> {
+        Arc::new(AdminStateRequestHandler(Arc::clone(self)))
+    }
+
     pub fn ensure_keepawake_manager_installed(mut self) -> Self {
         if self.keepawake_manager.is_some() {
             return self;
@@ -1504,6 +1501,65 @@ pub fn start_total_disk_cleanup_task(state: SharedAdminState) -> tokio::task::Jo
             }
         }
     })
+}
+
+struct AdminStateRequestHandler(SharedAdminState);
+
+#[async_trait::async_trait]
+impl bifrost_traffic::AdminRequestHandler for AdminStateRequestHandler {
+    async fn handle_http(
+        &self,
+        req: hyper::Request<hyper::body::Incoming>,
+        push_manager: Option<crate::SharedPushManager>,
+        peer_addr: Option<std::net::SocketAddr>,
+    ) -> hyper::Response<bifrost_traffic::AdminBoxBody> {
+        crate::router::AdminRouter::handle(req, Arc::clone(&self.0), push_manager, peer_addr).await
+    }
+
+    async fn handle_https(
+        &self,
+        req: hyper::Request<hyper::body::Incoming>,
+        push_manager: Option<crate::SharedPushManager>,
+        peer_addr: std::net::SocketAddr,
+    ) -> hyper::Response<bifrost_traffic::AdminBoxBody> {
+        crate::router::AdminRouter::handle_https(req, Arc::clone(&self.0), push_manager, peer_addr)
+            .await
+    }
+
+    async fn handle_sync_login_callback(
+        &self,
+        req: hyper::Request<hyper::body::Incoming>,
+    ) -> hyper::Response<bifrost_traffic::AdminBoxBody> {
+        crate::handlers::sync::handle_sync_login_callback(req, Arc::clone(&self.0)).await
+    }
+
+    async fn handle_trust_probe_proxy_configured(
+        &self,
+        req: hyper::Request<hyper::body::Incoming>,
+        peer_addr: std::net::SocketAddr,
+        push_manager: Option<&crate::SharedPushManager>,
+    ) -> hyper::Response<bifrost_traffic::AdminBoxBody> {
+        crate::handlers::trust_probe::handle_trust_probe_proxy_configured_request(
+            req,
+            peer_addr,
+            push_manager,
+        )
+        .await
+    }
+
+    fn is_active_trust_probe_target(&self, host: &str, port: u16) -> bool {
+        crate::handlers::trust_probe::is_active_trust_probe_target(host, port)
+    }
+
+    fn remote_http_admin_enabled(&self) -> bool {
+        self.0.auth_db.as_ref().is_some_and(|db| {
+            db.remote_access_mode() == crate::admin_auth_db::RemoteAccessMode::Http
+        })
+    }
+
+    fn badge_rules_json(&self) -> String {
+        self.0.badge_rules_json()
+    }
 }
 
 #[cfg(test)]

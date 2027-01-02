@@ -1,4 +1,4 @@
-use bifrost_admin::AdminState;
+use crate::runtime::ProxyRuntime as AdminState;
 
 pub(super) fn persist_socket_summary(state: &AdminState, record_id: &str, total_bytes: usize) {
     let status = state

@@ -1,4 +1,4 @@
-use bifrost_admin::policy::devices::{Account, Connection};
+use bifrost_policy::policy::devices::{Account, Connection};
 use shadowsocks::relay::socks5::Address;
 use std::{
     io,

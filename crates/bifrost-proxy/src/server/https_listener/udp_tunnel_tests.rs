@@ -320,7 +320,7 @@ async fn quic_tcp_udp_and_authentication() {
         .unwrap();
         let endpoints: Vec<_> = listeners.quic.iter().map(endpoint).collect();
         let cm = Arc::new(bifrost_storage::ConfigManager::new(dir.path().into()).unwrap());
-        let mut admin = bifrost_admin::AdminState::new(0);
+        let mut admin = crate::runtime::ProxyRuntime::new(0);
         admin.config_manager = Some(cm.clone());
         let state = Arc::new(admin);
         // This test checks byte-for-byte relay, including a complete HTTP
@@ -430,7 +430,7 @@ async fn tuic_upload_after_download_same_connection_regression() {
         .await
         .unwrap();
         let (ep, addr) = endpoint(&listeners.quic[0]);
-        let state = Arc::new(bifrost_admin::AdminState::new(0));
+        let state = Arc::new(crate::runtime::ProxyRuntime::new(0));
         state.runtime_config.write().await.enable_tls_interception = false;
         let server = ProxyServer::new(ProxyConfig::default()).with_admin_state_shared(state);
         let task = tokio::spawn(async move { listeners.serve(&server).await });
@@ -636,7 +636,7 @@ async fn quic_upstream_hysteria2_and_tuic_tcp_udp_and_negative_cases() {
             .replace_vpn_quic(old_quic, custom_quic.clone())
             .await
             .unwrap());
-        let mut admin = bifrost_admin::AdminState::new(0);
+        let mut admin = crate::runtime::ProxyRuntime::new(0);
         admin.config_manager = Some(cm.clone());
         let state = Arc::new(admin);
         state.runtime_config.write().await.enable_tls_interception = false;

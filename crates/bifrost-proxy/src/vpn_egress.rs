@@ -437,7 +437,7 @@ impl Client {
     }
 }
 
-pub use bifrost_admin::policy::profile_sync;
+pub use bifrost_policy::policy::profile_sync;
 pub mod sync_packet;
 
 #[cfg(test)]

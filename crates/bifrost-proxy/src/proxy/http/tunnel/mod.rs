@@ -8,15 +8,16 @@ use crate::ensure_crypto_provider;
 #[cfg(feature = "http3")]
 use crate::http3::{H3RequestError, Http3Client};
 use crate::protocol::{HttpResponse, ProtocolDetector, TransportProtocol};
-use bifrost_admin::{
-    AdminRouter, AdminState, ConnectionInfo, RequestTiming, SharedPushManager, TrafficRecord,
-    TrafficType, ADMIN_PATH_PREFIX,
-};
+use crate::runtime::ProxyRuntime as AdminState;
+use bifrost_core::ADMIN_PATH_PREFIX;
 use bifrost_core::{
     rule_share::{encode_rule_share_payload, extract_rule_share_query, has_rule_share_query},
     BifrostError, Protocol, Result,
 };
 use bifrost_script::{RequestData, ResponseData};
+use bifrost_traffic::{
+    ConnectionInfo, RequestTiming, SharedPushManager, TrafficRecord, TrafficType,
+};
 use bytes::{Bytes, BytesMut};
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
@@ -891,7 +892,9 @@ pub(crate) async fn handle_connect_with_process_state(
         .extensions()
         .get::<crate::server::SecureProxy>()
         .is_some();
-    let force_passthrough = bifrost_admin::is_active_trust_probe_target(&host, port)
+    let force_passthrough = admin_state
+        .as_ref()
+        .is_some_and(|s| s.is_active_trust_probe_target(&host, port))
         || (should_use_connect_upstream_proxy(&resolved_rules)
             && resolved_rules
                 .proxy
@@ -1523,7 +1526,7 @@ async fn tls_intercept_tunnel_with_cancel(
         Err(e) => {
             if let Some(ref state) = admin_state {
                 if let Some(ref tracker) = state.client_trust_tracker {
-                    let reason = bifrost_admin::classify_tls_accept_error(&e);
+                    let reason = bifrost_policy::classify_tls_accept_error(&e);
                     tracker.record_handshake_failure(
                         &client_ip,
                         client_app.as_deref(),
@@ -1801,7 +1804,7 @@ where
                     .progress(&req_id_send, initial_payload.len() as u64, 0);
                 state.connection_monitor.update_traffic(
                     &req_id_send,
-                    bifrost_admin::FrameDirection::Send,
+                    bifrost_traffic::FrameDirection::Send,
                     initial_payload.len() as u64,
                 );
             }
@@ -1819,7 +1822,7 @@ where
                 state.usage.progress(&req_id_send, n as u64, 0);
                 state.connection_monitor.update_traffic(
                     &req_id_send,
-                    bifrost_admin::FrameDirection::Send,
+                    bifrost_traffic::FrameDirection::Send,
                     n as u64,
                 );
             }
@@ -1843,7 +1846,7 @@ where
                 state.usage.progress(&req_id_recv, 0, n as u64);
                 state.connection_monitor.update_traffic(
                     &req_id_recv,
-                    bifrost_admin::FrameDirection::Receive,
+                    bifrost_traffic::FrameDirection::Receive,
                     n as u64,
                 );
             }
@@ -2114,7 +2117,9 @@ pub(crate) async fn handle_intercepted_request_with_protocol(
     if original_host.eq_ignore_ascii_case(ADMIN_VIRTUAL_HOST) {
         if let Some(state) = admin_state.clone() {
             let req = rewrite_intercepted_virtual_host_request(req);
-            let resp = AdminRouter::handle(req, state, push_manager.clone(), None).await;
+            let resp = state
+                .handle_admin_http(req, push_manager.clone(), None)
+                .await;
             return Ok(convert_intercepted_admin_response(resp));
         }
     }
@@ -2125,7 +2130,9 @@ pub(crate) async fn handle_intercepted_request_with_protocol(
         .starts_with(&format!("{ADMIN_PATH_PREFIX}/api/devtools/bridge/"))
     {
         if let Some(state) = admin_state.clone() {
-            let resp = AdminRouter::handle(req, state, push_manager.clone(), None).await;
+            let resp = state
+                .handle_admin_http(req, push_manager.clone(), None)
+                .await;
             return Ok(convert_intercepted_admin_response(resp));
         }
     }
@@ -2228,9 +2235,7 @@ pub(crate) async fn handle_decoded_request(
             return Ok(build_redirect_response(302, &clean_url));
         }
         InterceptedRuleShareAction::Invalid(error) => {
-            return Ok(
-                bifrost_admin::rule_share_error_response(&error).map(crate::server::box_proxy_body)
-            );
+            return Ok(crate::runtime::rule_share_error_response(&error));
         }
     }
 
@@ -4518,7 +4523,7 @@ pub(crate) async fn handle_decoded_request(
         } else {
             TrafficType::Https
         };
-        let mut sse_stream_writer: Option<bifrost_admin::BodyStreamWriter> = None;
+        let mut sse_stream_writer: Option<bifrost_traffic::BodyStreamWriter> = None;
 
         if let Some(ref state) = admin_state {
             state
@@ -4821,7 +4826,7 @@ pub(crate) async fn handle_decoded_request(
                             None
                         } else {
                             state.body_store.as_ref().and_then(|body_store| {
-                                bifrost_admin::assemble_openai_like_response_body_from_text(
+                                bifrost_traffic::assemble_openai_like_response_body_from_text(
                                     std::str::from_utf8(&final_body).ok()?,
                                 )
                                 .and_then(|assembled| {
@@ -4846,7 +4851,7 @@ pub(crate) async fn handle_decoded_request(
                             record.derived_response_body_ref = pause_derived_body_ref.clone();
                             record.frame_count = pause_event_count;
                             record.last_frame_id = pause_event_count as u64;
-                            record.socket_status = Some(bifrost_admin::SocketStatus {
+                            record.socket_status = Some(bifrost_traffic::SocketStatus {
                                 is_open: false,
                                 send_count: 0,
                                 receive_count: pause_event_count as u64,
@@ -4934,7 +4939,7 @@ pub(crate) async fn handle_decoded_request(
                                     store.store(req_id, "sse_raw", final_body.as_ref());
                                 if let Ok(body_text) = std::str::from_utf8(&final_body) {
                                     record.derived_response_body_ref =
-                                    bifrost_admin::assemble_openai_like_response_body_from_text(
+                                    bifrost_traffic::assemble_openai_like_response_body_from_text(
                                         body_text,
                                     )
                                     .and_then(|assembled| {
@@ -5647,7 +5652,7 @@ pub(crate) async fn handle_decoded_request(
                     record.set_sse();
                     record.frame_count = final_sse_event_count;
                     record.last_frame_id = final_sse_event_count as u64;
-                    record.socket_status = Some(bifrost_admin::SocketStatus {
+                    record.socket_status = Some(bifrost_traffic::SocketStatus {
                         is_open: false,
                         send_count: 0,
                         receive_count: final_sse_event_count as u64,
@@ -5781,7 +5786,7 @@ pub(crate) async fn handle_decoded_request(
                 let derived_response_body_ref = final_is_sse
                     .then(|| std::str::from_utf8(decoded_res_output.as_ref()).ok())
                     .flatten()
-                    .and_then(bifrost_admin::assemble_openai_like_response_body_from_text)
+                    .and_then(bifrost_traffic::assemble_openai_like_response_body_from_text)
                     .and_then(|assembled| {
                         store.store(req_id, "res_openai_like", assembled.as_bytes())
                     });
@@ -5858,7 +5863,7 @@ async fn handle_intercepted_websocket(
     if original_host.eq_ignore_ascii_case(ADMIN_VIRTUAL_HOST) {
         if let Some(state) = admin_state.clone() {
             let req = rewrite_intercepted_virtual_host_request(req);
-            let resp = AdminRouter::handle(req, state, push_manager, None).await;
+            let resp = state.handle_admin_http(req, push_manager, None).await;
             return Ok(convert_intercepted_admin_response(resp));
         }
     }
@@ -7143,7 +7148,7 @@ fn apply_resolved_req_headers_to_outgoing_request<B>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bifrost_admin::{FrameDirection, TrafficDbStore};
+    use bifrost_traffic::{FrameDirection, TrafficDbStore};
     use std::env;
     use std::fs;
     use std::path::PathBuf;
@@ -10053,7 +10058,7 @@ mod coverage_boost_v3 {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::sync::Arc;
 
-    use bifrost_admin::AdminState;
+    use crate::runtime::ProxyRuntime as AdminState;
     use bifrost_core::rule_share::{append_rule_share_query, new_rule_share_payload};
     use bifrost_core::Protocol;
     use bytes::Bytes;
@@ -11497,7 +11502,7 @@ mod coverage_90_wave {
 
     #[tokio::test]
     async fn connect_breakpoint_rule_enables_nonstandard_scoped_tls_interception() {
-        use bifrost_admin::breakpoint::BreakpointSettings;
+        use bifrost_traffic::breakpoint::BreakpointSettings;
 
         let state = Arc::new(AdminState::new(19443));
         state
@@ -11619,7 +11624,7 @@ mod coverage_90_wave {
 
     #[tokio::test]
     async fn intercepted_status_covers_request_and_response_body_pipelines() {
-        let harness = bifrost_admin::test_support::TestAdminState::builder()
+        let harness = crate::runtime::test_support::TestProxyRuntime::builder()
             .port(19443)
             .build();
         let rules = ResolvedRules {
@@ -11674,11 +11679,11 @@ mod coverage_90_wave {
     #[tokio::test]
     async fn intercepted_streaming_rule_added_encoding_is_plaintext_in_search() {
         use base64::Engine as _;
-        use bifrost_admin::search::{
+        use bifrost_traffic::search::{
             FilterCondition, SearchEngine, SearchFilters, SearchInclude, SearchRequest, SearchScope,
         };
 
-        let harness = bifrost_admin::test_support::TestAdminState::builder()
+        let harness = crate::runtime::test_support::TestProxyRuntime::builder()
             .port(19444)
             .build();
         let upstream = wiremock::MockServer::start().await;
@@ -12099,7 +12104,7 @@ mod coverage_90_wave {
 
     #[tokio::test]
     async fn intercepted_forward_with_fully_wired_admin_persists_bodies_and_traffic() {
-        let harness = bifrost_admin::test_support::TestAdminState::builder()
+        let harness = crate::runtime::test_support::TestProxyRuntime::builder()
             .port(19448)
             .build();
         let upstream = wiremock::MockServer::start().await;
@@ -12245,10 +12250,10 @@ mod coverage_90_wave {
 
     #[tokio::test]
     async fn intercepted_forward_executes_request_response_and_decode_scripts() {
-        use bifrost_admin::ScriptManager;
+        use bifrost_script::ScriptManager;
         use bifrost_script::ScriptType;
 
-        let harness = bifrost_admin::test_support::TestAdminState::builder()
+        let harness = crate::runtime::test_support::TestProxyRuntime::builder()
             .port(19449)
             .build();
         let scripts_dir = harness.data_dir().join("scripts");
@@ -12377,7 +12382,7 @@ mod coverage_90_wave {
 
     #[tokio::test]
     async fn intercepted_connection_failure_applies_response_overrides() {
-        let harness = bifrost_admin::test_support::TestAdminState::builder()
+        let harness = crate::runtime::test_support::TestProxyRuntime::builder()
             .port(19454)
             .build();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -12452,9 +12457,9 @@ mod coverage_90_wave {
 
     #[tokio::test]
     async fn intercepted_breakpoints_edit_request_and_buffered_sse_response() {
-        use bifrost_admin::breakpoint::{BreakpointEdit, BreakpointSettings};
+        use bifrost_traffic::breakpoint::{BreakpointEdit, BreakpointSettings};
 
-        let harness = bifrost_admin::test_support::TestAdminState::builder()
+        let harness = crate::runtime::test_support::TestProxyRuntime::builder()
             .port(19450)
             .build();
         let state = harness.state();
@@ -12541,7 +12546,7 @@ mod coverage_90_wave {
 
     #[tokio::test]
     async fn intercepted_sse_pause_handles_initial_bodyless_and_header_only_framing_edits() {
-        use bifrost_admin::breakpoint::{BreakpointEdit, BreakpointSettings};
+        use bifrost_traffic::breakpoint::{BreakpointEdit, BreakpointSettings};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         for (method, status, edited_status) in [
@@ -12553,7 +12558,7 @@ mod coverage_90_wave {
             (Method::GET, 200, 304),
         ] {
             let bodyless = method == Method::HEAD || status != 200;
-            let harness = bifrost_admin::test_support::TestAdminState::builder().build();
+            let harness = crate::runtime::test_support::TestProxyRuntime::builder().build();
             let state = harness.state();
             state
                 .breakpoint_manager
@@ -12650,11 +12655,11 @@ mod coverage_90_wave {
 
     #[tokio::test]
     async fn intercepted_stalled_finite_sse_replays_prefix_and_obeys_bodyless_edit() {
-        use bifrost_admin::breakpoint::{BreakpointEdit, BreakpointSettings};
+        use bifrost_traffic::breakpoint::{BreakpointEdit, BreakpointSettings};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         for bodyless in [false, true] {
-            let harness = bifrost_admin::test_support::TestAdminState::builder().build();
+            let harness = crate::runtime::test_support::TestProxyRuntime::builder().build();
             let state = harness.state();
             state
                 .breakpoint_manager
@@ -12749,9 +12754,9 @@ mod coverage_90_wave {
 
     #[tokio::test]
     async fn intercepted_breakpoints_edit_regular_response_and_record_final_state() {
-        use bifrost_admin::breakpoint::{BreakpointEdit, BreakpointSettings};
+        use bifrost_traffic::breakpoint::{BreakpointEdit, BreakpointSettings};
 
-        let harness = bifrost_admin::test_support::TestAdminState::builder()
+        let harness = crate::runtime::test_support::TestProxyRuntime::builder()
             .port(19455)
             .build();
         let state = harness.state();
@@ -13127,7 +13132,7 @@ mod coverage_90_wave {
             .mount(&upstream)
             .await;
 
-        let harness = bifrost_admin::test_support::TestAdminState::builder()
+        let harness = crate::runtime::test_support::TestProxyRuntime::builder()
             .port(19453)
             .build();
         for (path, gzip) in [("/devtools", false), ("/devtools-gzip", true)] {
@@ -13278,9 +13283,9 @@ mod coverage_90_wave {
 
     #[tokio::test]
     async fn intercepted_request_breakpoint_header_only_preserves_large_chunked_body() {
-        use bifrost_admin::breakpoint::{BreakpointEdit, BreakpointSettings};
+        use bifrost_traffic::breakpoint::{BreakpointEdit, BreakpointSettings};
 
-        let harness = bifrost_admin::test_support::TestAdminState::builder()
+        let harness = crate::runtime::test_support::TestProxyRuntime::builder()
             .port(19459)
             .build();
         let state = harness.state();
@@ -13335,9 +13340,9 @@ mod coverage_90_wave {
 
     #[tokio::test]
     async fn intercepted_breakpoint_request_url_routes_to_edited_upstream() {
-        use bifrost_admin::breakpoint::{BreakpointEdit, BreakpointSettings};
+        use bifrost_traffic::breakpoint::{BreakpointEdit, BreakpointSettings};
 
-        let harness = bifrost_admin::test_support::TestAdminState::builder().build();
+        let harness = crate::runtime::test_support::TestProxyRuntime::builder().build();
         let state = harness.state();
         state
             .breakpoint_manager
@@ -13405,9 +13410,9 @@ mod coverage_90_wave {
 
     #[tokio::test]
     async fn intercepted_request_breakpoint_reports_stream_read_errors() {
-        use bifrost_admin::breakpoint::BreakpointSettings;
+        use bifrost_traffic::breakpoint::BreakpointSettings;
 
-        let harness = bifrost_admin::test_support::TestAdminState::builder().build();
+        let harness = crate::runtime::test_support::TestProxyRuntime::builder().build();
         let state = harness.state();
         state
             .breakpoint_manager
@@ -13448,9 +13453,9 @@ mod coverage_90_wave {
 
     #[tokio::test]
     async fn intercepted_response_breakpoint_header_only_preserves_large_body() {
-        use bifrost_admin::breakpoint::{BreakpointEdit, BreakpointSettings};
+        use bifrost_traffic::breakpoint::{BreakpointEdit, BreakpointSettings};
 
-        let harness = bifrost_admin::test_support::TestAdminState::builder()
+        let harness = crate::runtime::test_support::TestProxyRuntime::builder()
             .port(19459)
             .build();
         let state = harness.state();
@@ -13507,9 +13512,9 @@ mod coverage_90_wave {
 
     #[tokio::test]
     async fn intercepted_header_only_response_breakpoint_no_content_clears_body_and_record() {
-        use bifrost_admin::breakpoint::{BreakpointEdit, BreakpointSettings};
+        use bifrost_traffic::breakpoint::{BreakpointEdit, BreakpointSettings};
 
-        let harness = bifrost_admin::test_support::TestAdminState::builder()
+        let harness = crate::runtime::test_support::TestProxyRuntime::builder()
             .port(19461)
             .build();
         let state = harness.state();
@@ -13612,10 +13617,10 @@ mod coverage_90_wave {
 
     #[tokio::test]
     async fn intercepted_direct_status_request_script_mutates_recorded_request() {
-        use bifrost_admin::ScriptManager;
+        use bifrost_script::ScriptManager;
         use bifrost_script::ScriptType;
 
-        let harness = bifrost_admin::test_support::TestAdminState::builder()
+        let harness = crate::runtime::test_support::TestProxyRuntime::builder()
             .port(19460)
             .build();
         let manager = ScriptManager::new(harness.data_dir().join("tunnel-direct-request-script"));
@@ -13720,7 +13725,7 @@ mod coverage_90_wave {
 
     #[tokio::test]
     async fn intercepted_unknown_length_oversized_bodies_use_admin_streaming_tees() {
-        let harness = bifrost_admin::test_support::TestAdminState::builder()
+        let harness = crate::runtime::test_support::TestProxyRuntime::builder()
             .port(19461)
             .build();
         let (address, upstream_task) = chunked_http_fixture().await;

@@ -120,7 +120,7 @@ jobs:
                 ;;
             esac
             case "$path" in
-              web/*|crates/bifrost-admin/*|e2e-tests/*|scripts/ci/run-ui-critical.sh|scripts/run_all_e2e.sh|.github/workflows/ci.yml|package.json|pnpm-lock.yaml)
+              web/*|crates/bifrost-admin/*|crates/bifrost-traffic/*|crates/bifrost-policy/*|crates/bifrost-vpn-control/*|e2e-tests/*|scripts/ci/run-ui-critical.sh|scripts/run_all_e2e.sh|.github/workflows/ci.yml|package.json|pnpm-lock.yaml)
                 ui_changed=true
                 ;;
             esac

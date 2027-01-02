@@ -1,5 +1,6 @@
-use bifrost_admin::{policy::Center, AdminState};
 use bifrost_core::Protocol;
+use bifrost_policy::policy::Center;
+use bifrost_proxy::runtime::ProxyRuntime as AdminState;
 use bifrost_proxy::{ProxyConfig, ProxyServer, ResolvedRules, RulesResolver};
 use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{

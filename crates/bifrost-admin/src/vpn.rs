@@ -1,85 +1,27 @@
-//! The listener owner serializes rebinds with config writes. Never expose credentials.
+//! HTTP adapters for VPN listener control (core lives in `bifrost-vpn-control`).
 pub mod health;
 pub(crate) mod quic;
 pub mod quic_metrics;
 pub(crate) mod tunnel;
+
 use crate::{
     handlers::{error_response, json_response, method_not_allowed, BoxBody},
     state::SharedAdminState,
 };
-use bifrost_storage::{ListenerMode, VpnEnabled, VpnPorts};
+use bifrost_storage::VpnPorts;
+use bifrost_vpn_control::{deserialize_complete_vpn_ports, env_override_for, MANAGED_PROTOCOLS};
 use http_body_util::{BodyExt, Limited};
 use hyper::{body::Incoming, Method, Request, Response, StatusCode};
-use std::sync::Arc;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
-pub use health::{Listeners, Listening};
-
-pub struct Control {
-    mode: Arc<std::sync::RwLock<Option<ListenerMode>>>,
-    enabled: Arc<std::sync::RwLock<VpnEnabled>>,
-    pub tx: mpsc::Sender<ControlRequest>,
-}
-
-impl Control {
-    pub fn new(enabled: VpnEnabled, tx: mpsc::Sender<ControlRequest>) -> (Self, ControlState) {
-        let mode = Arc::new(std::sync::RwLock::new(enabled.effective_mode()));
-        let enabled_lock = Arc::new(std::sync::RwLock::new(enabled));
-        (
-            Self {
-                mode: Arc::clone(&mode),
-                enabled: Arc::clone(&enabled_lock),
-                tx,
-            },
-            ControlState {
-                mode,
-                enabled: enabled_lock,
-            },
-        )
-    }
-
-    pub fn current_mode(&self) -> Option<ListenerMode> {
-        *self.mode.read().expect("vpn mode lock")
-    }
-
-    pub fn current_enabled(&self) -> VpnEnabled {
-        *self.enabled.read().expect("vpn enabled lock")
-    }
-}
-
-#[derive(Clone)]
-pub struct ControlState {
-    mode: Arc<std::sync::RwLock<Option<ListenerMode>>>,
-    enabled: Arc<std::sync::RwLock<VpnEnabled>>,
-}
-
-impl ControlState {
-    pub fn set_enabled(&self, enabled: VpnEnabled) {
-        *self.enabled.write().expect("vpn enabled lock") = enabled;
-        *self.mode.write().expect("vpn mode lock") = enabled.effective_mode();
-    }
-}
-
-pub enum ControlRequest {
-    RebindAll {
-        expected: VpnPorts,
-        ports: VpnPorts,
-        reply: oneshot::Sender<Result<(), String>>,
-    },
-    UpdateSingle {
-        protocol: String,
-        enabled: Option<bool>,
-        port: Option<u16>,
-        reply: oneshot::Sender<Result<(), String>>,
-    },
-}
+pub use bifrost_vpn_control::{Control, ControlRequest, ControlState, Listeners, Listening};
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Update {
-    #[serde(deserialize_with = "complete")]
+    #[serde(deserialize_with = "deserialize_complete_vpn_ports")]
     expected: VpnPorts,
-    #[serde(deserialize_with = "complete")]
+    #[serde(deserialize_with = "deserialize_complete_vpn_ports")]
     ports: VpnPorts,
 }
 
@@ -91,27 +33,6 @@ struct SingleListenerUpdate {
     enabled: Option<bool>,
     #[serde(default)]
     port: Option<u16>,
-}
-
-const MANAGED_PROTOCOLS: [&str; 6] = ["https", "tuic", "hysteria2", "wireguard", "trojan", "ss"];
-
-fn env_override_for(protocol: &str) -> bool {
-    let upper = protocol.to_ascii_uppercase();
-    std::env::var_os(format!("BIFROST_{upper}_LISTEN")).is_some()
-}
-
-fn complete<'de, D: serde::Deserializer<'de>>(input: D) -> Result<VpnPorts, D::Error> {
-    use serde::{de::Error, Deserialize};
-    let fields = std::collections::BTreeMap::<String, u16>::deserialize(input)?;
-    if fields.len() != 6
-        || VpnPorts::default()
-            .entries()
-            .iter()
-            .any(|(name, _)| !fields.contains_key(&format!("{}_port", name.to_ascii_lowercase())))
-    {
-        return Err(Error::custom("Incomplete listener ports"));
-    }
-    VpnPorts::deserialize(serde::de::value::MapDeserializer::new(fields.into_iter()))
 }
 
 pub(crate) async fn handle(req: Request<Incoming>, state: SharedAdminState) -> Response<BoxBody> {
@@ -268,6 +189,10 @@ async fn settings(state: SharedAdminState, body: Option<&[u8]>) -> Response<BoxB
 mod tests {
     use super::*;
     use crate::AdminState;
+    use bifrost_storage::VpnEnabled;
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
+
     #[tokio::test]
     async fn vpn_settings_reject_invalid_requests_and_wait_for_rebind() {
         let tmp = tempfile::tempdir().unwrap();

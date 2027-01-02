@@ -11,7 +11,8 @@ pub(crate) mod trojan;
 pub(crate) mod tunnels;
 
 use super::socks::UdpSession;
-use bifrost_admin::{AdminState, TrafficType};
+use crate::runtime::ProxyRuntime as AdminState;
+use bifrost_traffic::TrafficType;
 use shadowsocks::relay::socks5::Address;
 use std::sync::atomic::Ordering;
 use std::{io, net::SocketAddr, sync::Arc};
@@ -37,7 +38,7 @@ pub(crate) enum Downstream {
     Socks(Box<UdpSession>, Option<Arc<AdminState>>),
     Encrypted(
         mpsc::Sender<(Address, Vec<u8>)>,
-        Option<bifrost_admin::usage::Meter>,
+        Option<bifrost_traffic::usage::Meter>,
     ),
 }
 

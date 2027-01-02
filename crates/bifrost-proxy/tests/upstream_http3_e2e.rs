@@ -438,10 +438,10 @@ async fn breakpoint_host_edit_reaches_actual_http3_peer_once() {
             None,
         ));
         ready_rx.await.unwrap();
-        let state = Arc::new(bifrost_admin::AdminState::new(proxy_port));
+        let state = Arc::new(bifrost_proxy::runtime::ProxyRuntime::new(proxy_port));
         state
             .breakpoint_manager
-            .update_settings(bifrost_admin::breakpoint::BreakpointSettings {
+            .update_settings(bifrost_traffic::breakpoint::BreakpointSettings {
                 enabled: true,
                 max_body_bytes: 1024,
             });
@@ -486,7 +486,7 @@ async fn breakpoint_host_edit_reaches_actual_http3_peer_once() {
             .resume(
                 &pause.request_id,
                 "request",
-                bifrost_admin::breakpoint::BreakpointEdit {
+                bifrost_traffic::breakpoint::BreakpointEdit {
                     headers: Some(headers),
                     ..Default::default()
                 },
@@ -816,10 +816,25 @@ async fn streaming_egress(intercepted: bool, sample_bytes: usize, check: Respons
                 | ResponseCheck::RewriteInterrupted { .. } => 64,
                 ResponseCheck::BudgetRejected => 4,
             };
+            struct TrafficCapture {
+                _temp_dir: tempfile::TempDir,
+                traffic_db: Arc<bifrost_traffic::TrafficDbStore>,
+            }
             let capture = (!check.is_stream()).then(|| {
-                bifrost_admin::test_support::TestAdminState::builder()
-                    .port(proxy_port)
-                    .build()
+                let temp_dir = tempfile::TempDir::new().expect("create h3 e2e traffic temp dir");
+                let traffic_db = Arc::new(
+                    bifrost_traffic::TrafficDbStore::new(
+                        temp_dir.path().join("traffic"),
+                        1024,
+                        16 * 1024 * 1024,
+                        Some(24),
+                    )
+                    .expect("create h3 e2e TrafficDbStore"),
+                );
+                TrafficCapture {
+                    _temp_dir: temp_dir,
+                    traffic_db,
+                }
             });
             let mut proxy = ProxyServer::new(ProxyConfig {
                 host: "127.0.0.1".into(),
@@ -837,7 +852,7 @@ async fn streaming_egress(intercepted: bool, sample_bytes: usize, check: Respons
             .with_rules(rules);
             let resume_request = if let Some(capture) = &capture {
                 let state = Arc::new(
-                    bifrost_admin::AdminState::new(proxy_port)
+                    bifrost_proxy::runtime::ProxyRuntime::new(proxy_port)
                         .with_traffic_db_store_shared(capture.traffic_db.clone())
                         .with_max_body_buffer_size(budget),
                 );
@@ -996,12 +1011,12 @@ async fn streaming_egress(intercepted: bool, sample_bytes: usize, check: Respons
 }
 
 async fn resume_pending_request(
-    state: Arc<bifrost_admin::AdminState>,
-    traffic: Arc<bifrost_admin::traffic_db::TrafficDbStore>,
+    state: Arc<bifrost_proxy::runtime::ProxyRuntime>,
+    traffic: Arc<bifrost_traffic::traffic_db::TrafficDbStore>,
 ) -> String {
     state
         .breakpoint_manager
-        .update_settings(bifrost_admin::breakpoint::BreakpointSettings {
+        .update_settings(bifrost_traffic::breakpoint::BreakpointSettings {
             enabled: true,
             max_body_bytes: 64,
         });

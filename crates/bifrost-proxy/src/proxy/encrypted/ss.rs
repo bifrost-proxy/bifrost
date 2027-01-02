@@ -394,7 +394,7 @@ fn decode(
 
 pub(crate) struct Listener {
     inspection: Option<Arc<super::inspect::Inspector>>,
-    policies: Arc<bifrost_admin::policy::Center>,
+    policies: Arc<bifrost_policy::policy::Center>,
     private_network: NetworkSlot,
     tcp: TcpListener,
     udp: UdpSocket,
@@ -488,10 +488,10 @@ impl Default for UdpReplies {
 
 struct Snapshot {
     config: ServerConfig,
-    accounts: Vec<bifrost_admin::policy::devices::Account>,
+    accounts: Vec<bifrost_policy::policy::devices::Account>,
 }
 impl Snapshot {
-    fn account(&self, name: &str) -> io::Result<&bifrost_admin::policy::devices::Account> {
+    fn account(&self, name: &str) -> io::Result<&bifrost_policy::policy::devices::Account> {
         self.accounts
             .iter()
             .find(|a| a.id == name)
@@ -510,7 +510,7 @@ impl Listener {
         mut self,
         rules: Arc<dyn RulesResolver>,
         dns: Arc<crate::dns::DnsResolver>,
-        policies: Arc<bifrost_admin::policy::Center>,
+        policies: Arc<bifrost_policy::policy::Center>,
         inspection: Option<Arc<super::inspect::Inspector>>,
         private_network: NetworkSlot,
     ) -> Self {
@@ -524,7 +524,7 @@ impl Listener {
 
     fn attach(&self) -> io::Result<()> {
         use base64::{engine::general_purpose::STANDARD, Engine};
-        use bifrost_admin::policy::devices::Endpoint;
+        use bifrost_policy::policy::devices::Endpoint;
         let (ep, users) = if let Some(m) = self.config.user_manager() {
             (
                 Endpoint::Shadowsocks {
@@ -658,7 +658,7 @@ impl Listener {
             if super::device::feed(&dst) {
                 return timeout(
                     CONNECT_TIMEOUT,
-                    bifrost_admin::policy::TuicRuleFeed::for_protocol(
+                    bifrost_policy::policy::TuicRuleFeed::for_protocol(
                         self.policies.clone(),
                         "ss",
                         name,
@@ -722,10 +722,10 @@ impl Listener {
         mut control: UdpSocketControlData,
         replies: Arc<UdpReplies>,
         mut rx: mpsc::Receiver<Vec<u8>>,
-        meter: bifrost_admin::policy::devices::Connection,
+        meter: bifrost_policy::policy::devices::Connection,
         bridge: Option<BridgeContext>,
     ) -> io::Result<()> {
-        let mut direct: Option<(Address, UdpSocket, Option<bifrost_admin::usage::Meter>)> = None;
+        let mut direct: Option<(Address, UdpSocket, Option<bifrost_traffic::usage::Meter>)> = None;
 
         // EIH uses the server key for identity lookup only. The authenticated
         // user's key protects the response.
@@ -750,7 +750,7 @@ impl Listener {
                 let usage = inspect.as_ref().map(|p| {
                     p.flow(
                         &dst.host(),
-                        bifrost_admin::usage::Transport::Udp(dst.port()),
+                        bifrost_traffic::usage::Transport::Udp(dst.port()),
                     )
                 });
                 Some((association, usage))
@@ -890,11 +890,11 @@ mod tests {
 
     #[tokio::test]
     async fn unbound_private_tcp_and_udp_are_denied_before_ordinary_routing() -> io::Result<()> {
-        let policies = Arc::new(bifrost_admin::policy::Center::default());
+        let policies = Arc::new(bifrost_policy::policy::Center::default());
         policies.devices.attach(
             "wireguard",
             12345,
-            bifrost_admin::policy::devices::Endpoint::Wireguard {
+            bifrost_policy::policy::devices::Endpoint::Wireguard {
                 public_key: "fixture".into(),
                 reserved: vec![],
                 private_network: true,

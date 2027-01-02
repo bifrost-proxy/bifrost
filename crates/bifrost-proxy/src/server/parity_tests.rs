@@ -3,7 +3,7 @@ use tokio::sync::oneshot;
 
 #[tokio::test]
 async fn run_with_listener_ready_wires_socks_udp_inspector() {
-    let harness = bifrost_admin::test_support::TestAdminState::builder()
+    let harness = crate::runtime::test_support::TestProxyRuntime::builder()
         .port(19510)
         .build();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

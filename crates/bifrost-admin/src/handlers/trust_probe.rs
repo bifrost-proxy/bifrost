@@ -41,8 +41,7 @@ const MAX_ACTIVE_SESSIONS: usize = 32;
 const PROBE_SERVER_IDLE_TTL: Duration = Duration::from_secs(60);
 const PROBE_SERVER_IDLE_REAPER_INTERVAL: Duration = Duration::from_secs(15);
 const TOKEN_QUERY_KEY: &str = "t";
-pub const TRUST_PROBE_PROXY_CONFIG_HOST: &str = "bifrost-proxy-check.invalid";
-pub const TRUST_PROBE_PROXY_CONFIG_PATH: &str = "/_bifrost/trust-probe/proxy-configured";
+pub use bifrost_core::{TRUST_PROBE_PROXY_CONFIG_HOST, TRUST_PROBE_PROXY_CONFIG_PATH};
 
 pub fn list_active_sessions() -> Vec<TrustProbeSessionView> {
     TRUST_PROBE_MANAGER.list_sessions()

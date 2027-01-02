@@ -1,12 +1,10 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
-use bifrost_admin::{
-    breakpoint::{BreakpointEdit, BreakpointSettings},
-    AdminState,
-};
 use bifrost_core::Protocol;
+use bifrost_proxy::runtime::ProxyRuntime as AdminState;
 use bifrost_proxy::{ProxyConfig, ProxyServer, ResolvedRules, RuleValue, RulesResolver};
 use bifrost_tls::{generate_root_ca, init_crypto_provider, DynamicCertGenerator, TlsConfig};
+use bifrost_traffic::breakpoint::{BreakpointEdit, BreakpointSettings};
 use bytes::Bytes;
 use futures_util::StreamExt;
 use http_body_util::{BodyExt, StreamBody};

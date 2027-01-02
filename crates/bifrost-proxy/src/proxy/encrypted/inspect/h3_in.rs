@@ -194,8 +194,8 @@ pub(super) fn request_body(
 
 fn metered_request_body(
     recv: h3::server::RequestStream<h3_quinn::RecvStream, Bytes>,
-    ingress_type: Option<bifrost_admin::TrafficType>,
-    collector: Option<Arc<bifrost_admin::MetricsCollector>>,
+    ingress_type: Option<bifrost_traffic::TrafficType>,
+    collector: Option<Arc<bifrost_traffic::MetricsCollector>>,
 ) -> BoxBody {
     use bifrost_core::BifrostError;
     use hyper::body::Frame;

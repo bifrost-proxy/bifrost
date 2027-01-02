@@ -296,7 +296,7 @@ mod tests {
             inspection: None,
             rules: Arc::new(crate::server::NoOpRulesResolver),
             dns: Arc::default(),
-            policies: Arc::new(bifrost_admin::policy::Center::open(dir.path())),
+            policies: Arc::new(bifrost_policy::policy::Center::open(dir.path())),
             private_network: wireguard::private_network::NetworkSlot::default(),
         };
         let session = routes.session("hysteria2", "test", "127.0.0.1:1234".parse().unwrap());

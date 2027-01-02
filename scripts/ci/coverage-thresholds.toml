@@ -86,6 +86,19 @@ metric = "production"
 # Ratcheted to 56% after wave 3-5 admin tests added.
 min = 56.0
 
+[crates.bifrost-policy]
+# Extracted from bifrost-admin in Phase 1; measured 92.12% standalone unit coverage.
+min = 90.0
+
+[crates.bifrost-vpn-control]
+# Extracted from bifrost-admin in Phase 1; measured 91.32% standalone unit coverage.
+min = 90.0
+
+[crates.bifrost-traffic]
+# Extracted from bifrost-admin (56% floor) in Phase 1; measured 75.79% standalone
+# unit coverage (CI union with bifrost-admin and bifrost-proxy tests is higher).
+min = 74.0
+
 [crates.agent]
 # Current baseline 78.78%; ratchet just below measured coverage.
 min = 78.0

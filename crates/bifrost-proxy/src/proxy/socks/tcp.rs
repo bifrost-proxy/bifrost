@@ -8,8 +8,9 @@ use std::time::{Duration, Instant};
 use socket2::{Domain, Socket, Type};
 
 use crate::ensure_crypto_provider;
-use bifrost_admin::{AdminState, ConnectionInfo, FrameDirection, TrafficRecord, TrafficType};
+use crate::runtime::ProxyRuntime as AdminState;
 use bifrost_core::{BifrostError, ProxyAuthRateLimiter, Result};
+use bifrost_traffic::{ConnectionInfo, FrameDirection, TrafficRecord, TrafficType};
 
 use crate::proxy::http::proxy_transport::{socket, ProxyStream};
 use futures_util::FutureExt;
@@ -1743,7 +1744,7 @@ impl SocksHandler {
             Err(e) => {
                 if let Some(ref state) = admin_state {
                     if let Some(ref tracker) = state.client_trust_tracker {
-                        let reason = bifrost_admin::classify_tls_accept_error(&e);
+                        let reason = bifrost_policy::classify_tls_accept_error(&e);
                         tracker.record_handshake_failure(
                             &self.peer_addr.ip().to_string(),
                             None,
@@ -4182,7 +4183,7 @@ mod coverage_boost_v2 {
 
     #[tokio::test]
     async fn socks_breakpoint_rule_enables_tls_interception() {
-        use bifrost_admin::breakpoint::BreakpointSettings;
+        use bifrost_traffic::breakpoint::BreakpointSettings;
 
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target_address = target.local_addr().unwrap();
@@ -4193,7 +4194,7 @@ mod coverage_boost_v2 {
         // Keep rules storage scoped to this test. Other workspace tests may
         // replace the process-wide data directory while running in parallel,
         // and `AdminState::new` would then race with their temporary cleanup.
-        let harness = bifrost_admin::test_support::TestAdminState::builder()
+        let harness = crate::runtime::test_support::TestProxyRuntime::builder()
             .port(19458)
             .build();
         let state = harness.state();
@@ -4241,7 +4242,7 @@ mod coverage_boost_v2 {
     #[tokio::test]
     async fn http_relay_sends_rewritten_request_only_to_selected_origin_and_records_route() {
         let (mut handler, mut client) = make_handler_with_opts(false, None, None, 30, None).await;
-        let harness = bifrost_admin::test_support::TestAdminState::builder()
+        let harness = crate::runtime::test_support::TestProxyRuntime::builder()
             .port(19459)
             .build();
         handler.admin_state = Some(harness.state());
@@ -4405,7 +4406,7 @@ mod coverage_boost_v2 {
     async fn relay_raw_forwards_both_directions_and_records_totals() {
         let (mut handler, mut client_peer) =
             make_handler_with_opts(false, None, None, 30, None).await;
-        let harness = bifrost_admin::test_support::TestAdminState::builder()
+        let harness = crate::runtime::test_support::TestProxyRuntime::builder()
             .port(19457)
             .build();
         handler.admin_state = Some(harness.state());

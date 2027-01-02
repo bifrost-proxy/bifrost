@@ -1,12 +1,13 @@
 //! Shared, opt-in application layer for authenticated tunnel clients.
 //! Dispatch into the regular rule handlers directly, never the admin router.
 pub(crate) mod h3_in;
+use crate::runtime::ProxyRuntime as AdminState;
 use crate::{
     proxy::http,
     server::{self, BoxBody, RulesResolver, TlsConfig, TlsInterceptConfig},
     utils::logging::RequestContext,
 };
-use bifrost_admin::{AdminState, SharedPushManager};
+use bifrost_traffic::SharedPushManager;
 use hyper::{body::Incoming, Request, Response};
 use shadowsocks::relay::socks5::Address;
 use std::{io, net::SocketAddr, sync::Arc, time::Duration};
@@ -52,7 +53,7 @@ impl Peer {
         &self,
         host: &str,
         source: SocketAddr,
-        action: impl FnOnce(&bifrost_admin::usage::Usage, bifrost_admin::usage::Identity<'_>) -> T,
+        action: impl FnOnce(&bifrost_traffic::usage::Usage, bifrost_traffic::usage::Identity<'_>) -> T,
     ) -> T {
         let state = &self.inspector.state;
         let view = state.policies.view();
@@ -72,7 +73,7 @@ impl Peer {
         let account = account.map(|name| format!("{}/{}", self.protocol, name));
         action(
             &state.usage,
-            bifrost_admin::usage::Identity {
+            bifrost_traffic::usage::Identity {
                 account: account.as_deref(),
                 device,
                 host,
@@ -83,8 +84,8 @@ impl Peer {
     pub(super) fn flow(
         &self,
         host: &str,
-        transport: bifrost_admin::usage::Transport,
-    ) -> bifrost_admin::usage::Meter {
+        transport: bifrost_traffic::usage::Transport,
+    ) -> bifrost_traffic::usage::Meter {
         let ingress = self.ingress.as_ref().and_then(|r| *r.borrow());
         let source = ingress.unwrap_or(self.client);
         self.observe(host, source, |_, identity| {
@@ -212,7 +213,7 @@ impl Http {
         let (tx, cancel) = tokio::sync::oneshot::channel();
         state
             .connection_registry
-            .register(bifrost_admin::ConnectionInfo::new(
+            .register(bifrost_traffic::ConnectionInfo::new(
                 id.clone(),
                 self.host.clone(),
                 self.port,

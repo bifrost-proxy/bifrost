@@ -64,7 +64,7 @@ fn make_test_inspector(
 
 #[tokio::test]
 async fn socks_h3_router_guards_address_variants_and_prune() {
-    let harness = bifrost_admin::test_support::TestAdminState::builder()
+    let harness = crate::runtime::test_support::TestProxyRuntime::builder()
         .port(19530)
         .build();
     let state = harness.state();
@@ -181,7 +181,7 @@ async fn socks_h3_router_guards_address_variants_and_prune() {
 
 #[tokio::test]
 async fn socks5_udp_relay_intercepts_native_http3_and_applies_mock_rules() {
-    let harness = bifrost_admin::test_support::TestAdminState::builder()
+    let harness = crate::runtime::test_support::TestProxyRuntime::builder()
         .port(19531)
         .build();
     let state = harness.state();

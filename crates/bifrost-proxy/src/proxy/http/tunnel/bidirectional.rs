@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
-use bifrost_admin::{AdminState, FrameDirection, TrafficType};
+use crate::runtime::ProxyRuntime as AdminState;
 use bifrost_core::{BifrostError, Result};
+use bifrost_traffic::{FrameDirection, TrafficType};
 use hyper::upgrade::Upgraded;
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};

@@ -1,41 +1,8 @@
 use hyper::header::HeaderValue;
 
-pub fn is_allowed_origin(origin: &str) -> bool {
-    let origin_lower = origin.to_ascii_lowercase();
-
-    let host = origin_lower
-        .strip_prefix("http://")
-        .or_else(|| origin_lower.strip_prefix("https://"))
-        .or_else(|| origin_lower.strip_prefix("tauri://"))
-        .unwrap_or(&origin_lower);
-
-    let host_without_port = if let Some(bracket_end) = host.find(']') {
-        let after_bracket = &host[bracket_end + 1..];
-        if let Some(rest) = after_bracket.strip_prefix(':') {
-            if rest.chars().all(|c| c.is_ascii_digit()) {
-                &host[..bracket_end + 1]
-            } else {
-                host
-            }
-        } else {
-            host
-        }
-    } else if let Some(colon_pos) = host.rfind(':') {
-        let after_colon = &host[colon_pos + 1..];
-        if after_colon.chars().all(|c| c.is_ascii_digit()) {
-            &host[..colon_pos]
-        } else {
-            host
-        }
-    } else {
-        host
-    };
-
-    matches!(
-        host_without_port,
-        "localhost" | "127.0.0.1" | "[::1]" | "0.0.0.0" | "tauri.localhost" | "bifrost.local"
-    )
-}
+pub use bifrost_core::{
+    is_allowed_admin_origin_for_host, is_allowed_host, is_allowed_origin, origin_matches_host,
+};
 
 pub fn allowed_origin_header_value(origin: &str) -> Option<HeaderValue> {
     if is_allowed_origin(origin) {
@@ -43,49 +10,6 @@ pub fn allowed_origin_header_value(origin: &str) -> Option<HeaderValue> {
     } else {
         None
     }
-}
-
-/// Returns `true` if a `Host` header value refers to a recognized local host.
-///
-/// This is the anti-DNS-rebinding check for the loopback auth bypass: a
-/// browser tricked by DNS rebinding connects to `127.0.0.1` (so the peer looks
-/// like loopback) but still sends the attacker's domain in the `Host` header.
-/// By requiring the `Host` to be a known-local name we reject rebinding while
-/// keeping the legitimate desktop UI (which always sends a local host) working.
-pub fn is_allowed_host(host_header: &str) -> bool {
-    let host_lower = host_header.trim().to_ascii_lowercase();
-
-    // Strip an optional `:port` suffix, taking IPv6 brackets into account.
-    let host_without_port = if let Some(bracket_end) = host_lower.find(']') {
-        &host_lower[..bracket_end + 1]
-    } else if host_lower.matches(':').count() == 1 {
-        // Exactly one colon: a `host:port` pair (bracket-less IPv6 such as
-        // `::1` has multiple colons and must NOT be treated as `host:port`,
-        // otherwise the `:1` is wrongly stripped as a port leaving `::`).
-        if let Some(colon_pos) = host_lower.rfind(':') {
-            let after_colon = &host_lower[colon_pos + 1..];
-            if !after_colon.is_empty() && after_colon.chars().all(|c| c.is_ascii_digit()) {
-                &host_lower[..colon_pos]
-            } else {
-                host_lower.as_str()
-            }
-        } else {
-            host_lower.as_str()
-        }
-    } else {
-        host_lower.as_str()
-    };
-
-    matches!(
-        host_without_port,
-        "localhost"
-            | "127.0.0.1"
-            | "[::1]"
-            | "::1"
-            | "0.0.0.0"
-            | "tauri.localhost"
-            | "bifrost.local"
-    )
 }
 
 pub fn apply_cors_headers(
@@ -103,54 +27,6 @@ pub fn apply_cors_headers(
     }
 }
 
-/// Returns `true` when an `Origin` header refers to the same host as the
-/// request's `Host` header. Used to accept the admin UI when it is served from
-/// a non-loopback bind address (e.g. a LAN IP with remote access enabled),
-/// where the origin is not in the static loopback allowlist but still matches
-/// the host the browser connected to.
-pub fn origin_matches_host(origin: &str, host: &str) -> bool {
-    if host.trim().is_empty() {
-        return false;
-    }
-    let Ok(url) = url::Url::parse(origin) else {
-        return false;
-    };
-    let Some(origin_host) = url.host_str() else {
-        return false;
-    };
-    let origin_port = url.port_or_known_default();
-    let host_lower = host.trim().to_ascii_lowercase();
-    let origin_host_port = match origin_port {
-        Some(port) => format!("{origin_host}:{port}").to_ascii_lowercase(),
-        None => origin_host.to_ascii_lowercase(),
-    };
-    let origin_host_lower = origin_host.to_ascii_lowercase();
-
-    host_lower == origin_host_port || host_lower == origin_host_lower
-}
-
-pub fn is_allowed_admin_origin_for_host(origin: &str, host: &str) -> bool {
-    is_allowed_origin(origin) || origin_matches_host(origin, host)
-}
-
-/// CSRF-equivalent guard for WebSocket upgrade requests.
-///
-/// WebSocket upgrades are `GET` requests, so they bypass the
-/// `check_browser_write_guard` CSRF protection (which only runs for unsafe
-/// methods) and they cannot carry the `X-Bifrost-CSRF` header. Without this
-/// guard a malicious web page could open an authenticated socket to the admin
-/// server — a Cross-Site WebSocket Hijacking (CSWSH) attack.
-///
-/// This mirrors the origin rules of `check_browser_write_guard`: when the
-/// request carries any browser-controlled context (`Origin` / `Referer` /
-/// `Sec-Fetch-*`) we reject untrusted cross-site and cross-origin upgrades.
-/// Trusted desktop/local origins may be reported as `cross-site` by WebView
-/// fetch metadata when they call the loopback admin backend. Native clients
-/// (desktop app, CLI, mobile SDK) that do not send browser context headers are
-/// gated by the auth layer instead, so they are left untouched.
-///
-/// Returns `None` when the upgrade is allowed, or `Some(reason)` describing why
-/// it was rejected (suitable for structured logging).
 pub fn websocket_origin_rejection(headers: &hyper::HeaderMap) -> Option<&'static str> {
     let header_value = |name: &str| -> Option<String> {
         headers

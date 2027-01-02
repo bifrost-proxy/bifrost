@@ -1,6 +1,7 @@
 use std::sync::{Arc, OnceLock};
 
-use bifrost_admin::{AdminState, BodyRef, BodyStreamWriter, SharedBodyStore, TrafficRecord};
+use crate::runtime::ProxyRuntime as AdminState;
+use bifrost_traffic::{BodyRef, BodyStreamWriter, SharedBodyStore, TrafficRecord};
 use bytes::Bytes;
 use tokio::sync::Semaphore;
 
@@ -31,7 +32,7 @@ fn body_ref_is_lossless(body_ref: &BodyRef, bytes: &[u8]) -> bool {
 }
 
 fn store_canonical_body(
-    store: &bifrost_admin::BodyStore,
+    store: &bifrost_traffic::BodyStore,
     record_id: &str,
     kind: &str,
     body: &[u8],
@@ -100,7 +101,7 @@ fn body_store_background_semaphore() -> Arc<Semaphore> {
 }
 
 fn store_buffered_response_bodies(
-    store: &bifrost_admin::BodyStore,
+    store: &bifrost_traffic::BodyStore,
     record_id: &str,
     body: &[u8],
     content_encoding: Option<&str>,
@@ -113,7 +114,7 @@ fn store_buffered_response_bodies(
 }
 
 pub(super) fn store_buffered_request_bodies(
-    store: &bifrost_admin::BodyStore,
+    store: &bifrost_traffic::BodyStore,
     record_id: &str,
     body: &[u8],
     content_encoding: Option<&str>,
@@ -208,7 +209,7 @@ mod tests {
     use std::io::Write;
     use std::time::Duration;
 
-    use bifrost_admin::{BodyStore, TrafficDbStore};
+    use bifrost_traffic::{BodyStore, TrafficDbStore};
     use bytes::Bytes;
     use flate2::{write::GzEncoder, Compression};
     use http_body_util::BodyExt;
@@ -245,7 +246,7 @@ mod tests {
     async fn buffered_compressed_response_keeps_wire_bytes_and_db_metadata() {
         let (state, dir) = test_state_with_body_store("buffered-content-encoded");
         let record_id = "buffered-content-encoded";
-        state.record_traffic(bifrost_admin::TrafficRecord::new(
+        state.record_traffic(bifrost_traffic::TrafficRecord::new(
             record_id.into(),
             "GET".into(),
             "http://example.test/".into(),

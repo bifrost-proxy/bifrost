@@ -4,7 +4,6 @@ mod content_encoded_sse;
 #[cfg(test)]
 use content_encoded_sse::stream_content_encoded_sse_events;
 use content_encoded_sse::stream_content_encoded_sse_events_with_encoding;
-pub use content_encoded_sse::IncrementalContentDecoder;
 
 pub(super) async fn subscribe_sse_stream(
     state: SharedAdminState,

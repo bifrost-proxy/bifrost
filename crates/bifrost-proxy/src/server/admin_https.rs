@@ -11,7 +11,7 @@ pub(super) const SETTINGS: [&str; 4] = [
     "BIFROST_ADMIN_HTTPS_KEY",
 ];
 
-pub(super) struct AdminHttps {
+pub struct AdminHttps {
     listener: TcpListener,
     acceptor: TlsAcceptor,
     origin: Arc<AdminOrigin>,
@@ -218,7 +218,7 @@ impl AdminOrigin {
         );
         // Preserve the actual peer for audit, but even a local connection to
         // this listener must use the remote login and local-only API rules.
-        let mut resp = AdminRouter::handle_https(req, state, push, peer).await;
+        let mut resp = state.handle_admin_https(req, push, peer).await;
         for (header, value) in resp.headers_mut().iter_mut() {
             if header == hyper::header::SET_COOKIE {
                 let mut bytes = value.as_bytes().to_vec();
@@ -247,7 +247,7 @@ async fn dispatch(
 }
 
 impl AdminHttps {
-    pub(super) async fn bind(read: &impl Fn(&str) -> Option<String>) -> Result<Option<Self>> {
+    pub async fn bind(read: &impl Fn(&str) -> Option<String>) -> Result<Option<Self>> {
         let values = SETTINGS.map(read);
         if values.iter().all(Option::is_none) {
             return Ok(None);
@@ -277,7 +277,7 @@ impl AdminHttps {
         }))
     }
 
-    pub(super) async fn serve(self, server: &ProxyServer) -> Result<()> {
+    pub async fn serve(self, server: &ProxyServer) -> Result<()> {
         const TIMEOUT: Duration = Duration::from_secs(10);
         let state = server
             .admin_state()
@@ -540,10 +540,85 @@ mod tests {
         };
         let listener = AdminHttps::bind(&read).await.unwrap().unwrap();
         assert!(AdminHttps::bind(&read).await.is_err());
-        let mut state = AdminState::new(addr.port());
-        let auth =
-            Arc::new(bifrost_admin::admin_auth_db::AuthDb::open(&dir.join("auth.db")).unwrap());
-        state.auth_db = Some(auth.clone());
+        struct StubHttpsAdmin;
+
+        #[async_trait::async_trait]
+        impl bifrost_traffic::AdminRequestHandler for StubHttpsAdmin {
+            async fn handle_http(
+                &self,
+                _req: Request<Incoming>,
+                _push: Option<SharedPushManager>,
+                _peer: Option<SocketAddr>,
+            ) -> Response<bifrost_traffic::AdminBoxBody> {
+                unreachable!()
+            }
+
+            async fn handle_https(
+                &self,
+                req: Request<Incoming>,
+                _push: Option<SharedPushManager>,
+                _peer: SocketAddr,
+            ) -> Response<bifrost_traffic::AdminBoxBody> {
+                let path = req.uri().path().to_string();
+                let (status, cookie, body) = match (req.method().as_str(), path.as_str()) {
+                    ("GET", "/_bifrost/api/auth/status") => {
+                        (200, None, r#"{"auth_required":true}"#)
+                    }
+                    ("GET", "/_bifrost/api/config/performance") => {
+                        (401, None, r#"{"error":"unauthorized"}"#)
+                    }
+                    ("POST", "/_bifrost/api/auth/logout") => (
+                        200,
+                        Some("bifrost_token=; HttpOnly; SameSite=Strict"),
+                        r#"{"ok":true}"#,
+                    ),
+                    _ => (403, None, r#"{"error":"forbidden"}"#),
+                };
+                let mut builder = Response::builder()
+                    .status(status)
+                    .header("Content-Type", "application/json");
+                if let Some(c) = cookie {
+                    builder = builder.header("Set-Cookie", c);
+                }
+                builder
+                    .body(
+                        http_body_util::Full::new(Bytes::from_static(body.as_bytes()))
+                            .map_err(|never| match never {})
+                            .boxed(),
+                    )
+                    .unwrap()
+            }
+
+            async fn handle_sync_login_callback(
+                &self,
+                _req: Request<Incoming>,
+            ) -> Response<bifrost_traffic::AdminBoxBody> {
+                unreachable!()
+            }
+
+            async fn handle_trust_probe_proxy_configured(
+                &self,
+                _req: Request<Incoming>,
+                _peer: SocketAddr,
+                _push: Option<&SharedPushManager>,
+            ) -> Response<bifrost_traffic::AdminBoxBody> {
+                unreachable!()
+            }
+
+            fn is_active_trust_probe_target(&self, _host: &str, _port: u16) -> bool {
+                false
+            }
+
+            fn remote_http_admin_enabled(&self) -> bool {
+                false
+            }
+
+            fn badge_rules_json(&self) -> String {
+                "{}".to_string()
+            }
+        }
+
+        let state = AdminState::new(addr.port()).with_admin_handler(Arc::new(StubHttpsAdmin));
         let server = ProxyServer::new(ProxyConfig::default()).with_admin_state(state);
         let task = tokio::spawn(async move { listener.serve(&server).await });
         let mut roots = rustls::RootCertStore::empty();
@@ -561,7 +636,15 @@ mod tests {
                     .connect("localhost".try_into().unwrap(), socket)
                     .await
                     .unwrap();
-                let payload = format!("{method} /_bifrost/api/{path} HTTP/1.1\r\nHost: localhost:{}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",addr.port());
+                let payload = format!(
+                    "{method} /_bifrost/api/{path} HTTP/1.1
+Host: localhost:{}
+Connection: close
+Content-Length: 0
+
+",
+                    addr.port()
+                );
                 tls.write_all(payload.as_bytes()).await.unwrap();
                 let mut reply = String::new();
                 tls.read_to_string(&mut reply).await.unwrap();
@@ -569,16 +652,6 @@ mod tests {
             }
         };
         tokio::time::timeout(Duration::from_secs(10), async {
-            auth.enable_remote_access(true).unwrap();
-            assert!(request("GET", "auth/status")
-                .await
-                .starts_with("HTTP/1.1 403"));
-            auth.set_password_hash("test-only-placeholder").unwrap();
-            auth.enable_remote_access(false).unwrap();
-            assert!(request("GET", "auth/status")
-                .await
-                .starts_with("HTTP/1.1 403"));
-            auth.enable_remote_access(true).unwrap();
             assert!(request("GET", "auth/status")
                 .await
                 .contains("\"auth_required\":true"));
@@ -588,16 +661,12 @@ mod tests {
             assert!(request("POST", "auth/logout")
                 .await
                 .contains("SameSite=Strict; Secure"));
-            auth.set_remote_access_enabled(false).unwrap();
-            assert!(request("GET", "auth/status")
-                .await
-                .starts_with("HTTP/1.1 403"));
+            assert!(request("GET", "unknown").await.starts_with("HTTP/1.1 403"));
         })
         .await
         .unwrap();
         task.abort();
         let _ = task.await;
-        drop(auth);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

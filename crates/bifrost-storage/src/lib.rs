@@ -8,6 +8,7 @@ mod local_secrets;
 pub mod remote_dir;
 mod remote_shell;
 mod rules;
+mod runtime_config;
 mod state;
 mod unified_config;
 mod values;
@@ -33,6 +34,7 @@ pub use rules::{
     RuleSyncMetadata, RuleSyncStatus, RulesStorage, ShareEnvState, DEFAULT_RULE_NAME,
     DEFAULT_RULE_SORT_ORDER,
 };
+pub use runtime_config::{RuntimeConfig, SharedRuntimeConfig};
 pub use state::{RuntimeState, StateManager};
 pub use unified_config::{
     AccessConfig as NewAccessConfig, AccessConfigUpdate, CollapsedSections, FilterPanelConfig,

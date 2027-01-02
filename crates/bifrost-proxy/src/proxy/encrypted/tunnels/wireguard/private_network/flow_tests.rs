@@ -1,5 +1,5 @@
 use super::*;
-use bifrost_admin::policy::devices::Endpoint;
+use bifrost_policy::policy::devices::Endpoint;
 use etherparse::PacketBuilder;
 
 const A: [u8; 4] = [10, 77, 0, 2];

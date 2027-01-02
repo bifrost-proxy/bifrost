@@ -1,4 +1,5 @@
 pub mod access_control;
+pub mod admin_constants;
 pub mod admin_http;
 pub mod bifrost_file;
 mod cli_proxy_env;
@@ -11,6 +12,7 @@ pub mod limits;
 pub mod logging;
 pub mod matcher;
 pub mod native_cert_cache;
+pub mod network;
 pub mod panic_handler;
 pub mod process_alias;
 pub mod process_environment;
@@ -26,6 +28,7 @@ pub mod system_proxy;
 pub mod system_proxy_diagnostics;
 pub mod system_proxy_launchd;
 pub mod system_proxy_recovery;
+pub mod temp_ports;
 pub mod text;
 pub mod upgrade_progress;
 pub mod version_check;
@@ -131,4 +134,18 @@ pub use system_proxy_launchd::{
 };
 pub use system_proxy_recovery::{
     is_retryable_recovery_error, retry_with_policy, RECOVERY_RETRY_INTERVAL, RECOVERY_RETRY_WINDOW,
+};
+
+pub use admin_constants::{
+    is_allowed_admin_origin_for_host, is_allowed_host, is_allowed_origin, is_cert_public_path,
+    is_cert_public_request, is_valid_admin_request, is_valid_admin_request_parts,
+    origin_matches_host, rule_share_error_html, AdminSecurityConfig, ProxyCertificate,
+    ADMIN_PATH_PREFIX, CERT_PUBLIC_PATH_PREFIX, MOBILE_PUBLIC_PATH_PREFIX,
+    PROXY_PUBLIC_PATH_PREFIX, TRUST_PROBE_PROXY_CONFIG_HOST, TRUST_PROBE_PROXY_CONFIG_PATH,
+    TRUST_PROBE_PUBLIC_PATH_PREFIX, TRUST_PROBE_SHORT_PUBLIC_PATH,
+};
+pub use temp_ports::{
+    RuleSetRef, SharedTemporaryPortManager, TemporaryPortActiveSummary, TemporaryPortBindRequest,
+    TemporaryPortBinding, TemporaryPortError, TemporaryPortManager, TemporaryPortRuleItem,
+    TemporaryPortStatus, TemporaryPortUpdateRequest,
 };

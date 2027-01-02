@@ -180,7 +180,7 @@ async fn receive(socket: &Option<UdpSocket>, buf: &mut [u8]) -> io::Result<(usiz
 // avoid starving quieter flows when one remote service is busy.
 #[derive(Default)]
 struct PrivateUdpFlows {
-    flows: HashMap<Address, (BridgeDatagram, Option<bifrost_admin::usage::Meter>)>,
+    flows: HashMap<Address, (BridgeDatagram, Option<bifrost_traffic::usage::Meter>)>,
     order: VecDeque<Address>,
 }
 impl PrivateUdpFlows {
@@ -220,7 +220,7 @@ impl PrivateUdpFlows {
         let usage = inspect.map(|p| {
             p.flow(
                 &target.host(),
-                bifrost_admin::usage::Transport::Udp(target.port()),
+                bifrost_traffic::usage::Transport::Udp(target.port()),
             )
         });
         let n = data.len();
@@ -274,7 +274,7 @@ async fn relay_udp(
     let mut private = PrivateUdpFlows::default();
     let (mut reader, mut writer) = tokio::io::split(stream);
     let mut sockets = [None, None];
-    let mut peers: HashMap<SocketAddr, (SocketAddr, Option<bifrost_admin::usage::Meter>)> =
+    let mut peers: HashMap<SocketAddr, (SocketAddr, Option<bifrost_traffic::usage::Meter>)> =
         HashMap::new();
     let mut v4 = vec![0; u16::MAX as usize];
     let mut v6 = vec![0; u16::MAX as usize];
@@ -375,10 +375,10 @@ pub(crate) async fn serve(
     acceptor: TlsAcceptor,
     (passwords, endpoint): (
         Vec<(String, String)>,
-        bifrost_admin::policy::devices::Endpoint,
+        bifrost_policy::policy::devices::Endpoint,
     ),
     inspection: Option<Arc<super::inspect::Inspector>>,
-    policies: Arc<bifrost_admin::policy::Center>,
+    policies: Arc<bifrost_policy::policy::Center>,
     rules: Arc<dyn RulesResolver>,
     dns: Arc<crate::dns::DnsResolver>,
     private_network: NetworkSlot,
@@ -425,7 +425,7 @@ pub(crate) async fn serve(
                     super::device::run(account,async {
                     let mut tls=super::device::Meter(tls,account.connect(client));
                     if command==CONNECT&&super::device::feed(&target){
-                        return timeout(HANDSHAKE_TIMEOUT,bifrost_admin::policy::TuicRuleFeed::for_protocol(policies,"trojan",&account.id).authenticated(account).serve(tls)).await?;
+                        return timeout(HANDSHAKE_TIMEOUT,bifrost_policy::policy::TuicRuleFeed::for_protocol(policies,"trojan",&account.id).authenticated(account).serve(tls)).await?;
                     }
                     let rules = routing::scoped(rules, policies, "trojan", &account.id);
                     let peer=super::inspect::peer(&inspector,&rules,"trojan",&account.id,client);
@@ -668,7 +668,7 @@ mod tests {
             acceptor,
             (
                 users.map(|u| (u.into(), u.into())).into(),
-                bifrost_admin::policy::devices::Endpoint::ReadOnly,
+                bifrost_policy::policy::devices::Endpoint::ReadOnly,
             ),
             None,
             Default::default(),

@@ -263,20 +263,7 @@ fn render_confirm_page(
 pub fn rule_share_error_response(error: &str) -> Response<BoxBody> {
     html_response_with_status(
         StatusCode::BAD_REQUEST,
-        format!(
-            r#"<!doctype html><html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Bifrost Rule Share Error</title><style>
-:root {{ color-scheme: light dark; font-family: system-ui, sans-serif; }}
-main {{ max-width: 800px; margin: 40px auto; padding: 24px; }}
-pre {{ white-space: pre-wrap; overflow-wrap: anywhere; padding: 16px; border: 1px solid #888; }}
-</style></head><body><main><h1>Unable to apply shared Bifrost rule</h1>
-<p role="alert">The share link failed validation. No shared rule was applied.</p>
-<pre>{}</pre><p>Ask the sender to fix the reported error, regenerate the link with
-<code>bifrost rule share</code>, and run <code>bifrost rule verify '&lt;share-url&gt;' --json</code>
-before sharing it again.</p></main></body></html>"#,
-            escape_html(error),
-        ),
+        bifrost_core::rule_share_error_html(error),
     )
 }
 

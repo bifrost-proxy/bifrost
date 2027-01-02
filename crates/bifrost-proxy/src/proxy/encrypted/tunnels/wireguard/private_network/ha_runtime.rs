@@ -10,7 +10,7 @@ use super::{
     Rule,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
-use bifrost_admin::policy::{devices::PrivateHaGuard, Center};
+use bifrost_policy::policy::{devices::PrivateHaGuard, Center};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -406,7 +406,7 @@ fn write_export(path: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bifrost_admin::policy::devices::Endpoint;
+    use bifrost_policy::policy::devices::Endpoint;
     const A: &str = "00000000-0000-0000-0000-000000000001";
     const B: &str = "00000000-0000-0000-0000-000000000002";
     fn center(dir: &Path, divergent: bool) -> Arc<Center> {

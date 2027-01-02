@@ -6,7 +6,7 @@ use super::{
     bridge_transport::{self, BridgeTuple, PacketIo, TcpLimits},
     private_network::{BridgeProtocol, BridgeRegistration, Network},
 };
-use bifrost_admin::policy::{
+use bifrost_policy::policy::{
     devices::{Account, PrivateIdentity},
     Center,
 };

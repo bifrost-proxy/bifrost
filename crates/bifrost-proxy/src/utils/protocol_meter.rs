@@ -3,7 +3,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use bifrost_admin::{MetricsCollector, TrafficType};
+use bifrost_traffic::{MetricsCollector, TrafficType};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 pub(crate) fn ingress_traffic_type(protocol: &str) -> Option<TrafficType> {
@@ -124,7 +124,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for TypeOnlyMeterStream<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bifrost_admin::MetricsCollector;
+    use bifrost_traffic::MetricsCollector;
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

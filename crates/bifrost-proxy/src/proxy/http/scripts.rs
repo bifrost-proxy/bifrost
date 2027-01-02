@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use bifrost_admin::AdminState;
+use crate::runtime::ProxyRuntime as AdminState;
 use bifrost_script::{
     MatchedRuleInfo, RequestData, ResponseData, ScriptContext, ScriptType, StreamScriptEvent,
     StreamScriptMode, StreamScriptOutput, StreamScriptStep, StreamScriptWorker,

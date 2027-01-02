@@ -46,12 +46,12 @@ pub(crate) struct Routes {
     pub(crate) inspection: Option<Arc<super::inspect::Inspector>>,
     pub(crate) rules: Arc<dyn RulesResolver>,
     pub(crate) dns: Arc<DnsResolver>,
-    pub(crate) policies: Arc<bifrost_admin::policy::Center>,
+    pub(crate) policies: Arc<bifrost_policy::policy::Center>,
     pub(crate) private_network: wireguard::private_network::NetworkSlot,
 }
 #[derive(Clone)]
 struct Session {
-    feed: bifrost_admin::policy::TuicRuleFeed,
+    feed: bifrost_policy::policy::TuicRuleFeed,
     peer: Option<super::inspect::Peer>,
     protocol: &'static str,
     rules: Arc<dyn RulesResolver>,
@@ -59,15 +59,15 @@ struct Session {
     client: SocketAddr,
     private_network: wireguard::private_network::NetworkSlot,
     private_identity: Option<(
-        Arc<bifrost_admin::policy::Center>,
-        bifrost_admin::policy::devices::PrivateIdentity,
+        Arc<bifrost_policy::policy::Center>,
+        bifrost_policy::policy::devices::PrivateIdentity,
     )>,
 }
 impl Routes {
     fn session(&self, protocol: &'static str, user: &str, client: SocketAddr) -> Session {
         let rules = routing::scoped(self.rules.clone(), self.policies.clone(), protocol, user);
         Session {
-            feed: bifrost_admin::policy::TuicRuleFeed::for_protocol(
+            feed: bifrost_policy::policy::TuicRuleFeed::for_protocol(
                 self.policies.clone(),
                 protocol,
                 user,
@@ -196,7 +196,7 @@ impl Session {
         stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
         dest: Address,
         hy2: bool,
-        metrics: Option<bifrost_admin::vpn::quic_metrics::QuicConnectionHandle>,
+        metrics: Option<bifrost_vpn_control::quic_metrics::QuicConnectionHandle>,
     ) -> io::Result<()> {
         let Some(handle) = metrics else {
             return self.tcp(stream, dest, hy2).await;
@@ -212,7 +212,7 @@ impl Session {
 
 struct QuicMeteredStream<S> {
     inner: S,
-    handle: bifrost_admin::vpn::quic_metrics::QuicConnectionHandle,
+    handle: bifrost_vpn_control::quic_metrics::QuicConnectionHandle,
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for QuicMeteredStream<S> {
@@ -301,7 +301,7 @@ async fn relay<K: Copy>(
         let meter = s.peer.as_ref().map(|peer| {
             peer.flow(
                 &addr.host(),
-                bifrost_admin::usage::Transport::Udp(addr.port()),
+                bifrost_traffic::usage::Transport::Udp(addr.port()),
             )
         });
         loop {
@@ -332,7 +332,7 @@ async fn relay<K: Copy>(
     let mut direct: Option<(
         Address,
         UdpSocket,
-        Option<bifrost_admin::usage::Meter>,
+        Option<bifrost_traffic::usage::Meter>,
         SocketAddr,
     )> = None;
     let mut buf = vec![0; 65535];

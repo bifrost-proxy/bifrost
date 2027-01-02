@@ -1,6 +1,6 @@
 use std::net::IpAddr;
 
-use bifrost_admin::ADMIN_PATH_PREFIX;
+use bifrost_core::ADMIN_PATH_PREFIX;
 use hyper::Request;
 
 use super::ADMIN_VIRTUAL_HOST;
@@ -238,10 +238,10 @@ mod tests {
 
         let local = request("127.0.0.1", 18888);
         assert!(admin_routing_decision(&local, 18888, "0.0.0.0").routes_to_admin);
-        assert!(!bifrost_admin::is_valid_admin_request(
+        assert!(!bifrost_core::is_valid_admin_request(
             &local,
             "127.0.0.1:12345".parse().unwrap(),
-            &bifrost_admin::AdminSecurityConfig::new(18888),
+            &bifrost_core::AdminSecurityConfig::new(18888),
             true
         ));
     }

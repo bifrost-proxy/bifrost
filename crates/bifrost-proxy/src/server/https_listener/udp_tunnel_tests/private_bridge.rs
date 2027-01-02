@@ -287,19 +287,19 @@ async fn tcp_roundtrip(
 
 // Exercise the real local admin mutation. Read persisted revision rather
 // than assuming startup namespace reservation does not advance it.
-async fn disable_account(state: Arc<bifrost_admin::AdminState>, dir: &Path, id: &str) {
+async fn disable_account(state: Arc<crate::runtime::ProxyRuntime>, dir: &Path, id: &str) {
     let persisted: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.join("devices.json")).unwrap()).unwrap();
     let revision = persisted["revision"].as_u64().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let task = tokio::spawn(async move {
-        let (stream, peer) = listener.accept().await.unwrap();
+        let (stream, _peer) = listener.accept().await.unwrap();
         let service = hyper::service::service_fn(move |req| {
             let state = state.clone();
             async move {
                 Ok::<_, std::convert::Infallible>(
-                    bifrost_admin::AdminRouter::handle(req, state, None, Some(peer)).await,
+                    bifrost_policy::policy::devices::handle(req, state.policies.clone()).await,
                 )
             }
         });
@@ -404,7 +404,7 @@ async fn run_private_bridge(dir: &Path) {
         let endpoints: Vec<_> = listeners.quic.iter()
             .map(|q| (q.auth.protocol(), endpoint(q))).collect();
         let wg_addr = listeners.wireguard.as_ref().unwrap().local_addr().unwrap();
-        let state = Arc::new(bifrost_admin::AdminState::new(0)
+        let state = Arc::new(crate::runtime::ProxyRuntime::new(0)
             .with_config_manager(bifrost_storage::ConfigManager::new(dir.into()).unwrap()));
         let policies = state.policies.clone();
         assert!(policies.devices.private_network_reserved());
