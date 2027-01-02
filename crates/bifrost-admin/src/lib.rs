@@ -26,6 +26,7 @@ mod metrics;
 pub mod mobile_availability;
 pub mod network;
 pub mod notification_db;
+pub mod owner_command;
 pub mod openapi;
 pub mod plugins;
 mod port_rebind;
