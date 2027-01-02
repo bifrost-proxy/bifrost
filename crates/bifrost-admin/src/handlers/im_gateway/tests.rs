@@ -2067,6 +2067,9 @@ pub(super) async fn debug_mock_inbound_maps_reply_reference_into_event() {
     let _env_guard = EnvGuard::set_data_dir(temp_dir.path());
     let service = Arc::new(ImGatewayService::new(temp_dir.path()));
     let mut provider = test_provider();
+    // Use the detached simulation transport. Live injection and dispatch
+    // are separately asserted forbidden in security::tests::console_http_and_live_task_gate_reject_stale_or_indirect_calls.
+    provider.event_connection_enabled = false;
     provider.owner_open_id = Some("owner-open-id".to_string());
     service
         .provider_store
