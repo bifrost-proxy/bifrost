@@ -974,6 +974,34 @@ pub(super) use message_context::resolve_p2p_quoted_message_and_tasks;
 pub(super) use message_context::{expand_inbound, prepare_p2p_dispatch};
 use message_context::{hydrate_feishu_thread_history, hydrate_quote};
 
+// A detached operator simulation may switch its own mode, but must
+// never become a live ingress. Reconnect after changing a live mode.
+fn same_pipeline(initial: &ImProviderConfig, current: &ImProviderConfig) -> bool {
+    initial.id == current.id
+        && initial.provider_type == current.provider_type
+        && initial.event_connection_enabled == current.event_connection_enabled
+        && (!initial.event_connection_enabled
+            || initial.is_manager_mode() == current.is_manager_mode())
+}
+
+#[test]
+fn detached_mode_switch_never_adopts_a_live_connection() {
+    let mut p = super::tests::test_provider();
+    let mut q = p.clone();
+    q.agent_config = Some(crate::im_gateway::types::ImProviderAgentConfig {
+        mode: Some(crate::im_gateway::types::ImProviderAgentMode::Direct),
+        ..Default::default()
+    });
+    assert!(!same_pipeline(&p, &q));
+    p.event_connection_enabled = false;
+    assert!(!same_pipeline(&p, &q));
+    assert!(!same_pipeline(&q, &p));
+    q.event_connection_enabled = false;
+    assert!(same_pipeline(&p, &q));
+    q.id.push('2');
+    assert!(!same_pipeline(&p, &q));
+}
+
 impl EventDedup {
     pub(super) fn new() -> Self {
         Self {
@@ -1212,8 +1240,7 @@ pub(super) async fn run_event_loop_with_options(
                 .get(&batch.key.provider_id)
                 .unwrap_or_else(|| provider.clone());
             let agent_config = agent_config_store.load();
-            if latest_provider.is_manager_mode() != provider.is_manager_mode()
-                || (!provider.event_connection_enabled && latest_provider.event_connection_enabled)
+            if !same_pipeline(&provider, &latest_provider)
                 || !latest_provider.enabled
                 || !agent_config.enabled
             {
@@ -1375,16 +1402,12 @@ pub(super) async fn run_event_loop_with_options(
             }
         };
         let mut pending_completion = event_store.pending_completion(&event);
-        let initial_mode = provider.is_manager_mode();
-        let was_detached = !provider.event_connection_enabled;
+        let initial_provider = &provider;
         let provider = provider_store
             .get(&event.provider_id)
             .unwrap_or_else(|| provider.clone());
 
-        if initial_mode != provider.is_manager_mode()
-            || (was_detached && provider.event_connection_enabled)
-            || !provider.enabled
-        {
+        if !same_pipeline(initial_provider, &provider) || !provider.enabled {
             info!(
                 provider_id = %event.provider_id,
                 event_id = %event.event_id,
