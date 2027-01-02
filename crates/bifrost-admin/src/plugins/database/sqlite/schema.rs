@@ -3,7 +3,7 @@ use super::*;
 const ID: i64 = 0x4246504C; // BFPL
 const VERSION: i64 = 2;
 
-fn schema_state(db: &Connection) -> Result<Option<i64>> {
+fn schema_state(db: &Connection) -> std::result::Result<Option<i64>, EnsureError> {
     let (id, version): (i64, i64) = db.query_row(
         "SELECT application_id,user_version FROM pragma_application_id,pragma_user_version",
         [],
@@ -12,11 +12,50 @@ fn schema_state(db: &Connection) -> Result<Option<i64>> {
     match (id, version) {
         (ID, v) if (1..=VERSION).contains(&v) => Ok(Some(v)),
         (0, 0) => Ok(None),
-        _ => Err(Failure::Schema.into()),
+        _ => Err(Error::from(Failure::Schema).into()),
     }
 }
 
+fn is_sqlite_busy(err: &rusqlite::Error) -> bool {
+    matches!(
+        err.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    )
+}
+
 pub(super) fn ensure_schema(db: &mut Connection) -> Result<()> {
+    for attempt in 0..25u64 {
+        match ensure_schema_once(db) {
+            Ok(()) => return Ok(()),
+            Err(EnsureError::Sqlite(err)) if is_sqlite_busy(&err) && attempt < 24 => {
+                std::thread::sleep(std::time::Duration::from_millis(10 + attempt * 5));
+            }
+            Err(EnsureError::Sqlite(err)) => return Err(err.into()),
+            Err(EnsureError::Domain(err)) => return Err(err),
+        }
+    }
+    Err(Failure::Unavailable.into())
+}
+
+#[derive(Debug)]
+enum EnsureError {
+    Sqlite(rusqlite::Error),
+    Domain(Error),
+}
+
+impl From<rusqlite::Error> for EnsureError {
+    fn from(err: rusqlite::Error) -> Self {
+        Self::Sqlite(err)
+    }
+}
+
+impl From<Error> for EnsureError {
+    fn from(err: Error) -> Self {
+        Self::Domain(err)
+    }
+}
+
+fn ensure_schema_once(db: &mut Connection) -> std::result::Result<(), EnsureError> {
     let state = schema_state(db)?;
     if state != Some(VERSION) {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -30,27 +69,27 @@ pub(super) fn ensure_schema(db: &mut Connection) -> Result<()> {
             None => {
                 // BEGIN IMMEDIATE already reserves page one on some SQLite builds.
                 // Check the physical file while holding the write lock instead.
-                let path = tx.path().ok_or(Failure::Unavailable)?;
+                let path = tx.path().ok_or(Error::from(Failure::Unavailable))?;
                 if std::fs::metadata(path)
-                    .map_err(|_| Failure::Unavailable)?
+                    .map_err(|_| Error::from(Failure::Unavailable))?
                     .len()
                     != 0
                     || tx
                         .prepare("SELECT 1 FROM sqlite_schema LIMIT 1")?
                         .exists([])?
                 {
-                    return Err(Failure::Schema.into());
+                    return Err(Error::from(Failure::Schema).into());
                 }
                 create(&tx)?;
                 tx.pragma_update(None, "application_id", ID)?;
                 tx.pragma_update(None, "user_version", VERSION)?;
             }
-            _ => return Err(Failure::Schema.into()),
+            _ => return Err(Error::from(Failure::Schema).into()),
         }
         tx.commit()?;
     }
     let mode: String = db.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
-    if mode != "wal" {
+    if !mode.eq_ignore_ascii_case("wal") {
         db.pragma_update(None, "journal_mode", "WAL")?;
     }
     Ok(())
