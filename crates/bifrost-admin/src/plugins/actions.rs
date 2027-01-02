@@ -77,7 +77,7 @@ pub(super) fn execute(
     let p = package(&tx, &plugin)?;
     let m = &p.manifest;
     let action = m.action(&call.action)?;
-    actor.permits(&tx, &call.instance, action)?;
+    actor.permits_with_gate(&tx, &call.instance, m, action, gate)?;
     let write = action.mode == Mode::Write;
     check(&action.input, &call.input)?;
     ensure(
@@ -137,7 +137,7 @@ pub(super) fn execute(
 
     let tx = db.write()?;
     let actor = auth.check(&tx)?;
-    actor.permits(&tx, &call.instance, action)?;
+    actor.permits_with_gate(&tx, &call.instance, m, action, gate)?;
     if access::context(&tx, &actor, &call.instance)? != context {
         return Err(Error::Denied);
     }

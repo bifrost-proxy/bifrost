@@ -121,7 +121,7 @@ async fn plugin_worker_receives_materialized_readonly_skills_and_cleans_up_on_ex
     assert!(mgr_instructions.contains("</untrusted-plugin-skills>"));
     assert!(mgr_instructions.contains("skill=palette-guide"));
     assert!(mgr_instructions.contains("skill=paint-guide"));
-    assert!(mgr_instructions.contains("paint(write,read-only-turn)"));
+    assert!(mgr_instructions.contains("paint(write,confirm:propose)"));
     drop(mgr_lease);
 
     // Spawn a real background Worker with x-bifrost-plugin and verify:

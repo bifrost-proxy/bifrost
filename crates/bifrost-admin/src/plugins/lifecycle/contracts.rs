@@ -155,7 +155,16 @@ pub(super) fn grants(db: &Store, old: &Manifest, new: &Manifest, confirm: bool) 
         || new.mounts.iter().any(|m| !old.can_mount(m))
         || new.actions.iter().any(|a| {
             !old.action(&a.id).is_ok_and(|o| {
-                o.permission == a.permission && !(o.mode == Mode::Read && a.mode == Mode::Write)
+                o.permission == a.permission
+                    && !(o.mode == Mode::Read && a.mode == Mode::Write)
+                    && !(o.mode == Mode::Write
+                        && a.mode == Mode::Write
+                        && new
+                            .effective_write_policy(a)
+                            .zip(old.effective_write_policy(o))
+                            .is_some_and(|(next_p, old_p)| {
+                                next_p.strictness() < old_p.strictness()
+                            }))
             })
         })
         || next["capabilities"].as_array().is_some_and(|caps| {

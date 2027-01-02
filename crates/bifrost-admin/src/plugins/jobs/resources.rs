@@ -74,7 +74,7 @@ pub(super) fn target(
     }
     let (m, epoch) = definition(db, instance)?;
     let action = m.action(name)?;
-    actor.permits(db, instance, action)?;
+    actor.permits_member_action(db, instance, action)?;
     if let Some(input) = input {
         check(&action.input, input)?
     }

@@ -66,6 +66,9 @@ impl Backend for Session {
     fn approvals(&self) -> Result<&dyn Approvals> {
         Err(Failure::Unsupported.into())
     }
+    fn proposals(&self) -> Result<&dyn Proposals> {
+        Err(Failure::Unsupported.into())
+    }
     fn ledger(&self) -> Result<&dyn Ledger> {
         Ok(self)
     }

@@ -154,8 +154,28 @@ fn same_subject_on_two_providers_cannot_approve_even_after_manager_drop() {
     let token = leased(&manager);
     let worker = access::worker_lease(dir, &token, "one", "private-turn", "task").unwrap();
     let t = call(dir, &token, draft("alias")).unwrap();
-    for request in [list(), draft("second"), select("approve", &t)] {
-        assert!(call(dir, &leased(&worker), request).is_err());
+    // Under Stage 2, worker can inspect and preview approval-policy actions,
+    // but can never approve, reject, cancel, execute, or undo them.
+    let worker_tok = leased(&worker);
+    let listed = call(dir, &worker_tok, list()).unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert_eq!(listed[0]["can_review"], false);
+    assert_eq!(listed[0]["can_cancel"], false);
+    assert_eq!(listed[0]["can_execute"], false);
+    let mut worker_preview = draft("second");
+    worker_preview["command"] = json!("preview");
+    assert_eq!(
+        call(dir, &worker_tok, worker_preview).unwrap()["status"],
+        "preview"
+    );
+    for forbidden in [
+        select("approve", &t),
+        select("reject", &t),
+        select("cancel", &t),
+        select("execute", &t),
+        select("undo", &t),
+    ] {
+        assert!(call(dir, &worker_tok, forbidden).is_err());
     }
     drop(manager);
     assert!(call(dir, &token, list()).is_err());

@@ -152,14 +152,25 @@ fn rule<'a>(m: &'a Manifest, action: &str) -> Result<&'a Rule> {
 }
 fn review(db: &Store, actor: &Actor, instance: &str, r: &Rule) -> bool {
     actor.role == "owner"
-        || (!actor.read_only()
+        || (!actor.is_agent_lease()
             && actor
                 .allowed(db, instance)
                 .is_ok_and(|p| p.contains(&r.permission)))
 }
-fn permitted(db: &Store, actor: &Actor, instance: &str, m: &Manifest, name: &str) -> bool {
+fn can_request_action(db: &Store, actor: &Actor, instance: &str, m: &Manifest, name: &str) -> bool {
+    let Ok(action) = m.action(name) else {
+        return false;
+    };
+    if actor.role == "owner" {
+        return true;
+    }
+    actor
+        .allowed(db, instance)
+        .is_ok_and(|p| actor.has_permission(&p, action))
+}
+fn can_settle_action(db: &Store, actor: &Actor, instance: &str, m: &Manifest, name: &str) -> bool {
     m.action(name)
-        .and_then(|a| actor.permits(db, instance, a))
+        .and_then(|a| actor.permits_member_action(db, instance, a))
         .is_ok()
 }
 
@@ -171,12 +182,12 @@ pub(super) fn describe(
 ) -> Result<Vec<Value>> {
     let mut visible = vec![];
     for r in &m.approvals {
-        let request = permitted(db, actor, instance, m, &r.action);
+        let request = can_request_action(db, actor, instance, m, &r.action);
         let decide = review(db, actor, instance, r);
         let undo = r
             .compensate
             .as_ref()
-            .is_some_and(|c| permitted(db, actor, instance, m, c));
+            .is_some_and(|c| can_settle_action(db, actor, instance, m, c));
         if request || decide || undo {
             visible.push(json!({"action":r.action,"ttl":r.ttl,"permission":r.permission,
                 "compensate":r.compensate,"can_request":request,"can_review":decide,"can_undo":undo}));
@@ -229,21 +240,22 @@ impl Ticket {
     fn view(&self, db: &Store, actor: &Actor, m: &Manifest, epoch: &str) -> Result<Value> {
         let r = rule(m, &self.action)?;
         let mine = self.mine(db, actor)?;
-        let own = mine && permitted(db, actor, &self.instance, m, &self.action);
+        let own = mine && can_request_action(db, actor, &self.instance, m, &self.action);
+        let own_settle = mine && can_settle_action(db, actor, &self.instance, m, &self.action);
         let can_review = !mine && review(db, actor, &self.instance, r);
         let can_undo = self.status == Executed
             && !self.external
             && self.generation == epoch
             && r.compensate
                 .as_ref()
-                .is_some_and(|c| permitted(db, actor, &self.instance, m, c));
+                .is_some_and(|c| can_settle_action(db, actor, &self.instance, m, c));
         if !(own || can_review || can_undo) {
             return Err(Error::Denied);
         }
         let mut v = json!({"id":self.id,"instance":self.instance,"action":self.action,
             "status":self.status,"revision":self.revision,"generation":self.generation,"expires":self.expires,
             "external":self.external,"can_review":can_review && self.status==Pending,
-            "can_cancel":own && matches!(self.status,Pending|Approved),"can_execute":own && self.status==Approved,
+            "can_cancel":own_settle && matches!(self.status,Pending|Approved),"can_execute":own_settle && self.status==Approved,
             "can_undo":can_undo});
         if self.generation == epoch && (own || can_undo || can_review && self.status == Pending) {
             v["input"] = self.input.clone();
@@ -255,7 +267,11 @@ impl Ticket {
 
 pub(super) fn dispatch(db: &mut Store, token: &str, cmd: Command) -> Result<(Value, bool)> {
     let actor = authenticate(db, token)?;
-    let result = if actor.read_only() {
+    let agent_allowed = matches!(
+        cmd,
+        Command::Preview(_) | Command::Request(_) | Command::List { .. }
+    );
+    let result = if actor.is_agent_lease() && !agent_allowed {
         Err(Error::Denied)
     } else {
         handle(db, token, cmd)
@@ -390,7 +406,7 @@ fn management(db: &mut Store, token: &str, cmd: Command) -> Result<(Value, bool)
                 if !mine || !matches!(current, Pending | Approved) {
                     return Err(Error::Denied);
                 }
-                actor.permits(&tx, instance, m.action(&t.action)?)?;
+                actor.permits_member_action(&tx, instance, m.action(&t.action)?)?;
                 t.status = Cancelled;
             } else {
                 if mine || current != Pending || !review(&tx, &actor, instance, r) {

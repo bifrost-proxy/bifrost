@@ -254,8 +254,8 @@ fn skill_loader_checks_every_document_against_current_action_grants() {
     assert_eq!(
         manager_skill["action_details"],
         json!([
-            {"id":"palette","mode":"read","executable":true},
-            {"id":"paint","mode":"write","executable":true}
+            {"id":"palette","mode":"read","execution_mode":"read","executable":true},
+            {"id":"paint","mode":"write","write_policy":"confirm","execution_mode":"confirm","executable":true}
         ])
     );
 
@@ -268,8 +268,8 @@ fn skill_loader_checks_every_document_against_current_action_grants() {
         assert_eq!(
             ro_skill["action_details"],
             json!([
-                {"id":"palette","mode":"read","executable":true},
-                {"id":"paint","mode":"write","executable":false}
+                {"id":"palette","mode":"read","execution_mode":"read","executable":true},
+                {"id":"paint","mode":"write","write_policy":"confirm","execution_mode":"confirm","executable":false}
             ])
         );
         // Execution stays strictly read-only.
@@ -427,7 +427,7 @@ fn skill_catalog_for_actor_filters_by_permission_and_enforces_budgets() {
     assert!(alex_prompt.contains("skill=palette-guide"));
     assert!(alex_prompt.contains("skill=paint-guide"));
     assert!(alex_prompt.contains("write=true"));
-    assert!(alex_prompt.contains("paint(write,read-only-turn)"));
+    assert!(alex_prompt.contains("paint(write,confirm:propose)"));
 
     // bea has only browse permission: paint-guide must be completely filtered out.
     let bea_lease = access::assistant_lease(dir, "r", "me", "s-bea").unwrap();

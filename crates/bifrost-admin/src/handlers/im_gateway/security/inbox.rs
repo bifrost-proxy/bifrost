@@ -364,10 +364,19 @@ pub(in crate::handlers::im_gateway) fn allowed(p: &ImProviderConfig, e: &ImEvent
         && e.source.chat_type.as_deref() == Some("p2p")
         // Feishu signed callbacks have a parent message, not a new message ID.
         && (e.source.message_id.as_deref().is_some_and(|s| !s.is_empty())
-            || (p.provider_type==ImProviderType::Feishu
-                && crate::im_gateway::feishu::card_action::plugin_decision(
-                    e, p.secret_ref.as_deref(), now_ms()
-                ).is_some()))
+            || (p.provider_type == ImProviderType::Feishu
+                && (crate::im_gateway::feishu::card_action::plugin_decision(
+                    e,
+                    p.secret_ref.as_deref(),
+                    now_ms(),
+                )
+                .is_some()
+                    || crate::im_gateway::feishu::card_action::plugin_proposal_decision(
+                        e,
+                        p.secret_ref.as_deref(),
+                        now_ms(),
+                    )
+                    .is_some())))
         && e.source.chat_id.as_deref().is_some_and(|s| !s.is_empty())
         && (p.provider_type != ImProviderType::Weixin || e.source.chat_id.as_deref() == Some(user))
         && (p.provider_type != ImProviderType::Feishu

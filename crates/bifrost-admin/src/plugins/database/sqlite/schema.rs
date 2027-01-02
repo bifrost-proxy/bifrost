@@ -1,42 +1,51 @@
 use super::*;
 // A foreign or unmarked nonempty file must not be upgraded, repaired or reset.
 const ID: i64 = 0x4246504C; // BFPL
-const VERSION: i64 = 1;
+const VERSION: i64 = 2;
 
-fn initialized(db: &Connection) -> Result<bool> {
+fn schema_state(db: &Connection) -> Result<Option<i64>> {
     let (id, version): (i64, i64) = db.query_row(
         "SELECT application_id,user_version FROM pragma_application_id,pragma_user_version",
         [],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     match (id, version) {
-        (ID, VERSION) => Ok(true),
-        (0, 0) => Ok(false),
+        (ID, v) if (1..=VERSION).contains(&v) => Ok(Some(v)),
+        (0, 0) => Ok(None),
         _ => Err(Failure::Schema.into()),
     }
 }
 
 pub(super) fn ensure_schema(db: &mut Connection) -> Result<()> {
-    if !initialized(db)? {
+    let state = schema_state(db)?;
+    if state != Some(VERSION) {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        // Only the first opener creates the schema. Check again after waiting.
-        if !initialized(&tx)? {
-            // BEGIN IMMEDIATE already reserves page one on some SQLite builds.
-            // Check the physical file while holding the write lock instead.
-            let path = tx.path().ok_or(Failure::Unavailable)?;
-            if std::fs::metadata(path)
-                .map_err(|_| Failure::Unavailable)?
-                .len()
-                != 0
-                || tx
-                    .prepare("SELECT 1 FROM sqlite_schema LIMIT 1")?
-                    .exists([])?
-            {
-                return Err(Failure::Schema.into());
+        // Only the first opener creates or upgrades the schema. Check again after waiting.
+        match schema_state(&tx)? {
+            Some(VERSION) => {}
+            Some(1) => {
+                proposals(&tx)?;
+                tx.pragma_update(None, "user_version", VERSION)?;
             }
-            create(&tx)?;
-            tx.pragma_update(None, "application_id", ID)?;
-            tx.pragma_update(None, "user_version", VERSION)?;
+            None => {
+                // BEGIN IMMEDIATE already reserves page one on some SQLite builds.
+                // Check the physical file while holding the write lock instead.
+                let path = tx.path().ok_or(Failure::Unavailable)?;
+                if std::fs::metadata(path)
+                    .map_err(|_| Failure::Unavailable)?
+                    .len()
+                    != 0
+                    || tx
+                        .prepare("SELECT 1 FROM sqlite_schema LIMIT 1")?
+                        .exists([])?
+                {
+                    return Err(Failure::Schema.into());
+                }
+                create(&tx)?;
+                tx.pragma_update(None, "application_id", ID)?;
+                tx.pragma_update(None, "user_version", VERSION)?;
+            }
+            _ => return Err(Failure::Schema.into()),
         }
         tx.commit()?;
     }
@@ -65,6 +74,7 @@ fn create(db: &Connection) -> Result<()> {
     space(db)?;
     approval(db)?;
     app(db)?;
+    proposals(db)?;
     Ok(())
 }
 fn records(db: &Connection) -> Result<()> {
@@ -201,6 +211,40 @@ fn app(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn proposals(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "
+      CREATE TABLE IF NOT EXISTS write_proposals(
+        id TEXT PRIMARY KEY,
+        token_hash TEXT UNIQUE NOT NULL,
+        code_hash TEXT UNIQUE NOT NULL,
+        instance TEXT NOT NULL,
+        plugin TEXT NOT NULL,
+        action TEXT NOT NULL,
+        input TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        principal TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        member TEXT NOT NULL,
+        created_by_role TEXT NOT NULL,
+        auth_fingerprint TEXT NOT NULL,
+        generation TEXT NOT NULL,
+        pinned_revision INTEGER,
+        idempotency_key TEXT NOT NULL,
+        lease_hash TEXT NOT NULL,
+        status TEXT NOT NULL,
+        message_id TEXT,
+        result TEXT,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS write_proposals_principal ON write_proposals(principal, status, expires_at);
+      CREATE INDEX IF NOT EXISTS write_proposals_lease ON write_proposals(lease_hash, created_at);
+    ",
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -233,7 +277,7 @@ mod tests {
         }
         assert_eq!(owners.len(), 1);
         let mut db = open(dir.path()).unwrap();
-        assert!(initialized(db.fixture()).unwrap());
+        assert_eq!(schema_state(db.fixture()).unwrap(), Some(VERSION));
         assert!(authenticate(&db, &owners[0]).is_ok());
         dispatch(
             &mut db,

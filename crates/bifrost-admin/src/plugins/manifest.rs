@@ -223,6 +223,8 @@ pub(super) struct Action {
     pub description: String,
     pub permission: String,
     pub mode: Mode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_policy: Option<WritePolicy>,
     pub input: Schema,
     pub output: Schema,
     pub example: Value,
@@ -232,6 +234,23 @@ pub(super) struct Action {
 pub(super) enum Mode {
     Read,
     Write,
+}
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum WritePolicy {
+    Auto,
+    Confirm,
+    Approval,
+}
+
+impl WritePolicy {
+    pub(super) fn strictness(self) -> u8 {
+        match self {
+            Self::Auto => 0,
+            Self::Confirm => 1,
+            Self::Approval => 2,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -324,6 +343,23 @@ impl Manifest {
             .find(|a| a.id == name)
             .ok_or(Error::Invalid("unknown action"))
     }
+    pub fn has_approval_rule(&self, action_id: &str) -> bool {
+        self.approvals.iter().any(|r| r.action == action_id)
+    }
+    pub fn is_compensation_action(&self, action_id: &str) -> bool {
+        self.approvals
+            .iter()
+            .any(|r| r.compensate.as_deref() == Some(action_id))
+    }
+    pub fn effective_write_policy(&self, action: &Action) -> Option<WritePolicy> {
+        if action.mode == Mode::Read {
+            return None;
+        }
+        if self.has_approval_rule(&action.id) || self.is_compensation_action(&action.id) {
+            return Some(WritePolicy::Approval);
+        }
+        Some(action.write_policy.unwrap_or(WritePolicy::Confirm))
+    }
     pub fn version(&self) -> Result<Version> {
         Version::parse(&self.version).map_err(|_| Error::Invalid("invalid version"))
     }
@@ -383,15 +419,27 @@ impl Package {
         let exported = bifrost_script::run_plugin(&self.script, &json!({}))
             .map_err(|_| Error::Invalid("invalid main.js"))?;
         for a in &m.actions {
+            let approval_ruled = m.has_approval_rule(&a.id);
+            let compensation_ruled = m.is_compensation_action(&a.id);
+            let valid_write_policy = match (a.mode, a.write_policy) {
+                (Mode::Read, None) => true,
+                (Mode::Read, Some(_)) => false,
+                (Mode::Write, Some(WritePolicy::Approval)) => approval_ruled,
+                (Mode::Write, Some(WritePolicy::Auto | WritePolicy::Confirm)) => {
+                    !approval_ruled && !compensation_ruled
+                }
+                (Mode::Write, None) => true,
+            };
             ensure(
                 m.permissions.contains(&a.permission)
                     && !a.description.trim().is_empty()
                     && a.output.len() <= 64
                     && a.output.keys().all(|k| id(k))
+                    && valid_write_policy
                     && exported
                         .as_array()
                         .is_some_and(|xs| xs.iter().any(|v| v == &a.id)),
-                "invalid action export or permission",
+                "invalid action export, permission or write_policy",
             )?;
             check(&a.input, &a.example)?;
         }
