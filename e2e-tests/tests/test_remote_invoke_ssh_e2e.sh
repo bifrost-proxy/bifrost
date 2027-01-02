@@ -67,7 +67,7 @@ start_local_relay() {
     relay_exec="$(sync_server_exec "$SYNC_SERVER_DIR")"
     (
         cd "$SYNC_SERVER_DIR" && \
-            eval "$relay_exec" -p "$RELAY_PORT" -d "$RELAY_DATA_DIR" --enable-remote-invoke
+            eval "$relay_exec" -H 127.0.0.1 -p "$RELAY_PORT" -d "$RELAY_DATA_DIR" --enable-remote-invoke
     ) >"$RELAY_LOG" 2>&1 &
     RELAY_PID=$!
 
@@ -166,6 +166,10 @@ run_remote_exec_target_bifrost_cli_checks() {
     local status_output local_search_output local_batch_get_output auth_status_output export_output replay_output replay_help_output
     local capture_output capture_stderr capture_exit
     local target_data_dir_env="BIFROST_DATA_DIR=$BIFROST_DATA_DIR"
+
+    log "Check worker handshake isolation without printing environment values"
+    BIFROST_DATA_DIR="$CALLER_DATA_DIR" "$BIFROST_BIN" remote exec --relay-url "$RELAY_URL" --client-id "${CLIENT_INSTANCE_ID:0:12}" \
+        -- /bin/sh -c 'test -z "${BIFROST_WORKER_KIND+x}${BIFROST_WORKER_STARTUP_TOKEN+x}${BIFROST_REMOTE_SESSION_TOKEN+x}${BIFROST_REMOTE_WORKER_HTTP_TOKEN+x}${BIFROST_REMOTE_EXECUTION_BROKER_TOKEN+x}"' || return 1
 
     log "Execute target-local bifrost status through remote exec"
     status_output="$TMPDIR/target_status_via_remote_exec.json"

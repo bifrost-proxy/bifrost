@@ -932,3 +932,36 @@ async fn blocked_cold_start_does_not_block_another_start_or_survive_drain() {
     assert!(WARM_EXECUTION_WORKER.lock().is_none());
     assert!(ACTIVE_EXECUTION_WORKERS.is_empty());
 }
+
+#[test]
+fn remote_shell_keeps_delegation_but_never_transport_credentials() {
+    for kind in [
+        Some("remote_execution"),
+        Some("remote_invoke"),
+        Some("im_gateway"),
+        None,
+    ] {
+        let removed = private_env_for_kind(kind).collect::<Vec<_>>();
+        assert_eq!(
+            removed.contains(&"BIFROST_WORKER_KIND"),
+            matches!(kind, Some("remote_execution" | "remote_invoke"))
+        );
+        for key in [
+            "BIFROST_WORKER_STARTUP_TOKEN",
+            "BIFROST_REMOTE_EXECUTION_BROKER_TOKEN",
+            "BIFROST_REMOTE_SESSION_TOKEN",
+            "BIFROST_REMOTE_WORKER_HTTP_TOKEN",
+        ] {
+            assert!(removed.contains(&key));
+        }
+        for key in [
+            "BIFROST_DELEGATED",
+            "BIFROST_EXTERNAL_CLI_WORKER",
+            "BIFROST_PARENT_SESSION",
+            "BIFROST_MANAGER_SESSION",
+            "BIFROST_MAILBOX_CAPABILITY",
+        ] {
+            assert!(!removed.contains(&key));
+        }
+    }
+}

@@ -17,7 +17,8 @@ unset BIFROST_DETACHED_DAEMON_CHILD BIFROST_DESKTOP_CORE BIFROST_EXTERNAL_CLI_WO
 # 目标：真实地、端到端地验证 "Admin UI 立即更新" 这条新链路，而不是 mock 数据。
 #
 #   BIFROST_EXTERNAL_CLI_WORKER=1 bifrost upgrade
-#     -> CLI POST /_bifrost/api/system/upgrade?channel=cli and exits promptly
+#     -> 拒绝普通 Worker 自行升级，不产生进度或后台任务
+#   可信本机管理端并发 POST /_bifrost/api/system/upgrade?channel=cli
 #     -> 写入初始 Checking 进度
 #     -> spawn `bifrost self-update --source admin` 子进程（继承 admin 进程环境）
 #     -> 子进程真实执行：解包本地 release 归档 -> 原子替换二进制 -> verify_binary
@@ -32,7 +33,7 @@ unset BIFROST_DETACHED_DAEMON_CHILD BIFROST_DESKTOP_CORE BIFROST_EXTERNAL_CLI_WO
 # 真实性保证：
 #   - 不 mock 升级逻辑。仅用 BIFROST_UPGRADE_TEST_ARCHIVE 把"网络下载源"替换成
 #     一个真实的本地 .tar.xz 归档；解包/原子替换/二进制校验/进程重启全部真实执行。
-#   - 断言 worker CLI 只提交任务并及时退出；后台 updater 不依赖调用者存活。
+#   - 断言 Worker 被拒绝，两个管理请求仅一个被接受且及时退出；后台 updater 不依赖调用者存活。
 #   - 断言旧 daemon PID 与新 daemon PID 不同，证明确实发生了停止+重启。
 #   - 断言运行中的二进制路径指向被替换的安装路径，证明确实换了二进制。
 #   - 断言进度文件最终 phase=completed 且 source=admin，证明新链路打通。
@@ -257,7 +258,8 @@ test_admin_api_upgrade_restarts_daemon_with_new_binary() {
         return 1
     fi
 
-    TEST_ROOT="$(mktemp -d)"
+    TEST_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/bifrost-upgrade.XXXXXX")" || return 1
+    TEST_ROOT="$(cd "$TEST_ROOT" && pwd -P)" || return 1
     TEST_DATA_DIR="${TEST_ROOT}/data"
     local install_dir="${TEST_ROOT}/install"
     local archive_root="${TEST_ROOT}/archive"
@@ -336,44 +338,44 @@ test_admin_api_upgrade_restarts_daemon_with_new_binary() {
         return 1
     }
 
-    # Reproduce the Feishu/Codex process role. The nested CLI must not stop the
-    # daemon itself; it delegates to Admin, receives 202, and exits while the
-    # detached updater continues independently of this caller.
+    # A process marker cannot authorize an L4 operation. Check the actual
+    # denial before any trusted POST so accidental scheduling is visible.
     local worker_output="$TEST_ROOT/worker-upgrade.log"
-    local competing_response="$TEST_ROOT/competing-upgrade.json"
-    local competing_code_file="$TEST_ROOT/competing-upgrade.code"
-    local worker_started_at worker_elapsed
-    worker_started_at="$(date +%s)"
-    BIFROST_DATA_DIR="$TEST_DATA_DIR" \
-    BIFROST_EXTERNAL_CLI_WORKER=1 \
-    NO_PROXY='*' no_proxy='*' \
-        "$INSTALL_BIN" upgrade >"$worker_output" 2>&1 &
-    local worker_pid=$!
+    if BIFROST_DATA_DIR="$TEST_DATA_DIR" BIFROST_EXTERNAL_CLI_WORKER=1 \
+        NO_PROXY='*' no_proxy='*' "$INSTALL_BIN" upgrade >"$worker_output" 2>&1 ||
+        ! grep -q 'system.upgrade: operation not authorized' "$worker_output" ||
+        [[ -e "$TEST_DATA_DIR/upgrade-progress.json" ]]; then
+        _log_fail "untrusted worker cannot schedule upgrade" "policy denial without progress" "unexpected result"
+        return 1
+    fi
+    _log_pass "external worker refused before any upgrade"
+
+    # Race two authorized requests and let both clients exit before the
+    # updater finishes. Exactly one must own the detached installation.
+    local started elapsed cli_pid admin_pid cli_code admin_code
+    started="$(date +%s)"
     env NO_PROXY='*' no_proxy='*' curl -sS -X POST --connect-timeout 2 --max-time 15 \
-        -o "$competing_response" -w '%{http_code}' \
-        "http://127.0.0.1:${PROXY_PORT}/_bifrost/api/system/upgrade" >"$competing_code_file" &
-    local competing_pid=$!
-    wait "$worker_pid" || {
-        _log_fail "external worker upgrade delegates successfully" "exit 0" "$(cat "$worker_output")"
-        return 1
-    }
-    wait "$competing_pid" || true
-    worker_elapsed=$(( $(date +%s) - worker_started_at ))
-    local competing_code
-    competing_code="$(cat "$competing_code_file" 2>/dev/null)"
-    if grep -q "Upgrade scheduled by the running Bifrost service" "$worker_output"; then
-        assert_equals "409" "$competing_code" "competing POST observes delegated upgrade" || return 1
-    elif grep -q "An upgrade is already in progress" "$worker_output"; then
-        assert_equals "202" "$competing_code" "competing POST owns serialized upgrade" || return 1
-    else
-        _log_fail "external worker reports delegated upgrade" "scheduled/already-in-progress message" "$(cat "$worker_output")"
-        return 1
-    fi
-    if [[ $worker_elapsed -ge 10 ]]; then
-        _log_fail "external worker returns promptly" "< 10 seconds" "${worker_elapsed}s"
+        -o "$TEST_ROOT/cli-upgrade.json" -w '%{http_code}' \
+        "http://127.0.0.1:${PROXY_PORT}/_bifrost/api/system/upgrade?channel=cli" >"$TEST_ROOT/cli.code" &
+    cli_pid=$!
+    env NO_PROXY='*' no_proxy='*' curl -sS -X POST --connect-timeout 2 --max-time 15 \
+        -o "$TEST_ROOT/admin-upgrade.json" -w '%{http_code}' \
+        "http://127.0.0.1:${PROXY_PORT}/_bifrost/api/system/upgrade" >"$TEST_ROOT/admin.code" &
+    admin_pid=$!
+    wait "$cli_pid" || true
+    wait "$admin_pid" || true
+    elapsed=$(( $(date +%s) - started ))
+    cli_code="$(cat "$TEST_ROOT/cli.code")"
+    admin_code="$(cat "$TEST_ROOT/admin.code")"
+    case "$cli_code/$admin_code" in
+        202/409|409/202) ;;
+        *) _log_fail "serialized admin upgrades" "202 and 409" "$cli_code/$admin_code"; return 1 ;;
+    esac
+    if [[ $elapsed -ge 10 ]]; then
+        _log_fail "admin requests return promptly" "< 10 seconds" "${elapsed}s"
         return 1
     fi
-    _log_pass "external worker delegated upgrade, competing POST serialized, and caller exited in ${worker_elapsed}s"
+    _log_pass "admin POSTs serialized and clients exited in ${elapsed}s"
 
     local initial_progress phase source
     initial_progress="$(cat "${TEST_DATA_DIR}/upgrade-progress.json" 2>/dev/null || true)"
@@ -449,10 +451,23 @@ test_admin_api_upgrade_restarts_daemon_with_new_binary() {
     fi
     _log_pass "admin-driven upgrade restarted daemon with new PID: $new_pid (was $old_pid)"
 
-    local new_cmd
-    new_cmd="$(ps -p "$new_pid" -o command= 2>/dev/null || true)"
-    if [[ "$new_cmd" != "$INSTALL_BIN"* ]]; then
-        _log_fail "new daemon uses upgraded install path" "$INSTALL_BIN" "$new_cmd"
+    # Compare the executable itself, not an argv prefix. macOS ps is
+    # setuid and unavailable in a sandbox running this disposable install.
+    local new_executable
+    if [[ "$(uname -s)" == Darwin ]]; then
+        new_executable="$("$(python3_cmd)" - "$new_pid" <<'PYTHON'
+import ctypes, os, sys
+buf = ctypes.create_string_buffer(4096)
+if ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidpath(int(sys.argv[1]), buf, len(buf)) <= 0:
+    sys.exit(1)
+print(os.fsdecode(buf.value))
+PYTHON
+)"
+    else
+        new_executable="$(readlink "/proc/$new_pid/exe")"
+    fi
+    if [[ "$new_executable" != "$INSTALL_BIN" ]]; then
+        _log_fail "new daemon uses upgraded install path" "$INSTALL_BIN" "$new_executable"
         return 1
     fi
     _log_pass "new daemon runs from upgraded install path"
@@ -480,7 +495,8 @@ test_background_self_update_restarts_when_disk_binary_already_latest() {
         return 1
     fi
 
-    TEST_ROOT="$(mktemp -d)"
+    TEST_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/bifrost-upgrade.XXXXXX")" || return 1
+    TEST_ROOT="$(cd "$TEST_ROOT" && pwd -P)" || return 1
     TEST_DATA_DIR="${TEST_ROOT}/data"
     local install_dir="${TEST_ROOT}/install"
     mkdir -p "$TEST_DATA_DIR" "$install_dir"

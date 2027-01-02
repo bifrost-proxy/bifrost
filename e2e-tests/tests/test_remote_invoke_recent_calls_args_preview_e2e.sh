@@ -199,7 +199,7 @@ start_mock_server() {
 
 log "Starting local relay on port $RELAY_PORT"
 RELAY_EXEC="$(sync_server_exec "$SYNC_SERVER_DIR")"
-(cd "$SYNC_SERVER_DIR" && eval "$RELAY_EXEC" -p "$RELAY_PORT" -d "$RELAY_DATA_DIR" --enable-remote-invoke) >"$RELAY_LOG" 2>&1 &
+(cd "$SYNC_SERVER_DIR" && eval "$RELAY_EXEC" -H 127.0.0.1 -p "$RELAY_PORT" -d "$RELAY_DATA_DIR" --enable-remote-invoke) >"$RELAY_LOG" 2>&1 &
 RELAY_PID=$!
 
 for _ in $(seq 1 40); do
@@ -229,7 +229,7 @@ if [[ "${SKIP_BUILD:-}" != "true" ]]; then
         (cd "$REPO_DIR" && cargo build --release --bin bifrost >/dev/null)
     fi
 fi
-BIFROST_BIN="$REPO_DIR/target/release/bifrost"
+BIFROST_BIN="${BIFROST_BIN:-$REPO_DIR/target/release/bifrost}"
 
 mkdir -p "$BIFROST_DATA_DIR"
 cat > "$BIFROST_DATA_DIR/config.toml" <<EOF
@@ -238,10 +238,11 @@ remote_base_url = "$RELAY_URL"
 EOF
 
 export ADMIN_PORT
-export ADMIN_HOST="0.0.0.0"
+export ADMIN_HOST="127.0.0.1"
 export ADMIN_PATH_PREFIX
 export BIFROST_DATA_DIR
 log "Starting bifrost admin on port $ADMIN_PORT"
+enable_traffic_content_fixture "$BIFROST_DATA_DIR"
 admin_start_bifrost
 start_mock_server
 
@@ -292,7 +293,7 @@ for _ in $(seq 1 30); do
 done
 assert_not_empty "$PAIRING_ID" "pairing_id 不应为空"
 
-http_post_json "${CLIENT_ADMIN_URL}/api/remote-invoke/pairings/${PAIRING_ID}/approve" '{"grant_mode":"permanent"}'
+http_post_json "${CLIENT_ADMIN_URL}/api/remote-invoke/pairings/${PAIRING_ID}/approve" '{"grant_mode":"permanent","grant_scope":"remote_shell_exec","file_access":"read"}'
 assert_status "200" "$HTTP_STATUS" "批准配对应返回 200"
 
 CONNECT_OK=0

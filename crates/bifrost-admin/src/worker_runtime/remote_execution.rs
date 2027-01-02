@@ -26,6 +26,36 @@ const REMOTE_EXECUTION_INPUT_QUEUE: usize = 32;
 const REMOTE_EXECUTION_EVENT: &str = "remote_execution.stdout";
 const WARM_WORKER_IDLE_TTL: Duration = Duration::from_secs(60);
 
+const REMOTE_PARENT_SECRETS: [&str; 4] = [
+    "BIFROST_REMOTE_SESSION_TOKEN",
+    "BIFROST_REMOTE_WORKER_HTTP_TOKEN",
+    super::remote_broker::BROKER_ADDR_ENV,
+    super::remote_broker::BROKER_TOKEN_ENV,
+];
+
+// The handshake belongs to the auxiliary transport, not the shell launched
+// under an explicit grant. Keep Manager, agent and mailbox restrictions.
+pub(crate) fn private_shell_env() -> impl Iterator<Item = &'static str> {
+    private_env_for_kind(
+        std::env::var(super::process::WORKER_KIND_ENV)
+            .ok()
+            .as_deref(),
+    )
+}
+
+fn private_env_for_kind(kind: Option<&str>) -> impl Iterator<Item = &'static str> + use<> {
+    let transport = [WorkerKind::RemoteExecution, WorkerKind::RemoteInvoke]
+        .iter()
+        .any(|k| kind == Some(k.as_str()));
+    REMOTE_PARENT_SECRETS
+        .into_iter()
+        .chain([
+            super::process::WORKER_STARTUP_TOKEN_ENV,
+            REMOTE_EXECUTION_PARENT_ENV,
+        ])
+        .chain(transport.then_some(super::process::WORKER_KIND_ENV))
+}
+
 struct WarmExecutionWorker {
     worker: Arc<ManagedWorker>,
     stderr_path: PathBuf,
@@ -536,12 +566,8 @@ fn spawn_spec(
     );
     spec.env
         .insert(REMOTE_EXECUTION_PARENT_ENV.to_string(), "0".to_string());
-    spec.env_remove.extend([
-        "BIFROST_REMOTE_SESSION_TOKEN".to_string(),
-        "BIFROST_REMOTE_WORKER_HTTP_TOKEN".to_string(),
-        super::remote_broker::BROKER_ADDR_ENV.to_string(),
-        super::remote_broker::BROKER_TOKEN_ENV.to_string(),
-    ]);
+    spec.env_remove
+        .extend(REMOTE_PARENT_SECRETS.map(str::to_owned));
     spec.max_concurrency = 8;
     spec.max_queue_depth = 64;
     spec.startup_timeout = Duration::from_secs(15);

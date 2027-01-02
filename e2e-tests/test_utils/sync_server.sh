@@ -51,3 +51,14 @@ sync_server_exec() {
 
     printf '%q %q %q' "npx" "tsx" "src/cli.ts"
 }
+
+# Traffic body/header export requires both an effective shell grant and
+# file read. With no enabled policy the target reduces a pairing to query.
+# Restrict the fixture to a no-op executable in the isolated test root.
+enable_traffic_content_fixture() {
+    local root="$1"
+    BIFROST_DATA_DIR="$root" "$BIFROST_BIN" setting shell policy add \
+        --id traffic-content-test --name "Traffic content fixture" \
+        --mode argv_exec --program /usr/bin/true --cwd "$root" \
+        --timeout-ms 1000 >/dev/null
+}

@@ -2538,6 +2538,9 @@ impl RemoteInvokeExecutor {
             builder.env(key, value);
         }
 
+        for key in crate::worker_runtime::remote_execution::private_shell_env() {
+            builder.env_remove(key);
+        }
         let mut child = pair
             .slave
             .spawn_command(builder)
@@ -2759,6 +2762,10 @@ impl RemoteInvokeExecutor {
             }
         }
         process.envs(spec.env);
+        for key in crate::worker_runtime::remote_execution::private_shell_env() {
+            process.env_remove(key);
+        }
+
         #[cfg(unix)]
         {
             // Place shell.exec child into its own process group so cancelling or timing out
