@@ -25,7 +25,7 @@ wait_for_http_ready "http://127.0.0.1:$BIFROST_PLUGIN_PORT/_bifrost/api/proxy/ad
 ## TC-PP-01 本人跨通道读写
 
 1. 用 red 凭据调用 plugin run lab summary 取得 member。用管理员凭据为该 member 调用 award，delta 为 5，note 为 Reading，review 为 7。改用 red 凭据再次尝试 award，使用新的操作键。
-2. 用 blue 凭据打开 `http://127.0.0.1:$BIFROST_PLUGIN_PORT/_bifrost/plugins/lab/journal`，查看积分、记录和表单。提交默认的 entry-0 备注 Finished a chapter。
+2. 用 blue 凭据打开 `http://127.0.0.1:$BIFROST_PLUGIN_PORT/_bifrost/plugins`，选择 lab 的「打开实例」，查看积分、记录和表单。提交默认的 entry-0 备注 Finished a chapter。
 3. 分别以 red 和管理员凭据执行 plugin run lab summary。
 
 预期成员不能自行奖励，CLI 返回 403，Web 没有奖励表单。可见总分为 5，记录数为 1。red 看到更新后的备注且没有 review 字段，管理员查询的 revision 为 2，review 仍为 7。

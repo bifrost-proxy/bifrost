@@ -10,7 +10,7 @@
 
 ## TC-PI-02 管理界面和绑定预览
 
-1. 在亮色主题访问本次服务的 `/_bifrost/plugins/lab/desk`，使用管理凭据进入「管理 → 空间权限与身份」，选择 demo。确认 editor 的两个授权与 alex 的两个绑定可见。
+1. 在亮色主题访问本次服务的 `/_bifrost/plugins`，使用管理凭据进入「管理 → 空间权限与身份」，选择 demo。确认 editor 的两个授权与 alex 的两个绑定可见。
 2. 选择绑定通道身份，在 alex 下输入 sample-c 与 member-c，点击预览。核对空间、成员、Provider、账号及确认警告。先取消，CLI 的 `plugin space list` 仍只有两个绑定。再次预览并确认，应弹出成员凭据。关闭弹窗后确认列表有三个绑定，页面中不再显示凭据。
 
 ## TC-PI-03 技能和撤权
