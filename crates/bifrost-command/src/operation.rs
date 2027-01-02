@@ -27,6 +27,8 @@ pub enum Caller {
     Project,
     /// Single use, after exact approval and revalidation by the host.
     ApprovedStop,
+    /// Transport only. The server must validate the task capability.
+    Mailbox,
     Untrusted,
 }
 
@@ -37,11 +39,16 @@ impl Caller {
         let agent = std::env::var_os("BIFROST_PLUGIN_AGENT_TOKEN");
         let delegated = std::env::vars_os().any(|(key, _)| {
             let k = key.to_string_lossy().to_ascii_uppercase();
-            k.starts_with("BIFROST_MANAGER_")
-                || matches!(
-                    k.as_str(),
-                    "BIFROST_DELEGATED" | "BIFROST_WORKER_RELAY" | "BIFROST_PLUGIN_AGENT_TOKEN"
-                )
+            matches!(
+                k.as_str(),
+                "BIFROST_MANAGER_TASK_ID"
+                    | "BIFROST_MANAGER_SESSION"
+                    | "BIFROST_MANAGER_PROVIDER"
+                    | "BIFROST_MAILBOX_CAPABILITY"
+                    | "BIFROST_DELEGATED"
+                    | "BIFROST_WORKER_RELAY"
+                    | "BIFROST_PLUGIN_AGENT_TOKEN"
+            )
         });
         Self::context(agent.as_deref(), delegated)
     }
@@ -94,6 +101,7 @@ operations! {
     ProjectTest:"project.test",L2,"temporary project";
     PluginInstall:"plugin.install",L3,"package/digest";
     PluginUninstall:"plugin.uninstall",L3,"package";
+    Mailbox:"task.mailbox",L3,"leased task";
     TaskManage:"task.manage",L3,"provider/task";
     TaskStop:"task.stop",L3,"provider/task/run";
     Config:"config.manage",L3,"settings";
@@ -141,6 +149,7 @@ pub fn authorize(caller: Caller, op: Operation) -> Result<(), &'static str> {
         && (op.risk() == Risk::L0
             || match caller {
                 Caller::Owner | Caller::Direct => true,
+                Caller::Mailbox => op == Operation::Mailbox,
                 Caller::Untrusted => false,
                 Caller::Plugin => op.risk() == Risk::L1,
                 Caller::Project => op.risk() <= Risk::L2,
@@ -264,6 +273,12 @@ mod tests {
             Caller::Untrusted
         );
         assert_eq!(Caller::context(Some(valid.as_ref()), true), Caller::Plugin);
+        for &op in Operation::ALL {
+            assert_eq!(
+                authorize(Caller::Mailbox, op).is_ok(),
+                op == Operation::Mailbox || op.risk() == Risk::L0
+            );
+        }
         assert_ne!(Caller::from_env(), Caller::Owner);
     }
 
