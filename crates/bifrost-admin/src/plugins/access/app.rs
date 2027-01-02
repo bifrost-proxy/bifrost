@@ -2,9 +2,22 @@
 //! Manager tool can issue a browser credential or supply the recipient.
 use super::*;
 use hyper::header::HeaderValue;
+use parking_lot::Mutex;
+use std::collections::{HashMap, VecDeque};
+use std::sync::LazyLock;
 
 const LIFETIME: i64 = 8 * 3600;
 const PATH: &str = "/_bifrost/api/plugins/app";
+
+const MAX_SESSIONS_TOTAL: usize = 4096;
+const MAX_SESSIONS_PER_PLUGIN: usize = 128;
+const MAX_SESSIONS_PER_SPACE: usize = 128;
+const MAX_SESSIONS_PER_INSTANCE: usize = 64;
+const MAX_SESSIONS_PER_MEMBER: usize = 8;
+
+const CLAIM_WINDOW_SECS: i64 = 300;
+const CLAIM_MAX_FAILURES: usize = 5;
+const CLAIM_MAX_BUCKETS: usize = 4096;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -40,15 +53,86 @@ enum Command {
     },
 }
 
+#[derive(Default)]
+pub(in crate::plugins) struct ClaimRateLimiter {
+    buckets: Mutex<HashMap<String, VecDeque<i64>>>,
+}
+
+impl ClaimRateLimiter {
+    fn check(&self, key: &str, now_secs: i64) -> Result<()> {
+        let mut buckets = self.buckets.lock();
+        if let Some(attempts) = buckets.get_mut(key) {
+            prune_window(attempts, now_secs);
+            if attempts.len() >= CLAIM_MAX_FAILURES {
+                return Err(Error::RateLimited);
+            }
+            if attempts.is_empty() {
+                buckets.remove(key);
+            }
+        }
+        Ok(())
+    }
+
+    fn record_failure(&self, key: &str, now_secs: i64) {
+        let mut buckets = self.buckets.lock();
+        if buckets.len() >= CLAIM_MAX_BUCKETS && !buckets.contains_key(key) {
+            buckets.retain(|_, attempts| {
+                prune_window(attempts, now_secs);
+                !attempts.is_empty()
+            });
+            if buckets.len() >= CLAIM_MAX_BUCKETS {
+                if let Some(oldest_key) = buckets
+                    .iter()
+                    .min_by_key(|(_, attempts)| attempts.back().copied().unwrap_or(0))
+                    .map(|(k, _)| k.clone())
+                {
+                    buckets.remove(&oldest_key);
+                }
+            }
+        }
+        let attempts = buckets.entry(key.to_owned()).or_default();
+        prune_window(attempts, now_secs);
+        attempts.push_back(now_secs);
+    }
+
+    fn reset(&self, key: &str) {
+        self.buckets.lock().remove(key);
+    }
+}
+
+fn prune_window(attempts: &mut VecDeque<i64>, now_secs: i64) {
+    let cutoff = now_secs - CLAIM_WINDOW_SECS;
+    while attempts.front().is_some_and(|&ts| ts <= cutoff) {
+        attempts.pop_front();
+    }
+}
+
+static CLAIM_LIMITER: LazyLock<ClaimRateLimiter> = LazyLock::new(ClaimRateLimiter::default);
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 pub(in crate::plugins) struct Browser {
-    admin: String,
     secure: bool,
     cookies: String,
     session: String,
     origin: String,
+    client: String,
 }
 impl Browser {
-    pub(in crate::plugins) fn read<T>(req: &Request<T>) -> Result<Self> {
+    pub(in crate::plugins) fn read<T>(
+        req: &Request<T>,
+        expected_csrf: &str,
+        client_key: Option<&str>,
+    ) -> Result<Self> {
         let value = |key: &str| {
             req.headers()
                 .get(key)
@@ -61,22 +145,29 @@ impl Browser {
         let local = matches!(host.split(':').next(), Some("localhost" | "127.0.0.1"))
             || host == "[::1]"
             || host.starts_with("[::1]:");
+        let csrf = value("x-bifrost-csrf").trim();
+        let expected_csrf = expected_csrf.trim();
         if !(secure || scheme == "http" && local)
             || host.is_empty()
             || !host.eq_ignore_ascii_case(value("host"))
             || !matches!(value("sec-fetch-site"), "" | "same-origin")
-            || value("x-bifrost-csrf").is_empty()
+            || expected_csrf.is_empty()
+            || !constant_time_eq(csrf.as_bytes(), expected_csrf.as_bytes())
             || value("content-type").split(';').next() != Some("application/json")
         {
             return Err(Error::Denied);
         }
-        let admin = crate::handlers::auth::extract_admin_session_cookie(req).unwrap_or_default();
+        let client = client_key
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("origin:{origin}"));
         Ok(Self {
-            admin: hash(&admin),
             secure,
             cookies: value("cookie").into(),
             session: value("x-bifrost-app-session").into(),
             origin: origin.into(),
+            client,
         })
     }
     fn cookie_name(&self, plugin: &str) -> String {
@@ -98,8 +189,11 @@ impl Browser {
         }
         Ok(self.derive(plugin, v))
     }
+    // Business member sessions are intentionally decoupled from host Admin
+    // cookies so standalone apps can operate across admin cookie rotations
+    // and future split-origin deployments without coupling.
     fn derive(&self, plugin: &str, secret: &str) -> String {
-        hash(&format!("{}:{}:{plugin}:{secret}", self.admin, self.origin))
+        hash(&format!("{}:{plugin}:{secret}", self.origin))
     }
     fn set(&self, plugin: &str, secret: &str) -> HeaderValue {
         HeaderValue::from_str(&format!(
@@ -112,23 +206,29 @@ impl Browser {
     }
 }
 
+fn instance_app_policy(
+    db: &Store,
+    instance: &str,
+) -> Result<(String, Option<manifest::AppPolicy>)> {
+    let (plugin, _, _) = access::instance(db, instance)?;
+    let pkg = package(db, &plugin)?;
+    Ok((plugin, pkg.manifest.app))
+}
+
 fn allowed_host(db: &Store, actor: &Actor, instance: &str) -> Result<bool> {
     let permissions = actor.allowed(db, instance)?;
-    Ok(actor.role == "space"
-        && access::instance(db, instance)?.0 == "family"
-        && ["manage", "review"]
-            .iter()
-            .all(|name| permissions.iter().any(|v| v == name)))
+    let (_, policy) = instance_app_policy(db, instance)?;
+    Ok(actor.role == "space" && policy.is_some_and(|p| p.allows_host(&permissions)))
 }
+
 fn eligible(db: &Store, instance: &str) -> Result<Vec<(String, String)>> {
+    let (_, Some(policy)) = instance_app_policy(db, instance)? else {
+        return Ok(vec![]);
+    };
     let mut out = vec![];
     for (subject, epoch, permissions) in db.accounts()?.eligible_members(instance)? {
         let rights: Vec<String> = serde_json::from_str(&permissions)?;
-        if rights.iter().any(|v| v == "browse")
-            && rights
-                .iter()
-                .all(|v| matches!(v.as_str(), "browse" | "redeem"))
-        {
+        if policy.allows_invitee(&rights) {
             out.push((subject, epoch));
         }
     }
@@ -139,6 +239,7 @@ fn invite(db: &Store, actor: &Actor, instance: &str, subject: &str) -> Result<Va
     if !allowed_host(db, actor, instance)? {
         return Err(Error::Denied);
     }
+    let (plugin, _) = instance_app_policy(db, instance)?;
     let epoch = eligible(db, instance)?
         .into_iter()
         .find(|(s, _)| s == subject)
@@ -154,7 +255,7 @@ fn invite(db: &Store, actor: &Actor, instance: &str, subject: &str) -> Result<Va
         subject,
         epoch: &epoch,
         witness: &encode(&witness)?,
-        generation: &actions::generation(db, "family")?,
+        generation: &actions::generation(db, &plugin)?,
         expires,
     })?;
     audit(db, actor, "app.invite", instance, "ok")?;
@@ -170,14 +271,15 @@ struct Login {
     source: String,
 }
 fn claim(tx: &Store, plugin: &str, code: &str, target: Option<&str>) -> Result<Login> {
-    if plugin != "family" || code.len() != 24 {
+    if code.len() != 24 || package(tx, plugin)?.manifest.app.is_none() {
         return Err(Error::Denied);
     }
     let (instance, subject, epoch, issuer, generation): (String, String, String, String, String) =
         tx.accounts()?
             .consume_invite(&hash(code), now())?
             .ok_or(Error::Denied)?;
-    if target.is_some_and(|v| v != instance)
+    if access::instance(tx, &instance)?.0 != plugin
+        || target.is_some_and(|v| v != instance)
         || generation != actions::generation(tx, plugin)?
         || !allowed_host(tx, &serde_json::from_str(&issuer)?, &instance)?
         || !eligible(tx, &instance)?.contains(&(subject.clone(), epoch))
@@ -254,13 +356,19 @@ pub(super) fn recheck(db: &Store, key: &str, actor: &Actor) -> Result<()> {
 }
 
 // The write transaction removes an old cookie before counting its replacement.
-// A principal shared by multiple providers has one budget on this instance.
+// Budgets are isolated by space, plugin, instance, and principal so one tenant
+// or member cannot exhaust session slots for other tenants.
 fn check_capacity(db: &Store, actor: &Actor, plugin: &str, instance: &str) -> Result<()> {
-    const PER_MEMBER: usize = 8;
     let accounts = db.accounts()?;
-    let (total, app, local) = accounts.session_counts(plugin, instance)?;
-    ensure(total < 512 && app < 128 && local < 64, "session limit")?;
-    if local < PER_MEMBER {
+    let (total, app, space_count, local) = accounts.session_counts(plugin, instance)?;
+    ensure(
+        total < MAX_SESSIONS_TOTAL
+            && app < MAX_SESSIONS_PER_PLUGIN
+            && space_count < MAX_SESSIONS_PER_SPACE
+            && local < MAX_SESSIONS_PER_INSTANCE,
+        "session limit",
+    )?;
+    if local < MAX_SESSIONS_PER_MEMBER {
         return Ok(());
     }
     let subject = principal(db, actor, instance)?;
@@ -274,7 +382,7 @@ fn check_capacity(db: &Store, actor: &Actor, plugin: &str, instance: &str) -> Re
         };
         if active == subject {
             count += 1;
-            ensure(count < PER_MEMBER, "session limit")?;
+            ensure(count < MAX_SESSIONS_PER_MEMBER, "session limit")?;
         }
     }
     Ok(())
@@ -312,6 +420,17 @@ pub(in crate::plugins) fn run(
     key: Option<&str>,
     data: &[u8],
 ) -> Result<ResponseData> {
+    run_with_limiter(db, browser, key, data, &CLAIM_LIMITER, now())
+}
+
+pub(in crate::plugins) fn run_with_limiter(
+    db: &mut Store,
+    browser: Browser,
+    key: Option<&str>,
+    data: &[u8],
+    limiter: &ClaimRateLimiter,
+    current_time: i64,
+) -> Result<ResponseData> {
     let Envelope { plugin, request } = serde_json::from_slice(data)?;
     if !id(&plugin) {
         return Err(Error::Denied);
@@ -324,7 +443,20 @@ pub(in crate::plugins) fn run(
             Command::Login { instance } => {
                 member_login(&tx, key.ok_or(Error::Denied)?, &plugin, instance)?
             }
-            Command::Claim { code, instance } => claim(&tx, &plugin, &code, instance.as_deref())?,
+            Command::Claim { code, instance } => {
+                let bucket = format!("{}:{plugin}", browser.client);
+                limiter.check(&bucket, current_time)?;
+                match claim(&tx, &plugin, &code, instance.as_deref()) {
+                    Ok(login) => {
+                        limiter.reset(&bucket);
+                        login
+                    }
+                    Err(err) => {
+                        limiter.record_failure(&bucket, current_time);
+                        return Err(err);
+                    }
+                }
+            }
             _ => unreachable!(),
         };
         let Login {

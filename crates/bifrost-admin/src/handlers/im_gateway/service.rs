@@ -741,9 +741,8 @@ impl ImGatewayService {
             service: None,
         };
         let owner_approval = Arc::clone(&self.owner_approval_coordinator);
-        let protected = provider
-            .is_manager_mode()
-            .then(|| security::Inbox::new(self, binding.clone()));
+        let protected =
+            security::restricted(&provider).then(|| security::Inbox::new(self, binding.clone()));
         let task = tokio::spawn(async move {
             if let Some(inbox) = protected {
                 inbox.run(rx, client, provider.id).await;

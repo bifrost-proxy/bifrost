@@ -2,7 +2,13 @@
 
 稳定地址为 `/_bifrost/apps/<pluginId>[/<instanceId>[/<viewId>]]`。插件 id、实例 id 和视图 id 是标识，title 是可改的显示名。管理发现入口 `/_bifrost/plugins` 保留原有实例、视图路由。插件中心可复制纯业务 URL，成员凭据不进链接或持久存储，刷新需重新提供，登录过程保留目标。显式实例按插件归属和有效授权同时筛选，短地址遇到多个可用实例要求选择。默认使用授权过滤后的首个视图。
 
-Admin 同端口为 apps 路径返回独立 HTML。Vite 单独构建 app-assets，拒绝加载管理初始化、桌面和 Monaco 依赖。缺业务文件返回 404。浏览器外壳使用原有同源认证、HttpOnly 会话与 CSRF，仅加载必要的登录和插件接口。仅在进入实例后加载业务组件，图表与沙箱按视图加载。远端登录仍受管理服务的访问策略约束。此功能不提供对公网开放管理端的能力。
+Admin 同端口为 apps 路径返回独立 HTML。Vite 单独构建 app-assets，拒绝加载管理初始化、桌面和 Monaco 依赖。缺业务文件返回 404。浏览器外壳校验真实的 `X-Bifrost-CSRF` 令牌与同源边界，使用独立的 `HttpOnly`、`SameSite=Strict` 业务会话 Cookie；业务成员会话仅按 `(origin, plugin, secret)` 派生，不再耦合宿主机 `admin_session_cookie`，支持未来独立业务应用与管理端分 Origin/隔离部署。应用会话配额按成员（8）、实例（64）、空间（128）、插件（128）与全局安全上限（4096）分层隔离，防止单成员或单租户耗尽平台槽位；一次码 `claim` 按客户端来源与插件实行滑动窗口防暴力破解限流（5 分钟最多 5 次失败，超限返回 429）。仅在进入实例后加载业务组件，图表与沙箱按视图加载。远端登录仍受管理服务的访问策略约束。此功能不提供对公网开放管理端的能力。
+
+独立应用成员邀请策略与 IM 通道业务指令均由插件 `manifest.json` 声明（`app` 与 `channel` 字段）：
+- `app.host_permissions` / `app.invitee_mounts` 声明允许发起邀请的角色权限集与允许受邀登录的成员挂载权限集；宿主内核不硬编码具体插件名或权限名。
+- `channel` 声明通道前缀、帮助文案、只读视图关键词映射以及审批草稿格式与确认动词；`channel.rs` 按已启用插件的 Manifest 做通用数据驱动分发。
+
+行级集合策略（`collections.<name>.policy`）在 `own` 与 `all` 基础上支持团队/角色维度 `scope: "role"`（配合已建立索引的 `scope_field` 字段与调用方的 Space 角色匹配，满足 `own ⊆ role ⊆ all`）。旧版实例级共享 `data` 文档无行级策略，Manifest 校验禁止在 `data.fields` 中声明敏感字段（如 `secret`/`password`/`token`/`credential`/`private`/`api_key`/`cookie` 等），敏感或按成员/团队隔离的字段必须放入受 `policy` 保护的 `collections`。
 
 应用外壳提供标题、视图、业务审批与锁定。自定义布局和样式运行于不带 allow-same-origin 的 sandbox，CSP 禁止联网和加载外部资源。握手后的 MessagePort 只接受当前视图授权的动作与输入。外壳补实例、代次、修订和操作键，插件代码看不到会话、管理或成员凭据。每次调用由服务端重新授权。聚焦、操作后及定期查询目录，撤权或代次变化卸载旧视图。离线或超时关闭数据展示。
 

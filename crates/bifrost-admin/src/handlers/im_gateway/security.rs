@@ -1,7 +1,10 @@
 //! Manager authority lives only in this host process. Neither provider input,
 //! Runner preferences, nor queued tasks can mint a Console grant.
 use super::*;
-use crate::im_gateway::{ImManagerStore, ManagerTask, ManagerTaskStatus};
+use crate::im_gateway::{
+    manager_security_store::{PersistedSecurityGrant, SecurityAuditRecord},
+    ImManagerStore, ManagerTask, ManagerTaskStatus,
+};
 use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -94,10 +97,110 @@ impl Policy {
         }
     }
 
-    fn record(&mut self, at: u64, action: &str, resource: &str, outcome: &str) {
+    fn load_from_store(
+        store: &ImManagerStore,
+        provider_id: &str,
+        epoch: Epoch,
+        principal: Option<String>,
+        subject: Option<String>,
+        now: u64,
+    ) -> Self {
+        let mut policy = Self::new(epoch.clone(), subject.clone());
+        policy.principal = principal.clone();
+        if let Ok(entries) = store.list_security_audit(provider_id, 50) {
+            for entry in entries {
+                policy.history.push_back(json!({
+                    "at": entry.at,
+                    "subject": entry.subject,
+                    "action": entry.action,
+                    "resource": entry.resource,
+                    "outcome": entry.outcome,
+                }));
+            }
+        }
+        if let Ok(Some(saved)) = store.load_security_grant(provider_id) {
+            let same_epoch = (saved.epoch_a, saved.epoch_b) == epoch;
+            if same_epoch && saved.principal == principal {
+                policy.version = saved.version;
+                policy.since = saved.since;
+                match saved.mode.as_str() {
+                    "management"
+                        if saved
+                            .until
+                            .is_some_and(|end| now < end && now >= saved.since) =>
+                    {
+                        policy.grant = Grant::Management;
+                        policy.until = saved.until;
+                    }
+                    "development" => {
+                        // In-memory isolated TempDir workspaces do not survive process restarts;
+                        // downgrade cleanly to application mode and record the restart expiry.
+                        policy.record(
+                            Some((store, provider_id)),
+                            now,
+                            "expire",
+                            saved.project.as_deref().unwrap_or("授权"),
+                            "restart_expired",
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        policy
+    }
+
+    fn persist_grant(&self, store: &ImManagerStore, provider_id: &str) {
+        let (mode, project) = match &self.grant {
+            Grant::Application => ("application", None),
+            Grant::Management => ("management", None),
+            Grant::Development { project, .. } => ("development", Some(project.clone())),
+        };
+        let _ = store.save_security_grant(&PersistedSecurityGrant {
+            provider_id: provider_id.to_string(),
+            epoch_a: self.epoch.0.clone(),
+            epoch_b: self.epoch.1.clone(),
+            principal: self.principal.clone(),
+            subject: self.subject.clone(),
+            version: self.version.clone(),
+            mode: mode.to_string(),
+            project,
+            since: self.since,
+            until: self.until,
+        });
+    }
+
+    fn record(
+        &mut self,
+        persist: Option<(&ImManagerStore, &str)>,
+        at: u64,
+        action: &str,
+        resource: &str,
+        outcome: &str,
+    ) {
         self.version = fresh();
-        self.history.push_front(json!({"at":at,"subject":self.subject.as_deref().unwrap_or("本机管理员"),"action":action,"resource":resource,"outcome":outcome}));
+        let actor = self.subject.as_deref().unwrap_or("本机管理员").to_string();
+        self.history.push_front(json!({
+            "at": at,
+            "subject": actor,
+            "action": action,
+            "resource": resource,
+            "outcome": outcome
+        }));
         self.history.truncate(50);
+        if let Some((store, provider_id)) = persist {
+            let _ = store.append_security_audit(
+                provider_id,
+                &SecurityAuditRecord {
+                    at,
+                    subject: actor,
+                    action: action.to_string(),
+                    resource: resource.to_string(),
+                    outcome: outcome.to_string(),
+                },
+            );
+            self.persist_grant(store, provider_id);
+        }
     }
 
     fn clear(&mut self) {
@@ -107,10 +210,10 @@ impl Policy {
         self.until = None;
     }
 
-    fn expire(&mut self, now: u64) {
+    fn expire(&mut self, persist: Option<(&ImManagerStore, &str)>, now: u64) {
         if self.until.is_some_and(|end| now >= end || now < self.since) {
             self.clear();
-            self.record(now, "expire", "授权", "expired");
+            self.record(persist, now, "expire", "授权", "expired");
         } else {
             let expired: Vec<_> = self
                 .pending
@@ -120,7 +223,7 @@ impl Policy {
                 .collect();
             self.pending.retain(|s| now < s.until);
             for id in expired {
-                self.record(now, "stop_task", &id, "expired")
+                self.record(persist, now, "stop_task", &id, "expired")
             }
         }
     }
@@ -170,6 +273,7 @@ impl Policy {
         if self.version != c.version {
             return Err(STALE);
         }
+        let persist = Some((service.manager_store.as_ref(), c.provider_id.as_str()));
         match (
             c.op.as_str(),
             c.mode.as_deref(),
@@ -181,6 +285,7 @@ impl Policy {
             | ("configure", Some("application"), None, None, None) => {
                 self.clear();
                 self.record(
+                    persist,
                     now,
                     &c.op,
                     "授权",
@@ -207,11 +312,11 @@ impl Policy {
                 self.grant = grant;
                 self.since = now;
                 self.until = Some(now + 1000 * ttl);
-                self.record(now, "configure", project.unwrap_or("授权"), mode);
+                self.record(persist, now, "configure", project.unwrap_or("授权"), mode);
             }
             ("bind", None, None, None, Some(id)) if matches!(self.grant, Grant::Management) => {
                 self.pairing.bind(id, now)?;
-                self.record(now, "bind", "Owner", "success");
+                self.record(persist, now, "bind", "Owner", "success");
             }
             ("approve" | "reject", None, None, None, Some(id))
                 if matches!(self.grant, Grant::Management) =>
@@ -220,24 +325,24 @@ impl Policy {
                 let stop = self.pending.remove(pos);
                 let resource = &stop.task.task_id;
                 if c.op == "reject" {
-                    self.record(now, "stop_task", resource, "rejected");
+                    self.record(persist, now, "stop_task", resource, "rejected");
                 } else {
                     // Consume before acting. Never resolve a replacement run by name.
                     authorize(Caller::ApprovedStop, Operation::TaskStop).map_err(|_| DENY)?;
-                    self.record(now, "stop_task", resource, "approved");
+                    self.record(persist, now, "stop_task", resource, "approved");
                     if !service.active_manager_workers.abort_exact(
                         &service.manager_store,
                         &stop.task,
                         stop.handle,
                         now,
                     ) {
-                        self.record(now, "stop_task", resource, "failed");
+                        self.record(persist, now, "stop_task", resource, "failed");
                         return Err(STALE);
                     }
                     service
                         .agent_session_manager
                         .release_active(&stop.task.worker_session_key);
-                    self.record(now, "stop_task", resource, "success");
+                    self.record(persist, now, "stop_task", resource, "success");
                 }
             }
             _ => return Err(BAD),
@@ -267,6 +372,7 @@ impl Console {
         &self,
         dir: &std::path::Path,
         providers: &ImProviderStore,
+        store: &ImManagerStore,
         id: &str,
         f: impl FnOnce(&ImProviderConfig, &mut Policy, u64) -> Result<T>,
     ) -> Result<T> {
@@ -284,16 +390,26 @@ impl Console {
             .filter(|_| p.owner_auth_enabled)
             .map(str::to_owned);
         let owner = principal.as_ref().and_then(|_| subject(&p));
-        let mut all = self.policies.lock();
-        let policy = all
-            .entry(id.into())
-            .or_insert_with(|| Policy::new(epoch.clone(), owner.clone()));
-        if policy.epoch != epoch || policy.principal != principal {
-            *policy = Policy::new(epoch, owner);
-            policy.principal = principal;
-        }
         let now = now_ms();
-        policy.expire(now);
+        let mut all = self.policies.lock();
+        let policy = all.entry(id.into()).or_insert_with(|| {
+            Policy::load_from_store(
+                store,
+                id,
+                epoch.clone(),
+                principal.clone(),
+                owner.clone(),
+                now,
+            )
+        });
+        if policy.epoch != epoch || policy.principal != principal {
+            let mut next = Policy::new(epoch, owner);
+            next.principal = principal;
+            next.history = std::mem::take(&mut policy.history);
+            next.persist_grant(store, id);
+            *policy = next;
+        }
+        policy.expire(Some((store, id)), now);
         f(&p, policy, now)
     }
 
@@ -307,6 +423,7 @@ impl Console {
             self.with(
                 &service.data_dir,
                 &service.provider_store,
+                &service.manager_store,
                 id,
                 |_, policy, _| {
                     if policy.version != c.version {
@@ -336,6 +453,7 @@ impl Console {
         self.with(
             &service.data_dir,
             &service.provider_store,
+            &service.manager_store,
             id,
             |p, policy, now| {
                 if let Some(c) = change {
@@ -343,12 +461,13 @@ impl Console {
                     if let Some(ttl) = c.ttl_seconds {
                         // Cleanup even if the owner never opens the drawer again.
                         let weak = Arc::downgrade(&service.security);
+                        let store = Arc::clone(&service.manager_store);
                         let key = id.to_string();
                         tokio::spawn(async move {
                             tokio::time::sleep(std::time::Duration::from_secs(ttl)).await;
                             if let Some(console) = weak.upgrade() {
                                 if let Some(p) = console.policies.lock().get_mut(&key) {
-                                    p.expire(now_ms());
+                                    p.expire(Some((store.as_ref(), &key)), now_ms());
                                 }
                             }
                         });
@@ -415,10 +534,16 @@ pub(super) async fn handle(
     }
 }
 
-/// A connected Manager is not an unattended OS automation principal.
-/// Detached, operator-created automation profiles have no IM inbox grants.
+/// Strict restricted application mode applies only when a connected Manager
+/// explicitly opts into `ImProviderSecurityMode::StrictApplication`.
+/// In the default `OwnerManager` mode, verified Owners keep normal Agent Manager
+/// workflows (free-form chat, Worker dispatch, schedules, Mailbox), while
+/// non-owner / untrusted P2P inbound remains guarded by `non_owner_dm_policy`
+/// and declared plugin channels.
 pub(super) fn restricted(provider: &ImProviderConfig) -> bool {
-    provider.is_manager_mode() && provider.event_connection_enabled
+    provider.is_manager_mode()
+        && provider.event_connection_enabled
+        && provider.is_strict_application_mode()
 }
 
 #[cfg(test)]

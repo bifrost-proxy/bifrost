@@ -2501,7 +2501,7 @@ pub(super) async fn run_event_loop_with_options(
         };
         if !is_group_event
             && !is_doc_comment_event
-            && security::restricted(&provider)
+            && provider.is_manager_mode()
             && inbound_dispatch.priority_worker_task_id.is_none()
             && matched_worker_anchor.is_none()
             && matches

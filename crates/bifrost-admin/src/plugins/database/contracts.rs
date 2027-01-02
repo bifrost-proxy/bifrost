@@ -90,7 +90,7 @@ pub(in crate::plugins) trait Accounts {
     fn devices(&self, instance: &str) -> Result<Vec<DevicesRow>>;
     fn invitations(&self, instance: &str) -> Result<Vec<(String, String, i64)>>;
     fn revoke_session(&self, credential: &str) -> Result<usize>;
-    fn session_counts(&self, plugin: &str, instance: &str) -> Result<(usize, usize, usize)>;
+    fn session_counts(&self, plugin: &str, instance: &str) -> Result<(usize, usize, usize, usize)>;
     fn issue_credential(&self, digest: &str, actor: &str, expiry: i64) -> Result<usize>;
     fn register_session(&self, entry: RegisterSession<'_>) -> Result<usize>;
     fn resume_session(&self, credential: &str, plugin: &str) -> Result<Option<Value>>;
@@ -222,6 +222,7 @@ pub(in crate::plugins) trait Core {
         member: &str,
         instance: &str,
     ) -> Result<Option<MemberGrantRow>>;
+    fn member_role(&self, provider: &str, member: &str, instance: &str) -> Result<Option<String>>;
 }
 pub(in crate::plugins) trait Approvals {
     fn begin_simulation(&self) -> Result<()>;

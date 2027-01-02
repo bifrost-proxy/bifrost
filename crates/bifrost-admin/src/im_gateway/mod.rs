@@ -12,6 +12,7 @@ pub(crate) mod mail_authority;
 pub(crate) mod mail_delivery;
 pub mod manager_mailbox;
 pub mod manager_schedule_types;
+pub(crate) mod manager_security_store;
 pub mod manager_store;
 pub mod manager_workspace;
 pub mod markdown_converter;

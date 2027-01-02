@@ -398,7 +398,13 @@ impl AdminRouter {
         }
 
         if matches!(path, "/api/plugins" | "/api/plugins/app") {
-            return Box::pin(crate::plugins::handle(req, push_manager)).await;
+            return Box::pin(crate::plugins::handle(
+                req,
+                push_manager,
+                state.csrf_token(),
+                peer_addr,
+            ))
+            .await;
         }
         if path == "/api/docs" {
             return swagger::serve_swagger_ui();

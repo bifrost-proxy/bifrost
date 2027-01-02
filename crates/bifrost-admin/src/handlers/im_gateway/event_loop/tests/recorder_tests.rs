@@ -1929,6 +1929,10 @@ async fn plugin_reply_private_approval_across_loopback_providers() {
     let (click, toast) = decode(&raw).unwrap().unwrap();
     let mut live = fs.clone();
     live.owner_open_id = click.source.user_id.clone();
+    live.agent_config = Some(crate::im_gateway::types::ImProviderAgentConfig {
+        security_mode: Some(crate::im_gateway::types::ImProviderSecurityMode::StrictApplication),
+        ..Default::default()
+    });
     assert!(click.source.message_id.is_none());
     assert!(security::inbox::allowed(&live, &click));
     let mut forged = click.clone();

@@ -466,3 +466,200 @@ fn policy_member_debit_binds_owner_without_an_owner_write_grant_and_worker_only_
         20
     );
 }
+
+#[test]
+fn policy_role_scope_isolates_team_rows_and_prevents_cross_team_escalation() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = initialize(dir.path()).unwrap();
+    let lab = Lab { dir, key };
+    let manifest = json!({
+        "id": "team_ledger",
+        "title": "Team Ledger",
+        "version": "1.0.0",
+        "host": ">=0.0.243, <1",
+        "permissions": ["browse", "team_edit", "manage"],
+        "mounts": [
+            ["browse"],
+            ["browse", "team_edit"],
+            ["browse", "team_edit", "manage"]
+        ],
+        "data": {"version": 1, "fields": {}, "initial": {}},
+        "collections": {
+            "tasks": {
+                "fields": {
+                    "owner": "string",
+                    "team": "string",
+                    "title": "string",
+                    "points": "integer",
+                    "audit_note": "string"
+                },
+                "indexes": ["owner", "team"],
+                "policy": {
+                    "owner": "owner",
+                    "scope_field": "team",
+                    "rules": [
+                        {
+                            "permission": "browse",
+                            "scope": "role",
+                            "read": ["owner", "team", "title", "points"]
+                        },
+                        {
+                            "permission": "team_edit",
+                            "scope": "role",
+                            "write": ["owner", "team", "title", "points"]
+                        },
+                        {
+                            "permission": "manage",
+                            "scope": "all",
+                            "read": ["owner", "team", "title", "points", "audit_note"],
+                            "write": ["owner", "team", "title", "points", "audit_note"],
+                            "remove": true
+                        }
+                    ]
+                }
+            }
+        },
+        "actions": [
+            {
+                "id": "seed",
+                "description": "Insert a team task",
+                "mode": "write",
+                "permission": "manage",
+                "input": {"id": "string", "owner": "string", "team": "string", "title": "string", "points": "integer"},
+                "example": {"id": "t1", "owner": "", "team": "alpha", "title": "Init", "points": 1},
+                "output": {"ok": "boolean"}
+            },
+            {
+                "id": "list_tasks",
+                "description": "List visible tasks",
+                "mode": "read",
+                "permission": "browse",
+                "input": {},
+                "example": {},
+                "output": {"rows": "array", "total": "integer", "sum": "integer"}
+            },
+            {
+                "id": "edit_task",
+                "description": "Edit a task",
+                "mode": "write",
+                "permission": "team_edit",
+                "input": {"id": "string", "title": "string", "team": "string"},
+                "example": {"id": "t1", "title": "Updated", "team": ""},
+                "output": {"ok": "boolean"}
+            },
+            {
+                "id": "add_team_task",
+                "description": "Create a task for a teammate",
+                "mode": "write",
+                "permission": "team_edit",
+                "input": {"id": "string", "owner": "string", "team": "string", "title": "string"},
+                "example": {"id": "t4", "owner": "", "team": "alpha", "title": "Peer"},
+                "output": {"ok": "boolean"}
+            }
+        ],
+        "views": []
+    });
+    let script = r#"({
+        seed({id, owner, team, title, points}, host) {
+            host.db.insert("tasks", id, {owner, team, title, points, audit_note: "secret"});
+            return {ok: true};
+        },
+        list_tasks(_, host) {
+            const page = host.db.query("tasks", {limit: 20});
+            const total = host.db.aggregate("tasks");
+            const sum = host.db.aggregate("tasks", {op: "sum", field: "points"}) ?? 0;
+            return {rows: page.rows, total, sum};
+        },
+        edit_task({id, title, team}, host) {
+            const patch = team ? {title, team} : {title};
+            host.db.update("tasks", id, patch);
+            return {ok: true};
+        },
+        add_team_task({id, owner, team, title}, host) {
+            host.db.insert("tasks", id, {owner, team, title, points: 5, audit_note: ""});
+            return {ok: true};
+        }
+    })"#;
+
+    // Invalid role policy declarations fail manifest validation.
+    for invalid_policy in [
+        // Missing scope_field when using scope: "role"
+        json!({"owner": "owner", "rules": [{"permission": "browse", "scope": "role", "read": ["title"]}]}),
+        // scope_field equals owner
+        json!({"owner": "owner", "scope_field": "owner", "rules": [{"permission": "browse", "scope": "role", "read": ["title"]}]}),
+        // scope_field not indexed
+        json!({"owner": "owner", "scope_field": "title", "rules": [{"permission": "browse", "scope": "role", "read": ["title"]}]}),
+    ] {
+        let mut bad_manifest = manifest.clone();
+        bad_manifest["collections"]["tasks"]["policy"] = invalid_policy;
+        assert!(
+            verify_package(json!({"manifest": bad_manifest, "script": script}), None, 0).is_err()
+        );
+    }
+
+    lab.ok(json!({"op":"install","package":{"manifest":manifest,"script":script}}));
+    lab.ok(json!({"op":"create","plugin":"team_ledger","space":"org","instance":"main"}));
+    for (role, perms) in [
+        ("alpha", json!(["browse", "team_edit"])),
+        ("beta", json!(["browse", "team_edit"])),
+    ] {
+        lab.ok(json!({"op":"space","command":"role","space":"org","role":role,"plugin":"team_ledger","permissions":perms}));
+    }
+    let bind_member = |subject: &str, role: &str, provider: &str| {
+        lab.ok(
+            json!({"op":"space","command":"assign","space":"org","subject":subject,"role":role}),
+        );
+        let p = lab.ok(json!({"op":"space","command":"bind","space":"org","subject":subject,"provider":provider,"member":"u"}));
+        lab.ok(json!({"op":"space","command":"confirm","challenge":p["challenge"]}))["token"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let alice = bind_member("alice", "alpha", "p1");
+    let alex = bind_member("alex", "alpha", "p2");
+    let bob = bind_member("bob", "beta", "p3");
+    let d = lab.dir.path();
+    let id_of = |tok: &str| {
+        call(d, tok, json!({"op":"describe","instance":"main"})).unwrap()["member"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let alice_id = id_of(&alice);
+    let alex_id = id_of(&alex);
+    let bob_id = id_of(&bob);
+
+    // Owner seeds rows across team alpha and team beta.
+    lab.ok(json!({"op":"run","instance":"main","action":"seed","key":"s1","input":{"id":"t1","owner":alice_id,"team":"alpha","title":"A1","points":10}}));
+    lab.ok(json!({"op":"run","instance":"main","action":"seed","key":"s2","input":{"id":"t2","owner":alex_id,"team":"alpha","title":"A2","points":15}}));
+    lab.ok(json!({"op":"run","instance":"main","action":"seed","key":"s3","input":{"id":"t3","owner":bob_id,"team":"beta","title":"B1","points":40}}));
+
+    // Alice (role=alpha) sees both alpha rows (own + teammate), excludes beta rows & hidden audit_note.
+    let alpha_view = call(
+        d,
+        &alice,
+        json!({"op":"run","instance":"main","action":"list_tasks","input":{}}),
+    )
+    .unwrap();
+    assert_eq!(alpha_view["output"]["total"], 2);
+    assert_eq!(alpha_view["output"]["sum"], 25);
+    assert!(!alpha_view.to_string().contains("secret"));
+
+    // Bob (role=beta) sees only beta rows.
+    let beta_view = call(
+        d,
+        &bob,
+        json!({"op":"run","instance":"main","action":"list_tasks","input":{}}),
+    )
+    .unwrap();
+    assert_eq!(beta_view["output"]["total"], 1);
+    assert_eq!(beta_view["output"]["sum"], 40);
+
+    // Alice can update teammate Alex's alpha task, cannot update Bob's beta task, and cannot move team.
+    call(d, &alice, json!({"op":"run","instance":"main","action":"edit_task","key":"e1","input":{"id":"t2","title":"A2-edited","team":""}})).unwrap();
+    assert!(call(d, &alice, json!({"op":"run","instance":"main","action":"edit_task","key":"e2","input":{"id":"t3","title":"Hijack","team":""}})).is_err());
+    assert!(call(d, &alice, json!({"op":"run","instance":"main","action":"edit_task","key":"e3","input":{"id":"t1","title":"Move","team":"beta"}})).is_err());
+    // Role-scoped insert: Alice cannot insert into another team (beta), nor write hidden audit_note.
+    assert!(call(d, &alice, json!({"op":"run","instance":"main","action":"add_team_task","key":"i1","input":{"id":"t4","owner":alex_id,"team":"beta","title":"Cross"}})).is_err());
+    assert!(call(d, &alice, json!({"op":"run","instance":"main","action":"add_team_task","key":"i2","input":{"id":"t5","owner":alex_id,"team":"alpha","title":"Hidden"}})).is_err());
+}

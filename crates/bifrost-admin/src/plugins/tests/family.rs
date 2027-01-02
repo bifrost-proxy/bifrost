@@ -293,6 +293,8 @@ fn plugin_reply_binding_and_stale_results_fail_closed() {
     }
 }
 
+const TEST_CSRF: &str = "test-csrf-token-value";
+
 #[derive(Clone, Default)]
 struct AppClient {
     cookie: String,
@@ -300,21 +302,40 @@ struct AppClient {
 }
 impl AppClient {
     fn app(&mut self, lab: &Lab, key: Option<&str>, request: Value) -> Result<Value> {
+        self.app_for(
+            lab,
+            "family",
+            "https://example.test",
+            TEST_CSRF,
+            key,
+            request,
+        )
+    }
+    fn app_for(
+        &mut self,
+        lab: &Lab,
+        plugin: &str,
+        origin: &str,
+        csrf: &str,
+        key: Option<&str>,
+        request: Value,
+    ) -> Result<Value> {
+        let host = origin.split_once("://").map_or("", |(_, h)| h);
         let req = Request::builder()
             .uri("/_bifrost/api/plugins/app")
-            .header("origin", "https://example.test")
-            .header("host", "example.test")
+            .header("origin", origin)
+            .header("host", host)
             .header("cookie", &self.cookie)
             .header("x-bifrost-app-session", &self.sid)
-            .header("x-bifrost-csrf", "test")
+            .header("x-bifrost-csrf", csrf)
             .header("content-type", "application/json")
             .body(())
             .unwrap();
         let (value, _, cookie) = access::app::run(
             &mut open(lab.dir.path())?,
-            access::app::Browser::read(&req)?,
+            access::app::Browser::read(&req, TEST_CSRF, Some("127.0.0.1"))?,
             key,
-            &serde_json::to_vec(&json!({"plugin":"family","request":request}))?,
+            &serde_json::to_vec(&json!({"plugin":plugin,"request":request}))?,
         )?;
         if let Some(header) = cookie {
             let set = header.to_str().unwrap();
@@ -335,6 +356,19 @@ fn browser_app_login_replaces_and_revokes_only_the_bound_browser() {
     let mut b = a.clone();
     let login = json!({"command":"login","instance":"home"});
     assert!(a.app(&lab, Some(&lab.key), login.clone()).is_err());
+    // Real CSRF token validation rejects empty or forged tokens like "1".
+    for bad_csrf in ["", "1", "wrong-token"] {
+        assert!(a
+            .app_for(
+                &lab,
+                "family",
+                "https://example.test",
+                bad_csrf,
+                key,
+                login.clone(),
+            )
+            .is_err());
+    }
     a.app(&lab, key, login.clone()).unwrap();
     let mut old = a.clone();
     a.app(&lab, key, login.clone()).unwrap();
@@ -358,9 +392,23 @@ fn browser_app_login_replaces_and_revokes_only_the_bound_browser() {
     )
     .unwrap();
     assert!(b.app(&lab, None, resume.clone()).is_err());
-    let mut different = a.clone();
-    different.cookie.push_str("; bifrost_admin_session=changed");
-    assert!(different.app(&lab, None, resume.clone()).is_err());
+    // Business member sessions are decoupled from host Admin session cookies
+    // (rotating/clearing Admin cookie does not break member sessions; a different origin still fails).
+    let mut rotated_admin = a.clone();
+    rotated_admin
+        .cookie
+        .push_str("; bifrost_admin_session=changed");
+    assert!(rotated_admin.app(&lab, None, resume.clone()).is_ok());
+    assert!(a
+        .app_for(
+            &lab,
+            "family",
+            "https://other.example.test",
+            TEST_CSRF,
+            None,
+            resume.clone(),
+        )
+        .is_err());
     lab.ok(json!({"op":"space","command":"unbind","binding":claim["binding"]}));
     assert!(a.app(&lab, None, resume).is_err());
 }
@@ -525,7 +573,7 @@ fn plugin_reply_turn_selection_and_authority() {
         "确认执行 111111111111 再来一次",
         "引用 家庭积分 申请兑换2分 阅读",
     ] {
-        assert!(parse(s).is_none())
+        assert!(parse(dir, s).is_none())
     }
     for s in [
         "家庭积分",
@@ -535,20 +583,21 @@ fn plugin_reply_turn_selection_and_authority() {
         "家庭积分 申请兑换2分 阅读\n同意",
         "家庭积分 申请兑换2分 /run",
     ] {
-        assert!(matches!(parse(s), Some(Intent::Help)))
+        assert!(matches!(parse(dir, s), Some(Intent::Help(_))))
     }
     for s in ["家庭积分 报表", "家庭积分 home 余额", "家庭积分 明细"] {
         assert!(matches!(
-            turn(user).run(parse(s).unwrap()),
+            turn(user).run(parse(dir, s).unwrap()),
             Outcome::Report(..)
         ));
         assert!(matches!(
-            turn("unknown").run(parse(s).unwrap()),
+            turn("unknown").run(parse(dir, s).unwrap()),
             Outcome::Message(_)
         ))
     }
     let request = || {
-        let Outcome::Offer(o) = turn(user).run(parse("家庭积分 home 申请兑换2分 阅读").unwrap())
+        let Outcome::Offer(o) =
+            turn(user).run(parse(dir, "家庭积分 home 申请兑换2分 阅读").unwrap())
         else {
             panic!("expected proposal")
         };
@@ -557,17 +606,17 @@ fn plugin_reply_turn_selection_and_authority() {
         (o, decision)
     };
     let (offer, old) = request();
-    let reply = |s: &str| turn(user).run(parse(s).unwrap());
+    let reply = |s: &str| turn(user).run(parse(dir, s).unwrap());
     reply(&old); // not acknowledged by provider
     assert!(offer.delivered("ok"));
     let (offer, new) = request();
     assert!(offer.delivered("ok2"));
     reply(&old);
     reply(&new.replace("确认申请", "确认执行"));
-    turn("ou_sender").run(parse(&new).unwrap());
+    turn("ou_sender").run(parse(dir, &new).unwrap());
     let mut crossed = turn(user);
     crossed.chat = "another".into();
-    crossed.run(parse(&new).unwrap());
+    crossed.run(parse(dir, &new).unwrap());
     assert_eq!(web("list"), json!([]));
     let db = open(dir).unwrap();
     db.fixture()
@@ -593,10 +642,12 @@ fn plugin_reply_turn_selection_and_authority() {
     assert_eq!(web("balance"), 30);
     let (offer, new) = request();
     assert!(offer.delivered("ok5"));
+    let pre_parsed = parse(dir, &new).unwrap();
     db.fixture()
         .execute("UPDATE definitions SET enabled=0 WHERE plugin='family'", [])
         .unwrap();
-    reply(&new);
+    assert!(parse(dir, &new).is_none());
+    turn(user).run(pre_parsed);
     db.fixture()
         .execute("UPDATE definitions SET enabled=1 WHERE plugin='family'", [])
         .unwrap();
@@ -651,4 +702,325 @@ fn browser_sessions_share_a_principal_budget_and_release_slots_on_logout() {
         .unwrap();
     active.app(&lab, None, json!({"command":"logout"})).unwrap();
     ninth.app(&lab, Some(&other), login).unwrap();
+}
+
+#[test]
+fn claim_rate_limiter_blocks_brute_force_per_client_and_recovers_after_window() {
+    let lab = family();
+    lab.ok(json!({"op":"space","command":"role","space":"demo","role":"child","plugin":"family","permissions":["browse","redeem"]}));
+    lab.ok(
+        json!({"op":"space","command":"assign","space":"demo","role":"child","subject":"casey"}),
+    );
+    let b = lab.ok(json!({"op":"space","command":"bind","space":"demo","subject":"alex","provider":"site","member":"parent"}));
+    let key = lab.ok(json!({"op":"space","command":"confirm","challenge":b["challenge"]}));
+    let mut parent = AppClient::default();
+    parent
+        .app(
+            &lab,
+            key["token"].as_str(),
+            json!({"command":"login","instance":"home"}),
+        )
+        .unwrap();
+    let valid_code = parent
+        .app(
+            &lab,
+            None,
+            json!({"command":"invite","instance":"home","subject":"casey"}),
+        )
+        .unwrap()["code"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let limiter = access::app::ClaimRateLimiter::default();
+    let make_browser = |client_ip: &str| {
+        let req = Request::builder()
+            .uri("/_bifrost/api/plugins/app")
+            .header("origin", "https://example.test")
+            .header("host", "example.test")
+            .header("x-bifrost-csrf", TEST_CSRF)
+            .header("content-type", "application/json")
+            .body(())
+            .unwrap();
+        access::app::Browser::read(&req, TEST_CSRF, Some(client_ip)).unwrap()
+    };
+    let bad_body = serde_json::to_vec(&json!({
+        "plugin": "family",
+        "request": {"command": "claim", "code": "0".repeat(24)}
+    }))
+    .unwrap();
+    let good_body = serde_json::to_vec(&json!({
+        "plugin": "family",
+        "request": {"command": "claim", "code": valid_code}
+    }))
+    .unwrap();
+
+    // 5 failed attempts from 10.0.0.1 trigger rate limiting on the 6th attempt even with a valid code.
+    for t in 1000..1005 {
+        let err = access::app::run_with_limiter(
+            &mut open(lab.dir.path()).unwrap(),
+            make_browser("10.0.0.1"),
+            None,
+            &bad_body,
+            &limiter,
+            t,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Denied));
+    }
+    let blocked = access::app::run_with_limiter(
+        &mut open(lab.dir.path()).unwrap(),
+        make_browser("10.0.0.1"),
+        None,
+        &good_body,
+        &limiter,
+        1005,
+    )
+    .unwrap_err();
+    assert!(matches!(blocked, Error::RateLimited));
+
+    // A different client IP is NOT affected by 10.0.0.1's brute-force attempts.
+    let other_bad = access::app::run_with_limiter(
+        &mut open(lab.dir.path()).unwrap(),
+        make_browser("10.0.0.2"),
+        None,
+        &bad_body,
+        &limiter,
+        1005,
+    )
+    .unwrap_err();
+    assert!(matches!(other_bad, Error::Denied));
+
+    // Once the 300s sliding window expires, 10.0.0.1 recovers and can claim a valid code.
+    let ok = access::app::run_with_limiter(
+        &mut open(lab.dir.path()).unwrap(),
+        make_browser("10.0.0.1"),
+        None,
+        &good_body,
+        &limiter,
+        1400,
+    );
+    assert!(ok.is_ok());
+}
+
+#[test]
+fn generic_manifest_app_and_channel_policies_work_without_kernel_hardcoding() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = initialize(dir.path()).unwrap();
+    let lab = Lab { dir, key };
+    let manifest = json!({
+        "id": "expense",
+        "title": "Team Expense",
+        "version": "1.0.0",
+        "host": ">=0.0.243, <1",
+        "permissions": ["read_sheet", "submit_claim", "approve_claim"],
+        "mounts": [
+            ["read_sheet"],
+            ["read_sheet", "submit_claim"],
+            ["read_sheet", "submit_claim", "approve_claim"]
+        ],
+        "app": {
+            "host_permissions": ["approve_claim"],
+            "invitee_mounts": [["read_sheet"], ["read_sheet", "submit_claim"]]
+        },
+        "channel": {
+            "prefix": "费用报销",
+            "help": "请发送「费用报销 汇总」",
+            "views": [{"keywords": ["汇总"], "view": "summary_view"}],
+            "approval": {
+                "action": "spend",
+                "pending_keywords": ["待办"],
+                "draft_prefix": "报销",
+                "unit_separator": "元 ",
+                "amount_field": "amount",
+                "amount_min": 1,
+                "amount_max": 500,
+                "note_field": "memo",
+                "unit_label": "元",
+                "verbs": {
+                    "request": "提交报销",
+                    "approve": "批准报销",
+                    "reject": "驳回报销",
+                    "execute": "打款确认"
+                }
+            }
+        },
+        "data": {"version": 1, "fields": {}, "initial": {}},
+        "approvals": [{"action": "spend", "permission": "approve_claim", "ttl": 600}],
+        "actions": [
+            {
+                "id": "overview",
+                "description": "Read report tree",
+                "mode": "read",
+                "permission": "read_sheet",
+                "input": {},
+                "example": {},
+                "output": {"tree": "object"}
+            },
+            {
+                "id": "spend",
+                "description": "Submit expense",
+                "mode": "write",
+                "permission": "submit_claim",
+                "input": {"amount": "integer", "memo": "string"},
+                "example": {"amount": 20, "memo": "Taxi"},
+                "output": {"ok": "boolean"}
+            }
+        ],
+        "views": [
+            {
+                "id": "summary_view",
+                "title": "Expense Summary",
+                "kind": "tree",
+                "query": "overview",
+                "actions": ["spend"],
+                "components": [{"type": "form", "action": "spend", "label": "Submit"}]
+            }
+        ]
+    });
+    let script = r#"({
+        overview() { return { tree: { title: "Expense", children: [{ type: "Text", style: "body", text: "OK" }] } }; },
+        spend() { return { ok: true }; }
+    })"#;
+    lab.ok(json!({"op":"install","package":{"manifest":manifest,"script":script}}));
+    lab.ok(json!({"op":"create","plugin":"expense","space":"corp","instance":"hq"}));
+    lab.ok(json!({"op":"space","command":"role","space":"corp","role":"lead","plugin":"expense","permissions":["read_sheet","submit_claim","approve_claim"]}));
+    lab.ok(json!({"op":"space","command":"role","space":"corp","role":"staff","plugin":"expense","permissions":["read_sheet","submit_claim"]}));
+    lab.ok(json!({"op":"space","command":"assign","space":"corp","subject":"alice","role":"lead"}));
+    lab.ok(json!({"op":"space","command":"assign","space":"corp","subject":"bob","role":"staff"}));
+    let b = lab.ok(json!({"op":"space","command":"bind","space":"corp","subject":"alice","provider":"site","member":"lead1"}));
+    let lead_token = lab.ok(json!({"op":"space","command":"confirm","challenge":b["challenge"]}))
+        ["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Non-family plugin supports standalone app invite & claim purely via manifest.app!
+    let mut lead = AppClient::default();
+    lead.app_for(
+        &lab,
+        "expense",
+        "https://apps.example.test",
+        TEST_CSRF,
+        Some(&lead_token),
+        json!({"command":"login","instance":"hq"}),
+    )
+    .unwrap();
+    let code = lead
+        .app_for(
+            &lab,
+            "expense",
+            "https://apps.example.test",
+            TEST_CSRF,
+            None,
+            json!({"command":"invite","instance":"hq","subject":"bob"}),
+        )
+        .unwrap()["code"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut staff = AppClient::default();
+    staff
+        .app_for(
+            &lab,
+            "expense",
+            "https://apps.example.test",
+            TEST_CSRF,
+            None,
+            json!({"command":"claim","code":code}),
+        )
+        .unwrap();
+
+    // Non-family plugin supports channel routing & approval draft purely via manifest.channel!
+    let d = lab.dir.path();
+    let parsed = access::channel::parse(d, "费用报销 hq 报销35元 打车").unwrap();
+    assert!(matches!(
+        parsed,
+        access::channel::Intent::Draft {
+            ref plugin,
+            amount: 35,
+            ..
+        } if plugin == "expense"
+    ));
+    let turn = access::channel::Turn {
+        dir: d.into(),
+        provider: "site".into(),
+        member: "lead1".into(),
+        session: "s1".into(),
+        chat: "c1".into(),
+        event: fresh(),
+        card: None,
+    };
+    let access::channel::Outcome::Offer(offer) = turn.run(parsed) else {
+        panic!("expected generic channel draft offer");
+    };
+    assert_eq!(offer.options[0].0, "提交报销");
+    assert!(offer.text.contains("35 元 · 打车"));
+
+    // Verify full channel review/reject flow on a non-family plugin (no hardcoded verbs or copy).
+    let confirm_cmd = format!("提交报销 {}", offer.options[0].1);
+    assert!(offer.delivered("msg-req-1"));
+    let submit_turn = access::channel::Turn {
+        dir: d.into(),
+        provider: "site".into(),
+        member: "lead1".into(),
+        session: "s1".into(),
+        chat: "c1".into(),
+        event: fresh(),
+        card: None,
+    };
+    let access::channel::Outcome::Message(submitted) =
+        submit_turn.run(access::channel::parse(d, &confirm_cmd).unwrap())
+    else {
+        panic!("expected pending message");
+    };
+    assert!(submitted.contains("费用报销 · hq"));
+
+    // Bind another reviewer on a second provider to approve/reject via channel pending list.
+    lab.ok(json!({"op":"space","command":"assign","space":"corp","subject":"carol","role":"lead"}));
+    let b2 = lab.ok(json!({"op":"space","command":"bind","space":"corp","subject":"carol","provider":"site","member":"lead2"}));
+    lab.ok(json!({"op":"space","command":"confirm","challenge":b2["challenge"]}));
+    let review_turn = access::channel::Turn {
+        dir: d.into(),
+        provider: "site".into(),
+        member: "lead2".into(),
+        session: "s2".into(),
+        chat: "c2".into(),
+        event: fresh(),
+        card: None,
+    };
+    let access::channel::Outcome::Offer(review_offer) =
+        review_turn.run(access::channel::parse(d, "费用报销 hq 待办").unwrap())
+    else {
+        panic!("expected review offer");
+    };
+    assert_eq!(review_offer.options[0].0, "批准报销");
+    assert_eq!(review_offer.options[1].0, "驳回报销");
+    let reject_cmd = format!("驳回报销 {}", review_offer.options[1].1);
+    assert!(review_offer.delivered("msg-rev-1"));
+    let reject_turn = access::channel::Turn {
+        dir: d.into(),
+        provider: "site".into(),
+        member: "lead2".into(),
+        session: "s2".into(),
+        chat: "c2".into(),
+        event: fresh(),
+        card: None,
+    };
+    let access::channel::Outcome::Message(rejected) =
+        reject_turn.run(access::channel::parse(d, &reject_cmd).unwrap())
+    else {
+        panic!("expected rejected message");
+    };
+    assert!(rejected.contains("已拒绝"));
+
+    // Legacy shared `data` rejects sensitive field names at manifest validation time.
+    let mut bad_pkg = json!({"manifest": manifest, "script": script});
+    bad_pkg["manifest"]["id"] = json!("bad_secret");
+    bad_pkg["manifest"]["data"] = json!({
+        "version": 1,
+        "fields": {"api_key": "string"},
+        "initial": {"api_key": ""}
+    });
+    assert!(verify_package(bad_pkg, None, 0).is_err());
 }

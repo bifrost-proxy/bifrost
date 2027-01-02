@@ -404,14 +404,14 @@ impl Session {
                 .all(|field| bound.def.indexes.contains(field)),
             "condition needs a declared index",
         )?;
-        let owner = match &bound.access {
-            Some(access) => access.owner_filter(conditions.keys().chain(operand))?,
-            None => None,
+        let scope = match &bound.access {
+            Some(access) => access.row_filter(conditions.keys().chain(operand))?,
+            None => database::RowFilter::None,
         };
         Ok(Filter {
             instance: &self.instance,
             collection,
-            owner,
+            scope,
             conditions,
         })
     }

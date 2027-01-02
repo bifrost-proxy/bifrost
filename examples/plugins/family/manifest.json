@@ -9,6 +9,52 @@
     ["browse", "redeem"],
     ["browse", "manage", "review", "redeem"]
   ],
+  "app": {
+    "host_permissions": ["manage", "review"],
+    "invitee_mounts": [
+      ["browse"],
+      ["browse", "redeem"]
+    ]
+  },
+  "channel": {
+    "prefix": "家庭积分",
+    "help": "请单独发送「家庭积分 报表」「家庭积分 申请兑换2分 阅读」或「家庭积分 申请进度」。有多个家庭时请在家庭积分后注明实例名。",
+    "multi_instance_hint": "有多个家庭，请注明实例，例如「家庭积分 home 报表」。",
+    "views": [
+      {
+        "keywords": ["报表", "余额", "明细"],
+        "view": "report"
+      }
+    ],
+    "approval": {
+      "action": "debit",
+      "pending_keywords": ["待审批", "申请进度"],
+      "draft_prefix": "申请兑换",
+      "unit_separator": "分 ",
+      "amount_field": "units",
+      "amount_min": 1,
+      "amount_max": 100,
+      "note_field": "note",
+      "unit_label": "分",
+      "verbs": {
+        "request": "确认申请",
+        "approve": "同意",
+        "reject": "拒绝",
+        "execute": "确认执行"
+      },
+      "copy": {
+        "draft_hint": "提交后需其他家长批准，本次不扣分。",
+        "waiting_review": "等待其他家长审批。",
+        "no_pending": "暂无需要您处理的积分申请。",
+        "review_hint": "批准后仍需本人执行。",
+        "execute_hint": "已批准，确认执行将扣分。",
+        "status_pending": "已提交，等待其他家长审批。",
+        "status_approved": "已批准，尚未扣分。申请人可查询申请进度后确认执行。",
+        "status_rejected": "已拒绝，未扣分。",
+        "status_executed": "已执行。发送「家庭积分 报表」查看余额。"
+      }
+    }
+  },
   "data": {
     "version": 1,
     "fields": {

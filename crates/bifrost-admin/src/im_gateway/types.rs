@@ -187,11 +187,29 @@ impl ImProviderManagerSessionScope {
     }
 }
 
+/// Security operating mode for a connected IM Agent Manager provider.
+///
+/// Defaults to `OwnerManager` so verified Owners keep their normal Agent Manager
+/// workflow (free-form conversation, Worker dispatch, schedules, Mailbox), while
+/// non-owner / untrusted P2P inbound stays isolated via `non_owner_dm_policy`
+/// and declared plugin channels. Setting `StrictApplication` locks down the
+/// connected Manager inbox to authorized plugin commands and temporary Console grants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImProviderSecurityMode {
+    #[default]
+    OwnerManager,
+    StrictApplication,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImProviderAgentConfig {
     /// Working mode for this provider: `manager` (default) or `direct`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<ImProviderAgentMode>,
+    /// Security mode for connected Manager providers: `owner_manager` (default) or `strict_application`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_mode: Option<ImProviderSecurityMode>,
     /// Manager session scoping policy: `per_conversation` (default) or `unified`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manager_session_scope: Option<ImProviderManagerSessionScope>,
@@ -452,6 +470,19 @@ impl ImProviderConfig {
 
     pub fn is_manager_mode(&self) -> bool {
         self.effective_agent_mode() == ImProviderAgentMode::Manager
+    }
+
+    /// Effective security operating mode for this provider; defaults to `owner_manager`.
+    pub fn effective_security_mode(&self) -> ImProviderSecurityMode {
+        self.agent_config
+            .as_ref()
+            .and_then(|cfg| cfg.security_mode)
+            .unwrap_or_default()
+    }
+
+    /// Returns `true` when this provider explicitly runs in strict application lockdown mode.
+    pub fn is_strict_application_mode(&self) -> bool {
+        self.effective_security_mode() == ImProviderSecurityMode::StrictApplication
     }
 
     /// Effective Manager session scoping policy; defaults to `per_conversation`.

@@ -50,6 +50,7 @@ impl Pairing {
         since: u64,
         now: u64,
         pair: bool,
+        store: Option<(&ImManagerStore, &str)>,
     ) -> Result<()> {
         let msg = e.message.as_ref().ok_or(DENY)?;
         let chat = e.source.chat_id.as_deref().ok_or(DENY)?;
@@ -77,6 +78,23 @@ impl Pairing {
                 return Err(DENY);
             }
         }
+        let message_hash = blake3::hash(message.as_bytes());
+        // Persist anti-replay entries in im_manager.db with 120s TTL eviction so
+        // restarts never drop live replay protection and sessions never self-lock.
+        if let Some((store, provider_id)) = store {
+            let claimed = store
+                .claim_security_replay(
+                    provider_id,
+                    message_hash.to_hex().as_str(),
+                    now,
+                    REPLAY_WINDOW_MS,
+                    MAX_LIVE_IDS,
+                )
+                .map_err(|_| DENY)?;
+            if !claimed {
+                return Err(DENY);
+            }
+        }
         // The message ID is stable even if a provider retries with a new event ID.
         // Never evict a live ID. Keep IDs for a full acceptance window
         // after first receipt, even for a delivery close to its time limit.
@@ -87,9 +105,7 @@ impl Pairing {
                 return Err(DENY);
             }
         }
-        let std::collections::hash_map::Entry::Vacant(slot) =
-            self.seen.entry(blake3::hash(message.as_bytes()))
-        else {
+        let std::collections::hash_map::Entry::Vacant(slot) = self.seen.entry(message_hash) else {
             return Err(DENY);
         };
         slot.insert(now);

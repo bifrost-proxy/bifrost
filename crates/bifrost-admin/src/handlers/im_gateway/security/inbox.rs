@@ -4,6 +4,7 @@ use crate::im_gateway::types::NonOwnerDmPolicy;
 #[derive(Clone, PartialEq, Eq)]
 pub(in crate::handlers::im_gateway) struct Binding {
     manager: bool,
+    strict: bool,
     epoch: Option<Epoch>,
 }
 
@@ -14,6 +15,7 @@ impl Binding {
     ) -> Self {
         Self {
             manager: p.is_manager_mode(),
+            strict: restricted(p),
             epoch: ImProviderStore::mailbox_epochs(dir, &p.id),
         }
     }
@@ -36,7 +38,7 @@ pub(in crate::handlers::im_gateway) struct Inbox {
     events: Arc<ImEventStore>,
 }
 
-const HELP: &str = "仅支持已授权的业务，例如「家庭积分 报表」「阅读记录 报表」。开发与管理需本人在本机权限面板单独开启。";
+const HELP: &str = "仅支持已授权插件声明的业务指令。开发与管理需本人在本机权限面板单独开启。";
 
 impl Inbox {
     pub(in crate::handlers::im_gateway) fn new(s: &ImGatewayService, binding: Binding) -> Self {
@@ -67,6 +69,7 @@ impl Inbox {
         self.console.with(
             &self.dir,
             &self.providers,
+            &self.tasks,
             &event.provider_id,
             |p, policy, now| {
                 if self.binding.epoch.as_ref() != Some(&policy.epoch) || !allowed(p, event) {
@@ -163,7 +166,13 @@ impl Inbox {
                         return Err(DENY);
                     }
                     policy.pending.push(stop);
-                    policy.record(now, "stop_task", id, "pending");
+                    policy.record(
+                        Some((self.tasks.as_ref(), p.id.as_str())),
+                        now,
+                        "stop_task",
+                        id,
+                        "pending",
+                    );
                     Ok(None)
                 }
                 Grant::Development { project, workspace } => {
@@ -202,7 +211,13 @@ impl Inbox {
             } else {
                 "failed"
             };
-            policy.record(now, "develop", &project, state);
+            policy.record(
+                Some((self.tasks.as_ref(), event.provider_id.as_str())),
+                now,
+                "develop",
+                &project,
+                state,
+            );
             Ok(result.unwrap_or_else(|| {
                 "隔离操作失败，请检查项目、文件、语法或测试用例。未安装插件。".into()
             }))
@@ -228,11 +243,12 @@ impl Inbox {
                     return Err(DENY);
                 }
                 let pair = text == "绑定管理";
+                let persist = Some((self.tasks.as_ref(), p.id.as_str()));
                 policy
                     .pairing
-                    .claim(event, &self.session, policy.since, now, pair)?;
+                    .claim(event, &self.session, policy.since, now, pair, persist)?;
                 if pair {
-                    policy.record(now, "bind", "Owner", "pending");
+                    policy.record(persist, now, "bind", "Owner", "pending");
                     return Ok(Plan::Notice(
                         "请在两分钟内刷新本机「权限与审批」，核对当前通道和账号并确认本人私聊。",
                     ));
@@ -247,16 +263,24 @@ impl Inbox {
                         return Err(STALE);
                     }
                     self.sessions.release_active(&stop.task.worker_session_key);
-                    policy.record(now, Operation::TaskStop.id(), id, "success");
+                    policy.record(persist, now, Operation::TaskStop.id(), id, "success");
                     return Ok(Plan::Notice("已停止指定任务。"));
                 }
                 let (op, args) = owner::parse(text, self.port)?;
-                policy.record(now, op.id(), op.scope(), "authorized");
+                policy.record(persist, now, op.id(), op.scope(), "authorized");
                 // Spawn under the same lock as claim and revoke. Never wait here.
                 let run = owner::launch(op, args, &self.dir)?;
                 Ok(Plan::Run(run, policy.since))
             };
-            execute(policy).inspect_err(|_| policy.record(now, "manager", "private", "denied"))
+            execute(policy).inspect_err(|_| {
+                policy.record(
+                    Some((self.tasks.as_ref(), p.id.as_str())),
+                    now,
+                    "manager",
+                    "private",
+                    "denied",
+                )
+            })
         })?;
         let (mut run, since) = match plan {
             Plan::Notice(msg) => return Ok(msg.into()),
@@ -265,11 +289,17 @@ impl Inbox {
         let ok = matches!(tokio::time::timeout(std::time::Duration::from_secs(60),run.child.wait()).await,Ok(Ok(status)) if status.success());
         let outcome = if ok { "success" } else { "failed" };
         tracing::info!(operation=run.op.id(),risk=?run.op.risk(),outcome,"Owner command completed");
-        self.live(event, |_, policy, now| {
+        self.live(event, |p, policy, now| {
             if policy.since != since || !policy.pairing.verified() {
                 return Err(DENY);
             }
-            policy.record(now, run.op.id(), run.op.scope(), outcome);
+            policy.record(
+                Some((self.tasks.as_ref(), p.id.as_str())),
+                now,
+                run.op.id(),
+                run.op.scope(),
+                outcome,
+            );
             Ok(format!(
                 "{} · {:?} · {}",
                 run.op.id(),
@@ -373,6 +403,7 @@ pub(crate) async fn control(
         s,
         Binding {
             manager: true,
+            strict: true,
             epoch: Some(epoch),
         },
     );

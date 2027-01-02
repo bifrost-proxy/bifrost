@@ -241,7 +241,7 @@ fn prompt(
             &format!("/plugin_decide {key}"),
             offer.expires as u64 * 1000,
             false,
-            Some(label),
+            Some(label.as_str()),
             Some(secret),
         );
         elements.push(json!({"tag":"button","text":{"tag":"plain_text","content":label},"behaviors":[{"type":"callback","value":value}]}));
@@ -288,7 +288,7 @@ pub(super) async fn handle_private(
         card = Some(parent.clone());
         Intent::Decide(String::new(), key)
     } else {
-        let Some(intent) = channel::parse(&msg.text) else {
+        let Some(intent) = channel::parse(dir, &msg.text) else {
             return false;
         };
         if msg.parent_id.is_some()

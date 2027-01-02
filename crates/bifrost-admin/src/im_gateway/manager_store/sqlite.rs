@@ -1230,6 +1230,7 @@ fn init_schema(connection: &Connection) -> Result<(), String> {
         .unchecked_transaction()
         .map_err(|e| e.to_string())?;
     crate::im_gateway::mail_delivery::sqlite::init(&migration)?;
+    crate::im_gateway::manager_security_store::sqlite::init(&migration)?;
     migration.commit().map_err(|e| e.to_string())?;
     // Idempotent additive migrations for existing im_manager.db instances.
     let _ = connection.execute("ALTER TABLE im_manager_tasks ADD COLUMN model TEXT", []);

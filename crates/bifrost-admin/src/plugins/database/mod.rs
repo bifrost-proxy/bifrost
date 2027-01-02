@@ -81,10 +81,24 @@ impl Drop for UnitOfWork<'_> {
     }
 }
 
+pub(super) enum RowFilter<'a> {
+    None,
+    OwnOnly {
+        owner_field: &'a str,
+        member: &'a str,
+    },
+    OwnOrScope {
+        owner_field: &'a str,
+        member: &'a str,
+        scope_field: &'a str,
+        scope_value: &'a str,
+    },
+}
+
 pub(super) struct Filter<'a> {
     pub instance: &'a str,
     pub collection: &'a str,
-    pub owner: Option<(&'a str, &'a str)>,
+    pub scope: RowFilter<'a>,
     pub conditions: &'a std::collections::BTreeMap<String, Value>,
 }
 pub(super) struct Window {

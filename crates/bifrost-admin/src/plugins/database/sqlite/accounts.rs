@@ -86,10 +86,20 @@ impl Accounts for Sqlite {
             params![credential],
         )?)
     }
-    fn session_counts(&self, plugin: &str, instance: &str) -> Result<(usize, usize, usize)> {
+    fn session_counts(&self, plugin: &str, instance: &str) -> Result<(usize, usize, usize, usize)> {
         Ok(self.db.query_row(
-            "SELECT count(*), count(*) FILTER (WHERE plugin=?1), count(*) FILTER (WHERE instance=?2) FROM app_sessions",
-            params![plugin, instance], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?)
+            "SELECT count(*),
+                count(*) FILTER (WHERE plugin=?1),
+                count(*) FILTER (WHERE instance IN (
+                    SELECT i2.instance FROM instances i1
+                    JOIN instances i2 ON i2.space=i1.space
+                    WHERE i1.instance=?2
+                )),
+                count(*) FILTER (WHERE instance=?2)
+             FROM app_sessions",
+            params![plugin, instance],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?)
     }
     fn issue_credential(&self, digest: &str, actor: &str, expiry: i64) -> Result<usize> {
         Ok(self.db.execute(

@@ -40,6 +40,8 @@ enum Error {
     Invalid(&'static str),
     #[error("plugin access denied")]
     Denied,
+    #[error("too many plugin requests")]
+    RateLimited,
     #[error("revision, installation or idempotency conflict")]
     Conflict,
     #[error("{0}")]
@@ -382,13 +384,25 @@ fn audit(db: &Store, actor: &Actor, verb: &str, target: &str, outcome: &str) -> 
 pub(crate) async fn handle(
     req: Request<Incoming>,
     push: Option<crate::push::SharedPushManager>,
+    expected_csrf: &str,
+    peer_addr: Option<std::net::SocketAddr>,
 ) -> Response<BoxBody> {
-    handle_at(req, push, bifrost_storage::data_dir()).await
+    let client_key = peer_addr.map(|addr| addr.ip().to_string());
+    handle_at(
+        req,
+        push,
+        bifrost_storage::data_dir(),
+        expected_csrf,
+        client_key.as_deref(),
+    )
+    .await
 }
 async fn handle_at<B: hyper::body::Body<Data = bytes::Bytes>>(
     req: Request<B>,
     push: Option<crate::push::SharedPushManager>,
     dir: std::path::PathBuf,
+    expected_csrf: &str,
+    client_key: Option<&str>,
 ) -> Response<BoxBody>
 where
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
@@ -401,7 +415,7 @@ where
         return crate::handlers::method_not_allowed();
     }
     let browser = if req.uri().path().ends_with("/plugins/app") {
-        let Ok(browser) = access::app::Browser::read(&req) else {
+        let Ok(browser) = access::app::Browser::read(&req, expected_csrf, client_key) else {
             return error_response(StatusCode::FORBIDDEN, "invalid app origin");
         };
         Some(browser)
@@ -481,6 +495,7 @@ where
         Ok(Err(e)) => {
             let status = match e {
                 Error::Denied => StatusCode::FORBIDDEN,
+                Error::RateLimited => StatusCode::TOO_MANY_REQUESTS,
                 Error::Conflict => StatusCode::CONFLICT,
                 Error::Store(_) => StatusCode::SERVICE_UNAVAILABLE,
                 _ => StatusCode::BAD_REQUEST,

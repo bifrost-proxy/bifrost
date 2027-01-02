@@ -18,7 +18,7 @@
 }
 ```
 
-管理员可在管理抽屉的“数据集合”页查看字段和索引，也可执行 `bifrost plugin records lab` 或提交 `{"op":"records","instance":"lab"}`。此接口仅返回集合结构。业务记录只能通过插件动作访问，宿主限定实例。新包的集合必须显式声明 policy 或 shared:true。后者在实例内共享。需要宿主强制行和字段授权时，参见[积分记录示例](policy/README.md)。旧快照仍共享，避免存入敏感数据。
+管理员可在管理抽屉的“数据集合”页查看字段和索引，也可执行 `bifrost plugin records lab` 或提交 `{"op":"records","instance":"lab"}`。此接口仅返回集合结构。业务记录只能通过插件动作访问，宿主限定实例。新包的集合必须显式声明 `policy` 或 `shared:true`。后者在实例内共享。需要宿主强制行和字段授权时，参见[积分记录示例](policy/README.md)；团队/角色维度共享行可在 `policy` 中声明已建立索引的 `scope_field` 字段并配合 `scope: "role"` 规则（满足 `own ⊆ role ⊆ all`）。旧版实例级 `data` 文档没有行级策略，Manifest 校验会拒绝在 `data.fields` 中声明敏感字段（如 `secret`/`password`/`token`/`credential`/`private`/`api_key`/`cookie` 等），禁止绕过 `collections` 将敏感数据写入 `data`。
 
 ## 读写示例
 

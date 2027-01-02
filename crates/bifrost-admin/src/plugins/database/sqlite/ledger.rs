@@ -30,7 +30,7 @@ impl Sqlite {
         let Filter {
             instance,
             collection,
-            owner,
+            scope,
             conditions,
         } = filter;
         let mut args = vec![
@@ -44,12 +44,32 @@ impl Sqlite {
         let mut temp =
             String::from("SELECT seq,id,doc FROM changes WHERE collection=?2 AND doc IS NOT NULL");
 
-        if let Some((owner, member)) = owner {
-            args.push(format!(r#"$."{owner}""#).into());
-            args.push(member.to_owned().into());
-            let predicate = " AND json_extract(doc,?3)=?4";
-            main.push_str(predicate);
-            temp.push_str(predicate);
+        match scope {
+            RowFilter::None => {}
+            RowFilter::OwnOnly {
+                owner_field,
+                member,
+            } => {
+                args.push(format!(r#"$."{owner_field}""#).into());
+                args.push(member.to_owned().into());
+                let predicate = " AND json_extract(doc,?3)=?4";
+                main.push_str(predicate);
+                temp.push_str(predicate);
+            }
+            RowFilter::OwnOrScope {
+                owner_field,
+                member,
+                scope_field,
+                scope_value,
+            } => {
+                args.push(format!(r#"$."{owner_field}""#).into());
+                args.push(member.to_owned().into());
+                args.push(format!(r#"$."{scope_field}""#).into());
+                args.push(scope_value.to_owned().into());
+                let predicate = " AND (json_extract(doc,?3)=?4 OR json_extract(doc,?5)=?6)";
+                main.push_str(predicate);
+                temp.push_str(predicate);
+            }
         }
         for (field, val) in conditions {
             let a = args.len() + 1;

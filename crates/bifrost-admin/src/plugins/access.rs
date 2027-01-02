@@ -61,6 +61,12 @@ impl Actor {
     pub fn allowed(&self, db: &Store, instance: &str) -> Result<Vec<String>> {
         Ok(self.grant(db, instance)?.1)
     }
+    pub fn space_role(&self, db: &Store, instance: &str) -> Result<Option<String>> {
+        if self.role == "owner" {
+            return Ok(None);
+        }
+        db.member_role(&self.provider, &self.member, instance)
+    }
     fn grant(&self, db: &Store, instance: &str) -> Result<(String, Vec<String>, String)> {
         space::grant(db, &self.provider, &self.member, instance, &self.mounts)
     }

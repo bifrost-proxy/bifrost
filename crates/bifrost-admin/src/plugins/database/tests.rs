@@ -123,6 +123,9 @@ impl Core for Session {
             )
         }))
     }
+    fn member_role(&self, _: &str, _: &str, _: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
     fn generation(&self, plugin: &str) -> Result<String> {
         assert_eq!(plugin, "studio");
         Ok("one".into())
@@ -214,7 +217,9 @@ impl Ledger for Session {
     fn aggregate(&self, f: Filter<'_>, op: Aggregate<'_>) -> Result<String> {
         assert_eq!((f.instance, f.collection), ("a", "ledger"));
         assert!(
-            f.owner.is_none() && f.conditions.is_empty() && matches!(op, Aggregate::Sum("units"))
+            matches!(f.scope, RowFilter::None)
+                && f.conditions.is_empty()
+                && matches!(op, Aggregate::Sum("units"))
         );
         let state = self.current();
         let staged = self.changes.borrow();

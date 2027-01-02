@@ -128,4 +128,17 @@ impl Core for Sqlite {
             )
             .optional()?)
     }
+    fn member_role(&self, provider: &str, member: &str, instance: &str) -> Result<Option<String>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT m.role FROM identity_bindings b
+                 JOIN identity_members m USING(space,subject)
+                 JOIN instances i USING(space)
+                 WHERE b.provider=?1 AND b.member=?2 AND i.instance=?3",
+                params![provider, member, instance],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
 }

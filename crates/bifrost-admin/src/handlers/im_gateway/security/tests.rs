@@ -13,6 +13,10 @@ fn fixture() -> (
     let s = ImGatewayService::new(root.path());
     let mut p = test_provider();
     p.owner_open_id = Some("owner_secret".into());
+    p.agent_config = Some(crate::im_gateway::types::ImProviderAgentConfig {
+        security_mode: Some(crate::im_gateway::types::ImProviderSecurityMode::StrictApplication),
+        ..Default::default()
+    });
     let mut cfg = s.agent_config_store.load();
     cfg.enabled = true;
     s.agent_config_store.save(&cfg).unwrap();
@@ -149,9 +153,12 @@ async fn expiry_revoke_and_owner_rotation_invalidate_every_reference() {
         let mut all = s.security.policies.lock();
         let policy = all.get_mut(&p.id).unwrap();
         policy.pending[0].until = 0;
-        policy.expire(now_ms());
+        policy.expire(Some((s.manager_store.as_ref(), p.id.as_str())), now_ms());
         assert!(policy.pending.is_empty());
-        policy.expire(managed["expiresAt"].as_u64().unwrap());
+        policy.expire(
+            Some((s.manager_store.as_ref(), p.id.as_str())),
+            managed["expiresAt"].as_u64().unwrap(),
+        );
     }
     assert_eq!(get(&s).await["mode"], "application");
     let last = post(&s, &get(&s).await, config.clone()).await.unwrap();
@@ -210,9 +217,13 @@ async fn verified_native_manager_turn() {
     let v = get(&s).await;
     let c=serde_json::from_value(json!({"providerId":p.id,"version":v["version"],"op":"configure","mode":"development","project":"daily","ttlSeconds":300})).unwrap();
     s.security
-        .with(&s.data_dir, &s.provider_store, &p.id, |_, policy, now| {
-            policy.apply(&s, &c, Some(workspace), now)
-        })
+        .with(
+            &s.data_dir,
+            &s.provider_store,
+            &s.manager_store,
+            &p.id,
+            |_, policy, now| policy.apply(&s, &c, Some(workspace), now),
+        )
         .unwrap();
     tokio::time::sleep(Duration::from_millis(3)).await;
     e.received_at = now_ms();
@@ -267,6 +278,10 @@ async fn protected_inbox_uses_loopback_only_and_no_general_runner() {
     let (mut p, capture) = table_mock("ok").await;
     p.event_connection_enabled = true;
     p.owner_open_id = Some("user@im.wechat".into());
+    p.agent_config = Some(crate::im_gateway::types::ImProviderAgentConfig {
+        security_mode: Some(crate::im_gateway::types::ImProviderSecurityMode::StrictApplication),
+        ..Default::default()
+    });
     let (root, web) = crate::plugins::channel_family(&p.id, "test-feishu");
     let s = ImGatewayService::new(root.path());
     let mut cfg = s.agent_config_store.load();
@@ -609,7 +624,7 @@ fn owner_deduplication_recovers_without_evicting_live_ids() {
     let (_root, _service, _provider, mut event) = fixture();
     let mut pairing = owner::Pairing::default();
     event.message.as_mut().unwrap().create_time = Some(1);
-    pairing.claim(&event, "peer", 0, 1, true).unwrap();
+    pairing.claim(&event, "peer", 0, 1, true, None).unwrap();
     let id = pairing.pending(1).unwrap()["id"]
         .as_str()
         .unwrap()
@@ -618,17 +633,144 @@ fn owner_deduplication_recovers_without_evicting_live_ids() {
     for n in 0..2047 {
         event.source.message_id = Some(format!("message-{n}"));
         event.message.as_mut().unwrap().create_time = Some(3);
-        pairing.claim(&event, "peer", 0, 3, false).unwrap();
+        pairing.claim(&event, "peer", 0, 3, false, None).unwrap();
     }
     let mut next = event.clone();
     next.source.message_id = Some("next".into());
     next.message.as_mut().unwrap().create_time = Some(120_001);
-    assert!(pairing.claim(&next, "peer", 0, 120_001, false).is_err());
+    assert!(pairing
+        .claim(&next, "peer", 0, 120_001, false, None)
+        .is_err());
     // Only the pairing request has expired. The last command remains live.
-    assert!(pairing.claim(&event, "peer", 0, 120_003, false).is_err());
-    pairing.claim(&next, "peer", 0, 120_003, false).unwrap();
-    assert!(pairing.claim(&event, "peer", 0, 120_004, false).is_err());
-    assert!(pairing.claim(&next, "peer", 0, 120_004, false).is_err());
+    assert!(pairing
+        .claim(&event, "peer", 0, 120_003, false, None)
+        .is_err());
+    pairing
+        .claim(&next, "peer", 0, 120_003, false, None)
+        .unwrap();
+    assert!(pairing
+        .claim(&event, "peer", 0, 120_004, false, None)
+        .is_err());
+    assert!(pairing
+        .claim(&next, "peer", 0, 120_004, false, None)
+        .is_err());
     next.source.message_id = Some("third".into());
-    pairing.claim(&next, "peer", 0, 120_004, false).unwrap();
+    pairing
+        .claim(&next, "peer", 0, 120_004, false, None)
+        .unwrap();
+}
+
+#[tokio::test]
+async fn default_owner_manager_mode_preserves_normal_owner_agent_manager_capabilities() {
+    let mut p = test_provider();
+    p.owner_open_id = Some("owner_secret".into());
+    p.event_connection_enabled = true;
+    // Default security_mode is OwnerManager: verified Owner's normal Agent Manager
+    // capabilities (free chat, Worker spawn, schedules, Mailbox) are NOT locked down.
+    assert_eq!(
+        p.effective_security_mode(),
+        crate::im_gateway::types::ImProviderSecurityMode::OwnerManager
+    );
+    assert!(!restricted(&p));
+
+    // Explicitly opting into StrictApplication activates the restricted Inbox gate.
+    p.agent_config = Some(crate::im_gateway::types::ImProviderAgentConfig {
+        security_mode: Some(crate::im_gateway::types::ImProviderSecurityMode::StrictApplication),
+        ..Default::default()
+    });
+    assert!(restricted(&p));
+}
+
+#[tokio::test]
+async fn security_grants_audit_and_replay_persist_across_restart_and_evict_ttl() {
+    let (root, s, p, e) = fixture();
+    let inbox = Inbox::new(&s, Binding::new(&s.data_dir, &p));
+    let v = get(&s).await;
+    let managed = post(
+        &s,
+        &v,
+        json!({"op":"configure","mode":"management","ttlSeconds":300}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(managed["mode"], "management");
+    let bind_msg = fresh_message(&e, "绑定管理").await;
+    inbox.command(&bind_msg, "绑定管理").await.unwrap();
+    let before_restart = get(&s).await;
+    assert!(before_restart["audit"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|entry| entry["action"] == "configure" && entry["outcome"] == "management"));
+
+    // Simulate full process restart on the same data_dir (im_manager.db).
+    drop(inbox);
+    drop(s);
+    let restarted = ImGatewayService::new(root.path());
+    let after_restart = get(&restarted).await;
+    assert_eq!(after_restart["mode"], "management");
+    assert_eq!(after_restart["version"], before_restart["version"]);
+    assert_eq!(after_restart["expiresAt"], before_restart["expiresAt"]);
+    assert!(after_restart["audit"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|entry| entry["action"] == "configure" && entry["outcome"] == "management"));
+
+    // Replaying the exact message ID seen before restart is rejected by persistent replay ledger.
+    let restarted_inbox = Inbox::new(&restarted, Binding::new(&restarted.data_dir, &p));
+    assert_eq!(
+        restarted_inbox.command(&bind_msg, "绑定管理").await,
+        Err(DENY)
+    );
+
+    // Persistent replay table evicts expired entries after 120s TTL without self-locking.
+    let store = &restarted.manager_store;
+    let ttl_provider = "replay-ttl-provider";
+    assert!(store
+        .claim_security_replay(ttl_provider, "hash-a", 1_000, 120_000, 2)
+        .unwrap());
+    assert!(!store
+        .claim_security_replay(ttl_provider, "hash-a", 2_000, 120_000, 2)
+        .unwrap());
+    assert!(store
+        .claim_security_replay(ttl_provider, "hash-b", 2_000, 120_000, 2)
+        .unwrap());
+    // Capacity full within 120s window -> denied.
+    assert!(!store
+        .claim_security_replay(ttl_provider, "hash-c", 3_000, 120_000, 2)
+        .unwrap());
+    // After 120s TTL passes, expired entries are evicted and new messages succeed!
+    assert!(store
+        .claim_security_replay(ttl_provider, "hash-c", 125_000, 120_000, 2)
+        .unwrap());
+
+    // A persisted development grant cleanly downgrades to application mode on restart
+    // because its isolated in-memory TempDir workspace no longer exists.
+    let epoch = ImProviderStore::mailbox_epochs(root.path(), &p.id).unwrap();
+    store
+        .save_security_grant(
+            &crate::im_gateway::manager_security_store::PersistedSecurityGrant {
+                provider_id: p.id.clone(),
+                epoch_a: epoch.0,
+                epoch_b: epoch.1,
+                principal: p.owner_open_id.clone(),
+                subject: subject(&p),
+                version: "dev-v1".into(),
+                mode: "development".into(),
+                project: Some("sandbox-proj".into()),
+                since: now_ms().saturating_sub(1000),
+                until: Some(now_ms() + 60_000),
+            },
+        )
+        .unwrap();
+    drop(restarted);
+    let restarted_dev = ImGatewayService::new(root.path());
+    let dev_snapshot = get(&restarted_dev).await;
+    assert_eq!(dev_snapshot["mode"], "application");
+    assert!(dev_snapshot["audit"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|entry| entry["outcome"] == "restart_expired"));
 }

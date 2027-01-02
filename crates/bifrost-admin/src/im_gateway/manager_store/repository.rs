@@ -1,6 +1,10 @@
 use super::*;
 use crate::im_gateway::{
-    mail_authority::Authority, mail_delivery::Lease, manager_mailbox::*, types::ImProviderConfig,
+    mail_authority::Authority,
+    mail_delivery::Lease,
+    manager_mailbox::*,
+    manager_security_store::{PersistedSecurityGrant, SecurityAuditRecord},
+    types::ImProviderConfig,
 };
 
 // Declare each operation once while retaining the facade's original visibility.
@@ -18,11 +22,11 @@ macro_rules! operations {
     }
 }
 pub(crate) trait ManagerRepository:
-    Tasks + Mailbox + Authority + Delivery + Send + Sync + std::any::Any
+    Tasks + Mailbox + Authority + Delivery + SecurityStore + Send + Sync + std::any::Any
 {
 }
-impl<T: Tasks + Mailbox + Authority + Delivery + Send + Sync + std::any::Any> ManagerRepository
-    for T
+impl<T: Tasks + Mailbox + Authority + Delivery + SecurityStore + Send + Sync + std::any::Any>
+    ManagerRepository for T
 {
 }
 
@@ -236,6 +240,35 @@ operations! { Mailbox {
         now_ms: u64,
         receipt: &str,
     ) -> Result<usize, String>;
+}}
+
+operations! { SecurityStore {
+    pub(crate) fn load_security_grant(
+        &self,
+        provider_id: &str,
+    ) -> Result<Option<PersistedSecurityGrant>, String>;
+    pub(crate) fn save_security_grant(
+        &self,
+        grant: &PersistedSecurityGrant,
+    ) -> Result<(), String>;
+    pub(crate) fn append_security_audit(
+        &self,
+        provider_id: &str,
+        entry: &SecurityAuditRecord,
+    ) -> Result<(), String>;
+    pub(crate) fn list_security_audit(
+        &self,
+        provider_id: &str,
+        limit: usize,
+    ) -> Result<Vec<SecurityAuditRecord>, String>;
+    pub(crate) fn claim_security_replay(
+        &self,
+        provider_id: &str,
+        message_hash: &str,
+        now_ms: u64,
+        window_ms: u64,
+        max_live: usize,
+    ) -> Result<bool, String>;
 }}
 
 operations! { Delivery {

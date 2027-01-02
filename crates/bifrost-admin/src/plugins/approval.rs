@@ -9,7 +9,7 @@ pub(super) use execution::{begin, Gate, Start};
 #[derive(Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Rule {
-    action: String,
+    pub(super) action: String,
     permission: String,
     ttl: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
