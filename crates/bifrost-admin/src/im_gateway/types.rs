@@ -189,16 +189,22 @@ impl ImProviderManagerSessionScope {
 
 /// Security operating mode for a connected IM Agent Manager provider.
 ///
-/// Defaults to `OwnerManager` so verified Owners keep their normal Agent Manager
-/// workflow (free-form conversation, Worker dispatch, schedules, Mailbox), while
-/// non-owner / untrusted P2P inbound stays isolated via `non_owner_dm_policy`
-/// and declared plugin channels. Setting `StrictApplication` locks down the
-/// connected Manager inbox to authorized plugin commands and temporary Console grants.
+/// - `OwnerManager` (default): verified Owners keep their normal Agent Manager
+///   workflow (free-form conversation, Worker dispatch, schedules, Mailbox), while
+///   non-owner / untrusted P2P inbound stays isolated via `non_owner_dm_policy`
+///   and declared plugin channels.
+/// - `WorkspaceScoped`: verified Owners keep free read/write access inside the
+///   Manager's own workspace directory, while external paths and cross-directory
+///   Worker dispatch are bounded by `workspace-write` sandboxing and the explicit
+///   `workspace_allowed_paths` allowlist.
+/// - `StrictApplication`: locks down the connected Manager inbox to authorized
+///   plugin commands and temporary local Console grants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ImProviderSecurityMode {
     #[default]
     OwnerManager,
+    WorkspaceScoped,
     StrictApplication,
 }
 
@@ -206,6 +212,7 @@ impl ImProviderSecurityMode {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::OwnerManager => "owner_manager",
+            Self::WorkspaceScoped => "workspace_scoped",
             Self::StrictApplication => "strict_application",
         }
     }
@@ -213,9 +220,67 @@ impl ImProviderSecurityMode {
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "owner_manager" | "owner-manager" => Some(Self::OwnerManager),
+            "workspace_scoped" | "workspace-scoped" => Some(Self::WorkspaceScoped),
             "strict_application" | "strict-application" => Some(Self::StrictApplication),
             _ => None,
         }
+    }
+}
+
+/// Validates a single external directory path for `agent_config.workspace_allowed_paths`.
+///
+/// Requires a non-empty absolute path with no `..` parent-directory traversal segments.
+pub fn validate_workspace_allowed_path(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("workspace_allowed_paths entries cannot be empty".to_string());
+    }
+    let path = std::path::Path::new(trimmed);
+    if !path.is_absolute() {
+        return Err(format!(
+            "invalid workspace_allowed_paths entry '{trimmed}': must be an absolute path"
+        ));
+    }
+    if path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "invalid workspace_allowed_paths entry '{trimmed}': must not contain '..' path traversal"
+        ));
+    }
+    let normalized = if trimmed.len() > 1 {
+        let stripped = trimmed.trim_end_matches(['/', '\\']);
+        if stripped.is_empty() {
+            trimmed.to_string()
+        } else {
+            stripped.to_string()
+        }
+    } else {
+        trimmed.to_string()
+    };
+    Ok(normalized)
+}
+
+/// Trims, validates, and deduplicates `workspace_allowed_paths` while preserving order.
+/// Whitespace-only entries are ignored; returns `Ok(None)` if no paths remain.
+pub fn normalize_workspace_allowed_paths(paths: &[String]) -> Result<Option<Vec<String>>, String> {
+    let mut seen = BTreeSet::new();
+    let mut normalized = Vec::new();
+    for raw in paths {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let clean = validate_workspace_allowed_path(trimmed)?;
+        if seen.insert(clean.clone()) {
+            normalized.push(clean);
+        }
+    }
+    if normalized.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(normalized))
     }
 }
 
@@ -224,9 +289,14 @@ pub struct ImProviderAgentConfig {
     /// Working mode for this provider: `manager` (default) or `direct`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<ImProviderAgentMode>,
-    /// Security mode for connected Manager providers: `owner_manager` (default) or `strict_application`.
+    /// Security mode for connected Manager providers: `owner_manager` (default),
+    /// `workspace_scoped`, or `strict_application`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub security_mode: Option<ImProviderSecurityMode>,
+    /// Explicit external absolute directory allowlist for `workspace_scoped` mode
+    /// (merged into runner `add_dirs` and allowed for local Worker `cwd` dispatch).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_allowed_paths: Option<Vec<String>>,
     /// Manager session scoping policy: `per_conversation` (default) or `unified`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manager_session_scope: Option<ImProviderManagerSessionScope>,
@@ -497,9 +567,35 @@ impl ImProviderConfig {
             .unwrap_or_default()
     }
 
+    /// Returns `true` when this provider runs in workspace-scoped controlled mode.
+    pub fn is_workspace_scoped_mode(&self) -> bool {
+        self.effective_security_mode() == ImProviderSecurityMode::WorkspaceScoped
+    }
+
     /// Returns `true` when this provider explicitly runs in strict application lockdown mode.
     pub fn is_strict_application_mode(&self) -> bool {
         self.effective_security_mode() == ImProviderSecurityMode::StrictApplication
+    }
+
+    /// Validated external absolute directory allowlist configured for `workspace_scoped` mode.
+    pub fn effective_workspace_allowed_paths(&self) -> Vec<String> {
+        let Some(raw) = self
+            .agent_config
+            .as_ref()
+            .and_then(|cfg| cfg.workspace_allowed_paths.as_ref())
+        else {
+            return Vec::new();
+        };
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for entry in raw {
+            if let Ok(clean) = validate_workspace_allowed_path(entry) {
+                if seen.insert(clean.clone()) {
+                    out.push(clean);
+                }
+            }
+        }
+        out
     }
 
     /// Effective Manager session scoping policy; defaults to `per_conversation`.

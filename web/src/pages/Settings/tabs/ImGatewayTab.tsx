@@ -77,6 +77,41 @@ function defaultProviderId(type: SetupProviderType): string {
   return type === "weixin" ? "weixin-main" : "feishu-main";
 }
 
+function isValidAbsoluteAllowedPath(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return true;
+  const isAbsolute =
+    trimmed.startsWith("/") ||
+    /^[A-Za-z]:[\\/]/.test(trimmed) ||
+    trimmed.startsWith("\\\\");
+  if (!isAbsolute) return false;
+  const segments = trimmed.split(/[\\/]+/);
+  return !segments.includes("..");
+}
+
+function parseWorkspaceAllowedPathsInput(
+  raw: string | string[] | undefined,
+): string[] {
+  const lines = Array.isArray(raw)
+    ? raw
+    : typeof raw === "string"
+    ? raw.split(/\r?\n/)
+    : [];
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const normalized =
+      trimmed.length > 1 ? trimmed.replace(/[\\/]+$/, "") || trimmed : trimmed;
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      result.push(normalized);
+    }
+  }
+  return result;
+}
+
 function nextProviderId(type: SetupProviderType, providers: ImProviderConfig[]): string {
   const base = defaultProviderId(type);
   const used = new Set(providers.map((provider) => provider.id));
@@ -533,6 +568,8 @@ function ConnectionsPanel({
       | {
           mode?: "manager" | "direct";
           security_mode?: imGatewayApi.ImProviderSecurityMode;
+          workspace_allowed_paths?: string[];
+          workspace_allowed_paths_text?: string;
           manager_session_scope?: "unified" | "per_conversation";
           manager_workspace?: string;
           manager_max_concurrency?: number;
@@ -548,6 +585,14 @@ function ConnectionsPanel({
       | undefined;
     const mode = agentConfig?.mode;
     const securityMode = agentConfig?.security_mode;
+    const workspaceAllowedPaths =
+      agentConfig?.workspace_allowed_paths_text !== undefined
+        ? parseWorkspaceAllowedPathsInput(agentConfig.workspace_allowed_paths_text)
+        : agentConfig?.workspace_allowed_paths !== undefined
+        ? parseWorkspaceAllowedPathsInput(agentConfig.workspace_allowed_paths)
+        : clearEmptyAgentConfig
+        ? imGatewayApi.effectiveWorkspaceAllowedPaths(editingProvider ?? createdProvider)
+        : [];
     const managerSessionScope = agentConfig?.manager_session_scope;
     const managerWorkspace = agentConfig?.manager_workspace?.trim();
     const managerMaxConcurrency =
@@ -609,6 +654,7 @@ function ConnectionsPanel({
     const hasAnyAgentConfig = Boolean(
       mode ||
         securityMode ||
+        workspaceAllowedPaths.length > 0 ||
         managerSessionScope ||
         managerWorkspace ||
         managerMaxConcurrency !== undefined ||
@@ -626,6 +672,8 @@ function ConnectionsPanel({
         payload.agent_config = {
           mode: mode || "manager",
           security_mode: securityMode || "owner_manager",
+          workspace_allowed_paths:
+            workspaceAllowedPaths.length > 0 ? workspaceAllowedPaths : null,
           manager_session_scope: managerSessionScope || "per_conversation",
           manager_workspace: managerWorkspace || null,
           manager_max_concurrency: managerMaxConcurrency ?? null,
@@ -649,6 +697,9 @@ function ConnectionsPanel({
       payload.agent_config = {
         ...(mode ? { mode } : {}),
         ...(securityMode ? { security_mode: securityMode } : {}),
+        ...(workspaceAllowedPaths.length > 0
+          ? { workspace_allowed_paths: workspaceAllowedPaths }
+          : {}),
         ...(managerSessionScope ? { manager_session_scope: managerSessionScope } : {}),
         ...(managerWorkspace ? { manager_workspace: managerWorkspace } : {}),
         ...(managerMaxConcurrency !== undefined
@@ -721,6 +772,7 @@ function ConnectionsPanel({
       agent_config: {
         mode: "manager",
         security_mode: "owner_manager",
+        workspace_allowed_paths_text: "",
         manager_session_scope: "per_conversation",
         manager_max_concurrency: 4,
         chat_max_concurrency: 4,
@@ -749,6 +801,9 @@ function ConnectionsPanel({
       agent_config: {
         mode: imGatewayApi.effectiveProviderMode(provider),
         security_mode: imGatewayApi.effectiveSecurityMode(provider),
+        workspace_allowed_paths_text: imGatewayApi
+          .effectiveWorkspaceAllowedPaths(provider)
+          .join("\n"),
         manager_session_scope: imGatewayApi.effectiveManagerSessionScope(provider),
         manager_workspace: provider.agent_config?.manager_workspace,
         manager_max_concurrency: provider.agent_config?.manager_max_concurrency ?? 4,
@@ -810,6 +865,7 @@ function ConnectionsPanel({
       agent_config: {
         mode: "manager",
         security_mode: "owner_manager",
+        workspace_allowed_paths_text: "",
         manager_session_scope: "per_conversation",
         manager_max_concurrency: 4,
         chat_max_concurrency: 4,
@@ -889,6 +945,9 @@ function ConnectionsPanel({
         agent_config: {
           mode: imGatewayApi.effectiveProviderMode(provider),
           security_mode: imGatewayApi.effectiveSecurityMode(provider),
+          workspace_allowed_paths_text: imGatewayApi
+            .effectiveWorkspaceAllowedPaths(provider)
+            .join("\n"),
           manager_session_scope: imGatewayApi.effectiveManagerSessionScope(provider),
           manager_workspace: provider.agent_config?.manager_workspace,
           manager_max_concurrency: provider.agent_config?.manager_max_concurrency ?? 4,
@@ -1125,6 +1184,9 @@ function ConnectionsPanel({
             agent_config: {
               mode: imGatewayApi.effectiveProviderMode(provider),
               security_mode: imGatewayApi.effectiveSecurityMode(provider),
+              workspace_allowed_paths_text: imGatewayApi
+                .effectiveWorkspaceAllowedPaths(provider)
+                .join("\n"),
               manager_session_scope: imGatewayApi.effectiveManagerSessionScope(provider),
               manager_workspace: provider.agent_config?.manager_workspace,
               manager_max_concurrency: provider.agent_config?.manager_max_concurrency ?? 4,
@@ -1318,17 +1380,27 @@ function ConnectionsPanel({
   };
 
   const renderSecurityModeTag = (provider: ImProviderConfig) => {
-    const isStrict = imGatewayApi.effectiveSecurityMode(provider) === "strict_application";
+    const mode = imGatewayApi.effectiveSecurityMode(provider);
+    const color =
+      mode === "strict_application"
+        ? "orange"
+        : mode === "workspace_scoped"
+        ? "green"
+        : "blue";
+    const label =
+      mode === "strict_application"
+        ? t("imGateway.securityMode.strictApplication")
+        : mode === "workspace_scoped"
+        ? t("imGateway.securityMode.workspaceScoped")
+        : t("imGateway.securityMode.ownerManager");
     return (
       <Tooltip title={t("imGateway.securityMode.hint")}>
         <Tag
-          color={isStrict ? "orange" : "blue"}
+          color={color}
           icon={<SafetyCertificateOutlined />}
           data-testid={`settings-im-provider-security-mode-tag-${provider.id}`}
         >
-          {isStrict
-            ? t("imGateway.securityMode.strictApplication")
-            : t("imGateway.securityMode.ownerManager")}
+          {label}
         </Tag>
       </Tooltip>
     );
@@ -2365,12 +2437,54 @@ function ConnectionsPanel({
                         value: "owner_manager",
                       },
                       {
+                        label: t("imGateway.securityMode.workspaceScopedOption"),
+                        value: "workspace_scoped",
+                      },
+                      {
                         label: t("imGateway.securityMode.strictApplicationOption"),
                         value: "strict_application",
                       },
                     ]}
                   />
                 </Form.Item>
+
+                {selectedSecurityMode === "workspace_scoped" && (
+                  <>
+                    <Alert
+                      type="info"
+                      showIcon
+                      style={{ marginBottom: 12 }}
+                      data-testid="settings-im-provider-workspace-scoped-alert"
+                      message={t("imGateway.securityMode.workspaceScopedHint")}
+                    />
+                    <Form.Item
+                      name={["agent_config", "workspace_allowed_paths_text"]}
+                      label={t("imGateway.securityMode.allowedPathsLabel")}
+                      extra={
+                        <Text type="secondary">
+                          {t("imGateway.securityMode.allowedPathsHint")}
+                        </Text>
+                      }
+                      rules={[
+                        {
+                          validator: async (_, value: string | undefined) => {
+                            if (!value || !value.trim()) return;
+                            const lines = value.split(/\r?\n/);
+                            if (lines.some((line) => !isValidAbsoluteAllowedPath(line))) {
+                              throw new Error(t("imGateway.securityMode.allowedPathsInvalid"));
+                            }
+                          },
+                        },
+                      ]}
+                    >
+                      <Input.TextArea
+                        rows={3}
+                        data-testid="settings-im-provider-workspace-allowed-paths-input"
+                        placeholder={t("imGateway.securityMode.allowedPathsPlaceholder")}
+                      />
+                    </Form.Item>
+                  </>
+                )}
 
                 {selectedSecurityMode === "strict_application" && (
                   <Alert

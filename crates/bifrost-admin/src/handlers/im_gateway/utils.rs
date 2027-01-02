@@ -753,15 +753,36 @@ pub(super) fn validate_provider_patch(patch: &serde_json::Value) -> Result<(), S
             if !security_mode_value.is_null() {
                 let Some(raw) = security_mode_value.as_str() else {
                     return Err(
-                        "invalid agent_config.security_mode: expected string ('owner_manager' or 'strict_application')"
+                        "invalid agent_config.security_mode: expected string ('owner_manager', 'workspace_scoped', or 'strict_application')"
                             .to_string(),
                     );
                 };
                 if crate::im_gateway::types::ImProviderSecurityMode::parse(raw).is_none() {
                     return Err(format!(
-                        "invalid agent_config.security_mode '{raw}': expected 'owner_manager' or 'strict_application'"
+                        "invalid agent_config.security_mode '{raw}': expected 'owner_manager', 'workspace_scoped', or 'strict_application'"
                     ));
                 }
+            }
+        }
+        if let Some(allowed_paths_value) = agent_config_obj.get("workspace_allowed_paths") {
+            if !allowed_paths_value.is_null() {
+                let Some(items) = allowed_paths_value.as_array() else {
+                    return Err(
+                        "invalid agent_config.workspace_allowed_paths: expected array of absolute path strings or null"
+                            .to_string(),
+                    );
+                };
+                let mut raw_paths = Vec::with_capacity(items.len());
+                for item in items {
+                    let Some(path_str) = item.as_str() else {
+                        return Err(
+                            "invalid agent_config.workspace_allowed_paths: every entry must be a string"
+                                .to_string(),
+                        );
+                    };
+                    raw_paths.push(path_str.to_string());
+                }
+                crate::im_gateway::types::normalize_workspace_allowed_paths(&raw_paths)?;
             }
         }
         if let Some(scope_value) = agent_config_obj.get("manager_session_scope") {
@@ -852,6 +873,21 @@ pub(super) fn apply_provider_patch(provider: &mut ImProviderConfig, patch: &serd
                         crate::im_gateway::types::ImProviderSecurityMode::parse(raw_security_mode)
                     {
                         agent_config.security_mode = Some(parsed_security_mode);
+                    }
+                }
+            }
+            if let Some(allowed_paths_value) = agent_config_obj.get("workspace_allowed_paths") {
+                if allowed_paths_value.is_null() {
+                    agent_config.workspace_allowed_paths = None;
+                } else if let Some(items) = allowed_paths_value.as_array() {
+                    let raw_paths: Vec<String> = items
+                        .iter()
+                        .filter_map(|v| v.as_str().map(ToString::to_string))
+                        .collect();
+                    if let Ok(normalized) =
+                        crate::im_gateway::types::normalize_workspace_allowed_paths(&raw_paths)
+                    {
+                        agent_config.workspace_allowed_paths = normalized;
                     }
                 }
             }
@@ -1109,6 +1145,21 @@ pub(super) fn normalize_provider_agent_config(provider: &mut ImProviderConfig) {
     let Some(agent_config) = provider.agent_config.as_mut() else {
         return;
     };
+    agent_config.workspace_allowed_paths = agent_config
+        .workspace_allowed_paths
+        .as_deref()
+        .and_then(|paths| {
+            let mut seen = std::collections::BTreeSet::new();
+            let mut out = Vec::new();
+            for raw in paths {
+                if let Ok(clean) = crate::im_gateway::types::validate_workspace_allowed_path(raw) {
+                    if seen.insert(clean.clone()) {
+                        out.push(clean);
+                    }
+                }
+            }
+            (!out.is_empty()).then_some(out)
+        });
     agent_config.manager_workspace = agent_config
         .manager_workspace
         .as_deref()
@@ -1154,6 +1205,7 @@ pub(super) fn normalize_provider_agent_config(provider: &mut ImProviderConfig) {
         .map(ToString::to_string);
     if agent_config.mode.is_none()
         && agent_config.security_mode.is_none()
+        && agent_config.workspace_allowed_paths.is_none()
         && agent_config.manager_session_scope.is_none()
         && agent_config.manager_workspace.is_none()
         && agent_config.manager_max_concurrency.is_none()

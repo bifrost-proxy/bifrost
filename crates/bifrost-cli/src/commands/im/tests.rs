@@ -2989,3 +2989,165 @@ fn provider_enable_disable_update_and_security_im_commands_call_expected_http_en
 
     rt.block_on(server.verify());
 }
+
+#[test]
+fn provider_workspace_scoped_and_allowed_paths_cli_parsing_and_http_update() {
+    let added = parse_provider_add_args(
+        "feishu-ws",
+        &[
+            "--type".into(),
+            "feishu".into(),
+            "--app-id".into(),
+            "cli_ws".into(),
+            "--secret".into(),
+            "sk_ws".into(),
+            "--security-mode".into(),
+            "workspace-scoped".into(),
+            "--workspace-allowed-path".into(),
+            "/tmp/repo-a/".into(),
+            "--workspace-allowed-path".into(),
+            "/tmp/repo-b".into(),
+            "--workspace-allowed-path".into(),
+            "/tmp/repo-a".into(),
+        ],
+    )
+    .expect("parse add workspace_scoped");
+    let create_body = added.clone().into_create_body();
+    assert_eq!(
+        create_body["agent_config"]["security_mode"],
+        json!("workspace_scoped")
+    );
+    assert_eq!(
+        create_body["agent_config"]["workspace_allowed_paths"],
+        json!(["/tmp/repo-a", "/tmp/repo-b"])
+    );
+    let setup_body = build_setup_provider_body(&added, "feishu", "Codex");
+    assert_eq!(
+        setup_body["agent_config"]["workspace_allowed_paths"],
+        json!(["/tmp/repo-a", "/tmp/repo-b"])
+    );
+
+    let updated = parse_provider_update_args(&[
+        "--security-mode".into(),
+        "workspace_scoped".into(),
+        "--workspace-allowed-path".into(),
+        "/tmp/repo-1".into(),
+        "--workspace-allowed-path".into(),
+        "/tmp/repo-2/".into(),
+    ])
+    .expect("parse update workspace_scoped");
+    assert_eq!(
+        updated["agent_config"]["security_mode"],
+        json!("workspace_scoped")
+    );
+    assert_eq!(
+        updated["agent_config"]["workspace_allowed_paths"],
+        json!(["/tmp/repo-1", "/tmp/repo-2"])
+    );
+
+    let cleared = parse_provider_update_args(&["--clear-workspace-allowed-paths".into()])
+        .expect("clear allowed paths");
+    assert_eq!(
+        cleared["agent_config"]["workspace_allowed_paths"],
+        Value::Null
+    );
+
+    // Invalid paths and conflicting flags rejected
+    assert!(parse_provider_update_args(&[
+        "--workspace-allowed-path".into(),
+        "relative/dir".into(),
+    ])
+    .is_err());
+    assert!(parse_provider_update_args(
+        &["--workspace-allowed-path".into(), "/tmp/a/../b".into(),]
+    )
+    .is_err());
+    assert!(parse_provider_update_args(&["--workspace-allowed-path".into()]).is_err());
+    assert!(parse_provider_update_args(&[
+        "--workspace-allowed-path".into(),
+        "/tmp/repo-1".into(),
+        "--clear-workspace-allowed-paths".into(),
+    ])
+    .is_err());
+    assert!(parse_provider_update_args(&[
+        "--clear-workspace-allowed-paths".into(),
+        "--workspace-allowed-path".into(),
+        "/tmp/repo-1".into(),
+    ])
+    .is_err());
+
+    print_provider_detail(&json!({
+        "id": "feishu-ws",
+        "provider_type": "feishu",
+        "display_name": "WS Feishu",
+        "enabled": true,
+        "event_connection_enabled": true,
+        "secret_configured": true,
+        "agent_config": {
+            "mode": "manager",
+            "security_mode": "workspace_scoped",
+            "workspace_allowed_paths": ["/tmp/repo-1", "/tmp/repo-2"]
+        }
+    }));
+
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let server = rt.block_on(MockServer::start());
+    let (host, port) = mock_server_host_port(&server);
+    rt.block_on(async {
+        Mock::given(method("PATCH"))
+            .and(path("/_bifrost/api/im-gateway/providers/feishu-ws"))
+            .and(body_partial_json(json!({
+                "agent_config": {
+                    "security_mode": "workspace_scoped",
+                    "workspace_allowed_paths": ["/tmp/repo-1", "/tmp/repo-2"]
+                }
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "success": true })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("PATCH"))
+            .and(path("/_bifrost/api/im-gateway/providers/feishu-ws"))
+            .and(body_partial_json(json!({
+                "agent_config": {
+                    "workspace_allowed_paths": null
+                }
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "success": true })))
+            .expect(1)
+            .mount(&server)
+            .await;
+    });
+
+    handle_im_provider(
+        &host,
+        port,
+        &[
+            "update".into(),
+            "feishu-ws".into(),
+            "--security-mode".into(),
+            "workspace_scoped".into(),
+            "--workspace-allowed-path".into(),
+            "/tmp/repo-1".into(),
+            "--workspace-allowed-path".into(),
+            "/tmp/repo-2".into(),
+            "--json".into(),
+        ],
+    )
+    .expect("update workspace_scoped over HTTP");
+
+    handle_im_provider(
+        &host,
+        port,
+        &[
+            "update".into(),
+            "feishu-ws".into(),
+            "--clear-workspace-allowed-paths".into(),
+            "--json".into(),
+        ],
+    )
+    .expect("clear workspace_allowed_paths over HTTP");
+
+    rt.block_on(server.verify());
+}

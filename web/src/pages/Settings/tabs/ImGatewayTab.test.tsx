@@ -911,4 +911,94 @@ describe("ImGatewayTab group_reply_in_thread switch", () => {
       }),
     );
   });
+
+  it("displays workspace_scoped badge on provider card and saves workspace_allowed_paths in edit modal", async () => {
+    vi.mocked(imGatewayApi.listProviders).mockResolvedValue([
+      {
+        id: "feishu-ws-ui",
+        provider_type: "feishu",
+        display_name: "Workspace Scoped Bot",
+        enabled: true,
+        app_id: "cli_ws_ui",
+        owner_open_id: "ou_owner",
+        event_connection_enabled: true,
+        event_types: ["message.receive"],
+        agent_config: {
+          mode: "manager",
+          security_mode: "workspace_scoped",
+          workspace_allowed_paths: ["/tmp/repo-a", "/tmp/repo-b"],
+        },
+        created_at: 1,
+        updated_at: 1,
+      },
+    ]);
+
+    await act(async () => {
+      root.render(
+        <MemoryRouter>
+          <ConfigProvider>
+            <ImGatewayTab visibleSections={["connections"]} />
+          </ConfigProvider>
+        </MemoryRouter>,
+      );
+    });
+    await flush();
+
+    // Card shows workspace_scoped badge
+    const badge = container.querySelector(
+      '[data-testid="settings-im-provider-security-mode-tag-feishu-ws-ui"]',
+    );
+    expect(badge).not.toBeNull();
+    expect(
+      badge?.textContent?.includes("Workspace Scoped") ||
+        badge?.textContent?.includes("工作区受控"),
+    ).toBe(true);
+
+    // Open edit modal -> workspace_scoped alert & textarea prefilled
+    const editBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="settings-im-provider-edit-feishu-ws-ui"]',
+    );
+    await act(async () => {
+      editBtn?.click();
+    });
+    await flush();
+
+    expect(
+      document.body.querySelector('[data-testid="settings-im-provider-workspace-scoped-alert"]'),
+    ).not.toBeNull();
+    const textarea = document.body.querySelector<HTMLTextAreaElement>(
+      '[data-testid="settings-im-provider-workspace-allowed-paths-input"]',
+    );
+    expect(textarea).not.toBeNull();
+    expect(textarea?.value).toBe("/tmp/repo-a\n/tmp/repo-b");
+
+    // Update textarea with duplicate + trailing slash + blank line
+    const nativeSetter = Object.getOwnPropertyDescriptor(
+      window.HTMLTextAreaElement.prototype,
+      "value",
+    )?.set;
+    await act(async () => {
+      nativeSetter?.call(textarea, "/tmp/repo-a/\n\n/tmp/repo-c\n/tmp/repo-a");
+      textarea?.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flush();
+
+    const okButton = document.body.querySelector<HTMLButtonElement>(
+      ".ant-modal-footer .ant-btn-primary",
+    );
+    await act(async () => {
+      okButton?.click();
+    });
+    await flush();
+
+    expect(imGatewayApi.updateProvider).toHaveBeenCalledWith(
+      "feishu-ws-ui",
+      expect.objectContaining({
+        agent_config: expect.objectContaining({
+          security_mode: "workspace_scoped",
+          workspace_allowed_paths: ["/tmp/repo-a", "/tmp/repo-c"],
+        }),
+      }),
+    );
+  });
 });

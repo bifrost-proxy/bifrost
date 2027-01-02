@@ -810,6 +810,352 @@ pub(super) async fn provider_http_create_get_and_patch_security_mode_roundtrip()
 }
 
 #[test]
+pub(super) fn provider_workspace_scoped_mode_and_allowed_paths_validation() {
+    use crate::im_gateway::types::{
+        normalize_workspace_allowed_paths, validate_workspace_allowed_path, ImProviderSecurityMode,
+    };
+
+    assert_eq!(
+        ImProviderSecurityMode::parse("workspace_scoped"),
+        Some(ImProviderSecurityMode::WorkspaceScoped)
+    );
+    assert_eq!(
+        ImProviderSecurityMode::parse("WORKSPACE-SCOPED"),
+        Some(ImProviderSecurityMode::WorkspaceScoped)
+    );
+    assert_eq!(
+        ImProviderSecurityMode::WorkspaceScoped.as_str(),
+        "workspace_scoped"
+    );
+
+    assert_eq!(
+        validate_workspace_allowed_path(" /tmp/repo-a/ ").unwrap(),
+        "/tmp/repo-a"
+    );
+    assert!(validate_workspace_allowed_path("").is_err());
+    assert!(validate_workspace_allowed_path("relative/repo").is_err());
+    assert!(validate_workspace_allowed_path("/tmp/../etc").is_err());
+
+    let deduped = normalize_workspace_allowed_paths(&[
+        "  ".to_string(),
+        "/tmp/repo-a/".to_string(),
+        "/tmp/repo-b".to_string(),
+        "/tmp/repo-a".to_string(),
+    ])
+    .expect("valid paths")
+    .expect("non-empty paths");
+    assert_eq!(deduped, vec!["/tmp/repo-a", "/tmp/repo-b"]);
+    assert_eq!(
+        normalize_workspace_allowed_paths(&["  ".to_string()]).unwrap(),
+        None
+    );
+    assert!(normalize_workspace_allowed_paths(&["relative/dir".to_string()]).is_err());
+
+    // Create with workspace_scoped + workspace_allowed_paths survives normalization
+    let mut provider = parse_provider_create_payload(serde_json::json!({
+        "id": "feishu-ws-scoped",
+        "provider_type": "feishu",
+        "display_name": "Feishu Workspace Scoped",
+        "enabled": true,
+        "app_id": "cli_ws",
+        "app_secret": "sk_ws",
+        "event_connection_enabled": true,
+        "event_types": ["message.receive"],
+        "agent_config": {
+            "security_mode": "workspace_scoped",
+            "workspace_allowed_paths": ["/tmp/repo-a/", "/tmp/repo-b", "/tmp/repo-a"]
+        }
+    }))
+    .expect("parse workspace_scoped provider");
+    normalize_provider_agent_config(&mut provider);
+    assert!(provider.is_workspace_scoped_mode());
+    assert!(!provider.is_strict_application_mode());
+    assert_eq!(
+        provider.effective_workspace_allowed_paths(),
+        vec!["/tmp/repo-a", "/tmp/repo-b"]
+    );
+
+    // PATCH validation rejects invalid paths & non-array values
+    assert!(validate_provider_patch(&serde_json::json!({
+        "agent_config": { "workspace_allowed_paths": "not-an-array" }
+    }))
+    .is_err());
+    assert!(validate_provider_patch(&serde_json::json!({
+        "agent_config": { "workspace_allowed_paths": [123] }
+    }))
+    .is_err());
+    assert!(validate_provider_patch(&serde_json::json!({
+        "agent_config": { "workspace_allowed_paths": ["relative/path"] }
+    }))
+    .is_err());
+    assert!(validate_provider_patch(&serde_json::json!({
+        "agent_config": { "workspace_allowed_paths": ["/tmp/safe/../escape"] }
+    }))
+    .is_err());
+
+    // PATCH empty array or null resets workspace_allowed_paths to None
+    let clear_empty = serde_json::json!({
+        "agent_config": { "workspace_allowed_paths": [] }
+    });
+    assert!(validate_provider_patch(&clear_empty).is_ok());
+    apply_provider_patch(&mut provider, &clear_empty);
+    assert!(provider.effective_workspace_allowed_paths().is_empty());
+    assert!(provider
+        .agent_config
+        .as_ref()
+        .unwrap()
+        .workspace_allowed_paths
+        .is_none());
+
+    let set_one = serde_json::json!({
+        "agent_config": { "workspace_allowed_paths": ["/tmp/repo-c"] }
+    });
+    assert!(validate_provider_patch(&set_one).is_ok());
+    apply_provider_patch(&mut provider, &set_one);
+    assert_eq!(
+        provider.effective_workspace_allowed_paths(),
+        vec!["/tmp/repo-c"]
+    );
+
+    let clear_null = serde_json::json!({
+        "agent_config": { "workspace_allowed_paths": null }
+    });
+    assert!(validate_provider_patch(&clear_null).is_ok());
+    apply_provider_patch(&mut provider, &clear_null);
+    assert!(provider.effective_workspace_allowed_paths().is_empty());
+}
+
+#[test]
+pub(super) fn workspace_scoped_sandbox_tightens_owner_turn_and_preserves_non_owner_readonly() {
+    use crate::im_gateway::external_cli::{ExternalCliAdapterConfig, ExternalCliRunRequest};
+    use crate::im_gateway::types::ImProviderSecurityMode;
+
+    let temp_dir = tempfile::tempdir().expect("temp data dir");
+    let service = ImGatewayService::new(temp_dir.path());
+
+    let mut provider = test_provider();
+    provider.id = "feishu-ws-sandbox".to_string();
+    provider.owner_open_id = Some("ou_owner".to_string());
+    provider.owner_auth_enabled = true;
+    provider.agent_config = Some(ImProviderAgentConfig {
+        mode: Some(crate::im_gateway::types::ImProviderAgentMode::Manager),
+        security_mode: Some(ImProviderSecurityMode::WorkspaceScoped),
+        workspace_allowed_paths: Some(vec!["/tmp/allowed-a".into(), "/tmp/allowed-b".into()]),
+        ..Default::default()
+    });
+    service.provider_store.add(provider.clone()).unwrap();
+
+    let make_request = |session_key: &str| ExternalCliRunRequest {
+        images: Vec::new(),
+        files: Vec::new(),
+        message: "check workspace".to_string(),
+        operation: "ask".to_string(),
+        params: serde_json::Value::Null,
+        provider_id: Some(provider.id.clone()),
+        runner_id: Some("Codex".to_string()),
+        session_key: Some(session_key.to_string()),
+        runtime: "external_cli".to_string(),
+        adapter: "codex".to_string(),
+        work_dir: Some(temp_dir.path().to_path_buf()),
+        instructions: None,
+        adapter_config: ExternalCliAdapterConfig {
+            danger_full_access: Some(true),
+            add_dirs: vec!["/tmp/allowed-a".to_string()],
+            ..Default::default()
+        },
+        allow_work_dirs: vec![temp_dir.path().display().to_string()],
+        inject_bifrost_tools: false,
+        skill_paths: Vec::new(),
+    };
+
+    // 1. Owner normal turn under workspace_scoped -> tightened to workspace-write + add_dirs merged & deduped
+    let mut owner_req = make_request("feishu-ws-sandbox:ou_owner");
+    manager::apply_workspace_scoped_sandbox(&provider, &mut owner_req);
+    assert_eq!(
+        owner_req.adapter_config.sandbox.as_deref(),
+        Some("workspace-write")
+    );
+    assert_eq!(owner_req.adapter_config.danger_full_access, Some(false));
+    assert_eq!(
+        owner_req.adapter_config.add_dirs,
+        vec!["/tmp/allowed-a", "/tmp/allowed-b"]
+    );
+    assert!(owner_req
+        .allow_work_dirs
+        .iter()
+        .any(|d| d == "/tmp/allowed-b"));
+
+    // 2. Already read-only request (e.g. non-owner turn) must NEVER be loosened to workspace-write
+    let mut readonly_req = make_request("feishu-ws-sandbox:group:oc_1");
+    readonly_req.adapter_config.sandbox = Some("read-only".to_string());
+    manager::apply_workspace_scoped_sandbox(&provider, &mut readonly_req);
+    assert_eq!(
+        readonly_req.adapter_config.sandbox.as_deref(),
+        Some("read-only")
+    );
+    assert_eq!(readonly_req.adapter_config.danger_full_access, Some(false));
+
+    // 3. owner_manager mode remains untouched
+    let mut owner_mgr = provider.clone();
+    owner_mgr.agent_config.as_mut().unwrap().security_mode =
+        Some(ImProviderSecurityMode::OwnerManager);
+    let mut full_req = make_request("feishu-ws-sandbox:ou_owner");
+    manager::apply_workspace_scoped_sandbox(&owner_mgr, &mut full_req);
+    assert_eq!(full_req.adapter_config.danger_full_access, Some(true));
+    assert_eq!(full_req.adapter_config.sandbox, None);
+    assert_eq!(full_req.adapter_config.add_dirs, vec!["/tmp/allowed-a"]);
+}
+
+#[tokio::test]
+pub(super) async fn workspace_scoped_worker_spawn_enforces_workspace_and_allowlist_boundaries() {
+    use crate::im_gateway::types::ImProviderSecurityMode;
+
+    let temp_dir = tempfile::tempdir().expect("temp data dir");
+    let allowed_dir = tempfile::tempdir().expect("allowed external dir");
+    let allowed_subdir = allowed_dir.path().join("subproject");
+    std::fs::create_dir_all(&allowed_subdir).expect("create allowed subdir");
+    let forbidden_dir = tempfile::tempdir().expect("forbidden external dir");
+
+    let service = Arc::new(ImGatewayService::new(temp_dir.path()));
+    let mut provider = test_provider();
+    provider.id = "feishu-ws-spawn".to_string();
+    provider.owner_open_id = Some("ou_owner".to_string());
+    provider.agent_config = Some(ImProviderAgentConfig {
+        mode: Some(crate::im_gateway::types::ImProviderAgentMode::Manager),
+        security_mode: Some(ImProviderSecurityMode::WorkspaceScoped),
+        workspace_allowed_paths: Some(vec![allowed_dir.path().display().to_string()]),
+        ..Default::default()
+    });
+    service.provider_store.add(provider.clone()).unwrap();
+
+    // Ensure Manager workspace + worktrees subdir exist
+    let ws_root = crate::im_gateway::ensure_manager_workspace(temp_dir.path(), &provider)
+        .expect("ensure manager workspace");
+    let wt_subdir = ws_root.join("worktrees").join("wt_demo");
+    std::fs::create_dir_all(&wt_subdir).expect("create worktree subdir");
+
+    // Unit validation checks
+    assert!(
+        manager::validate_workspace_scoped_worker_cwd(temp_dir.path(), &provider, &ws_root).is_ok()
+    );
+    assert!(
+        manager::validate_workspace_scoped_worker_cwd(temp_dir.path(), &provider, &wt_subdir)
+            .is_ok()
+    );
+    assert!(manager::validate_workspace_scoped_worker_cwd(
+        temp_dir.path(),
+        &provider,
+        &allowed_subdir
+    )
+    .is_ok());
+    let err = manager::validate_workspace_scoped_worker_cwd(
+        temp_dir.path(),
+        &provider,
+        forbidden_dir.path(),
+    )
+    .expect_err("forbidden dir must be blocked");
+    assert!(err.contains("workspace_scoped"));
+    assert!(err.contains("--workspace-allowed-path"));
+
+    // HTTP spawn endpoint returns 403 Forbidden for out-of-scope cwd and accepts whitelisted cwd
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind test server");
+    let addr = listener.local_addr().expect("local addr");
+    let svc = Arc::clone(&service);
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let svc = Arc::clone(&svc);
+            tokio::spawn(async move {
+                let handler = service_fn(move |req: Request<Incoming>| {
+                    let svc = Arc::clone(&svc);
+                    async move {
+                        let path = req.uri().path().to_string();
+                        Ok::<_, hyper::Error>(handle_im_gateway(req, Some(svc), &path).await)
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), handler)
+                    .await;
+            });
+        }
+    });
+
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}/api/im-gateway");
+
+    // POST /providers with invalid workspace_allowed_paths -> 400
+    let bad_create = client
+        .post(format!("{base}/providers"))
+        .json(&serde_json::json!({
+            "id": "bad-ws-provider",
+            "provider_type": "feishu",
+            "display_name": "Bad WS",
+            "enabled": true,
+            "event_connection_enabled": true,
+            "event_types": [],
+            "agent_config": {
+                "security_mode": "workspace_scoped",
+                "workspace_allowed_paths": ["relative/bad"]
+            }
+        }))
+        .send()
+        .await
+        .expect("bad create");
+    assert_eq!(bad_create.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // Spawn worker into forbidden directory -> 403 Forbidden
+    let blocked_spawn = client
+        .post(format!("{base}/manager/tasks/spawn"))
+        .json(&serde_json::json!({
+            "providerId": "feishu-ws-spawn",
+            "prompt": "inspect forbidden repo",
+            "workDir": forbidden_dir.path().display().to_string(),
+            "silent": true,
+            "notifyParent": false
+        }))
+        .send()
+        .await
+        .expect("blocked spawn");
+    assert_eq!(blocked_spawn.status(), reqwest::StatusCode::FORBIDDEN);
+    let blocked_body: serde_json::Value = blocked_spawn.json().await.expect("json");
+    assert!(blocked_body["error"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("--workspace-allowed-path"));
+
+    // Spawn worker into allowed_subdir -> succeeds (202 Accepted)
+    let allowed_spawn = client
+        .post(format!("{base}/manager/tasks/spawn"))
+        .json(&serde_json::json!({
+            "providerId": "feishu-ws-spawn",
+            "prompt": "inspect allowed repo",
+            "workDir": allowed_subdir.display().to_string(),
+            "silent": true,
+            "notifyParent": false
+        }))
+        .send()
+        .await
+        .expect("allowed spawn");
+    assert_eq!(allowed_spawn.status(), reqwest::StatusCode::ACCEPTED);
+
+    // Stop any spawned worker cleanly before dropping tempdirs
+    if let Ok(body) = allowed_spawn.json::<serde_json::Value>().await {
+        if let Some(tid) = body["task"]["taskId"].as_str() {
+            let _ = client
+                .post(format!("{base}/manager/tasks/{tid}/stop"))
+                .send()
+                .await;
+        }
+    }
+
+    server.abort();
+}
+
+#[test]
 pub(super) fn provider_store_normalizes_legacy_feishu_base_url_on_read() {
     let temp_dir = tempfile::tempdir().expect("temp data dir");
     let store = Arc::new(ImProviderStore::new(temp_dir.path()));

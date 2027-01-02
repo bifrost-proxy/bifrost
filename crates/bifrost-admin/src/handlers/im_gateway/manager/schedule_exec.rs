@@ -676,6 +676,7 @@ pub(crate) async fn execute_manager_schedule_once(
                     &mut follow_req,
                     provider.configured_chat_max_concurrency(),
                 );
+                super::codex_turn::apply_workspace_scoped_sandbox(&provider, &mut follow_req);
                 if let Ok(follow_res) = runtime.run_with_progress(follow_req, None).await {
                     let text = follow_res.response.trim().to_string();
                     session

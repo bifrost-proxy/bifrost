@@ -34,30 +34,74 @@ fn queued_event(
     Some(event_for_queue_item(&base, Some(context)))
 }
 
+/// Tightens an Owner runner request under `workspace_scoped` security mode so
+/// the Manager (or Worker) can freely read/write its own workspace directory
+/// while external paths remain constrained by `workspace-write` sandboxing and
+/// the explicit `workspace_allowed_paths` allowlist.
+///
+/// Never loosens an existing `read-only` sandbox (e.g. non-owner turns).
+pub(crate) fn apply_workspace_scoped_sandbox(
+    provider: &ImProviderConfig,
+    request: &mut ExternalCliRunRequest,
+) {
+    if !provider.is_workspace_scoped_mode() {
+        return;
+    }
+    request.adapter_config.danger_full_access = Some(false);
+    if request.adapter_config.sandbox.as_deref() != Some("read-only") {
+        request.adapter_config.sandbox = Some("workspace-write".to_string());
+    }
+    for allowed in provider.effective_workspace_allowed_paths() {
+        if !request
+            .adapter_config
+            .add_dirs
+            .iter()
+            .any(|existing| existing == &allowed)
+        {
+            request.adapter_config.add_dirs.push(allowed.clone());
+        }
+        if !request
+            .allow_work_dirs
+            .iter()
+            .any(|existing| existing == &allowed)
+        {
+            request.allow_work_dirs.push(allowed);
+        }
+    }
+}
+
 pub(super) fn enforce(
     service: &ImGatewayService,
     provider: &ImProviderConfig,
     event: &ImEvent,
     request: &mut ExternalCliRunRequest,
 ) -> Option<owner_approval::NonOwnerTurnEnforcement> {
-    if !managed_instructions::enabled(request) {
-        return None;
-    }
-    let session_key = request.session_key.clone()?;
-    let guard = owner_approval::prepare_non_owner_turn_enforcement(
-        request,
-        &service.provider_client(provider),
-        provider,
-        event,
-        &session_key,
-        &service.message_log_store,
-        &service.agent_session_manager,
-        Some(&service.owner_approval_coordinator),
-        service.proxy_port,
-    );
-    if guard.is_some() {
-        // A resumed thread may have last run as Owner with full access.
-        request.adapter_config.sandbox = Some("read-only".into());
+    let guard = if managed_instructions::enabled(request) {
+        if let Some(session_key) = request.session_key.clone() {
+            let guard = owner_approval::prepare_non_owner_turn_enforcement(
+                request,
+                &service.provider_client(provider),
+                provider,
+                event,
+                &session_key,
+                &service.message_log_store,
+                &service.agent_session_manager,
+                Some(&service.owner_approval_coordinator),
+                service.proxy_port,
+            );
+            if guard.is_some() {
+                // A resumed thread may have last run as Owner with full access.
+                request.adapter_config.sandbox = Some("read-only".into());
+            }
+            guard
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if guard.is_none() {
+        apply_workspace_scoped_sandbox(provider, request);
     }
     guard
 }
@@ -285,5 +329,113 @@ pub(super) async fn drain_queued(
         if let Err(error) = service.event_store.complete_pending(&event) {
             tracing::warn!(event_id = %event.event_id, %error, "failed to complete queued IM event");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::im_gateway::external_cli::{ExternalCliAdapterConfig, ExternalCliRunRequest};
+    use crate::im_gateway::types::{
+        ImEventMessage, ImEventSource, ImProviderAgentConfig, ImProviderAgentMode,
+        ImProviderSecurityMode,
+    };
+
+    #[test]
+    fn codex_turn_enforce_applies_workspace_write_for_owner_and_readonly_for_non_owner() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let service = ImGatewayService::new(temp.path());
+        let mut provider = super::super::super::tests::test_provider();
+        provider.id = "feishu-codex-ws".to_string();
+        provider.owner_open_id = Some("ou_owner".to_string());
+        provider.owner_auth_enabled = true;
+        provider.agent_config = Some(ImProviderAgentConfig {
+            mode: Some(ImProviderAgentMode::Manager),
+            security_mode: Some(ImProviderSecurityMode::WorkspaceScoped),
+            workspace_allowed_paths: Some(vec!["/tmp/ws-extra".to_string()]),
+            ..Default::default()
+        });
+        service.provider_store.add(provider.clone()).unwrap();
+
+        let make_req = |session_key: &str| ExternalCliRunRequest {
+            images: Vec::new(),
+            files: Vec::new(),
+            message: "run task".to_string(),
+            operation: "ask".to_string(),
+            params: serde_json::Value::Null,
+            provider_id: Some(provider.id.clone()),
+            runner_id: Some("Codex".to_string()),
+            session_key: Some(session_key.to_string()),
+            runtime: "external_cli".to_string(),
+            adapter: "codex".to_string(),
+            work_dir: Some(temp.path().to_path_buf()),
+            instructions: None,
+            adapter_config: ExternalCliAdapterConfig {
+                danger_full_access: Some(true),
+                ..Default::default()
+            },
+            allow_work_dirs: vec![temp.path().display().to_string()],
+            inject_bifrost_tools: false,
+            skill_paths: Vec::new(),
+        };
+
+        // Owner event -> no non-owner guard, tightened to workspace-write + add_dirs
+        let owner_event = ImEvent {
+            event_id: "evt_owner".to_string(),
+            provider_id: provider.id.clone(),
+            provider_type: ImProviderType::Feishu,
+            event_type: "message.receive".to_string(),
+            source: ImEventSource {
+                chat_id: Some("oc_owner_p2p".to_string()),
+                chat_type: Some("p2p".to_string()),
+                user_id: Some("ou_owner".to_string()),
+                message_id: Some("om_1".to_string()),
+                ..Default::default()
+            },
+            message: Some(ImEventMessage {
+                text: "hello".to_string(),
+                ..Default::default()
+            }),
+            received_at: now_ms(),
+            raw_digest: None,
+        };
+        let mut owner_req = make_req("feishu-codex-ws:ou_owner");
+        let owner_guard = enforce(&service, &provider, &owner_event, &mut owner_req);
+        assert!(owner_guard.is_none());
+        assert_eq!(
+            owner_req.adapter_config.sandbox.as_deref(),
+            Some("workspace-write")
+        );
+        assert_eq!(owner_req.adapter_config.danger_full_access, Some(false));
+        assert_eq!(owner_req.adapter_config.add_dirs, vec!["/tmp/ws-extra"]);
+
+        // Non-owner group event -> guard active, stays strictly read-only
+        let guest_event = ImEvent {
+            event_id: "evt_guest".to_string(),
+            provider_id: provider.id.clone(),
+            provider_type: ImProviderType::Feishu,
+            event_type: "message.receive".to_string(),
+            source: ImEventSource {
+                chat_id: Some("oc_group_1".to_string()),
+                chat_type: Some("group".to_string()),
+                user_id: Some("ou_guest".to_string()),
+                message_id: Some("om_2".to_string()),
+                ..Default::default()
+            },
+            message: Some(ImEventMessage {
+                text: "help".to_string(),
+                ..Default::default()
+            }),
+            received_at: now_ms(),
+            raw_digest: None,
+        };
+        let mut guest_req = make_req("feishu-codex-ws:group:oc_group_1");
+        let guest_guard = enforce(&service, &provider, &guest_event, &mut guest_req);
+        assert!(guest_guard.is_some());
+        assert_eq!(
+            guest_req.adapter_config.sandbox.as_deref(),
+            Some("read-only")
+        );
+        assert_eq!(guest_req.adapter_config.danger_full_access, Some(false));
     }
 }

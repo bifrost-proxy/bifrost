@@ -257,6 +257,7 @@ struct ProviderAddArgs {
     runner: Option<String>,
     mode: Option<String>,
     security_mode: Option<String>,
+    workspace_allowed_paths: Vec<String>,
     manager_session_scope: Option<String>,
     manager_workspace: Option<String>,
     manager_max_concurrency: Option<usize>,
@@ -331,6 +332,12 @@ impl ProviderAddArgs {
         if let Some(value) = self.security_mode {
             agent_cfg.insert("security_mode".to_string(), json!(value));
         }
+        if !self.workspace_allowed_paths.is_empty() {
+            agent_cfg.insert(
+                "workspace_allowed_paths".to_string(),
+                json!(self.workspace_allowed_paths),
+            );
+        }
         if let Some(value) = self.manager_session_scope {
             agent_cfg.insert("manager_session_scope".to_string(), json!(value));
         }
@@ -385,6 +392,7 @@ fn parse_provider_add_args(name: &str, args: &[String]) -> Result<ProviderAddArg
         runner: None,
         mode: None,
         security_mode: None,
+        workspace_allowed_paths: Vec::new(),
         manager_session_scope: None,
         manager_workspace: None,
         manager_max_concurrency: None,
@@ -500,11 +508,23 @@ fn parse_provider_add_args(name: &str, args: &[String]) -> Result<ProviderAddArg
                 i += 1;
                 let Some(v) = args.get(i) else {
                     return Err(bifrost_core::BifrostError::Config(
-                        "--security-mode requires a value: owner_manager or strict_application"
+                        "--security-mode requires a value: owner_manager, workspace_scoped, or strict_application"
                             .to_string(),
                     ));
                 };
                 parsed.security_mode = Some(parse_security_mode_arg(v)?);
+            }
+            "--workspace-allowed-path" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    return Err(bifrost_core::BifrostError::Config(
+                        "--workspace-allowed-path requires an absolute directory path".to_string(),
+                    ));
+                };
+                let clean = parse_workspace_allowed_path_arg(v)?;
+                if !parsed.workspace_allowed_paths.contains(&clean) {
+                    parsed.workspace_allowed_paths.push(clean);
+                }
             }
             "--work-dir" => {
                 i += 1;
@@ -618,6 +638,9 @@ fn build_setup_provider_body(
     }
     if let Some(security_mode) = args.security_mode.as_deref() {
         body["agent_config"]["security_mode"] = json!(security_mode);
+    }
+    if !args.workspace_allowed_paths.is_empty() {
+        body["agent_config"]["workspace_allowed_paths"] = json!(args.workspace_allowed_paths);
     }
     if let Some(group_reply_in_thread) = args.group_reply_in_thread {
         body["agent_config"]["group_reply_in_thread"] = json!(group_reply_in_thread);
@@ -998,6 +1021,8 @@ fn parse_provider_update_args(args: &[String]) -> Result<Value> {
     let mut body = json!({});
     let mut agent_cfg = serde_json::Map::new();
     let mut enabled_flag: Option<bool> = None;
+    let mut workspace_allowed_paths: Vec<String> = Vec::new();
+    let mut clear_workspace_allowed_paths = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -1116,7 +1141,7 @@ fn parse_provider_update_args(args: &[String]) -> Result<Value> {
                 i += 1;
                 let Some(v) = args.get(i) else {
                     return Err(bifrost_core::BifrostError::Config(
-                        "--security-mode requires a value: owner_manager or strict_application"
+                        "--security-mode requires a value: owner_manager, workspace_scoped, or strict_application"
                             .to_string(),
                     ));
                 };
@@ -1129,6 +1154,33 @@ fn parse_provider_update_args(args: &[String]) -> Result<Value> {
                         json!(parse_security_mode_arg(trimmed)?),
                     );
                 }
+            }
+            "--workspace-allowed-path" => {
+                if clear_workspace_allowed_paths {
+                    return Err(bifrost_core::BifrostError::Config(
+                        "--workspace-allowed-path and --clear-workspace-allowed-paths cannot be used together"
+                            .to_string(),
+                    ));
+                }
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    return Err(bifrost_core::BifrostError::Config(
+                        "--workspace-allowed-path requires an absolute directory path".to_string(),
+                    ));
+                };
+                let clean = parse_workspace_allowed_path_arg(v)?;
+                if !workspace_allowed_paths.contains(&clean) {
+                    workspace_allowed_paths.push(clean);
+                }
+            }
+            "--clear-workspace-allowed-paths" => {
+                if !workspace_allowed_paths.is_empty() {
+                    return Err(bifrost_core::BifrostError::Config(
+                        "--workspace-allowed-path and --clear-workspace-allowed-paths cannot be used together"
+                            .to_string(),
+                    ));
+                }
+                clear_workspace_allowed_paths = true;
             }
             "--runner" | "--agent-runner" | "--agent-runner-id" => {
                 i += 1;
@@ -1234,6 +1286,15 @@ fn parse_provider_update_args(args: &[String]) -> Result<Value> {
         i += 1;
     }
 
+    if clear_workspace_allowed_paths {
+        agent_cfg.insert("workspace_allowed_paths".to_string(), Value::Null);
+    } else if !workspace_allowed_paths.is_empty() {
+        agent_cfg.insert(
+            "workspace_allowed_paths".to_string(),
+            json!(workspace_allowed_paths),
+        );
+    }
+
     if !agent_cfg.is_empty() {
         body["agent_config"] = Value::Object(agent_cfg);
     }
@@ -1254,11 +1315,46 @@ fn parse_non_owner_dm_policy_arg(raw: &str) -> Result<String> {
 fn parse_security_mode_arg(raw: &str) -> Result<String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "owner_manager" | "owner-manager" => Ok("owner_manager".to_string()),
+        "workspace_scoped" | "workspace-scoped" => Ok("workspace_scoped".to_string()),
         "strict_application" | "strict-application" => Ok("strict_application".to_string()),
         _ => Err(bifrost_core::BifrostError::Config(format!(
-            "invalid --security-mode '{raw}': must be 'owner_manager' or 'strict_application'"
+            "invalid --security-mode '{raw}': must be 'owner_manager', 'workspace_scoped', or 'strict_application'"
         ))),
     }
+}
+
+fn parse_workspace_allowed_path_arg(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(bifrost_core::BifrostError::Config(
+            "--workspace-allowed-path cannot be empty".to_string(),
+        ));
+    }
+    let path = Path::new(trimmed);
+    if !path.is_absolute() {
+        return Err(bifrost_core::BifrostError::Config(format!(
+            "invalid --workspace-allowed-path '{trimmed}': must be an absolute path"
+        )));
+    }
+    if path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Err(bifrost_core::BifrostError::Config(format!(
+            "invalid --workspace-allowed-path '{trimmed}': must not contain '..' path traversal"
+        )));
+    }
+    let normalized = if trimmed.len() > 1 {
+        let stripped = trimmed.trim_end_matches(['/', '\\']);
+        if stripped.is_empty() {
+            trimmed.to_string()
+        } else {
+            stripped.to_string()
+        }
+    } else {
+        trimmed.to_string()
+    };
+    Ok(normalized)
 }
 
 fn print_provider_list(resp: &Value) {
@@ -1352,6 +1448,12 @@ fn print_provider_detail(p: &Value) {
     println!("  Type:                {}", ptype);
     println!("  Mode:                {}", mode);
     println!("  Security Mode:       {}", security_mode);
+    if let Some(paths) = p["agent_config"]["workspace_allowed_paths"].as_array() {
+        let rendered: Vec<&str> = paths.iter().filter_map(Value::as_str).collect();
+        if !rendered.is_empty() {
+            println!("  Allowed Paths:       {}", rendered.join(", "));
+        }
+    }
     println!(
         "  Enabled:             {}",
         if enabled { "yes" } else { "no" }
@@ -3167,6 +3269,7 @@ fn print_im_help() {
     println!("    bifrost im provider add weixin-main --type weixin --runner codex");
     println!("    bifrost im provider add feishu-main --type feishu --app-id cli_xxx --secret env:FEISHU_APP_SECRET --owner-open-id ou_xxx --runner 'Claude Code'");
     println!("    bifrost im provider get feishu-main --json");
+    println!("    bifrost im provider update feishu-main --security-mode workspace_scoped --workspace-allowed-path /path/to/repo");
     println!("    bifrost im provider update feishu-main --security-mode strict_application --owner-auth true --non-owner-dm-policy create_group");
     println!("    bifrost im provider enable feishu-main");
     println!("    bifrost im provider disable feishu-main");

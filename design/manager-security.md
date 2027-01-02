@@ -2,9 +2,14 @@
 
 ## 影响和使用
 
-联网 Manager Provider 通过 `agent_config.security_mode` 区分两种安全模式，默认保留个人/团队 Owner 的正常 Agent Manager 体验：
+联网 Manager Provider 通过 `agent_config.security_mode` 区分三档安全模式，默认保留个人/团队 Owner 的正常 Agent Manager 体验：
 
 - **`owner_manager`（默认，完整 Owner Manager 模式）**：已验证的 Owner 本人保留常规 Agent Manager 自由对话、Worker 派发、定时任务、回调续跑与 Mailbox 能力；非 Owner / 不可信私聊入站仍按 `non_owner_dm_policy`（默认拒绝或自动建隔离群）与已授权插件声明的通道指令处理，普通成员无法越权进入 Owner 的通用 Agent 会话。
+- **`workspace_scoped`（工作区受控模式）**：面向「Manager 自身工作目录内自由读写，越界外部路径与跨目录操作受策略/沙箱控制」的中间安全档位。
+  - **Manager 与 Worker 沙箱收紧**：对已验证 Owner 的正常回合（含私聊/群聊、定时任务唤醒、Worker 回调续跑、队列续跑及受管 Worker 执行），运行时强制将外部 Runner 沙箱收紧为 `sandbox = "workspace-write"` 且 `danger_full_access = false`，确保 Manager 自身 workspace 目录内完全可读写，同时阻止越权直接写入外部目录。
+  - **外部目录白名单（`agent_config.workspace_allowed_paths`）**：可选显式配置允许访问或派发 Worker 的外部绝对目录列表（校验必须为绝对路径、禁止 `..` 路径穿越、自动去空白与去重），运行时自动合并到 Runner 的 `add_dirs` 与 `allow_work_dirs`。
+  - **跨目录 Worker 派发校验**：`POST /api/im-gateway/manager/tasks/spawn` 派发本地 Worker 时，规范化校验目标 `work_dir` 必须位于 Manager 自身 workspace 目录（含 `worktrees/` 子目录）或 `workspace_allowed_paths` 白名单目录内；超出范围时返回 `403 Forbidden` 并给出通过 Provider 表单或 CLI `--workspace-allowed-path` 放行的明确指引。
+  - **非 Owner 边界不变**：非 Owner 回合继续保持现有 `read-only` 强制收紧与 Owner 审批门控，禁止非 Owner 修改 `AGENTS.md` / `MEMORY.md` / `USER.md`。
 - **`strict_application`（严格受限应用模式）**：显式开启后，联网微信/飞书 Manager 入口切换为独立受限 `Inbox`，默认仅处理已授权插件在 `manifest.json` 中声明的业务指令；开发与管理能力需 Owner 在本机控制台显式授予临时有效期。旧模型会话、消息队列和未确认的高权操作不会作为授权来源。
 
 | 入口 | 可做的事 | 必要条件 |
