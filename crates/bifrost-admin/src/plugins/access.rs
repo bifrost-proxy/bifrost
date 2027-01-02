@@ -96,18 +96,26 @@ pub(super) fn principal(db: &Store, actor: &Actor, instance: &str) -> Result<Str
     Ok(actor.grant(db, instance)?.0)
 }
 
-/// Bind sensitive results to the authenticated subject and its effective grant.
+/// Bind sensitive results to the authenticated subject, its effective grant,
+/// and its effective Space role (used by role-scoped row policies).
 /// Provider, session and permission order do not change a space member's rights.
 pub(super) fn authorization(db: &Store, actor: &Actor, instance: &str) -> Result<String> {
     let owner = actor.role == "owner";
-    let (subject, mut permissions) = if owner {
-        (actor.name(), vec![])
+    let (subject, mut permissions, space_role) = if owner {
+        (actor.name(), vec![], None)
     } else {
         let (principal, rights, _) = actor.grant(db, instance)?;
-        (principal, rights)
+        let role = actor.space_role(db, instance)?;
+        (principal, rights, role)
     };
     permissions.sort_unstable();
-    Ok(hash(&encode(&(instance, subject, owner, permissions))?))
+    Ok(hash(&encode(&(
+        instance,
+        subject,
+        owner,
+        permissions,
+        space_role,
+    ))?))
 }
 
 pub(super) fn context(db: &Store, actor: &Actor, instance: &str) -> Result<Value> {

@@ -319,6 +319,15 @@ impl Access {
             {
                 return Err(Error::Denied);
             }
+            let cross_team_insert = self.scope_field.as_ref().is_some_and(|sf| {
+                !self.all.write.contains(sf)
+                    && fields
+                        .get(sf)
+                        .is_some_and(|val| self.role.as_deref() != val.as_str())
+            });
+            if cross_team_insert {
+                return Err(Error::Denied);
+            }
             let in_role_scope = !own
                 && matches!(
                     (&self.scope_field, &self.role),
