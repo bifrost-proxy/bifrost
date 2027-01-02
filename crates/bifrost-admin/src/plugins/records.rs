@@ -90,7 +90,21 @@ type Collections = BTreeMap<String, Collection>;
 
 /// Describe only effective fields, never the complete policy or the member ID.
 pub(super) fn describe(db: &Store, actor: &Actor, instance: &str, m: &Manifest) -> Result<Value> {
-    Ok(json!(Access::bind(db, instance, actor, &m.collections)?))
+    let allow_write = if actor.role == "owner" || !actor.is_agent_lease() {
+        true
+    } else {
+        let permissions = actor.allowed(db, instance)?;
+        m.actions
+            .iter()
+            .any(|a| a.mode == Mode::Write && actor.allows(&permissions, m, a))
+    };
+    Ok(json!(Access::bind(
+        db,
+        instance,
+        actor,
+        &m.collections,
+        allow_write
+    )?))
 }
 
 pub(super) fn validate(m: &Manifest) -> Result<()> {
@@ -211,7 +225,7 @@ impl Session {
         actor: &Actor,
     ) -> Result<impl Fn(String) -> String + 'static> {
         let session = Rc::clone(self);
-        let mut grants = Access::bind(&self.db, &self.instance, actor, collections)?;
+        let mut grants = Access::bind(&self.db, &self.instance, actor, collections, write)?;
         let mut definitions = Definitions::new();
         for (name, def) in collections {
             let access = if def.protected() {

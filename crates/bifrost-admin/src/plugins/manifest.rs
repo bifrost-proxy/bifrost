@@ -6,11 +6,44 @@ use std::collections::{BTreeMap, HashSet};
 #[serde(deny_unknown_fields)]
 pub(super) struct Package {
     pub manifest: Manifest,
+    #[serde(default)]
     pub script: String,
     #[serde(default)]
     pub react: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub skills: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize, PartialEq, Eq, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum PluginKind {
+    #[default]
+    App,
+    SkillPack,
+    Hybrid,
+}
+
+fn is_default_kind(kind: &PluginKind) -> bool {
+    *kind == PluginKind::App
+}
+
+#[derive(Debug, Default, Deserialize, Serialize, PartialEq, Eq, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum SkillScope {
+    #[default]
+    Instance,
+    Workspace,
+    Global,
+}
+
+impl SkillScope {
+    pub(super) fn breadth(self) -> u8 {
+        match self {
+            Self::Instance => 0,
+            Self::Workspace => 1,
+            Self::Global => 2,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -20,6 +53,13 @@ pub(super) struct Manifest {
     pub title: String,
     pub version: String,
     pub host: String,
+    #[serde(default, skip_serializing_if = "is_default_kind")]
+    pub kind: PluginKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<SkillScope>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spaces: Vec<String>,
+    #[serde(default = "Data::empty")]
     pub data: Data,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub collections: BTreeMap<String, records::Collection>,
@@ -29,9 +69,13 @@ pub(super) struct Manifest {
     pub migrations: Vec<lifecycle::Migration>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub approvals: Vec<approval::Rule>,
+    #[serde(default)]
     pub permissions: Vec<String>,
+    #[serde(default)]
     pub mounts: Vec<Vec<String>>,
+    #[serde(default)]
     pub actions: Vec<Action>,
+    #[serde(default)]
     pub views: Vec<View>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<jobs::Capability>,
@@ -204,6 +248,16 @@ pub(super) struct Data {
     pub initial: Value,
 }
 
+impl Data {
+    pub(super) fn empty() -> Self {
+        Self {
+            version: 1,
+            fields: BTreeMap::new(),
+            initial: json!({}),
+        }
+    }
+}
+
 pub(super) type Schema = BTreeMap<String, Kind>;
 #[derive(Debug, Deserialize, Serialize, PartialEq, Clone)]
 #[serde(rename_all = "lowercase")]
@@ -223,15 +277,34 @@ pub(super) struct Action {
     pub description: String,
     pub permission: String,
     pub mode: Mode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_policy: Option<WritePolicy>,
     pub input: Schema,
     pub output: Schema,
     pub example: Value,
 }
-#[derive(Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq, Clone, Copy)]
 #[serde(rename_all = "lowercase")]
 pub(super) enum Mode {
     Read,
     Write,
+}
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum WritePolicy {
+    Auto,
+    Confirm,
+    Approval,
+}
+
+impl WritePolicy {
+    pub(super) fn strictness(self) -> u8 {
+        match self {
+            Self::Auto => 0,
+            Self::Confirm => 1,
+            Self::Approval => 2,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -318,11 +391,35 @@ pub(super) fn check(schema: &Schema, value: &Value) -> Result<()> {
     )
 }
 impl Manifest {
+    pub fn effective_scope(&self) -> SkillScope {
+        self.scope.unwrap_or(if self.kind == PluginKind::SkillPack {
+            SkillScope::Global
+        } else {
+            SkillScope::Instance
+        })
+    }
     pub fn action(&self, name: &str) -> Result<&Action> {
         self.actions
             .iter()
             .find(|a| a.id == name)
             .ok_or(Error::Invalid("unknown action"))
+    }
+    pub fn has_approval_rule(&self, action_id: &str) -> bool {
+        self.approvals.iter().any(|r| r.action == action_id)
+    }
+    pub fn is_compensation_action(&self, action_id: &str) -> bool {
+        self.approvals
+            .iter()
+            .any(|r| r.compensate.as_deref() == Some(action_id))
+    }
+    pub fn effective_write_policy(&self, action: &Action) -> Option<WritePolicy> {
+        if action.mode == Mode::Read {
+            return None;
+        }
+        if self.has_approval_rule(&action.id) || self.is_compensation_action(&action.id) {
+            return Some(WritePolicy::Approval);
+        }
+        Some(action.write_policy.unwrap_or(WritePolicy::Confirm))
     }
     pub fn version(&self) -> Result<Version> {
         Version::parse(&self.version).map_err(|_| Error::Invalid("invalid version"))
@@ -348,6 +445,8 @@ impl Package {
         m.compatible()?;
         records::validate(m)?;
         approval::validate(m)?;
+        let effective_scope = m.effective_scope();
+        let is_skill_pack = m.kind == PluginKind::SkillPack;
         ensure(
             id(&m.id)
                 && !m.title.trim().is_empty()
@@ -358,8 +457,10 @@ impl Package {
                         && unique(grant.iter().map(String::as_str))
                         && grant.iter().all(|s| m.permissions.contains(s))
                 })
+                && m.spaces.len() <= 32
+                && unique(m.spaces.iter().map(String::as_str))
+                && (m.spaces.is_empty() || effective_scope == SkillScope::Workspace)
                 && m.data.version > 0
-                && !m.actions.is_empty()
                 && unique(m.permissions.iter().map(String::as_str))
                 && unique(m.actions.iter().map(|a| a.id.as_str()))
                 && unique(m.views.iter().map(|v| v.id.as_str()))
@@ -367,6 +468,29 @@ impl Package {
                 && encode(m)?.len() <= 64 * 1024,
             "invalid manifest or package size",
         )?;
+        if is_skill_pack {
+            ensure(
+                effective_scope != SkillScope::Instance
+                    && !self.skills.is_empty()
+                    && self.script.trim().is_empty()
+                    && self.react.trim().is_empty()
+                    && m.actions.is_empty()
+                    && m.views.is_empty()
+                    && m.collections.is_empty()
+                    && m.approvals.is_empty()
+                    && m.capabilities.is_empty()
+                    && m.app.is_none()
+                    && m.channel.is_none(),
+                "invalid skill_pack manifest or package",
+            )?;
+        } else {
+            ensure(
+                !m.actions.is_empty()
+                    && !self.script.trim().is_empty()
+                    && (m.kind != PluginKind::Hybrid || !self.skills.is_empty()),
+                "invalid app or hybrid manifest",
+            )?;
+        }
         check(&m.data.fields, &m.data.initial)?;
         ensure(
             m.data.fields.keys().all(|k| !is_sensitive_data_field(k)),
@@ -380,20 +504,34 @@ impl Package {
             bifrost_script::validate_plugin_view(&self.react)
                 .map_err(|_| Error::Invalid("invalid view.js"))?;
         }
-        let exported = bifrost_script::run_plugin(&self.script, &json!({}))
-            .map_err(|_| Error::Invalid("invalid main.js"))?;
-        for a in &m.actions {
-            ensure(
-                m.permissions.contains(&a.permission)
-                    && !a.description.trim().is_empty()
-                    && a.output.len() <= 64
-                    && a.output.keys().all(|k| id(k))
-                    && exported
-                        .as_array()
-                        .is_some_and(|xs| xs.iter().any(|v| v == &a.id)),
-                "invalid action export or permission",
-            )?;
-            check(&a.input, &a.example)?;
+        if !is_skill_pack {
+            let exported = bifrost_script::run_plugin(&self.script, &json!({}))
+                .map_err(|_| Error::Invalid("invalid main.js"))?;
+            for a in &m.actions {
+                let approval_ruled = m.has_approval_rule(&a.id);
+                let compensation_ruled = m.is_compensation_action(&a.id);
+                let valid_write_policy = match (a.mode, a.write_policy) {
+                    (Mode::Read, None) => true,
+                    (Mode::Read, Some(_)) => false,
+                    (Mode::Write, Some(WritePolicy::Approval)) => approval_ruled,
+                    (Mode::Write, Some(WritePolicy::Auto | WritePolicy::Confirm)) => {
+                        !approval_ruled && !compensation_ruled
+                    }
+                    (Mode::Write, None) => true,
+                };
+                ensure(
+                    m.permissions.contains(&a.permission)
+                        && !a.description.trim().is_empty()
+                        && a.output.len() <= 64
+                        && a.output.keys().all(|k| id(k))
+                        && valid_write_policy
+                        && exported
+                            .as_array()
+                            .is_some_and(|xs| xs.iter().any(|v| v == &a.id)),
+                    "invalid action export, permission or write_policy",
+                )?;
+                check(&a.input, &a.example)?;
+            }
         }
         pairing::validate(m)?;
         for v in &m.views {

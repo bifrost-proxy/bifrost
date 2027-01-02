@@ -4,6 +4,7 @@ use super::*;
 
 const ROLE: &str = "_bifrostManagedRole";
 const ADMIN: &str = "_bifrostManagerInstructions";
+const PLUGIN_RUNTIME_SKILLS_ROOT: &str = "_bifrostPluginRuntimeSkillsRoot";
 const BROWSER: &str =
     "Use Bifrost browser tools. Never use cua_repl or emit ::browser-complete. Protect secrets and private reasoning.";
 const MANAGER: &str = "You are the Bifrost Manager. Answer directly or delegate substantial work via agent spawn with --provider, --parent-session and route. Prefer the indicated Worker. Verify results. Summarize Worker updates. If truncated, use agent result <worker> --run <resultId> for missing details before reporting failures, decisions or deliverables. Page with --offset and --limit. Never substitute a newer run.
@@ -81,7 +82,22 @@ pub(super) fn clear_external_markers(request: &mut ExternalCliRunRequest) {
     if let Some(params) = request.params.as_object_mut() {
         params.remove(ROLE);
         params.remove(ADMIN);
+        params.remove(PLUGIN_RUNTIME_SKILLS_ROOT);
     }
+}
+
+pub(crate) fn set_plugin_runtime_skills_root(request: &mut ExternalCliRunRequest, root: &Path) {
+    request.params[PLUGIN_RUNTIME_SKILLS_ROOT] = serde_json::json!(root.display().to_string());
+}
+
+pub(crate) fn plugin_runtime_skills_root(request: &ExternalCliRunRequest) -> Option<PathBuf> {
+    request
+        .params
+        .get(PLUGIN_RUNTIME_SKILLS_ROOT)
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
 }
 
 pub(crate) fn enabled_for_settings(settings: &ExternalCliAgentSettings) -> bool {

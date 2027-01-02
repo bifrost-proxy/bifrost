@@ -186,14 +186,14 @@ impl Job {
         {
             return Err(Error::Denied);
         }
-        actor.permits(db, &self.instance, m.action(&t.cap.action)?)?;
+        actor.permits_member_action(db, &self.instance, m.action(&t.cap.action)?)?;
         if let Some(route) = &t.route {
             if subscription(db, &self.instance, &epoch, &route.topic)?
                 .is_none_or(|current| current.subscription != route.subscription)
             {
                 return Err(Error::Denied);
             }
-            actor.permits(db, &self.instance, m.action(&route.action)?)?;
+            actor.permits_member_action(db, &self.instance, m.action(&route.action)?)?;
         }
         if t.cap.kind == Kind::Plugin {
             let (_, _, _, target_epoch) = resources::target(
@@ -363,7 +363,7 @@ pub(super) fn enqueue(
         if delegation.is_some() {
             ticket.digest.clear();
             for route in ticket.route.iter().chain(ticket.completed.iter()) {
-                actor.permits(db, instance, m.action(&route.action)?)?;
+                actor.permits_member_action(db, instance, m.action(&route.action)?)?;
             }
         }
         let job = insert(db, instance, &actor, &ticket, status, due)?;

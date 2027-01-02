@@ -8,6 +8,7 @@ mod pairing;
 pub use develop::verify_package;
 mod approval;
 mod lifecycle;
+pub(crate) mod proposal;
 pub use lifecycle::{
     credentials::{bootstrap, rekey},
     distribution,
@@ -16,12 +17,14 @@ mod jobs;
 mod manifest;
 mod records;
 pub use jobs::start_worker;
-mod skills;
+pub(crate) mod skills;
 mod space;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-pub(crate) use tests::{channel_family, selected_report};
+pub(crate) use tests::{
+    channel_family, create_proposal_for_lease, proposal_im_fixture, selected_report,
+};
 
 use crate::handlers::{error_response, json_response, BoxBody};
 use access::{authenticate, Actor};
@@ -135,6 +138,7 @@ enum Op {
     Skills(skills::Search),
     Space(space::Command),
     Approval(approval::Command),
+    Proposal(proposal::Command),
     View {
         instance: String,
         view: String,
@@ -208,6 +212,9 @@ fn query_view(
 fn dispatch(db: &mut Store, token: &str, op: Op) -> Result<(Value, bool)> {
     if let Op::Approval(command) = op {
         return approval::dispatch(db, token, command);
+    }
+    if let Op::Proposal(command) = op {
+        return proposal::dispatch(db, token, command);
     }
     if let Op::Skills(search) = op {
         return skills::dispatch(db, token, &search);
@@ -305,6 +312,10 @@ fn dispatch(db: &mut Store, token: &str, op: Op) -> Result<(Value, bool)> {
         } => {
             ensure(id(instance) && id(space), "invalid instance or space")?;
             let p = package(&tx, plugin)?;
+            ensure(
+                p.manifest.kind != manifest::PluginKind::SkillPack,
+                "skill_pack plugins do not use instances",
+            )?;
             if tx.catalog()?.create_instance(
                 instance,
                 plugin,
@@ -471,9 +482,26 @@ where
             tracing::warn!(operation=operation.id(),risk=?operation.risk(),"plugin transport denied");
             return Err(Error::Denied);
         }
+        let invalidates_skills = matches!(
+            op,
+            Op::Install { .. }
+                | Op::Release { .. }
+                | Op::Rollback { .. }
+                | Op::Restore { .. }
+                | Op::Enable { .. }
+                | Op::Disable { .. }
+                | Op::Uninstall { .. }
+                | Op::Create { .. }
+                | Op::Mount { .. }
+                | Op::Unmount { .. }
+                | Op::Space(_)
+        );
         let result=dispatch(&mut db,token,op);
         tracing::info!(operation=operation.id(),risk=?operation.risk(),success=result.is_ok(),"plugin transport");
         let (v, changed)=result?;
+        if changed && invalidates_skills {
+            skills::cleanup_all_materialized(&dir);
+        }
         Ok((v, changed, None))
     })
     .await;

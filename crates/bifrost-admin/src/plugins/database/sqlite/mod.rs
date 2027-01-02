@@ -7,6 +7,7 @@ mod catalog;
 mod core;
 mod jobs;
 mod ledger;
+mod proposals;
 mod schema;
 use accounts::GRANTS;
 pub(super) struct Local<'a>(pub &'a Path);
@@ -44,6 +45,9 @@ impl Backend for Sqlite {
         Ok(self)
     }
     fn approvals(&self) -> Result<&dyn Approvals> {
+        Ok(self)
+    }
+    fn proposals(&self) -> Result<&dyn Proposals> {
         Ok(self)
     }
     fn jobs(&self) -> Result<&dyn Jobs> {

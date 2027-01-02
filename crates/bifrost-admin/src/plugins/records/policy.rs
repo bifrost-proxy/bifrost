@@ -149,6 +149,7 @@ impl Access {
         instance: &str,
         actor: &Actor,
         defs: &Collections,
+        allow_write: bool,
     ) -> Result<BTreeMap<String, Self>> {
         let mut result = BTreeMap::new();
         if !defs.values().any(Collection::protected) {
@@ -175,7 +176,7 @@ impl Access {
                     }
                 } else {
                     let mut rights = policy.rights(&permissions, scope);
-                    if actor.read_only() {
+                    if !allow_write {
                         rights.write.clear();
                         rights.remove = false;
                     }

@@ -620,6 +620,14 @@ impl ImGatewayService {
                     .map(crate::im_gateway::delivery::WorkerUpdate::revision))
             }));
         if !crate::worker_runtime::im_gateway::is_im_gateway_worker_process() {
+            let removed_skill_dirs =
+                crate::plugins::skills::cleanup_orphaned_materialized(data_dir);
+            if removed_skill_dirs > 0 {
+                info!(
+                    removed_skill_dirs,
+                    "cleaned orphaned plugin runtime skill directories on startup"
+                );
+            }
             match manager_store.reconcile_interrupted_tasks(now_ms()) {
                 Ok(count) if count > 0 => {
                     info!(

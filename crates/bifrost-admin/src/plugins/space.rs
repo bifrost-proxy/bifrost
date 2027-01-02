@@ -99,12 +99,19 @@ fn apply(db: &Store, actor: &Actor, command: &Command) -> Result<Value> {
             plugin,
             permissions,
         } => {
+            let m = package(db, plugin)?.manifest;
+            let perms_valid = (m.kind == manifest::PluginKind::SkillPack
+                && m.mounts.is_empty()
+                && permissions.is_empty())
+                || m.can_mount(permissions);
             ensure(
-                id(space) && id(role) && package(db, plugin)?.manifest.can_mount(permissions),
+                id(space) && id(role) && perms_valid,
                 "invalid role or permissions",
             )?;
+            let scoped_allowed = m.effective_scope() != manifest::SkillScope::Instance
+                && (m.spaces.is_empty() || m.spaces.iter().any(|s| s == space));
             ensure(
-                db.accounts()?.space_contains(space, plugin)?,
+                scoped_allowed || db.accounts()?.space_contains(space, plugin)?,
                 "plugin not in space",
             )?;
             db.accounts()?
@@ -264,14 +271,215 @@ pub(super) fn dispatch(db: &mut Store, token: &str, command: &Command) -> Result
 fn lease_id(binding: &str, epoch: &str, instance: &str) -> String {
     format!("{binding}:{epoch}:{instance}")
 }
+fn space_lease_id(binding: &str, epoch: &str, space: &str) -> String {
+    format!("space:{binding}:{epoch}:{space}")
+}
+pub(super) const OWNER_SKILLS_MOUNT: &str = "__owner_skills__";
+
+fn role_grant_matches_manifest(m: &Manifest, permissions: &[String]) -> bool {
+    if m.kind == manifest::PluginKind::SkillPack && m.mounts.is_empty() && permissions.is_empty() {
+        return true;
+    }
+    m.can_mount(permissions)
+}
+
+fn binding_covered_by_actor(actor: &Actor, binding: &str, epoch: &str, space: &str) -> bool {
+    if actor.role == "space" {
+        return actor.has_mount(binding);
+    }
+    let scope_token = space_lease_id(binding, epoch, space);
+    let inst_prefix = format!("{binding}:{epoch}:");
+    actor
+        .mounts()
+        .iter()
+        .any(|m| m == &scope_token || m.starts_with(&inst_prefix))
+}
+
+pub(super) fn has_active_scoped_skills(db: &Store) -> Result<bool> {
+    for (_, manifest_json, _) in db.catalog()?.scoped_skill_plugins(None)? {
+        let Ok(m) = serde_json::from_str::<Manifest>(&manifest_json) else {
+            continue;
+        };
+        if m.compatible().is_ok() && m.effective_scope() != manifest::SkillScope::Instance {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub(super) fn leases(db: &Store, provider: &str, member: &str) -> Result<Vec<String>> {
-    let ids = db
+    let mut ids: Vec<String> = db
         .accounts()?
         .lease_bindings(provider, member)?
         .into_iter()
         .map(|(binding, epoch, instance)| lease_id(&binding, &epoch, &instance))
         .collect();
+
+    // Also include space-scoped lease markers when at least one enabled
+    // workspace/global plugin is accessible to this member's Space binding.
+    let scoped = db.catalog()?.scoped_skill_plugins(None)?;
+    let active_manifests: Vec<Manifest> = scoped
+        .into_iter()
+        .filter_map(|(_, manifest_json, _)| serde_json::from_str::<Manifest>(&manifest_json).ok())
+        .filter(|m| m.compatible().is_ok() && m.effective_scope() != manifest::SkillScope::Instance)
+        .collect();
+    if !active_manifests.is_empty() {
+        let bindings = db.accounts()?.actor_space_bindings(provider, member)?;
+        for (binding, epoch, space, _) in bindings {
+            let mut accessible = false;
+            for m in &active_manifests {
+                match m.effective_scope() {
+                    manifest::SkillScope::Instance => {}
+                    manifest::SkillScope::Global => {
+                        if m.permissions.is_empty() {
+                            accessible = true;
+                            break;
+                        }
+                        if db
+                            .accounts()?
+                            .actor_plugin_role_grants(provider, member, &m.id)?
+                            .iter()
+                            .any(|(b, e, s, perms_json)| {
+                                b == &binding
+                                    && e == &epoch
+                                    && s == &space
+                                    && serde_json::from_str::<Vec<String>>(perms_json)
+                                        .is_ok_and(|p| role_grant_matches_manifest(m, &p))
+                            })
+                        {
+                            accessible = true;
+                            break;
+                        }
+                    }
+                    manifest::SkillScope::Workspace => {
+                        let space_allowed =
+                            m.spaces.is_empty() || m.spaces.iter().any(|s| s == &space);
+                        if !space_allowed {
+                            continue;
+                        }
+                        if m.permissions.is_empty() && !m.spaces.is_empty() {
+                            accessible = true;
+                            break;
+                        }
+                        if db
+                            .accounts()?
+                            .actor_plugin_role_grants(provider, member, &m.id)?
+                            .iter()
+                            .any(|(b, e, s, perms_json)| {
+                                b == &binding
+                                    && e == &epoch
+                                    && s == &space
+                                    && serde_json::from_str::<Vec<String>>(perms_json)
+                                        .is_ok_and(|p| role_grant_matches_manifest(m, &p))
+                            })
+                        {
+                            accessible = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if accessible {
+                let marker = space_lease_id(&binding, &epoch, &space);
+                if !ids.contains(&marker) {
+                    ids.push(marker);
+                }
+            }
+        }
+    }
     Ok(ids)
+}
+
+/// Returns `Ok(Some(permissions))` if `actor` is authorized to discover and load
+/// skills from a `workspace` or `global` scoped plugin without a business instance.
+pub(super) fn scoped_plugin_permissions(
+    db: &Store,
+    actor: &Actor,
+    m: &Manifest,
+) -> Result<Option<Vec<String>>> {
+    let scope = m.effective_scope();
+    if scope == manifest::SkillScope::Instance {
+        return Ok(None);
+    }
+    if actor.role == "owner" || actor.has_mount(OWNER_SKILLS_MOUNT) {
+        return Ok(Some(m.permissions.clone()));
+    }
+    let provider = actor.provider();
+    let member = actor.member();
+    match scope {
+        manifest::SkillScope::Instance => Ok(None),
+        manifest::SkillScope::Global => {
+            if m.permissions.is_empty() {
+                let has_live_space = db
+                    .accounts()?
+                    .actor_space_bindings(provider, member)?
+                    .into_iter()
+                    .any(|(binding, epoch, space, _)| {
+                        binding_covered_by_actor(actor, &binding, &epoch, &space)
+                    });
+                let has_live_mount = db
+                    .accounts()?
+                    .actor_direct_mounts(provider, member)?
+                    .into_iter()
+                    .any(|mount| {
+                        actor.has_mount(&mount)
+                            || actor
+                                .mounts()
+                                .iter()
+                                .any(|id| id.starts_with(&format!("{mount}:{mount}:")))
+                    });
+                return Ok((has_live_space || has_live_mount).then(Vec::new));
+            }
+            let grants = db
+                .accounts()?
+                .actor_plugin_role_grants(provider, member, &m.id)?;
+            for (binding, epoch, space, perms_json) in grants {
+                if !binding_covered_by_actor(actor, &binding, &epoch, &space) {
+                    continue;
+                }
+                let Ok(perms) = serde_json::from_str::<Vec<String>>(&perms_json) else {
+                    continue;
+                };
+                if role_grant_matches_manifest(m, &perms) {
+                    return Ok(Some(perms));
+                }
+            }
+            Ok(None)
+        }
+        manifest::SkillScope::Workspace => {
+            if m.permissions.is_empty() && !m.spaces.is_empty() {
+                let in_allowed_space = db
+                    .accounts()?
+                    .actor_space_bindings(provider, member)?
+                    .into_iter()
+                    .any(|(binding, epoch, space, _)| {
+                        m.spaces.iter().any(|s| s == &space)
+                            && binding_covered_by_actor(actor, &binding, &epoch, &space)
+                    });
+                if in_allowed_space {
+                    return Ok(Some(Vec::new()));
+                }
+            }
+            let grants = db
+                .accounts()?
+                .actor_plugin_role_grants(provider, member, &m.id)?;
+            for (binding, epoch, space, perms_json) in grants {
+                if !m.spaces.is_empty() && !m.spaces.iter().any(|s| s == &space) {
+                    continue;
+                }
+                if !binding_covered_by_actor(actor, &binding, &epoch, &space) {
+                    continue;
+                }
+                let Ok(perms) = serde_json::from_str::<Vec<String>>(&perms_json) else {
+                    continue;
+                };
+                if role_grant_matches_manifest(m, &perms) {
+                    return Ok(Some(perms));
+                }
+            }
+            Ok(None)
+        }
+    }
 }
 pub(super) fn grant(
     db: &Store,

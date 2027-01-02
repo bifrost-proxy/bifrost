@@ -269,7 +269,9 @@ impl Accounts for Sqlite {
                 let m: Value = serde_json::from_str(&text).unwrap_or_default();
                 Ok(json!({
                     "id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,
-                    "version":m["version"],"permissions":m["permissions"],
+                    "version":m["version"],"kind":m.get("kind").cloned().unwrap_or_else(|| json!("app")),
+                    "scope":m.get("scope").cloned().unwrap_or_else(|| if m.get("kind").and_then(Value::as_str) == Some("skill_pack") { json!("global") } else { json!("instance") }),
+                    "permissions":m["permissions"],
                     "mounts":m["mounts"],"enabled":r.get::<_,bool>(3)?
                 }))
             })?
@@ -570,6 +572,57 @@ impl Accounts for Sqlite {
             .query_map(params![provider, member], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(result)
+    }
+    fn actor_space_bindings(
+        &self,
+        provider: &str,
+        member: &str,
+    ) -> Result<Vec<(String, String, String, String)>> {
+        let mut statement = self.db.prepare(
+            "SELECT b.binding, m.epoch, b.space, m.role
+             FROM identity_bindings b
+             JOIN identity_members m USING(space, subject)
+             WHERE b.provider=?1 AND b.member=?2",
+        )?;
+        let result = statement
+            .query_map(params![provider, member], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(result)
+    }
+    fn actor_plugin_role_grants(
+        &self,
+        provider: &str,
+        member: &str,
+        plugin: &str,
+    ) -> Result<Vec<(String, String, String, String)>> {
+        let mut statement = self.db.prepare(
+            "SELECT b.binding, m.epoch, b.space, r.permissions
+             FROM identity_bindings b
+             JOIN identity_members m USING(space, subject)
+             JOIN identity_roles r USING(space, role)
+             WHERE b.provider=?1 AND b.member=?2 AND r.plugin=?3",
+        )?;
+        let result = statement
+            .query_map(params![provider, member, plugin], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(result)
+    }
+    fn actor_direct_mounts(&self, provider: &str, member: &str) -> Result<Vec<String>> {
+        let mut statement = self.db.prepare(
+            "SELECT a.mount
+             FROM mounts a
+             JOIN instances i USING(instance)
+             JOIN definitions d USING(plugin)
+             WHERE d.enabled=1 AND a.provider=?1 AND a.member=?2",
+        )?;
+        let result = statement
+            .query_map(params![provider, member], |r| r.get(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(result)
     }

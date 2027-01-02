@@ -3588,10 +3588,15 @@ async fn build_prompt(
     } else {
         request.skill_paths.as_slice()
     };
+    let runtime_skills_root = managed_instructions::plugin_runtime_skills_root(request);
     for skill_path in skills {
         let path = Path::new(skill_path);
+        let is_runtime_plugin_skill =
+            is_runtime_plugin_skill_path(path, runtime_skills_root.as_deref());
         // Validate skill_path is within allowed directories to prevent path traversal
-        if !is_skill_path_allowed(path, request.work_dir.as_deref(), &request.allow_work_dirs) {
+        if !is_runtime_plugin_skill
+            && !is_skill_path_allowed(path, request.work_dir.as_deref(), &request.allow_work_dirs)
+        {
             tracing::warn!(
                 skill_path = %skill_path,
                 "skill_path rejected: not within allowed directories"
@@ -3603,14 +3608,32 @@ async fn build_prompt(
         } else {
             path.to_path_buf()
         };
+        if is_runtime_plugin_skill
+            && !is_safe_runtime_plugin_skill_file(&content_path, runtime_skills_root.as_deref())
+        {
+            tracing::warn!(
+                skill_path = %skill_path,
+                "runtime plugin skill file rejected"
+            );
+            continue;
+        }
         let content = read_text_or_default(&content_path).await?;
         let content = content.trim();
         if !content.is_empty() {
-            prompt.push_str("## Skill: ");
-            prompt.push_str(&content_path.display().to_string());
-            prompt.push_str("\n\n");
-            prompt.push_str(content);
-            prompt.push_str("\n\n");
+            if is_runtime_plugin_skill {
+                let safe_content = escape_untrusted_plugin_skill_tag(content);
+                prompt.push_str("<untrusted-plugin-skill path=\"");
+                prompt.push_str(&content_path.display().to_string());
+                prompt.push_str("\">\n");
+                prompt.push_str(&safe_content);
+                prompt.push_str("\n</untrusted-plugin-skill>\n\n");
+            } else {
+                prompt.push_str("## Skill: ");
+                prompt.push_str(&content_path.display().to_string());
+                prompt.push_str("\n\n");
+                prompt.push_str(content);
+                prompt.push_str("\n\n");
+            }
         }
     }
     if !saved_images.is_empty() {
@@ -3898,6 +3921,76 @@ fn is_skill_path_allowed(
     let home = bifrost_agent::config::user_home_dir();
     let agents_dir = home.join(".agents");
     skill_path.starts_with(&agents_dir)
+}
+
+fn is_runtime_plugin_skill_path(skill_path: &Path, runtime_root: Option<&Path>) -> bool {
+    let Some(root) = runtime_root else {
+        return false;
+    };
+    if !root.is_absolute()
+        || !skill_path.is_absolute()
+        || root
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        || skill_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    let Ok(relative) = skill_path.strip_prefix(root) else {
+        return false;
+    };
+    let Ok(root_meta) = std::fs::symlink_metadata(root) else {
+        return false;
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return false;
+    }
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        match component {
+            std::path::Component::Normal(part) => {
+                current.push(part);
+                let Ok(meta) = std::fs::symlink_metadata(&current) else {
+                    return false;
+                };
+                if meta.file_type().is_symlink() {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn is_safe_runtime_plugin_skill_file(content_path: &Path, runtime_root: Option<&Path>) -> bool {
+    if !is_runtime_plugin_skill_path(content_path, runtime_root) {
+        return false;
+    }
+    if content_path.extension().and_then(|e| e.to_str()) != Some("md") {
+        return false;
+    }
+    std::fs::symlink_metadata(content_path)
+        .map(|meta| !meta.file_type().is_symlink() && meta.is_file())
+        .unwrap_or(false)
+}
+
+fn escape_untrusted_plugin_skill_tag(content: &str) -> String {
+    let mut out = String::with_capacity(content.len());
+    let lower = content.to_ascii_lowercase();
+    let needle = "</untrusted-plugin-skill";
+    let mut idx = 0usize;
+    while let Some(rel) = lower[idx..].find(needle) {
+        let pos = idx + rel;
+        out.push_str(&content[idx..pos]);
+        out.push_str("&lt;");
+        out.push_str(&content[pos + 1..pos + needle.len()]);
+        idx = pos + needle.len();
+    }
+    out.push_str(&content[idx..]);
+    out
 }
 
 fn append_external_cli_metadata(

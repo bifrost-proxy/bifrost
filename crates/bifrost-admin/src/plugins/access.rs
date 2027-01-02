@@ -70,16 +70,82 @@ impl Actor {
     fn grant(&self, db: &Store, instance: &str) -> Result<(String, Vec<String>, String)> {
         space::grant(db, &self.provider, &self.member, instance, &self.mounts)
     }
-    pub fn read_only(&self) -> bool {
+    pub fn provider(&self) -> &str {
+        &self.provider
+    }
+    pub fn member(&self) -> &str {
+        &self.member
+    }
+    pub fn session(&self) -> &str {
+        &self.session
+    }
+    pub fn mounts(&self) -> &[String] {
+        &self.mounts
+    }
+    pub fn has_mount(&self, key: &str) -> bool {
+        self.mounts.iter().any(|m| m == key)
+    }
+    pub fn is_agent_lease(&self) -> bool {
         matches!(self.role.as_str(), "worker" | "assistant")
     }
-    pub fn allows(&self, permissions: &[String], action: &manifest::Action) -> bool {
-        self.role == "owner"
-            || ((!self.read_only() || action.mode == Mode::Read)
-                && permissions.contains(&action.permission))
+    pub fn has_permission(&self, permissions: &[String], action: &manifest::Action) -> bool {
+        self.role == "owner" || permissions.contains(&action.permission)
     }
-    pub fn permits(&self, db: &Store, instance: &str, action: &manifest::Action) -> Result<()> {
-        if self.role == "owner" || self.allows(&self.allowed(db, instance)?, action) {
+    pub fn allows(
+        &self,
+        permissions: &[String],
+        manifest: &Manifest,
+        action: &manifest::Action,
+    ) -> bool {
+        if !self.has_permission(permissions, action) {
+            return false;
+        }
+        if action.mode == Mode::Read {
+            return true;
+        }
+        match manifest.effective_write_policy(action) {
+            Some(manifest::WritePolicy::Auto) => true,
+            Some(manifest::WritePolicy::Confirm) => !self.is_agent_lease(),
+            Some(manifest::WritePolicy::Approval) | None => false,
+        }
+    }
+    pub fn permits_with_gate(
+        &self,
+        db: &Store,
+        instance: &str,
+        manifest: &Manifest,
+        action: &manifest::Action,
+        gate: &approval::Gate,
+    ) -> Result<()> {
+        let permissions = if self.role == "owner" {
+            Vec::new()
+        } else {
+            self.allowed(db, instance)?
+        };
+        let ok = match gate {
+            approval::Gate::Direct => self.allows(&permissions, manifest, action),
+            approval::Gate::Draft { .. } => self.has_permission(&permissions, action),
+            approval::Gate::Settle { .. } => {
+                !self.is_agent_lease() && self.has_permission(&permissions, action)
+            }
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(Error::Denied)
+        }
+    }
+    pub fn permits_member_action(
+        &self,
+        db: &Store,
+        instance: &str,
+        action: &manifest::Action,
+    ) -> Result<()> {
+        if self.role == "owner" {
+            return Ok(());
+        }
+        let permissions = self.allowed(db, instance)?;
+        if !self.is_agent_lease() && self.has_permission(&permissions, action) {
             Ok(())
         } else {
             Err(Error::Denied)
@@ -184,9 +250,11 @@ pub(super) fn catalog(db: &Store, actor: &Actor) -> Result<Value> {
     Ok(catalog)
 }
 pub(super) fn describe(db: &Store, actor: &Actor, instance_id: &str) -> Result<Value> {
-    if actor.role != "owner" {
-        actor.allowed(db, instance_id)?;
-    }
+    let permissions = if actor.role != "owner" {
+        actor.allowed(db, instance_id)?
+    } else {
+        Vec::new()
+    };
     let (plugin, _, revision) = instance(db, instance_id)?;
     let p = package(db, &plugin)?;
     let mut m = p.manifest;
@@ -197,8 +265,7 @@ pub(super) fn describe(db: &Store, actor: &Actor, instance_id: &str) -> Result<V
             .any(|r| r.compensate.as_deref() == Some(&a.id))
     });
     if actor.role != "owner" {
-        m.actions
-            .retain(|a| actor.permits(db, instance_id, a).is_ok());
+        m.actions.retain(|a| actor.has_permission(&permissions, a));
         let allowed = |s: &String| m.actions.iter().any(|a| &a.id == s);
         m.views.retain(|v| allowed(&v.query));
         for v in &mut m.views {
@@ -207,6 +274,27 @@ pub(super) fn describe(db: &Store, actor: &Actor, instance_id: &str) -> Result<V
                 .retain(|c| !matches!(c,Component::Form{action,..} if !allowed(action)));
         }
     }
+    let actions: Vec<Value> = m
+        .actions
+        .iter()
+        .map(|a| {
+            let mut item = json!(a);
+            let effective = m.effective_write_policy(a);
+            let mode = match (a.mode, effective) {
+                (Mode::Read, _) => "read",
+                (Mode::Write, Some(manifest::WritePolicy::Auto)) => "auto",
+                (Mode::Write, Some(manifest::WritePolicy::Confirm)) => "confirm",
+                (Mode::Write, Some(manifest::WritePolicy::Approval)) => "approval",
+                (Mode::Write, None) => "confirm",
+            };
+            if let Some(policy) = effective {
+                item["write_policy"] = json!(policy);
+            }
+            item["execution_mode"] = json!(mode);
+            item["executable"] = json!(actor.allows(&permissions, &m, a));
+            item
+        })
+        .collect();
     let record_access = records::describe(db, actor, instance_id, &m)?;
     let react = if m.views.iter().any(|v| v.kind == manifest::ViewKind::React)
         && !matches!(actor.role.as_str(), "worker" | "manager" | "assistant")
@@ -216,7 +304,7 @@ pub(super) fn describe(db: &Store, actor: &Actor, instance_id: &str) -> Result<V
         String::new()
     };
     Ok(
-        json!({"id":plugin,"title":m.title,"version":m.version,"member":context(db,actor,instance_id)?["member"],"actions":m.actions,"approvals":approvals,"views":m.views,"react":react,"revision":revision,"record_access":record_access}),
+        json!({"id":plugin,"title":m.title,"version":m.version,"member":context(db,actor,instance_id)?["member"],"actions":actions,"approvals":approvals,"views":m.views,"react":react,"revision":revision,"record_access":record_access}),
     )
 }
 
@@ -237,14 +325,50 @@ impl Lease {
             env.insert("BIFROST_PLUGIN_PORT".into(), port.to_string());
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn lease_hash(&self) -> String {
+        hash(&self.token)
+    }
+
+    pub(crate) fn skills_catalog_prompt(&self) -> Option<String> {
+        skills::catalog_prompt_for_lease(&self.dir, &self.token)
+    }
+
+    pub(crate) fn materialize_skills(&self) -> Option<skills::MaterializedSkills> {
+        skills::materialize_for_lease(&self.dir, &self.token)
+    }
+
+    pub(crate) fn render_proposal(
+        self,
+        provider: &str,
+        member: &str,
+        session: &str,
+        proposal_id: &str,
+        issue_text_code: bool,
+    ) -> Option<proposal::ProposalPrompt> {
+        proposal::render_for_lease(
+            &self.dir,
+            &self.token,
+            provider,
+            member,
+            session,
+            proposal_id,
+            issue_text_code,
+        )
+    }
+
+    pub(crate) fn data_dir(&self) -> &Path {
+        &self.dir
+    }
 }
 impl Drop for Lease {
     fn drop(&mut self) {
+        let digest = hash(&self.token);
         if let Ok(db) = open(&self.dir) {
-            let _ = db
-                .accounts()
-                .and_then(|a| a.revoke_credential(&hash(&self.token)));
+            let _ = db.accounts().and_then(|a| a.revoke_credential(&digest));
         }
+        skills::cleanup_lease_dir(&self.dir, &digest);
     }
 }
 pub(crate) fn manager_lease(
@@ -262,6 +386,38 @@ pub(crate) fn assistant_lease(
     session: &str,
 ) -> Option<Lease> {
     turn_lease(dir, provider, member, session, "assistant")
+}
+/// Issue a read-only skill-pack assistant lease for a verified IM Owner when
+/// no instance bindings exist yet, only enabled `workspace`/`global` scoped
+/// plugins/skill packs. Grants zero access to business instance actions.
+pub(crate) fn owner_assistant_lease(
+    dir: &Path,
+    provider: &str,
+    member: &str,
+    session: &str,
+) -> Option<Lease> {
+    if !database::present(dir).ok()? {
+        return None;
+    }
+    let db = open(dir).ok()?;
+    if !space::has_active_scoped_skills(&db).ok()? {
+        return None;
+    }
+    let mounts = vec![space::OWNER_SKILLS_MOUNT.to_owned()];
+    let token = issue(
+        &db,
+        "assistant",
+        provider,
+        member,
+        session,
+        &mounts,
+        now() + 900,
+    )
+    .ok()?;
+    Some(Lease {
+        dir: dir.to_owned(),
+        token,
+    })
 }
 fn turn_lease(
     dir: &Path,
@@ -321,7 +477,9 @@ pub(crate) fn worker_lease(
 pub(super) fn approval_witness(db: &Store, actor: &Actor, instance: &str) -> Result<Actor> {
     let mounts = match actor.role.as_str() {
         "owner" => vec![],
-        "member" | "manager" | "space" => vec![actor.grant(db, instance)?.2],
+        "member" | "manager" | "space" | "assistant" | "worker" => {
+            vec![actor.grant(db, instance)?.2]
+        }
         _ => return Err(Error::Denied),
     };
     Ok(Actor {

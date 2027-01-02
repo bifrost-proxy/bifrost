@@ -118,6 +118,12 @@ L0 仅为公开信息或协议入口。L1 受业务授权。L2 受隔离工程�
 | `plugin approval cancel` |  | leaf | `plugin.approval` | L1 |
 | `plugin approval execute` |  | leaf | `plugin.approval` | L1 |
 | `plugin approval undo` |  | leaf | `plugin.approval` | L1 |
+| `plugin proposal` |  | group | `plugin.proposal` | L1 |
+| `plugin proposal create` |  | leaf | `plugin.proposal` | L1 |
+| `plugin proposal list` |  | leaf | `plugin.proposal` | L1 |
+| `plugin proposal confirm` |  | leaf | `plugin.proposal` | L1 |
+| `plugin proposal cancel` |  | leaf | `plugin.proposal` | L1 |
+| `plugin propose` |  | leaf | `plugin.proposal` | L1 |
 | `plugin jobs` |  | group | `permission.change` | L4 |
 | `plugin jobs list` |  | leaf | `sensitive.read` | L3 |
 | `plugin jobs preview` |  | leaf | `sensitive.read` | L3 |

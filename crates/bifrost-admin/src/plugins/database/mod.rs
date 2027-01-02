@@ -38,6 +38,7 @@ pub(super) trait Backend: Core + Any + Send {
     fn jobs(&self) -> Result<&dyn Jobs>;
     fn catalog(&self) -> Result<&dyn Catalog>;
     fn approvals(&self) -> Result<&dyn Approvals>;
+    fn proposals(&self) -> Result<&dyn Proposals>;
     fn ledger(&self) -> Result<&dyn Ledger>;
     fn snapshot(&self, deadline: Deadline) -> Result<Store>;
     fn begin(&self, write: bool) -> Result<()>;

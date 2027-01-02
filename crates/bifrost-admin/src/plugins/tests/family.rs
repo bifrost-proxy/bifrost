@@ -562,7 +562,22 @@ fn plugin_reply_turn_selection_and_authority() {
         json!({"op":"view","instance":"home","view":"report","reply":true})
     )
     .is_ok());
-    assert!(call(dir,&key,json!({"op":"approval","instance":"home","command":"request","action":"debit","input":{"units":2,"note":"x"},"key":"bad"})).is_err());
+    // Stage 2: assistant can preview approval-policy actions, never execute/approve or direct-run.
+    assert_eq!(
+        call(
+            dir,
+            &key,
+            json!({"op":"approval","instance":"home","command":"preview","action":"debit","input":{"units":2,"note":"x"},"key":"preview"})
+        )
+        .unwrap()["status"],
+        "preview"
+    );
+    assert!(call(
+        dir,
+        &key,
+        json!({"op":"approval","instance":"home","command":"execute","id":"missing"})
+    )
+    .is_err());
     assert!(call(dir,&key,json!({"op":"run","instance":"home","action":"debit","input":{"units":2,"note":"x"},"key":"bad"})).is_err());
     assert!(access::worker_lease(dir, &key, "wx", "turn", "task").is_some());
     for s in [

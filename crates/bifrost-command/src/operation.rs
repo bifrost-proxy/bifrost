@@ -91,6 +91,7 @@ operations! {
     PluginView:"plugin.view",L1,"instance/view";
     PluginRun:"plugin.run",L1,"instance/action/record";
     PluginApproval:"plugin.approval",L1,"instance/request";
+    PluginProposal:"plugin.proposal",L1,"instance/proposal";
     PluginSkills:"plugin.skills",L1,"instance/guide";
     PluginJobs:"plugin.jobs",L1,"member/job";
     PluginSession:"plugin.session",L1,"application/session";
@@ -181,6 +182,7 @@ pub fn plugin_operation<'de>(body: impl serde::Deserializer<'de>) -> Operation {
         "view" => PluginView,
         "run" => PluginRun,
         "approval" => PluginApproval,
+        "proposal" => PluginProposal,
         "skills" => PluginSkills,
         "install" | "release" if body.confirm_permissions => Permission,
         "install" | "release" => PluginInstall,
@@ -349,6 +351,7 @@ mod tests {
             ("view", PluginView),
             ("run", PluginRun),
             ("approval", PluginApproval),
+            ("proposal", PluginProposal),
             ("skills", PluginSkills),
             ("release", PluginInstall),
             ("uninstall", PluginUninstall),

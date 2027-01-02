@@ -490,7 +490,10 @@ fn build_accepted_card_callback_response(
     value: &SlashChoiceValue,
     is_select_static: bool,
 ) -> serde_json::Value {
-    if value.command.starts_with("/plugin_decide ") {
+    if value.command.starts_with("/plugin_decide ")
+        || value.command.starts_with("/plugin_confirm ")
+        || value.command.starts_with("/plugin_cancel ")
+    {
         return build_card_toast_response("info", "已收到，等待权限校验");
     }
     let (toast_type, toast_content) =
@@ -801,6 +804,34 @@ pub(crate) fn plugin_decision(event: &ImEvent, secret: Option<&str>, now: u64) -
         .map(str::to_owned)
 }
 
+pub(crate) fn plugin_proposal_decision(
+    event: &ImEvent,
+    secret: Option<&str>,
+    now: u64,
+) -> Option<(bool, String)> {
+    let msg = event.message.as_ref()?;
+    let raw: SlashChoiceValue = serde_json::from_value(msg.raw_content.clone()?).ok()?;
+    validate_slash_choice_value(
+        &raw,
+        &event.provider_id,
+        event.source.user_id.as_deref()?,
+        event.source.chat_id.as_deref()?,
+        now,
+        secret,
+    )
+    .ok()?;
+    if msg.raw_type.as_deref() != Some("interactive_callback") || raw.command != msg.text {
+        return None;
+    }
+    if let Some(id) = raw.command.strip_prefix("/plugin_confirm ") {
+        return crate::plugins::proposal::is_proposal_id(id).then(|| (true, id.to_owned()));
+    }
+    if let Some(id) = raw.command.strip_prefix("/plugin_cancel ") {
+        return crate::plugins::proposal::is_proposal_id(id).then(|| (false, id.to_owned()));
+    }
+    None
+}
+
 fn validate_slash_choice_value(
     value: &SlashChoiceValue,
     provider_id: &str,
@@ -845,12 +876,26 @@ fn validate_slash_choice_value(
     if value.expires_at_ms <= now_ms {
         return Err(CardActionReject::Expired);
     }
-    // Never permit this verb through the public choice card builder.
+    // Never permit these verbs through the public choice card builder.
     if let Some(key) = value.command.strip_prefix("/plugin_decide ") {
         if signing_secret.is_some_and(|s| !s.trim().is_empty())
             && value.chat_type == "p2p"
             && !value.chat_id.is_empty()
             && crate::plugins::access::channel::code(key)
+        {
+            return Ok(());
+        }
+        return Err(CardActionReject::UnsupportedCommand);
+    }
+    if let Some(id) = value
+        .command
+        .strip_prefix("/plugin_confirm ")
+        .or_else(|| value.command.strip_prefix("/plugin_cancel "))
+    {
+        if signing_secret.is_some_and(|s| !s.trim().is_empty())
+            && value.chat_type == "p2p"
+            && !value.chat_id.is_empty()
+            && crate::plugins::proposal::is_proposal_id(id)
         {
             return Ok(());
         }

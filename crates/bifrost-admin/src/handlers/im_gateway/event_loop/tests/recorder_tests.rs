@@ -1967,3 +1967,231 @@ async fn plugin_reply_private_approval_across_loopback_providers() {
     assert_eq!(web("balance"), 30);
     assert!(logs.list().iter().all(|log| log.content.is_none()));
 }
+
+#[tokio::test]
+async fn plugin_reply_write_proposal_feishu_card_and_weixin_code_end_to_end() {
+    use crate::im_gateway::{
+        feishu::card_action::normalize_feishu_card_action_detailed, progress_card::tests::*,
+        weixin::weixin_tests::table_tests::*,
+    };
+    use serde_json::json;
+
+    let server = spawn_mock_feishu_progress_server().await;
+    let fs = mock_feishu_provider(&server.base_url);
+    let fc = ImProviderClient::Feishu(Arc::new(crate::im_gateway::feishu::FeishuProvider::new()));
+    let (wx, capture) = table_mock("ok").await;
+    let (dir, query) = crate::plugins::proposal_im_fixture(&wx.id, &fs.id);
+    let wc = ImProviderClient::Weixin(Arc::new(ready(&dir, &wx)));
+    let logs = Arc::new(ImMessageLogStore::new(dir.path()));
+
+    let make = |p: &ImProviderConfig, user: &str, text: &str| {
+        let mut e = group_test_event(&p.id, &uuid::Uuid::new_v4().to_string(), text, false, 1);
+        e.provider_type = p.provider_type;
+        e.event_type = "message.receive".into();
+        let chat = if p.provider_type == ImProviderType::Feishu {
+            "oc_private"
+        } else {
+            user
+        };
+        e.source.chat_type = Some("p2p".into());
+        e.source.user_id = Some(user.into());
+        e.source.chat_id = Some(chat.into());
+        e.source.message_id = Some(e.event_id.clone());
+        e.source.sender_type = Some("user".into());
+        e.message = Some(crate::im_gateway::types::ImEventMessage {
+            text: text.into(),
+            raw_type: Some("text".into()),
+            ..Default::default()
+        });
+        e
+    };
+
+    assert_eq!(query("banner"), "initial");
+
+    // ===== 1. Feishu HMAC-signed confirmation card E2E =====
+    let fs_lease = crate::plugins::access::assistant_lease(dir.path(), &fs.id, "ou_sender", "fs")
+        .expect("feishu assistant lease");
+    let fs_prop = crate::plugins::create_proposal_for_lease(dir.path(), &fs_lease, "Feishu Banner");
+    let mut fs_marker = fs_prop["confirm_ref"].as_str().unwrap().to_owned();
+    let mut fs_replies = vec![fs_marker.clone()];
+    let mut lease_slot = Some(fs_lease);
+    let selected = plugin_reply::Selected::take(&mut lease_slot, &mut fs_marker, &mut fs_replies)
+        .expect("Selected::take should capture [[bifrost-confirm:...]]");
+    assert!(
+        lease_slot.is_none() && fs_replies.is_empty() && !fs_marker.contains("bifrost-confirm")
+    );
+
+    let fs_trigger = make(&fs, "ou_sender", "帮我更新公告为 Feishu Banner");
+    plugin_reply::send(selected, &fc, &fs, &fs_trigger, "fs", &logs).await;
+
+    let card: serde_json::Value = serde_json::from_str(
+        server.message_payloads.lock().unwrap()[0]["content"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(card["schema"], "2.0");
+    assert!(card.to_string().contains("Feishu Banner"));
+    let confirm_btn = &card["body"]["elements"][1]["behaviors"][0]["value"];
+    let raw_click = json!({
+        "header":{"event_type":"card.action.trigger","event_id":"click-confirm"},
+        "event":{
+            "operator":{"open_id":"ou_sender"},
+            "context":{"open_chat_id":"oc_private","open_message_id":"om_1"},
+            "action":{"tag":"button","value":confirm_btn}
+        }
+    });
+    let decode = |r: &serde_json::Value| {
+        normalize_feishu_card_action_detailed(r, &fs.id, now_ms(), fs.secret_ref.as_deref())
+    };
+    // Tampered command, missing secret, cross-user click, expired click all rejected by HMAC verification.
+    let mut tampered = raw_click.clone();
+    tampered["event"]["action"]["value"]["command"] =
+        json!("/plugin_confirm 00000000000000000000000000000000");
+    assert!(decode(&tampered).is_err());
+    assert!(normalize_feishu_card_action_detailed(&raw_click, &fs.id, now_ms(), None).is_err());
+    let mut stranger = raw_click.clone();
+    stranger["event"]["operator"]["open_id"] = json!("ou_other");
+    assert!(decode(&stranger).is_err());
+    assert!(normalize_feishu_card_action_detailed(
+        &raw_click,
+        &fs.id,
+        now_ms() + 301_000,
+        fs.secret_ref.as_deref()
+    )
+    .is_err());
+
+    let (click_event, toast) = decode(&raw_click).unwrap().unwrap();
+    assert!(toast.to_string().contains("等待权限校验"));
+    // Strict inbox allows signed /plugin_confirm callbacks.
+    let mut live_fs = fs.clone();
+    live_fs.owner_open_id = click_event.source.user_id.clone();
+    live_fs.agent_config = Some(crate::im_gateway::types::ImProviderAgentConfig {
+        security_mode: Some(crate::im_gateway::types::ImProviderSecurityMode::StrictApplication),
+        ..Default::default()
+    });
+    assert!(security::inbox::allowed(&live_fs, &click_event));
+
+    // Wrong parent_id (different message) is rejected and does NOT mutate state.
+    let mut wrong_card = click_event.clone();
+    wrong_card.message.as_mut().unwrap().parent_id = Some("om_other".into());
+    assert!(plugin_reply::handle_private(dir.path(), &fc, &fs, &wrong_card, "fs", &logs).await);
+    assert_eq!(query("banner"), "initial");
+
+    // Valid card click executes action in QuickJS sandbox and persists!
+    assert!(plugin_reply::handle_private(dir.path(), &fc, &fs, &click_event, "fs", &logs).await);
+    assert_eq!(query("banner"), "Feishu Banner");
+    let rev_after_fs = query("revision").as_i64().unwrap();
+    // Replay of the exact same card click is rejected and does not re-execute!
+    assert!(plugin_reply::handle_private(dir.path(), &fc, &fs, &click_event, "fs", &logs).await);
+    assert_eq!(query("revision").as_i64().unwrap(), rev_after_fs);
+
+    // Feishu cancel button cancels cleanly without mutating state.
+    let fs_lease2 = crate::plugins::access::assistant_lease(dir.path(), &fs.id, "ou_sender", "fs")
+        .expect("feishu assistant lease 2");
+    let fs_prop2 =
+        crate::plugins::create_proposal_for_lease(dir.path(), &fs_lease2, "Cancelled Banner");
+    let mut fs_marker2 = fs_prop2["confirm_ref"].as_str().unwrap().to_owned();
+    let mut fs_replies2 = vec![fs_marker2.clone()];
+    let mut lease_slot2 = Some(fs_lease2);
+    let selected2 =
+        plugin_reply::Selected::take(&mut lease_slot2, &mut fs_marker2, &mut fs_replies2).unwrap();
+    plugin_reply::send(selected2, &fc, &fs, &fs_trigger, "fs", &logs).await;
+    let payload_len = server.message_payloads.lock().unwrap().len();
+    let cancel_card: serde_json::Value = serde_json::from_str(
+        server.message_payloads.lock().unwrap()[payload_len - 1]["content"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let cancel_btn = &cancel_card["body"]["elements"][2]["behaviors"][0]["value"];
+    let raw_cancel = json!({
+        "header":{"event_type":"card.action.trigger","event_id":"click-cancel"},
+        "event":{
+            "operator":{"open_id":"ou_sender"},
+            "context":{"open_chat_id":"oc_private","open_message_id":format!("om_{payload_len}")},
+            "action":{"tag":"button","value":cancel_btn}
+        }
+    });
+    let (cancel_event, _) = decode(&raw_cancel).unwrap().unwrap();
+    assert!(plugin_reply::handle_private(dir.path(), &fc, &fs, &cancel_event, "fs", &logs).await);
+    assert_eq!(query("banner"), "Feishu Banner");
+
+    // ===== 2. Weixin one-time code confirmation E2E (including Worker-originated proposal) =====
+    let wx_lease =
+        crate::plugins::access::assistant_lease(dir.path(), &wx.id, "user@im.wechat", "wx")
+            .expect("weixin assistant lease");
+    let mut wx_env = std::collections::BTreeMap::new();
+    wx_lease.attach(&mut wx_env, None);
+    let wx_worker = crate::plugins::access::worker_lease(
+        dir.path(),
+        &wx_env["BIFROST_PLUGIN_AGENT_TOKEN"],
+        &wx.id,
+        "wx",
+        "worker-task",
+    )
+    .expect("weixin worker lease");
+    // Worker creates the proposal; Manager presents its [[bifrost-confirm:...]] placeholder!
+    let wx_prop =
+        crate::plugins::create_proposal_for_lease(dir.path(), &wx_worker, "Weixin Banner");
+    let mut wx_marker = wx_prop["confirm_ref"].as_str().unwrap().to_owned();
+    let mut wx_replies = vec![wx_marker.clone()];
+    let mut wx_slot = Some(wx_lease);
+    let wx_selected =
+        plugin_reply::Selected::take(&mut wx_slot, &mut wx_marker, &mut wx_replies).unwrap();
+    let wx_trigger = make(&wx, "user@im.wechat", "更新公告为 Weixin Banner");
+    plugin_reply::send(wx_selected, &wc, &wx, &wx_trigger, "wx", &logs).await;
+
+    let last_wx = || {
+        capture.lock().messages.last().expect("wx outbound")["item_list"][0]["text_item"]["text"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let wx_prompt = last_wx();
+    assert!(wx_prompt.contains("Weixin Banner"));
+    let confirm_cmd = wx_prompt
+        .split_once("单独回复「")
+        .unwrap()
+        .1
+        .split_once('」')
+        .unwrap()
+        .0
+        .to_string();
+
+    // Cross-user Weixin reply is rejected!
+    let intruder_reply = make(&wx, "other@im.wechat", &confirm_cmd);
+    assert!(
+        plugin_reply::handle_private(dir.path(), &wc, &wx, &intruder_reply, "wx-other", &logs)
+            .await
+    );
+    assert_eq!(query("banner"), "Feishu Banner");
+
+    // Quoted message is ignored!
+    let mut quoted = make(&wx, "user@im.wechat", &confirm_cmd);
+    quoted.message.as_mut().unwrap().parent_id = Some("quoted-msg".into());
+    assert!(plugin_reply::handle_private(dir.path(), &wc, &wx, &quoted, "wx", &logs).await);
+    assert_eq!(query("banner"), "Feishu Banner");
+
+    // Valid Weixin one-time code confirmation executes and persists!
+    let valid_reply = make(&wx, "user@im.wechat", &confirm_cmd);
+    assert!(plugin_reply::handle_private(dir.path(), &wc, &wx, &valid_reply, "wx", &logs).await);
+    assert_eq!(query("banner"), "Weixin Banner");
+    assert!(last_wx().contains("已确认执行"));
+    let rev_after_wx = query("revision").as_i64().unwrap();
+
+    // Replay of the same Weixin one-time code is rejected!
+    assert!(plugin_reply::handle_private(dir.path(), &wc, &wx, &valid_reply, "wx", &logs).await);
+    assert_eq!(query("revision").as_i64().unwrap(), rev_after_wx);
+
+    // Weixin cancel code works cleanly without mutating state.
+    let wx_lease2 =
+        crate::plugins::access::assistant_lease(dir.path(), &wx.id, "user@im.wechat", "wx")
+            .expect("weixin assistant lease 2");
+    let wx_prop2 = crate::plugins::create_proposal_for_lease(dir.path(), &wx_lease2, "Never Saved");
+    let cancel_code = wx_prop2["confirm_code"].as_str().unwrap();
+    let cancel_msg = make(&wx, "user@im.wechat", &format!("取消 {cancel_code}"));
+    assert!(plugin_reply::handle_private(dir.path(), &wc, &wx, &cancel_msg, "wx", &logs).await);
+    assert!(last_wx().contains("已取消"));
+    assert_eq!(query("banner"), "Weixin Banner");
+}

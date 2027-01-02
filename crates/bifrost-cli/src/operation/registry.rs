@@ -132,6 +132,8 @@ pub(super) fn command(path: &[&str]) -> Operation {
         ["plugin", "approval", "preview" | "request" | "list" | "approve" | "reject" | "cancel" | "execute" | "undo"] => {
             PluginApproval
         }
+        ["plugin", "proposal" | "propose"] => PluginProposal,
+        ["plugin", "proposal", "create" | "list" | "confirm" | "cancel"] => PluginProposal,
         ["plugin", "jobs", "cancel"] => TaskManage,
         ["workers" | "agent"] => TaskManage,
         ["workers", "start" | "restart" | "jobs"] => TaskManage,

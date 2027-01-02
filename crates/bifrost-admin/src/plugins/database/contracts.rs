@@ -182,6 +182,18 @@ pub(in crate::plugins) trait Accounts {
     fn purge_space_credentials(&self) -> Result<usize>;
     fn lease_bindings(&self, provider: &str, member: &str)
         -> Result<Vec<(String, String, String)>>;
+    fn actor_space_bindings(
+        &self,
+        provider: &str,
+        member: &str,
+    ) -> Result<Vec<(String, String, String, String)>>;
+    fn actor_plugin_role_grants(
+        &self,
+        provider: &str,
+        member: &str,
+        plugin: &str,
+    ) -> Result<Vec<(String, String, String, String)>>;
+    fn actor_direct_mounts(&self, provider: &str, member: &str) -> Result<Vec<String>>;
 }
 pub(in crate::plugins) trait Core {
     fn approval_by_key(&self, instance: &str, principal: &str, key: &str)
@@ -409,4 +421,66 @@ pub(in crate::plugins) trait Catalog {
     fn purge_members(&self) -> Result<usize>;
     fn skill_sources(&self, instance: Option<&str>) -> Result<Vec<(String, String)>>;
     fn skill_bundle(&self, plugin: &str) -> Result<(String, String)>;
+    fn scoped_skill_plugins(&self, plugin: Option<&str>) -> Result<Vec<(String, String, String)>>;
+}
+
+pub(in crate::plugins) struct CreateProposal<'a> {
+    pub id: &'a str,
+    pub token_hash: &'a str,
+    pub code_hash: &'a str,
+    pub instance: &'a str,
+    pub plugin: &'a str,
+    pub action: &'a str,
+    pub input: &'a str,
+    pub summary: &'a str,
+    pub principal: &'a str,
+    pub provider: &'a str,
+    pub member: &'a str,
+    pub created_by_role: &'a str,
+    pub auth_fingerprint: &'a str,
+    pub generation: &'a str,
+    pub pinned_revision: Option<i64>,
+    pub idempotency_key: &'a str,
+    pub lease_hash: &'a str,
+    pub created_at: i64,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub(in crate::plugins) struct ProposalRow {
+    pub id: String,
+    pub instance: String,
+    pub plugin: String,
+    pub action: String,
+    pub input: String,
+    pub summary: String,
+    pub principal: String,
+    pub provider: String,
+    pub member: String,
+    pub created_by_role: String,
+    pub auth_fingerprint: String,
+    pub generation: String,
+    pub pinned_revision: Option<i64>,
+    pub idempotency_key: String,
+    pub lease_hash: String,
+    pub status: String,
+    pub message_id: Option<String>,
+    pub result: Option<String>,
+    pub created_at: i64,
+    pub expires_at: i64,
+}
+
+pub(in crate::plugins) trait Proposals {
+    fn create_proposal(&self, entry: CreateProposal<'_>) -> Result<usize>;
+    fn proposal_by_id(&self, id: &str) -> Result<Option<ProposalRow>>;
+    fn proposal_by_token_hash(&self, token_hash: &str) -> Result<Option<ProposalRow>>;
+    fn proposal_by_code_hash(&self, code_hash: &str) -> Result<Option<ProposalRow>>;
+    fn list_proposals(&self, principal: &str, instance: Option<&str>) -> Result<Vec<ProposalRow>>;
+    fn pending_proposal_count(&self, principal: &str, now: i64) -> Result<usize>;
+    fn rotate_proposal_code(&self, id: &str, code_hash: &str, now: i64) -> Result<usize>;
+    fn mark_proposal_delivered(&self, id: &str, message_id: &str, now: i64) -> Result<usize>;
+    fn begin_proposal_execution(&self, id: &str, now: i64) -> Result<usize>;
+    fn finish_proposal(&self, id: &str, status: &str, result: Option<&str>) -> Result<usize>;
+    fn cancel_proposal(&self, id: &str, now: i64) -> Result<usize>;
+    fn expire_proposals(&self, now: i64) -> Result<usize>;
 }
