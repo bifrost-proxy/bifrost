@@ -23,6 +23,9 @@ impl Binding {
 // interpreter, workspace path from configuration, or access to a parent turn.
 pub(in crate::handlers::im_gateway) struct Inbox {
     binding: Binding,
+    session: String,
+    port: Option<u16>,
+    sessions: Arc<ImAgentSessionManager>,
     console: Arc<Console>,
     dir: PathBuf,
     providers: Arc<ImProviderStore>,
@@ -39,6 +42,9 @@ impl Inbox {
     pub(in crate::handlers::im_gateway) fn new(s: &ImGatewayService, binding: Binding) -> Self {
         Self {
             binding,
+            session: fresh(),
+            port: s.proxy_port,
+            sessions: s.agent_session_manager.clone(),
             console: s.security.clone(),
             dir: s.data_dir.clone(),
             providers: s.provider_store.clone(),
@@ -96,29 +102,46 @@ impl Inbox {
         if plugin_reply::handle_private(&self.dir, client, &p, event, &session, &self.logs).await {
             return;
         }
-        let Some(msg) = &event.message else { return };
-        if !matches!(msg.raw_type.as_deref(), Some("text" | "1"))
-            || msg.root_id.is_some()
-            || msg.parent_id.is_some()
-            || msg.reply_to.is_some()
-            || msg.thread_id.is_some()
-            || msg.doc_comment.is_some()
-            || !msg.images.is_empty()
-            || !msg.files.is_empty()
-            || !msg.mentions.is_empty()
-        {
+        if !plain(event) {
             return;
         }
-        let reply = self
-            .command(event, &msg.text)
-            .await
-            .unwrap_or_else(|_| HELP.into());
+        let Some(msg) = &event.message else { return };
+        if (msg.text == "绑定管理" || msg.text.starts_with("执行管理 "))
+            && (!p.owner_auth_enabled || owner(&p) != event.source.user_id.as_deref())
+        {
+            tracing::warn!("private Manager command denied: sender mismatch");
+            return;
+        }
+        let reply = if crate::worker_runtime::im_gateway::is_im_gateway_worker_process() {
+            let Some(epoch) = self.binding.epoch.clone() else {
+                return;
+            };
+            let mut sanitized = event.clone();
+            sanitized.raw_digest = None;
+            if let Some(m) = &mut sanitized.message {
+                m.raw_content = None;
+            }
+            crate::worker_runtime::im_broker::manager_notice(epoch, self.session.clone(), sanitized)
+                .await
+        } else {
+            self.command(event, &msg.text).await.ok()
+        }
+        .unwrap_or_else(|| HELP.into());
         if self.live(event, |_, _, _| Ok(())).is_ok() {
             plugin_reply::notice(client, &p, event, &self.logs, reply).await;
         }
     }
 
     pub(super) async fn command(&self, event: &ImEvent, text: &str) -> Result<String> {
+        if text == "绑定管理"
+            || text.starts_with("执行管理 ")
+            || text.starts_with("停止任务 ")
+                && self
+                    .live(event, |_, policy, _| Ok(policy.pairing.verified()))
+                    .unwrap_or(false)
+        {
+            return self.manage(event, text).await;
+        }
         let plan = self.live(event, |p, policy, now| {
             if owner(p) != event.source.user_id.as_deref()
                 || event.received_at <= policy.since
@@ -129,6 +152,9 @@ impl Inbox {
             }
             match &policy.grant {
                 Grant::Management => {
+                    if policy.pairing.verified() {
+                        return Err(DENY);
+                    }
                     let id = text.strip_prefix("停止任务 ").ok_or(DENY)?;
                     let stop = self.prepare(p, id, now, policy.until.ok_or(DENY)?)?;
                     if policy.pending.len() >= 8
@@ -152,6 +178,14 @@ impl Inbox {
             );
         };
         let op = native::parse(text, &project).ok_or(DENY)?;
+        let action = match &op {
+            native::Operation::New => Operation::ProjectNew,
+            native::Operation::Read(_) => Operation::ProjectRead,
+            native::Operation::Write(..) => Operation::ProjectWrite,
+            native::Operation::Check => Operation::ProjectCheck,
+            native::Operation::Test => Operation::ProjectTest,
+        };
+        authorize(Caller::Project, action).map_err(|_| DENY)?;
         let result = workspace.execute(&project, op).await;
         self.live(event, |_, policy, now| {
             let Grant::Development {
@@ -172,6 +206,80 @@ impl Inbox {
             Ok(result.unwrap_or_else(|| {
                 "隔离操作失败，请检查项目、文件、语法或测试用例。未安装插件。".into()
             }))
+        })
+    }
+
+    async fn manage(&self, event: &ImEvent, text: &str) -> Result<String> {
+        enum Plan {
+            Notice(&'static str),
+            Run(owner::Launch, u64),
+        }
+        let plan = self.live(event, |p, policy, now| {
+            let execute = |policy: &mut Policy| {
+                if !plain(event)
+                    || !p.owner_auth_enabled
+                    || owner(p) != event.source.user_id.as_deref()
+                    || !matches!(policy.grant, Grant::Management)
+                    || event.received_at <= policy.since
+                    || event.received_at > now
+                    || now - event.received_at > 120_000
+                    || event.message.as_ref().is_none_or(|m| m.text != text)
+                {
+                    return Err(DENY);
+                }
+                let pair = text == "绑定管理";
+                policy
+                    .pairing
+                    .claim(event, &self.session, policy.since, now, pair)?;
+                if pair {
+                    policy.record(now, "bind", "Owner", "pending");
+                    return Ok(Plan::Notice(
+                        "请在两分钟内刷新本机「权限与审批」，核对当前通道和账号并确认本人私聊。",
+                    ));
+                }
+                if let Some(id) = text.strip_prefix("停止任务 ") {
+                    authorize(Caller::Owner, Operation::TaskStop).map_err(|_| DENY)?;
+                    let stop = self.prepare(p, id, now, policy.until.ok_or(DENY)?)?;
+                    if !self
+                        .active
+                        .abort_exact(&self.tasks, &stop.task, stop.handle, now)
+                    {
+                        return Err(STALE);
+                    }
+                    self.sessions.release_active(&stop.task.worker_session_key);
+                    policy.record(now, Operation::TaskStop.id(), id, "success");
+                    return Ok(Plan::Notice("已停止指定任务。"));
+                }
+                let (op, args) = owner::parse(text, self.port)?;
+                policy.record(now, op.id(), op.scope(), "authorized");
+                // Spawn under the same lock as claim and revoke. Never wait here.
+                let run = owner::launch(op, args, &self.dir)?;
+                Ok(Plan::Run(run, policy.since))
+            };
+            execute(policy).inspect_err(|_| policy.record(now, "manager", "private", "denied"))
+        })?;
+        let (mut run, since) = match plan {
+            Plan::Notice(msg) => return Ok(msg.into()),
+            Plan::Run(run, since) => (run, since),
+        };
+        let ok = matches!(tokio::time::timeout(std::time::Duration::from_secs(60),run.child.wait()).await,Ok(Ok(status)) if status.success());
+        let outcome = if ok { "success" } else { "failed" };
+        tracing::info!(operation=run.op.id(),risk=?run.op.risk(),outcome,"Owner command completed");
+        self.live(event, |_, policy, now| {
+            if policy.since != since || !policy.pairing.verified() {
+                return Err(DENY);
+            }
+            policy.record(now, run.op.id(), run.op.scope(), outcome);
+            Ok(format!(
+                "{} · {:?} · {}",
+                run.op.id(),
+                run.op.risk(),
+                if ok {
+                    "已执行"
+                } else {
+                    "未确认成功，请在本机核对，不要重复执行"
+                }
+            ))
         })
     }
 
@@ -235,4 +343,42 @@ pub(in crate::handlers::im_gateway) fn allowed(p: &ImProviderConfig, e: &ImEvent
         && (p.provider_type != ImProviderType::Feishu
             || owner(p) == Some(user)
             || p.effective_non_owner_dm_policy() == NonOwnerDmPolicy::Allow)
+}
+
+fn plain(event: &ImEvent) -> bool {
+    event.message.as_ref().is_some_and(|m| {
+        matches!(m.raw_type.as_deref(), Some("text" | "1"))
+            && m.root_id.is_none()
+            && m.parent_id.is_none()
+            && m.reply_to.is_none()
+            && m.thread_id.is_none()
+            && m.doc_comment.is_none()
+            && m.images.is_empty()
+            && m.files.is_empty()
+            && m.mentions.is_empty()
+            && m.text.len() <= 40_000
+    })
+}
+
+pub(crate) async fn control(
+    s: &ImGatewayService,
+    epoch: Epoch,
+    session: String,
+    event: ImEvent,
+) -> Option<String> {
+    if !plain(&event) || session.len() != 32 {
+        return None;
+    }
+    let mut inbox = Inbox::new(
+        s,
+        Binding {
+            manager: true,
+            epoch: Some(epoch),
+        },
+    );
+    inbox.session = session;
+    inbox
+        .command(&event, &event.message.as_ref()?.text)
+        .await
+        .ok()
 }

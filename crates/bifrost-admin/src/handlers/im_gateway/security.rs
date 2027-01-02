@@ -8,7 +8,10 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 
 pub(super) mod inbox;
+pub(crate) use inbox::control;
 mod native;
+mod owner;
+use bifrost_command::operation::{authorize, Caller, Operation};
 pub(super) use inbox::{Binding, Inbox};
 
 type Epoch = (String, String);
@@ -69,6 +72,8 @@ struct Policy {
     grant: Grant,
     since: u64,
     until: Option<u64>,
+    principal: Option<String>,
+    pairing: owner::Pairing,
     pending: Vec<Stop>,
     history: VecDeque<Value>,
 }
@@ -82,6 +87,8 @@ impl Policy {
             grant: Grant::Application,
             since: 0,
             until: None,
+            principal: None,
+            pairing: Default::default(),
             pending: vec![],
             history: VecDeque::new(),
         }
@@ -95,6 +102,7 @@ impl Policy {
 
     fn clear(&mut self) {
         self.pending.clear();
+        self.pairing = Default::default();
         self.grant = Grant::Application;
         self.until = None;
     }
@@ -122,7 +130,7 @@ impl Policy {
             Grant::Application => ("application", None, "host",
                 "仅已授权的业务操作。无通用模型、命令、文件或网络工具。"),
             Grant::Management => ("management", None, "host",
-                "仅本人私聊提议停止指定本机任务，每次需在本机复核。"),
+                "仅当前通道。绑定本人私聊并在本机确认后可直接执行 L0–L4，不逐次审批。委托操作仍受限。"),
             Grant::Development { project, .. } => ("development", Some(project), "codex",
                 "Codex 0.180.0 命名权限，临时项目可写，禁网络。仅创建、查看、写入、检查和测试。撤销后清空项目。"),
         };
@@ -145,6 +153,7 @@ impl Policy {
         };
         json!({
             "version": self.version, "providerId": provider, "serverTime": now,
+            "verified":self.pairing.verified(),"pairing":self.pairing.pending(now),
             "mode": mode, "project": project, "owner": self.subject, "expiresAt": self.until,
             "sandbox": {"available": available, "engine": engine, "detail": detail},
             "pending": pending, "audit": self.history
@@ -200,6 +209,10 @@ impl Policy {
                 self.until = Some(now + 1000 * ttl);
                 self.record(now, "configure", project.unwrap_or("授权"), mode);
             }
+            ("bind", None, None, None, Some(id)) if matches!(self.grant, Grant::Management) => {
+                self.pairing.bind(id, now)?;
+                self.record(now, "bind", "Owner", "success");
+            }
             ("approve" | "reject", None, None, None, Some(id))
                 if matches!(self.grant, Grant::Management) =>
             {
@@ -210,6 +223,7 @@ impl Policy {
                     self.record(now, "stop_task", resource, "rejected");
                 } else {
                     // Consume before acting. Never resolve a replacement run by name.
+                    authorize(Caller::ApprovedStop, Operation::TaskStop).map_err(|_| DENY)?;
                     self.record(now, "stop_task", resource, "approved");
                     if !service.active_manager_workers.abort_exact(
                         &service.manager_store,
@@ -266,13 +280,17 @@ impl Console {
             return Err(DENY);
         }
         let epoch = ImProviderStore::mailbox_epochs(dir, id).ok_or(DENY)?;
-        let owner = subject(&p);
+        let principal = owner(&p)
+            .filter(|_| p.owner_auth_enabled)
+            .map(str::to_owned);
+        let owner = principal.as_ref().and_then(|_| subject(&p));
         let mut all = self.policies.lock();
         let policy = all
             .entry(id.into())
             .or_insert_with(|| Policy::new(epoch.clone(), owner.clone()));
-        if policy.epoch != epoch || policy.subject != owner {
-            *policy = Policy::new(epoch, owner)
+        if policy.epoch != epoch || policy.principal != principal {
+            *policy = Policy::new(epoch, owner);
+            policy.principal = principal;
         }
         let now = now_ms();
         policy.expire(now);
@@ -319,7 +337,7 @@ impl Console {
             &service.data_dir,
             &service.provider_store,
             id,
-            |_, policy, now| {
+            |p, policy, now| {
                 if let Some(c) = change {
                     policy.apply(service, c, workspace, now)?;
                     if let Some(ttl) = c.ttl_seconds {
@@ -336,7 +354,15 @@ impl Console {
                         });
                     }
                 }
-                Ok(policy.snapshot(id, now, self.sandbox.get() == Some(&true)))
+                let mut result = policy.snapshot(id, now, self.sandbox.get() == Some(&true));
+                result["channel"] = json!(p.provider_type);
+                result["effective"] = json!(
+                    service.agent_config_store.load().enabled
+                        && policy.subject.is_some()
+                        && (policy.pairing.verified()
+                            || matches!(policy.grant, Grant::Development { .. }))
+                );
+                Ok(result)
             },
         )
     }

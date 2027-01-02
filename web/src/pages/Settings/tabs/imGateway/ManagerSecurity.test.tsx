@@ -22,6 +22,10 @@ const now = Date.UTC(2032, 0, 1);
 const standard: SecuritySnapshot = {
   providerId: "example",
   version: "v1",
+  channel: "feishu",
+  verified: false,
+  effective: false,
+  pairing: null,
   serverTime: now,
   mode: "application",
   owner: "o***42",
@@ -116,6 +120,23 @@ afterEach(async () => {
 });
 
 describe("Manager permissions", () => {
+  it("confirms one specific provider and pairing version, never an identity supplied by the browser", async () => {
+    vi.mocked(get).mockResolvedValue({
+      ...admin,
+      pairing: { id: "p1", expiresAt: now + 120000 },
+    });
+    await open();
+    expect(document.body.textContent).toContain("feishu · example");
+    await click(query('[data-testid="bind-owner"]'));
+    expect(document.body.textContent).toContain("L0");
+    await click(modalOk());
+    expect(vi.mocked(post).mock.calls[0][1]).toEqual({
+      providerId: "example",
+      version: "v2",
+      op: "bind",
+      id: "p1",
+    });
+  });
   it("reads only on open, blocks unsupported development and confirms a scoped timed grant", async () => {
     await open();
     expect(get).toHaveBeenCalledWith(

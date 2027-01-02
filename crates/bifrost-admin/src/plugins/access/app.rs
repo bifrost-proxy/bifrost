@@ -413,16 +413,16 @@ pub(in crate::plugins) fn run(
     let actor = authenticate(&tx, &token)?;
     let value = match request {
         Command::Invoke { operation } => {
-            if !matches!(
-                operation.as_ref(),
-                Op::List {}
-                    | Op::Describe { .. }
-                    | Op::Run { .. }
-                    | Op::Approval(_)
-                    | Op::View { reply: false, .. }
-            ) {
-                return Err(Error::Denied);
-            }
+            use bifrost_command::operation::{authorize, Caller, Operation};
+            let action = match operation.as_ref() {
+                Op::List {} => Operation::PluginList,
+                Op::Describe { .. } => Operation::PluginDescribe,
+                Op::Run { .. } => Operation::PluginRun,
+                Op::Approval(_) => Operation::PluginApproval,
+                Op::View { reply: false, .. } => Operation::PluginView,
+                _ => return Err(Error::Denied),
+            };
+            authorize(Caller::Plugin, action).map_err(|_| Error::Denied)?;
             tx.commit()?;
             let (value, changed) = dispatch(db, &token, *operation)?;
             return Ok((value, changed, None));

@@ -65,6 +65,10 @@ function Identity({ s }: { s: SecuritySnapshot }) {
 export function Effective({ snapshot: s, now, busy, commit }: AccessProps) {
   const { t } = useI18n();
   const [revoking, setRevoking] = useState(false);
+  const [pair, setPair] = useState<string>();
+  const live = s.expiresAt !== null && s.expiresAt > now;
+  const canBind = live && s.pairing && s.pairing.expiresAt > now && !busy;
+
   return (
     <section className={styles.box}>
       <div className={styles.row}>
@@ -90,12 +94,28 @@ export function Effective({ snapshot: s, now, busy, commit }: AccessProps) {
         )}
       </div>
       <dl className={styles.details}>
-        {s.owner && (
-          <>
-            <dt>{t("imGateway.manager.security.owner")}</dt>
-            <dd>{s.owner}</dd>
-          </>
-        )}
+        <dt>{t("imGateway.manager.security.provider")}</dt>
+        <dd>
+          <bdi>
+            {s.channel} · {s.providerId}
+          </bdi>
+        </dd>
+        <dt>{t("imGateway.manager.security.identity")}</dt>
+        <dd>
+          <bdi>{s.owner ?? "—"}</bdi>
+        </dd>
+        <dt>{t("imGateway.manager.security.authority")}</dt>
+        <dd>
+          {s.effective && live ? (
+            <Tag color="success">
+              {s.verified
+                ? "Owner · L0–L4"
+                : t("imGateway.manager.security.development")}
+            </Tag>
+          ) : (
+            t("imGateway.manager.security.inactive")
+          )}
+        </dd>
         {s.project && (
           <>
             <dt>{t("imGateway.manager.security.project")}</dt>
@@ -117,6 +137,51 @@ export function Effective({ snapshot: s, now, busy, commit }: AccessProps) {
           {s.sandbox.detail}
         </dd>
       </dl>
+      {s.mode === "management" && s.owner && live && (
+        <Alert
+          type={s.verified ? "success" : "warning"}
+          showIcon
+          title={t(
+            s.verified
+              ? "imGateway.manager.security.ownerCommand"
+              : "imGateway.manager.security.pairHint",
+          )}
+          description={
+            s.pairing && (
+              <div className={styles.row}>
+                <Deadline at={s.pairing.expiresAt} now={now} />
+                <Button
+                  danger
+                  disabled={!canBind}
+                  data-testid="bind-owner"
+                  onClick={() => setPair(s.pairing?.id)}
+                >
+                  {t("imGateway.manager.security.bind")}
+                </Button>
+              </div>
+            )
+          }
+        />
+      )}
+      <Modal
+        centered
+        open={!!pair && pair === s.pairing?.id}
+        onCancel={() => setPair(undefined)}
+        title={t("imGateway.manager.security.bind")}
+        okText={t("imGateway.manager.security.confirm")}
+        okButtonProps={{ danger: true, disabled: !canBind }}
+        cancelButtonProps={{ autoFocus: true }}
+        onOk={() => {
+          if (pair && pair === s.pairing?.id && canBind)
+            commit({ op: "bind", id: pair });
+          setPair(undefined);
+        }}
+      >
+        <dl className={styles.details}>
+          <Identity s={s} />
+        </dl>
+        <p>{t("imGateway.manager.security.managementHint")}</p>
+      </Modal>
       {!s.owner && (
         <Alert
           showIcon
@@ -417,6 +482,7 @@ export function ApprovalQueue({ snapshot: s, now, busy, commit }: AccessProps) {
 }
 
 const labels = [
+  "bind",
   "configure",
   "revoke",
   "stop_task",

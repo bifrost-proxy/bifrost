@@ -825,8 +825,13 @@ impl WeixinProvider {
                 files,
                 reply_to,
                 raw_type: Some(raw_type),
+                create_time: Self::string_or_number_field(
+                    &update,
+                    &["create_time_ms", "create_time"],
+                )
+                .and_then(|v| v.parse::<u64>().ok())
+                .map(|n| if n < 10_000_000_000 { n * 1000 } else { n }),
                 raw_content: Some(update),
-                create_time: None,
                 update_time: None,
                 root_id: None,
                 parent_id: None,

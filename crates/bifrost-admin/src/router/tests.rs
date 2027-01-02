@@ -1331,3 +1331,40 @@ fn manager_console_checks_local_transport_origin_and_csrf_independently() {
         assert!(!console_access(&r, loopback_peer(), "synthetic"), "{key}");
     }
 }
+
+#[test]
+fn scoped_credentials_never_reach_other_admin_routes() {
+    let routes = [
+        ("agent", "x-bifrost-plugin", "/api/plugins"),
+        ("member", "x-bifrost-plugin", "/api/plugins"),
+        (
+            "mailbox",
+            "x-bifrost-mailbox-capability",
+            "/api/im-gateway/manager/mailbox/send",
+        ),
+    ];
+    for (kind, header, allowed) in routes {
+        let req = Request::builder()
+            .header("x-bifrost-delegated", kind)
+            .header(header, "synthetic")
+            .body(())
+            .unwrap();
+        assert!(valid_transport(&req, allowed));
+        for path in [
+            "/api/traffic",
+            "/api/plugins/app",
+            "/api/security/csrf",
+            "/api/im-gateway/manager/security",
+            "/api/im-gateway/manager/tasks/spawn",
+        ] {
+            assert!(!valid_transport(&req, path));
+        }
+    }
+    for tag in ["Owner", "unknown", "agent"] {
+        let req = Request::builder()
+            .header("x-bifrost-delegated", tag)
+            .body(())
+            .unwrap();
+        assert!(!valid_transport(&req, "/api/plugins"));
+    }
+}

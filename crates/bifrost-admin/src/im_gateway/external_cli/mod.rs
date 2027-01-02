@@ -1960,6 +1960,10 @@ fn apply_command_environment(command: &mut Command, env: &BTreeMap<String, Strin
         command.env(key, value);
     }
     command.env_remove("BIFROST_PLUGIN_TOKEN");
+    command
+        .env_remove(crate::worker_runtime::im_broker::BROKER_TOKEN_ENV)
+        .env_remove(crate::worker_runtime::im_broker::BROKER_ADDR_ENV)
+        .env_remove("BIFROST_IM_INBOX_CAPABILITY");
 }
 
 fn has_explicit_path_environment(env: &BTreeMap<String, String>) -> bool {

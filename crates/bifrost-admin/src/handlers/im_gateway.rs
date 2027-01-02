@@ -58,7 +58,7 @@ mod owner_approval_tests;
 mod plugin_reply;
 mod providers;
 pub(crate) mod schedules;
-mod security;
+pub(crate) mod security;
 mod service;
 mod thread_auto_follow;
 mod utils;

@@ -239,6 +239,38 @@ async fn plugins_http_limits_authorization_and_conflict() {
         handle_at(req, None, lab.dir.path().into())
     };
     let key = &lab.key;
+    let member = lab.ok(mount("agent-test"))["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let delegated = |role: &str, token: &str, v: Value| {
+        let req = Request::post("/api/plugins")
+            .header("x-bifrost-plugin", token)
+            .header("x-bifrost-delegated", role)
+            .body(http_body_util::Full::new(bytes::Bytes::from(v.to_string())))
+            .unwrap();
+        handle_at(req, None, lab.dir.path().into())
+    };
+    for role in ["agent", "member", "owner", "unknown"] {
+        assert_eq!(
+            delegated(role, key, paint("http")).await.status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    assert_eq!(
+        delegated("member", &member, read("a")).await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        delegated("agent", &member, paint("http")).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        delegated("member", &member, json!({"op":"disable","plugin":"studio"}))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
     let first = post(key, paint("http")).await;
     assert_eq!(first.status(), StatusCode::OK);
     assert_eq!(first.headers()["cache-control"], "no-store");

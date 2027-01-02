@@ -242,3 +242,64 @@ enabled = false
         Some("隔离项目操作成功。未安装或授权插件。".into())
     }
 }
+
+// Unit contract for the launcher protocol only. The platform sandbox and its
+// denial probes are verified separately by verified_native_manager_turn.
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn project_runner_checks_argv_io_and_result_bounds() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let codex = root.path().join("launcher");
+    fs::create_dir_all(root.path().join("project/tmp")).unwrap();
+    fs::create_dir_all(root.path().join("runner")).unwrap();
+    fs::write(
+        &codex,
+        r#"#!/bin/sh
+set -eu
+test "$1 $2 $3 $4" = "sandbox -P bifrost-dev -C"
+test "$6" = "--"
+test "$HOME" = "$CODEX_HOME"
+test "$BIFROST_DATA_DIR" = "$TMPDIR/data"
+test -z "${BIFROST_MAILBOX_CAPABILITY:-}${BIFROST_MANAGER_TASK_ID:-}${BIFROST_PLUGIN_TOKEN:-}"
+shift 6
+case "$1" in
+  /test/cli)
+    test "$2 $3" = "plugin dev"
+    test "$5" = "package"
+    case "$4" in
+      new) test "$6 $7 $8" = "--id journal --json"; mkdir package;;
+      check) test "$6" = "--json"; test -s package/main.js;;
+      test) test "$6" = "--json"; test -s package/tests.json;;
+      *) exit 1;;
+    esac;;
+  /bin/cat|/bin/sh) exec "$@";;
+  *) exit 1;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o700)).unwrap();
+    let w = Workspace {
+        root,
+        codex,
+        cli: "/test/cli".into(),
+    };
+    let run = |op| w.execute("journal", op);
+    assert!(run(Operation::New).await.is_some());
+    assert!(run(Operation::Check).await.is_none());
+    let data = "$(echo script)\n[1,2]";
+    assert!(run(Operation::Write("main.js", data)).await.is_some());
+    assert_eq!(
+        run(Operation::Read("main.js")).await.unwrap(),
+        format!("main.js\n{data}")
+    );
+    assert!(run(Operation::Check).await.is_some());
+    assert!(run(Operation::Test).await.is_none());
+    assert!(run(Operation::Write("tests.json", "[]")).await.is_some());
+    assert!(run(Operation::Test).await.is_some());
+    for size in [32769, 65537] {
+        fs::write(w.project().join("package/view.js"), vec![b'A'; size]).unwrap();
+        assert!(run(Operation::Read("view.js")).await.is_none());
+    }
+}

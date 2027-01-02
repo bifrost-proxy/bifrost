@@ -477,6 +477,13 @@ where
     } else {
         None
     };
+    use bifrost_command::operation::{authorize, plugin_operation, Caller, DELEGATED_HEADER};
+    let delegated = match req.headers().get(DELEGATED_HEADER).map(|v| v.as_bytes()) {
+        None => None,
+        Some(b"agent") if browser.is_none() => Some(true),
+        Some(b"member") if browser.is_none() => Some(false),
+        _ => return error_response(StatusCode::FORBIDDEN, "invalid plugin delegation"),
+    };
     let token = access::credential(&req);
     if token.is_none() && browser.is_none() {
         return error_response(StatusCode::FORBIDDEN, "missing plugin token");
@@ -499,8 +506,29 @@ where
         if let Some(browser) = browser {
             return access::app::run(&mut db, browser, token.as_deref(), &data);
         }
+        let token=token.as_deref().ok_or(Error::Denied)?;
         let op = serde_json::from_slice(&data)?;
-        let (v, changed) = dispatch(&mut db, token.as_deref().ok_or(Error::Denied)?, op)?;
+        // Decode the strict RPC first. Duplicate discriminators are never
+        // classified via Value's last-key-wins representation.
+        let operation=plugin_operation(&serde_json::from_slice(&data)?);
+        let actor=authenticate(&db,token)?;
+        let role=actor.role.as_str();
+        let authorized=match delegated {
+            Some(true)=>matches!(role,"assistant"|"manager"|"worker"),
+            Some(false)=>matches!(role,"member"|"space"),
+            None=>true,
+        } && (if role=="owner" && delegated.is_none(){
+            // Native plugin lifecycle only, never a system Owner. Dispatch
+            // re-authenticates inside its transaction and enforces the ACL.
+            operation!=bifrost_command::operation::Operation::Unknown
+        } else {authorize(Caller::Plugin,operation).is_ok()});
+        if !authorized {
+            tracing::warn!(operation=operation.id(),risk=?operation.risk(),"plugin transport denied");
+            return Err(Error::Denied);
+        }
+        let result=dispatch(&mut db,token,op);
+        tracing::info!(operation=operation.id(),risk=?operation.risk(),success=result.is_ok(),"plugin transport");
+        let (v, changed)=result?;
         Ok((v, changed, None))
     })
     .await;

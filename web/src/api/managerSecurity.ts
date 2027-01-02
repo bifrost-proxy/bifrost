@@ -15,7 +15,7 @@ export type SecurityChange =
     }
   | { op: "configure"; mode: "management"; ttlSeconds: number }
   | { op: "revoke" }
-  | { op: "approve" | "reject"; id: string };
+  | { op: "bind" | "approve" | "reject"; id: string };
 
 export interface PendingAction {
   id: string;
@@ -28,6 +28,10 @@ export interface PendingAction {
 }
 
 export interface SecuritySnapshot {
+  channel: "feishu" | "weixin";
+  effective: boolean;
+  verified: boolean;
+  pairing: { id: string; expiresAt: number } | null;
   providerId: string;
   version: string;
   serverTime: number;
@@ -81,6 +85,16 @@ function validate(s: SecuritySnapshot, providerId: string) {
   if (
     !s ||
     s.providerId !== providerId ||
+    !["feishu", "weixin"].includes(s.channel) ||
+    typeof s.effective !== "boolean" ||
+    typeof s.verified !== "boolean" ||
+    (s.pairing !== null &&
+      (!s.pairing ||
+        !text(s.pairing.id) ||
+        !timestamp(s.pairing.expiresAt) ||
+        s.verified)) ||
+    ((s.pairing || s.verified) && (s.mode !== "management" || !s.owner)) ||
+    (s.effective && (!s.owner || (s.mode !== "development" && !s.verified))) ||
     !text(s.version) ||
     !timestamp(s.serverTime) ||
     (s.owner !== null && !text(s.owner)) ||

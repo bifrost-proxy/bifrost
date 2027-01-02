@@ -20,6 +20,7 @@ static SERVER: OnceLock<tokio::sync::Mutex<Option<BrokerServer>>> = OnceLock::ne
 #[derive(Debug, Clone)]
 pub(crate) struct BrokerEndpoint {
     pub addr: String,
+    pub inbox_key: String,
     pub token: String,
 }
 
@@ -31,6 +32,13 @@ struct BrokerServer {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum BrokerRequest {
+    Manager {
+        token: String,
+        capability: String,
+        epoch: (String, String),
+        session: String,
+        event: Box<crate::im_gateway::ImEvent>,
+    },
     Run {
         token: String,
         runs_root: String,
@@ -57,6 +65,9 @@ enum BrokerRequest {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum BrokerResponse {
+    Notice {
+        text: Option<String>,
+    },
     Progress {
         event: ExternalCliProgressEvent,
     },
@@ -92,7 +103,8 @@ fn terminal_result_for_broker(result: ExternalCliRunResult) -> ExternalCliRunRes
 impl BrokerRequest {
     fn token(&self) -> &str {
         match self {
-            Self::Run { token, .. }
+            Self::Manager { token, .. }
+            | Self::Run { token, .. }
             | Self::Guide { token, .. }
             | Self::ModelUpdate { token, .. }
             | Self::Stop { token, .. } => token,
@@ -114,6 +126,7 @@ pub(crate) async fn ensure_main_broker() -> Result<BrokerEndpoint, String> {
         .await
         .map_err(|error| format!("bind IM Agent main broker: {error}"))?;
     let endpoint = BrokerEndpoint {
+        inbox_key: uuid::Uuid::new_v4().to_string(),
         addr: listener
             .local_addr()
             .map_err(|error| format!("read IM Agent broker address: {error}"))?
@@ -175,7 +188,51 @@ pub(crate) async fn broker_test_lock() -> tokio::sync::MutexGuard<'static, ()> {
     guard
 }
 
+// Independent of the runner broker token. Only the IM transport receives it.
+// It is consumed before the worker starts its runtime or creates any children.
+const CONTROL_ENV: &str = "BIFROST_IM_INBOX_CAPABILITY";
+static INBOX: OnceLock<String> = OnceLock::new();
+
+static HOST: parking_lot::RwLock<std::sync::Weak<crate::handlers::im_gateway::ImGatewayService>> =
+    parking_lot::RwLock::new(std::sync::Weak::new());
+
+pub(crate) fn attach(service: &crate::handlers::im_gateway::SharedImGatewayService) {
+    *HOST.write() = Arc::downgrade(service);
+}
+
+pub(super) fn take_inbox() {
+    if let Ok(cap) = std::env::var(CONTROL_ENV) {
+        std::env::remove_var(CONTROL_ENV);
+        let _ = INBOX.set(cap);
+    }
+}
+
+pub(crate) async fn manager_notice(
+    epoch: (String, String),
+    session: String,
+    event: crate::im_gateway::ImEvent,
+) -> Option<String> {
+    let capability = INBOX.get()?.clone();
+    match request_control_via_main_broker(|token| BrokerRequest::Manager {
+        token,
+        capability,
+        epoch,
+        session,
+        event: Box::new(event),
+    })
+    .await
+    .ok()?
+    {
+        BrokerResponse::Notice { text } => text,
+        _ => None,
+    }
+}
+
 pub(crate) fn configure_worker_env(spec: &mut super::WorkerSpawnSpec, endpoint: &BrokerEndpoint) {
+    // get_or_start can prepare several specs for the same running process.
+    // Only rotate the capability when the broker actually changes.
+    spec.env
+        .insert(CONTROL_ENV.to_string(), endpoint.inbox_key.clone());
     spec.env
         .insert(BROKER_ADDR_ENV.to_string(), endpoint.addr.clone());
     spec.env
@@ -222,7 +279,8 @@ pub(crate) async fn run_via_main_broker(
                 }
             }
             BrokerResponse::Result { result } => return Ok(*result),
-            BrokerResponse::GuideResult { .. }
+            BrokerResponse::Notice { .. }
+            | BrokerResponse::GuideResult { .. }
             | BrokerResponse::ModelUpdateResult { .. }
             | BrokerResponse::StopResult { .. } => {
                 return Err("IM Agent broker returned an unexpected control response".to_string())
@@ -325,6 +383,27 @@ async fn serve_connection(stream: TcpStream, expected_token: &str) -> Result<(),
         return Ok(());
     }
     match request {
+        BrokerRequest::Manager {
+            capability,
+            epoch,
+            session,
+            event,
+            ..
+        } => {
+            let permitted = broker_server().lock().await.as_ref().is_some_and(|server| {
+                server.endpoint.token == expected_token
+                    && server.endpoint.inbox_key == capability
+                    && !server.task.is_finished()
+            });
+            let service = HOST.read().upgrade().filter(|_| permitted);
+            let text = if let Some(service) = service {
+                crate::handlers::im_gateway::security::control(&service, epoch, session, *event)
+                    .await
+            } else {
+                None
+            };
+            write_frame(&mut write_half, &BrokerResponse::Notice { text }).await
+        }
         BrokerRequest::Run {
             runs_root, request, ..
         } => serve_run_connection(reader, write_half, runs_root, *request).await,
@@ -594,11 +673,16 @@ mod tests {
         assert_eq!(spec.env.get(BROKER_ADDR_ENV), Some(&endpoint.addr));
         assert_eq!(spec.env.get(BROKER_TOKEN_ENV), Some(&endpoint.token));
 
+        let key = spec.env.get(CONTROL_ENV).unwrap().clone();
+        configure_worker_env(&mut spec, &endpoint);
+        assert_eq!(spec.env.get(CONTROL_ENV), Some(&key));
+        assert_ne!(key, endpoint.token);
         let stale = broker_server().lock().await.take().unwrap();
         stale.task.abort();
         let _ = stale.task.await;
         let recovered = ensure_main_broker().await.unwrap();
         assert_ne!(recovered.token, endpoint.token);
+        assert_ne!(recovered.inbox_key, endpoint.inbox_key);
     }
 
     #[cfg(unix)]

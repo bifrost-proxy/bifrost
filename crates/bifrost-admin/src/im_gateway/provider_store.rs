@@ -138,6 +138,8 @@ impl ImProviderStore {
                 || existing.is_manager_mode() != provider.is_manager_mode()
                 || existing.event_connection_enabled != provider.event_connection_enabled
                 || existing.enabled != provider.enabled
+                || existing.base_url != provider.base_url
+                || existing.secret_ref != provider.secret_ref
                 || existing.app_id != provider.app_id
                 || existing.provider_type != provider.provider_type
                 || existing.owner_open_id != provider.owner_open_id

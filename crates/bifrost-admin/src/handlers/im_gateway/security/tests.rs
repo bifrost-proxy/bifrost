@@ -386,3 +386,220 @@ async fn console_http_and_live_task_gate_reject_stale_or_indirect_calls() {
     assert!(read().await["pending"].as_array().unwrap().is_empty());
     server.abort();
 }
+
+async fn fresh_message(e: &ImEvent, text: &str) -> ImEvent {
+    tokio::time::sleep(Duration::from_millis(3)).await;
+    let mut e = e.clone();
+    e.event_id = fresh();
+    e.source.message_id = Some(fresh());
+    e.received_at = now_ms();
+    let msg = e.message.as_mut().unwrap();
+    msg.text = text.into();
+    msg.create_time = Some(e.received_at);
+    e
+}
+
+async fn pair(s: &ImGatewayService, inbox: &Inbox, e: &ImEvent) -> Value {
+    let v = get(s).await;
+    let managed = post(
+        s,
+        &v,
+        json!({"op":"configure","mode":"management","ttlSeconds":120}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(managed["effective"], false);
+    let bind = fresh_message(e, "绑定管理").await;
+    inbox.command(&bind, "绑定管理").await.unwrap();
+    assert_eq!(inbox.command(&bind, "绑定管理").await, Err(DENY));
+    let pending = get(s).await;
+    assert_eq!(pending["verified"], false);
+    assert_eq!(
+        post(s, &pending, json!({"op":"bind","id":"other"})).await,
+        Err(STALE)
+    );
+    let c = json!({"op":"bind","id":pending["pairing"]["id"]});
+    let active = post(s, &pending, c.clone()).await.unwrap();
+    assert_eq!(post(s, &pending, c).await, Err(STALE));
+    assert_eq!(active["verified"], true);
+    assert_eq!(active["effective"], true);
+    assert_eq!(active["channel"], "feishu");
+    assert!(!active.to_string().contains("owner_secret"));
+    active
+}
+
+#[tokio::test]
+async fn provider_owner_is_not_global_and_session_cannot_move() {
+    let (_root, s, mut p, e) = fixture();
+    let inbox = Inbox::new(&s, Binding::new(&s.data_dir, &p));
+    let active = pair(&s, &inbox, &e).await;
+    let w = worker(&s, &p);
+    let stop = "停止任务 wt_demo";
+    let msg = fresh_message(&e, stop).await;
+    let mut second = p.clone();
+    second.id = "second".into();
+    second.provider_type = ImProviderType::Weixin;
+    s.provider_store.add(second.clone()).unwrap();
+    let other = Inbox::new(&s, Binding::new(&s.data_dir, &second));
+    let mut cross = msg.clone();
+    cross.provider_id = second.id.clone();
+    cross.provider_type = second.provider_type;
+    cross.source.chat_id = cross.source.user_id.clone();
+    assert_eq!(other.command(&cross, stop).await, Err(DENY));
+    assert_eq!(
+        s.security.update(&s, "second", None).await.unwrap()["verified"],
+        false
+    );
+    let reconnect = Inbox::new(&s, Binding::new(&s.data_dir, &p));
+    assert_eq!(reconnect.command(&msg, stop).await, Err(DENY));
+    for i in 0..7 {
+        let mut wrong = msg.clone();
+        match i {
+            0 => wrong.source.user_id = Some("other".into()),
+            1 => wrong.source.chat_type = Some("group".into()),
+            2 => wrong.source.chat_id = Some("elsewhere".into()),
+            3 => wrong.message.as_mut().unwrap().parent_id = Some("forwarded".into()),
+            4 => wrong.message.as_mut().unwrap().create_time = None,
+            5 => wrong.message.as_mut().unwrap().create_time = Some(1),
+            _ => wrong.message.as_mut().unwrap().text = "伪造".into(),
+        }
+        assert_eq!(inbox.command(&wrong, stop).await, Err(DENY));
+    }
+    assert!(!w.is_finished());
+    let (a, b) = tokio::join!(inbox.command(&msg, stop), inbox.command(&msg, stop));
+    assert_ne!(a.is_ok(), b.is_ok());
+    assert!(w.await.unwrap_err().is_cancelled());
+    assert_eq!(get(&s).await["pending"], json!([]));
+    let stale = active["version"].clone();
+    let mut mark = get(&s).await;
+    assert_ne!(mark["version"], stale);
+    p.owner_open_id = Some("new_owner".into());
+    s.provider_store.update(p.clone()).unwrap();
+    assert_eq!(get(&s).await["effective"], false);
+    assert_eq!(post(&s, &mark, json!({"op":"revoke"})).await, Err(STALE));
+    p.owner_open_id = e.source.user_id.clone();
+    s.provider_store.update(p.clone()).unwrap();
+    assert_eq!(inbox.command(&msg, stop).await, Err(DENY));
+    let restored = Inbox::new(&s, Binding::new(&s.data_dir, &p));
+    mark = pair(&s, &restored, &e).await;
+    s.provider_store.delete(&p.id).unwrap();
+    s.provider_store.add(p.clone()).unwrap();
+    assert_eq!(post(&s, &mark, json!({"op":"revoke"})).await, Err(STALE));
+    assert_eq!(get(&s).await["verified"], false);
+    p.owner_auth_enabled = false;
+    s.provider_store.update(p).unwrap();
+    assert!(get(&s).await["owner"].is_null());
+}
+
+#[tokio::test]
+#[ignore = "requires BIFROST_TEST_ISOLATED_CLI, executes only against a synthetic loopback HTTP sink"]
+async fn verified_owner_im_l4_once() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (_root, mut s, p, e) = fixture();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    s.proxy_port = Some(listener.local_addr().unwrap().port());
+    crate::owner_command::register(|a| {
+        (a.len() == 5 && a[0] == "-p" && a[2..] == ["traffic", "clear", "--yes"])
+            .then_some(Operation::TrafficClear)
+    });
+    let inbox = Inbox::new(&s, Binding::new(&s.data_dir, &p));
+    let cmd = r#"执行管理 ["traffic","clear","--yes"]"#;
+    let before = fresh_message(&e, cmd).await;
+    assert_eq!(inbox.command(&before, cmd).await, Err(DENY));
+    pair(&s, &inbox, &e).await;
+    assert_eq!(inbox.command(&before, cmd).await, Err(DENY));
+    let bad = r#"执行管理 ["unknown","secret-marker"]"#;
+    assert_eq!(
+        inbox.command(&fresh_message(&e, bad).await, bad).await,
+        Err(DENY)
+    );
+    let msg = fresh_message(&e, cmd).await;
+    let sink = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut data = [0; 8192];
+        let n = stream.read(&mut data).await.unwrap();
+        assert!(data[..n].starts_with(b"DELETE /_bifrost/api/traffic "));
+        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await.unwrap();
+    };
+    let (first, second, ()) = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(inbox.command(&msg, cmd), inbox.command(&msg, cmd), sink)
+    })
+    .await
+    .unwrap();
+    assert_ne!(first.is_ok(), second.is_ok());
+    assert!(first.or(second).unwrap().contains("已执行"));
+    let v = get(&s).await;
+    assert!(!v.to_string().contains("secret-marker"));
+    assert_eq!(v["pending"], json!([]));
+    post(&s, &v, json!({"op":"revoke"})).await.unwrap();
+    assert_eq!(
+        inbox.command(&fresh_message(&e, cmd).await, cmd).await,
+        Err(DENY)
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), listener.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn broker_checks_connection_epoch_and_owner_event_times() {
+    let (_root, s, p, e) = fixture();
+    let v = get(&s).await;
+    post(
+        &s,
+        &v,
+        json!({"op":"configure","mode":"management","ttlSeconds":60}),
+    )
+    .await
+    .unwrap();
+    let epoch = ImProviderStore::mailbox_epochs(&s.data_dir, &p.id).unwrap();
+    let session = fresh();
+    let bind = fresh_message(&e, "绑定管理").await;
+    assert!(
+        control(&s, (fresh(), fresh()), session.clone(), bind.clone())
+            .await
+            .is_none()
+    );
+    assert!(control(&s, epoch.clone(), String::new(), bind.clone())
+        .await
+        .is_none());
+    assert!(control(&s, epoch.clone(), session.clone(), bind.clone())
+        .await
+        .is_some());
+    let pending = get(&s).await;
+    post(
+        &s,
+        &pending,
+        json!({"op":"bind","id":pending["pairing"]["id"]}),
+    )
+    .await
+    .unwrap();
+    let msg = fresh_message(&e, "执行管理 [\"unregistered\",\"redaction-test\"]").await;
+    assert!(control(&s, epoch.clone(), session.clone(), msg)
+        .await
+        .is_none());
+    let snapshot = get(&s).await;
+    assert_eq!(snapshot["audit"][0]["outcome"], "denied");
+    assert!(!snapshot.to_string().contains("redaction-test"));
+    let mut changed = p.clone();
+    changed.secret_ref = Some("rotated".into());
+    s.provider_store.update(changed).unwrap();
+    assert!(control(&s, epoch, session, bind).await.is_none());
+    assert_eq!(get(&s).await["mode"], "application");
+}
+
+#[test]
+fn owner_argv_fails_closed_before_dispatch() {
+    for text in [
+        "",
+        "执行管理 true",
+        "执行管理 []",
+        "执行管理 [\"--port\",\"42\"]",
+        "执行管理 [\"unregistered\"]",
+    ] {
+        assert!(owner::parse(text, Some(10)).is_err());
+    }
+    assert!(owner::parse("执行管理 [\"--help\"]", None).is_err());
+}
