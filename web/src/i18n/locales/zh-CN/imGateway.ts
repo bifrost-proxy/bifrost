@@ -590,6 +590,21 @@ const zhCN: Record<keyof typeof en, string> = {
   "ownerGrants.riskCritical": "高危敏感",
   "ownerGrants.riskPublicRead": "公开只读",
   "ownerGrants.refresh": "刷新",
+  "securityMode.label": "安全模式",
+  "securityMode.ownerManager": "Owner 管家模式",
+  "securityMode.strictApplication": "严格应用模式",
+  "securityMode.ownerManagerOption": "Owner 管家模式（默认：已验证 Owner 保留完整 Agent Manager 能力）",
+  "securityMode.strictApplicationOption": "严格受限应用模式（仅允许已授权插件命令与本机临时权限授予）",
+  "securityMode.hint": "控制已连接 Manager 的安全隔离级别。个人工作区默认使用 Owner 管家模式；严格受限应用模式会锁定收件箱，管理与开发需通过本机权限面板或 CLI 临时授权。",
+  "securityMode.strictHint": "已选择严格受限应用模式：Manager 收件箱默认仅允许已授权业务插件命令，如需临时开发或管理权限，请通过「权限与审批」面板或 `bifrost agent security` 授予。",
+  "providerForm.coreSectionTitle": "核心关键配置",
+  "providerForm.coreSectionDesc": "一眼可见的常用配置：显示名称、启用状态、Owner 身份与鉴权、安全模式、非 Owner 私聊策略与工作模式。",
+  "providerForm.credentialsSubsection": "应用凭证",
+  "providerForm.advancedSectionTitle": "高级进阶配置",
+  "providerForm.advancedSectionDesc": "按主题分组：会话与并发、群聊协作与自动跟进、执行环境与提示词。",
+  "providerForm.groupSessionConcurrency": "会话与并发",
+  "providerForm.groupCollaboration": "群聊协作与自动跟进",
+  "providerForm.groupRuntimePrompts": "执行环境与提示词",
 };
 
 export default zhCN;

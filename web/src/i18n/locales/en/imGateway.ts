@@ -588,6 +588,21 @@ const en = {
   "ownerGrants.riskCritical": "Critical Sensitive",
   "ownerGrants.riskPublicRead": "Public Read",
   "ownerGrants.refresh": "Refresh",
+  "securityMode.label": "Security Mode",
+  "securityMode.ownerManager": "Owner Manager",
+  "securityMode.strictApplication": "Strict Application",
+  "securityMode.ownerManagerOption": "Owner Manager (Default — verified Owner keeps full Agent Manager workflow)",
+  "securityMode.strictApplicationOption": "Strict Application (Lock down connected Manager inbox to authorized plugins & temporary local grants)",
+  "securityMode.hint": "Controls connected Manager security isolation. Owner Manager is recommended for personal workspaces; Strict Application requires explicit local Console or CLI grants for management/dev operations.",
+  "securityMode.strictHint": "Strict Application mode is active: the Manager inbox only accepts authorized plugin commands unless you grant temporary development or management access via Permissions & approvals or `bifrost agent security`.",
+  "providerForm.coreSectionTitle": "Core Settings",
+  "providerForm.coreSectionDesc": "Essential identity, security mode, access control, and working mode.",
+  "providerForm.credentialsSubsection": "Application Credentials",
+  "providerForm.advancedSectionTitle": "Advanced Settings",
+  "providerForm.advancedSectionDesc": "Sessions & concurrency, group collaboration, runtime environment & instructions.",
+  "providerForm.groupSessionConcurrency": "Sessions & Concurrency",
+  "providerForm.groupCollaboration": "Group Collaboration & Auto-Follow",
+  "providerForm.groupRuntimePrompts": "Runtime Environment & Instructions",
 };
 
 export default en;

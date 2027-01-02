@@ -577,7 +577,8 @@ pub(crate) fn validate_client_command(command: &Commands) -> Result<()> {
                 | crate::cli::AgentCommands::Followups { .. }
                 | crate::cli::AgentCommands::Mailbox { .. }
                 | crate::cli::AgentCommands::Report(_)
-                | crate::cli::AgentCommands::Skills { .. },
+                | crate::cli::AgentCommands::Skills { .. }
+                | crate::cli::AgentCommands::Security { .. },
         }
         | Commands::Ca {
             action:

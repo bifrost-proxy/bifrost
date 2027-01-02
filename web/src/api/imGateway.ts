@@ -11,6 +11,7 @@ export type ConnectionState =
   | "failed";
 
 export type ImProviderAgentMode = "manager" | "direct";
+export type ImProviderSecurityMode = "owner_manager" | "strict_application";
 export type ImProviderManagerSessionScope = "unified" | "per_conversation";
 export type NonOwnerDmPolicy = "deny" | "allow" | "create_group";
 export type GroupThreadAutoFollowPolicy = "mention_only" | "auto_selective";
@@ -40,6 +41,7 @@ export interface ImProviderConfig {
   event_types: string[];
   agent_config?: {
     mode?: ImProviderAgentMode;
+    security_mode?: ImProviderSecurityMode;
     manager_session_scope?: ImProviderManagerSessionScope;
     manager_workspace?: string;
     manager_max_concurrency?: number;
@@ -751,6 +753,14 @@ export function effectiveProviderMode(
   provider: Pick<ImProviderConfig, "agent_config"> | null | undefined,
 ): ImProviderAgentMode {
   return provider?.agent_config?.mode === "direct" ? "direct" : "manager";
+}
+
+export function effectiveSecurityMode(
+  provider: Pick<ImProviderConfig, "agent_config"> | null | undefined,
+): ImProviderSecurityMode {
+  return provider?.agent_config?.security_mode === "strict_application"
+    ? "strict_application"
+    : "owner_manager";
 }
 
 export function effectiveManagerSessionScope(

@@ -1472,8 +1472,172 @@ pub enum AgentCommands {
         #[command(subcommand)]
         action: AgentSkillsCommands,
     },
+    #[command(
+        about = "Manage IM Agent Manager security permissions, Owner binding, approvals, and audit logs"
+    )]
+    Security {
+        #[command(subcommand)]
+        action: AgentSecurityCommands,
+    },
     #[command(hide = true, about = "Run isolated external runner worker over stdio")]
     ExternalRunnerWorker,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentSecurityConfigureMode {
+    /// Authorized plugin business operations only (no generic model, shell, file, or network tools)
+    Application,
+    /// Temporary isolated sandbox development for one project (requires --project and --ttl)
+    Development,
+    /// Temporary management access on this channel after Owner DM binding (requires --ttl)
+    Management,
+}
+
+#[derive(Subcommand, Clone, Debug)]
+pub enum AgentSecurityCommands {
+    #[command(
+        about = "Inspect Manager security snapshot, effective permission level, sandbox status, and pending items"
+    )]
+    Status {
+        #[arg(
+            long,
+            default_value = "feishu-main",
+            help = "IM provider ID (e.g. feishu-main, weixin-main)"
+        )]
+        provider: String,
+        #[arg(long, help = "Output raw JSON snapshot")]
+        json: bool,
+    },
+    #[command(
+        about = "Configure Manager permission scope (application | development --project --ttl | management --ttl)"
+    )]
+    Configure {
+        #[arg(
+            value_enum,
+            help = "Target permission mode: application, development, or management"
+        )]
+        mode: AgentSecurityConfigureMode,
+        #[arg(
+            long,
+            default_value = "feishu-main",
+            help = "IM provider ID (e.g. feishu-main, weixin-main)"
+        )]
+        provider: String,
+        #[arg(
+            long,
+            help = "Isolated project name for development mode (^[a-z][a-z0-9-]{0,47}$)"
+        )]
+        project: Option<String>,
+        #[arg(
+            long,
+            alias = "ttl-seconds",
+            help = "Grant lifetime in seconds (60..=3600, required for development/management)"
+        )]
+        ttl: Option<u64>,
+        #[arg(
+            long,
+            help = "Expected snapshot version for optimistic concurrency (auto-fetched if omitted)"
+        )]
+        version: Option<String>,
+        #[arg(long, help = "Output raw JSON snapshot")]
+        json: bool,
+    },
+    #[command(about = "Confirm Owner DM pairing binding for management mode")]
+    Bind {
+        #[arg(help = "Pending pairing ID shown by `security status`")]
+        pairing_id: String,
+        #[arg(
+            long,
+            default_value = "feishu-main",
+            help = "IM provider ID (e.g. feishu-main, weixin-main)"
+        )]
+        provider: String,
+        #[arg(
+            long,
+            help = "Expected snapshot version for optimistic concurrency (auto-fetched if omitted)"
+        )]
+        version: Option<String>,
+        #[arg(long, help = "Output raw JSON snapshot")]
+        json: bool,
+    },
+    #[command(
+        about = "Immediately revoke active permissions back to application mode and clear pending requests"
+    )]
+    Revoke {
+        #[arg(
+            long,
+            default_value = "feishu-main",
+            help = "IM provider ID (e.g. feishu-main, weixin-main)"
+        )]
+        provider: String,
+        #[arg(
+            long,
+            help = "Expected snapshot version for optimistic concurrency (auto-fetched if omitted)"
+        )]
+        version: Option<String>,
+        #[arg(long, help = "Output raw JSON snapshot")]
+        json: bool,
+    },
+    #[command(about = "List pending high-risk operations awaiting local admin approval")]
+    Pending {
+        #[arg(
+            long,
+            default_value = "feishu-main",
+            help = "IM provider ID (e.g. feishu-main, weixin-main)"
+        )]
+        provider: String,
+        #[arg(long, help = "Output raw JSON")]
+        json: bool,
+    },
+    #[command(about = "Approve and immediately execute a pending one-shot operation")]
+    Approve {
+        #[arg(help = "Pending approval ID shown by `security pending`")]
+        approval_id: String,
+        #[arg(
+            long,
+            default_value = "feishu-main",
+            help = "IM provider ID (e.g. feishu-main, weixin-main)"
+        )]
+        provider: String,
+        #[arg(
+            long,
+            help = "Expected snapshot version for optimistic concurrency (auto-fetched if omitted)"
+        )]
+        version: Option<String>,
+        #[arg(long, help = "Output raw JSON snapshot")]
+        json: bool,
+    },
+    #[command(about = "Reject a pending operation awaiting approval")]
+    Reject {
+        #[arg(help = "Pending approval ID shown by `security pending`")]
+        approval_id: String,
+        #[arg(
+            long,
+            default_value = "feishu-main",
+            help = "IM provider ID (e.g. feishu-main, weixin-main)"
+        )]
+        provider: String,
+        #[arg(
+            long,
+            help = "Expected snapshot version for optimistic concurrency (auto-fetched if omitted)"
+        )]
+        version: Option<String>,
+        #[arg(long, help = "Output raw JSON snapshot")]
+        json: bool,
+    },
+    #[command(about = "View recent Manager security audit log entries")]
+    Audit {
+        #[arg(
+            long,
+            default_value = "feishu-main",
+            help = "IM provider ID (e.g. feishu-main, weixin-main)"
+        )]
+        provider: String,
+        #[arg(long, help = "Maximum audit entries to display (newest first)")]
+        limit: Option<usize>,
+        #[arg(long, help = "Output raw JSON")]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Clone, Debug)]

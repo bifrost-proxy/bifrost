@@ -52,7 +52,7 @@ L0 仅为公开信息或协议入口。L1 受业务授权。L2 受隔离工程�
 | IM 命令 | 操作 |
 | --- | --- |
 | provider list/get/status/capabilities/scopes、target list、history events/runs/messages、messages list、read、chat list/info/members、reaction/pin/route list、schedule list/logs | sensitive.read |
-| provider add/update、owner-grants list/revoke/clear | credential.manage 或 permission.change |
+| provider add/update/enable/disable、owner-grants list/revoke/clear、security status/configure/bind/revoke/pending/approve/reject/audit | credential.manage 或 permission.change |
 | target add/update | provider.manage |
 | send、edit、forward、recall、reaction/pin add/delete | message.send |
 | provider/target/route/schedule delete、messages clear、media download | data.delete 或 data.export |
@@ -753,6 +753,15 @@ L0 仅为公开信息或协议入口。L1 受业务授权。L2 受隔离工程�
 | `agent skills delete` |  | leaf | `data.delete` | L4 |
 | `agent skills validate` |  | leaf | `config.manage` | L3 |
 | `agent skills test` |  | leaf | `remote.exec` | L4 |
+| `agent security` |  | group | `permission.change` | L4 |
+| `agent security status` |  | leaf | `permission.change` | L4 |
+| `agent security configure` |  | leaf | `permission.change` | L4 |
+| `agent security bind` |  | leaf | `permission.change` | L4 |
+| `agent security revoke` |  | leaf | `permission.change` | L4 |
+| `agent security pending` |  | leaf | `permission.change` | L4 |
+| `agent security approve` |  | leaf | `permission.change` | L4 |
+| `agent security reject` |  | leaf | `permission.change` | L4 |
+| `agent security audit` |  | leaf | `permission.change` | L4 |
 | `agent external-runner-worker` |  | hidden | `remote.exec` | L4 |
 | `client target` |  | group | `config.manage` | L3 |
 | `client target add` |  | leaf | `credential.manage` | L4 |

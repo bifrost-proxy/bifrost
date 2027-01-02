@@ -2770,3 +2770,222 @@ fn delivery_policy_cli_owner_window_reports_unavailable_and_quick_card_degrades_
     assert_eq!(parts[1]["type"], "card");
     assert_eq!(parts[1]["card"]["elements"][0]["content"], "note");
 }
+
+#[test]
+fn provider_add_and_update_parse_security_mode_owner_auth_and_enable_disable() {
+    let added = parse_provider_add_args(
+        "feishu-sec",
+        &[
+            "--type".into(),
+            "feishu".into(),
+            "--app-id".into(),
+            "cli_sec".into(),
+            "--secret".into(),
+            "sk_sec".into(),
+            "--security-mode".into(),
+            "strict-application".into(),
+            "--owner-auth".into(),
+            "true".into(),
+            "--non-owner-dm-policy".into(),
+            "create_group".into(),
+            "--disable".into(),
+            "--work-dir".into(),
+            "/tmp/repo".into(),
+        ],
+    )
+    .expect("parse add with security mode");
+    let create_body = added.clone().into_create_body();
+    assert_eq!(create_body["enabled"], json!(false));
+    assert_eq!(create_body["owner_auth_enabled"], json!(true));
+    assert_eq!(create_body["non_owner_dm_policy"], json!("create_group"));
+    assert_eq!(
+        create_body["agent_config"]["security_mode"],
+        json!("strict_application")
+    );
+    assert_eq!(create_body["agent_config"]["work_dir"], json!("/tmp/repo"));
+
+    let setup_body = build_setup_provider_body(&added, "feishu", "Codex");
+    assert_eq!(
+        setup_body["agent_config"]["security_mode"],
+        json!("strict_application")
+    );
+
+    let updated = parse_provider_update_args(&[
+        "--security-mode".into(),
+        "strict_application".into(),
+        "--owner-open-id".into(),
+        "ou_owner_99".into(),
+        "--owner-auth".into(),
+        "false".into(),
+        "--non-owner-dm-policy".into(),
+        "allow".into(),
+        "--mode".into(),
+        "manager".into(),
+        "--enable".into(),
+        "--runner".into(),
+        "Traex".into(),
+        "--work-dir".into(),
+        "/tmp/work".into(),
+    ])
+    .expect("parse update flags");
+    assert_eq!(updated["enabled"], json!(true));
+    assert_eq!(updated["owner_open_id"], json!("ou_owner_99"));
+    assert_eq!(updated["owner_auth_enabled"], json!(false));
+    assert_eq!(updated["non_owner_dm_policy"], json!("allow"));
+    assert_eq!(updated["agent_config"]["mode"], json!("manager"));
+    assert_eq!(
+        updated["agent_config"]["security_mode"],
+        json!("strict_application")
+    );
+    assert_eq!(updated["agent_config"]["runner"], json!("Traex"));
+    assert_eq!(updated["agent_config"]["work_dir"], json!("/tmp/work"));
+
+    let reset_sec = parse_provider_update_args(&["--security-mode".into(), "".into()])
+        .expect("empty security_mode clears to null");
+    assert_eq!(reset_sec["agent_config"]["security_mode"], Value::Null);
+
+    assert!(parse_provider_update_args(&["--security-mode".into(), "invalid".into()]).is_err());
+    assert!(parse_provider_update_args(&["--security-mode".into()]).is_err());
+    assert!(parse_provider_update_args(&["--enabled".into()]).is_err());
+    assert!(parse_provider_update_args(&["--enabled".into(), "maybe".into()]).is_err());
+    assert!(parse_provider_update_args(&["--mode".into()]).is_err());
+    assert!(parse_provider_update_args(&["--enable".into(), "--disable".into()]).is_err());
+    assert!(parse_provider_update_args(&["--owner-auth".into(), "maybe".into()]).is_err());
+    assert!(parse_provider_add_args("bad", &["--enable".into(), "--disable".into()]).is_err());
+
+    print_provider_detail(&json!({
+        "id": "feishu-full",
+        "provider_type": "feishu",
+        "display_name": "Full Feishu",
+        "enabled": true,
+        "event_connection_enabled": true,
+        "app_id": "cli_1234567890",
+        "secret_configured": true,
+        "owner_open_id": "ou_owner",
+        "owner_auth_enabled": true,
+        "non_owner_dm_policy": "create_group",
+        "agent_config": {
+            "mode": "manager",
+            "security_mode": "strict_application",
+            "manager_session_scope": "per_conversation",
+            "manager_workspace": "/tmp/ws",
+            "manager_max_concurrency": 6,
+            "chat_max_concurrency": 8,
+            "group_reply_in_thread": true,
+            "runner": "Codex",
+            "work_dir": "/tmp/repo"
+        }
+    }));
+}
+
+#[test]
+fn provider_enable_disable_update_and_security_im_commands_call_expected_http_endpoints() {
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let server = rt.block_on(MockServer::start());
+    let (host, port) = mock_server_host_port(&server);
+
+    rt.block_on(async {
+        Mock::given(method("PATCH"))
+            .and(path("/_bifrost/api/im-gateway/providers/feishu-main"))
+            .and(body_partial_json(json!({ "enabled": true })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "success": true })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("PATCH"))
+            .and(path("/_bifrost/api/im-gateway/providers/feishu-main"))
+            .and(body_partial_json(json!({ "enabled": false })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "success": true })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("PATCH"))
+            .and(path("/_bifrost/api/im-gateway/providers/feishu-sec"))
+            .and(body_partial_json(json!({
+                "agent_config": { "security_mode": "strict_application" }
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "success": true })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/_bifrost/api/im-gateway/manager/security"))
+            .and(query_param("providerId", "feishu-sec"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "version": "v1",
+                "providerId": "feishu-sec",
+                "channel": "feishu",
+                "effective": false,
+                "serverTime": 1_700_000_000_000u64,
+                "verified": false,
+                "pairing": null,
+                "mode": "application",
+                "project": null,
+                "owner": "Owner · 1234567890",
+                "expiresAt": null,
+                "sandbox": { "available": true, "engine": "host", "detail": "ok" },
+                "pending": [],
+                "audit": []
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+    });
+
+    handle_im_provider(
+        &host,
+        port,
+        &["enable".into(), "feishu-main".into(), "--json".into()],
+    )
+    .expect("provider enable");
+    handle_im_provider(&host, port, &["disable".into(), "feishu-main".into()])
+        .expect("provider disable");
+    handle_im_provider(
+        &host,
+        port,
+        &[
+            "update".into(),
+            "feishu-sec".into(),
+            "--security-mode".into(),
+            "strict_application".into(),
+            "--json".into(),
+        ],
+    )
+    .expect("provider update security_mode");
+    handle_im_command(
+        &host,
+        port,
+        &[
+            "security".into(),
+            "status".into(),
+            "--provider".into(),
+            "feishu-sec".into(),
+            "--json".into(),
+        ],
+    )
+    .expect("im security status");
+
+    assert!(is_im_context_help_request(&[
+        "security".into(),
+        "configure".into(),
+        "--help".into()
+    ]));
+    assert!(is_im_context_help_request(&[
+        "provider".into(),
+        "enable".into(),
+        "--help".into()
+    ]));
+    handle_im_command(&host, port, &["security".into(), "--help".into()])
+        .expect("im security help");
+    handle_im_command(
+        &host,
+        port,
+        &["provider".into(), "update".into(), "--help".into()],
+    )
+    .expect("im provider update help");
+
+    rt.block_on(server.verify());
+}

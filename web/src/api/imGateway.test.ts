@@ -6,6 +6,7 @@ import {
   effectiveOwnerAuthEnabled,
   effectiveManagerSessionScope,
   effectiveProviderMode,
+  effectiveSecurityMode,
   selectableRunnerIds,
   type ExternalCliGatewayConfig,
 } from "./imGateway";
@@ -119,5 +120,19 @@ describe("effectiveManagerSessionScope", () => {
     expect(
       effectiveManagerSessionScope({ agent_config: { manager_session_scope: "unified" } }),
     ).toBe("unified");
+  });
+});
+
+describe("effectiveSecurityMode", () => {
+  it("defaults to owner_manager unless explicitly configured as strict_application", () => {
+    expect(effectiveSecurityMode(undefined)).toBe("owner_manager");
+    expect(effectiveSecurityMode({})).toBe("owner_manager");
+    expect(effectiveSecurityMode({ agent_config: {} })).toBe("owner_manager");
+    expect(effectiveSecurityMode({ agent_config: { security_mode: "owner_manager" } })).toBe(
+      "owner_manager",
+    );
+    expect(
+      effectiveSecurityMode({ agent_config: { security_mode: "strict_application" } }),
+    ).toBe("strict_application");
   });
 });

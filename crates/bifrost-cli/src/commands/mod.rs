@@ -7,6 +7,7 @@ mod agent_manager;
 mod agent_peer_sessions;
 mod agent_report_relay;
 pub(crate) mod agent_schedule;
+pub(crate) mod agent_security;
 mod app;
 mod bifrost_file;
 pub mod breakpoint;

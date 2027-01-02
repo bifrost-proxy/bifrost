@@ -595,6 +595,221 @@ pub(super) fn provider_patch_forces_feishu_base_url() {
 }
 
 #[test]
+pub(super) fn provider_security_mode_create_patch_validate_and_sanitize() {
+    use crate::im_gateway::types::ImProviderSecurityMode;
+
+    assert_eq!(
+        ImProviderSecurityMode::parse("owner_manager"),
+        Some(ImProviderSecurityMode::OwnerManager)
+    );
+    assert_eq!(
+        ImProviderSecurityMode::parse("owner-manager"),
+        Some(ImProviderSecurityMode::OwnerManager)
+    );
+    assert_eq!(
+        ImProviderSecurityMode::parse("strict_application"),
+        Some(ImProviderSecurityMode::StrictApplication)
+    );
+    assert_eq!(
+        ImProviderSecurityMode::parse("STRICT-APPLICATION"),
+        Some(ImProviderSecurityMode::StrictApplication)
+    );
+    assert_eq!(ImProviderSecurityMode::parse("invalid"), None);
+    assert_eq!(
+        ImProviderSecurityMode::OwnerManager.as_str(),
+        "owner_manager"
+    );
+    assert_eq!(
+        ImProviderSecurityMode::StrictApplication.as_str(),
+        "strict_application"
+    );
+
+    // Creating a provider with ONLY agent_config.security_mode must survive normalization
+    let mut created = parse_provider_create_payload(serde_json::json!({
+        "id": "feishu-strict",
+        "provider_type": "feishu",
+        "display_name": "Feishu Strict",
+        "enabled": true,
+        "app_id": "cli_strict",
+        "app_secret": "sk_strict",
+        "event_connection_enabled": true,
+        "event_types": ["message.receive"],
+        "agent_config": {
+            "security_mode": "strict_application"
+        }
+    }))
+    .expect("strict provider create payload should parse");
+    normalize_provider_agent_config(&mut created);
+    assert_eq!(
+        created.effective_security_mode(),
+        ImProviderSecurityMode::StrictApplication
+    );
+    assert!(created.is_strict_application_mode());
+    let sanitized = sanitize_provider(&created);
+    assert_eq!(
+        sanitized["agent_config"]["security_mode"],
+        serde_json::json!("strict_application")
+    );
+
+    // Invalid security_mode values are rejected by validate_provider_patch
+    assert!(validate_provider_patch(&serde_json::json!({
+        "agent_config": { "security_mode": "bogus" }
+    }))
+    .is_err());
+    assert!(validate_provider_patch(&serde_json::json!({
+        "agent_config": { "security_mode": 42 }
+    }))
+    .is_err());
+    assert!(validate_provider_patch(&serde_json::json!({
+        "agent_config": { "mode": "bogus" }
+    }))
+    .is_err());
+
+    // Valid PATCH transitions: strict_application -> owner_manager -> null (default owner_manager)
+    let to_owner = serde_json::json!({
+        "agent_config": { "security_mode": "owner_manager" }
+    });
+    assert!(validate_provider_patch(&to_owner).is_ok());
+    apply_provider_patch(&mut created, &to_owner);
+    assert_eq!(
+        created.effective_security_mode(),
+        ImProviderSecurityMode::OwnerManager
+    );
+    assert!(!created.is_strict_application_mode());
+    assert_eq!(
+        sanitize_provider(&created)["agent_config"]["security_mode"],
+        serde_json::json!("owner_manager")
+    );
+
+    let to_strict_hyphen = serde_json::json!({
+        "agent_config": { "security_mode": "strict-application" }
+    });
+    assert!(validate_provider_patch(&to_strict_hyphen).is_ok());
+    apply_provider_patch(&mut created, &to_strict_hyphen);
+    assert_eq!(
+        created.effective_security_mode(),
+        ImProviderSecurityMode::StrictApplication
+    );
+
+    let reset_null = serde_json::json!({
+        "agent_config": { "security_mode": null }
+    });
+    assert!(validate_provider_patch(&reset_null).is_ok());
+    apply_provider_patch(&mut created, &reset_null);
+    assert_eq!(
+        created.effective_security_mode(),
+        ImProviderSecurityMode::OwnerManager
+    );
+    assert!(created.agent_config.is_none());
+}
+
+#[tokio::test]
+pub(super) async fn provider_http_create_get_and_patch_security_mode_roundtrip() {
+    let temp_dir = tempfile::tempdir().expect("temp data dir");
+    let service = Arc::new(ImGatewayService::new(temp_dir.path()));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind test server");
+    let addr = listener.local_addr().expect("local addr");
+    let svc = Arc::clone(&service);
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let svc = Arc::clone(&svc);
+            tokio::spawn(async move {
+                let handler = service_fn(move |req: Request<Incoming>| {
+                    let svc = Arc::clone(&svc);
+                    async move {
+                        let path = req.uri().path().to_string();
+                        Ok::<_, hyper::Error>(handle_im_gateway(req, Some(svc), &path).await)
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), handler)
+                    .await;
+            });
+        }
+    });
+
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}/api/im-gateway/providers");
+
+    // 1. POST /providers with security_mode = strict_application
+    let create_resp = client
+        .post(&base)
+        .json(&serde_json::json!({
+            "id": "feishu-sec-http",
+            "provider_type": "feishu",
+            "display_name": "Feishu Sec",
+            "enabled": true,
+            "app_id": "cli_sec",
+            "app_secret": "sk_sec",
+            "owner_open_id": "ou_owner",
+            "event_connection_enabled": true,
+            "event_types": ["message.receive"],
+            "agent_config": { "security_mode": "strict_application" }
+        }))
+        .send()
+        .await
+        .expect("create provider");
+    assert_eq!(create_resp.status(), reqwest::StatusCode::OK);
+
+    // 2. GET /providers/feishu-sec-http returns strict_application
+    let fetched: serde_json::Value = client
+        .get(format!("{base}/feishu-sec-http"))
+        .send()
+        .await
+        .expect("get provider")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(
+        fetched["agent_config"]["security_mode"],
+        serde_json::json!("strict_application")
+    );
+
+    // 3. PATCH invalid security_mode -> 400
+    let invalid_resp = client
+        .patch(format!("{base}/feishu-sec-http"))
+        .json(&serde_json::json!({
+            "agent_config": { "security_mode": "unknown_mode" }
+        }))
+        .send()
+        .await
+        .expect("invalid patch");
+    assert_eq!(invalid_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 4. PATCH valid owner_manager -> 200 and persisted
+    let patch_resp = client
+        .patch(format!("{base}/feishu-sec-http"))
+        .json(&serde_json::json!({
+            "agent_config": { "security_mode": "owner_manager" }
+        }))
+        .send()
+        .await
+        .expect("valid patch");
+    assert_eq!(patch_resp.status(), reqwest::StatusCode::OK);
+
+    let updated: serde_json::Value = client
+        .get(format!("{base}/feishu-sec-http"))
+        .send()
+        .await
+        .expect("get updated provider")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(
+        updated["agent_config"]["security_mode"],
+        serde_json::json!("owner_manager")
+    );
+
+    server.abort();
+}
+
+#[test]
 pub(super) fn provider_store_normalizes_legacy_feishu_base_url_on_read() {
     let temp_dir = tempfile::tempdir().expect("temp data dir");
     let store = Arc::new(ImProviderStore::new(temp_dir.path()));

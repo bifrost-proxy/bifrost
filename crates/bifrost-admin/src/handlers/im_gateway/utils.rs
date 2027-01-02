@@ -734,6 +734,36 @@ pub(super) fn validate_provider_patch(patch: &serde_json::Value) -> Result<(), S
         }
     }
     if let Some(agent_config_obj) = patch.get("agent_config").and_then(|v| v.as_object()) {
+        if let Some(mode_value) = agent_config_obj.get("mode") {
+            if !mode_value.is_null() {
+                let Some(raw) = mode_value.as_str() else {
+                    return Err(
+                        "invalid agent_config.mode: expected string ('manager' or 'direct')"
+                            .to_string(),
+                    );
+                };
+                if crate::im_gateway::types::ImProviderAgentMode::parse(raw).is_none() {
+                    return Err(format!(
+                        "invalid agent_config.mode '{raw}': expected 'manager' or 'direct'"
+                    ));
+                }
+            }
+        }
+        if let Some(security_mode_value) = agent_config_obj.get("security_mode") {
+            if !security_mode_value.is_null() {
+                let Some(raw) = security_mode_value.as_str() else {
+                    return Err(
+                        "invalid agent_config.security_mode: expected string ('owner_manager' or 'strict_application')"
+                            .to_string(),
+                    );
+                };
+                if crate::im_gateway::types::ImProviderSecurityMode::parse(raw).is_none() {
+                    return Err(format!(
+                        "invalid agent_config.security_mode '{raw}': expected 'owner_manager' or 'strict_application'"
+                    ));
+                }
+            }
+        }
         if let Some(scope_value) = agent_config_obj.get("manager_session_scope") {
             if !scope_value.is_null() {
                 let Some(raw) = scope_value.as_str() else {
@@ -811,6 +841,17 @@ pub(super) fn apply_provider_patch(provider: &mut ImProviderConfig, patch: &serd
                         crate::im_gateway::types::ImProviderAgentMode::parse(raw_mode)
                     {
                         agent_config.mode = Some(parsed_mode);
+                    }
+                }
+            }
+            if let Some(security_mode_value) = agent_config_obj.get("security_mode") {
+                if security_mode_value.is_null() {
+                    agent_config.security_mode = None;
+                } else if let Some(raw_security_mode) = security_mode_value.as_str() {
+                    if let Some(parsed_security_mode) =
+                        crate::im_gateway::types::ImProviderSecurityMode::parse(raw_security_mode)
+                    {
+                        agent_config.security_mode = Some(parsed_security_mode);
                     }
                 }
             }
@@ -1112,6 +1153,7 @@ pub(super) fn normalize_provider_agent_config(provider: &mut ImProviderConfig) {
         .filter(|value| !value.is_empty())
         .map(ToString::to_string);
     if agent_config.mode.is_none()
+        && agent_config.security_mode.is_none()
         && agent_config.manager_session_scope.is_none()
         && agent_config.manager_workspace.is_none()
         && agent_config.manager_max_concurrency.is_none()
@@ -1123,6 +1165,7 @@ pub(super) fn normalize_provider_agent_config(provider: &mut ImProviderConfig) {
         && agent_config.base_instructions.is_none()
         && agent_config.developer_instructions.is_none()
         && agent_config.user_instructions.is_none()
+        && agent_config.allow_non_self_recall.is_none()
     {
         provider.agent_config = None;
     }

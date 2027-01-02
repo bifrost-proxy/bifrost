@@ -202,6 +202,23 @@ pub enum ImProviderSecurityMode {
     StrictApplication,
 }
 
+impl ImProviderSecurityMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OwnerManager => "owner_manager",
+            Self::StrictApplication => "strict_application",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "owner_manager" | "owner-manager" => Some(Self::OwnerManager),
+            "strict_application" | "strict-application" => Some(Self::StrictApplication),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImProviderAgentConfig {
     /// Working mode for this provider: `manager` (default) or `direct`.
