@@ -1,5 +1,8 @@
 //! The real CLI and stdio parser with a loopback contract fixture. The full
 //! SQLite round trip lives in e2e-tests/tests/test_plugin_center.sh.
+#[path = "fixtures/plugin_process.rs"]
+mod plugin_process;
+use plugin_process::isolated;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -11,13 +14,8 @@ fn plugin_cli_and_agent_stdio_send_only_the_authorized_contract() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port().to_string();
     let cli = || {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_bifrost"));
-        c.env_clear()
-            .env("HOME", temp.path())
-            .env("BIFROST_DATA_DIR", temp.path())
-            .env("BIFROST_DISABLE_TRAY", "1")
-            .env("BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT", "1")
-            .env("BIFROST_PLUGIN_PORT", &port)
+        let mut c = isolated(&temp);
+        c.env("BIFROST_PLUGIN_PORT", &port)
             .env("BIFROST_PLUGIN_AGENT_TOKEN", "a".repeat(64));
         c
     };
@@ -218,39 +216,6 @@ fn plugin_cli_and_agent_stdio_send_only_the_authorized_contract() {
         .all(|r| r["result"]["isError"] == (r["id"] == 1)));
     assert_eq!(command(&["audit"])["op"], "audit");
     fixture.join().unwrap();
-}
-
-fn isolated(temp: &tempfile::TempDir) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_bifrost"));
-    cmd.env_clear()
-        .current_dir(temp.path())
-        .env("HOME", temp.path())
-        .env("TMPDIR", temp.path())
-        .env("BIFROST_DATA_DIR", temp.path())
-        .env("BIFROST_DISABLE_TRAY", "1")
-        .env("BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT", "1");
-    #[cfg(windows)]
-    {
-        cmd.env("USERPROFILE", temp.path())
-            .env("TEMP", temp.path())
-            .env("TMP", temp.path());
-        // Winsock requires SystemRoot/SystemDrive on Windows; without it
-        // loopback TCP connections fail with WSAEPROVIDERFAILEDINIT (10106).
-        for key in ["SystemRoot", "SystemDrive", "WINDIR"] {
-            if let Some(val) = std::env::var_os(key) {
-                cmd.env(key, val);
-            }
-        }
-    }
-    // In instrumented CI, keep compiler output in the harness directory.
-    // The isolated working directory must remain empty on denied operations.
-    if let Some(file) = std::env::var_os("LLVM_PROFILE_FILE") {
-        cmd.env(
-            "LLVM_PROFILE_FILE",
-            std::env::current_dir().unwrap().join(file),
-        );
-    }
-    cmd
 }
 
 #[test]

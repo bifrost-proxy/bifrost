@@ -1,4 +1,5 @@
-use std::process::Command;
+#[path = "fixtures/plugin_process.rs"]
+mod plugin_process;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -16,19 +17,7 @@ async fn plugin_list_preserves_admin_error_status_and_body() {
 
     let dir = tempfile::tempdir().unwrap();
     let port = server.address().port().to_string();
-    let cli = || {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_bifrost"));
-        command
-            .env_clear()
-            .env("HOME", dir.path())
-            .env("BIFROST_DATA_DIR", dir.path())
-            .env("BIFROST_DISABLE_TRAY", "1")
-            .env("BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT", "1");
-        if let Some(file) = std::env::var_os("LLVM_PROFILE_FILE") {
-            command.env("LLVM_PROFILE_FILE", file);
-        }
-        command
-    };
+    let cli = || plugin_process::isolated(&dir);
     let output = cli()
         .env("BIFROST_PLUGIN_TOKEN", &token)
         .args(["-p", &port, "plugin", "list"])

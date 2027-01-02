@@ -49,6 +49,9 @@ cleanup() {
     rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT
+# The Windows rules runner only retains the first tagged failure. Record
+# the failing step without logging a request, response or environment.
+trap 'status=$?; echo "[breakpoint-perf-e2e][FAIL] line $LINENO exited $status" >&2; exit "$status"' ERR
 
 wait_for_file() {
     local file="$1"
