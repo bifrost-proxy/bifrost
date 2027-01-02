@@ -9,7 +9,7 @@ use bifrost_core::{BifrostError, Result};
 use clap::Args;
 use futures::stream::{FuturesUnordered, StreamExt};
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::oneshot;
 
 #[path = "remote_mcp_payload.rs"]
@@ -324,7 +324,7 @@ impl McpExecutor for RemoteMcpExecutor {
 }
 
 /// Cross-device MCP executor that serves both local automation and paired remote machines
-/// from a single registered MCP stdio server using the optional `device` / `target` tool argument.
+/// for a native, trusted embedding. The stdio server never constructs this executor.
 pub struct UnifiedMcpExecutor {
     local: LocalMcpExecutor,
     default_remote: Option<RemoteOptions>,
@@ -579,29 +579,23 @@ impl McpExecutor for UnifiedMcpExecutor {
 
 #[derive(Args, Clone, Debug)]
 pub struct RemoteMcpArgs {
-    #[arg(
-        long,
-        help = "Force local Bifrost automation runtime even when --client-id or BIFROST_REMOTE_CLIENT_ID is set"
-    )]
+    #[arg(long, help = "Use the local plugin bridge (default)")]
     pub local: bool,
     #[arg(
         long,
         conflicts_with = "local",
-        help = "Run MCP in Remote Invoke mode against the default connected remote target (or --target / --device / --client-id)"
+        help = "Unavailable on untrusted stdio"
     )]
     pub remote: bool,
     #[arg(skip)]
     pub target: Option<String>,
-    #[arg(
-        long,
-        help = "Optional explicit CDP HTTP endpoint override (e.g. http://127.0.0.1:9222)"
-    )]
+    #[arg(long, help = "Unavailable on untrusted stdio")]
     pub endpoint: Option<String>,
     #[arg(
         long,
         default_value = "repl",
         value_parser = ["full", "repl"],
-        help = "Tool exposure mode: 'repl' (default lean 8-tool schema: list_devices + REPL + status + remote_file/exec/job) or 'full' (all atomic computer_* + browser_* + remote_* + REPL)"
+        help = "Compatibility mode. Stdio only exposes public components and scoped plugins."
     )]
     pub mode: String,
 }
@@ -622,15 +616,12 @@ impl Default for RemoteMcpArgs {
 /// `bifrost remote`'s global `--client-id` / `--device` flag).
 #[derive(Args, Clone, Debug)]
 pub struct LocalMcpArgs {
-    #[arg(
-        long,
-        help = "Force local Bifrost automation runtime even when --client-id or BIFROST_REMOTE_CLIENT_ID is set"
-    )]
+    #[arg(long, help = "Use the local plugin bridge (default)")]
     pub local: bool,
     #[arg(
         long,
         conflicts_with = "local",
-        help = "Run MCP in Remote Invoke mode against the default connected remote target (or --device / --target)"
+        help = "Unavailable on untrusted stdio"
     )]
     pub remote: bool,
     #[arg(
@@ -639,19 +630,16 @@ pub struct LocalMcpArgs {
         alias = "client-id",
         value_name = "DEVICE",
         conflicts_with = "local",
-        help = "Target remote device name or client ID prefix for Remote Invoke (aliases: --target, --client-id)"
+        help = "Unavailable on untrusted stdio"
     )]
     pub target: Option<String>,
-    #[arg(
-        long,
-        help = "Optional explicit CDP HTTP endpoint override (e.g. http://127.0.0.1:9222)"
-    )]
+    #[arg(long, help = "Unavailable on untrusted stdio")]
     pub endpoint: Option<String>,
     #[arg(
         long,
         default_value = "repl",
         value_parser = ["full", "repl"],
-        help = "Tool exposure mode: 'repl' (default lean 8-tool schema: list_devices + REPL + status + remote_file/exec/job) or 'full' (all atomic computer_* + browser_* + remote_* + REPL)"
+        help = "Compatibility mode. Stdio only exposes public components and scoped plugins."
     )]
     pub mode: String,
 }
@@ -736,6 +724,17 @@ pub async fn handle_mcp_request_with_mode(
     endpoint_override: Option<&str>,
     mode: &str,
 ) -> Option<Value> {
+    dispatch(request, Some(executor), endpoint_override, mode).await
+}
+
+// Only a native embedding can provide a trusted executor. No JSON-RPC
+// field, local CLI flag, environment variable or endpoint creates one.
+async fn dispatch(
+    request: &Value,
+    executor: Option<&dyn McpExecutor>,
+    endpoint_override: Option<&str>,
+    mode: &str,
+) -> Option<Value> {
     let id = request.get("id").cloned();
     let method = request.get("method").and_then(Value::as_str).unwrap_or("");
 
@@ -756,11 +755,16 @@ pub async fn handle_mcp_request_with_mode(
             }
         })),
         "ping" => Some(json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
-        "tools/list" => Some(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": { "tools": mcp_tools_schema_for_mode(mode) }
-        })),
+        "tools/list" => {
+            let tools = if executor.is_some()
+                && crate::operation::caller() == bifrost_command::operation::Caller::Direct
+            {
+                mcp_tools_schema_for_mode(mode)
+            } else {
+                json!([super::plugin::stdio_schema()])
+            };
+            Some(json!({"jsonrpc":"2.0","id":id,"result":{"tools":tools}}))
+        }
         "tools/call" => {
             let name = request
                 .pointer("/params/name")
@@ -770,13 +774,42 @@ pub async fn handle_mcp_request_with_mode(
                 .pointer("/params/arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            if !arguments.is_object() {
+            let failure = |message: &str| {
+                Some(json!({"jsonrpc":"2.0","id":id,
+                "result":{"isError":true,"content":[{"type":"text","text":message}]}}))
+            };
+            if name == "plugin" {
+                // Never interpret plugin data as a PDF, screenshot or file path.
+                return match super::plugin::mcp(arguments).await {
+                    Ok(value) => Some(json!({"jsonrpc":"2.0","id":id,
+                        "result":{"isError":false,"content":[{"type":"text","text":value.to_string()}]}})),
+                    Err(_) => failure("plugin operation denied or unavailable"),
+                };
+            }
+            use bifrost_command::operation::{Caller, Operation};
+            let op = crate::operation::mcp_operation(name, &arguments);
+            let who = if executor.is_some() {
+                crate::operation::caller()
+            } else {
+                Caller::Untrusted
+            };
+            if op == Operation::Unknown {
+                return failure("unknown MCP tool");
+            }
+            if let Err(e) = crate::operation::check(who, op) {
+                return failure(&e);
+            }
+            let Some(executor) = executor else {
+                return failure("MCP executor unavailable");
+            };
+            if arguments.is_null() {
                 arguments = json!({});
             }
+            if !arguments.is_object() {
+                return failure("invalid tool arguments");
+            }
             let device = extract_device_override(&mut arguments);
-            let result = if name == "plugin" && device.is_none() {
-                super::plugin::mcp(arguments.clone()).await
-            } else if name == "list_devices" {
+            let result = if name == "list_devices" {
                 executor.list_devices(&arguments).await
             } else if name == "automation_repl" {
                 if let Some(ep) = endpoint_override {
@@ -817,7 +850,7 @@ pub async fn handle_mcp_request_with_mode(
                     .execute_browser_on(device.as_deref(), op, &arguments)
                     .await
             } else {
-                Err(format!("unknown MCP tool '{name}'"))
+                Err("unknown MCP tool".into())
             };
 
             let keep_snapshot = arguments
@@ -863,12 +896,12 @@ pub async fn handle_mcp_request_with_mode(
                 }
             }
         }
-        other => Some(json!({
+        _ => Some(json!({
             "jsonrpc": "2.0",
             "id": id,
             "error": {
                 "code": -32601,
-                "message": format!("Method not found: {other}")
+                "message": "Method not found"
             }
         })),
     }
@@ -910,7 +943,7 @@ async fn write_mcp_json_line<W: AsyncWrite + Unpin>(writer: &mut W, value: &Valu
 pub(crate) async fn run_mcp_async_io_loop<R, W>(
     mut reader: R,
     writer: &mut W,
-    executor: &dyn McpExecutor,
+    executor: Option<&dyn McpExecutor>,
     endpoint_override: Option<&str>,
     mode: &str,
 ) -> Result<()>
@@ -923,7 +956,8 @@ where
     type PendingMcpTask<'a> =
         Pin<Box<dyn Future<Output = (String, u64, Option<Option<Value>>)> + 'a>>;
     let mut pending_tasks: FuturesUnordered<PendingMcpTask<'_>> = FuturesUnordered::new();
-    let mut line = String::new();
+    const MAX_FRAME: usize = 1024 * 1024;
+    let mut line = Vec::new();
     let mut eof = false;
 
     loop {
@@ -931,6 +965,8 @@ where
             break;
         }
 
+        // read_until is cancellation safe. Keep partial bytes across completions.
+        let mut frame = (&mut reader).take((MAX_FRAME + 1 - line.len()) as u64);
         tokio::select! {
             biased;
             completed = pending_tasks.next(), if !pending_tasks.is_empty() => {
@@ -943,18 +979,22 @@ where
                     }
                 }
             }
-            read_res = reader.read_line(&mut line), if !eof => {
+            read_res = frame.read_until(b'\n', &mut line), if !eof && pending_tasks.len() < 32 => {
                 let n = read_res.map_err(BifrostError::Io)?;
                 if n == 0 {
                     eof = true;
                     continue;
                 }
-                let trimmed = line.trim().to_string();
-                line.clear();
-                if trimmed.is_empty() {
+                if line.len() > MAX_FRAME {
+                    return Err(BifrostError::Config("MCP request exceeds 1 MiB".into()));
+                }
+                if line.iter().all(u8::is_ascii_whitespace) {
+                    line.clear();
                     continue;
                 }
-                let parsed: Value = match serde_json::from_str(&trimmed) {
+                let decoded = serde_json::from_slice(&line);
+                line.clear();
+                let parsed: Value = match decoded {
                     Ok(v) => v,
                     Err(e) => {
                         let err_resp = json!({
@@ -978,7 +1018,7 @@ where
                 let method = parsed.get("method").and_then(Value::as_str).unwrap_or("");
                 if method != "tools/call" {
                     if let Some(resp) =
-                        handle_mcp_request_with_mode(&parsed, executor, endpoint_override, mode).await
+                        dispatch(&parsed, executor, endpoint_override, mode).await
                     {
                         write_mcp_json_line(writer, &resp).await?;
                     }
@@ -995,7 +1035,7 @@ where
                     let outcome = tokio::select! {
                         biased;
                         _ = cancel_rx => None,
-                        resp = handle_mcp_request_with_mode(&parsed, executor, endpoint_override, mode) => Some(resp),
+                        resp = dispatch(&parsed, executor, endpoint_override, mode) => Some(resp),
                     };
                     (id_key, seq, outcome)
                 }));
@@ -1032,7 +1072,7 @@ pub(crate) async fn run_mcp_io_loop_with_mode<R: BufRead, W: Write>(
     run_mcp_async_io_loop(
         tokio::io::BufReader::new(input_bytes.as_slice()),
         &mut out_bytes,
-        executor,
+        Some(executor),
         endpoint_override,
         mode,
     )
@@ -1046,28 +1086,15 @@ pub async fn run_mcp_stdio_server(
     args: &RemoteMcpArgs,
     remote_opts: Option<&RemoteOptions>,
 ) -> Result<()> {
+    if args.remote || args.target.is_some() || args.endpoint.is_some() || remote_opts.is_some() {
+        return Err(BifrostError::Config(
+            "stdio MCP requires a local plugin endpoint".into(),
+        ));
+    }
     crate::process::owner::stdio("Bifrost MCP");
-    let default_remote = resolve_mcp_remote_options(args, remote_opts);
-    let default_relay_url = remote_opts
-        .map(|o| o.relay_url.clone())
-        .filter(|u| !u.trim().is_empty())
-        .unwrap_or_else(|| bifrost_storage::DEFAULT_REMOTE_BASE_URL.to_string());
-    let executor = UnifiedMcpExecutor::new(
-        AutomationManager::new(bifrost_storage::data_dir(), None),
-        default_remote,
-        default_relay_url,
-    );
-
     let stdin = tokio::io::BufReader::new(tokio::io::stdin());
     let mut stdout = tokio::io::stdout();
-    run_mcp_async_io_loop(
-        stdin,
-        &mut stdout,
-        &executor,
-        args.endpoint.as_deref(),
-        &args.mode,
-    )
-    .await
+    run_mcp_async_io_loop(stdin, &mut stdout, None, None, &args.mode).await
 }
 
 #[cfg(test)]

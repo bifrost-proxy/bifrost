@@ -181,43 +181,80 @@ fn read_package(directory: PathBuf) -> Result<Value> {
     Ok(package)
 }
 pub(super) const TOKEN: &str = "BIFROST_PLUGIN_TOKEN";
+use bifrost_command::operation::{plugin_operation, Caller, DELEGATED_HEADER};
+
 fn managed() -> bool {
-    [
-        "BIFROST_MANAGER_TASK_ID",
-        "BIFROST_MANAGER_SESSION",
-        "BIFROST_EXTERNAL_CLI_WORKER",
-    ]
-    .iter()
-    .any(|k| std::env::var_os(k).is_some())
+    crate::operation::caller() != Caller::Direct
 }
+
 pub(super) fn credential() -> Option<String> {
-    std::env::var("BIFROST_PLUGIN_AGENT_TOKEN")
-        .ok()
-        .or_else(|| {
-            if managed() {
-                None
-            } else {
-                std::env::var(TOKEN).ok()
-            }
-        })
+    match crate::operation::caller() {
+        Caller::Direct => std::env::var(TOKEN).ok(),
+        Caller::Plugin => std::env::var("BIFROST_PLUGIN_AGENT_TOKEN").ok(),
+        _ => None,
+    }
 }
+
+fn bound_port() -> Option<u16> {
+    std::env::var("BIFROST_PLUGIN_PORT")
+        .ok()?
+        .parse()
+        .ok()
+        .filter(|p| *p != 0)
+}
+
+fn mcp_caller() -> Caller {
+    if bound_port().is_some()
+        && credential().is_some_and(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        Caller::Plugin
+    } else {
+        Caller::Untrusted
+    }
+}
+
 pub(super) fn request(port: u16, body: &Value) -> std::result::Result<Value, String> {
+    send(port, body, false)
+}
+
+fn send(port: u16, body: &Value, stdio: bool) -> std::result::Result<Value, String> {
+    let caller = crate::operation::caller();
+    let who = if stdio { mcp_caller() } else { caller };
+    crate::operation::check(who, plugin_operation(body))?;
     let token = credential().ok_or("BIFROST_PLUGIN_TOKEN is required")?;
+    let delegated = who != Caller::Direct;
+    if delegated && (Some(port) != bound_port() || super::client::is_active()) {
+        return Err("missing or invalid local plugin endpoint".into());
+    }
     let agent = bifrost_core::direct_ureq_agent_builder()
         .redirects(0)
         .timeout(std::time::Duration::from_secs(10))
         .build();
     let url = format!("http://127.0.0.1:{port}/_bifrost/api/plugins");
-    let response = agent
-        .post(&url)
-        .set("X-Bifrost-Plugin", &token)
-        .send_json(body);
-    match response {
-        Ok(r) => r.into_json().map_err(|e| e.to_string()),
+    let mut request = agent.post(&url).set("X-Bifrost-Plugin", &token);
+    if delegated {
+        request = request.set(
+            DELEGATED_HEADER,
+            if caller == Caller::Plugin {
+                "agent"
+            } else {
+                "member"
+            },
+        );
+    }
+    match request.send_json(body) {
+        Ok(r) if (200..300).contains(&r.status()) => {
+            r.into_json().map_err(|_| "invalid plugin response".into())
+        }
+        Ok(_) => Err("plugin redirect refused".into()),
+        Err(bifrost_core::admin_http::Error::Status(code, _)) if delegated => {
+            Err(format!("plugin request failed ({code})"))
+        }
         Err(bifrost_core::admin_http::Error::Status(code, r)) => Err(format!(
             "plugin request failed ({code}): {}",
             r.into_string().unwrap_or_default()
         )),
+        Err(_) if delegated => Err("plugin endpoint unavailable".into()),
         Err(e) => Err(e.to_string()),
     }
 }
@@ -309,11 +346,8 @@ pub fn handle(args: PluginArgs, port: u16) -> Result<()> {
             json!({"op":"run","instance":instance,"action":action,"input":input,"key":key,"revision":revision})
         }
     };
-    let port = if std::env::var_os("BIFROST_PLUGIN_AGENT_TOKEN").is_some() {
-        std::env::var("BIFROST_PLUGIN_PORT")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(port)
+    let port = if managed() {
+        bound_port().ok_or_else(|| BifrostError::Config("missing local plugin port".into()))?
     } else {
         port
     };
@@ -340,7 +374,35 @@ pub(super) fn schema() -> Value {
         }
     })
 }
+pub(super) fn stdio_schema() -> Value {
+    let mut tool = schema();
+    let who = mcp_caller();
+    let ops = &mut tool["inputSchema"]["properties"]["op"]["enum"];
+    if let Some(items) = ops.as_array_mut() {
+        items
+            .retain(|op| crate::operation::check(who, plugin_operation(&json!({"op":op}))).is_ok());
+    }
+    if who == Caller::Untrusted {
+        tool["description"] = json!("Inspect public plugin components by name or channel.");
+        tool["inputSchema"]["properties"]
+            .as_object_mut()
+            .unwrap()
+            .retain(|k, _| matches!(k.as_str(), "op" | "name" | "channel"));
+    }
+    tool
+}
+
 pub(super) async fn mcp(args: Value) -> std::result::Result<Value, String> {
+    crate::operation::check(mcp_caller(), plugin_operation(&args))
+        .map_err(|_| "unsupported plugin operation")?;
+    let tool = stdio_schema();
+    let shape = &tool["inputSchema"]["properties"];
+    if !args
+        .as_object()
+        .is_some_and(|map| map.keys().all(|k| shape.get(k).is_some()))
+    {
+        return Err("invalid plugin arguments".into());
+    }
     if args["op"] == "components" {
         #[derive(serde::Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -350,7 +412,7 @@ pub(super) async fn mcp(args: Value) -> std::result::Result<Value, String> {
             name: Option<String>,
             channel: Option<String>,
         }
-        let q: Lookup = serde_json::from_value(args).map_err(|e| e.to_string())?;
+        let q: Lookup = serde_json::from_value(args).map_err(|_| "invalid component lookup")?;
         return bifrost_admin::plugins::components(q.name.as_deref(), q.channel.as_deref());
     }
     if !matches!(
@@ -359,13 +421,9 @@ pub(super) async fn mcp(args: Value) -> std::result::Result<Value, String> {
     ) {
         return Err("unsupported plugin operation".into());
     }
-    let port = std::env::var("BIFROST_PLUGIN_PORT")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .or_else(crate::process::read_runtime_port)
-        .ok_or("missing local plugin port")?;
+    let port = bound_port().ok_or("missing local plugin port")?;
     tokio::task::spawn_blocking(move || {
-        let mut response = request(port, &args)?;
+        let mut response = send(port, &args, true)?;
         if args["op"] == "describe" {
             if let Some(m) = response.as_object_mut() {
                 m.remove("react");

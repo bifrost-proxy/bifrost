@@ -51,7 +51,7 @@ pub struct InstallMcpArgs {
     /// Target local coding agent(s), comma-separated or repeatable: codex, traex, trae, trae-cn, claude-code, cursor, opencode, all (default: auto-detect installed agents)
     #[arg(long, value_delimiter = ',')]
     pub agent: Vec<String>,
-    /// MCP tool exposure mode to register: 'repl' (lean 8-tool schema, default) or 'full'
+    /// MCP compatibility mode. Both modes expose only scoped plugins over stdio.
     #[arg(long, default_value = "repl", value_parser = ["repl", "full"])]
     pub mode: String,
     /// Remove the Bifrost MCP server entry instead of registering it

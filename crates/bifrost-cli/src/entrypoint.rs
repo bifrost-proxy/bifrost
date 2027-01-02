@@ -1,10 +1,13 @@
+use bifrost_command::operation::Operation;
 use bifrost_core::{
     init_logging_with_config, init_stderr_logging, install_panic_hook, BifrostError, LogConfig,
     LogGuard, LogOutput,
 };
 use bifrost_storage::{data_dir, set_data_dir, ConfigManager, DEFAULT_REMOTE_BASE_URL};
 use bifrost_tls::init_crypto_provider;
-use clap::{CommandFactory, Parser};
+use clap::CommandFactory;
+#[cfg(test)]
+use clap::Parser;
 use clap_complete::generate;
 use std::io::IsTerminal;
 use std::path::Path;
@@ -351,6 +354,7 @@ pub fn run_cli_main() {
     if std::env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new(bifrost_sandbox::pool::WORKER_ARG))
     {
+        crate::operation::guard_helper(Operation::Script);
         init_crypto_provider();
         let result = match std::env::args_os()
             .nth(2)
@@ -370,33 +374,91 @@ pub fn run_cli_main() {
         eprintln!("Invalid sandbox configuration: {e}");
         std::process::exit(2);
     }
-    run_cli_main_with_parser(Cli::parse);
+    run_cli_main_with_parser(|| {
+        crate::operation::parse(std::env::args_os(), &[]).unwrap_or_else(|e| e.exit())
+    });
 }
 
 fn sync_admin_runtime_version() {
     bifrost_admin::set_runtime_version(env!("CARGO_PKG_VERSION"));
 }
 
-pub(crate) fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
+pub(crate) fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> (Cli, Operation)) {
     sync_admin_runtime_version();
 
+    let mut args = std::env::args_os();
+    let bin = args.next().unwrap_or_default();
+    let first = args.next();
+    let name = first.as_ref().and_then(|v| v.to_str());
     #[cfg(target_os = "macos")]
-    if bifrost_core::system_proxy::run_macos_proxy_restore_helper() {
-        return;
+    if matches!(
+        name,
+        Some("__bifrost_proxy_snapshot" | "__bifrost_restore_dormant_proxy")
+    ) {
+        crate::operation::guard_helper(Operation::Proxy);
+        if bifrost_core::system_proxy::run_macos_proxy_restore_helper() {
+            return;
+        }
     }
 
     // If invoked as the hidden tray subcommand (`bifrost __tray ...`), run the
     // tray helper in this process and never return. Must run before clap
     // parsing and logging init (the tray installs its own tracing subscriber).
     commands::tray::run_if_tray_process();
-    commands::remote_automation::run_if_cua_helper_process();
+    if name == Some(commands::remote_automation::CUA_HELPER_SUBCOMMAND)
+        || Path::new(&bin).file_name().and_then(|v| v.to_str())
+            == Some(commands::remote_automation::CUA_HELPER_BIN_NAME)
+    {
+        crate::operation::guard_helper(Operation::RemoteExec);
+        commands::remote_automation::run_if_cua_helper_process();
+    }
 
     install_panic_hook();
     init_crypto_provider();
     bifrost_admin::vpn_client::register(|request| bifrost_vpn::toolbox(data_dir(), request));
-    commands::remote_automation::run_if_local_automation_host_process();
+    if name == Some(bifrost_automation::local_host::LOCAL_AUTOMATION_HOST_SUBCOMMAND) {
+        crate::operation::guard_helper(Operation::RemoteExec);
+        commands::remote_automation::run_if_local_automation_host_process();
+    }
 
-    let cli = parse_cli();
+    let (cli, op) = parse_cli();
+    // Never let stdio or a delegated operation discover the runtime port,
+    // activate a Client target, initialize file logging or check for updates.
+    let direct = crate::operation::caller() == bifrost_command::operation::Caller::Direct;
+    let early = match cli.command {
+        Some(Commands::Mcp(args)) => {
+            commands::remote_automation::handle_top_level_mcp((*args).into(), String::new())
+        }
+        Some(Commands::Remote {
+            action: cli::RemoteCommands::Automation(cli::RemoteAutomationCommands::Mcp(args)),
+            ..
+        }) => commands::remote_automation::handle_top_level_mcp(*args, String::new()),
+        Some(Commands::Plugin(args)) if !direct => commands::plugin::handle(*args, cli.port),
+        Some(Commands::Im { args }) if !direct => {
+            commands::handle_im_command("127.0.0.1", cli.port, &args)
+        }
+        Some(Commands::Agent {
+            action: action @ (cli::AgentCommands::Mailbox { .. } | cli::AgentCommands::Report(_)),
+        }) if !direct => {
+            commands::agent::handle_agent_command("127.0.0.1", get_effective_port(cli.port), action)
+                .map_err(|_| BifrostError::Config("delegated mailbox operation failed".into()))
+        }
+        _ => return dispatch_authorized(cli, direct, op),
+    };
+    if let Err(e) = early {
+        eprintln!("Error: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn dispatch_authorized(cli: Cli, direct: bool, op: Operation) {
+    // The IM gateway may live in the host's dedicated auxiliary process.
+    // Only install the pure parser here. It grants no authority to the worker.
+    if direct
+        || matches!(&cli.command,Some(Commands::AuxiliaryWorker {kind,..}) if kind=="im_gateway")
+    {
+        crate::operation::register();
+    }
 
     // Offline verification must not initialize logs/storage or run update checks.
     if let Some(Commands::Rule {
@@ -443,6 +505,9 @@ pub(crate) fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
         }
     };
 
+    if op.audit() {
+        tracing::info!(target:"bifrost_cli::operation", operation=op.id(), risk=?op.risk(), outcome="authorized");
+    }
     if should_run_update_notice(std::io::stdout().is_terminal(), cli.command.as_ref()) {
         match &cli.command {
             Some(Commands::Start(args)) if !args.daemon => spawn_update_check_notice(),
@@ -1182,6 +1247,9 @@ pub(crate) fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
         ),
     };
 
+    if op.audit() {
+        tracing::info!(target:"bifrost_cli::operation", operation=op.id(), success=result.is_ok(), outcome="finished");
+    }
     if let Err(e) = result {
         if let BifrostError::Config(ref raw) = e {
             if let Some(structured) =
