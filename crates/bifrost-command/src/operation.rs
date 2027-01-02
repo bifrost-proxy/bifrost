@@ -2,7 +2,7 @@
 //! verify its transport, principal, resource ACLs and exact action arguments.
 //! No principal is deserializable from wire data.
 use crate::{CanonicalQueryCommand, CommandCapability};
-use serde_json::Value;
+use serde::Deserialize;
 
 pub const DELEGATED_HEADER: &str = "x-bifrost-delegated";
 
@@ -162,9 +162,19 @@ pub fn authorize(caller: Caller, op: Operation) -> Result<(), &'static str> {
 
 /// Classify only the canonical RPC envelope. Never read policy from package
 /// metadata or from an action's untrusted input.
-pub fn plugin_operation(body: &Value) -> Operation {
+pub fn plugin_operation<'de>(body: impl serde::Deserializer<'de>) -> Operation {
+    #[derive(Deserialize)]
+    struct Envelope {
+        op: String,
+        command: Option<String>,
+        #[serde(default)]
+        confirm_permissions: bool,
+    }
+    let Ok(body) = Envelope::deserialize(body) else {
+        return Operation::Unknown;
+    };
     use Operation::*;
-    match body.get("op").and_then(Value::as_str).unwrap_or_default() {
+    match body.op.as_str() {
         "components" => Components,
         "list" => PluginList,
         "describe" => PluginDescribe,
@@ -172,9 +182,7 @@ pub fn plugin_operation(body: &Value) -> Operation {
         "run" => PluginRun,
         "approval" => PluginApproval,
         "skills" => PluginSkills,
-        "install" | "release" if body.get("confirm_permissions") == Some(&Value::Bool(true)) => {
-            Permission
-        }
+        "install" | "release" if body.confirm_permissions => Permission,
         "install" | "release" => PluginInstall,
         "uninstall" => PluginUninstall,
         "backup" => Export,
@@ -182,7 +190,7 @@ pub fn plugin_operation(body: &Value) -> Operation {
         "audit" | "history" | "records" => SensitiveRead,
         "mount" | "unmount" | "space" => Permission,
         "enable" | "disable" | "create" => Config,
-        "jobs" | "events" => match body.get("command").and_then(Value::as_str) {
+        "jobs" | "events" => match body.command.as_deref() {
             Some("list" | "show" | "preview") => SensitiveRead,
             Some("cancel") => TaskManage,
             Some("grant" | "revoke" | "approve" | "undelegate" | "subscribe" | "unsubscribe") => {
@@ -327,6 +335,13 @@ mod tests {
     #[test]
     fn plugin_cannot_pick_its_level() {
         use Operation::*;
+        for invalid in [
+            json!({}),
+            json!({"op":"install","confirm_permissions":"true"}),
+            json!({"op":"events","command":[]}),
+        ] {
+            assert_eq!(plugin_operation(invalid), Unknown);
+        }
         for (op, expected) in [
             ("components", Components),
             ("list", PluginList),
@@ -345,7 +360,7 @@ mod tests {
             ("future", Unknown),
         ] {
             assert_eq!(
-                plugin_operation(&json!({"op":op,"risk":"L0","owner":true})),
+                plugin_operation(json!({"op":op,"risk":"L0","owner":true})),
                 expected
             );
         }
@@ -356,12 +371,12 @@ mod tests {
             ("future", Unknown),
         ] {
             assert_eq!(
-                plugin_operation(&json!({"op":"jobs","command":cmd})),
+                plugin_operation(json!({"op":"jobs","command":cmd})),
                 expected
             );
         }
         assert_eq!(
-            plugin_operation(&json!({"op":"install","confirm_permissions":true})),
+            plugin_operation(json!({"op":"install","confirm_permissions":true})),
             Permission
         );
     }

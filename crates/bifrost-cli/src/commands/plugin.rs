@@ -379,8 +379,7 @@ pub(super) fn stdio_schema() -> Value {
     let who = mcp_caller();
     let ops = &mut tool["inputSchema"]["properties"]["op"]["enum"];
     if let Some(items) = ops.as_array_mut() {
-        items
-            .retain(|op| crate::operation::check(who, plugin_operation(&json!({"op":op}))).is_ok());
+        items.retain(|op| crate::operation::check(who, plugin_operation(json!({"op":op}))).is_ok());
     }
     if who == Caller::Untrusted {
         tool["description"] = json!("Inspect public plugin components by name or channel.");

@@ -510,7 +510,7 @@ where
         let op = serde_json::from_slice(&data)?;
         // Decode the strict RPC first. Duplicate discriminators are never
         // classified via Value's last-key-wins representation.
-        let operation=plugin_operation(&serde_json::from_slice(&data)?);
+        let operation=plugin_operation(&mut serde_json::Deserializer::from_slice(&data));
         let actor=authenticate(&db,token)?;
         let role=actor.role.as_str();
         let authorized=match delegated {
