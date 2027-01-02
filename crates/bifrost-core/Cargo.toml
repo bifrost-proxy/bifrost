@@ -39,11 +39,15 @@ reqwest = { workspace = true, features = ["blocking", "json"] }
 openssl-probe.workspace = true
 rustls-native-certs = "0.8"
 tempfile.workspace = true
+async-trait.workspace = true
+hyper.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+nix = { version = "0.32", features = ["net"] }
 
 [target.'cfg(windows)'.dependencies]
+local-ip-address = "0.6.13"
 winreg = "0.56"
 windows-sys = { version = "0.101", features = [
     "Win32_Foundation",

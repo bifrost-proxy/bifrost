@@ -1,10 +1,11 @@
 use std::sync::OnceLock;
 
-use bifrost_admin::{
-    devtools::{DevtoolsMode as AdminDevtoolsMode, MatchedDevtoolsRule, RegisterPageInput},
-    AdminState, TrafficRecord,
-};
+use crate::runtime::ProxyRuntime as AdminState;
 use bifrost_core::protocol::Protocol;
+use bifrost_traffic::{
+    devtools::{DevtoolsMode as AdminDevtoolsMode, MatchedDevtoolsRule, RegisterPageInput},
+    TrafficRecord,
+};
 use bytes::Bytes;
 use hyper::{header::HeaderName, Uri};
 use regex::{Captures, Regex};

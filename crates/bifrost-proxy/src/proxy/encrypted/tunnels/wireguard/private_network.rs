@@ -16,7 +16,7 @@ mod ha_runtime;
 mod reject_rst;
 pub(crate) mod scheduler;
 mod slot;
-use bifrost_admin::policy::{
+use bifrost_policy::policy::{
     devices::{
         Account, PrivateIdentity, PrivateNetworkPolicy, PrivateNetworkPolicySpec, PrivateRule,
         PrivateServiceTransport,
@@ -1512,7 +1512,7 @@ mod tests {
 
     #[test]
     fn unreserved_default_disabled_preserves_ordinary_path() {
-        use bifrost_admin::policy::devices::Endpoint;
+        use bifrost_policy::policy::devices::Endpoint;
         let dir = tempfile::tempdir().unwrap();
         let id = "00000000-0000-0000-0000-000000000001";
         let row = serde_json::json!({"protocol":"wireguard","name":"fixture","target":"auto","enabled":true,"secret":"test","feed_secret":null,"address":Ipv4Addr::from(A).to_string()});
@@ -1559,7 +1559,7 @@ mod tests {
 
     #[test]
     fn service_dns_only_lists_current_explicit_port_authorizations() {
-        use bifrost_admin::policy::devices::{Endpoint, PrivateServiceTransport};
+        use bifrost_policy::policy::devices::{Endpoint, PrivateServiceTransport};
         use hickory_resolver::proto::{
             op::{Message, ResponseCode},
             rr::RData,
@@ -1775,7 +1775,7 @@ mod tests {
 
     #[tokio::test]
     async fn hot_policy_revision_fences_wg_queues_reverse_and_dns() {
-        use bifrost_admin::policy::devices::Endpoint;
+        use bifrost_policy::policy::devices::Endpoint;
         const A_ID: &str = "00000000-0000-0000-0000-000000000001";
         const B_ID: &str = "00000000-0000-0000-0000-000000000002";
         let dir = tempfile::tempdir().unwrap();
@@ -1885,7 +1885,7 @@ mod tests {
 
     #[test]
     fn registered_identity_and_queue_lifetime() {
-        use bifrost_admin::policy::{devices::Endpoint, Center};
+        use bifrost_policy::policy::{devices::Endpoint, Center};
         let dir = tempfile::tempdir().unwrap();
         let a_id = "00000000-0000-0000-0000-000000000001";
         let b_id = "00000000-0000-0000-0000-000000000002";

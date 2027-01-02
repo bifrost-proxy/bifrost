@@ -13,7 +13,7 @@ use super::{
     packet::{self, Event, Reassembly},
     Flows, Routes, Session, HANDSHAKE, MAX_FLOWS,
 };
-use bifrost_admin::vpn::quic_metrics::{
+use bifrost_vpn_control::quic_metrics::{
     QuicConnectionHandle, QuicConnectionMeta, QuicHopRole, QuicProtocol, TransportSnapshot,
     SAMPLE_INTERVAL_SECS,
 };
@@ -132,7 +132,7 @@ fn format_hysteria_cc_rx(cc_rx_bps: u64) -> String {
 
 async fn hysteria(
     c: &Connection,
-    accounts: &[bifrost_admin::policy::devices::Account],
+    accounts: &[bifrost_policy::policy::devices::Account],
     site: Option<&Site>,
     cc_rx_bps: u64,
 ) -> io::Result<(Option<String>, Http3)> {
@@ -489,7 +489,7 @@ async fn session(
         .ok_or_else(denied)?;
     if account.rules_only {
         let feed =
-            bifrost_admin::policy::TuicRuleFeed::for_protocol(routes.policies, "wireguard", &user);
+            bifrost_policy::policy::TuicRuleFeed::for_protocol(routes.policies, "wireguard", &user);
         return super::super::device::run(&account, serve_rules(c, feed)).await;
     }
     ctx.feed = ctx.feed.authenticated(&account);
@@ -848,7 +848,7 @@ impl tokio::io::AsyncWrite for ResetOnDropSend {
 }
 
 // Rule-only credentials have no path to a relay, datagram handler or resolver.
-async fn serve_rules(c: Connection, feed: bifrost_admin::policy::TuicRuleFeed) -> io::Result<()> {
+async fn serve_rules(c: Connection, feed: bifrost_policy::policy::TuicRuleFeed) -> io::Result<()> {
     let mut jobs = JoinSet::new();
     loop {
         tokio::select! {
@@ -893,7 +893,7 @@ mod transport_tuning_tests {
 
     #[tokio::test(start_paused = true)]
     async fn reliable_packet_waits_for_capacity_but_expires_on_stall() {
-        use bifrost_admin::vpn::quic_metrics::QuicMetricsRegistry;
+        use bifrost_vpn_control::quic_metrics::QuicMetricsRegistry;
         let registry = QuicMetricsRegistry::new();
         let handle = registry.register(QuicConnectionMeta {
             role: QuicHopRole::Inbound,
@@ -986,7 +986,7 @@ mod transport_tuning_tests {
         .expect("auto should negotiate ACK frequency with capable peers");
         assert!(receiver.stats().frame_tx.ack_frequency > 0);
         if limit == 1024 {
-            use bifrost_admin::vpn::quic_metrics::QuicMetricsRegistry;
+            use bifrost_vpn_control::quic_metrics::QuicMetricsRegistry;
             let h = QuicMetricsRegistry::new().register(QuicConnectionMeta {
                 role: QuicHopRole::Inbound,
                 protocol: QuicProtocol::Tuic,

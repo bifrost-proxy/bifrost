@@ -79,10 +79,10 @@ struct Peer {
     recycle: mpsc::Sender<Vec<u8>>,
     socket: std::sync::Arc<UdpSocket>,
     tunnel: Box<Tunn>,
-    account: bifrost_admin::policy::devices::Account,
+    account: bifrost_policy::policy::devices::Account,
     ingress: tokio::sync::watch::Sender<Option<SocketAddr>>,
-    connected: Option<(SocketAddr, bifrost_admin::policy::devices::Connection)>,
-    presence: bifrost_admin::policy::devices::WireguardPresence,
+    connected: Option<(SocketAddr, bifrost_policy::policy::devices::Connection)>,
+    presence: bifrost_policy::policy::devices::WireguardPresence,
     allowed: Vec<IpAddr>,
     user: String,
     private_network: Option<Arc<private_network::Network>>,
@@ -101,7 +101,7 @@ fn key(value: &str) -> io::Result<[u8; 32]> {
     }
     Ok(key)
 }
-struct PrivatePolicyRuntime(Arc<bifrost_admin::policy::Center>);
+struct PrivatePolicyRuntime(Arc<bifrost_policy::policy::Center>);
 impl Drop for PrivatePolicyRuntime {
     fn drop(&mut self) {
         self.0.devices.set_private_policy_runtime(false);
@@ -204,7 +204,7 @@ impl Listener {
         })
     }
     pub(crate) async fn serve(self, routes: Routes) -> io::Result<()> {
-        use bifrost_admin::policy::devices::Endpoint;
+        use bifrost_policy::policy::devices::Endpoint;
         use boringtun::noise::{
             handshake::parse_handshake_anon, rate_limiter::RateLimiter, Packet,
         };
@@ -267,7 +267,7 @@ impl Listener {
             u32,
             (
                 mpsc::Sender<PacketBytes>,
-                Arc<bifrost_admin::policy::devices::WireguardPlane>,
+                Arc<bifrost_policy::policy::devices::WireguardPlane>,
             ),
         >::new();
         let mut buf = vec![0; 65536];
@@ -529,7 +529,7 @@ impl Peer {
         out: &mut [u8],
         tx: &mpsc::Sender<Vec<u8>>,
         peer: &mut Option<SocketAddr>,
-        policies: &bifrost_admin::policy::Center,
+        policies: &bifrost_policy::policy::Center,
     ) -> io::Result<()> {
         if input.is_empty() {
             return Ok(());
@@ -739,7 +739,7 @@ impl Peer {
         tx: mpsc::Sender<Vec<u8>>,
         mut input: mpsc::Receiver<PacketBytes>,
         mut private_input: Option<private_network::scheduler::Receiver>,
-        policies: Arc<bifrost_admin::policy::Center>,
+        policies: Arc<bifrost_policy::policy::Center>,
     ) -> io::Result<()> {
         let mut peer = None;
         let mut out = vec![0; 65536 + 64];
@@ -1032,8 +1032,8 @@ mod udp_tunnel_tests {
                 }).collect::<serde_json::Map<_,_>>();
             rows.insert(proxy_id.into(), serde_json::json!({"protocol":"hysteria2","name":"bridge-source","target":"auto","enabled":true,"secret":"fixture-only","feed_secret":null,"address":null}));
             std::fs::write(dir.path().join("devices.json"), serde_json::to_vec(&serde_json::json!({"revision":1,"rows":rows,"private_bindings":{(proxy_id):MESH_A}})).unwrap()).unwrap();
-            let policies = Arc::new(bifrost_admin::policy::Center::open(dir.path()));
-            policies.devices.attach("hysteria2", 45678, bifrost_admin::policy::devices::Endpoint::Tls { name:"fixture".into(), ca:"fixture".into() }, vec![]);
+            let policies = Arc::new(bifrost_policy::policy::Center::open(dir.path()));
+            policies.devices.attach("hysteria2", 45678, bifrost_policy::policy::devices::Endpoint::Tls { name:"fixture".into(), ca:"fixture".into() }, vec![]);
             let config = serde_json::json!({"rules":[{"from":MESH_A,"to":MESH_B,"tcp":[7455],"udp":[7455]}]}).to_string();
             let read = |key: &str| {
                 if key == "BIFROST_WIREGUARD_PRIVATE_NETWORK_ACL" { Some(config.clone()) } else { creds(key) }
@@ -1148,7 +1148,7 @@ mod udp_tunnel_tests {
                 .approve_private_service(
                     MESH_B.into(),
                     "sill".into(),
-                    bifrost_admin::policy::devices::PrivateServiceTransport::Tcp,
+                    bifrost_policy::policy::devices::PrivateServiceTransport::Tcp,
                     7455,
                     60,
                 )
@@ -1269,7 +1269,7 @@ mod udp_tunnel_tests {
                 (MESH_B):{"protocol":"wireguard","name":"ordinary","target":"auto","enabled":true,"secret":STANDARD.encode([42;32]),"feed_secret":null,"address":"10.77.0.12"}
             });
             std::fs::write(dir.path().join("devices.json"),serde_json::to_vec(&serde_json::json!({"revision":1,"private_namespace_reserved":true,"rows":rows})).unwrap()).unwrap();
-            let policies=Arc::new(bifrost_admin::policy::Center::open(dir.path()));
+            let policies=Arc::new(bifrost_policy::policy::Center::open(dir.path()));
             let acl=serde_json::json!({"rules":[{"from":MESH_A,"to":MESH_B,"tcp":[7455],"udp":[7455]}]}).to_string();
             let read=|k:&str|if k=="BIFROST_WIREGUARD_PRIVATE_NETWORK_ACL"{Some(acl.clone())}else{creds(k)};
             let server=Listener::bind("127.0.0.1:0".parse().unwrap(),&read).await.unwrap();
@@ -1343,7 +1343,7 @@ mod udp_tunnel_tests {
             .unwrap(),
         )
         .unwrap();
-        let policies = Arc::new(bifrost_admin::policy::Center::open(dir.path()));
+        let policies = Arc::new(bifrost_policy::policy::Center::open(dir.path()));
         let server = Listener::bind("127.0.0.1:0".parse().unwrap(), &creds)
             .await
             .unwrap();
@@ -1457,7 +1457,7 @@ mod udp_tunnel_tests {
     #[tokio::test]
     async fn wireguard_connection_expired_clears_stale_peer_and_marks_disconnected() {
         let dir = tempfile::tempdir().unwrap();
-        let policies = Arc::new(bifrost_admin::policy::Center::open(dir.path()));
+        let policies = Arc::new(bifrost_policy::policy::Center::open(dir.path()));
         let key_bytes = [7u8; 32];
         let priv_key = StaticSecret::from(key_bytes);
         let peer_pub = PublicKey::from(&StaticSecret::from([8u8; 32]));
@@ -1465,7 +1465,7 @@ mod udp_tunnel_tests {
         policies.devices.attach(
             "wireguard",
             51820,
-            bifrost_admin::policy::devices::Endpoint::Wireguard {
+            bifrost_policy::policy::devices::Endpoint::Wireguard {
                 public_key: STANDARD.encode(PublicKey::from(&priv_key).as_bytes()),
                 reserved: vec![[10, 77, 0, 9].into()],
                 private_network: false,

@@ -1,9 +1,9 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 
-use bifrost_admin::{
-    assemble_openai_like_response_body_from_text, AdminState, BodyRef,
-    MAX_OPENAI_LIKE_SSE_ASSEMBLY_INPUT_BYTES,
+use crate::runtime::ProxyRuntime as AdminState;
+use bifrost_traffic::{
+    assemble_openai_like_response_body_from_text, BodyRef, MAX_OPENAI_LIKE_SSE_ASSEMBLY_INPUT_BYTES,
 };
 
 use crate::transform::decompress::try_decompress_body_with_limit;
@@ -111,7 +111,8 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use bifrost_admin::{AdminState, BodyStore};
+    use crate::runtime::ProxyRuntime as AdminState;
+    use bifrost_traffic::BodyStore;
     use parking_lot::RwLock;
 
     use super::{derive_openai_like_sse_body_ref, schedule_openai_like_sse_body_derivation};

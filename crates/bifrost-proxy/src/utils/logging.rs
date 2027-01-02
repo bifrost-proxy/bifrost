@@ -3,8 +3,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::LazyLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use bifrost_admin::MatchedRule;
 use bifrost_core::text::floor_char_boundary;
+use bifrost_traffic::MatchedRule;
 
 use crate::server::ResolvedRules;
 

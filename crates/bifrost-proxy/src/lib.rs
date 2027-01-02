@@ -5,6 +5,7 @@ pub mod dns;
 pub mod http3;
 pub mod protocol;
 mod proxy;
+pub mod runtime;
 mod server;
 pub mod transform;
 mod unified;
@@ -22,6 +23,7 @@ pub use protocol::{
     TransportProtocol,
 };
 pub use proxy::*;
+pub use runtime::{ProxyRuntime, SharedProxyRuntime};
 pub use server::*;
 pub use transform::{
     apply_req_rules, collect_all_cookies_from_headers, format_cookie_header,

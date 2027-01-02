@@ -543,7 +543,7 @@ pub(super) async fn prepare(
     .map_err(|_| log_connect_timeout(protocol, source, &dest_label, started, dial_timeout))?
 }
 
-use bifrost_admin::policy::Reservation;
+use bifrost_policy::policy::Reservation;
 use std::sync::{Arc as Shared, Weak};
 
 #[derive(Debug)]
@@ -599,11 +599,11 @@ impl DatagramRouter {
         self.peer = peer;
         self
     }
-    pub(super) fn direct_meter(&self) -> Option<bifrost_admin::usage::Meter> {
+    pub(super) fn direct_meter(&self) -> Option<bifrost_traffic::usage::Meter> {
         self.peer.as_ref().map(|peer| {
             peer.flow(
                 &self.direct_host,
-                bifrost_admin::usage::Transport::Udp(self.direct_port),
+                bifrost_traffic::usage::Transport::Udp(self.direct_port),
             )
         })
     }
@@ -700,7 +700,7 @@ impl DatagramRouter {
                     downstream: Downstream::Encrypted(
                         self.tx.clone(),
                         self.peer.as_ref().map(|p| {
-                            p.flow(&host, bifrost_admin::usage::Transport::Udp(original_port))
+                            p.flow(&host, bifrost_traffic::usage::Transport::Udp(original_port))
                         }),
                     ),
                 },
@@ -712,13 +712,13 @@ impl DatagramRouter {
 
 struct Scoped {
     base: std::sync::Arc<dyn RulesResolver>,
-    policies: std::sync::Arc<bifrost_admin::policy::Center>,
+    policies: std::sync::Arc<bifrost_policy::policy::Center>,
     protocol: &'static str,
     user: String,
 }
 pub(super) fn scoped(
     base: std::sync::Arc<dyn RulesResolver>,
-    policies: std::sync::Arc<bifrost_admin::policy::Center>,
+    policies: std::sync::Arc<bifrost_policy::policy::Center>,
     protocol: &'static str,
     user: &str,
 ) -> std::sync::Arc<dyn RulesResolver> {
@@ -901,7 +901,7 @@ mod tests {
 
     #[tokio::test]
     async fn pooled_exits_stick_to_associations_and_fail_closed() {
-        let env = bifrost_admin::test_support::TestAdminState::builder().build();
+        let env = crate::runtime::test_support::TestProxyRuntime::builder().build();
         std::fs::write(
             env.data_dir().join("policies.json"),
             r#"{"revision":1,"history":[],"document":{
@@ -911,7 +911,7 @@ mod tests {
         "bindings":[{"protocol":"tuic","user":"app","target":"pool"}]}}"#,
         )
         .unwrap();
-        let center = Arc::new(bifrost_admin::policy::Center::open(env.data_dir()));
+        let center = Arc::new(bifrost_policy::policy::Center::open(env.data_dir()));
         let rules = scoped(
             Arc::new(crate::server::NoOpRulesResolver),
             center,
@@ -960,7 +960,7 @@ mod tests {
         ] {
             assert!(!is_private_overlay_host(host), "{host}");
         }
-        let center = Arc::new(bifrost_admin::policy::Center::default());
+        let center = Arc::new(bifrost_policy::policy::Center::default());
         let rules = scoped(
             Arc::new(crate::server::NoOpRulesResolver),
             center.clone(),
@@ -972,7 +972,7 @@ mod tests {
         center.devices.attach(
             "wireguard",
             12345,
-            bifrost_admin::policy::devices::Endpoint::Wireguard {
+            bifrost_policy::policy::devices::Endpoint::Wireguard {
                 public_key: "fixture".into(),
                 reserved: vec![],
                 private_network: true,
@@ -1102,11 +1102,11 @@ mod tests {
                 result
             }
         }
-        let env = bifrost_admin::test_support::TestAdminState::builder().build();
+        let env = crate::runtime::test_support::TestProxyRuntime::builder().build();
         std::fs::write(env.data_dir().join("policies.json"),r#"{"revision":1,"history":[],"document":{
         "nodes":[{"id":"edge","endpoint":"trojan://127.0.0.1:9011","credential":"EDGE"}],
         "bindings":[{"protocol":"hysteria2","user":"a","target":"direct"},{"protocol":"hysteria2","user":"b","target":"edge"},{"protocol":"hysteria2","user":"c","target":"deny"}]}}"#).unwrap();
-        let center = Arc::new(bifrost_admin::policy::Center::open(env.data_dir()));
+        let center = Arc::new(bifrost_policy::policy::Center::open(env.data_dir()));
         let pick = |user| scoped(Arc::new(Ordinary), center.clone(), "hysteria2", user);
         for (user, exit) in [("a", None), ("b", Some("trojan://127.0.0.1:9011?env=EDGE"))] {
             let rules = pick(user);
@@ -1128,7 +1128,7 @@ mod tests {
 
     #[test]
     fn policy_identities_are_isolated() {
-        let env = bifrost_admin::test_support::TestAdminState::builder().build();
+        let env = crate::runtime::test_support::TestProxyRuntime::builder().build();
         let path = env.data_dir().join("policies.json");
         std::fs::write(&path,r#"{"revision":1,"history":[],"document":{
            "nodes":[{"id":"edge","endpoint":"trojan://example.org:443","credential":"EDGE"}],
@@ -1136,7 +1136,7 @@ mod tests {
            "groups":[{"id":"devices","options":["edge"],"default":"edge","mode":"fixed"}],
            "routes":[{"set":"names","group":"devices"}],
            "bindings":[{"protocol":"hysteria2","user":"mobile","target":"auto"},{"protocol":"ss","user":"same","target":"deny"},{"protocol":"trojan","user":"same","target":"edge"},{"protocol":"trojan","user":"other","target":"direct"}]}}"#).unwrap();
-        let center = Arc::new(bifrost_admin::policy::Center::open(env.data_dir()));
+        let center = Arc::new(bifrost_policy::policy::Center::open(env.data_dir()));
         let pick = |protocol, user| {
             scoped(
                 Arc::new(crate::server::NoOpRulesResolver),
@@ -1188,7 +1188,7 @@ mod tests {
             "bindings":[{"protocol":"hysteria2","user":"mobile","target":"auto"}]}}"#,
         )
         .unwrap();
-        let empty = Arc::new(bifrost_admin::policy::Center::open(env.data_dir()));
+        let empty = Arc::new(bifrost_policy::policy::Center::open(env.data_dir()));
         let auto = scoped(
             Arc::new(crate::server::NoOpRulesResolver),
             empty,
@@ -1197,7 +1197,7 @@ mod tests {
         );
         assert!(auto.resolve(url, "CONNECT").name_independent_route);
         std::fs::write(&path, "invalid").unwrap();
-        let broken = Arc::new(bifrost_admin::policy::Center::open(env.data_dir()));
+        let broken = Arc::new(bifrost_policy::policy::Center::open(env.data_dir()));
         assert!(
             scoped(
                 Arc::new(crate::server::NoOpRulesResolver),

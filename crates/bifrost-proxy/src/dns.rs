@@ -185,7 +185,7 @@ fn dns_connection(endpoint: DnsServerType) -> Result<(SocketAddr, ConnectionConf
 }
 
 // Scope the reservation to the policy authority of this proxy instance.
-pub(crate) fn private_reserved(state: Option<&bifrost_admin::AdminState>) -> bool {
+pub(crate) fn private_reserved(state: Option<&crate::runtime::ProxyRuntime>) -> bool {
     state.is_some_and(|state| state.policies.devices.private_network_reserved())
 }
 
@@ -326,7 +326,7 @@ pub struct DnsResolver {
     cache: DnsCache,
     timeout: Duration,
     verbose_logging: bool,
-    private_policies: Option<Arc<bifrost_admin::policy::Center>>,
+    private_policies: Option<Arc<bifrost_policy::policy::Center>>,
     private_reserved_snapshot: bool,
 }
 
@@ -349,7 +349,7 @@ impl DnsResolver {
 
     pub(crate) fn with_private_policies(
         mut self,
-        policies: Arc<bifrost_admin::policy::Center>,
+        policies: Arc<bifrost_policy::policy::Center>,
     ) -> Self {
         self.private_policies = Some(policies);
         self
@@ -1022,7 +1022,7 @@ mod private_reservation_tests {
             }
         });
         let storage = tempfile::tempdir().unwrap();
-        let center = Arc::new(bifrost_admin::policy::Center::open(storage.path()));
+        let center = Arc::new(bifrost_policy::policy::Center::open(storage.path()));
         let dns = DnsResolver::new(false)
             .with_private_policies(center.clone())
             .with_timeout(Duration::from_secs(2));
@@ -1062,7 +1062,7 @@ mod private_reservation_tests {
     #[tokio::test]
     async fn reservation_rechecks_preexisting_cached_dns_and_resolver_after_activation() {
         let storage = tempfile::tempdir().unwrap();
-        let center = Arc::new(bifrost_admin::policy::Center::open(storage.path()));
+        let center = Arc::new(bifrost_policy::policy::Center::open(storage.path()));
         let dns = DnsResolver::new(false).with_private_policies(center.clone());
         let servers = vec!["127.0.0.1:53".to_owned()];
         dns.cache

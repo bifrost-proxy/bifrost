@@ -11,6 +11,9 @@ bifrost-agent = { path = "../agent" }
 bifrost-skills = { package = "skills", path = "../skills" }
 bifrost-command = { path = "../bifrost-command" }
 bifrost-core = { path = "../bifrost-core" }
+bifrost-vpn-control = { path = "../bifrost-vpn-control" }
+bifrost-policy = { path = "../bifrost-policy" }
+bifrost-traffic = { path = "../bifrost-traffic" }
 bifrost-tls = { path = "../bifrost-tls" }
 bifrost-storage = { path = "../bifrost-storage" }
 bifrost-sync = { path = "../bifrost-sync" }
@@ -130,6 +133,7 @@ local-ip-address = "0.6.13"
 nix = { version = "0.32", features = ["net", "process", "signal"] }
 
 [dev-dependencies]
+bifrost-traffic = { path = "../bifrost-traffic", features = ["test-support"] }
 tokio = { version = "1", features = ["test-util"] }
 tempfile.workspace = true
 

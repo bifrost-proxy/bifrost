@@ -1,7 +1,7 @@
 //! Single consumer. Only authenticated, parsed private packets reach this queue.
 //! No async wait inside any policy, registry or scheduler guard.
 use super::*;
-use bifrost_admin::policy::devices::WireguardPlane;
+use bifrost_policy::policy::devices::WireguardPlane;
 use std::{collections::VecDeque, sync::atomic::Ordering::Relaxed};
 
 const QUANTUM: usize = 2 * MTU;

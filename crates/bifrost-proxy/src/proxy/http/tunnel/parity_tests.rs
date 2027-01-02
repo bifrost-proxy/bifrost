@@ -59,7 +59,7 @@ async fn collect_body(response: Response<BoxBody>) -> String {
 
 #[tokio::test]
 async fn decoded_redirect_and_location_href_apply_res_headers_and_record_traffic() {
-    let harness = bifrost_admin::test_support::TestAdminState::builder()
+    let harness = crate::runtime::test_support::TestProxyRuntime::builder()
         .port(19501)
         .build();
     let state = harness.state();
@@ -100,7 +100,7 @@ async fn decoded_redirect_and_location_href_apply_res_headers_and_record_traffic
 
 #[tokio::test]
 async fn decoded_inline_file_template_rawfile_and_remote_file_cover_all_branches() {
-    let harness = bifrost_admin::test_support::TestAdminState::builder()
+    let harness = crate::runtime::test_support::TestProxyRuntime::builder()
         .port(19502)
         .build();
     let state = harness.state();

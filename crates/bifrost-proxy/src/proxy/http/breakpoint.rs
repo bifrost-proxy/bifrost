@@ -3,9 +3,10 @@ use bytes::Bytes;
 use hyper::HeaderMap;
 use tracing::{info, warn};
 
-use bifrost_admin::breakpoint::{edited_header_value, PendingBreakpoint};
-use bifrost_admin::{AdminState, SharedPushManager};
+use crate::runtime::ProxyRuntime as AdminState;
 use bifrost_core::Protocol;
+use bifrost_traffic::breakpoint::{edited_header_value, PendingBreakpoint};
+use bifrost_traffic::SharedPushManager;
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -137,7 +138,7 @@ pub fn replay_breakpoint_body(bytes: Bytes, trailers: Option<HeaderMap>) -> BoxB
 pub fn close_bodyless_sse(
     state: &Option<Arc<AdminState>>,
     record_id: &str,
-    writer: Option<bifrost_admin::BodyStreamWriter>,
+    writer: Option<bifrost_traffic::BodyStreamWriter>,
 ) {
     if let Some(writer) = writer {
         writer.finish();
@@ -367,7 +368,7 @@ fn apply_edited_headers(target: &mut HeaderMap, headers: Option<Vec<(String, Str
 
 fn encode_edited_body(
     headers: &HeaderMap,
-    edit: &bifrost_admin::breakpoint::BreakpointEdit,
+    edit: &bifrost_traffic::breakpoint::BreakpointEdit,
 ) -> Option<Bytes> {
     let body = edit.body.as_ref()?;
     let bytes = if edit.body_encoding.as_deref() == Some("base64") {
@@ -408,7 +409,7 @@ pub fn apply_edited_response_status(
 }
 #[rustfmt::skip] pub fn apply_edited_response_status_and_body(parts: &mut hyper::http::response::Parts, method: &str, edited: Option<u16>, body: &mut Bytes) -> bool { let no_body = apply_edited_response_status(parts, method, edited); if no_body { *body = Bytes::new(); } no_body }
 
-#[rustfmt::skip] pub fn apply_response_breakpoint_record_state(record: &mut bifrost_admin::TrafficRecord, status: u16, content_type: Option<String>, headers: Vec<(String, String)>, no_body: bool) { record.status = status; record.content_type = content_type; record.response_headers = Some(headers); if no_body { record.response_size = 0; record.download_bytes = 0; record.response_body_ref = None; } }
+#[rustfmt::skip] pub fn apply_response_breakpoint_record_state(record: &mut bifrost_traffic::TrafficRecord, status: u16, content_type: Option<String>, headers: Vec<(String, String)>, no_body: bool) { record.status = status; record.content_type = content_type; record.response_headers = Some(headers); if no_body { record.response_size = 0; record.download_bytes = 0; record.response_body_ref = None; } }
 #[rustfmt::skip] pub fn response_breakpoint_can_buffer_body(enabled: bool, is_websocket: bool, _is_sse: bool, _skip_binary_recording: bool, content_length: Option<usize>, max_body_bytes: usize) -> bool { enabled && !is_websocket && content_length.is_some_and(|len| len <= max_body_bytes) }
 
 pub fn body_read_error_response(error: impl std::fmt::Display) -> hyper::Response<BoxBody> {
@@ -814,7 +815,7 @@ mod tests {
         ));
         state
             .breakpoint_manager
-            .update_settings(bifrost_admin::breakpoint::BreakpointSettings {
+            .update_settings(bifrost_traffic::breakpoint::BreakpointSettings {
                 enabled: true,
                 max_body_bytes: 1024,
             });
@@ -856,7 +857,7 @@ mod tests {
 
         state
             .breakpoint_manager
-            .update_settings(bifrost_admin::breakpoint::BreakpointSettings {
+            .update_settings(bifrost_traffic::breakpoint::BreakpointSettings {
                 enabled: true,
                 max_body_bytes: 64,
             });
@@ -895,7 +896,7 @@ mod tests {
             &Some(Arc::new({
                 let state = AdminState::new(0);
                 state.breakpoint_manager.update_settings(
-                    bifrost_admin::breakpoint::BreakpointSettings {
+                    bifrost_traffic::breakpoint::BreakpointSettings {
                         enabled: true,
                         max_body_bytes: 64,
                     },
@@ -1061,7 +1062,7 @@ mod tests {
         assert_eq!(parts.status, hyper::StatusCode::OK);
         assert_eq!(parts.headers[hyper::header::CONTENT_LENGTH], "12");
 
-        let mut record = bifrost_admin::TrafficRecord::new(
+        let mut record = bifrost_traffic::TrafficRecord::new(
             "response-breakpoint".to_string(),
             "GET".to_string(),
             "https://example.test/".to_string(),
@@ -1117,7 +1118,7 @@ mod tests {
         let headers = HeaderMap::new();
         state
             .breakpoint_manager
-            .update_settings(bifrost_admin::breakpoint::BreakpointSettings {
+            .update_settings(bifrost_traffic::breakpoint::BreakpointSettings {
                 enabled: true,
                 max_body_bytes: 4,
             });
@@ -1219,7 +1220,7 @@ mod tests {
         assert_eq!(
             encode_edited_body(
                 &headers,
-                &bifrost_admin::breakpoint::BreakpointEdit {
+                &bifrost_traffic::breakpoint::BreakpointEdit {
                     body: Some("plain".into()),
                     ..Default::default()
                 }
@@ -1233,7 +1234,7 @@ mod tests {
         );
         assert!(encode_edited_body(
             &headers,
-            &bifrost_admin::breakpoint::BreakpointEdit {
+            &bifrost_traffic::breakpoint::BreakpointEdit {
                 body: Some("plain".into()),
                 ..Default::default()
             }
@@ -1263,8 +1264,8 @@ mod tests {
 
     #[tokio::test]
     async fn coverage_90_request_and_response_hooks_apply_resumed_edits() {
-        use bifrost_admin::breakpoint::{BreakpointEdit, BreakpointSettings};
-        let harness = bifrost_admin::test_support::TestAdminState::builder().build();
+        use bifrost_traffic::breakpoint::{BreakpointEdit, BreakpointSettings};
+        let harness = crate::runtime::test_support::TestProxyRuntime::builder().build();
         let state = harness.state();
         state
             .breakpoint_manager
@@ -1273,7 +1274,9 @@ mod tests {
                 max_body_bytes: 64,
             });
         state.breakpoint_manager.set_timeout_ms(5_000);
-        let push = Arc::new(bifrost_admin::push::PushManager::new(state.clone()));
+        let push = Arc::new(bifrost_traffic::push::PushManager::new(
+            state.push_provider(),
+        ));
 
         let task_state = state.clone();
         let task_push = push.clone();
@@ -1325,7 +1328,7 @@ mod tests {
         let task_state = state.clone();
         let task_push = push;
         let gzip_old = Bytes::from(compress_body(b"old", "gzip").unwrap());
-        state.record_traffic(bifrost_admin::TrafficRecord::new(
+        state.record_traffic(bifrost_traffic::TrafficRecord::new(
             "response-covered".into(),
             "GET".into(),
             "http://example.test/".into(),
@@ -1395,7 +1398,7 @@ mod tests {
 
     #[test]
     fn raw_binary_and_unknown_encoding_edits_preserve_exact_bytes() {
-        use bifrost_admin::breakpoint::BreakpointEdit;
+        use bifrost_traffic::breakpoint::BreakpointEdit;
         let state = AdminState::new(0);
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -1408,7 +1411,7 @@ mod tests {
         assert_eq!(empty.body.as_deref(), Some(""));
         state
             .breakpoint_manager
-            .update_settings(bifrost_admin::breakpoint::BreakpointSettings {
+            .update_settings(bifrost_traffic::breakpoint::BreakpointSettings {
                 enabled: true,
                 max_body_bytes: 0,
             });
@@ -1418,7 +1421,7 @@ mod tests {
         assert_eq!(zero_budget.body.as_deref(), Some(""));
         state
             .breakpoint_manager
-            .update_settings(bifrost_admin::breakpoint::BreakpointSettings {
+            .update_settings(bifrost_traffic::breakpoint::BreakpointSettings {
                 enabled: true,
                 max_body_bytes: 1024,
             });
@@ -1468,7 +1471,7 @@ mod tests {
 
     #[tokio::test]
     async fn coverage_90_hooks_cover_disabled_cancelled_and_oversized_edit_paths() {
-        use bifrost_admin::breakpoint::{BreakpointEdit, BreakpointSettings};
+        use bifrost_traffic::breakpoint::{BreakpointEdit, BreakpointSettings};
         let mut headers = HeaderMap::new();
         let mut final_body = Bytes::new();
         assert!(
@@ -1647,9 +1650,9 @@ mod tests {
         ));
         {
             let db = Arc::new(
-                bifrost_admin::TrafficDbStore::new(dir.join("traffic"), 100, 0, None).unwrap(),
+                bifrost_traffic::TrafficDbStore::new(dir.join("traffic"), 100, 0, None).unwrap(),
             );
-            let store = Arc::new(parking_lot::RwLock::new(bifrost_admin::BodyStore::new(
+            let store = Arc::new(parking_lot::RwLock::new(bifrost_traffic::BodyStore::new(
                 dir.join("body"),
                 1024,
                 1,
@@ -1661,7 +1664,7 @@ mod tests {
                     .with_traffic_db_store_shared(db.clone())
                     .with_body_store(store.clone()),
             );
-            let mut record = bifrost_admin::TrafficRecord::new(
+            let mut record = bifrost_traffic::TrafficRecord::new(
                 "bodyless-sse".into(),
                 "GET".into(),
                 "http://loopback.test".into(),
@@ -1712,14 +1715,14 @@ mod tests {
         let state = Arc::new(AdminState::new(0));
         state
             .breakpoint_manager
-            .update_settings(bifrost_admin::breakpoint::BreakpointSettings {
+            .update_settings(bifrost_traffic::breakpoint::BreakpointSettings {
                 enabled: true,
                 max_body_bytes: 64,
             });
         for phase in ["request", "response"] {
             let task_state = state.clone();
-            let task_push = Some(Arc::new(bifrost_admin::push::PushManager::new(
-                state.clone(),
+            let task_push = Some(Arc::new(bifrost_traffic::push::PushManager::new(
+                state.push_provider(),
             )));
             let task = tokio::spawn(async move {
                 let mut headers = HeaderMap::new();
@@ -1764,7 +1767,7 @@ mod tests {
 
     #[tokio::test]
     async fn breakpoint_hooks_timeout_and_cancel_without_leaking_pending_state() {
-        use bifrost_admin::breakpoint::BreakpointSettings;
+        use bifrost_traffic::breakpoint::BreakpointSettings;
         let state = Arc::new(AdminState::new(0));
         state
             .breakpoint_manager
@@ -1773,7 +1776,9 @@ mod tests {
                 max_body_bytes: 64,
             });
         state.breakpoint_manager.set_timeout_ms(5_000);
-        let push = Arc::new(bifrost_admin::push::PushManager::new(state.clone()));
+        let push = Arc::new(bifrost_traffic::push::PushManager::new(
+            state.push_provider(),
+        ));
 
         let request_state = state.clone();
         let request_push = push.clone();

@@ -1,7 +1,7 @@
 //! Per authenticated QUIC connection, above Quinn's native pacing and loss
 //! recovery. Only limit outstanding stream bytes, never revoke MAX_DATA credit.
-use bifrost_admin::vpn::quic_metrics::{AdaptiveWindow, QuicConnectionHandle};
 use bifrost_storage::{CongestionControl, QuicTuning};
+use bifrost_vpn_control::quic_metrics::{AdaptiveWindow, QuicConnectionHandle};
 use parking_lot::Mutex;
 use quinn::{Connection, ConnectionStats};
 use std::{

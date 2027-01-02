@@ -3,9 +3,10 @@ mod capture;
 pub use capture::websocket_bidirectional_generic_with_capture;
 
 use crate::protocol::Opcode;
-use bifrost_admin::{AdminState, FrameType};
+use crate::runtime::ProxyRuntime as AdminState;
 #[cfg(test)]
 use bifrost_core::{BifrostError, Result};
+use bifrost_traffic::FrameType;
 
 fn persist_socket_summary(state: &AdminState, record_id: &str) {
     let status = state.connection_monitor.get_connection_status(record_id);

@@ -1,0 +1,21 @@
+[package]
+name = "bifrost-vpn-control"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license-file.workspace = true
+description = "Server-side VPN listener control, diagnostics, tuning, and QUIC metrics for Bifrost"
+
+[dependencies]
+bifrost-core = { path = "../bifrost-core" }
+bifrost-storage = { path = "../bifrost-storage" }
+futures-util = "0.3"
+hyper.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

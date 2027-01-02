@@ -1,8 +1,9 @@
 //! Request-scoped, connection-owned attribution. A background job never owns
 //! the accepted connection and never acquires a slot from the policy pool.
 use super::*;
+use crate::runtime::ProxyRuntime as AdminState;
 use crate::server::RulesResolver;
-use bifrost_admin::{AdminState, TrafficRecord};
+use bifrost_traffic::TrafficRecord;
 use std::sync::Weak;
 
 const MAX_PENDING_RECORDS: usize = 128;
@@ -486,7 +487,7 @@ mod tests {
 
     #[tokio::test]
     async fn attribution_before_and_after_insert_preserves_every_record() {
-        let harness = bifrost_admin::test_support::TestAdminState::builder().build();
+        let harness = crate::runtime::test_support::TestProxyRuntime::builder().build();
         let admin = harness.state();
         let capture = capture(&admin);
         let c = &capture.connection;

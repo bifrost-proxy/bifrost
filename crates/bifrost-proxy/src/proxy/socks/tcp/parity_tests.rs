@@ -182,7 +182,7 @@ async fn can_intercept_without_upstream_and_missing_stream_errors() {
 
 #[tokio::test]
 async fn socks5_http_deferred_virtual_host_serves_mock_forward_and_bad_gateway() {
-    let harness = bifrost_admin::test_support::TestAdminState::builder()
+    let harness = crate::runtime::test_support::TestProxyRuntime::builder()
         .port(19520)
         .build();
     let state = harness.state();
@@ -301,7 +301,7 @@ async fn socks5_http_deferred_virtual_host_serves_mock_forward_and_bad_gateway()
 
 #[tokio::test]
 async fn socks5_tls_intercept_negotiates_h2_and_populates_host_header() {
-    let harness = bifrost_admin::test_support::TestAdminState::builder()
+    let harness = crate::runtime::test_support::TestProxyRuntime::builder()
         .port(19521)
         .build();
     let state = harness.state();

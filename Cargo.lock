@@ -464,11 +464,14 @@ dependencies = [
  "bifrost-command",
  "bifrost-core",
  "bifrost-device",
+ "bifrost-policy",
  "bifrost-power",
  "bifrost-script",
  "bifrost-storage",
  "bifrost-sync",
  "bifrost-tls",
+ "bifrost-traffic",
+ "bifrost-vpn-control",
  "blake3",
  "brotli",
  "bytes",
@@ -691,15 +694,19 @@ dependencies = [
 name = "bifrost-core"
 version = "0.0.244"
 dependencies = [
+ "async-trait",
  "base64 0.23.1",
  "bifrost-chrono",
  "dirs 7.0.0",
  "fs2",
  "hex",
+ "hyper",
  "ipnet",
  "lazy_static",
  "libc",
+ "local-ip-address",
  "lru 0.19.4",
+ "nix 0.32.0",
  "once_cell",
  "openssl-probe",
  "parking_lot 0.13.0",
@@ -779,6 +786,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "bifrost-policy"
+version = "0.0.244"
+dependencies = [
+ "base64 0.23.1",
+ "bifrost-core",
+ "bytes",
+ "flate2",
+ "hex",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "ipnet",
+ "parking_lot 0.13.0",
+ "rand 0.10.5",
+ "reqwest",
+ "ring",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "sha2 0.11.3",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "url",
+ "uuid",
+ "x25519-dalek 3.0.0",
+]
+
+[[package]]
 name = "bifrost-power"
 version = "0.0.244"
 dependencies = [
@@ -795,13 +831,16 @@ dependencies = [
 name = "bifrost-proxy"
 version = "0.0.244"
 dependencies = [
+ "async-trait",
  "base64 0.23.1",
- "bifrost-admin",
  "bifrost-chrono",
  "bifrost-core",
+ "bifrost-policy",
  "bifrost-script",
  "bifrost-storage",
  "bifrost-tls",
+ "bifrost-traffic",
+ "bifrost-vpn-control",
  "blake2 0.11.0",
  "boringtun",
  "brotli",
@@ -958,6 +997,8 @@ dependencies = [
  "parking_lot 0.13.0",
  "rcgen",
  "reqwest",
+ "rustls",
+ "tempfile",
  "tokio",
  "tokio-rustls",
 ]
@@ -980,6 +1021,42 @@ dependencies = [
  "webpki-roots 1.0.12",
  "windows 0.101.0",
  "x509-parser",
+]
+
+[[package]]
+name = "bifrost-traffic"
+version = "0.0.244"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "bifrost-chrono",
+ "bifrost-core",
+ "bifrost-script",
+ "bifrost-storage",
+ "brotli",
+ "bytes",
+ "dashmap",
+ "flate2",
+ "fs2",
+ "http-body-util",
+ "hyper",
+ "lru 0.19.4",
+ "parking_lot 0.13.0",
+ "postcard",
+ "regex",
+ "ring",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "sysinfo",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "url",
+ "urlencoding",
+ "uuid",
+ "zstd",
 ]
 
 [[package]]
@@ -1019,6 +1096,21 @@ dependencies = [
  "uuid",
  "webpki-roots 1.0.12",
  "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "bifrost-vpn-control"
+version = "0.0.244"
+dependencies = [
+ "bifrost-core",
+ "bifrost-storage",
+ "futures-util",
+ "hyper",
+ "parking_lot 0.13.0",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

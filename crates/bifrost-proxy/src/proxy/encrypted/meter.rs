@@ -2,7 +2,7 @@
 //! partial writes and cancellation all go through the same counters.
 use super::inspect::Peer;
 use crate::proxy::http::proxy_transport::ProxyStream;
-use bifrost_admin::usage::Meter;
+use bifrost_traffic::usage::Meter;
 use std::{
     io,
     pin::Pin,
@@ -40,7 +40,7 @@ impl<T> Stream<T> {
             inner,
             reservation: None,
             revoked: None,
-            meter: peer.map(|p| p.flow(host, bifrost_admin::usage::Transport::Tcp(port))),
+            meter: peer.map(|p| p.flow(host, bifrost_traffic::usage::Transport::Tcp(port))),
         }
     }
 }

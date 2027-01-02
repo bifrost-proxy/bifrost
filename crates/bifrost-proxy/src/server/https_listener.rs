@@ -245,7 +245,7 @@ impl QuicListener {
         routes.policies.devices.attach(
             self.auth.protocol(),
             self.endpoint.local_addr()?.port(),
-            bifrost_admin::policy::devices::Endpoint::Tls {
+            bifrost_policy::policy::devices::Endpoint::Tls {
                 name: self.identity.name.clone(),
                 ca: self.identity.ca.certificate_pem().into(),
             },
@@ -453,14 +453,14 @@ impl ExtraListeners {
         Ok(listeners)
     }
 
-    fn certificates(&self) -> Result<Vec<bifrost_admin::ProxyCertificate>> {
+    fn certificates(&self) -> Result<Vec<bifrost_core::ProxyCertificate>> {
         let mut certificates = Vec::new();
         for (protocol, listener) in [
             ("https", self.https.as_ref()),
             ("trojan", self.trojan.as_ref().map(|(tls, _)| tls)),
         ] {
             if let Some(listener) = listener {
-                certificates.push(bifrost_admin::ProxyCertificate::new(
+                certificates.push(bifrost_core::ProxyCertificate::new(
                     protocol,
                     listener.listener.local_addr()?,
                     &listener.identity.name,
@@ -469,7 +469,7 @@ impl ExtraListeners {
             }
         }
         for q in &self.quic {
-            certificates.push(bifrost_admin::ProxyCertificate::new(
+            certificates.push(bifrost_core::ProxyCertificate::new(
                 q.auth.protocol(),
                 q.endpoint.local_addr()?,
                 &q.identity.name,
@@ -516,7 +516,7 @@ impl ExtraListeners {
         if let Some((listener, path)) = self.feed {
             let registry = policies.clone();
             tasks.push(
-                async move { Ok(bifrost_admin::policy::serve(registry, listener, path).await?) }
+                async move { Ok(bifrost_policy::policy::serve(registry, listener, path).await?) }
                     .boxed(),
             );
         }
@@ -582,7 +582,7 @@ impl ExtraListeners {
         if let Some((tls, passwords)) = self.trojan {
             register("trojan", tls.listener.local_addr()?);
             let inspection = inspector(tls.listener.local_addr()?.port());
-            let endpoint = bifrost_admin::policy::devices::Endpoint::Tls {
+            let endpoint = bifrost_policy::policy::devices::Endpoint::Tls {
                 name: tls.identity.name.clone(),
                 ca: tls.identity.ca.certificate_pem().into(),
             };
@@ -824,7 +824,65 @@ mod tests {
             initial.identity.ca.certificate_der().unwrap().as_ref(),
         ));
         let first_port = initial.listener.local_addr().unwrap().port();
-        let state = Arc::new(bifrost_admin::AdminState::new(first_port));
+        struct ProxyCertAdminStub;
+        #[async_trait::async_trait]
+        impl bifrost_traffic::AdminRequestHandler for ProxyCertAdminStub {
+            async fn handle_http(
+                &self,
+                req: hyper::Request<hyper::body::Incoming>,
+                _push: Option<bifrost_traffic::SharedPushManager>,
+                _peer: Option<SocketAddr>,
+            ) -> hyper::Response<bifrost_traffic::AdminBoxBody> {
+                let status = if req.uri().path() == "/_bifrost/api/cert/proxy" {
+                    hyper::StatusCode::OK
+                } else {
+                    hyper::StatusCode::NOT_FOUND
+                };
+                hyper::Response::builder()
+                    .status(status)
+                    .body(
+                        http_body_util::Full::new(bytes::Bytes::from_static(b"[]"))
+                            .map_err(|never| match never {})
+                            .boxed(),
+                    )
+                    .unwrap()
+            }
+            async fn handle_https(
+                &self,
+                _req: hyper::Request<hyper::body::Incoming>,
+                _push: Option<bifrost_traffic::SharedPushManager>,
+                _peer: SocketAddr,
+            ) -> hyper::Response<bifrost_traffic::AdminBoxBody> {
+                unreachable!()
+            }
+            async fn handle_sync_login_callback(
+                &self,
+                _req: hyper::Request<hyper::body::Incoming>,
+            ) -> hyper::Response<bifrost_traffic::AdminBoxBody> {
+                unreachable!()
+            }
+            async fn handle_trust_probe_proxy_configured(
+                &self,
+                _req: hyper::Request<hyper::body::Incoming>,
+                _peer: SocketAddr,
+                _push: Option<&bifrost_traffic::SharedPushManager>,
+            ) -> hyper::Response<bifrost_traffic::AdminBoxBody> {
+                unreachable!()
+            }
+            fn is_active_trust_probe_target(&self, _host: &str, _port: u16) -> bool {
+                false
+            }
+            fn remote_http_admin_enabled(&self) -> bool {
+                false
+            }
+            fn badge_rules_json(&self) -> String {
+                "{}".to_string()
+            }
+        }
+        let state = Arc::new(
+            crate::runtime::ProxyRuntime::new(first_port)
+                .with_admin_handler(Arc::new(ProxyCertAdminStub)),
+        );
         let unconfigured_proxy =
             ProxyServer::new(ProxyConfig::default()).with_admin_state_shared(state.clone());
         let listeners = ExtraListeners {

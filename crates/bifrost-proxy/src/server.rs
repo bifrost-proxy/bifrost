@@ -2,6 +2,7 @@ mod admin_https;
 mod admin_routing;
 mod https_listener;
 mod rules_resolver;
+pub use admin_https::AdminHttps;
 use admin_routing::{admin_routing_decision, is_devtools_bridge_admin_path};
 #[cfg(test)]
 use admin_routing::{
@@ -25,12 +26,12 @@ use futures_util::FutureExt;
 
 use regex::Regex;
 
-use bifrost_admin::{
-    handle_sync_login_callback, handle_trust_probe_proxy_configured_request,
-    is_cert_public_request, is_valid_admin_request, AdminRouter, AdminSecurityConfig, AdminState,
-    SharedPushManager, ADMIN_PATH_PREFIX, TRUST_PROBE_PROXY_CONFIG_HOST,
-    TRUST_PROBE_PROXY_CONFIG_PATH,
+use crate::runtime::ProxyRuntime as AdminState;
+use bifrost_core::{
+    is_cert_public_request, is_valid_admin_request, AdminSecurityConfig, ADMIN_PATH_PREFIX,
+    TRUST_PROBE_PROXY_CONFIG_HOST, TRUST_PROBE_PROXY_CONFIG_PATH,
 };
+use bifrost_traffic::SharedPushManager;
 
 pub(crate) const ADMIN_VIRTUAL_HOST: &str = "bifrost.local";
 use bifrost_core::{BifrostError, Protocol, Result, UserPassAuthConfig};
@@ -197,7 +198,7 @@ pub struct TlsInterceptConfig {
 }
 
 impl TlsInterceptConfig {
-    pub(crate) fn from_runtime(runtime_config: &bifrost_admin::RuntimeConfig) -> Self {
+    pub(crate) fn from_runtime(runtime_config: &bifrost_storage::RuntimeConfig) -> Self {
         TlsInterceptConfig {
             enable_tls_interception: runtime_config.enable_tls_interception,
             intercept_exclude: runtime_config.intercept_exclude.clone(),
@@ -708,9 +709,7 @@ pub struct ProxyServer {
 }
 
 fn remote_http_admin_enabled(state: &AdminState) -> bool {
-    state.auth_db.as_ref().is_some_and(|db| {
-        db.remote_access_mode() == bifrost_admin::admin_auth_db::RemoteAccessMode::Http
-    })
+    state.remote_http_admin_enabled()
 }
 
 pub(crate) async fn accept_proxy_client(
@@ -1298,7 +1297,7 @@ async fn handle_http_connection(
                     admin_state
                         .as_ref()
                         .map(|s| Arc::clone(&s.metrics_collector)),
-                    bifrost_admin::TrafficType::HttpsProxy,
+                    bifrost_traffic::TrafficType::HttpsProxy,
                     true,
                 ),
             )),
@@ -1325,7 +1324,7 @@ async fn handle_http_connection(
             if let Some(ref state) = admin_state {
                 state
                     .metrics_collector
-                    .increment_requests_type_only(bifrost_admin::TrafficType::HttpsProxy);
+                    .increment_requests_type_only(bifrost_traffic::TrafficType::HttpsProxy);
             }
         }
         let rules = Arc::clone(&rules);
@@ -1471,10 +1470,14 @@ async fn handle_request(
     }
 
     if is_trust_probe_proxy_configured_request(&req) {
-        return Ok(convert_admin_response(
-            handle_trust_probe_proxy_configured_request(req, peer_addr, push_manager.as_ref())
-                .await,
-        ));
+        if let Some(state) = admin_state {
+            return Ok(convert_admin_response(
+                state
+                    .handle_trust_probe_proxy_configured(req, peer_addr, push_manager.as_ref())
+                    .await,
+            ));
+        }
+        return Ok(error_response(503, "Admin interface not enabled"));
     }
 
     if is_proxy_request_to_trust_probe_direct_target(&req) {
@@ -1557,7 +1560,9 @@ async fn handle_request(
                 peer_addr, method, path
             );
             return Ok(convert_admin_response(
-                AdminRouter::handle(req, state, push_manager, Some(peer_addr)).await,
+                state
+                    .handle_admin_http(req, push_manager, Some(peer_addr))
+                    .await,
             ));
         }
         return Ok(error_response(503, "Admin interface not enabled"));
@@ -1580,7 +1585,9 @@ async fn handle_request(
                     );
                     let req = rewrite_virtual_host_request(req);
                     return Ok(convert_admin_response(
-                        AdminRouter::handle(req, state, push_manager, Some(peer_addr)).await,
+                        state
+                            .handle_admin_http(req, push_manager, Some(peer_addr))
+                            .await,
                     ));
                 }
                 return Ok(error_response(403, "Forbidden"));
@@ -1590,7 +1597,9 @@ async fn handle_request(
                     peer_addr, method, path
                 );
                 return Ok(convert_admin_response(
-                    AdminRouter::handle(req, state, push_manager, Some(peer_addr)).await,
+                    state
+                        .handle_admin_http(req, push_manager, Some(peer_addr))
+                        .await,
                 ));
             } else if path.starts_with(&format!("{ADMIN_PATH_PREFIX}/public/"))
                 && (is_loopback || allow_remote_admin)
@@ -1600,7 +1609,9 @@ async fn handle_request(
                     peer_addr, method, path
                 );
                 return Ok(convert_admin_response(
-                    AdminRouter::handle(req, state, push_manager, Some(peer_addr)).await,
+                    state
+                        .handle_admin_http(req, push_manager, Some(peer_addr))
+                        .await,
                 ));
             } else if is_valid_admin_request(
                 &req,
@@ -1613,7 +1624,9 @@ async fn handle_request(
                     peer_addr, method, path
                 );
                 return Ok(convert_admin_response(
-                    AdminRouter::handle(req, state, push_manager, Some(peer_addr)).await,
+                    state
+                        .handle_admin_http(req, push_manager, Some(peer_addr))
+                        .await,
                 ));
             } else {
                 warn!(
@@ -1631,7 +1644,7 @@ async fn handle_request(
         if let Some(state) = admin_state {
             if is_loopback {
                 return Ok(convert_admin_response(
-                    handle_sync_login_callback(req, state).await,
+                    state.handle_sync_login_callback(req).await,
                 ));
             }
             return Ok(error_response(403, "Forbidden"));
@@ -1648,7 +1661,9 @@ async fn handle_request(
                 );
                 let req = rewrite_virtual_host_request(req);
                 return Ok(convert_admin_response(
-                    AdminRouter::handle(req, state, push_manager, Some(peer_addr)).await,
+                    state
+                        .handle_admin_http(req, push_manager, Some(peer_addr))
+                        .await,
                 ));
             }
             return Ok(error_response(403, "Forbidden"));
@@ -2395,12 +2410,12 @@ mod tests {
 
     #[test]
     fn delayed_http_backfill_keeps_the_first_connection_owner_in_traffic() {
-        let harness = bifrost_admin::test_support::TestAdminState::builder().build();
+        let harness = crate::runtime::test_support::TestProxyRuntime::builder().build();
         let state = harness.state();
         let connection = ConnectionProcessState::default();
         for pid in [1234, 5678] {
             let id = format!("req-{pid}");
-            state.record_traffic(bifrost_admin::TrafficRecord::new(
+            state.record_traffic(bifrost_traffic::TrafficRecord::new(
                 id.clone(),
                 "GET".to_string(),
                 "http://test.invalid/".to_string(),

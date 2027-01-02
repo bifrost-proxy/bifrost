@@ -704,7 +704,7 @@ pub(crate) async fn spawn_managed_proxy_task(
     let server = ProxyServer::new(config)
         .with_access_control(access_control)
         .with_tls_config(tls_config)
-        .with_admin_state_shared(admin_state)
+        .with_admin_state_shared(proxy_runtime_from_admin(&admin_state))
         .with_rules(rules)
         .with_push_manager(push_manager);
     let listener = server.bind(addr).await?;
@@ -2335,7 +2335,7 @@ pub fn run_foreground(
             let extra_listeners = bifrost_proxy::ExtraListeners::bind_profile(
                 &bifrost_dir,
                 profile,
-                &admin_state_arc,
+                &proxy_runtime_from_admin(&admin_state_arc),
             )
             .await?;
             let mut listener_task = spawn_managed_proxy_task(
@@ -2353,7 +2353,7 @@ pub fn run_foreground(
                 let extra_server = ProxyServer::new(config.clone())
                     .with_access_control(access_control.clone())
                     .with_tls_config(tls_config.clone())
-                    .with_admin_state_shared(admin_state_arc.clone())
+                    .with_admin_state_shared(proxy_runtime_from_admin(&admin_state_arc))
                     .with_rules(resolver.clone())
                     .with_push_manager(push_manager.clone());
                 Some(tokio::spawn(async move { extra.serve(&extra_server).await }))
@@ -3577,16 +3577,13 @@ pub fn run_daemon(
                     log_resolver_rules(&resolver);
 
                     let unsafe_ssl = config.unsafe_ssl;
+                    let admin_state_arc =
+                        Arc::new(admin_state.with_access_control(access_control.clone()));
                     let server = ProxyServer::new(config.clone())
                         .with_access_control(access_control.clone())
                         .with_tls_config(tls_config.clone())
-                        .with_admin_state(admin_state)
+                        .with_admin_state_shared(proxy_runtime_from_admin(&admin_state_arc))
                         .with_rules(resolver.clone());
-
-                    let admin_state_arc = server
-                        .admin_state()
-                        .cloned()
-                        .expect("admin_state should be set");
                     vpn_flows::start(&admin_state_arc, &bifrost_dir);
                     admin_state_arc.set_remote_invoke_admin_endpoint(
                         system_proxy_host.clone(),
@@ -3696,7 +3693,7 @@ pub fn run_daemon(
                     let listener_access_control = server.access_control().clone();
                     ensure_automatic_recovery_not_stopped(&bifrost_dir, automatic_recovery)?;
             let mut listener_task = spawn_managed_proxy_task(
-                bifrost_proxy::ExtraListeners::bind_profile(&bifrost_dir,profile,&admin_state_arc).await?,
+                bifrost_proxy::ExtraListeners::bind_profile(&bifrost_dir,profile,&proxy_runtime_from_admin(&admin_state_arc)).await?,
                         listener_config,
                         resolver.clone(),
                         tls_config.clone(),
@@ -4476,6 +4473,46 @@ fn spawn_admin_push_watcher_task(
                 }
             }
         }
+    })
+}
+
+fn proxy_runtime_from_admin(
+    state: &Arc<bifrost_admin::AdminState>,
+) -> Arc<bifrost_proxy::ProxyRuntime> {
+    Arc::new(bifrost_proxy::ProxyRuntime {
+        usage: Arc::clone(&state.usage),
+        traffic_db_store: state.traffic_db_store.clone(),
+        async_traffic_writer: state.async_traffic_writer.clone(),
+        metrics_collector: Arc::clone(&state.metrics_collector),
+        process_resolver_diagnostics: state.process_resolver_diagnostics_arc(),
+        values_storage: state.values_storage.clone(),
+        access_control: state.access_control.clone(),
+        body_store: state.body_store.clone(),
+        frame_store: state.frame_store.clone(),
+        ws_payload_store: state.ws_payload_store.clone(),
+        start_time: state.start_time,
+        port: state.port_arc(),
+        policies: Arc::clone(&state.policies),
+        vpn_listeners: Arc::clone(&state.vpn_listeners),
+        quic_metrics: Arc::clone(&state.quic_metrics),
+        vpn: Arc::clone(&state.vpn),
+        proxy_certificates: Arc::clone(&state.proxy_certificates),
+        connection_monitor: Arc::clone(&state.connection_monitor),
+        sse_hub: Arc::clone(&state.sse_hub),
+        runtime_config: Arc::clone(&state.runtime_config),
+        connection_registry: Arc::clone(&state.connection_registry),
+        config_manager: state.config_manager.clone(),
+        max_body_buffer_size: Arc::clone(&state.max_body_buffer_size),
+        max_body_probe_size: Arc::clone(&state.max_body_probe_size),
+        super_performance_mode: Arc::clone(&state.super_performance_mode),
+        binary_traffic_performance_mode: Arc::clone(&state.binary_traffic_performance_mode),
+        script_manager: state.script_manager.clone(),
+        ip_tls_pending_manager: state.ip_tls_pending_manager.clone(),
+        client_trust_tracker: state.client_trust_tracker.clone(),
+        devtools_broker: Arc::clone(&state.devtools_broker),
+        breakpoint_manager: Arc::clone(&state.breakpoint_manager),
+        temporary_port_manager: state.temporary_port_manager_arc(),
+        admin_handler: Some(state.as_request_handler()),
     })
 }
 

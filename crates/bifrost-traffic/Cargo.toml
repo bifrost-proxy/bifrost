@@ -1,0 +1,54 @@
+[package]
+name = "bifrost-traffic"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license-file.workspace = true
+description = "Traffic capture, persistence, search, metrics, payload stores, and push hub for Bifrost"
+
+[dependencies]
+bifrost-core = { path = "../bifrost-core" }
+bifrost-storage = { path = "../bifrost-storage" }
+bifrost-script = { path = "../bifrost-script" }
+async-trait.workspace = true
+base64 = "0.23"
+brotli = "9"
+bytes.workspace = true
+chrono = { workspace = true, features = ["serde"] }
+dashmap = "6"
+flate2 = "1"
+fs2 = "0.4"
+tempfile.workspace = true
+url.workspace = true
+urlencoding.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+lru.workspace = true
+parking_lot.workspace = true
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+regex.workspace = true
+ring = "0.17"
+rusqlite = { workspace = true, features = ["hooks"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.11"
+tokio.workspace = true
+tracing.workspace = true
+uuid = { version = "1", features = ["v4"] }
+zstd = "0.14"
+
+# On macOS even a one-PID refresh otherwise wakes the global Rayon pool.
+[target.'cfg(target_os = "macos")'.dependencies.sysinfo]
+version = "0.40"
+default-features = false
+features = ["system", "disk"]
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+sysinfo = "0.40"
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[features]
+test-support = []

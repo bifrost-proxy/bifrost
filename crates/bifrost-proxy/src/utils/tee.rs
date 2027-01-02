@@ -4,9 +4,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
-use bifrost_admin::{
-    AdminState, BodyRef, BodyStreamWriter, FrameDirection, IncrementalContentDecoder,
-    SharedBodyStore, TrafficType,
+use crate::runtime::ProxyRuntime as AdminState;
+use bifrost_traffic::{
+    BodyRef, BodyStreamWriter, FrameDirection, IncrementalContentDecoder, SharedBodyStore,
+    TrafficType,
 };
 use bytes::{Bytes, BytesMut};
 use http_body_util::BodyExt;
@@ -507,7 +508,7 @@ impl BodyCaptureHandle {
         self.state.lock().ok()?.body_ref.clone()
     }
 
-    pub fn apply_to(&self, record: &mut bifrost_admin::TrafficRecord) {
+    pub fn apply_to(&self, record: &mut bifrost_traffic::TrafficRecord) {
         if let Ok(state) = self.state.lock() {
             if state.observed > 0 {
                 record.upload_bytes = state.observed;
@@ -1189,7 +1190,7 @@ pub fn store_response_body(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bifrost_admin::{BodyStore, TrafficDbStore};
+    use bifrost_traffic::{BodyStore, TrafficDbStore};
     use parking_lot::RwLock;
     use std::io::Write;
     use std::time::Duration;
@@ -1248,7 +1249,7 @@ mod tests {
     async fn response_body_storage_waits_in_background_when_body_store_is_busy() {
         let (state, dir) = test_state_with_body_store("body-store-eventual");
         let body_store = state.body_store.as_ref().unwrap().clone();
-        state.record_traffic(bifrost_admin::TrafficRecord::new(
+        state.record_traffic(bifrost_traffic::TrafficRecord::new(
             "eventual-body".to_string(),
             "GET".to_string(),
             "http://example.test/eventual".to_string(),
@@ -1409,7 +1410,7 @@ mod tests {
     async fn sse_tee_persists_raw_and_derived_bodies_and_socket_summary() {
         let (state, dir) = test_state_with_body_store("sse");
         let record_id = "sse-covered";
-        state.record_traffic(bifrost_admin::TrafficRecord::new(
+        state.record_traffic(bifrost_traffic::TrafficRecord::new(
             record_id.into(),
             "GET".into(),
             "http://example.test/events".into(),
@@ -1458,7 +1459,7 @@ mod tests {
     async fn content_encoded_sse_counts_decoded_events() {
         let (state, dir) = test_state_with_body_store("compressed-sse-counts");
         let record_id = "compressed-sse-counts";
-        state.record_traffic(bifrost_admin::TrafficRecord::new(
+        state.record_traffic(bifrost_traffic::TrafficRecord::new(
             record_id.into(),
             "GET".into(),
             "http://example.test/events".into(),
@@ -1551,7 +1552,7 @@ mod tests {
     async fn sse_tee_marks_partial_observation_on_decode_failure() {
         let (state, dir) = test_state_with_body_store("partial-sse-observation");
         let record_id = "partial-sse-observation";
-        state.record_traffic(bifrost_admin::TrafficRecord::new(
+        state.record_traffic(bifrost_traffic::TrafficRecord::new(
             record_id.into(),
             "GET".into(),
             "http://example.test/events".into(),
@@ -1648,7 +1649,7 @@ mod tests {
     async fn normal_request_response_and_metrics_tee_paths_store_and_forward() {
         let (state, dir) = test_state_with_body_store("normal");
         let record_id = "normal-covered";
-        state.record_traffic(bifrost_admin::TrafficRecord::new(
+        state.record_traffic(bifrost_traffic::TrafficRecord::new(
             record_id.into(),
             "POST".into(),
             "http://example.test/".into(),
@@ -1715,7 +1716,7 @@ mod tests {
     async fn request_tee_persists_content_encoding_updated_after_body_completion() {
         let (state, dir) = test_state_with_body_store("request-encoding-update");
         let record_id = "request-encoding-update";
-        state.record_traffic(bifrost_admin::TrafficRecord::new(
+        state.record_traffic(bifrost_traffic::TrafficRecord::new(
             record_id.into(),
             "POST".into(),
             "https://example.test/".into(),
@@ -1750,7 +1751,7 @@ mod tests {
     async fn request_tee_clears_encoding_without_clearing_completed_body() {
         let (state, dir) = test_state_with_body_store("request-encoding-clear");
         let record_id = "request-encoding-clear";
-        state.record_traffic(bifrost_admin::TrafficRecord::new(
+        state.record_traffic(bifrost_traffic::TrafficRecord::new(
             record_id.into(),
             "POST".into(),
             "https://example.test/".into(),
@@ -1790,7 +1791,7 @@ mod tests {
     async fn streaming_body_refs_persist_their_content_encoding() {
         let (state, dir) = test_state_with_body_store("content-encoded");
         let record_id = "content-encoded-stream";
-        state.record_traffic(bifrost_admin::TrafficRecord::new(
+        state.record_traffic(bifrost_traffic::TrafficRecord::new(
             record_id.into(),
             "POST".into(),
             "http://example.test/".into(),
@@ -1863,7 +1864,7 @@ mod tests {
     async fn overlong_encoding_is_ignored_without_losing_wire_bodies() {
         let (state, dir) = test_state_with_body_store("invalid-content-encoding");
         let record_id = "invalid-content-encoding";
-        state.record_traffic(bifrost_admin::TrafficRecord::new(
+        state.record_traffic(bifrost_traffic::TrafficRecord::new(
             record_id.into(),
             "POST".into(),
             "http://example.test/events".into(),

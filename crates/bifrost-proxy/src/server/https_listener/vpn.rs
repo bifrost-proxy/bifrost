@@ -1,8 +1,8 @@
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine};
-use bifrost_admin::vpn::{Control, ControlRequest, ControlState};
 use bifrost_core::{UserPassAccountConfig, UserPassAuthConfig};
 use bifrost_storage::{ListenerMode, SharedConfigManager, VpnConfig, VpnEnabled, VpnPorts};
+use bifrost_vpn_control::{Control, ControlRequest, ControlState};
 use boringtun::x25519::{PublicKey, StaticSecret};
 use futures_util::{future::BoxFuture, FutureExt};
 use rand::{rngs::SysRng, TryRng};
@@ -676,7 +676,7 @@ mod tests {
         for managed in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let mut state = AdminState::new(0);
-            state.policies = Arc::new(bifrost_admin::policy::Center::open(dir.path()));
+            state.policies = Arc::new(bifrost_policy::policy::Center::open(dir.path()));
             let key = StaticSecret::from([31; 32]);
             let peer = StaticSecret::from([41; 32]);
             let encode = |value: &[u8]| STANDARD.encode(value);
@@ -722,7 +722,7 @@ mod tests {
             assert!(state.policies.devices.private_network_reserved());
             let initialized_listener = listeners(true).await;
             ExtraListeners::ensure_live_private_namespace(&state, &initialized_listener).unwrap();
-            assert!(bifrost_admin::policy::Center::open(dir.path())
+            assert!(bifrost_policy::policy::Center::open(dir.path())
                 .devices
                 .private_network_reserved());
         }
@@ -958,7 +958,7 @@ mod tests {
 
     #[tokio::test]
     async fn managed_vpn_shares_active_wireguard_private_network_across_protocols_and_lifecycle() {
-        use bifrost_admin::policy::devices::{PrivateNetworkPolicySpec, PrivateRule};
+        use bifrost_policy::policy::devices::{PrivateNetworkPolicySpec, PrivateRule};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         crate::ensure_crypto_provider();
@@ -1022,7 +1022,7 @@ mod tests {
         .unwrap();
         let mut state = AdminState::new(19113);
         state.config_manager = Some(cm.clone());
-        state.policies = Arc::new(bifrost_admin::policy::Center::open(dir.path()));
+        state.policies = Arc::new(bifrost_policy::policy::Center::open(dir.path()));
         state.policies.reserve_private_network_namespace().unwrap();
         let state = Arc::new(state);
 

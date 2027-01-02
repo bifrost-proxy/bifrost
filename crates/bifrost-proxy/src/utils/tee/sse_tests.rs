@@ -15,7 +15,7 @@ async fn sse_event_decoder_uses_the_limit_resolved_by_the_async_handler() {
     let body = crate::server::full_body(Bytes::new());
     let mut tee = SseTeeBody::new(
         body,
-        Some(Arc::new(bifrost_admin::AdminState::new(0))),
+        Some(Arc::new(crate::runtime::ProxyRuntime::new(0))),
         "configured-limit".to_string(),
         SseTeeOptions {
             traffic_type: None,
@@ -52,7 +52,7 @@ async fn sse_event_decoder_finalization_rejects_a_truncated_trailer() {
     let body = crate::server::full_body(Bytes::new());
     let mut tee = SseTeeBody::new(
         body,
-        Some(Arc::new(bifrost_admin::AdminState::new(0))),
+        Some(Arc::new(crate::runtime::ProxyRuntime::new(0))),
         "truncated-trailer".to_string(),
         SseTeeOptions {
             traffic_type: None,

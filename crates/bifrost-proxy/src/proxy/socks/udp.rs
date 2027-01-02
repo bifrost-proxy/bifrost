@@ -4,8 +4,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bifrost_admin::{AdminState, TrafficRecord, TrafficType};
+use crate::runtime::ProxyRuntime as AdminState;
 use bifrost_core::{AccessDecision, BifrostError, ClientAccessControl, Result};
+use bifrost_traffic::{TrafficRecord, TrafficType};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, RwLock};
 use tracing::{debug, error, info};
@@ -971,7 +972,7 @@ mod tests {
         let sessions = DirectSessions::default();
         let mut flows = EncryptedFlows::default();
         let resolver = Arc::new(DnsResolver::new(false));
-        let admin = bifrost_admin::test_support::TestAdminState::builder()
+        let admin = crate::runtime::test_support::TestProxyRuntime::builder()
             .port(19512)
             .build();
         let state = admin.state();
@@ -1050,7 +1051,7 @@ mod tests {
 
     #[tokio::test]
     async fn encrypted_session_closes_on_worker_drop_without_counting_queued_data() {
-        let harness = bifrost_admin::test_support::TestAdminState::builder()
+        let harness = crate::runtime::test_support::TestProxyRuntime::builder()
             .port(19511)
             .build();
         let state = harness.state();
@@ -1342,7 +1343,7 @@ mod tests {
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let source = client.local_addr().unwrap();
         let sessions = Arc::new(RwLock::new(HashMap::new()));
-        let harness = bifrost_admin::test_support::TestAdminState::builder()
+        let harness = crate::runtime::test_support::TestProxyRuntime::builder()
             .port(19510)
             .build();
         let state = harness.state();

@@ -2,7 +2,7 @@
 //! No OS socket/route use. Only an authorized managed device may allocate
 //! a tuple; WireGuard responses are accepted from its exact peer generation.
 use super::*;
-use bifrost_admin::policy::devices::PrivateIdentity;
+use bifrost_policy::policy::devices::PrivateIdentity;
 use netstack_smoltcp::smoltcp::wire::{IpAddress, TcpPacket, UdpPacket};
 use std::net::SocketAddrV4;
 use tokio::sync::watch;
@@ -572,7 +572,7 @@ impl Network {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bifrost_admin::policy::devices::Endpoint;
+    use bifrost_policy::policy::devices::Endpoint;
     use etherparse::PacketBuilder;
     const A: &str = "00000000-0000-0000-0000-000000000001";
     const B: &str = "00000000-0000-0000-0000-000000000002";

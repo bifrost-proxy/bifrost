@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use bifrost_admin::{AdminState, FrameDirection, FrameType};
+use crate::runtime::ProxyRuntime as AdminState;
 use bifrost_script::{MatchedRuleInfo, RequestData, ResponseData, ScriptContext, ScriptType};
+use bifrost_traffic::{FrameDirection, FrameType};
 use bytes::Bytes;
 use tracing::warn;
 
@@ -280,12 +281,11 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    use bifrost_admin::{
-        AdminState, FrameDirection, FrameType, ScriptManager, SharedScriptManager,
-        SharedValuesStorage,
-    };
+    use crate::runtime::{ProxyRuntime as AdminState, SharedValuesStorage};
     use bifrost_core::Protocol;
+    use bifrost_script::{ScriptManager, SharedScriptManager};
     use bifrost_storage::ValuesStorage;
+    use bifrost_traffic::{FrameDirection, FrameType};
     use parking_lot::RwLock as ParkingRwLock;
     use rand::random;
     use tokio::sync::RwLock as TokioRwLock;
@@ -551,7 +551,7 @@ mod tests {
 
     #[tokio::test]
     async fn coverage_90_custom_scripts_cover_configured_send_receive_and_error_outputs() {
-        let harness = bifrost_admin::test_support::TestAdminState::builder()
+        let harness = crate::runtime::test_support::TestProxyRuntime::builder()
             .port(19610)
             .build();
         let manager = ScriptManager::new(harness.data_dir().join("ws-decode-scripts"));

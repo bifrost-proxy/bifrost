@@ -13,7 +13,9 @@ http3 = ["hickory-resolver/quic-ring", "hickory-resolver/h3-ring"]
 [dependencies]
 hex = "0.4"
 bifrost-core = { path = "../bifrost-core" }
-bifrost-admin = { path = "../bifrost-admin" }
+bifrost-traffic = { path = "../bifrost-traffic" }
+bifrost-policy = { path = "../bifrost-policy" }
+bifrost-vpn-control = { path = "../bifrost-vpn-control" }
 bifrost-storage = { path = "../bifrost-storage" }
 bifrost-tls = { path = "../bifrost-tls" }
 bifrost-script = { path = "../bifrost-script" }
@@ -43,6 +45,7 @@ flate2 = "1"
 brotli = "9"
 zstd = "0.14"
 thiserror = "2"
+async-trait.workspace = true
 tempfile.workspace = true
 rand.workspace = true
 blake2 = "0.11"
@@ -88,7 +91,7 @@ windows = { version = "0.101", features = [
 
 [dev-dependencies]
 rcgen.workspace = true
-bifrost-admin = { path = "../bifrost-admin", features = ["test-support"] }
+bifrost-traffic = { path = "../bifrost-traffic", features = ["test-support"] }
 tokio = { version = "1", features = ["test-util"] }
 wiremock = "0.6"
 mockall = "0.15"

@@ -107,7 +107,7 @@ fn list_mobile_devices(state: SharedAdminState) -> Response<BoxBody> {
     json_response(&build_mobile_devices_response(&state))
 }
 
-pub fn mobile_devices_snapshot(state: &SharedAdminState) -> serde_json::Value {
+pub fn mobile_devices_snapshot_ref(state: &crate::state::AdminState) -> serde_json::Value {
     serde_json::to_value(build_mobile_devices_response(state)).unwrap_or_else(|_| {
         serde_json::json!({
             "android": { "devices": [] },
@@ -118,7 +118,7 @@ pub fn mobile_devices_snapshot(state: &SharedAdminState) -> serde_json::Value {
     })
 }
 
-fn build_mobile_devices_response(state: &SharedAdminState) -> MobileDevicesResponse {
+fn build_mobile_devices_response(state: &crate::state::AdminState) -> MobileDevicesResponse {
     let port = state.port();
     let ca_cert_path = state.ca_cert_path.as_deref().filter(|path| path.exists());
     MobileDevicesResponse {

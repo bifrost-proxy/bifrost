@@ -52,7 +52,7 @@ pub(super) fn tcp_reject_reset(packet: &[u8], parsed: &Packet) -> Option<Vec<u8>
 mod tests {
     use super::*;
     use crate::proxy::encrypted::tunnels::wireguard::private_network::{parse, Network};
-    use bifrost_admin::policy::{devices::Endpoint, Center};
+    use bifrost_policy::policy::{devices::Endpoint, Center};
     use etherparse::{PacketBuilder, SlicedPacket, TransportSlice};
     use std::net::Ipv4Addr;
 

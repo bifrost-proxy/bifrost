@@ -1,8 +1,8 @@
 use super::*;
-use bifrost_admin::vpn::health::{Layer, Probe, Reason, Report};
+use bifrost_vpn_control::health::{Layer, Probe, Reason, Report};
 use bytes::Buf;
 
-async fn check_ready(state: &bifrost_admin::AdminState, protocol: &str) -> Report {
+async fn check_ready(state: &crate::runtime::ProxyRuntime, protocol: &str) -> Report {
     timeout(Duration::from_secs(10), async {
         loop {
             match state.vpn_listeners.diagnose(protocol).await {
@@ -120,7 +120,7 @@ async fn quic_health_proves_replies_only_with_trusted_identity_and_named_account
         )
         .await
         .unwrap();
-        let state = Arc::new(bifrost_admin::AdminState::new(0));
+        let state = Arc::new(crate::runtime::ProxyRuntime::new(0));
         state.runtime_config.write().await.enable_tls_interception = false;
         let server =
             ProxyServer::new(ProxyConfig::default()).with_admin_state_shared(state.clone());
@@ -150,7 +150,7 @@ async fn quic_health_proves_replies_only_with_trusted_identity_and_named_account
         // Verify real-time QUIC metrics captured both inbound protocols with
         // anonymous IDs, stage flags, payload bytes, and sanitized snapshots.
         let page = state.quic_metrics.list(
-            Some(bifrost_admin::vpn::quic_metrics::QuicHopRole::Inbound),
+            Some(bifrost_vpn_control::quic_metrics::QuicHopRole::Inbound),
             None,
             true,
             1,
@@ -161,8 +161,8 @@ async fn quic_health_proves_replies_only_with_trusted_identity_and_named_account
             "expected inbound QUIC metrics for both protocols"
         );
         for proto in [
-            bifrost_admin::vpn::quic_metrics::QuicProtocol::Hysteria2,
-            bifrost_admin::vpn::quic_metrics::QuicProtocol::Tuic,
+            bifrost_vpn_control::quic_metrics::QuicProtocol::Hysteria2,
+            bifrost_vpn_control::quic_metrics::QuicProtocol::Tuic,
         ] {
             let item = page
                 .items
@@ -207,11 +207,11 @@ async fn quic_health_proves_replies_only_with_trusted_identity_and_named_account
             ("hysteria2", "tester", addr, ca.clone()),
             ("tuic", ID, tuic_addr, tuic_ca),
         ] {
-            let stale = Arc::new(bifrost_admin::policy::Center::default());
+            let stale = Arc::new(bifrost_policy::policy::Center::default());
             stale.devices.attach(
                 protocol,
                 addr.port(),
-                bifrost_admin::policy::devices::Endpoint::ReadOnly,
+                bifrost_policy::policy::devices::Endpoint::ReadOnly,
                 vec![(id.into(), "old-password".into())],
             );
             let result = quic::Loopback::new(
@@ -277,7 +277,7 @@ async fn quic_health_tcp_denial_does_not_hide_a_real_udp_reply() {
     )
     .await
     .unwrap();
-    let state = Arc::new(bifrost_admin::AdminState::new(0));
+    let state = Arc::new(crate::runtime::ProxyRuntime::new(0));
     let server = ProxyServer::new(ProxyConfig::default())
         .with_rules(Arc::new(DenyTcp))
         .with_admin_state_shared(state.clone());

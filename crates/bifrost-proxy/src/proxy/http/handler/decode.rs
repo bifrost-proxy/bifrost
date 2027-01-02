@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use bifrost_admin::AdminState;
+use crate::runtime::ProxyRuntime as AdminState;
 use bifrost_core::text::truncate_bytes_with_suffix;
 use bifrost_script::{RequestData, ResponseData, ScriptContext, ScriptType};
 use bytes::Bytes;
@@ -396,7 +396,8 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    use bifrost_admin::{AdminState, ScriptManager, SharedScriptManager, SharedValuesStorage};
+    use crate::runtime::{ProxyRuntime as AdminState, SharedValuesStorage};
+    use bifrost_script::{ScriptManager, SharedScriptManager};
     use bifrost_storage::ValuesStorage;
     use bytes::Bytes;
     use parking_lot::RwLock as ParkingRwLock;

@@ -3,10 +3,8 @@
 //! imply application authentication, and neither implies a useful relay.
 use super::{denied, invalid, packet, Connection, Endpoint, Session};
 use crate::server::{ResolvedRules, RulesResolver};
-use bifrost_admin::{
-    policy::{devices::Account, Center},
-    vpn::health::{Layer, Probe, Reason, Report},
-};
+use bifrost_policy::policy::{devices::Account, Center};
+use bifrost_vpn_control::health::{Layer, Probe, Reason, Report};
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use rustls::pki_types::CertificateDer;
