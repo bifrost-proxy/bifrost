@@ -396,6 +396,29 @@ pub struct ToolCallLog {
     pub success: bool,
 }
 
+/// Result of an agent turn (one complete interaction cycle).
+#[derive(Debug, Clone)]
+pub struct TurnResult {
+    /// The final text response from the assistant.
+    pub response: String,
+    /// Log of all tool calls made during this turn.
+    pub tool_calls_log: Vec<ToolCallLog>,
+    /// If the agent switched working directory during this turn.
+    /// Contains the new work_dir path.
+    pub work_dir_switched: Option<String>,
+    /// If the agent updated the session title during this turn.
+    pub title_updated: Option<String>,
+    /// If the agent updated the task plan during this turn.
+    pub plan_steps: Option<Vec<PlanStep>>,
+    /// A decision-complete Plan Mode proposal extracted from
+    /// `<proposed_plan>` blocks, when present.
+    pub proposed_plan: Option<String>,
+    /// Whether the active goal still needs continuation after this turn.
+    pub goal_needs_continuation: bool,
+    /// The objective of the active goal, if any.
+    pub goal_objective: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -446,27 +469,4 @@ mod tests {
         );
         assert_eq!(message.content.as_deref(), Some("这张图片是什么？"));
     }
-}
-
-/// Result of an agent turn (one complete interaction cycle).
-#[derive(Debug, Clone)]
-pub struct TurnResult {
-    /// The final text response from the assistant.
-    pub response: String,
-    /// Log of all tool calls made during this turn.
-    pub tool_calls_log: Vec<ToolCallLog>,
-    /// If the agent switched working directory during this turn.
-    /// Contains the new work_dir path.
-    pub work_dir_switched: Option<String>,
-    /// If the agent updated the session title during this turn.
-    pub title_updated: Option<String>,
-    /// If the agent updated the task plan during this turn.
-    pub plan_steps: Option<Vec<PlanStep>>,
-    /// A decision-complete Plan Mode proposal extracted from
-    /// `<proposed_plan>` blocks, when present.
-    pub proposed_plan: Option<String>,
-    /// Whether the active goal still needs continuation after this turn.
-    pub goal_needs_continuation: bool,
-    /// The objective of the active goal, if any.
-    pub goal_objective: Option<String>,
 }

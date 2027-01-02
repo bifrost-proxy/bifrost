@@ -7,14 +7,13 @@ license-file.workspace = true
 description = "Integration tests for Bifrost proxy"
 publish = false
 
-[dependencies]
-bifrost-core = { path = "../bifrost-core" }
+[dev-dependencies]
 bifrost-proxy = { path = "../bifrost-proxy" }
+bifrost-core = { path = "../bifrost-core" }
 bifrost-tls = { path = "../bifrost-tls" }
 bifrost-admin = { path = "../bifrost-admin" }
 tokio = { workspace = true, features = ["full", "test-util"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
-async-trait.workspace = true
 bytes.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
@@ -27,8 +26,6 @@ reqwest = { version = "0.13", default-features = false, features = [
   "form",
   "socks",
 ] }
-
-[dev-dependencies]
 futures-util = "0.3"
 
 [[test]]

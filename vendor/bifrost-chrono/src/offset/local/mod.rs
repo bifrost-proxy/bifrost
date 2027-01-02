@@ -21,10 +21,6 @@ mod inner;
 #[path = "windows.rs"]
 mod inner;
 
-#[cfg(all(windows, feature = "clock"))]
-#[allow(unreachable_pub)]
-mod win_bindings;
-
 #[cfg(all(
     any(target_os = "android", target_env = "ohos", test),
     feature = "clock"

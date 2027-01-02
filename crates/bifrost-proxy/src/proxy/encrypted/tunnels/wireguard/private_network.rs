@@ -226,11 +226,12 @@ fn echo_key(header: &[u8]) -> Option<(u16, u16)> {
 }
 
 fn checksum(bytes: &[u8]) -> u16 {
-    let mut sum = bytes
-        .chunks_exact(2)
-        .map(|c| u32::from(u16::from_be_bytes([c[0], c[1]])))
+    let (pairs, tail) = bytes.as_chunks::<2>();
+    let mut sum = pairs
+        .iter()
+        .map(|&pair| u32::from(u16::from_be_bytes(pair)))
         .sum::<u32>();
-    if let Some(&last) = bytes.chunks_exact(2).remainder().first() {
+    if let Some(&last) = tail.first() {
         sum += u32::from(last) << 8;
     }
     while sum > 0xffff {
@@ -1459,6 +1460,14 @@ mod tests {
 
     const A: [u8; 4] = [10, 77, 0, 2];
     const B: [u8; 4] = [10, 77, 0, 3];
+
+    #[test]
+    fn checksum_pads_only_the_final_odd_byte_and_folds_carry() {
+        assert_eq!(checksum(&[]), 0xffff);
+        assert_eq!(checksum(&[0x12, 0x34]), 0xedcb);
+        assert_eq!(checksum(&[0x12, 0x34, 0x56]), 0x97cb);
+        assert_eq!(checksum(&[0xff, 0xff, 0, 1]), 0xfffe);
+    }
 
     #[test]
     fn packet_checks() {

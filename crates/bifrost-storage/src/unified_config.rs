@@ -632,6 +632,26 @@ impl Default for UiConfig {
     }
 }
 
+/// Configuration for the keep-awake (prevent-sleep) feature.
+/// Only the `mode` is persisted; runtime assertion state is volatile
+/// and released when the process exits.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KeepAwakeConfig {
+    /// One of `off`, `auto`, `force_on`. Default is `auto`:
+    /// inactive until the first remote call arrives, then active
+    /// until manually turned off or the process exits.
+    pub mode: String,
+}
+
+impl Default for KeepAwakeConfig {
+    fn default() -> Self {
+        Self {
+            mode: "auto".to_string(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -774,25 +794,5 @@ mod tests {
         assert!(parsed.tray.system_stats_items.disk);
         assert!(parsed.tray.system_stats_items.upload);
         assert!(!parsed.tray.system_stats_items.download);
-    }
-}
-
-/// Configuration for the keep-awake (prevent-sleep) feature.
-/// Only the `mode` is persisted; runtime assertion state is volatile
-/// and released when the process exits.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct KeepAwakeConfig {
-    /// One of `off`, `auto`, `force_on`. Default is `auto`:
-    /// inactive until the first remote call arrives, then active
-    /// until manually turned off or the process exits.
-    pub mode: String,
-}
-
-impl Default for KeepAwakeConfig {
-    fn default() -> Self {
-        Self {
-            mode: "auto".to_string(),
-        }
     }
 }

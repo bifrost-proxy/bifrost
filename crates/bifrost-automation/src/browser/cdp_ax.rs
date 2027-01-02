@@ -682,7 +682,7 @@ pub fn parse_dom_snapshot_bounds(snapshot: &Value) -> Option<DomSnapshotBounds> 
                 let Some(attrs) = attrs_arr.get(node_idx).and_then(Value::as_array) else {
                     continue;
                 };
-                let is_pw = attrs.chunks_exact(2).any(|pair| {
+                let is_pw = attrs.as_chunks::<2>().0.iter().any(|pair| {
                     resolve_snapshot_string(strings, Some(&pair[0]))
                         .is_some_and(|k| k.eq_ignore_ascii_case("type"))
                         && resolve_snapshot_string(strings, Some(&pair[1]))

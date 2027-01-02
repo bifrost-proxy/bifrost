@@ -873,9 +873,14 @@ mod tests {
         ] {
             std::fs::write(path, b"x").unwrap();
         }
-        let old_time = filetime::FileTime::from_unix_time(946684800, 0);
+        let old_time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(946684800);
         for path in [&old_bootstrap, &old_sidecar, &old_audit] {
-            filetime::set_file_mtime(path, old_time).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(old_time)
+                .unwrap();
         }
 
         cleanup_bifrost_log_dir(dir.path(), 30).unwrap();
@@ -898,12 +903,27 @@ mod tests {
             std::fs::write(path, vec![b'x'; 8]).unwrap();
         }
         std::fs::write(&unrelated, vec![b'x'; 100]).unwrap();
-        let t1 = filetime::FileTime::from_unix_time(1_780_000_001, 0);
-        let t2 = filetime::FileTime::from_unix_time(1_780_000_002, 0);
-        let t3 = filetime::FileTime::from_unix_time(1_780_000_003, 0);
-        filetime::set_file_mtime(&oldest, t1).unwrap();
-        filetime::set_file_mtime(&middle, t2).unwrap();
-        filetime::set_file_mtime(&newest, t3).unwrap();
+        let t1 = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_780_000_001);
+        let t2 = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_780_000_002);
+        let t3 = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_780_000_003);
+        std::fs::File::options()
+            .write(true)
+            .open(&oldest)
+            .unwrap()
+            .set_modified(t1)
+            .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&middle)
+            .unwrap()
+            .set_modified(t2)
+            .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&newest)
+            .unwrap()
+            .set_modified(t3)
+            .unwrap();
 
         cleanup_bifrost_log_dir_with_limits(dir.path(), 0, 16).unwrap();
 

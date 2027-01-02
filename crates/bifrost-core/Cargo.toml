@@ -51,4 +51,3 @@ windows-sys = { version = "0.101", features = [
 ] }
 
 [dev-dependencies]
-filetime = "0.2"

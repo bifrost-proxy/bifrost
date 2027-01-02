@@ -171,7 +171,7 @@ impl ResourcePressureController {
 }
 
 fn ratio(value: u64, limit: u64) -> Option<f64> {
-    (limit > 0).then(|| value as f64 / limit as f64)
+    (limit > 0).then_some(value as f64 / limit as f64)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

@@ -1232,10 +1232,7 @@ fn handle_network(
                             return false;
                         }
                     }
-                    if only_mapped && ev["client_req_id"].as_str().is_none() {
-                        return false;
-                    }
-                    true
+                    !only_mapped || ev["client_req_id"].as_str().is_some()
                 })
                 .map(|(idx, mut ev)| {
                     if let Some(obj) = ev.as_object_mut() {

@@ -1052,8 +1052,7 @@ async fn private_identity_requires_explicit_managed_binding_and_fences_generatio
             .devices
             .accounts(protocol)
             .into_iter()
-            .filter(|a| a.id != "phone" && !a.rules_only)
-            .last()
+            .rfind(|a| a.id != "phone" && !a.rules_only)
             .unwrap()
     };
     // A legacy database does not gain grants just because labels match.

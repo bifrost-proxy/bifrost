@@ -303,7 +303,7 @@ impl TrafficDbStore {
         }
         let _ = self
             .record_count
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 Some(current.saturating_sub(count))
             });
     }

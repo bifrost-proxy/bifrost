@@ -3,7 +3,6 @@ name = "bifrost-chrono"
 publish = false
 version = "0.4.46"
 description = "Date and time library for Rust"
-homepage = "https://github.com/chronotope/chrono"
 documentation = "https://docs.rs/chrono/"
 repository = "https://github.com/chronotope/chrono"
 keywords = ["date", "time", "calendar"]
@@ -12,7 +11,7 @@ readme = "README.md"
 license = "MIT OR Apache-2.0"
 include = ["src/*", "tests/*.rs", "LICENSE.txt", "CITATION.cff"]
 edition = "2021"
-rust-version = "1.62.0"
+rust-version = "1.85"
 
 [lib]
 name = "chrono"
@@ -23,7 +22,7 @@ default = ["clock", "std", "oldtime", "wasmbind"]
 alloc = []
 defmt = ["dep:defmt", "pure-rust-locales?/defmt"]
 libc = []
-winapi = ["windows-link"]
+winapi = ["dep:windows-sys"]
 std = ["alloc"]
 clock = ["winapi", "iana-time-zone", "now"]
 now = ["std"]
@@ -46,7 +45,7 @@ wasm-bindgen = { version = "0.2", optional = true }
 js-sys = { version = "0.3", optional = true }       # contains FFI bindings for the JS Date API
 
 [target.'cfg(windows)'.dependencies]
-windows-link = { version = "0.2", optional = true }
+windows-sys = { version = "0.101", optional = true, features = ["Win32_System_Time"] }
 
 [target.'cfg(unix)'.dependencies]
 iana-time-zone = { version = "0.1.45", optional = true, features = ["fallback"] }
@@ -54,9 +53,7 @@ iana-time-zone = { version = "0.1.45", optional = true, features = ["fallback"] 
 [dev-dependencies]
 serde_json = { version = "1" }
 serde_derive = { version = "1", default-features = false }
-similar-asserts = { version = "2.0.0" }
 postcard = { version = "1", default-features = false, features = ["alloc"] }
-windows-bindgen = { version = "0.66" }                     # MSRV is 1.74
 
 [target.'cfg(all(target_family = "wasm", not(any(target_os = "emscripten", target_os = "wasi"))))'.dev-dependencies]
 wasm-bindgen-test = "0.3"

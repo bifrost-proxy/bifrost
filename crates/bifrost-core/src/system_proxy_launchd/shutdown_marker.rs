@@ -405,10 +405,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         write_system_proxy_shutdown_mode(dir.path(), SystemProxyShutdownMode::ForegroundCleanup)
             .unwrap();
-        let future = filetime::FileTime::from_system_time(
-            std::time::SystemTime::now() + std::time::Duration::from_secs(60),
-        );
-        filetime::set_file_mtime(dir.path().join(SHUTDOWN_MODE_FILE_NAME), future).unwrap();
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(dir.path().join(SHUTDOWN_MODE_FILE_NAME))
+            .unwrap()
+            .set_modified(future)
+            .unwrap();
         assert_eq!(
             read_system_proxy_shutdown_mode_checked(dir.path()).unwrap(),
             Some(SystemProxyShutdownMode::ForegroundCleanup)
@@ -420,7 +423,12 @@ mod tests {
         write_system_proxy_shutdown_mode(dir.path(), SystemProxyShutdownMode::ForegroundCleanup)
             .unwrap();
         let marker = dir.path().join(SHUTDOWN_MODE_FILE_NAME);
-        filetime::set_file_mtime(&marker, filetime::FileTime::from_unix_time(1, 0)).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&marker)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1))
+            .unwrap();
         assert!(read_system_proxy_shutdown_mode_checked(dir.path())
             .unwrap()
             .is_none());

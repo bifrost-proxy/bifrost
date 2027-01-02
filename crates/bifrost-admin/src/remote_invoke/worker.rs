@@ -4842,13 +4842,9 @@ fn is_grant_info_stale(info: &GrantInfo, now_ms: u64) -> bool {
 }
 
 fn should_purge_relay_orphan_grant(info: &GrantInfo, now_ms: u64) -> bool {
-    if info.auth_method == AuthMethod::SshPublickey
+    !(info.auth_method == AuthMethod::SshPublickey
         && info.status == GrantStatus::Active
-        && now_ms.saturating_sub(info.first_authorized_at) <= RECENT_SSH_GRANT_RECONCILE_GRACE_MS
-    {
-        return false;
-    }
-    true
+        && now_ms.saturating_sub(info.first_authorized_at) <= RECENT_SSH_GRANT_RECONCILE_GRACE_MS)
 }
 
 fn validate_grant_for_call(
