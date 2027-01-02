@@ -983,6 +983,166 @@ async fn proposal_http_transport_enforces_delegation_headers_and_role_boundaries
     assert_eq!(status, StatusCode::CONFLICT);
 }
 
+#[test]
+fn proposal_edge_cases_cover_list_filters_failures_sanitization_and_channel_fallbacks() {
+    let (lab, alex, _bea, sam, _rev) = setup_tiered_lab();
+    let dir = lab.dir.path();
+    let alex_asst = access::assistant_lease(dir, "fs", "ou_alex", "s-edge").unwrap();
+    let asst_tok = leased(&alex_asst);
+
+    // 1. Validation & error branches on create:
+    //    - Read action cannot be proposed
+    assert!(call(
+        dir,
+        &asst_tok,
+        json!({"op":"proposal","command":"create","instance":"desk","action":"list_notes","input":{}})
+    )
+    .is_err());
+    //    - Pinned revision mismatch returns Conflict
+    assert!(matches!(
+        call(
+            dir,
+            &asst_tok,
+            json!({"op":"proposal","command":"create","instance":"desk","action":"publish_banner","revision":999,"input":{"banner":"x"}})
+        ),
+        Err(Error::Conflict)
+    ));
+    //    - Member without permission (sam) is Denied
+    assert!(matches!(
+        call(
+            dir,
+            &sam,
+            json!({"op":"proposal","command":"create","instance":"desk","action":"publish_banner","input":{"banner":"x"}})
+        ),
+        Err(Error::Denied)
+    ));
+    //    - Confirm/Cancel missing lookup fields rejected
+    assert!(call(dir, &alex, json!({"op":"proposal","command":"confirm"})).is_err());
+    assert!(call(dir, &alex, json!({"op":"proposal","command":"cancel"})).is_err());
+
+    // 2. Long input triggers summary truncation; cancel via token & via code both work.
+    let long_banner = format!("line1\nline2\t{}", "A".repeat(450));
+    let p_tok = call(
+        dir,
+        &asst_tok,
+        json!({"op":"proposal","command":"create","instance":"desk","action":"publish_banner","input":{"banner":long_banner},"summary":"clean summary note"}),
+    )
+    .unwrap();
+    assert!(p_tok["summary"].as_str().unwrap().contains("..."));
+    let cancel_by_tok = call(
+        dir,
+        &alex,
+        json!({"op":"proposal","command":"cancel","token":p_tok["confirm_token"]}),
+    )
+    .unwrap();
+    assert_eq!(cancel_by_tok["status"], "cancelled");
+
+    let p_code = call(
+        dir,
+        &asst_tok,
+        json!({"op":"proposal","command":"create","instance":"desk","action":"publish_banner","input":{"banner":"CodeCancel"}}),
+    )
+    .unwrap();
+    let cancel_by_code = call(
+        dir,
+        &alex,
+        json!({"op":"proposal","command":"cancel","code":p_code["confirm_code"]}),
+    )
+    .unwrap();
+    assert_eq!(cancel_by_code["status"], "cancelled");
+
+    // 3. Action execution failure during confirm transitions proposal to "failed" (still single-use).
+    let p_fail = call(
+        dir,
+        &asst_tok,
+        json!({"op":"proposal","command":"create","instance":"desk","action":"publish_banner","input":{"banner":"   "}}),
+    )
+    .unwrap();
+    let fail_tok = p_fail["confirm_token"].as_str().unwrap();
+    let fail_id = p_fail["id"].as_str().unwrap();
+    assert!(call(
+        dir,
+        &alex,
+        json!({"op":"proposal","command":"confirm","token":fail_tok})
+    )
+    .is_err());
+    // Replaying failed proposal is rejected as Conflict, and list shows "failed".
+    assert!(matches!(
+        call(
+            dir,
+            &alex,
+            json!({"op":"proposal","command":"confirm","token":fail_tok})
+        ),
+        Err(Error::Conflict)
+    ));
+
+    // 4. List without instance filter works for BOTH Space member and Owner.
+    let member_list = call(dir, &alex, json!({"op":"proposal","command":"list"})).unwrap();
+    let items = member_list["proposals"].as_array().unwrap();
+    assert!(items
+        .iter()
+        .any(|i| i["id"] == fail_id && i["status"] == "failed"));
+
+    let owner_prop = lab.ok(json!({
+        "op":"proposal","command":"create","instance":"desk","action":"publish_banner","input":{"banner":"Owner"}
+    }));
+    let owner_list = lab.ok(json!({"op":"proposal","command":"list"}));
+    assert!(owner_list["proposals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|i| i["id"] == owner_prop["id"]));
+
+    // 5. Channel helper edge cases: invalid proposal IDs, wrong session, unknown user, failed confirm.
+    use crate::plugins::proposal as prop_mod;
+    assert!(!prop_mod::mark_delivered(dir, "bad", "m1"));
+    assert!(!prop_mod::mark_delivered(dir, fail_id, ""));
+    assert!(prop_mod::parse_text_decision("hello world").is_none());
+    assert!(prop_mod::parse_text_decision("确认执行 nothex123456").is_none());
+    assert!(prop_mod::parse_text_decision("确认 a1b2c3d4e5f6").is_some());
+    assert!(prop_mod::parse_text_decision("cancel a1b2c3d4e5f6").is_some());
+    assert!(!prop_mod::matches_text_code(dir, "short"));
+
+    // render_for_lease with wrong session returns None.
+    let asst2 = access::assistant_lease(dir, "fs", "ou_alex", "s-edge2").unwrap();
+    let p_render = call(
+        dir,
+        &leased(&asst2),
+        json!({"op":"proposal","command":"create","instance":"desk","action":"publish_banner","input":{"banner":"R"}}),
+    )
+    .unwrap();
+    let pid = p_render["id"].as_str().unwrap();
+    assert!(asst2
+        .render_proposal("fs", "ou_alex", "wrong-session", pid, false)
+        .is_none());
+
+    // decide_from_channel for unbound user returns safe denial message.
+    let msg = prop_mod::decide_from_channel(
+        dir,
+        "fs",
+        "ou_unknown",
+        "s-x",
+        prop_mod::ChannelDecision::TextCode {
+            code: "a1b2c3d4e5f6".into(),
+            confirm: true,
+        },
+    );
+    assert!(msg.contains("无对应插件授权"));
+
+    // decide_from_channel on already-cancelled proposal returns conflict message.
+    let msg_conflict = prop_mod::decide_from_channel(
+        dir,
+        "fs",
+        "ou_alex",
+        "s-edge",
+        prop_mod::ChannelDecision::TextCode {
+            code: p_code["confirm_code"].as_str().unwrap().to_owned(),
+            confirm: true,
+        },
+    );
+    assert!(msg_conflict.contains("已处理"));
+}
+
 #[cfg(test)]
 pub(crate) fn create_proposal_for_lease(dir: &Path, lease: &access::Lease, banner: &str) -> Value {
     let tok = leased(lease);

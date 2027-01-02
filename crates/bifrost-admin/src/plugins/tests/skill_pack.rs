@@ -363,3 +363,86 @@ fn hybrid_plugin_with_global_scope_exposes_skills_without_instance_and_upgrades_
     assert!(prompt.contains("skill=studio-global"));
     drop(owner_lease);
 }
+
+#[test]
+fn scoped_skill_pack_permission_gated_global_direct_mount_and_catalog_listing() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = initialize(dir.path()).unwrap();
+    let lab = Lab { dir, key };
+    let path = lab.dir.path();
+
+    // No scoped skills yet -> owner_assistant_lease returns None.
+    assert!(access::owner_assistant_lease(path, "fs", "ou_owner", "s-none").is_none());
+
+    // 1. Permission-gated global skill_pack + open workspace pack (no manifest spaces, granted via space role).
+    lab.ok(json!({
+        "op": "install",
+        "package": {
+            "manifest": {
+                "id": "gated-global",
+                "title": "Gated Global",
+                "version": "1.0.0",
+                "host": ">=0.0.243, <1",
+                "kind": "skill_pack",
+                "scope": "global",
+                "permissions": ["read_ops"],
+                "mounts": [["read_ops"]]
+            },
+            "skills": {
+                "skills/SKILL.md": "---\nname: gated-ops\ndescription: Permission-gated global ops.\n---\n# Gated\nOps.\n"
+            }
+        }
+    }));
+    lab.ok(workspace_skill_pack(
+        "role-only-ws",
+        json!([]),
+        json!([]),
+        json!([]),
+    ));
+    lab.ok(global_skill_pack("open-global"));
+
+    // Owner Op::List includes kind & scope in catalog_plugins.
+    let catalog = lab.ok(json!({"op":"list"}));
+    let plugins = catalog["plugins"].as_array().unwrap();
+    assert!(plugins
+        .iter()
+        .any(|p| p["id"] == "gated-global" && p["kind"] == "skill_pack" && p["scope"] == "global"));
+
+    // Space member with role on gated-global and role-only-ws sees both + open-global.
+    lab.ok(json!({"op":"space","command":"role","space":"ops","role":"sre","plugin":"gated-global","permissions":["read_ops"]}));
+    lab.ok(json!({"op":"space","command":"role","space":"ops","role":"sre","plugin":"role-only-ws","permissions":[]}));
+    lab.ok(json!({"op":"space","command":"assign","space":"ops","subject":"carol","role":"sre"}));
+    let carol_bind = lab.ok(json!({"op":"space","command":"bind","space":"ops","subject":"carol","provider":"fs","member":"ou_carol"}));
+    let carol_tok = lab
+        .ok(json!({"op":"space","command":"confirm","challenge":carol_bind["challenge"]}))["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let carol_lease = access::assistant_lease(path, "fs", "ou_carol", "s-carol").unwrap();
+    let carol_prompt = carol_lease.skills_catalog_prompt().unwrap();
+    assert!(carol_prompt.contains("instance=gated-global scope=global"));
+    assert!(carol_prompt.contains("instance=role-only-ws scope=workspace"));
+    assert!(carol_prompt.contains("instance=open-global scope=global"));
+
+    // Carol's direct Space token also discovers gated-global & role-only-ws.
+    let carol_skills = call(path, &carol_tok, json!({"op":"skills"})).unwrap();
+    assert_eq!(carol_skills["skills"].as_array().unwrap().len(), 4);
+
+    // Space member in another Space without role on gated-global/role-only-ws sees ONLY open-global.
+    lab.ok(install_studio());
+    lab.ok(json!({"op":"create","plugin":"studio","space":"other","instance":"st1"}));
+    let direct = lab.ok(json!({"op":"mount","instance":"st1","provider":"wx","member":"direct_u","permissions":["browse"]}));
+    let direct_tok = direct["token"].as_str().unwrap();
+    let direct_skills = call(path, direct_tok, json!({"op":"skills"})).unwrap();
+    assert!(direct_skills["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["instance"] == "open-global"));
+    assert!(!direct_skills["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["instance"] == "gated-global" || s["instance"] == "role-only-ws"));
+}
