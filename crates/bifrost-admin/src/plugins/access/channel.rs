@@ -247,7 +247,6 @@ impl Turn {
         if pin(&tx, &actor, i)? != stamp {
             return Err(Error::Conflict);
         }
-        tx.accounts()?.init_choices()?;
         tx.accounts()?.prune_choices(&binding, now())?;
         let group = fresh();
         let expires = now() + 300;

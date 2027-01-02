@@ -25,11 +25,14 @@ impl Factory for Local<'_> {
         self.0.join("plugins.sqlite3").is_file()
     }
     fn connect(&self) -> std::result::Result<Store, Failure> {
-        let db =
+        let mut db =
             Connection::open(self.0.join("plugins.sqlite3")).map_err(|_| Failure::Unavailable)?;
         db.busy_timeout(std::time::Duration::from_secs(2))
             .map_err(|_| Failure::Unavailable)?;
-        schema::migrate(&db).map_err(|_| Failure::Unavailable)?;
+        schema::ensure_schema(&mut db).map_err(|error| match error {
+            Error::Store(cause) => cause,
+            _ => Failure::Unavailable,
+        })?;
         Ok(Store(Box::new(Sqlite { db })))
     }
 }

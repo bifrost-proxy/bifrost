@@ -6,6 +6,8 @@ use std::path::Path;
 pub(crate) enum Failure {
     #[error("unsupported database backend")]
     Unsupported,
+    #[error("unsupported database schema")]
+    Schema,
     #[error("database unavailable")]
     Unavailable,
 }

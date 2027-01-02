@@ -6,9 +6,7 @@ use manifest::Component;
 
 pub(super) fn initialize(dir: &Path) -> Result<(String, String)> {
     let mut db = open(dir)?;
-    db.accounts()?.prepare_bootstrap()?;
     let tx = db.write()?;
-    tx.accounts()?.bootstrap()?;
     ensure(
         !tx.accounts()?.initialized()?,
         "plugin center already initialized",

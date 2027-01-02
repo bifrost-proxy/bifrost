@@ -12,10 +12,6 @@ pub(super) const GRANTS: &str =
     WHERE d.enabled=1 AND a.provider=?1 AND a.member=?2)";
 
 impl Accounts for Sqlite {
-    fn prepare_bootstrap(&self) -> Result<()> {
-        self.db.pragma_update(None, "journal_mode", "WAL")?;
-        Ok(())
-    }
     fn eligible_members(&self, instance: &str) -> Result<Vec<(String, String, String)>> {
         let mut statement = self.db.prepare(
             "SELECT m.subject,m.epoch,COALESCE(o.permissions,r.permissions)
@@ -168,10 +164,6 @@ impl Accounts for Sqlite {
             params![message, batch, now],
         )?)
     }
-    fn init_choices(&self) -> Result<()> {
-        self.db.execute_batch("CREATE TABLE IF NOT EXISTS channel_choices(code TEXT PRIMARY KEY, binding TEXT, instance TEXT, stamp TEXT, batch TEXT, verb TEXT, data TEXT, expires INTEGER, message TEXT)")?;
-        Ok(())
-    }
     fn prune_choices(&self, binding: &str, now: i64) -> Result<usize> {
         Ok(self.db.execute(
             "DELETE FROM channel_choices WHERE binding=? OR expires<=?",
@@ -227,17 +219,6 @@ impl Accounts for Sqlite {
             params![digest],
             |r| r.get(0),
         )?)
-    }
-    fn bootstrap(&self) -> Result<()> {
-        self.db.execute_batch("
-        CREATE TABLE IF NOT EXISTS definitions(plugin TEXT PRIMARY KEY,manifest TEXT,package TEXT,generation TEXT,enabled INTEGER,title TEXT);
-        CREATE TABLE IF NOT EXISTS instances(instance TEXT PRIMARY KEY,plugin TEXT,space TEXT,state TEXT,revision INTEGER);
-        CREATE TABLE IF NOT EXISTS mounts(mount TEXT PRIMARY KEY,instance TEXT,provider TEXT,member TEXT,permissions TEXT,UNIQUE(instance,provider,member));
-        CREATE TABLE IF NOT EXISTS credentials(hash TEXT PRIMARY KEY,actor TEXT,expires INTEGER);
-        CREATE TABLE IF NOT EXISTS receipts(instance TEXT,actor TEXT,key TEXT,fingerprint TEXT,receipt TEXT,PRIMARY KEY(instance,actor,key));
-        CREATE TABLE IF NOT EXISTS audit(at INTEGER,actor TEXT,verb TEXT,target TEXT,outcome TEXT);
-    ")?;
-        Ok(())
     }
     fn initialized(&self) -> Result<bool> {
         Ok(self

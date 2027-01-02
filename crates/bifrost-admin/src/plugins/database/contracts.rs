@@ -81,7 +81,6 @@ pub(in crate::plugins) type MemberGrantRow =
     (String, String, String, String, String, String, String);
 
 pub(in crate::plugins) trait Accounts {
-    fn prepare_bootstrap(&self) -> Result<()>;
     fn eligible_members(&self, instance: &str) -> Result<Vec<(String, String, String)>>;
     fn offer_invite(&self, entry: OfferInvite<'_>) -> Result<usize>;
     fn consume_invite(&self, digest: &str, now: i64) -> Result<Option<ConsumeInviteRow>>;
@@ -102,7 +101,6 @@ pub(in crate::plugins) trait Accounts {
     fn expire_invites(&self, now: i64) -> Result<usize>;
     fn expire_sessions(&self, now: i64) -> Result<usize>;
     fn mark_delivered(&self, message: &str, batch: &str, now: i64) -> Result<usize>;
-    fn init_choices(&self) -> Result<()>;
     fn prune_choices(&self, binding: &str, now: i64) -> Result<usize>;
     fn offer_choice(&self, entry: OfferChoice<'_>) -> Result<usize>;
     fn channel_choice(
@@ -117,7 +115,6 @@ pub(in crate::plugins) trait Accounts {
     fn select_reply(&self, selection: &str, digest: &str) -> Result<usize>;
     fn reply_selection(&self, digest: &str) -> Result<String>;
     fn reply_reference(&self, digest: &str) -> Result<String>;
-    fn bootstrap(&self) -> Result<()>;
     fn initialized(&self) -> Result<bool>;
     fn expire_credentials(&self, now: i64) -> Result<usize>;
     fn catalog_instances(&self) -> Result<Vec<Value>>;

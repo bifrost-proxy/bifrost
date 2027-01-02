@@ -1,5 +1,62 @@
 use super::*;
-pub(super) fn migrate(db: &Connection) -> Result<()> {
+// A foreign or unmarked nonempty file must not be upgraded, repaired or reset.
+const ID: i64 = 0x4246504C; // BFPL
+const VERSION: i64 = 1;
+
+fn initialized(db: &Connection) -> Result<bool> {
+    let (id, version): (i64, i64) = db.query_row(
+        "SELECT application_id,user_version FROM pragma_application_id,pragma_user_version",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    match (id, version) {
+        (ID, VERSION) => Ok(true),
+        (0, 0) => Ok(false),
+        _ => Err(Failure::Schema.into()),
+    }
+}
+
+pub(super) fn ensure_schema(db: &mut Connection) -> Result<()> {
+    if !initialized(db)? {
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // Only the first opener creates the schema. Check again after waiting.
+        if !initialized(&tx)? {
+            // BEGIN IMMEDIATE already reserves page one on some SQLite builds.
+            // Check the physical file while holding the write lock instead.
+            let path = tx.path().ok_or(Failure::Unavailable)?;
+            if std::fs::metadata(path)
+                .map_err(|_| Failure::Unavailable)?
+                .len()
+                != 0
+                || tx
+                    .prepare("SELECT 1 FROM sqlite_schema LIMIT 1")?
+                    .exists([])?
+            {
+                return Err(Failure::Schema.into());
+            }
+            create(&tx)?;
+            tx.pragma_update(None, "application_id", ID)?;
+            tx.pragma_update(None, "user_version", VERSION)?;
+        }
+        tx.commit()?;
+    }
+    let mode: String = db.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
+    if mode != "wal" {
+        db.pragma_update(None, "journal_mode", "WAL")?;
+    }
+    Ok(())
+}
+
+fn create(db: &Connection) -> Result<()> {
+    db.execute_batch("
+        CREATE TABLE definitions(plugin TEXT PRIMARY KEY,manifest TEXT,package TEXT,generation TEXT,enabled INTEGER,title TEXT);
+        CREATE TABLE instances(instance TEXT PRIMARY KEY,plugin TEXT,space TEXT,state TEXT,revision INTEGER);
+        CREATE TABLE mounts(mount TEXT PRIMARY KEY,instance TEXT,provider TEXT,member TEXT,permissions TEXT,UNIQUE(instance,provider,member));
+        CREATE TABLE credentials(hash TEXT PRIMARY KEY,actor TEXT,expires INTEGER);
+        CREATE TABLE receipts(instance TEXT,actor TEXT,key TEXT,fingerprint TEXT,receipt TEXT,PRIMARY KEY(instance,actor,key));
+        CREATE TABLE audit(at INTEGER,actor TEXT,verb TEXT,target TEXT,outcome TEXT);
+        CREATE TABLE channel_choices(code TEXT PRIMARY KEY, binding TEXT, instance TEXT, stamp TEXT, batch TEXT, verb TEXT, data TEXT, expires INTEGER, message TEXT);
+    ")?;
     records(db)?;
     lifecycle(db)?;
     snapshots(db)?;
@@ -13,40 +70,40 @@ pub(super) fn migrate(db: &Connection) -> Result<()> {
 fn records(db: &Connection) -> Result<()> {
     db.execute_batch(
         "
-        CREATE TABLE IF NOT EXISTS record_rows(
+        CREATE TABLE record_rows(
           instance TEXT NOT NULL, collection TEXT NOT NULL, id TEXT NOT NULL, doc TEXT NOT NULL,
           seq INTEGER NOT NULL, PRIMARY KEY(instance,collection,id), UNIQUE(instance,seq));
-        CREATE TABLE IF NOT EXISTS record_clocks(instance TEXT PRIMARY KEY, high INTEGER NOT NULL);
-        CREATE TABLE IF NOT EXISTS record_index(
+        CREATE TABLE record_clocks(instance TEXT PRIMARY KEY, high INTEGER NOT NULL);
+        CREATE TABLE record_index(
           instance TEXT NOT NULL, collection TEXT NOT NULL, field TEXT NOT NULL,
           value TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(instance,collection,field,value,id));
-        CREATE INDEX IF NOT EXISTS record_page_order ON record_rows(instance,collection,seq);
-        CREATE INDEX IF NOT EXISTS record_lookup ON record_index(instance,collection,id);
+        CREATE INDEX record_page_order ON record_rows(instance,collection,seq);
+        CREATE INDEX record_lookup ON record_index(instance,collection,id);
     ",
     )?;
     Ok(())
 }
 fn lifecycle(db: &Connection) -> Result<()> {
     db.execute_batch("
-        CREATE TABLE IF NOT EXISTS lifecycle_recovery(singleton INTEGER PRIMARY KEY CHECK(singleton=1),hash TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS lifecycle_source(plugin TEXT PRIMARY KEY,digest TEXT NOT NULL,publisher TEXT,trusted TEXT);
+        CREATE TABLE lifecycle_recovery(singleton INTEGER PRIMARY KEY CHECK(singleton=1),hash TEXT NOT NULL);
+        CREATE TABLE lifecycle_source(plugin TEXT PRIMARY KEY,digest TEXT NOT NULL,publisher TEXT,trusted TEXT);
     ")?;
     Ok(())
 }
 fn snapshots(db: &Connection) -> Result<()> {
     db.execute_batch(
         "
-        CREATE TABLE IF NOT EXISTS lifecycle_backups(
+        CREATE TABLE lifecycle_backups(
             backup TEXT PRIMARY KEY, plugin TEXT NOT NULL, version TEXT NOT NULL,
             at INTEGER NOT NULL, reason TEXT NOT NULL, package TEXT NOT NULL,
             digest TEXT NOT NULL, publisher TEXT);
-        CREATE INDEX IF NOT EXISTS lifecycle_by_plugin ON lifecycle_backups(plugin,version);
-        CREATE TABLE IF NOT EXISTS lifecycle_states(
+        CREATE INDEX lifecycle_by_plugin ON lifecycle_backups(plugin,version);
+        CREATE TABLE lifecycle_states(
             backup TEXT,instance TEXT,state TEXT,revision INTEGER,PRIMARY KEY(backup,instance));
-        CREATE TABLE IF NOT EXISTS lifecycle_rows(
+        CREATE TABLE lifecycle_rows(
             backup TEXT,instance TEXT,collection TEXT,id TEXT,doc TEXT,seq INTEGER,
             PRIMARY KEY(backup,instance,seq));
-        CREATE TABLE IF NOT EXISTS lifecycle_index(
+        CREATE TABLE lifecycle_index(
             backup TEXT,instance TEXT,collection TEXT,field TEXT,value TEXT,id TEXT,
             PRIMARY KEY(backup,instance,collection,field,value,id));
     ",
@@ -56,25 +113,25 @@ fn snapshots(db: &Connection) -> Result<()> {
 fn jobs(db: &Connection) -> Result<()> {
     db.execute_batch(
         "
-      CREATE TABLE IF NOT EXISTS async_grants(
+      CREATE TABLE async_grants(
         instance TEXT, capability TEXT, epoch TEXT, grant_id TEXT, target_epoch TEXT,
         PRIMARY KEY(instance, capability));
-      CREATE TABLE IF NOT EXISTS async_subscriptions(
+      CREATE TABLE async_subscriptions(
         instance TEXT, topic TEXT, action TEXT, epoch TEXT, subscription TEXT,
         PRIMARY KEY(instance,topic));
-      CREATE TABLE IF NOT EXISTS async_previews(
+      CREATE TABLE async_previews(
         nonce TEXT PRIMARY KEY, instance TEXT, subject TEXT, expires INTEGER,
         UNIQUE(instance,subject));
-      CREATE TABLE IF NOT EXISTS async_jobs(
+      CREATE TABLE async_jobs(
         id TEXT PRIMARY KEY, instance TEXT NOT NULL, capability TEXT, ticket TEXT NOT NULL,
         created INTEGER, status TEXT, due INTEGER, ready INTEGER, attempts INTEGER DEFAULT 0,
         lease TEXT, result TEXT, error TEXT);
-      CREATE INDEX IF NOT EXISTS async_jobs_due ON async_jobs(status,ready);
-      CREATE INDEX IF NOT EXISTS async_jobs_history ON async_jobs(instance,created);
-      CREATE INDEX IF NOT EXISTS async_jobs_active ON async_jobs(instance,status);
-      CREATE TABLE IF NOT EXISTS async_files(
+      CREATE INDEX async_jobs_due ON async_jobs(status,ready);
+      CREATE INDEX async_jobs_history ON async_jobs(instance,created);
+      CREATE INDEX async_jobs_active ON async_jobs(instance,status);
+      CREATE TABLE async_files(
         instance TEXT, path TEXT, content TEXT, PRIMARY KEY(instance,path));
-      CREATE TABLE IF NOT EXISTS async_inbox(
+      CREATE TABLE async_inbox(
         id TEXT PRIMARY KEY, instance TEXT, message TEXT, created INTEGER);
     ",
     )?;
@@ -83,14 +140,14 @@ fn jobs(db: &Connection) -> Result<()> {
 fn delegation(db: &Connection) -> Result<()> {
     db.execute_batch(
         "
-        CREATE TABLE IF NOT EXISTS async_delegation_limits(
+        CREATE TABLE async_delegation_limits(
           instance TEXT, capability TEXT, grant_id TEXT UNIQUE, seconds INTEGER NOT NULL,
           PRIMARY KEY(instance,capability));
-        CREATE TABLE IF NOT EXISTS async_delegations(
+        CREATE TABLE async_delegations(
           job TEXT PRIMARY KEY, root TEXT NOT NULL, member TEXT NOT NULL,
           expires INTEGER NOT NULL, scope TEXT NOT NULL, fingerprint TEXT NOT NULL,
           revoked INTEGER NOT NULL DEFAULT 0);
-        CREATE INDEX IF NOT EXISTS async_delegation_root ON async_delegations(root);
+        CREATE INDEX async_delegation_root ON async_delegations(root);
     ",
     )?;
     Ok(())
@@ -98,19 +155,19 @@ fn delegation(db: &Connection) -> Result<()> {
 fn space(db: &Connection) -> Result<()> {
     db.execute_batch(
         "
-        CREATE TABLE IF NOT EXISTS identity_roles(
+        CREATE TABLE identity_roles(
             space TEXT, role TEXT, plugin TEXT, permissions TEXT,
             PRIMARY KEY(space,role,plugin));
-        CREATE TABLE IF NOT EXISTS identity_members(
+        CREATE TABLE identity_members(
             space TEXT, subject TEXT, role TEXT, principal TEXT UNIQUE, epoch TEXT,
             PRIMARY KEY(space,subject));
-        CREATE TABLE IF NOT EXISTS identity_bindings(
+        CREATE TABLE identity_bindings(
             binding TEXT PRIMARY KEY, space TEXT, subject TEXT, provider TEXT, member TEXT,
             UNIQUE(space,provider,member));
-        CREATE TABLE IF NOT EXISTS identity_pending(
+        CREATE TABLE identity_pending(
             challenge TEXT PRIMARY KEY, space TEXT, subject TEXT, provider TEXT, member TEXT,
             epoch TEXT, expires INTEGER, UNIQUE(space,provider,member));
-        CREATE TABLE IF NOT EXISTS identity_overrides(
+        CREATE TABLE identity_overrides(
             space TEXT, subject TEXT, instance TEXT, permissions TEXT,
             PRIMARY KEY(space,subject,instance));
     ",
@@ -119,27 +176,96 @@ fn space(db: &Connection) -> Result<()> {
 }
 fn approval(db: &Connection) -> Result<()> {
     db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS approval_requests(
+        "CREATE TABLE approval_requests(
         id TEXT PRIMARY KEY, instance TEXT, principal TEXT, opkey TEXT, doc TEXT,
         UNIQUE(instance,principal,opkey));
-        CREATE TABLE IF NOT EXISTS approval_owner(singleton INTEGER PRIMARY KEY, epoch TEXT);",
+        CREATE TABLE approval_owner(singleton INTEGER PRIMARY KEY, epoch TEXT);",
     )?;
     Ok(())
 }
 fn app(db: &Connection) -> Result<()> {
     db.execute_batch(
         "
-      CREATE TABLE IF NOT EXISTS app_invites(
+      CREATE TABLE app_invites(
         id TEXT PRIMARY KEY, digest TEXT UNIQUE, instance TEXT, subject TEXT,
         epoch TEXT, issuer TEXT, generation TEXT, expires INTEGER, UNIQUE(instance,subject));
-      CREATE TABLE IF NOT EXISTS app_sessions(
+      CREATE TABLE app_sessions(
         id TEXT PRIMARY KEY, credential TEXT UNIQUE, plugin TEXT, generation TEXT,
         instance TEXT, subject TEXT, binding TEXT, issuer TEXT, source TEXT, expires INTEGER);
-      CREATE TRIGGER IF NOT EXISTS app_session_cleanup AFTER DELETE ON app_sessions BEGIN
+      CREATE TRIGGER app_session_cleanup AFTER DELETE ON app_sessions BEGIN
         DELETE FROM credentials WHERE hash=old.credential;
         DELETE FROM identity_bindings WHERE provider='app.local' AND binding=old.binding;
       END;
     ",
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    #[test]
+    fn concurrent_first_open_produces_one_owner_and_reusable_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let barrier = Barrier::new(4);
+        let results = std::thread::scope(|s| {
+            let handles = (0..4)
+                .map(|_| {
+                    s.spawn(|| {
+                        barrier.wait();
+                        initialize(dir.path())
+                    })
+                })
+                .collect::<Vec<_>>();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let mut owners = vec![];
+        for result in results {
+            match result {
+                Ok(token) => owners.push(token),
+                Err(e) => assert_eq!(e, "plugin center already initialized"),
+            }
+        }
+        assert_eq!(owners.len(), 1);
+        let mut db = open(dir.path()).unwrap();
+        assert!(initialized(db.fixture()).unwrap());
+        assert!(authenticate(&db, &owners[0]).is_ok());
+        dispatch(
+            &mut db,
+            &owners[0],
+            serde_json::from_value(crate::plugins::tests::install_studio()).unwrap(),
+        )
+        .unwrap();
+        drop(db);
+        let db = open(dir.path()).unwrap();
+        assert!(package(&db, "studio").is_ok());
+    }
+
+    #[test]
+    fn refuses_unmarked_foreign_and_newer_files_without_writing_them() {
+        for (app, version) in [(0, 0), (9, VERSION), (ID, 0), (ID, VERSION + 1)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("plugins.sqlite3");
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch(
+                "CREATE TABLE sentinel(value TEXT); INSERT INTO sentinel VALUES('untouched')",
+            )
+            .unwrap();
+            db.pragma_update(None, "application_id", app).unwrap();
+            db.pragma_update(None, "user_version", version).unwrap();
+            drop(db);
+            let bytes = std::fs::read(&path).unwrap();
+            assert_eq!(
+                initialize(dir.path()).unwrap_err(),
+                "unsupported database schema"
+            );
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+            assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+        }
+    }
 }
