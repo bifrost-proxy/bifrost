@@ -312,6 +312,10 @@ fn dispatch(db: &mut Store, token: &str, op: Op) -> Result<(Value, bool)> {
         } => {
             ensure(id(instance) && id(space), "invalid instance or space")?;
             let p = package(&tx, plugin)?;
+            ensure(
+                p.manifest.kind != manifest::PluginKind::SkillPack,
+                "skill_pack plugins do not use instances",
+            )?;
             if tx.catalog()?.create_instance(
                 instance,
                 plugin,

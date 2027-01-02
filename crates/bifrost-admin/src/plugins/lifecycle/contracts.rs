@@ -143,11 +143,15 @@ pub(super) fn migrate(db: &Store, old: &Manifest, new: &Manifest) -> Result<()> 
 pub(super) fn grants(db: &Store, old: &Manifest, new: &Manifest, confirm: bool) -> Result<bool> {
     let prev = json!(old);
     let next = json!(new);
-    let expanded = old.collections.iter().any(|(name, previous)| {
-        new.collections
-            .get(name)
-            .is_some_and(|current| current.expands(previous))
-    }) || new.permissions.iter().any(|p| !old.permissions.contains(p))
+    let expanded = old.kind != new.kind
+        || new.effective_scope().breadth() > old.effective_scope().breadth()
+        || new.spaces.iter().any(|s| !old.spaces.contains(s))
+        || old.collections.iter().any(|(name, previous)| {
+            new.collections
+                .get(name)
+                .is_some_and(|current| current.expands(previous))
+        })
+        || new.permissions.iter().any(|p| !old.permissions.contains(p))
         || old
             .approvals
             .iter()

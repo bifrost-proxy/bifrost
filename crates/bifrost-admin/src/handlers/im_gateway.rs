@@ -48,7 +48,11 @@ mod chat_ops;
 mod debug_inbound;
 mod event_loop;
 #[cfg(test)]
-pub(crate) use event_loop::attach_manager_plugin_lease_and_instructions;
+#[cfg(test)]
+pub(crate) use event_loop::{
+    attach_manager_plugin_lease_and_instructions,
+    attach_manager_plugin_lease_and_instructions_with_owner,
+};
 mod feishu_auto_thread;
 mod feishu_group_permission;
 pub(crate) mod manager;

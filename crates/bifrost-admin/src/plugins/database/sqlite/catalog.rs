@@ -286,4 +286,16 @@ impl Catalog for Sqlite {
     fn skill_bundle(&self, plugin: &str) -> Result<(String, String)> {
         Ok(self.db.query_row("SELECT manifest,coalesce(json_extract(package,'$.skills'),'{}') FROM definitions WHERE plugin=?",params![plugin],|r|Ok((r.get(0)?,r.get(1)?)))?)
     }
+    fn scoped_skill_plugins(&self, plugin: Option<&str>) -> Result<Vec<(String, String, String)>> {
+        let mut statement = self.db.prepare(
+            "SELECT plugin, manifest, coalesce(json_extract(package,'$.skills'),'{}')
+             FROM definitions
+             WHERE enabled=1 AND package IS NOT NULL AND (?1 IS NULL OR plugin=?1)
+             ORDER BY plugin",
+        )?;
+        let result = statement
+            .query_map(params![plugin], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(result)
+    }
 }

@@ -3997,7 +3997,11 @@ pub(super) async fn prepare_group_inbound_dispatch(
 }
 
 #[cfg(test)]
-pub(crate) use external_runner::attach_manager_plugin_lease_and_instructions;
+#[cfg(test)]
+pub(crate) use external_runner::{
+    attach_manager_plugin_lease_and_instructions,
+    attach_manager_plugin_lease_and_instructions_with_owner,
+};
 #[cfg(test)]
 pub(super) use external_runner::{
     resolve_external_cli_queue_priority, should_inject_manager_runtime_context,

@@ -361,6 +361,7 @@ pub(crate) use family::{channel_family, selected_report};
 mod identity;
 mod policy;
 mod proposal;
+mod skill_pack;
 pub(crate) use proposal::{create_proposal_for_lease, proposal_im_fixture};
 
 #[test]

@@ -62,6 +62,7 @@ pub(super) struct SkillActionSummary {
 pub(super) struct SkillCatalogEntry {
     pub instance: String,
     pub plugin: String,
+    pub scope: manifest::SkillScope,
     pub name: String,
     pub description: String,
     pub path: String,
@@ -125,7 +126,9 @@ impl Drop for MaterializedSkills {
 fn root(path: &str) -> Result<String> {
     ensure(path.len() <= 192, "invalid skill path")?;
     let parts: Vec<_> = path.split('/').collect();
-    let sub = |name: &str| id(name) && !matches!(name, "workflows" | "examples" | "references");
+    let sub = |name: &str| {
+        id(name) && !matches!(name, "workflows" | "examples" | "references" | "templates")
+    };
     let prefix = match parts.as_slice() {
         ["skills", "SKILL.md"] => "skills".to_owned(),
         ["skills", name, "SKILL.md"] if sub(name) => format!("skills/{name}"),
@@ -137,6 +140,10 @@ fn root(path: &str) -> Result<String> {
         {
             format!("skills/{name}")
         }
+        ["skills", "templates", leaf] if template_doc(leaf) => "skills".to_owned(),
+        ["skills", name, "templates", leaf] if sub(name) && template_doc(leaf) => {
+            format!("skills/{name}")
+        }
         _ => return Err(Error::Invalid("invalid skill path")),
     };
     Ok(format!("{prefix}/SKILL.md"))
@@ -144,6 +151,11 @@ fn root(path: &str) -> Result<String> {
 
 fn doc(name: &str) -> bool {
     name.strip_suffix(".md").is_some_and(id) && name != "SKILL.md"
+}
+
+fn template_doc(name: &str) -> bool {
+    name != "SKILL.md"
+        && (name.strip_suffix(".md").is_some_and(id) || name.strip_suffix(".txt").is_some_and(id))
 }
 
 fn allowed_metadata_key(key: &str) -> bool {
@@ -391,10 +403,35 @@ fn format_catalog_entry_line(entry: &SkillCatalogEntry) -> String {
             .collect::<Vec<_>>()
             .join(", ")
     };
-    format!(
-        "- instance={} skill={} path={} actions=[{}] write={}: {}",
-        entry.instance, entry.name, entry.path, actions, entry.has_write_actions, entry.description
-    )
+    match entry.scope {
+        manifest::SkillScope::Instance => format!(
+            "- instance={} skill={} path={} actions=[{}] write={}: {}",
+            entry.instance,
+            entry.name,
+            entry.path,
+            actions,
+            entry.has_write_actions,
+            entry.description
+        ),
+        manifest::SkillScope::Workspace => format!(
+            "- instance={} scope=workspace skill={} path={} actions=[{}] write={}: {}",
+            entry.instance,
+            entry.name,
+            entry.path,
+            actions,
+            entry.has_write_actions,
+            entry.description
+        ),
+        manifest::SkillScope::Global => format!(
+            "- instance={} scope=global skill={} path={} actions=[{}] write={}: {}",
+            entry.instance,
+            entry.name,
+            entry.path,
+            actions,
+            entry.has_write_actions,
+            entry.description
+        ),
+    }
 }
 
 pub(super) fn catalog_for_actor(db: &Store, actor: &Actor) -> Result<SkillCatalog> {
@@ -419,6 +456,7 @@ pub(super) fn catalog_for_actor_with_limits(
     let mut truncated = false;
     let mut total_visible = 0usize;
     let mut cached: Option<(String, Manifest, BTreeMap<String, String>)> = None;
+    let mut covered_plugins: HashSet<String> = HashSet::new();
 
     for (instance, plugin) in db.catalog()?.skill_sources(None)? {
         let permissions = if actor.role == "owner" {
@@ -430,6 +468,7 @@ pub(super) fn catalog_for_actor_with_limits(
                 Err(e) => return Err(e),
             }
         };
+        covered_plugins.insert(plugin.clone());
         if cached.as_ref().is_none_or(|(key, _, _)| key != &plugin) {
             let (manifest, files): (String, String) = db.catalog()?.skill_bundle(&plugin)?;
             let m: Manifest = serde_json::from_str(&manifest)?;
@@ -455,6 +494,57 @@ pub(super) fn catalog_for_actor_with_limits(
             let entry = SkillCatalogEntry {
                 instance: instance.clone(),
                 plugin: plugin.clone(),
+                scope: manifest::SkillScope::Instance,
+                name: meta.name.to_owned(),
+                description: sanitize_untrusted_text(meta.description, MAX_CATALOG_DESC_CHARS),
+                path: meta.path.to_owned(),
+                actions,
+                has_write_actions,
+                executable_in_lease,
+            };
+            let line_chars = format_catalog_entry_line(&entry).chars().count() + 1;
+            if used_chars.saturating_add(line_chars) > body_budget {
+                truncated = true;
+                continue;
+            }
+            used_chars = used_chars.saturating_add(line_chars);
+            entries.push(entry);
+        }
+    }
+
+    // Instance-less skill_pack and workspace/global scoped plugins.
+    for (plugin, manifest_json, files_json) in db.catalog()?.scoped_skill_plugins(None)? {
+        if covered_plugins.contains(&plugin) {
+            continue;
+        }
+        let m: Manifest = serde_json::from_str(&manifest_json)?;
+        if m.compatible().is_err() || m.effective_scope() == manifest::SkillScope::Instance {
+            continue;
+        }
+        let Some(permissions) = space::scoped_plugin_permissions(db, actor, &m)? else {
+            continue;
+        };
+        let files: BTreeMap<String, String> = serde_json::from_str(&files_json)?;
+        let scope = m.effective_scope();
+        for meta in index(&m, &files)? {
+            if !skill_visible(actor, &permissions, &m, &meta) {
+                continue;
+            }
+            total_visible += 1;
+            if truncated {
+                continue;
+            }
+            if entries.len() >= max_skills {
+                truncated = true;
+                continue;
+            }
+            let actions = describe_action_access(actor, &permissions, &m, &meta);
+            let has_write_actions = actions.iter().any(|a| a.mode == Mode::Write);
+            let executable_in_lease = actions.iter().all(|a| a.executable);
+            let entry = SkillCatalogEntry {
+                instance: plugin.clone(),
+                plugin: plugin.clone(),
+                scope,
                 name: meta.name.to_owned(),
                 description: sanitize_untrusted_text(meta.description, MAX_CATALOG_DESC_CHARS),
                 path: meta.path.to_owned(),
@@ -523,6 +613,7 @@ fn search(db: &Store, actor: &Actor, req: &Search) -> Result<Value> {
     let mut skip = req.offset;
     let mut visible = false;
     let mut cached = None;
+    let mut covered_plugins: HashSet<String> = HashSet::new();
     for (instance, plugin) in db.catalog()?.skill_sources((req.instance).as_deref())? {
         let permissions = if actor.role == "owner" {
             Vec::new()
@@ -534,6 +625,7 @@ fn search(db: &Store, actor: &Actor, req: &Search) -> Result<Value> {
             }
         };
         visible = true;
+        covered_plugins.insert(plugin.clone());
 
         // Do not materialize scripts, views or instance state. Keep only one
         // authorized plugin's docs at a time, even when it has many instances.
@@ -578,6 +670,64 @@ fn search(db: &Store, actor: &Actor, req: &Search) -> Result<Value> {
             let executable_in_lease = action_details.iter().all(|a| a.executable);
             let mut v = json!(meta);
             v["instance"] = json!(instance);
+            v["scope"] = json!(manifest::SkillScope::Instance);
+            v["action_details"] = json!(action_details);
+            v["has_write_actions"] = json!(has_write_actions);
+            v["executable_in_lease"] = json!(executable_in_lease);
+            found.push(v);
+        }
+    }
+
+    // Instance-less skill_pack and workspace/global scoped plugins.
+    for (plugin, manifest_json, files_json) in db
+        .catalog()?
+        .scoped_skill_plugins((req.instance).as_deref())?
+    {
+        if covered_plugins.contains(&plugin) {
+            continue;
+        }
+        let m: Manifest = serde_json::from_str(&manifest_json)?;
+        if m.compatible().is_err() || m.effective_scope() == manifest::SkillScope::Instance {
+            continue;
+        }
+        let Some(permissions) = space::scoped_plugin_permissions(db, actor, &m)? else {
+            continue;
+        };
+        visible = true;
+        let files: BTreeMap<String, String> = serde_json::from_str(&files_json)?;
+        let scope = m.effective_scope();
+        for meta in index(&m, &files)? {
+            if !skill_visible(actor, &permissions, &m, &meta) {
+                continue;
+            }
+            if let Some(path) = &req.path {
+                if path == meta.path || meta.files.contains(&path.as_str()) {
+                    return Ok(
+                        json!({"untrusted":true,"instance":plugin,"scope":scope,"path":path,"content":files[path]}),
+                    );
+                }
+                continue;
+            }
+            if ![meta.name, meta.description]
+                .into_iter()
+                .chain(meta.actions.iter().copied())
+                .any(|s| s.to_lowercase().contains(&query))
+            {
+                continue;
+            }
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
+            if found.len() == PAGE {
+                return Ok(json!({"untrusted":true,"skills":found,"next":req.offset+PAGE}));
+            }
+            let action_details = describe_action_access(actor, &permissions, &m, &meta);
+            let has_write_actions = action_details.iter().any(|a| a.mode == Mode::Write);
+            let executable_in_lease = action_details.iter().all(|a| a.executable);
+            let mut v = json!(meta);
+            v["instance"] = json!(plugin);
+            v["scope"] = json!(scope);
             v["action_details"] = json!(action_details);
             v["has_write_actions"] = json!(has_write_actions);
             v["executable_in_lease"] = json!(executable_in_lease);
@@ -661,9 +811,11 @@ fn ensure_safe_relative_dirs(base: &Path, relative: &Path) -> Result<PathBuf> {
     Ok(current)
 }
 
-fn write_readonly_markdown_file(path: &Path, content: &str) -> Result<()> {
+fn write_readonly_skill_file(path: &Path, content: &str, allow_txt: bool) -> Result<()> {
+    let ext = path.extension().and_then(|e| e.to_str());
+    let valid_ext = ext == Some("md") || (allow_txt && ext == Some("txt"));
     ensure(
-        path.extension().and_then(|e| e.to_str()) == Some("md")
+        valid_ext
             && !content.contains('\0')
             && !path.components().any(|c| matches!(c, Component::ParentDir)),
         "invalid runtime skill file",
@@ -768,7 +920,7 @@ fn untrack_active_lease_dir(path: &Path) {
 }
 
 struct StagedSkill {
-    instance: String,
+    relative_root: PathBuf,
     entry_path: String,
     docs: Vec<(String, String)>,
 }
@@ -783,6 +935,7 @@ pub(super) fn materialize_for_actor(
     let mut staged: Vec<StagedSkill> = Vec::new();
     let mut total_bytes = 0usize;
     let mut cached: Option<(String, Manifest, BTreeMap<String, String>)> = None;
+    let mut covered_plugins: HashSet<String> = HashSet::new();
 
     for (instance, plugin) in db.catalog()?.skill_sources(None)? {
         ensure(id(&instance), "invalid instance id")?;
@@ -795,6 +948,7 @@ pub(super) fn materialize_for_actor(
                 Err(e) => return Err(e),
             }
         };
+        covered_plugins.insert(plugin.clone());
         if cached.as_ref().is_none_or(|(key, _, _)| key != &plugin) {
             let (manifest, files): (String, String) = db.catalog()?.skill_bundle(&plugin)?;
             let m: Manifest = serde_json::from_str(&manifest)?;
@@ -824,7 +978,55 @@ pub(super) fn materialize_for_actor(
             }
             total_bytes = total_bytes.saturating_add(skill_bytes);
             staged.push(StagedSkill {
-                instance: instance.clone(),
+                relative_root: PathBuf::from(&instance),
+                entry_path: meta.path.to_owned(),
+                docs: skill_docs,
+            });
+        }
+    }
+
+    // Instance-less skill_pack and workspace/global scoped plugins.
+    for (plugin, manifest_json, files_json) in db.catalog()?.scoped_skill_plugins(None)? {
+        if covered_plugins.contains(&plugin) || staged.len() >= MAX_MATERIALIZED_SKILLS {
+            continue;
+        }
+        ensure(id(&plugin), "invalid plugin id")?;
+        let m: Manifest = serde_json::from_str(&manifest_json)?;
+        if m.compatible().is_err() || m.effective_scope() == manifest::SkillScope::Instance {
+            continue;
+        }
+        let Some(permissions) = space::scoped_plugin_permissions(db, actor, &m)? else {
+            continue;
+        };
+        let files: BTreeMap<String, String> = serde_json::from_str(&files_json)?;
+        let scope_dir = match m.effective_scope() {
+            manifest::SkillScope::Global => "_global",
+            manifest::SkillScope::Workspace => "_workspace",
+            manifest::SkillScope::Instance => continue,
+        };
+        for meta in index(&m, &files)? {
+            if !skill_visible(actor, &permissions, &m, &meta) {
+                continue;
+            }
+            if staged.len() >= MAX_MATERIALIZED_SKILLS {
+                break;
+            }
+            let mut skill_docs = Vec::with_capacity(1 + meta.files.len());
+            let mut skill_bytes = 0usize;
+            for doc_path in std::iter::once(meta.path).chain(meta.files.iter().copied()) {
+                root(doc_path)?;
+                let body = files
+                    .get(doc_path)
+                    .ok_or(Error::Invalid("missing skill document"))?;
+                skill_bytes = skill_bytes.saturating_add(body.len());
+                skill_docs.push((doc_path.to_owned(), body.clone()));
+            }
+            if total_bytes.saturating_add(skill_bytes) > MAX_MATERIALIZED_TOTAL_BYTES {
+                break;
+            }
+            total_bytes = total_bytes.saturating_add(skill_bytes);
+            staged.push(StagedSkill {
+                relative_root: PathBuf::from(scope_dir).join(&plugin),
                 entry_path: meta.path.to_owned(),
                 docs: skill_docs,
             });
@@ -848,7 +1050,7 @@ pub(super) fn materialize_for_actor(
     let mut skill_files = Vec::new();
     let write_result: Result<()> = (|| {
         for skill in &staged {
-            let instance_dir = ensure_safe_relative_dirs(&lease_dir, Path::new(&skill.instance))?;
+            let instance_dir = ensure_safe_relative_dirs(&lease_dir, &skill.relative_root)?;
             for (rel_path, content) in &skill.docs {
                 let rel = Path::new(rel_path);
                 let parent = rel
@@ -858,8 +1060,11 @@ pub(super) fn materialize_for_actor(
                     .file_name()
                     .and_then(|n| n.to_str())
                     .ok_or(Error::Invalid("invalid skill document name"))?;
+                let in_templates = parent.file_name().and_then(|n| n.to_str()) == Some("templates");
+                let valid_name =
+                    file_name.ends_with(".md") || (in_templates && file_name.ends_with(".txt"));
                 ensure(
-                    file_name.ends_with(".md")
+                    valid_name
                         && !file_name.contains(['/', '\\', '\0'])
                         && file_name != "."
                         && file_name != "..",
@@ -867,7 +1072,7 @@ pub(super) fn materialize_for_actor(
                 )?;
                 let target_dir = ensure_safe_relative_dirs(&instance_dir, parent)?;
                 let target_file = target_dir.join(file_name);
-                write_readonly_markdown_file(&target_file, content)?;
+                write_readonly_skill_file(&target_file, content, in_templates)?;
                 if rel_path == &skill.entry_path {
                     skill_dirs.push(target_dir);
                     skill_files.push(target_file);

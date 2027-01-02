@@ -171,7 +171,12 @@ fn read_package(directory: PathBuf) -> Result<Value> {
     };
     let manifest: Value = serde_json::from_str(&read("manifest.json", 65536)?)
         .map_err(|e| BifrostError::Parse(e.to_string()))?;
-    let script = read("main.js", 262144)?;
+    let is_skill_pack = manifest.get("kind").and_then(Value::as_str) == Some("skill_pack");
+    let script = if is_skill_pack && !directory.join("main.js").try_exists()? {
+        String::new()
+    } else {
+        read("main.js", 262144)?
+    };
     let react = if directory.join("view.js").try_exists()? {
         read("view.js", 524288)?
     } else {

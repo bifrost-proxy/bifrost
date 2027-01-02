@@ -182,6 +182,18 @@ pub(in crate::plugins) trait Accounts {
     fn purge_space_credentials(&self) -> Result<usize>;
     fn lease_bindings(&self, provider: &str, member: &str)
         -> Result<Vec<(String, String, String)>>;
+    fn actor_space_bindings(
+        &self,
+        provider: &str,
+        member: &str,
+    ) -> Result<Vec<(String, String, String, String)>>;
+    fn actor_plugin_role_grants(
+        &self,
+        provider: &str,
+        member: &str,
+        plugin: &str,
+    ) -> Result<Vec<(String, String, String, String)>>;
+    fn actor_direct_mounts(&self, provider: &str, member: &str) -> Result<Vec<String>>;
 }
 pub(in crate::plugins) trait Core {
     fn approval_by_key(&self, instance: &str, principal: &str, key: &str)
@@ -409,6 +421,7 @@ pub(in crate::plugins) trait Catalog {
     fn purge_members(&self) -> Result<usize>;
     fn skill_sources(&self, instance: Option<&str>) -> Result<Vec<(String, String)>>;
     fn skill_bundle(&self, plugin: &str) -> Result<(String, String)>;
+    fn scoped_skill_plugins(&self, plugin: Option<&str>) -> Result<Vec<(String, String, String)>>;
 }
 
 pub(in crate::plugins) struct CreateProposal<'a> {

@@ -91,9 +91,11 @@ pub(super) fn read_skills(dir: &Path) -> Result<BTreeMap<String, String>> {
                 return Err(invalid());
             }
             let key = format!("{prefix}/{name}");
+            let allow_txt = prefix.ends_with("/templates");
+            let valid_file = name.ends_with(".md") || (allow_txt && name.ends_with(".txt"));
             if kind.is_dir() && depth < 2 {
                 pending.push((item.path(), key, depth + 1));
-            } else if kind.is_file() && name.ends_with(".md") && files.len() < 32 {
+            } else if kind.is_file() && valid_file && files.len() < 32 {
                 let mut body = String::new();
                 fs::File::open(item.path())?
                     .take(32769)
@@ -150,6 +152,27 @@ mod tests {
     }
     #[test]
     fn plugin_directory_reads_only_bounded_skill_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let skills = dir.path().join("skills");
+        fs::create_dir_all(skills.join("templates")).unwrap();
+        fs::write(
+            skills.join("SKILL.md"),
+            "---\nname: sample\ndescription: sample skill\n---\n# Sample\n",
+        )
+        .unwrap();
+        fs::write(skills.join("templates/note.txt"), "TITLE:\nBODY:\n").unwrap();
+        fs::write(skills.join("templates/guide.md"), "# Guide\n").unwrap();
+        let loaded = read_skills(dir.path()).unwrap();
+        assert_eq!(loaded.len(), 3);
+        assert!(loaded.contains_key("skills/templates/note.txt"));
+        assert!(loaded.contains_key("skills/templates/guide.md"));
+
+        // Executable script files inside templates/ must still be rejected.
+        fs::write(skills.join("templates/run.sh"), "#!/bin/sh\necho hi\n").unwrap();
+        assert!(read_skills(dir.path()).is_err());
+    }
+    #[test]
+    fn plugin_directory_reads_only_bounded_skill_files_existing() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
         assert!(read_skills(dir).unwrap().is_empty());
@@ -172,6 +195,26 @@ mod tests {
             std::os::unix::fs::symlink(dir, dir.join("skills")).unwrap();
             assert!(read_skills(dir).is_err());
         }
+    }
+    #[test]
+    fn plugin_skill_pack_reads_without_main_js() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("manifest.json"),
+            r#"{"id":"ops","title":"Ops","version":"1.0.0","host":">=0.0.243, <1","kind":"skill_pack","scope":"global"}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(dir.path().join("skills/templates")).unwrap();
+        fs::write(
+            dir.path().join("skills/SKILL.md"),
+            "---\nname: ops\ndescription: Ops guide\n---\n# Ops\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join("skills/templates/t.txt"), "TEMPLATE\n").unwrap();
+        let pkg = read_package(dir.path().to_path_buf()).unwrap();
+        assert_eq!(pkg["script"], "");
+        assert_eq!(pkg["manifest"]["kind"], "skill_pack");
+        assert!(pkg["skills"]["skills/templates/t.txt"].is_string());
     }
     #[tokio::test]
     async fn plugin_mcp_does_not_manage_members() {

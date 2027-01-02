@@ -79,6 +79,12 @@ impl Actor {
     pub fn session(&self) -> &str {
         &self.session
     }
+    pub fn mounts(&self) -> &[String] {
+        &self.mounts
+    }
+    pub fn has_mount(&self, key: &str) -> bool {
+        self.mounts.iter().any(|m| m == key)
+    }
     pub fn is_agent_lease(&self) -> bool {
         matches!(self.role.as_str(), "worker" | "assistant")
     }
@@ -380,6 +386,38 @@ pub(crate) fn assistant_lease(
     session: &str,
 ) -> Option<Lease> {
     turn_lease(dir, provider, member, session, "assistant")
+}
+/// Issue a read-only skill-pack assistant lease for a verified IM Owner when
+/// no instance bindings exist yet, only enabled `workspace`/`global` scoped
+/// plugins/skill packs. Grants zero access to business instance actions.
+pub(crate) fn owner_assistant_lease(
+    dir: &Path,
+    provider: &str,
+    member: &str,
+    session: &str,
+) -> Option<Lease> {
+    if !database::present(dir).ok()? {
+        return None;
+    }
+    let db = open(dir).ok()?;
+    if !space::has_active_scoped_skills(&db).ok()? {
+        return None;
+    }
+    let mounts = vec![space::OWNER_SKILLS_MOUNT.to_owned()];
+    let token = issue(
+        &db,
+        "assistant",
+        provider,
+        member,
+        session,
+        &mounts,
+        now() + 900,
+    )
+    .ok()?;
+    Some(Lease {
+        dir: dir.to_owned(),
+        token,
+    })
 }
 fn turn_lease(
     dir: &Path,
