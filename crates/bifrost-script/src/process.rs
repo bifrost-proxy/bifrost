@@ -2,7 +2,7 @@
 //! needs a callback into the parent, and only when the script reads it.
 use crate::{
     pac::*,
-    sandbox::{Sandbox, SandboxConfig},
+    sandbox::{execute_worker_io, Sandbox, SandboxConfig, WorkerIoBroker, WorkerIoRequest},
     types::*,
     ClientAppLookup, Result, ScriptError,
 };
@@ -16,6 +16,18 @@ enum Job {
     Pac(PacEngineConfig, String, String, String),
     Script(Box<Program>),
     Callback(String, String, Option<StreamScriptEvent>),
+}
+
+#[derive(Serialize, Deserialize)]
+enum WorkerCallback {
+    ClientApp,
+    Io(WorkerIoRequest),
+}
+
+#[derive(Serialize, Deserialize)]
+enum IoReply {
+    Ok(serde_json::Value),
+    Err(String),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -59,23 +71,46 @@ fn invoke<T: DeserializeOwned>(
     job: Job,
     ms: u64,
     lookup: &Option<ClientAppLookup>,
+    sandbox_config: Option<&SandboxConfig>,
 ) -> Result<T> {
     let result: std::result::Result<T, Failure> = lease
         .call(&job, Duration::from_millis(ms), None, |data, reply| {
-            let Some(callback) = lookup.as_ref().filter(|_| data == b"null") else {
-                return Err(io::Error::other("unexpected sandbox callback"));
-            };
-            // A client-app lookup can wait for process attribution. Keep reading
-            // the pipe so the watchdog can end the job even during this wait.
-            static LOOKUPS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
-            let permit = LOOKUPS.try_acquire().map_err(io::Error::other)?;
-            let callback = callback.clone();
-            std::thread::Builder::new()
-                .name("sandbox-client-app".into())
-                .spawn(move || {
-                    let _permit = permit;
-                    let _ = reply.send(&callback());
-                })?;
+            let cb: WorkerCallback = serde_json::from_slice(data)
+                .map_err(|_| io::Error::other("unexpected sandbox callback"))?;
+            // Keep reading the pipe so the watchdog can end the job even during
+            // a blocking client-app, file, or network callback.
+            static CALLBACKS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
+            let permit = CALLBACKS.try_acquire().map_err(io::Error::other)?;
+            match cb {
+                WorkerCallback::ClientApp => {
+                    let Some(callback) = lookup.as_ref() else {
+                        return Err(io::Error::other("unexpected client-app callback"));
+                    };
+                    let callback = callback.clone();
+                    std::thread::Builder::new()
+                        .name("sandbox-client-app".into())
+                        .spawn(move || {
+                            let _permit = permit;
+                            let _ = reply.send(&callback());
+                        })?;
+                }
+                WorkerCallback::Io(io_req) => {
+                    let Some(cfg) = sandbox_config else {
+                        return Err(io::Error::other("unexpected sandbox io callback"));
+                    };
+                    let cfg = cfg.clone();
+                    std::thread::Builder::new()
+                        .name("sandbox-script-io".into())
+                        .spawn(move || {
+                            let _permit = permit;
+                            let outcome = match execute_worker_io(&cfg, io_req) {
+                                Ok(v) => IoReply::Ok(v),
+                                Err(e) => IoReply::Err(e),
+                            };
+                            let _ = reply.send(&outcome);
+                        })?;
+                }
+            }
             Ok(())
         })
         .map_err(|e| {
@@ -105,6 +140,7 @@ pub(crate) fn pac(
         Job::Pac(config.clone(), script.into(), url.into(), host.into()),
         config.timeout_ms,
         &None,
+        None,
     )
 }
 
@@ -145,7 +181,7 @@ impl Runner {
             context: ctx,
             input,
         }));
-        invoke(lease, job, config.timeout_ms, lookup)
+        invoke(lease, job, config.timeout_ms, lookup, Some(config))
     }
 
     pub fn execute_request_script(
@@ -226,6 +262,7 @@ impl Runner {
                 Job::Callback(name.into(), phase.into(), event.cloned()),
                 config.timeout_ms,
                 lookup,
+                Some(config),
             ),
         }
     }
@@ -244,13 +281,25 @@ fn dispatch(job: Job, stream: &mut Option<Sandbox>, host: &Host) -> io::Result<V
         }
         Job::Script(p) => *p,
     };
-    let mut sandbox = match Sandbox::new(program.config) {
+    let io_host = host.clone();
+    let broker: WorkerIoBroker = Arc::new(move |req| {
+        let reply: IoReply = io_host
+            .blocking(WorkerCallback::Io(req))
+            .map_err(|e| format!("host io bridge failed: {e}"))?;
+        match reply {
+            IoReply::Ok(v) => Ok(v),
+            IoReply::Err(e) => Err(e),
+        }
+    });
+    let mut sandbox = match Sandbox::new_worker(program.config, broker) {
         Ok(s) => s,
         Err(e) => return encode::<()>(Err(e)),
     };
     if program.lookup {
         let host = host.clone();
-        sandbox.client_app_lookup = Some(Arc::new(move || host.blocking(()).unwrap_or_default()));
+        sandbox.client_app_lookup = Some(Arc::new(move || {
+            host.blocking(WorkerCallback::ClientApp).unwrap_or_default()
+        }));
     }
     let source = &program.source;
     let ctx = &program.context;

@@ -13,6 +13,12 @@ const BIN: &str = env!("CARGO_BIN_EXE_bifrost");
 const WAIT: Duration = Duration::from_secs(2);
 const DIRECT: &str = "function FindProxyForURL(){return 'DIRECT'}";
 
+fn bin_path() -> std::path::PathBuf {
+    std::env::var_os("CARGO_BIN_EXE_bifrost")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(BIN))
+}
+
 fn lease() -> Lease {
     Lease::acquire(Workload::Pac, WAIT).unwrap()
 }
@@ -266,9 +272,9 @@ async fn repl(mgr: &AutomationManager) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sandbox_pool_real_workers() {
-    assert!(pool::configure(BIN.into(), Mode::Process, 0).is_err());
-    pool::configure(BIN.into(), Mode::Process, 1).unwrap();
-    assert!(pool::configure(BIN.into(), Mode::Process, 1).is_err());
+    assert!(pool::configure(bin_path(), Mode::Process, 0).is_err());
+    pool::configure(bin_path(), Mode::Process, 1).unwrap();
+    assert!(pool::configure(bin_path(), Mode::Process, 1).is_err());
     let dir = tempfile::tempdir().unwrap();
     let engine = ScriptEngine::new(ScriptEngineConfig {
         scripts_dir: dir.path().to_owned(),
@@ -321,7 +327,7 @@ fn sandbox_pool_rejects_invalid_settings() {
         ("BIFROST_SANDBOX_WORKERS", "33"),
         ("BIFROST_SANDBOX_WORKERS", "many"),
     ] {
-        let output = std::process::Command::new(BIN)
+        let output = std::process::Command::new(bin_path())
             .env_remove("BIFROST_SANDBOX_MODE")
             .env(key, val)
             .arg("--version")

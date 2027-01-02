@@ -363,6 +363,7 @@ pub fn run_cli_main() {
         {
             Some("script") => bifrost_script::run_script_worker(),
             Some("repl") => bifrost_automation::repl::run_repl_worker(),
+            Some("probe") => bifrost_sandbox::os_sandbox::probe::run_probe_worker(),
             _ => Err(std::io::Error::other("invalid sandbox worker")),
         };
         if result.is_err() {

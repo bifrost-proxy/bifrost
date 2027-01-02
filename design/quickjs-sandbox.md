@@ -33,10 +33,39 @@ auto 按用途分流，不分析源码，也不判断脚本来源是否可信。
 - [普通任务](../crates/bifrost-script/src/process.rs) 每次创建独立 QuickJS 实例，完成后释放堆和全局变量。仅复用健康进程。进程处理 512 次任务或连续空闲 60 秒后退出。连续 3 次进程级故障后短暂退避，最长 3.2 秒。失败任务不自动重放，避免重复副作用。
 - 长连接和会话独立计数，避免占用短任务槽位。最多 32 个进程模式的流式响应和 16 个 REPL 会话。流式回调在同一实例上按顺序执行，响应结束或取消后释放。[REPL](../crates/bifrost-automation/src/repl/process.rs) 跨轮保留变量，关闭、重置、淘汰或空闲 15 分钟后释放。独占进程不交给其他会话，进程丢失后原状态不可恢复，后续调用重新建立会话。
 - 父进程通过独立监督线程约每 20 ms 检查退出、取消和单次调用的时间预算。普通 JS 超时仍由解释器先处理。发送任务起经过脚本预算和 100 ms 通信余量仍无结果时，父进程强制终止并等待回收。排队、启动、父端编码与调度延迟另计。每秒采样进程常驻内存，超过 512 MiB 时回收。采样无法限制瞬时峰值，QuickJS 堆上限仍单独生效。
-- [标准输入输出协议](../crates/bifrost-sandbox/src/wire.rs) 使用长度和调用 ID 分帧，单帧编码后上限 64 MiB，单次执行最多 64 个并发宿主回调。父进程退出后，读取线程检测到 EOF 即退出。启动时只传递必要环境变量。脚本按需读取 clientApp，REPL 的设备、浏览器和代理操作仍在父进程按当前请求的权限执行。终止解释器无法撤销已执行的宿主操作。
-- Worker 与代理使用相同 OS 用户权限。进程隔离用于限制解释器故障传播，无法替代操作系统权限隔离。删除全局名称无法彻底禁用动态代码，堆上限不涵盖宿主分配，宿主仍须独立限制 I/O 和权限。
+- [标准输入输出协议](../crates/bifrost-sandbox/src/wire.rs) 使用长度和调用 ID 分帧，单帧编码后上限 64 MiB，单次执行最多 64 个并发宿主回调。握手采用 `bifrost-sandbox-v2` JSON 帧，显式上报真实生效的 OS 沙箱机制、模式与降级原因。父进程退出后，读取线程检测到 EOF 即退出。启动时只传递必要环境变量。脚本的 `clientApp`、`file.*` 和 `net.fetch`，以及 REPL 的设备、浏览器和代理操作均在父进程按当前请求的权限和配置校验后代理执行，Worker 进程自身不直接访问宿主文件系统或网络。终止解释器无法撤销已执行的宿主操作。
+- Worker 进程默认叠加操作系统内核级硬沙箱（见下节“操作系统内核级硬沙箱”），将解释器原生存取能力（文件、网络、子进程派生）收口至内核强制拒绝边界，与进程隔离、QuickJS 堆上限和父进程配额校验共同构成纵深防御。
 
-真实代理验证见[进程池故障与开销用例](../human_tests/quickjs-pool.md)，自动验证见[跨进程集成测试](../crates/bifrost-cli/tests/sandbox_pool.rs)。
+真实代理验证见[进程池故障与开销用例](../human_tests/quickjs-pool.md)，自动验证见[跨进程集成测试](../crates/bifrost-cli/tests/sandbox_pool.rs)与[安全攻防演练测试](../crates/bifrost-cli/tests/sandbox_hardening.rs)。
+
+## 操作系统内核级硬沙箱
+
+[OS 硬沙箱模块](../crates/bifrost-sandbox/src/os_sandbox/mod.rs) 为所有独立 QuickJS Worker（`script`、`repl`、`probe`）提供三端内核级强制隔离。通过环境变量 `BIFROST_SANDBOX_OS_ISOLATION` 控制策略，重启代理生效；非法取值会在 CLI 启动阶段以退出码 2 提前拒绝。
+
+| 模式 | 行为 | 降级策略 |
+| --- | --- | --- |
+| `auto`（默认） | 启用目标平台最强内核沙箱 | 允许明确可控降级（如低版本 Linux 无 Landlock、Windows 二进制目录 ACL 阻止 AppContainer），在 `bifrost-sandbox-v2` 握手帧与 `WARN` 日志中记录 `degraded=true` 与具体原因 |
+| `strict` | 强制要求完整、无降级的内核硬沙箱 | 任何核心隔离层不可用或发生降级均直接失败退出，绝不降级 |
+| `off` | 关闭 OS 内核隔离（仅保留进程隔离与 QuickJS 限制） | 仅用于排障与红蓝对抗负向对照；握手帧明确上报 `active=false, mechanisms=["none"]` |
+
+### 三端内核机制与安全边界
+
+| 平台 | 内核机制 | 生效时机 | 强制拦截边界 | 降级行为（仅 `auto`） |
+| --- | --- | --- | --- | --- |
+| macOS | Seatbelt（`sandbox_init` 默认拒绝 SBPL）+ `setrlimit`（`RLIMIT_CORE=0`、`RLIMIT_NOFILE=64`） | Worker 初始化运行时与 `sandbox-input` 读取线程后、发送握手与执行任何 JS 之前 | 拒绝全部未打开文件读写、全部 TCP/UDP 网络、全部 `fork`/`exec` 进程派生与敏感 Mach 服务，仅保留已打开 stdio 管道、`sysctl-read` 与自身信号 | `rlimit` 或 `sandbox_init` 失败时记录原因；`strict` 直接失败 |
+| Linux (`x86_64` / `aarch64`) | `PR_SET_NO_NEW_PRIVS` + `PR_SET_DUMPABLE=0` + `setrlimit`（`CORE=0`、`NOFILE=64`、`AS=2GiB`、`MEMLOCK=0`）+ Landlock（ABI v1–v5 零文件/TCP 权限）+ seccomp-bpf 系统调用白名单（`SECCOMP_FILTER_FLAG_TSYNC` 全线程同步，按架构校验 `AUDIT_ARCH_*`） | 预热阶段先启用 `NO_NEW_PRIVS`、`setrlimit` 与 Landlock（子线程继承）；创建 `sandbox-input` 与 Tokio 线程后通过 `TSYNC` 安装 seccomp-bpf 白名单 | 拦截全部路径/文件 syscall（`open`/`openat`/`openat2`/`statx`/`unlinkat` 等）、全部网络 syscall（`socket`/`connect`/`bind`/`sendto` 等）与全部进程派生 syscall（`fork`/`vfork`/`clone`/`clone3`/`execve`/`execveat`），默认返回 `EPERM`，架构不匹配直接 `KILL_PROCESS` | 内核 < 5.13 或未启用 Landlock LSM 时平滑降级为 `no_new_privs + rlimit + seccomp_bpf` 并记录 `degradation_reason`；`strict` 要求 Landlock 与 seccomp-bpf 同时生效 |
+| Windows | 父进程创建阶段注入零能力 AppContainer（`STARTUPINFOEXW` + `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`）+ Job Object（硬内存上限 512 MiB、`ActiveProcessLimit=1`、`KILL_ON_JOB_CLOSE`、`DIE_ON_UNHANDLED_EXCEPTION`、完整 UI 限制）+ Process Mitigation Policies（`WIN32K_SYSTEM_CALL_DISABLE`、`CHILD_PROCESS_RESTRICTED`、`STRICT_HANDLE_CHECKS`、`PROHIBIT_DYNAMIC_CODE`、`EXTENSION_POINT_DISABLE`、`FONT_DISABLE`、`IMAGE_LOAD_NO_REMOTE`、`IMAGE_LOAD_NO_LOW_LABEL`）+ 最小句柄白名单（`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`） | 父进程以 `CREATE_SUSPENDED` 创建，绑定 Job Object 后再 `ResumeThread`；Worker 启动后通过 `GetTokenInformation` 与 `GetProcessMitigationPolicy` 实查内核状态上报握手 | AppContainer 零能力阻止读写用户目录/临时目录、阻止一切文件写入、阻止全部 TCP/UDP 网络（`WSAEACCES`）与全部子进程创建；Job Object 与 Mitigation 强制内存上限、单进程上限与禁用 Win32k/动态可执行内存 | 若可执行文件所在目录 ACL 未向 `ALL APPLICATION PACKAGES`（`S-1-15-2-1`）授予读取与执行权限导致 AppContainer 启动失败，`auto` 降级为 Restricted Token（Untrusted/Low Integrity，`DISABLE_MAX_PRIVILEGE \| SANDBOX_INERT`）+ 同等 Job Object + Process Mitigation（仍阻断全部 Medium+ 写入、子进程派生、Win32k 与超限内存，但无法提供零能力网络/用户文件读隔离）；`strict` 直接失败不降级 |
+
+### 可观测性与实测验证
+
+- Worker 握手帧（`bifrost-sandbox-v2`）包含 `isolation` 对象（`platform`、`requested_mode`、`active`、`degraded`、`mechanisms`、`degradation_reason`）。父进程通过 `Lease::isolation()` 读取并在启动日志中记录生效机制（无降级 `INFO`，降级 `WARN`）。
+- 隐藏探针子模式 `bifrost __sandbox-worker probe` 运行与 `script`/`repl` 完全一致的 OS 沙箱初始化路径，只返回结构化拦截结论，不返回任何文件内容。
+- 运行全量攻防演练与能力覆盖测试：
+
+```sh
+cargo test -p bifrost-sandbox
+cargo test -p bifrost-cli --test sandbox_hardening --test sandbox_pool --test sandbox_memory
+```
 
 ## 共享内存预算
 
