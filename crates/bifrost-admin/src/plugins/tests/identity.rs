@@ -423,3 +423,32 @@ fn described_member_matches_runtime_across_providers_and_is_instance_local() {
     assert_ne!(describe(&first, "b")["member"], person["member"]);
     assert_ne!(person["member"], token(&first));
 }
+
+#[test]
+fn shared_ledger_receipts_follow_the_effective_grant_across_providers() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = initialize(dir.path()).unwrap();
+    let lab = Lab { dir, key };
+    let mut package = install_studio();
+    package["package"]["manifest"]["mounts"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(["paint"]));
+    lab.ok(package);
+    lab.ok(json!({"op":"create","plugin":"studio","instance":"a","space":"demo"}));
+    lab.ok(role(json!(["browse", "paint"])));
+    lab.ok(assign("alex"));
+    let first = lab.ok(confirm(&lab.ok(bind("alex", "p"))));
+    let second = lab.ok(confirm(&lab.ok(bind("alex", "q"))));
+    let run = |grant: &Value, key: &str| call(lab.dir.path(), token(grant), paint(key));
+    let receipt = run(&first, "initial").unwrap();
+    assert_eq!(run(&second, "initial").unwrap(), receipt);
+    lab.ok(role(json!(["paint"])));
+    for grant in [&first, &second] {
+        assert!(matches!(run(grant, "initial"), Err(Error::Conflict)));
+    }
+    // The action itself remains allowed. The old result must not be disclosed.
+    let next = run(&second, "after").unwrap();
+    assert_eq!(next["revision"], 2);
+    assert_eq!(run(&first, "after").unwrap(), next);
+}

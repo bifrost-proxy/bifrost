@@ -75,7 +75,7 @@ pub(in crate::plugins) fn begin(
                 t.status = t.current(db, epoch, revision);
                 return Ok(Start::Cached(t.view(db, actor, m, epoch)?));
             }
-            if call.replay(db, actor, epoch, m)?.is_some() {
+            if call.replay(db, actor, epoch)?.is_some() {
                 return Err(Error::Conflict);
             }
             Ticket {
@@ -129,7 +129,7 @@ pub(in crate::plugins) fn begin(
             {
                 return Err(Error::Denied);
             }
-            if let Some(receipt) = call.replay(db, actor, epoch, m)? {
+            if let Some(receipt) = call.replay(db, actor, epoch)? {
                 if receipt["id"] == t.id {
                     return Ok(Start::Cached(receipt));
                 }

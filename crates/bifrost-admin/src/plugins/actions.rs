@@ -15,19 +15,11 @@ pub(super) fn generation(db: &Store, plugin: &str) -> Result<String> {
 }
 
 impl Call {
-    fn authorization(&self, db: &Store, actor: &Actor, m: &Manifest) -> Result<Option<String>> {
-        m.collections
-            .values()
-            .any(records::Collection::protected)
-            .then(|| access::authorization(db, actor, &self.instance))
-            .transpose()
-    }
     pub(super) fn replay(
         &self,
         db: &Store,
         actor: &Actor,
         generation: &str,
-        manifest: &Manifest,
     ) -> Result<Option<Value>> {
         let Some(key) = &self.key else {
             return Ok(None);
@@ -35,15 +27,15 @@ impl Call {
         let principal = access::principal(db, actor, &self.instance)?;
         let found = db.receipt(&self.instance, &principal, key)?;
         if let Some((fingerprint, text)) = found {
-            let authorization = self.authorization(db, actor, manifest)?;
-            if fingerprint != self.fingerprint(generation, authorization.as_deref()) {
+            let authorization = access::authorization(db, actor, &self.instance)?;
+            if fingerprint != self.fingerprint(generation, &authorization) {
                 return Err(Error::Conflict);
             }
             return Ok(Some(serde_json::from_str(&text)?));
         }
         Ok(None)
     }
-    fn fingerprint(&self, generation: &str, authorization: Option<&str>) -> String {
+    fn fingerprint(&self, generation: &str, authorization: &str) -> String {
         let value = json!([
             self.action,
             self.input,
@@ -102,13 +94,13 @@ pub(super) fn execute(
     if call.generation.as_ref().is_some_and(|g| g != &epoch) {
         return Err(Error::Conflict);
     }
-    let authorization = call.authorization(&tx, &actor, m)?;
+    let authorization = access::authorization(&tx, &actor, &call.instance)?;
     let mut permit = match approval::begin(&tx, &actor, call, m, &epoch, revision, gate)? {
         approval::Start::Cached(v) => return Ok((v, false)),
         approval::Start::Run(p) => p,
     };
     if permit.is_none() {
-        if let Some(receipt) = call.replay(&tx, &actor, &epoch, m)? {
+        if let Some(receipt) = call.replay(&tx, &actor, &epoch)? {
             return Ok((receipt, false));
         }
     }
@@ -116,8 +108,7 @@ pub(super) fn execute(
         return Err(Error::Conflict);
     }
     let context = access::context(&tx, &actor, &call.instance)?;
-    // WAL read snapshot and private temporary tables only. JS cannot acquire
-    // a writer lock on the main database.
+    // The script operates on a private snapshot and never holds the writer lock.
     let store = session.bind(&m.collections, write, &actor)?;
     let snapshot: Value = serde_json::from_str(&state)?;
     let mut script_context = context.clone();
@@ -153,10 +144,8 @@ pub(super) fn execute(
     if generation(&tx, &plugin)? != epoch {
         return Err(Error::Conflict);
     }
-    if let Some(expected) = &authorization {
-        if &access::authorization(&tx, &actor, &call.instance)? != expected {
-            return Err(Error::Denied);
-        }
+    if access::authorization(&tx, &actor, &call.instance)? != authorization {
+        return Err(Error::Denied);
     }
     match approval::begin(&tx, &actor, call, m, &epoch, revision, gate)? {
         approval::Start::Cached(v) => return Ok((v, false)),
@@ -167,7 +156,7 @@ pub(super) fn execute(
             }
         }
         approval::Start::Run(None) => {
-            if let Some(receipt) = call.replay(&tx, &actor, &epoch, m)? {
+            if let Some(receipt) = call.replay(&tx, &actor, &epoch)? {
                 return Ok((receipt, false));
             }
         }
@@ -220,7 +209,7 @@ pub(super) fn execute(
             &call.instance,
             &access::principal(&tx, &actor, &call.instance)?,
             (call.key).as_deref(),
-            &call.fingerprint(&epoch, authorization.as_deref()),
+            &call.fingerprint(&epoch, &authorization),
             &encode(&receipt)?,
         )?;
     }
