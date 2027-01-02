@@ -664,6 +664,10 @@ pub(super) fn provider_security_mode_create_patch_validate_and_sanitize() {
         "agent_config": { "mode": "bogus" }
     }))
     .is_err());
+    assert!(validate_provider_patch(&serde_json::json!({
+        "agent_config": { "mode": 123 }
+    }))
+    .is_err());
 
     // Valid PATCH transitions: strict_application -> owner_manager -> null (default owner_manager)
     let to_owner = serde_json::json!({
@@ -815,6 +819,18 @@ pub(super) fn provider_workspace_scoped_mode_and_allowed_paths_validation() {
         normalize_workspace_allowed_paths, validate_workspace_allowed_path, ImProviderSecurityMode,
     };
 
+    let base_tmp = std::env::temp_dir();
+    let repo_a = base_tmp.join("bifrost-repo-a").display().to_string();
+    let repo_a_trailing = format!("{repo_a}/");
+    let repo_b = base_tmp.join("bifrost-repo-b").display().to_string();
+    let repo_c = base_tmp.join("bifrost-repo-c").display().to_string();
+    let traversal_a = base_tmp
+        .join("safe")
+        .join("..")
+        .join("escape")
+        .display()
+        .to_string();
+
     assert_eq!(
         ImProviderSecurityMode::parse("workspace_scoped"),
         Some(ImProviderSecurityMode::WorkspaceScoped)
@@ -829,22 +845,22 @@ pub(super) fn provider_workspace_scoped_mode_and_allowed_paths_validation() {
     );
 
     assert_eq!(
-        validate_workspace_allowed_path(" /tmp/repo-a/ ").unwrap(),
-        "/tmp/repo-a"
+        validate_workspace_allowed_path(&format!(" {repo_a_trailing} ")).unwrap(),
+        repo_a
     );
     assert!(validate_workspace_allowed_path("").is_err());
     assert!(validate_workspace_allowed_path("relative/repo").is_err());
-    assert!(validate_workspace_allowed_path("/tmp/../etc").is_err());
+    assert!(validate_workspace_allowed_path(&traversal_a).is_err());
 
     let deduped = normalize_workspace_allowed_paths(&[
         "  ".to_string(),
-        "/tmp/repo-a/".to_string(),
-        "/tmp/repo-b".to_string(),
-        "/tmp/repo-a".to_string(),
+        repo_a_trailing.clone(),
+        repo_b.clone(),
+        repo_a.clone(),
     ])
     .expect("valid paths")
     .expect("non-empty paths");
-    assert_eq!(deduped, vec!["/tmp/repo-a", "/tmp/repo-b"]);
+    assert_eq!(deduped, vec![repo_a.clone(), repo_b.clone()]);
     assert_eq!(
         normalize_workspace_allowed_paths(&["  ".to_string()]).unwrap(),
         None
@@ -863,7 +879,7 @@ pub(super) fn provider_workspace_scoped_mode_and_allowed_paths_validation() {
         "event_types": ["message.receive"],
         "agent_config": {
             "security_mode": "workspace_scoped",
-            "workspace_allowed_paths": ["/tmp/repo-a/", "/tmp/repo-b", "/tmp/repo-a"]
+            "workspace_allowed_paths": [repo_a_trailing, repo_b, repo_a]
         }
     }))
     .expect("parse workspace_scoped provider");
@@ -872,7 +888,7 @@ pub(super) fn provider_workspace_scoped_mode_and_allowed_paths_validation() {
     assert!(!provider.is_strict_application_mode());
     assert_eq!(
         provider.effective_workspace_allowed_paths(),
-        vec!["/tmp/repo-a", "/tmp/repo-b"]
+        vec![repo_a, repo_b]
     );
 
     // PATCH validation rejects invalid paths & non-array values
@@ -889,7 +905,7 @@ pub(super) fn provider_workspace_scoped_mode_and_allowed_paths_validation() {
     }))
     .is_err());
     assert!(validate_provider_patch(&serde_json::json!({
-        "agent_config": { "workspace_allowed_paths": ["/tmp/safe/../escape"] }
+        "agent_config": { "workspace_allowed_paths": [traversal_a] }
     }))
     .is_err());
 
@@ -908,14 +924,11 @@ pub(super) fn provider_workspace_scoped_mode_and_allowed_paths_validation() {
         .is_none());
 
     let set_one = serde_json::json!({
-        "agent_config": { "workspace_allowed_paths": ["/tmp/repo-c"] }
+        "agent_config": { "workspace_allowed_paths": [repo_c] }
     });
     assert!(validate_provider_patch(&set_one).is_ok());
     apply_provider_patch(&mut provider, &set_one);
-    assert_eq!(
-        provider.effective_workspace_allowed_paths(),
-        vec!["/tmp/repo-c"]
-    );
+    assert_eq!(provider.effective_workspace_allowed_paths(), vec![repo_c]);
 
     let clear_null = serde_json::json!({
         "agent_config": { "workspace_allowed_paths": null }
@@ -931,6 +944,14 @@ pub(super) fn workspace_scoped_sandbox_tightens_owner_turn_and_preserves_non_own
     use crate::im_gateway::types::ImProviderSecurityMode;
 
     let temp_dir = tempfile::tempdir().expect("temp data dir");
+    let allowed_a = std::env::temp_dir()
+        .join("bifrost-allowed-a")
+        .display()
+        .to_string();
+    let allowed_b = std::env::temp_dir()
+        .join("bifrost-allowed-b")
+        .display()
+        .to_string();
     let service = ImGatewayService::new(temp_dir.path());
 
     let mut provider = test_provider();
@@ -940,7 +961,7 @@ pub(super) fn workspace_scoped_sandbox_tightens_owner_turn_and_preserves_non_own
     provider.agent_config = Some(ImProviderAgentConfig {
         mode: Some(crate::im_gateway::types::ImProviderAgentMode::Manager),
         security_mode: Some(ImProviderSecurityMode::WorkspaceScoped),
-        workspace_allowed_paths: Some(vec!["/tmp/allowed-a".into(), "/tmp/allowed-b".into()]),
+        workspace_allowed_paths: Some(vec![allowed_a.clone(), allowed_b.clone()]),
         ..Default::default()
     });
     service.provider_store.add(provider.clone()).unwrap();
@@ -960,7 +981,7 @@ pub(super) fn workspace_scoped_sandbox_tightens_owner_turn_and_preserves_non_own
         instructions: None,
         adapter_config: ExternalCliAdapterConfig {
             danger_full_access: Some(true),
-            add_dirs: vec!["/tmp/allowed-a".to_string()],
+            add_dirs: vec![allowed_a.clone()],
             ..Default::default()
         },
         allow_work_dirs: vec![temp_dir.path().display().to_string()],
@@ -978,12 +999,9 @@ pub(super) fn workspace_scoped_sandbox_tightens_owner_turn_and_preserves_non_own
     assert_eq!(owner_req.adapter_config.danger_full_access, Some(false));
     assert_eq!(
         owner_req.adapter_config.add_dirs,
-        vec!["/tmp/allowed-a", "/tmp/allowed-b"]
+        vec![allowed_a.clone(), allowed_b.clone()]
     );
-    assert!(owner_req
-        .allow_work_dirs
-        .iter()
-        .any(|d| d == "/tmp/allowed-b"));
+    assert!(owner_req.allow_work_dirs.iter().any(|d| d == &allowed_b));
 
     // 2. Already read-only request (e.g. non-owner turn) must NEVER be loosened to workspace-write
     let mut readonly_req = make_request("feishu-ws-sandbox:group:oc_1");
@@ -1003,7 +1021,7 @@ pub(super) fn workspace_scoped_sandbox_tightens_owner_turn_and_preserves_non_own
     manager::apply_workspace_scoped_sandbox(&owner_mgr, &mut full_req);
     assert_eq!(full_req.adapter_config.danger_full_access, Some(true));
     assert_eq!(full_req.adapter_config.sandbox, None);
-    assert_eq!(full_req.adapter_config.add_dirs, vec!["/tmp/allowed-a"]);
+    assert_eq!(full_req.adapter_config.add_dirs, vec![allowed_a]);
 }
 
 #[tokio::test]

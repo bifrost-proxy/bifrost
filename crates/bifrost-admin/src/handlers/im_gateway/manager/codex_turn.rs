@@ -344,6 +344,8 @@ mod tests {
     #[test]
     fn codex_turn_enforce_applies_workspace_write_for_owner_and_readonly_for_non_owner() {
         let temp = tempfile::tempdir().expect("temp dir");
+        let extra_dir = std::env::temp_dir().join("bifrost-ws-extra");
+        let extra_dir_str = extra_dir.display().to_string();
         let service = ImGatewayService::new(temp.path());
         let mut provider = super::super::super::tests::test_provider();
         provider.id = "feishu-codex-ws".to_string();
@@ -352,7 +354,7 @@ mod tests {
         provider.agent_config = Some(ImProviderAgentConfig {
             mode: Some(ImProviderAgentMode::Manager),
             security_mode: Some(ImProviderSecurityMode::WorkspaceScoped),
-            workspace_allowed_paths: Some(vec!["/tmp/ws-extra".to_string()]),
+            workspace_allowed_paths: Some(vec![extra_dir_str.clone()]),
             ..Default::default()
         });
         service.provider_store.add(provider.clone()).unwrap();
@@ -407,7 +409,7 @@ mod tests {
             Some("workspace-write")
         );
         assert_eq!(owner_req.adapter_config.danger_full_access, Some(false));
-        assert_eq!(owner_req.adapter_config.add_dirs, vec!["/tmp/ws-extra"]);
+        assert_eq!(owner_req.adapter_config.add_dirs, vec![extra_dir_str]);
 
         // Non-owner group event -> guard active, stays strictly read-only
         let guest_event = ImEvent {

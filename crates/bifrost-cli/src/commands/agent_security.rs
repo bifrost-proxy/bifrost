@@ -1504,4 +1504,223 @@ mod tests {
         assert!(validate_ttl_seconds(59).is_err());
         assert!(normalize_provider_id("   ").is_err());
     }
+
+    #[test]
+    fn agent_security_covers_all_output_modes_dispatch_and_parser_errors() {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let server = rt.block_on(MockServer::start());
+        let (host, port) = mock_host_port(&server);
+
+        rt.block_on(async {
+            Mock::given(method("GET"))
+                .and(path("/_bifrost/api/im-gateway/manager/security"))
+                .and(query_param("providerId", "feishu-main"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(sample_snapshot("v1", "management")),
+                )
+                .mount(&server)
+                .await;
+
+            Mock::given(method("GET"))
+                .and(path("/_bifrost/api/im-gateway/manager/security"))
+                .and(query_param("providerId", "missing-ver"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "providerId": "missing-ver"
+                })))
+                .mount(&server)
+                .await;
+
+            Mock::given(method("POST"))
+                .and(path("/_bifrost/api/im-gateway/manager/security"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(sample_snapshot("v2", "application")),
+                )
+                .mount(&server)
+                .await;
+        });
+
+        // Exercise top-level AgentCommands::Security dispatch in commands/agent.rs
+        crate::commands::agent::handle_agent_command(
+            &host,
+            port,
+            crate::cli::AgentCommands::Security {
+                action: AgentSecurityCommands::Status {
+                    provider: "feishu-main".into(),
+                    json: false,
+                },
+            },
+        )
+        .expect("agent command dispatch");
+
+        // Exercise alternate human/json output branches for every action
+        handle_agent_security_command(
+            &host,
+            port,
+            AgentSecurityCommands::Pending {
+                provider: "feishu-main".into(),
+                json: true,
+            },
+        )
+        .expect("pending json");
+        handle_agent_security_command(
+            &host,
+            port,
+            AgentSecurityCommands::Audit {
+                provider: "feishu-main".into(),
+                limit: None,
+                json: false,
+            },
+        )
+        .expect("audit human");
+        handle_agent_security_command(
+            &host,
+            port,
+            AgentSecurityCommands::Bind {
+                pairing_id: "pair_1".into(),
+                provider: "feishu-main".into(),
+                version: Some("v1".into()),
+                json: false,
+            },
+        )
+        .expect("bind human");
+        handle_agent_security_command(
+            &host,
+            port,
+            AgentSecurityCommands::Approve {
+                approval_id: "stop_1".into(),
+                provider: "feishu-main".into(),
+                version: Some("v1".into()),
+                json: true,
+            },
+        )
+        .expect("approve json");
+        handle_agent_security_command(
+            &host,
+            port,
+            AgentSecurityCommands::Reject {
+                approval_id: "stop_2".into(),
+                provider: "feishu-main".into(),
+                version: Some("v1".into()),
+                json: false,
+            },
+        )
+        .expect("reject human");
+        handle_agent_security_command(
+            &host,
+            port,
+            AgentSecurityCommands::Revoke {
+                provider: "feishu-main".into(),
+                version: Some("v1".into()),
+                json: true,
+            },
+        )
+        .expect("revoke json");
+
+        // Error branches: empty IDs & missing version in snapshot
+        assert!(handle_agent_security_command(
+            &host,
+            port,
+            AgentSecurityCommands::Bind {
+                pairing_id: "  ".into(),
+                provider: "feishu-main".into(),
+                version: Some("v1".into()),
+                json: false,
+            }
+        )
+        .is_err());
+        assert!(handle_agent_security_command(
+            &host,
+            port,
+            AgentSecurityCommands::Approve {
+                approval_id: "  ".into(),
+                provider: "feishu-main".into(),
+                version: Some("v1".into()),
+                json: false,
+            }
+        )
+        .is_err());
+        assert!(handle_agent_security_command(
+            &host,
+            port,
+            AgentSecurityCommands::Reject {
+                approval_id: "  ".into(),
+                provider: "feishu-main".into(),
+                version: Some("v1".into()),
+                json: false,
+            }
+        )
+        .is_err());
+        assert!(handle_agent_security_command(
+            &host,
+            port,
+            AgentSecurityCommands::Revoke {
+                provider: "missing-ver".into(),
+                version: None,
+                json: false,
+            }
+        )
+        .is_err());
+
+        // parse_im_security_args positional + alias + error paths
+        assert!(parse_im_security_args(&["status".into(), "p1".into()]).is_ok());
+        assert!(parse_im_security_args(&["status".into(), "--bogus".into()]).is_err());
+        assert!(parse_im_security_args(&[
+            "configure".into(),
+            "--mode".into(),
+            "app".into(),
+            "--version".into(),
+            "v1".into(),
+            "--json".into(),
+        ])
+        .is_ok());
+        assert!(parse_im_security_args(&[
+            "configure".into(),
+            "dev".into(),
+            "--project".into(),
+            "demo".into(),
+            "--ttl-seconds".into(),
+            "120".into(),
+        ])
+        .is_ok());
+        assert!(parse_im_security_args(&["configure".into()]).is_err());
+        assert!(parse_im_security_args(&["configure".into(), "badmode".into()]).is_err());
+        assert!(parse_im_security_args(&[
+            "configure".into(),
+            "manage".into(),
+            "--ttl".into(),
+            "notanumber".into(),
+        ])
+        .is_err());
+        assert!(parse_im_security_args(&[
+            "configure".into(),
+            "application".into(),
+            "--unknown".into(),
+        ])
+        .is_err());
+        assert!(parse_im_security_args(&[
+            "revoke".into(),
+            "p1".into(),
+            "--version".into(),
+            "v1".into(),
+            "--json".into()
+        ])
+        .is_ok());
+        assert!(parse_im_security_args(&["revoke".into(), "--unknown".into()]).is_err());
+        assert!(parse_im_security_args(&["pending".into(), "p1".into(), "--json".into()]).is_ok());
+        assert!(parse_im_security_args(&["pending".into(), "--unknown".into()]).is_err());
+        assert!(parse_im_security_args(&[
+            "bind".into(),
+            "--id".into(),
+            "pair_9".into(),
+            "--version".into(),
+            "v1".into(),
+            "--json".into(),
+        ])
+        .is_ok());
+        assert!(parse_im_security_args(&["bind".into(), "--unknown".into()]).is_err());
+        assert!(parse_im_security_args(&["audit".into(), "p1".into(), "--json".into()]).is_ok());
+        assert!(parse_im_security_args(&["audit".into(), "--limit".into(), "bad".into()]).is_err());
+        assert!(parse_im_security_args(&["audit".into(), "--unknown".into()]).is_err());
+        assert!(parse_im_security_args(&["status".into(), "--provider".into()]).is_err());
+    }
 }
