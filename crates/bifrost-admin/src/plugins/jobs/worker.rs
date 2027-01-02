@@ -6,6 +6,14 @@ pub fn start_worker(push: crate::push::SharedPushManager) -> tokio::task::JoinHa
     let dir = bifrost_storage::data_dir();
     let weak = std::sync::Arc::downgrade(&push);
     tokio::spawn(async move {
+        let startup_dir = dir.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let removed = skills::cleanup_orphaned_materialized(&startup_dir);
+            if removed > 0 {
+                tracing::info!(removed, "cleaned orphaned plugin runtime skill directories");
+            }
+        })
+        .await;
         loop {
             let path = dir.clone();
             let changed = tokio::task::spawn_blocking(move || {

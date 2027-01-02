@@ -227,7 +227,7 @@ pub(super) struct Action {
     pub output: Schema,
     pub example: Value,
 }
-#[derive(Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq, Clone, Copy)]
 #[serde(rename_all = "lowercase")]
 pub(super) enum Mode {
     Read,

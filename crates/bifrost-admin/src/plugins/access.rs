@@ -73,6 +73,9 @@ impl Actor {
     pub fn read_only(&self) -> bool {
         matches!(self.role.as_str(), "worker" | "assistant")
     }
+    pub fn has_permission(&self, permissions: &[String], action: &manifest::Action) -> bool {
+        self.role == "owner" || permissions.contains(&action.permission)
+    }
     pub fn allows(&self, permissions: &[String], action: &manifest::Action) -> bool {
         self.role == "owner"
             || ((!self.read_only() || action.mode == Mode::Read)
@@ -237,14 +240,27 @@ impl Lease {
             env.insert("BIFROST_PLUGIN_PORT".into(), port.to_string());
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn lease_hash(&self) -> String {
+        hash(&self.token)
+    }
+
+    pub(crate) fn skills_catalog_prompt(&self) -> Option<String> {
+        skills::catalog_prompt_for_lease(&self.dir, &self.token)
+    }
+
+    pub(crate) fn materialize_skills(&self) -> Option<skills::MaterializedSkills> {
+        skills::materialize_for_lease(&self.dir, &self.token)
+    }
 }
 impl Drop for Lease {
     fn drop(&mut self) {
+        let digest = hash(&self.token);
         if let Ok(db) = open(&self.dir) {
-            let _ = db
-                .accounts()
-                .and_then(|a| a.revoke_credential(&hash(&self.token)));
+            let _ = db.accounts().and_then(|a| a.revoke_credential(&digest));
         }
+        skills::cleanup_lease_dir(&self.dir, &digest);
     }
 }
 pub(crate) fn manager_lease(
