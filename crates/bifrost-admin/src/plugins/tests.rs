@@ -201,7 +201,7 @@ fn plugins_concurrent_writes_and_receipts() {
 fn plugins_read_and_output_contracts() {
     let lab = Lab::new();
     for (i, body) in [
-        "host.get().swatches.push(1);",
+        "host.get().description = 'changed';",
         "return {};",
         "while(true){}",
     ]

@@ -95,6 +95,8 @@ fn probe(body: &str, read_only: bool) -> Lab {
     let key = initialize(dir.path()).unwrap();
     let lab = Lab { dir, key };
     let mut package = install_studio();
+    package["package"]["manifest"]["data"]["fields"]["description"] = json!("string");
+    package["package"]["manifest"]["data"]["initial"]["description"] = json!("");
     let name = if read_only {
         "palette(_, host) {"
     } else {
@@ -165,7 +167,7 @@ fn records_rejections_poison_the_whole_action_even_when_caught() {
         "for(let i=0;i<129;i++) db.get('ledger','a')",
     ]{
         let lab=probe(&format!(r#"const data={{kind:"a",color:"red",units:2,name:"a"}};
-            db.insert("ledger","a",data); host.set({{swatches:[{{name:"x",color:"red"}}]}});
+            db.insert("ledger","a",data); host.set({{...host.get(),description:"x"}});
             try {{ {invalid} }} catch (_) {{}} return {{total:1}};"#),false);
         lab.reject(paint("attempt"));
         assert_eq!(lab.ok(read("a"))["revision"],0);
@@ -210,7 +212,7 @@ fn expired_callback_discards_staged_records_and_action_timeout_rolls_back() {
     let lab = probe(
         r#"
         db.insert("ledger","late",{kind:"paint",color:"red",units:1,name:"late"});
-        host.set({swatches:[{name:"late",color:"red"}]});
+        host.set({...host.get(),description:"late"});
         host.events.emit("swatch.added", {name, color});
         for (;;) {}
         "#,
@@ -225,7 +227,7 @@ fn expired_callback_discards_staged_records_and_action_timeout_rolls_back() {
         let perform = session
             .bind(&plugin.manifest.collections, true, &actor)
             .unwrap();
-        let request = json!({"action":"write","write":true,"state":{"swatches":[]}});
+        let request = json!({"action":"write","write":true,"state":{"description":""}});
         let result = bifrost_script::run_plugin_with_db(
             r#"{write(_, h){h.db.insert("ledger","late",{kind:"paint",color:"red",units:1,name:"late"});return {total:1}}}"#,
             &request,
@@ -324,7 +326,7 @@ fn staged_cursor_is_independent_of_an_interleaved_instance_commit() {
           for (const id of ["a","b","c"]) h.db.insert("ledger",id,{kind:"paint",name:id,color:"blue",units:1});
           return h.db.query("ledger",{limit:1,descending:true});
         }}"#,
-        &json!({"action":"write","write":true,"state":{"swatches":[]}}),
+        &json!({"action":"write","write":true,"state":{"description":""}}),
         store,
     ).unwrap();
     session.finish().unwrap();
@@ -341,7 +343,7 @@ fn staged_cursor_is_independent_of_an_interleaved_instance_commit() {
     let store = reader.bind(&p.manifest.collections, false, &actor).unwrap();
     let rest = bifrost_script::run_plugin_with_db(
         r#"{read({after},h){return h.db.query("ledger",{after,descending:true});}}"#,
-        &json!({"action":"read","input":{"after":next},"write":false,"state":{"swatches":[]}}),
+        &json!({"action":"read","input":{"after":next},"write":false,"state":{"description":""}}),
         store,
     )
     .unwrap();

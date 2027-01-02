@@ -75,7 +75,7 @@ fn incomplete_migrations_or_interrupted_commits_leave_no_partial_state() {
     let before = lab.ok(history());
     for steps in [
         json!([]),
-        json!([{"from":1,"add":{"swatches":[]}}]),
+        json!([{"from":1,"add":install_studio()["package"]["manifest"]["data"]["initial"]}]),
         json!([{"from":1,"rename":{"missing":"label"}}]),
         json!([{"from":1},{"from":1}]),
         json!([{"from":1},{"from":2,"add":{"label":42}}]),

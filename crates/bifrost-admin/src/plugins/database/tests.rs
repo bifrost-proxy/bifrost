@@ -134,13 +134,16 @@ impl Core for Session {
         Ok((i == "a").then(|| {
             (
                 "studio".into(),
-                json!({"swatches":[]}).to_string(),
+                install_studio()["package"]["manifest"]["data"]["initial"].to_string(),
                 self.current().revision,
             )
         }))
     }
     fn advance_instance(&self, state: &str, i: &str, rev: i64) -> Result<usize> {
-        assert_eq!(state, json!({"swatches":[]}).to_string());
+        assert_eq!(
+            state,
+            install_studio()["package"]["manifest"]["data"]["initial"].to_string()
+        );
         self.update(|s| {
             if i != "a" || s.revision != rev {
                 0

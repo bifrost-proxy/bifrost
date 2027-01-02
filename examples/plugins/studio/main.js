@@ -2,17 +2,15 @@
   const balance = db => db.aggregate("ledger", { op: "sum", field: "units" }) || 0;
   return {
     palette(_, host) {
-      // Older installations keep their snapshot. New swatches live in the ledger.
-      const { swatches } = host.get();
       const mix = new Map();
       const where = { kind: "paint" };
       const latest = host.db.query("ledger", { where, limit: 50, descending: true });
-      const samples = swatches.concat(latest.rows.reverse().map(({ data }) => ({
+      const samples = latest.rows.reverse().map(({ data }) => ({
         name: data.name, color: data.color
-      }))).slice(-50);
+      }));
       for (const { color } of samples) mix.set(color, (mix.get(color) || 0) + 1);
       return {
-        total: swatches.length + host.db.aggregate("ledger", { where }),
+        total: host.db.aggregate("ledger", { where }),
         balance: balance(host.db),
         swatches: samples,
         names: samples.map(s => s.name),
@@ -34,8 +32,7 @@
       host.db.insert("ledger", "paint-" + host.revision, {
         kind: "paint", name: name.trim(), color: color.toUpperCase(), units: 1,
       });
-      return { total: host.get().swatches.length +
-        host.db.aggregate("ledger", { where: { kind: "paint" } }) };
+      return { total: host.db.aggregate("ledger", { where: { kind: "paint" } }) };
     },
     supply({ count, note }, host) {
       if (count < 1 || count > 48 || note.length > 1024) throw Error("Invalid supply");
