@@ -156,6 +156,24 @@ mod tests {
         let after = cm.vpn_quic().await;
         assert_eq!(after.hysteria2, old.hysteria2);
         assert_eq!(after.tuic.packet_threshold, 7);
+
+        for (proto, expected) in [
+            ("hysteria2", &after.hysteria2),
+            ("upstream_hysteria2", &after.upstream_hysteria2),
+            ("upstream_tuic", &after.upstream_tuic),
+        ] {
+            let payload = serde_json::to_vec(&json!({
+                "protocol": proto,
+                "expected": expected,
+                "changes": {"packet_threshold": 5}
+            }))
+            .unwrap();
+            assert!(apply_quic_update(&cm, &payload).await.is_ok());
+        }
+        let updated = cm.vpn_quic().await;
+        assert_eq!(updated.hysteria2.packet_threshold, 5);
+        assert_eq!(updated.upstream_hysteria2.packet_threshold, 5);
+        assert_eq!(updated.upstream_tuic.packet_threshold, 5);
     }
 
     #[tokio::test]

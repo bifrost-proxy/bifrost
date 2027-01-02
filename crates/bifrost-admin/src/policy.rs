@@ -104,6 +104,15 @@ mod tests {
         let publish = json!({"action":"publish","revision":0,"document":fixture()});
         assert_eq!(client.get(&url).send().await.unwrap().status(), 200);
         assert_eq!(
+            client
+                .get(format!("{url}/stats"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        assert_eq!(
             send(json!({"action":"validate","document":fixture()}))
                 .await
                 .unwrap()

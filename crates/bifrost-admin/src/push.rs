@@ -2678,4 +2678,95 @@ mod coverage_boost {
         assert!(outcome.matched.is_none());
         assert_eq!(outcome.scanned, 0);
     }
+
+    #[tokio::test]
+    async fn admin_settings_scopes_and_push_event_listeners_broadcast_updates() {
+        use bifrost_core::{AccessControlConfig, AccessMode, ClientAccessControl};
+        use std::net::IpAddr;
+        use tokio::sync::RwLock;
+
+        let harness = TestAdminState::builder().build();
+        let ac = Arc::new(RwLock::new(ClientAccessControl::new(AccessControlConfig {
+            mode: AccessMode::Interactive,
+            whitelist: Vec::new(),
+            allow_lan: true,
+            userpass: None,
+        })));
+        let tracker = Arc::new(crate::ClientTlsTrustTracker::new());
+        let ip_pending = Arc::new(crate::IpTlsPendingManager::new());
+
+        let mut state_inner = AdminState::new(19920)
+            .with_config_manager_shared(harness.config_manager.clone())
+            .with_access_control(ac.clone());
+        state_inner.client_trust_tracker = Some(tracker.clone());
+        state_inner.ip_tls_pending_manager = Some(ip_pending);
+        let state = Arc::new(state_inner);
+
+        for scope in [
+            SETTINGS_SCOPE_CERT_INFO,
+            SETTINGS_SCOPE_PROXY_ADDRESS,
+            SETTINGS_SCOPE_SYSTEM_PROXY,
+            SETTINGS_SCOPE_CLI_PROXY,
+            SETTINGS_SCOPE_WHITELIST_STATUS,
+            SETTINGS_SCOPE_PENDING_AUTHORIZATIONS,
+            SETTINGS_SCOPE_PENDING_IP_TLS,
+            SETTINGS_SCOPE_CLIENT_TRUST,
+            SETTINGS_SCOPE_NOTIFICATIONS,
+            SETTINGS_SCOPE_TRUST_PROBE,
+            SETTINGS_SCOPE_MOBILE_DEVICES,
+        ] {
+            assert!(
+                state.build_settings_scope_data(scope).await.is_some(),
+                "expected value for scope {scope}"
+            );
+        }
+        assert!(state
+            .build_settings_scope_data("unknown_scope")
+            .await
+            .is_none());
+
+        let manager = Arc::new(PushManager::new(state.clone()));
+        let sub = ClientSubscription {
+            settings_scopes: vec![
+                SETTINGS_SCOPE_CLIENT_TRUST.to_string(),
+                SETTINGS_SCOPE_PENDING_AUTHORIZATIONS.to_string(),
+                SETTINGS_SCOPE_NOTIFICATIONS.to_string(),
+            ],
+            ..Default::default()
+        };
+        let (_client, mut rx) = manager.register_client("test-client".to_string(), sub);
+
+        let handles = state.start_extra_push_tasks(manager.clone());
+        sleep(Duration::from_millis(50)).await;
+
+        // Trigger client trust status change event
+        tracker.record_handshake_success("10.0.0.5", Some("curl"), "example.test");
+
+        // Trigger access control new, approved, and rejected events
+        let ip_a: IpAddr = "10.0.0.10".parse().unwrap();
+        let ip_b: IpAddr = "10.0.0.11".parse().unwrap();
+        {
+            let guard = ac.read().await;
+            guard.add_pending_authorization(ip_a);
+            assert!(guard.approve_pending(&ip_a));
+            guard.add_pending_authorization(ip_b);
+            assert!(guard.reject_pending(&ip_b));
+        }
+
+        let mut received_scopes = std::collections::HashSet::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline && received_scopes.len() < 3 {
+            if let Ok(Some(PushMessage::SettingsUpdate(data))) =
+                timeout(Duration::from_millis(200), rx.recv()).await
+            {
+                received_scopes.insert(data.scope);
+            }
+        }
+        assert!(received_scopes.contains(SETTINGS_SCOPE_CLIENT_TRUST));
+        assert!(received_scopes.contains(SETTINGS_SCOPE_PENDING_AUTHORIZATIONS));
+
+        for handle in handles {
+            handle.abort();
+        }
+    }
 }
